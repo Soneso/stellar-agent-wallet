@@ -5269,6 +5269,19 @@ pub(crate) fn is_rotated_sibling(stem: &str, name: &str) -> bool {
     date.iter().all(u8::is_ascii_digit) && *separator == b'T' && time.iter().all(u8::is_ascii_digit)
 }
 
+/// Matches temporary entries for the active log, its archives, their root
+/// HMAC sidecars, and the active log's pruning marker by exact producer names.
+fn is_lineage_tmp(stem: &str, name: &str) -> bool {
+    let Some(target) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    if target == format!("{stem}.pruned") {
+        return true;
+    }
+    let log_name = target.strip_suffix(".root_hmac").unwrap_or(target);
+    log_name == stem || is_rotated_sibling(stem, log_name)
+}
+
 // ── Rotation create-failure test seam ────────────────────────────────────────
 //
 // The sidecar lock (see `lock.rs`) is acquired once in `AuditWriter::open` and
@@ -7428,10 +7441,10 @@ pub(super) fn basename_lossy_path(path: &Path) -> String {
 ///    by the process crashing after the HMAC sidecar rename (step 2) but
 ///    before the log file rename (step 3) in `rotate()`.
 ///
-/// 2. **[`PartialRotationState::MidRename`]** — a file with the `.tmp` suffix
-///    exists in the audit-log directory.  Any such file indicates that a
-///    write-to-tmp then rename-to-final pattern was interrupted and the `.tmp`
-///    file was not cleaned up.
+/// 2. **[`PartialRotationState::MidRename`]**: a temporary entry belongs to this
+///    log's lineage: the active log, a rotated archive, either root HMAC
+///    sidecar, or the pruning marker, with `.tmp` appended to its exact name.
+///    Such an entry indicates an interrupted operation for this log.
 ///
 /// 3. **[`PartialRotationState::PartialHandoffWrite`]** — the active log file
 ///    is non-empty and its last line fails JSON parsing.  Caused by the process
@@ -7512,8 +7525,8 @@ fn detect_partial_rotation(log_path: &Path, active_file: &File) -> Result<(), Wr
         }
 
         // ── Rule 2: mid-rename tmp file ─────────────────────────────────────
-        // Pattern: any regular file with `.tmp` extension in the audit directory.
-        if entry_name.ends_with(".tmp") {
+        // Match exact temporary names in this log's lineage under its lock.
+        if is_lineage_tmp(stem, &entry_name) {
             // Use symlink_metadata so an attacker-planted symlink (e.g. pointing
             // at /dev/zero or a sparse 16-EiB file) does not provide an
             // attacker-controlled size_bytes.  Only emit size for regular files;
@@ -12699,7 +12712,143 @@ mod tests {
         }
     }
 
-    /// Mid-rename: a `.tmp` file in the audit directory is detected.
+    fn assert_lineage_tmp_refused(stem: &str, tmp_name: &str) {
+        use crate::audit_log::verify::{PartialRotationState, VerifyError};
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(stem);
+        let tmp_path = dir.path().join(tmp_name);
+        fs::write(&tmp_path, b"partial data").unwrap();
+        let result = AuditWriter::open(path, None);
+        match result {
+            Err(WriterError::IntegrityViolation(VerifyError::PartialRotation {
+                state:
+                    PartialRotationState::MidRename {
+                        tmp_path: found,
+                        size_bytes,
+                    },
+                recovery_hint,
+            })) => {
+                assert_eq!(found, tmp_path);
+                assert_eq!(size_bytes, 12);
+                assert_eq!(
+                    recovery_hint,
+                    format!(
+                        "tmp file found — see docs/maintainers/audit-log-recovery.md §2.2. \
+                         Tmp file: {tmp_name} (12 bytes)."
+                    )
+                );
+            }
+            other => panic!("{tmp_name} must refuse {stem} with MidRename, got {other:?}"),
+        }
+    }
+
+    fn assert_unrelated_tmp_allows_append(stem: &str, tmp_name: &str) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(stem);
+        let tmp_path = dir.path().join(tmp_name);
+        fs::write(&tmp_path, b"other writer's temporary bytes").unwrap();
+        {
+            let opened = AuditWriter::open(path.clone(), None);
+            assert!(opened.is_ok(), "{tmp_name} must allow {stem}: {opened:?}");
+            let mut writer = opened.unwrap();
+            writer
+                .write_entry(make_entry(writer.last_entry_hash()))
+                .unwrap();
+        }
+        assert_eq!(
+            super::super::verify::verify_log(&path, None)
+                .unwrap()
+                .entries_verified,
+            1
+        );
+        assert_eq!(
+            fs::read(tmp_path).unwrap(),
+            b"other writer's temporary bytes"
+        );
+    }
+
+    #[test]
+    fn lineage_tmp_other_log_sidecar_allows_append() {
+        assert_unrelated_tmp_allows_append("audit.jsonl", "other.jsonl.root_hmac.tmp");
+    }
+
+    #[test]
+    fn lineage_tmp_own_sidecar_refused() {
+        assert_lineage_tmp_refused("audit.jsonl", "audit.jsonl.root_hmac.tmp");
+    }
+
+    #[test]
+    fn lineage_tmp_pruning_marker_refused() {
+        assert_lineage_tmp_refused("audit.jsonl", "audit.jsonl.pruned.tmp");
+    }
+
+    #[test]
+    fn lineage_tmp_archives_refused() {
+        for suffix in [
+            "20260101T000000",
+            "20260101T000000123",
+            "20260101T000000123-000001",
+        ] {
+            assert_lineage_tmp_refused("audit.jsonl", &format!("audit.jsonl.{suffix}.tmp"));
+        }
+    }
+
+    #[test]
+    fn lineage_tmp_archive_sidecars_refused() {
+        for suffix in [
+            "20260101T000000",
+            "20260101T000000123",
+            "20260101T000000123-000001",
+        ] {
+            assert_lineage_tmp_refused(
+                "audit.jsonl",
+                &format!("audit.jsonl.{suffix}.root_hmac.tmp"),
+            );
+        }
+    }
+
+    #[test]
+    fn lineage_tmp_extended_profile_names_are_independent() {
+        // Letters, digits, hyphens, and underscores survive profile filename normalization.
+        for extended in [
+            "audit-extra.jsonl",
+            "audit_extra.jsonl",
+            "audit2.jsonl",
+            "audit.jsonl-extra",
+            "audit.jsonl2",
+        ] {
+            let tmp_name = format!("{extended}.root_hmac.tmp");
+            assert_unrelated_tmp_allows_append("audit.jsonl", &tmp_name);
+            assert_lineage_tmp_refused(extended, &tmp_name);
+            assert_unrelated_tmp_allows_append(extended, "audit.jsonl.root_hmac.tmp");
+        }
+    }
+
+    #[test]
+    fn lineage_tmp_unrecognized_names_allow_append() {
+        for name in [
+            "unrelated.tmp",
+            "other.jsonl.tmp",
+            "other.jsonl.pruned.tmp",
+            "other.jsonl.20260101T000000123.tmp",
+            "other.jsonl.20260101T000000123.root_hmac.tmp",
+            "audit.jsonl.extra.tmp",
+            "audit.jsonl.lock.tmp",
+            "audit.jsonl.pruned.extra.tmp",
+            "audit.jsonl.pruned.root_hmac.tmp",
+            "audit.jsonl.root_hmac.root_hmac.tmp",
+            "audit.jsonl.root_hmac.tmp.tmp",
+            "audit.jsonl.20260101T0000001234.tmp",
+            "audit.jsonl.20260101T000000123-.root_hmac.tmp",
+            "audit.jsonl.20260101T000000123-abc.tmp",
+            "audit.jsonl.20260101T000000123.pruned.tmp",
+        ] {
+            assert_unrelated_tmp_allows_append("audit.jsonl", name);
+        }
+    }
+
+    /// Mid-rename: the active log's own `.tmp` file is detected.
     ///
     /// Simulates a write-to-tmp pattern that was interrupted before the final
     /// rename.
@@ -12727,7 +12876,7 @@ mod tests {
                         tmp_path: detected_tmp,
                         size_bytes,
                     },
-                ..
+                recovery_hint,
             })) => {
                 assert_eq!(
                     detected_tmp, tmp_path,
@@ -12737,6 +12886,11 @@ mod tests {
                     size_bytes,
                     tmp_content.len() as u64,
                     "size_bytes must reflect the file size"
+                );
+                assert_eq!(
+                    recovery_hint,
+                    "tmp file found — see docs/maintainers/audit-log-recovery.md §2.2. \
+                     Tmp file: audit.jsonl.tmp (12 bytes)."
                 );
             }
             other => panic!(

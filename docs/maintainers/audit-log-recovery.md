@@ -100,7 +100,7 @@ The reporting form prints the anchor in force as `none`. The acknowledging form 
 
 ## 2. Partial rotation
 
-**Wire code:** `audit.partial_rotation` from `audit verify`. A writer open on a value verb reports it as a detail sub-code under `audit.chain_key_unavailable`.
+**Wire code:** `audit.partial_rotation`. A writer open on a value verb reports it as a detail sub-code under `audit.chain_key_unavailable`.
 
 Rotation renames the active log to an archive, renames its `.root_hmac` sidecar alongside, and creates a fresh active file. A crash part-way through leaves a directory state the writer refuses to open, rather than guessing. Three shapes are detected.
 
@@ -112,9 +112,13 @@ Recovery: confirm the archive log really is absent rather than moved elsewhere. 
 
 ### 2.2 Mid-rename temporary file
 
-A `.tmp` file is present in the audit directory. Every atomic write in this subsystem writes to a sibling temp file and renames; a leftover means an interruption.
+The writer refuses temporary entries belonging to the log it opens. For active basename `<stem>`, these are `<stem>.tmp`, `<stem>.root_hmac.tmp`, `<stem>.pruned.tmp`, `<archive>.tmp`, and `<archive>.root_hmac.tmp`.
 
-Recovery: inspect the `.tmp` file. It is a partial sidecar or a partial state file, never a partial log. Move it out of the audit directory and reopen.
+An `<archive>` must match that log's rotated archive pattern: `<stem>.YYYYMMDDTHHMMSS`, `<stem>.YYYYMMDDTHHMMSSmmm`, or the millisecond form followed by `-` and decimal digits. Matching uses exact names, so extending another profile's name does not join its lineage.
+
+Temporary files of another log, and unrelated temporary files, do not refuse the open. Sidecar and pruning-marker writes use a sibling temporary file followed by a rename; a leftover in this lineage indicates an interrupted operation.
+
+Recovery: preserve and inspect the named `.tmp` entry for this log. Move it out of the audit directory and reopen.
 
 ### 2.3 Truncated last entry
 
