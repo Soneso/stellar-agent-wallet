@@ -310,12 +310,12 @@ pub fn submission_error_envelope(
     }
 }
 
-/// Builds the mainnet settlement oracle, logging a client construction refusal.
+/// Builds the oracle client for mainnet outcome recovery, logging a construction refusal.
 ///
 /// Returns `None` off mainnet, when the window store cannot name the chain
 /// scope of `profile`, when the profile configures no oracle, and when the
-/// oracle client cannot be built. Without an oracle, a negative answer of
-/// the primary endpoint settles nothing.
+/// oracle client cannot be built. The recovery driver requires checked
+/// evidence from both the primary and the oracle.
 pub fn settlement_oracle(
     window: &PersistedWindowStore,
     profile: &Profile,
@@ -1151,8 +1151,9 @@ async fn status_lookup(
         .or_else(|| held.as_ref().map(|r| r.id.as_str()));
     // The caller asked about this transaction by name, so the reservation and
     // the receipt reconcile together with no budget. A submission whose
-    // receipt is missing reconciles from its authenticated reservation. On a
-    // mainnet profile the oracle witnesses the primary's negative answers.
+    // receipt is missing reconciles from its authenticated reservation.
+    // On mainnet this legacy pass sends no chain request and keeps unexpired reservations pending.
+    // The recovery stage below checks primary and oracle evidence for authenticated classic attempts.
     if settle && let Some(envelope_hash) = envelope_hash {
         let now_ms =
             stellar_agent_core::timefmt::now_unix_ms().map_err(StatusFailure::ClockUnavailable)?;

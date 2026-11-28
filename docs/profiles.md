@@ -143,8 +143,9 @@ itself still reports as present. A name beginning with `-` is read as the next
 flag by every argument parser that has to take it, so `--profile -x` selects no
 profile at all.
 
-An unusable name is refused before the profile path is built: the CLI exits `1`
-with a typed refusal quoting the name and the rule it broke, and
+An unusable name is refused before the profile path is built.
+The CLI exits `1` with a typed refusal naming the violated rule.
+The diagnostic omits the rejected name.
 `stellar-agent-mcp` exits `2` before serving anything.
 
 A profile file with such a name (possible on Unix, where both classes are legal
@@ -213,6 +214,13 @@ After merging, the loader resolves derived fields and validates:
   profile. A provider key in the URL path or query passes this rule and stays
   in the file; a `credential` in the role's provider record keeps it in the
   keyring (see [Provider credentials](#provider-credentials)).
+
+  RPC, secondary, and oracle requests connect directly and ignore
+  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. Friendbot, SEP-10,
+  SEP-45, anchor, and `stellar.toml` requests honor these variables. SOCKS
+  proxies are not supported. The `stellar.toml` fetch still resolves the home
+  domain locally before sending the request through the proxy.
+
 - Provider records must match their role's URL and satisfy the chain's
   independence rules in [Provider attestations](#provider-attestations) and
   the credential rules in [Provider credentials](#provider-credentials).
@@ -282,6 +290,8 @@ The protected identity beside the seed names its profile and chain. On mainnet
 it also names its established owner and carries that owner's signature over
 the binding and seed coordinate. Mainnet signing requires this owner binding;
 message signing on every chain refuses a binding to another profile or chain.
+Binding or rebinding an enrolled mainnet signer requires the owner's seed to sign its identity binding.
+The owner key must differ from the signer key.
 
 ### Thresholds and fees
 
@@ -468,23 +478,21 @@ A mainnet profile requires `providers.oracle`, a host distinct from `rpc_url`,
 and a `[providers.primary]` record. Endpoint validation and URL redaction apply.
 `providers.oracle` can name a keyring credential for the endpoint.
 
-On mainnet the oracle also witnesses reconciliation, once it reports the
-mainnet passphrase. A submission the primary endpoint reports failed, refused,
-or unknown is checked against the oracle's answers: its transaction status, and
-for an unknown transaction its retention window, ledger close time and account
-sequence. The oracle's success is recorded as a report, and its failure or
-absence keeps the spending-window reservation. Mainnet reconciliation runs
-only after the enablement verifies, with the primary and oracle the signed
-policy binds. A profile whose `rpc_url` or `oracle_provider_url` was removed
+Mainnet outcome recovery for authenticated classic attempts uses checked evidence from the primary RPC and settlement oracle through the committed recovery driver.
+The legacy reservation reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
+For an unmanaged record, transaction status queries only the primary; its answer does not settle the reservation.
+Testnet reservation reconciliation reads the primary alone. Mainnet reconciliation and recovery run
+only after the enablement verifies the profile's primary and oracle hosts against the signed policy.
+A profile whose `rpc_url` or `oracle_provider_url` was removed
 or moved to another host runs no reconciliation. `tx status`, `tx receipt
 clear` and the value verbs refuse with `profile.mainnet_enablement_invalid`,
 or with `profile.mainnet_oracle_required` for a value verb whose oracle was
 removed, and the reservation stays until the URL is restored. A mainnet profile whose
 signed policy has no `[mainnet]` table runs no reconciliation either; `tx
-status` answers from the stored state and the primary's lookup. Accounting
-expiry runs before any endpoint or oracle lookup of a reconciliation, so a
-time-bounded reservation ends at the first reconciliation after its
-accounting horizon. An untimed one stays until the operator clears it with
+status` answers from the stored state and the primary's lookup.
+For each reservation the legacy pass examines, accounting expiry runs before any primary lookup.
+A time-bounded reservation ends when examined after its accounting horizon.
+An untimed one stays until the operator clears it with
 `stellar-agent tx receipt clear`.
 
 ### Provider attestations
@@ -653,7 +661,7 @@ Ownerless profiles keep their engine behavior; unreadable owner state refuses.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `engine` | string | yes (in v2) | none | `"noop"` or `"v1"`. `noop`: testnet allow-all; mainnet read-only allowed; mainnet destructive operations refused with `policy.engine_required`; `smart-account multicall` refused on testnet with `policy.engine_required`, since mainnet refuses it earlier with `network.mainnet_write_forbidden`. `v1`: signature-verified typed-criteria engine, first-match default-deny. Newly minted profiles default to `v1`; a profile migrated from v1 is set to `noop` explicitly. |
+| `engine` | string | yes (in v2) | none | `"noop"` or `"v1"`. `noop`: testnet allow-all; mainnet non-destructive tools allowed; mainnet destructive operations refused with `policy.engine_required`; `smart-account multicall` refused on testnet with `policy.engine_required`, since mainnet refuses it earlier with `network.mainnet_write_forbidden`. `v1`: signature-verified typed-criteria engine, first-match default-deny. Newly minted profiles default to `v1`; a profile migrated from v1 is set to `noop` explicitly. |
 
 ### `[remote_approval]` block
 

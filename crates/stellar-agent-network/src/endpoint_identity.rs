@@ -281,11 +281,8 @@ impl SigningLedgerObservation {
 /// [`MainnetOracle::verify`] is the only public constructor, and the
 /// crate's single-request form of it is the only other one. Both ask the
 /// endpoint `getNetwork` through the client and return a value only when the
-/// answer names mainnet and passes [`check_protocol_version`]. The settlement steps
-/// that release or confirm a mainnet submission on the oracle's word take
-/// this type rather than a bare client, so an oracle endpoint that serves
-/// another network, or whose identity could not be read, is never asked for
-/// that evidence.
+/// answer names mainnet and passes [`check_protocol_version`]. Submission failure confirmation and receipt-clear prechecks use this type to require a verified mainnet oracle before reading transaction evidence.
+/// Outcome recovery verifies both endpoint identities before collecting evidence for a committed recovery decision.
 ///
 /// ```compile_fail,E0451
 /// use stellar_agent_network::{MainnetOracle, StellarRpcClient};

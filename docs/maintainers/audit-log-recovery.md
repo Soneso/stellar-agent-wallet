@@ -324,7 +324,7 @@ Approval consent and resuming a halted profile require the row to commit first, 
 A halt marker takes effect before its audit row is queued, so an uncommitted `profile_halted` row can record a halt that is in effect; `stellar-agent profile show <name>` reports the halt state from the marker.
 Until the acknowledgement, `approve --id` refuses, and so does `profile resume` on a halted profile.
 An absent keyring state reads as zero for an outbox without a commitment.
-Raw deletion or restore of keyring entries outside the wallet rests on the platform keyring, as described in SECURITY.md.
+Raw deletion or restoration of keyring entries rests on the [platform keyring's access controls](#1-tip-anchor-mismatch).
 The commitment does not authenticate who queued a row.
 
 `audit verify --profile` checks the commitment under the outbox lock when the path is the profile's log.

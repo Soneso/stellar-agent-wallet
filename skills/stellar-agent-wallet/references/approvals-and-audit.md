@@ -26,9 +26,9 @@ For MCP pay, create-account, trustline, and claim, simulation records pending
 approval when either tool in the pair requires it. The response returns an
 `approval_nonce`. The wallet owner runs
 `stellar-agent approve --id <nonce> --profile <name>` out-of-band in a trusted
-context, reads a wallet-controlled summary, and consents. The command records an
-HMAC attestation bound to the profile name, CAIP-2 chain id, exact envelope, nonce, and
-local user, and returns `approval_attestation`. The agent presents that blob to
+context, reads a wallet-controlled summary, and consents. The command records an HMAC attestation and returns `approval_attestation`.
+It binds the profile, chain, nonce, subject digest, local user, approval kind, creation time, expiry, and approver.
+Mainnet attestations also bind the passkey presence receipt. The agent presents that blob to
 the matching `*_commit` tool, which constant-time-verifies it before executing.
 MPP prepare records a request when policy requires approval for prepare or
 `stellar_mpp_charge_commit`, and its preview returns the nonce as
@@ -103,7 +103,7 @@ Without a display, mainnet consent refuses unless `--open-by-operator` prints th
 `--yes`, `--no-open` on the local inbox, and remote mainnet approval then refuse.
 With a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
-Ledger signing also requires this passkey ceremony.
+Ledger signing requires this passkey ceremony when the CLI policy requires approval.
 
 A localhost ceremony binds `127.0.0.1` and `[::1]` on one port before it
 creates any token, serves the same session on both, and closes both together.
@@ -163,7 +163,7 @@ The policy boundary used when no full engine is configured. Behavior is fixed:
 |---|---|---|
 | testnet | any except `smart-account multicall` | Allow |
 | testnet | `smart-account multicall` | refused with `policy.engine_required` |
-| mainnet | read-only | Allow |
+| mainnet | non-destructive (`destructive_hint = false`) | Allow |
 | mainnet | destructive | refused with `policy.engine_required` |
 
 A destructive tool on a mainnet profile cannot pass the Noop engine.
@@ -1063,11 +1063,10 @@ further value-action outcome row.
 Read-only tools and the simulate steps of two-phase verbs never reach
 this pre-flight. `smart-account rules verify-pins`, `smart-account signers list`,
 and `smart-account signers refresh` record audit rows, so they reach it without loading a signer.
-The zero-config synthesized profile `pay`/`claim`/
-`accounts create` fall back to when no profile was NAMED and no `default.toml`
-exists stays fail-open for this specific check, matching its documented
-no-profile-required posture; a profile named through `--profile` or
-`STELLAR_AGENT_PROFILE` whose file does not exist is refused outright. The
+With no named profile or `default.toml`, `pay`, `claim`, and `accounts create` use a synthesized testnet profile.
+It attempts keyed audit acquisition and tolerates an unavailable key or writer.
+A changed audit binding still refuses with `audit.log_binding_changed`.
+A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused outright. The
 four sign-only tools (`stellar_sep43_sign_transaction`,
 `stellar_sep43_sign_auth_entry`, `stellar_sep43_sign_message`, and
 `stellar_sep53_sign_message`) run the same pre-flight. Each records an
@@ -1261,9 +1260,9 @@ either.
    needing operator consent records a pending approval and returns its nonce
    instead of executing.
 2. The wallet owner runs `approve --id <nonce> --profile <name>` in a trusted context, reads the
-   wallet-controlled summary, and consents. The command writes an HMAC
-   attestation (or a toolset grant) bound to the profile name, chain id, nonce,
-   envelope digest, and local user.
+   wallet-controlled summary, and consents. The command records an attestation or a toolset grant.
+   Pending-approval attestations bind profile, chain, nonce, subject digest, local user, approval kind, creation time, expiry, and approver.
+   Mainnet attestations also bind the passkey presence receipt.
 3. The agent surface verifies the attestation and executes. The commit writes its transaction audit events to
    the hash-chained audit log.
 4. The operator periodically runs `audit verify` with `--profile` to confirm the

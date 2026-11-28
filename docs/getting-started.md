@@ -513,10 +513,10 @@ The `[policy] engine` value is `noop` or `v1`. Both engines require
 `profile rotate-audit-key` before any signing verb proceeds. That
 requirement is independent of the policy engine.
 
-- `noop`: the Noop engine: testnet allow-all; on mainnet it allows read-only
-  commands and refuses destructive ones with `policy.engine_required`.
-  `smart-account multicall` requires `v1` and refuses a Noop profile with
-  `policy.engine_required`.
+- `noop`: the Noop engine allows testnet tools and non-destructive mainnet tools.
+  Destructive mainnet tools refuse with `policy.engine_required`.
+  `smart-account multicall` requires `v1` on testnet, refusing Noop with `policy.engine_required`.
+  On mainnet, multicall refuses earlier with `network.mainnet_write_forbidden`.
 - `v1`: the V1 engine: a signature-verified, typed-criteria, first-match
   default-deny engine. Beyond the audit key, the V1 engine requires the owner
   public key enrolled (`profile enroll-owner-key`), the attestation keyring key
@@ -898,6 +898,11 @@ Mainnet writes move real funds. The wallet is alpha software and comes without
 warranty under the Apache-2.0 license. Use mainnet at your own risk. Test each
 flow on testnet first, and start with small amounts and tight policy limits.
 
+Guard against address poisoning: an attacker can send a small payment from a
+look-alike address so it appears in your account history. Select the destination
+from a trusted record. Never copy destinations from recent account history.
+Compare the whole address with the trusted record before sending.
+
 With the feature on, only a typed authorization issued for the action can
 satisfy the mainnet-write guard, and the binary attests its feature state. With
 the feature off, no code path in the binary can satisfy the guard.
@@ -913,7 +918,7 @@ set pinned and verified by the release.
 | Classic failure classification | Reports the boundary that refused the action. | No admission follows from an error code. | A policy decision alone does not authorize signing. | Structural and context refusals use `network.mainnet_write_forbidden`. CLI engine construction preserves enablement errors and wraps other failures as `policy.engine_unavailable` or `trustline.policy_engine_unavailable`. Resolver setup gaps use `network.mainnet_authorization_refused`. Policy evaluation denials retain `policy.deny.*`. CLI resolver denials under approval retain `policy.deny.*`; under policy authority, they use `network.mainnet_authorization_refused` and log the refused precondition. |
 | `mainnet-write` on, x402 | Releases an authorized payment payload through the supported flow. | `stellar_x402_create_payment`; `stellar_x402_authenticated_payment`, including its bound SEP-10 identity operation. | Generic SEP-10 signing, generic message signing, and unrelated Soroban operations. | Requires installation binding, signed policy, policy or approval authority, required witness, authorized signing, and authorized payload release. Authenticated payments also bind the identity operation. |
 | `mainnet-write` on, excluded operation | Refuses the operation on mainnet. | None. | Smart-account deployment and writes; rules, signers, policies, execute, multicall, migration-submit, and timelock writes; DeFi; pool submission; MPP; public SEP-43 signing; generic SEP-45/53 signing; fee bumps; idempotent mainnet submission. | Ceremony, policy, and approval do not admit these operations. MPP uses `mpp.network_forbidden`. Wallet and library interfaces retain their documented refusal codes. |
-| Either build, read or local operation | Applies the operation's profile, policy, audit, and protocol requirements. | No transaction-write admission follows from a read or local operation. | Read-only classification does not override a protocol refusal. | Mainnet selection and key-scope checks apply. Noop allows mainnet reads and refuses destructive actions with `policy.engine_required`. |
+| Either build, read or local operation | Applies the operation's profile, policy, audit, and protocol requirements. | No transaction-write admission follows from a read or local operation. | Read-only classification does not override a protocol refusal. | Mainnet selection and key-scope checks apply. Noop allows non-destructive mainnet tools and refuses destructive actions with `policy.engine_required`. |
 
 On an admitted mainnet MCP server, a classic commit signs without an approval
 when the rules of both the commit and its preparation allow the action, and
@@ -959,7 +964,8 @@ Headless consent, `--yes`, `--no-open` on the local inbox, and remote mainnet ap
 Without a display, mainnet consent needs `--open-by-operator`, which prints the localhost URL for the operator to open.
 With a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
-Ledger signing also requires this passkey ceremony and the enrolled signer identity.
+Ledger signing requires the enrolled signer identity.
+It also requires this passkey ceremony when the CLI policy requires approval.
 
 See [Mainnet write behavior](cli-reference/index.md#mainnet-write-behavior),
 [Mainnet policy body](profiles.md#mainnet-policy-body), and

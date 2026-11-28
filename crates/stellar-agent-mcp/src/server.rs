@@ -1802,16 +1802,12 @@ impl WalletServer {
             .map_or(&self.profile, |context| context.profile())
     }
 
-    /// The oracle reconciliation consults about a negative answer of the
-    /// primary endpoint for a mainnet reservation, built as this server's
-    /// network context builds its clients. The reservation stands whatever the
-    /// oracle answers negatively.
+    /// Builds the settlement oracle through this server's network context for checked mainnet outcome recovery alongside the primary RPC.
     ///
     /// `None` for a profile on another chain, whose reconciliation never
     /// reads an oracle, and for a mainnet profile that names none. A client
-    /// that cannot be built is logged and also yields `None`: reconciliation
-    /// then keeps every reservation the primary reports as failed or
-    /// unknown, as it does when the oracle cannot be reached.
+    /// that cannot be built is logged and also yields `None`.
+    /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
     pub(crate) fn settlement_oracle(&self) -> Option<stellar_agent_network::StellarRpcClient> {
         stellar_agent_network::submission_flow::settlement_oracle(
             &self.window_store,

@@ -1258,7 +1258,8 @@ Declining the prompt exits `1` with `error.code` `credentials.delete_canceled`; 
 The command renders the pending request alongside the serving profile context.
 The recorded process uid must match the approving local user.
 Consent records an HMAC attestation, or persists a toolset grant and consumes its pending request.
-The versioned HMAC binds the profile name, CAIP-2 chain id, approval nonce, digest, and process uid.
+Pending-approval attestations bind the profile, chain, nonce, subject digest, process uid, approval kind, creation time, expiry, and approver.
+Mainnet attestations also bind the passkey presence receipt.
 The agent verifies it before executing.
 Mainnet consent requires a verified passkey assertion from an approval credential in the owner-signed policy.
 The operator approves on the local passkey page or at the signed approval origin.
@@ -2075,7 +2076,9 @@ either.
 `approve` and `audit verify` are the operator's two touch points in the guardrail loop:
 
 1. The agent surface evaluates an action against the policy engine. An action that needs operator consent records a pending approval and returns its nonce instead of executing.
-2. The wallet owner runs `approve --id <NONCE> --profile <name>` in a trusted context, reads the wallet-controlled summary, and consents. The command writes an HMAC attestation (or a toolset grant) bound to the profile name, chain id, approval nonce, envelope digest, and local user.
+2. The wallet owner runs `approve --id <NONCE> --profile <name>` in a trusted context, reads the wallet-controlled summary, and consents. The command records an attestation or a toolset grant.
+   Pending-approval attestations bind profile, chain, nonce, subject digest, local user, approval kind, creation time, expiry, and approver.
+   Mainnet attestations also bind the passkey presence receipt.
 3. The agent surface verifies the attestation and executes. The commit writes its transaction audit events to the hash-chained audit log.
 4. The operator periodically runs `audit verify` to confirm the log has not been tampered with, supplying `--profile` to check the chain-root HMAC sidecars and the tip anchor as well as the hash chain.
 
