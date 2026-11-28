@@ -509,12 +509,12 @@ placement against the provider's documentation.
 |---|---|---|
 | `network.friendbot_account_already_funded` | Friendbot answers HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case. The account holds the starting balance or exists from an earlier creation attempt. `stellar-agent friendbot`, `accounts create --fund-with-friendbot`, and `stellar_friendbot` report it; the message names the account. | Check the account balance before continuing. Use that account, or fund a new one if you need a fresh account. |
 
-## Claim codes
+## Claimable-balance codes
 
 | Code | Meaning | Agent action |
 |---|---|---|
 | `claim.invalid_balance_id` | The balance id is not the 72-hex V0 form, the bare 64-hex hash, or a `B...` strkey. | Correct the id; it is checked before any request. |
-| `claim.balance_not_found` | The ledger holds no claimable balance for this id: it was already claimed, or the id is wrong. CLI `claim`, `--build-only` included, and MCP `stellar_claim` report it before signing. | Do not retry with the same id. Confirm the id with whoever created the balance. |
+| `claim.balance_not_found` | No claimable balance exists for this id; it may be claimed or the id may be incorrect. | Verify the balance id and network. Do not retry an already claimed balance. |
 | `claim.not_claimant` | The source account is not a claimant on the balance. | Use a claimant account as the source. |
 | `claim.predicate_not_satisfied` | The claimant's predicate does not hold now; the message names the claimability window. | Retry inside the window. |
 
