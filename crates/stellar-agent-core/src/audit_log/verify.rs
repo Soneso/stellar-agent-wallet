@@ -2123,12 +2123,12 @@ pub enum PartialRotationState {
         expected_log_path: std::path::PathBuf,
     },
 
-    /// A temporary file (`.tmp` suffix) was found in the audit-log directory.
+    /// A temporary entry belongs to this audit log's lineage.
     ///
     /// Possible cause: an atomic-write pattern using a `.tmp` file was
-    /// interrupted before the final rename.  Any `.tmp` file in the audit
-    /// directory is unexpected in steady state and indicates a partial
-    /// operation left behind on crash.
+    /// interrupted before the final rename. The exact names checked are the
+    /// active log, its rotated archives, their root HMAC sidecars, and the
+    /// active log's pruning marker, each with `.tmp` appended.
     ///
     /// Recovery: see the audit-log recovery runbook, mid-rename section.
     ///
@@ -2328,19 +2328,12 @@ pub enum VerifyError {
     ///
     /// # Producers
     ///
-    /// This variant is produced by two distinct code paths:
-    ///
-    /// 1. [`crate::audit_log::writer::AuditWriter::open`] — detects the state
-    ///    at writer-open time via `detect_partial_rotation` and returns
-    ///    [`crate::audit_log::writer::WriterError::IntegrityViolation`] wrapping
-    ///    this variant.
-    ///
-    /// 2. [`verify_log`] — detects the same state when verifying an audit log
-    ///    from a writer interrupted mid-rotation.
-    ///
-    /// Callers that match on `VerifyError::PartialRotation` receive the same
-    /// typed state regardless of which path produced it; the `recovery_hint`
-    /// field always points to the same runbook section.
+    /// Every [`crate::audit_log::writer::AuditWriter`] open constructor detects
+    /// this state through the common `detect_partial_rotation` check. They
+    /// return [`crate::audit_log::writer::WriterError::IntegrityViolation`]
+    /// wrapping this variant. Temporary entries are scoped to the opened
+    /// log's lineage as described by [`PartialRotationState::MidRename`].
+    /// The `recovery_hint` field points to the corresponding runbook section.
     #[error(
         "audit.partial_rotation: {state}; \
          recovery runbook: docs/maintainers/audit-log-recovery.md"

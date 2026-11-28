@@ -12473,17 +12473,28 @@ pub(crate) mod tests {
         #[serial_test::serial(keyring, mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_prepare_and_commit_preserve_the_deadline() {
-            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let held = Arc::new(std::sync::atomic::AtomicU64::new(now));
             let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+            let wall = Arc::clone(&held);
+            let _wall_clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(
+                    move || Ok(wall.load(Ordering::SeqCst)),
+                ),
+            ));
+            let set_now = |ms: u64| {
+                held.store(ms, Ordering::SeqCst);
+                clock.set(ms);
+            };
             for tool in Tool::ALL {
-                clock.set(now);
+                set_now(now);
                 let run = ClassicRun::new(tool).await.envelope_route();
                 let approved = run.args["envelope_xdr"].as_str().unwrap();
                 assert_eq!(
                     presented_classic_deadline(approved).unwrap(),
                     now / 1000 + 120
                 );
-                clock.set(now + 10_000);
+                set_now(now + 10_000);
                 let result = run.commit().await;
                 assert_eq!(result["ok"], true, "{tool:?}: {result}");
                 let sent = run.control.sent();
@@ -12550,12 +12561,12 @@ pub(crate) mod tests {
         #[serial_test::serial(keyring, mainnet_clock)]
         #[serial_test::serial]
         async fn commit_refuses_an_untimed_envelope() {
-            let now = || stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now());
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+            let _wall_clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
+            ));
             for tool in Tool::ALL {
-                // Each run's approvals are created on the system clock, so
-                // the mainnet clock leads it from the run's start.
-                clock.set(now());
                 let run = ClassicRun::new(tool).await;
                 let args = run.crafted_bound(|tx| tx.cond = stellar_xdr::Preconditions::None);
                 let result = run.commit_with(args).await;
@@ -12669,6 +12680,9 @@ pub(crate) mod tests {
                     .parse()
                     .unwrap();
                 let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+                let _wall_clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                    stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
+                ));
                 // Each process legacy-attests, so it runs unenforced for every kind.
                 let _unenforced =
                     stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(
@@ -12856,7 +12870,7 @@ pub(crate) mod tests {
                 save_process_keyring(&root.join("keys.json"), f.key_changes.as_ref().unwrap());
                 drop(f.server);
                 stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("operator");
-                let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
+                let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
                 let run_child = |mode: &str| {
                     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
                     cmd.arg("--exact")
