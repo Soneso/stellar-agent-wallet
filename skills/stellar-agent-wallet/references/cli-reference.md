@@ -240,13 +240,21 @@ All four full-mode verbs include numeric `total_fee_stroops`, equal to unsigned
 envelope they return. Mainnet action checks use the
 effective signed/profile fee cap and thresholds; the resolver reevaluates them.
 
-On mainnet, a rule with `balance_floor` makes `pay`, `claim`, `trustline`, and
-`accounts create` check endpoint readiness and read the operating account
+On testnet and mainnet, a matched `balance_floor` makes `pay`, `claim`, `trustline`, and
+sponsored `accounts create` check endpoint readiness and read the operating account
 before policy evaluation. `accounts create` reads the sponsoring account.
+Testnet `pay` and `claim` check floors in full and build-only mode under
+`stellar_pay` and `stellar_claim`. Sign-only and submit-only check decoded
+envelopes under `stellar_pay_commit` and `stellar_claim_commit`.
+The additional trustline floor read includes the requested trustline.
+Typed classic floor denials retain their code and use
+`<verb> operation denied by operator policy` as the CLI message.
+At the mainnet signature stage, the message also says:
+`The signature was withheld and nothing was sent.`
 
 ### Submit-layer network binding
 
-The submit layer does not take the declared network on trust. Before sending, it asks the endpoint which network it serves and which protocol it runs, on the client that sends. That answer is authoritative. `pay`, `claim`, sponsored `accounts create`, `trustline`, and `pool init` ask the same question earlier, on that same client, before the first read whose answer they sign or gate on. That read is the fee, the sequence, the claim entry, a policy view, or the reservation reconcile. Ordinary submission refuses a mainnet endpoint with `network.mainnet_write_forbidden`. Authorized submission verifies its bound context. One reporting a different network than declared is refused with `network.endpoint_network_mismatch`. One whose identity cannot be established is refused with `network.endpoint_identity_unavailable`, and a submit-layer read that does not answer within the 30-second pre-send budget with `network.pre_send_timeout`; nothing is sent. One that answers the identity request with HTTP 401 or 403 is refused with `network.rpc_credential_refused`. The check is retried with bounded backoff inside the pre-send budget and never falls back to the declaration. An answer that does not parse, and a 401 or 403 answer, is not retried. After the identity check the same verbs except `pool init` check that the endpoint reports a healthy status and that its latest ledger closed within 60 seconds of the host clock, and refuse with `network.endpoint_not_ready` otherwise. The check runs before the first account read. Mainnet `pay` and `claim` repeat it with a fresh deadline after reservation reconciliation, policy reload, and operation start. The source account read shares that fresh deadline. The mainnet summary of a canonical record renders the stored intent and has no ledger line. The summary of an envelope record names the ledger of the last check before the build.
+The submit layer does not take the declared network on trust. Before sending, it asks the endpoint which network it serves and which protocol it runs, on the client that sends. That answer is authoritative. `pay`, `claim`, sponsored `accounts create`, `trustline`, and `pool init` ask the same question earlier, on that same client, before the first read whose answer they sign or gate on. That read is the fee, the sequence, the claim entry, a policy view, or the reservation reconcile. Ordinary submission refuses a mainnet endpoint with `network.mainnet_write_forbidden`. Authorized submission verifies its bound context. One reporting a different network than declared is refused with `network.endpoint_network_mismatch`. One whose identity cannot be established is refused with `network.endpoint_identity_unavailable`, and a submit-layer read that does not answer within the 30-second pre-send budget with `network.pre_send_timeout`; nothing is sent. One that answers the identity request with HTTP 401 or 403 is refused with `network.rpc_credential_refused`. The check is retried with bounded backoff inside the pre-send budget and never falls back to the declaration. An answer that does not parse, and a 401 or 403 answer, is not retried. After the identity check the same verbs except `pool init` check that the endpoint reports a healthy status and that its latest ledger closed within 60 seconds of the host clock, and refuse with `network.endpoint_not_ready` otherwise. The check runs before the first account read. Mainnet `pay` and `claim` repeat it with a fresh deadline after reservation reconciliation, policy reload, and operation start. The source account read shares that fresh deadline. On testnet and mainnet, a matched floor on these four verbs adds a readiness check and observed source read under a separate readiness deadline. The mainnet summary of a canonical record renders the stored intent and has no ledger line. The summary of an envelope record names the ledger of the last check before the build.
 
 An endpoint refusal precedes every refusal that follows a read: a missing account or claim entry, a policy denial, the audit pre-flight, and the amount, asset, and fee checks. `pool init` runs its audit pre-flight before the check. The full payment pipeline validates the asset and amount before endpoint identity and reservation reconciliation. Fee validation follows reconciliation. A `claim` or `trustline` refused at the early check carries no preview. Each check gets a budget of its own: the 30-second pre-send budget on `pay`, `claim`, `accounts create`, and `trustline`, and `--timeout-seconds` on `pool init`. `--build-only` checks before its reads. `--sign-only` checks before the account reads of an envelope it decodes and signs an envelope it cannot decode without any request.
 
@@ -295,8 +303,10 @@ unset SPONSOR_SK
 Sponsored creation checks its selected fee against
 `classic_max_fee_per_op_stroops` before the witness. The default is the command's
 100 stroops; an explicit or automatic fee keeps its own source in a cap refusal.
-One sponsor observation on the primary feeds policy, the witness, and the
-envelope sequence. The submission separately reads the sponsor's signer set to
+One sponsor observation on the primary feeds the witness and envelope
+sequence. Policy uses it unless a matched balance floor requires another
+observed sponsor read with retained reservations.
+The submission separately reads the sponsor's signer set to
 verify the signature binding. The starting balance determines whether the
 witness is required, with a native floor of 1000 XLM.
 

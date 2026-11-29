@@ -72,13 +72,15 @@ pub(crate) fn before_render_for_test(hook: impl FnOnce() + 'static) {
 /// printed without capturing stdout.
 #[cfg(test)]
 pub(crate) fn take_rendered_for_test() -> Vec<serde_json::Value> {
-    RENDERED.with(|rendered| {
-        rendered
-            .borrow_mut()
-            .drain(..)
-            .filter_map(|json| serde_json::from_str(&json).ok())
-            .collect()
-    })
+    take_rendered_raw_for_test()
+        .into_iter()
+        .filter_map(|json| serde_json::from_str(&json).ok())
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn take_rendered_raw_for_test() -> Vec<String> {
+    RENDERED.with(|rendered| rendered.borrow_mut().drain(..).collect())
 }
 
 /// Reports an output failure on stderr and ends the process with exit code

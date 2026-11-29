@@ -650,6 +650,21 @@ pub(crate) fn last_rendered() -> Value {
         .expect("the command printed an envelope")
 }
 
+#[cfg(feature = "mainnet-write")]
+pub(crate) fn last_rendered_raw() -> String {
+    crate::common::render::take_rendered_raw_for_test()
+        .pop()
+        .expect("the command printed an envelope")
+}
+
+#[cfg(feature = "mainnet-write")]
+pub(crate) fn normalize_request_id(text: &str) -> String {
+    let value: Value = serde_json::from_str(text.trim_end()).unwrap();
+    let id = value["request_id"].as_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+    text.replace(id, "REQUEST_ID")
+}
+
 /// Account entry XDR with the fields a witness compares set explicitly.
 pub(crate) fn account_xdr(account: &str, seq: i64, flags: u32, home_domain: &str) -> String {
     use stellar_xdr::{

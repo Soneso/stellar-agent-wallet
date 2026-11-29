@@ -71,10 +71,20 @@ On mainnet, an accounting error keeps `policy.accounting_invalid` or
 Policy denials retain `policy.deny.*`. A balance floor denial returns
 `account.unread`, `account.stale`, or `account.floor_refused`.
 
-On mainnet, a rule with `balance_floor` makes `pay`, `claim`, `trustline`, and
+On testnet and mainnet, a matched `balance_floor` makes `pay`, `claim`, `trustline`, and
 sponsored `accounts create` check endpoint readiness and read the operating
 account before policy evaluation. `accounts create` reads the sponsoring
-account. A failed floor read returns that read's own error code.
+account. A failed floor read before the gate returns that read's own error code.
+The mainnet authorization resolver maps a failed readiness or account read to
+`network.mainnet_authorization_refused`.
+Testnet `pay` and `claim` check floors in full and build-only mode under
+`stellar_pay` and `stellar_claim`. Sign-only and submit-only check decoded
+envelopes under `stellar_pay_commit` and `stellar_claim_commit`.
+The additional trustline floor read includes the requested trustline.
+Typed classic floor denials retain their code and use
+`<verb> operation denied by operator policy` as the CLI message.
+At the mainnet signature stage, the message also says:
+`The signature was withheld and nothing was sent.`
 
 Fee refusals include `fees.percentile_exceeds_cap`,
 `validation.fee_total_overflow`, and `validation.mainnet_fee_cap_required`.
@@ -183,8 +193,10 @@ The sponsor's public key must match the signer. A mismatch fails before submissi
 Sponsored creation checks its selected fee against
 `classic_max_fee_per_op_stroops` before the witness. The default is the command's
 100 stroops; an explicit or automatic fee keeps its own source in a cap refusal.
-One sponsor observation on the primary feeds policy, the witness, and the
-envelope sequence. The submission separately reads the sponsor's signer set to
+One sponsor observation on the primary feeds the witness and envelope
+sequence. Policy uses it unless a matched balance floor requires another
+observed sponsor read with retained reservations.
+The submission separately reads the sponsor's signer set to
 verify the signature binding. The starting balance determines whether the
 witness is required, with a native floor of 1000 XLM.
 

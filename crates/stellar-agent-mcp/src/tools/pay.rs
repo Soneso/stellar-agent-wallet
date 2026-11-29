@@ -1365,7 +1365,8 @@ impl WalletServer {
         };
 
         // ── Dispatch gate (with policy views) ─────────────────────────────────
-        // The source AccountView feeds the `minimum_reserve` criterion; the
+        // Policy uses the source AccountView unless a matched floor supplies
+        // another observed source read with retained reservations. The
         // destination's on-chain `home_domain` feeds `home_domain_resolved`. A
         // not-yet-created destination has no home_domain, so `identity_view`
         // is `None`. Any other read error refuses with its own code before the
@@ -2214,11 +2215,7 @@ impl WalletServer {
             Err(result) => return Ok(result),
         };
         let floor = match self
-            .classic_floor_source(
-                &client,
-                &args.source,
-                &["stellar_pay_commit", "stellar_pay"],
-            )
+            .classic_commit_floor_source(&client, &args.source, "stellar_pay_commit", "stellar_pay")
             .await
         {
             Ok(floor) => floor,
@@ -2398,8 +2395,9 @@ impl WalletServer {
         };
 
         // `account_view`/`source_sequence`/`client` were fetched above (ahead of
-        // the policy gate) and are reused here for the envelope rebuild — no
-        // second source-account fetch. Pass `source_sequence` (current on-chain
+        // the policy gate) and are reused here for the envelope rebuild.
+        // A matched floor has its own observed source read for policy.
+        // Pass `source_sequence` (current on-chain
         // value) directly: `stellar_baselib::TransactionBuilder::build`
         // auto-increments via `Account::increment_sequence_number`; an explicit
         // +1 produces CURRENT+2 → TxBadSeq.

@@ -24,10 +24,11 @@
 //! 2. Endpoint identity check on the simulate client
 //!    (`probe_endpoint_network`), then the live issuer account fetch on it via
 //!    `fetch_account` → `AccountFlagsView` (for the clawback gate).
-//! 3. Source account fetch via `fetch_account` (for the policy gate's
-//!    `account_view`; sequence number consumed at envelope-build time).
+//! 3. Source account fetch via `fetch_account` for the envelope sequence.
+//!    Policy reuses it unless a matched floor supplies another observed read.
 //! 4. Select and cap the fee, then call `dispatch_gate_with_views` for chain_id,
-//!    rate limits and `minimum_reserve` against the step-3 `account_view`.
+//!    rate limits and reserve criteria against the selected source view.
+//!    A floor read includes retained reservations and the requested trustline.
 //!    `identity_view` stays `None`, so identity-class criteria fail closed.
 //! 5. `clawback_gate(flags, opt_in_present)` where `opt_in_present` is
 //!    derived from the wallet-controlled approval store ONLY — NOT an
@@ -1461,8 +1462,9 @@ impl WalletServer {
             ));
         }
 
-        // ── Re-fetch source + issuer accounts (feed the policy gate's views;
-        // sequence number also consumed by the rebuild below) ────────────────
+        // Read the source for the rebuild sequence and policy's fallback view.
+        // Read issuer flags after the rebuild; policy leaves identity absent.
+        // A matched floor supplies another observed source read for policy.
         let client = match self.write_primary_client() {
             Ok(c) => c,
             Err(err) => return crate::tools::common::rpc_client_failure(&err),
@@ -1533,11 +1535,12 @@ impl WalletServer {
         // `home_domain`, which must not feed allowlist matching; identity-class
         // criteria configured on this verb fail closed.
         let floor = match self
-            .classic_floor_source_requesting(
+            .classic_commit_floor_source_requesting(
                 &client,
                 &source_account_view.account_id,
                 &requested,
-                &["stellar_trustline_commit", "stellar_trustline"],
+                "stellar_trustline_commit",
+                "stellar_trustline",
             )
             .await
         {

@@ -163,9 +163,10 @@ use stellar_agent_network::{
 };
 
 use crate::commands::policy_engine::{
-    build_v1_policy_engine, effective_classic_fee_cap, envelope_total_fee, evaluate_mainnet_policy,
-    evaluate_opaque_signing_policy, evaluate_value_moving_policy, load_mainnet_policy_engine,
-    mainnet_floor_source, pay_policy_args, reload_mainnet_policy_engine, with_total_fee,
+    classic_floor_source, effective_classic_fee_cap, envelope_total_fee, evaluate_mainnet_policy,
+    evaluate_opaque_signing_policy, evaluate_value_moving_policy, floor_error_envelope,
+    load_mainnet_policy_engine, load_policy_engine, mainnet_floor_source, pay_policy_args,
+    reload_mainnet_policy_engine, with_total_fee,
 };
 use crate::common::business_entry::{
     Bound, ClassicStart, Staging, bind_signing, classic_start, entry_business_id,
@@ -301,9 +302,9 @@ struct BuiltPaymentEnvelope {
     asset_raw: String,
     /// The destination G-strkey exactly as supplied on the CLI.
     destination: String,
-    /// The source account's fetched state — reused (not re-fetched) to feed
-    /// the policy gate's `account_view`, mirroring the `stellar_pay` MCP
-    /// twin's `AccountViewAdapter` wiring exactly.
+    /// The source account state used by the builder and witness.
+    /// Policy reuses it unless a matched balance floor supplies a separate
+    /// observed source read with retained reservations.
     source_account_view: stellar_agent_network::AccountView,
     /// The destination account's fetched state, if the destination exists on
     /// chain — feeds the policy gate's `identity_view`. `None` when the
@@ -600,7 +601,7 @@ where
     }
 
     // Every gated stage reads the owner key from the keyring through
-    // `build_v1_policy_engine` when the resolved profile is V1, including
+    // `load_policy_engine` when the resolved profile is V1, including
     // `--sign-only` and `--submit-only`, which gate the decoded envelope before
     // signing or broadcasting. All four stages therefore receive the loaded
     // profile and the keyring initialiser.
@@ -630,7 +631,7 @@ where
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
     // ── Conditionally initialise the platform keyring ─────────────────────────
-    // Must happen before any network build: `build_v1_policy_engine` (invoked
+    // Must happen before any network build: `load_policy_engine` (invoked
     // from `evaluate_pay_policy` below) reads the owner PUBLIC key from the
     // OS keyring only when `profile.policy.engine == V1`, so the platform
     // keyring store is registered here — and only then — ahead of that read.
@@ -651,11 +652,13 @@ where
     }
 
     let built = match checked_client_and_build_inputs(context, args).await {
-        Ok((client, inputs)) => build_unsigned_envelope(&client, context, args, inputs, None).await,
+        Ok((client, inputs)) => build_unsigned_envelope(&client, context, args, inputs, None)
+            .await
+            .map(|built| (client, built)),
         Err(e) => Err(e),
     };
     match built {
-        Ok(built) => {
+        Ok((client, built)) => {
             let chain_id = context.chain_id.caip2_str();
             let total_fee = match envelope_total_fee(&built.envelope_xdr) {
                 Ok(fee) => fee,
@@ -666,8 +669,16 @@ where
             };
             // Build-only: gate but do not submit, so the gate-sized effects are
             // not recorded (no confirmed on-chain action to attest).
-            if let Err(code) =
-                evaluate_pay_policy(args, &built, chain_id, profile, &resolved.name, total_fee)
+            if let Err(code) = evaluate_pay_policy(
+                &client,
+                args,
+                &built,
+                chain_id,
+                profile,
+                &resolved.name,
+                total_fee,
+            )
+            .await
             {
                 return code;
             }
@@ -1041,7 +1052,7 @@ where
 /// function's tests exercise directly. Returns `Ok(gate)` on allow: the
 /// gate-sized effects (`Some` when the envelope decoded into a sized shape,
 /// `None` for the no-op engine or an opaque allow) and, for an envelope the
-/// decoder classifies, the decoded payment with the views the gate read;
+/// decoder classifies, the decoded payment with the original account views;
 /// returns `Err(exit_code)`, with the refusal envelope already rendered, on
 /// any refusal.
 ///
@@ -1060,17 +1071,16 @@ async fn evaluate_staged_pay_policy(
     profile_name: &str,
 ) -> Result<StagedPayGate, i32> {
     let chain_id = context.chain_id.caip2_str();
-    let policy_engine =
-        match build_v1_policy_engine("pay", &profile.policy.engine, profile, profile_name) {
-            Ok(pe) => pe,
-            Err(msg) => {
-                print_error(
-                    &Envelope::<()>::err_raw(msg.code(), msg.to_string()),
-                    args.output,
-                );
-                return Err(1);
-            }
-        };
+    let loaded = match load_policy_engine("pay", &profile.policy.engine, profile, profile_name) {
+        Ok(loaded) => loaded,
+        Err(msg) => {
+            print_error(
+                &Envelope::<()>::err_raw(msg.code(), msg.to_string()),
+                args.output,
+            );
+            return Err(1);
+        }
+    };
 
     let decode_result = stellar_agent_core::envelope_decode::decode_authoritative_args(
         envelope_xdr,
@@ -1133,7 +1143,7 @@ async fn evaluate_staged_pay_policy(
     if let Err(error) = crate::commands::submission_record::observe_and_refresh_intents(
         profile,
         profile_name,
-        policy_engine.as_ref(),
+        loaded.engine.as_ref(),
     )
     .await
     {
@@ -1150,15 +1160,35 @@ async fn evaluate_staged_pay_policy(
         );
         return Err(1);
     }
+    let floor = match (source_view_holder.as_ref(), built_client.as_deref()) {
+        (Some(source_view), Some(client)) => match classic_floor_source(
+            loaded.v1.as_deref(),
+            client,
+            profile,
+            profile_name,
+            chain_id,
+            "stellar_pay_commit",
+            &source_view.account_id,
+        )
+        .await
+        {
+            Ok(floor) => floor,
+            Err(e) => {
+                print_error(&floor_error_envelope(&e, "pay"), args.output);
+                return Err(1);
+            }
+        },
+        _ => None,
+    };
     let decoded = decode_result.as_ref().ok().cloned();
     let effects = match dispatch_staged_pay_gate(
-        policy_engine.as_ref(),
+        loaded.engine.as_ref(),
         profile,
         chain_id,
         decode_result,
         source_adapter
             .as_ref()
-            .map(|a| a as &dyn AccountReservesView),
+            .map(|a| FloorSource::view_or(floor.as_ref(), a)),
         dest_adapter.as_ref().map(|a| a as &dyn AccountIdentityView),
     ) {
         Ok(effects) => effects,
@@ -1191,7 +1221,8 @@ struct StagedPayGate {
     payment: Option<StagedPayment>,
 }
 
-/// A decoded staged payment and the primary views the gate evaluated.
+/// A decoded staged payment and the original primary views for its witness.
+/// A matched floor supplies a separate source view for policy evaluation.
 struct StagedPayment {
     /// The client used for the gate's primary reads and the witness reads.
     client: std::sync::Arc<StellarRpcClient>,
@@ -1495,11 +1526,20 @@ where
         }
     };
     crate::commands::submission_record::observe_intents(profile, &resolved.name).await;
-    let pay_effects =
-        match evaluate_pay_policy(args, &built, chain_id, profile, &resolved.name, total_fee) {
-            Ok(effects) => effects,
-            Err(code) => return code,
-        };
+    let pay_effects = match evaluate_pay_policy(
+        &client,
+        args,
+        &built,
+        chain_id,
+        profile,
+        &resolved.name,
+        total_fee,
+    )
+    .await
+    {
+        Ok(effects) => effects,
+        Err(code) => return code,
+    };
 
     // The fee is checked against the profile cap, then the oracle re-reads
     // the entries the decision used. Both refuse before the audit pre-flight,
@@ -1890,7 +1930,8 @@ fn payment_account_address(destination: &str) -> String {
     )
 }
 
-/// The primary observations a payment stage's decision used.
+/// The primary observations a payment stage's witness compares.
+/// A matched floor supplies a separate source view for policy evaluation.
 struct PaymentObservations<'a> {
     /// The source account view the build or the staged gate read.
     source_view: &'a stellar_agent_network::AccountView,
@@ -1996,10 +2037,11 @@ async fn payment_witness_inputs(
 /// `profile` is the profile `run_with_dependencies` loaded at entry and passed
 /// to `run_build_only` / `run_full_pipeline`. This function does not
 /// re-resolve it. The platform keyring store the caller initialised therefore
-/// stays registered for the `build_v1_policy_engine` owner-key read below.
+/// stays registered for the `load_policy_engine` owner-key read below.
 /// `run_build_only` initialises the store only for a non-`Noop` engine;
 /// `run_full_pipeline` always does, ahead of its origin-aware audit pre-flight.
-fn evaluate_pay_policy(
+async fn evaluate_pay_policy(
+    client: &StellarRpcClient,
     args: &PayArgs,
     built: &BuiltPaymentEnvelope,
     chain_id: &str,
@@ -2007,17 +2049,33 @@ fn evaluate_pay_policy(
     profile_name: &str,
     total_fee: u32,
 ) -> Result<Option<stellar_agent_core::policy::v1::ValueEffects>, i32> {
-    let policy_engine =
-        match build_v1_policy_engine("pay", &profile.policy.engine, profile, profile_name) {
-            Ok(pe) => pe,
-            Err(msg) => {
-                print_error(
-                    &Envelope::<()>::err_raw(msg.code(), msg.to_string()),
-                    args.output,
-                );
-                return Err(1);
-            }
-        };
+    let loaded = match load_policy_engine("pay", &profile.policy.engine, profile, profile_name) {
+        Ok(loaded) => loaded,
+        Err(msg) => {
+            print_error(
+                &Envelope::<()>::err_raw(msg.code(), msg.to_string()),
+                args.output,
+            );
+            return Err(1);
+        }
+    };
+    let floor = match classic_floor_source(
+        loaded.v1.as_deref(),
+        client,
+        profile,
+        profile_name,
+        chain_id,
+        "stellar_pay",
+        &built.source_account_view.account_id,
+    )
+    .await
+    {
+        Ok(floor) => floor,
+        Err(e) => {
+            print_error(&floor_error_envelope(&e, "pay"), args.output);
+            return Err(1);
+        }
+    };
     // The `stellar_pay` value descriptor args (resolved stroops, the raw
     // unreformatted asset string, and the destination) plus the built
     // envelope's total fee, which `minimum_reserve` counts with the debit.
@@ -2028,11 +2086,9 @@ fn evaluate_pay_policy(
         total_fee,
     );
     built.memo.insert_policy_fields(&mut policy_args);
-    // `account_view` reuses the source-account state `build_unsigned_envelope`
-    // already fetched (feeds `minimum_reserve`); `identity_view` reuses the
-    // destination-account state the same function fetched (`.ok()`-optional,
-    // `None` when the destination does not yet exist) (feeds
-    // `home_domain_resolved`) — mirroring the `stellar_pay` MCP twin exactly.
+    // A matched balance floor supplies the policy's observed source view.
+    // Otherwise, policy reuses the builder's source account for minimum_reserve.
+    // The destination account supplies identity_view when present.
     let source_adapter =
         stellar_agent_network::policy_view::AccountViewAdapter::new(&built.source_account_view);
     let dest_adapter = built
@@ -2040,14 +2096,14 @@ fn evaluate_pay_policy(
         .as_ref()
         .map(stellar_agent_network::policy_view::AccountViewAdapter::new);
     match evaluate_value_moving_policy(
-        policy_engine.as_ref(),
+        loaded.engine.as_ref(),
         profile,
         "stellar_pay",
         stellar_agent_core::policy::ToolValueKind::MovesValue,
         chain_id,
         &policy_args,
         "pay",
-        Some(&source_adapter),
+        Some(FloorSource::view_or(floor.as_ref(), &source_adapter)),
         dest_adapter.as_ref().map(|a| a as &dyn AccountIdentityView),
     ) {
         Ok(effects) => Ok(effects),
@@ -2542,7 +2598,7 @@ where
     .await
     {
         Ok(floor) => floor,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
+        Err(e) => return fail(&floor_error_envelope(&e, "pay")),
     };
     let source_adapter =
         stellar_agent_network::policy_view::AccountViewAdapter::new(&built.source_account_view);
@@ -4101,7 +4157,7 @@ pub(crate) mod tests {
     // ── keyring store initialisation ordering (issue #41) ────────────────────
 
     /// The platform keyring store must be initialised before the V1 policy
-    /// gate's owner-key read (`build_v1_policy_engine`), on both gated
+    /// gate's owner-key read (`load_policy_engine`), on both gated
     /// stages (`--build-only` here). Both dependencies are injected, so no
     /// OS keychain or on-disk profile is touched and no process-global
     /// keyring store is registered — hence this test needs no `#[serial]`.
@@ -9639,6 +9695,43 @@ pub(crate) mod tests {
             );
         }
 
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn the_floor_unread_denial_renders_the_pay_policy_envelope_on_mainnet() {
+            let agent =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+            let fixture = Spec::new("mainnet-pay-floor-unread-wire")
+                .primary(
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                        .entries_at_readiness_ledger(),
+                )
+                .rules(vec![pay_rule("allow", &balance_floor(1))])
+                .build()
+                .await;
+            let signs_before =
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+            crate::common::render::take_rendered_for_test();
+            let code = run_with_dependencies(
+                &memo_args(&fixture),
+                fixture.loader(),
+                fixture.initializer(),
+            )
+            .await;
+            let raw = crate::test_rpc::last_rendered_raw();
+            assert_eq!(code, 1, "{raw}");
+            assert_eq!(
+                crate::test_rpc::normalize_request_id(&raw),
+                r#"{"ok":false,"error":{"code":"account.unread","message":"pay operation denied by operator policy"},"request_id":"REQUEST_ID"}"#
+            );
+            assert_eq!(
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
+                signs_before
+            );
+            assert!(fixture.sent_envelopes().await.is_empty());
+            assert!(records(&fixture).is_empty());
+            fixture.assert_no_consent_ceremony();
+        }
+
         /// A testnet payment from the fixture's agent through its primary,
         /// naming no business id.
         fn testnet_args(fixture: &MainnetFixture) -> PayArgs {
@@ -10447,5 +10540,217 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn staged_pay_policy_load_error_renders_code_and_verb() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let name = "pay-staged-load-err";
+        let mut profile =
+            Profile::builder_testnet_named(name, "signer", SOURCE_G, "nonce", name).build();
+        profile.policy.engine = PolicyEngineKind::Noop;
+        let entry = &profile.policy_owner_key_id;
+        stellar_agent_test_support::keyring_mock::inject_error(
+            &entry.service,
+            &entry.account,
+            keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))),
+        )
+        .unwrap();
+        let args = minimal_args();
+        crate::common::render::take_rendered_for_test();
+        let result = evaluate_staged_pay_policy(
+            None,
+            &NetworkContext::from_profile(&profile),
+            &args,
+            &pay_envelope_b64(10_000_000),
+            &profile,
+            name,
+        )
+        .await;
+        assert_eq!(result.err(), Some(1));
+        let rendered = crate::test_rpc::last_rendered();
+        assert_eq!(
+            rendered["error"]["code"], "auth.keyring_platform_error",
+            "{rendered}"
+        );
+        let message = rendered["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("pay") && message.contains("fail closed"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn pay_policy_load_error_renders_code_and_verb() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let primary = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(crate::test_rpc::ClassicRpc::testnet(&[SOURCE_G, DEST_G]))
+            .mount(&primary)
+            .await;
+        let name = "pay-load-err";
+        let mut profile = Profile::builder_testnet_named(name, "signer", SOURCE_G, "nonce", name)
+            .rpc_url(primary.uri())
+            .build();
+        profile.policy.engine = PolicyEngineKind::Noop;
+        let entry = &profile.policy_owner_key_id;
+        stellar_agent_test_support::keyring_mock::inject_error(
+            &entry.service,
+            &entry.account,
+            keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))),
+        )
+        .unwrap();
+        let mut args = minimal_args();
+        args.profile = Some(name.into());
+        args.source = Some(SOURCE_G.into());
+        args.destination = DEST_G.into();
+        args.rpc_url = Some(primary.uri());
+        args.fee = Some("100".into());
+        args.build_only = true;
+        crate::common::render::take_rendered_for_test();
+        let code = run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())).await;
+        assert_eq!(code, 1);
+        let rendered = crate::test_rpc::last_rendered();
+        assert_eq!(
+            rendered["error"]["code"], "auth.keyring_platform_error",
+            "{rendered}"
+        );
+        let message = rendered["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("pay") && message.contains("fail closed"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn staged_pay_refreshes_loaded_engine_before_gate() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use stellar_agent_core::policy::v1::{ActionKind, ValueClass, ValueEffects, ValueLeg};
+        use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
+        use stellar_agent_network::policy_state::PersistedWindowStore;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let name = "pay-staged-refresh";
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[0x61; 32]);
+        let owner_pk = owner.verifying_key().to_bytes();
+        let mut profile =
+            Profile::builder_testnet_named(name, "signer", SOURCE_G, "nonce", name).build();
+        profile.policy.engine = PolicyEngineKind::V1;
+        let key = &profile.policy_owner_key_id;
+        keyring_core::Entry::new(&key.service, &key.account)
+            .unwrap()
+            .set_password(
+                &stellar_agent_core::profile::owner_key::encode_owner_public_key(&owner_pk),
+            )
+            .unwrap();
+        let body = format!(
+            "version = 1\nscope = \"profile:{name}\"\n[[rules]]\nmatch = {{ tool = \"*\", chain = \"*\" }}\ncriteria = [{{ kind = \"rate_limit\", window = \"1d\", max_calls = 1 }}]\ndecision = \"allow\"\n"
+        );
+        let digest = stellar_agent_core::policy::v1::signature::digest(
+            &stellar_agent_core::policy::v1::canonical::canonical_bytes(&body).unwrap(),
+        );
+        let sig = stellar_agent_core::policy::v1::signature::sign(&digest, &owner);
+        let policies = stellar_agent_core::profile::schema::default_policy_dir().unwrap();
+        std::fs::create_dir_all(&policies).unwrap();
+        std::fs::write(
+            policies.join(format!("{name}.toml")),
+            format!(
+                "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+                stellar_strkey::ed25519::PublicKey(owner_pk),
+                hex::encode(sig)
+            ),
+        )
+        .unwrap();
+        let pre = crate::commands::policy_engine::build_v1_policy_engine(
+            "pay",
+            &profile.policy.engine,
+            &profile,
+            name,
+        )
+        .unwrap();
+        let mut descriptor = ToolDescriptor::from_registration(&McpToolRegistration {
+            name: "stellar_pay_commit",
+            destructive_hint: true,
+            read_only_hint: false,
+            chain_id_required: true,
+            value_kind: ToolValueKind::MovesValue,
+        });
+        descriptor.chain_id = "stellar:testnet".to_owned();
+        let effects = ValueEffects::single(ValueLeg {
+            kind: ActionKind::Payment,
+            amount: Some(10_000_000),
+            asset: Some("native".to_owned()),
+            destination: Some(DEST_G.to_owned()),
+        });
+        let entries = pre
+            .record_confirmed(&descriptor, &profile, &ValueClass::Value(effects))
+            .unwrap();
+
+        struct WriteDuringFetch {
+            inner: crate::test_rpc::ClassicRpc,
+            written: std::sync::Arc<AtomicBool>,
+            profile: Profile,
+            name: String,
+            entries: Vec<stellar_agent_core::policy::v1::criteria::state_store::WindowEntry>,
+        }
+        impl wiremock::Respond for WriteDuringFetch {
+            fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                if body["method"].as_str() == Some("getLedgerEntries")
+                    && !self.written.swap(true, Ordering::SeqCst)
+                {
+                    PersistedWindowStore::for_profile(&self.name)
+                        .record_and_persist(&self.profile, &self.entries)
+                        .unwrap();
+                }
+                self.inner.respond(request)
+            }
+        }
+        let written = std::sync::Arc::new(AtomicBool::new(false));
+        let primary = MockServer::start().await;
+        profile.rpc_url = primary.uri();
+        Mock::given(method("POST"))
+            .respond_with(WriteDuringFetch {
+                inner: crate::test_rpc::ClassicRpc::testnet(&[SOURCE_G, DEST_G]),
+                written: std::sync::Arc::clone(&written),
+                profile: profile.clone(),
+                name: name.to_owned(),
+                entries,
+            })
+            .mount(&primary)
+            .await;
+
+        let mut args = minimal_args();
+        args.profile = Some(name.into());
+        args.source = Some(SOURCE_G.into());
+        args.destination = DEST_G.into();
+        args.rpc_url = Some(primary.uri());
+        crate::common::render::take_rendered_for_test();
+        let result = evaluate_staged_pay_policy(
+            None,
+            &NetworkContext::from_profile(&profile),
+            &args,
+            &pay_envelope_b64(10_000_000),
+            &profile,
+            name,
+        )
+        .await;
+        assert!(written.load(Ordering::SeqCst));
+        assert_eq!(result.err(), Some(1));
+        assert_eq!(
+            crate::test_rpc::last_rendered()["error"]["code"],
+            "policy.deny.rate_limit_exceeded"
+        );
     }
 }

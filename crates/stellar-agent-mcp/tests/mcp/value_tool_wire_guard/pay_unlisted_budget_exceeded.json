@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "code": "policy.deny.unlisted_budget_exceeded",
+    "message": "policy denied this operation: {\"UnlistedBudgetExceeded\":{\"asset\":\"native\",\"bound\":\"per_tx\",\"max_stroops\":\"5000000\",\"attempted_stroops\":\"10000000\"}}"
+  },
+  "request_id": "REQUEST_ID"
+}

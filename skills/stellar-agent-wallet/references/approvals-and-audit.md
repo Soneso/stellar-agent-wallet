@@ -338,12 +338,18 @@ and evaluates both versions. Every nested value is signed.
 - `balance_floor` (`min_stroops`) refuses unless balance minus reservations,
   debit, and fee stays at or above the floor. It needs an observation at most
   120,000 ms old and refuses `account.unread` or `account.stale` without one.
-  Provisional evaluation skips it; strict evaluation does not. Mainnet CLI
-  `pay`, `claim`, `trustline`, and `accounts create` and the MCP pay, claim,
-  create-account, trustline, and x402 tools read the operating balance and
-  reservations, so a breach refuses `account.floor_refused`. A floor that
-  passes refuses `account.unread` on every route while the window store lacks
-  the native coverage marker.
+  Provisional evaluation skips it; strict evaluation does not.
+  On testnet and mainnet, CLI `pay`, `claim`, `trustline`, and sponsored
+  `accounts create` read the operating balance and reservations for a matched floor.
+  Testnet pay and claim include build-only, sign-only, and submit-only routes.
+  MCP pay, claim, create-account, and trustline preparations and commits also
+  supply these facts. Off mainnet, commits select floors from their own rule.
+  On mainnet, commits consider both preparation and commit rules; x402 tools
+  also read the payer's balance and reservations.
+  A matched floor refuses `account.unread` before comparing the balance
+  while the window store lacks the native coverage marker.
+  With usable observed facts and covered reservations, a breach refuses
+  `account.floor_refused`.
 - `memo_binding` (`bindings`, 1 to 64 distinct G destinations) requires the
   exact memo `kind` and `value` (`text`, `id`, `hash`, `return`, or `any`) on
   every debit to a bound destination or an M address over it. `any` refuses no

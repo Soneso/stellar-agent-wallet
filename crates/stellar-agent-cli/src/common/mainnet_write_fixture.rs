@@ -1315,6 +1315,12 @@ impl MainnetFixture {
     }
 }
 
+impl Drop for MainnetFixture {
+    fn drop(&mut self) {
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(self.name);
+    }
+}
+
 /// The calls a [`LedgerDouble`] received, in order.
 pub(crate) type LedgerCalls = Arc<Mutex<Vec<&'static str>>>;
 

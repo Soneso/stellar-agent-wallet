@@ -609,7 +609,8 @@ impl WalletServer {
         };
 
         // ── Dispatch gate (with policy views) ─────────────────────────────────
-        // The source AccountView feeds the `minimum_reserve` criterion. The
+        // Policy uses the source AccountView unless a matched floor supplies
+        // another observed source read with retained reservations. The
         // destination is being created, so it has no on-chain `home_domain`;
         // `identity_view` is therefore `None` (a `home_domain_resolved` criterion
         // configured for this tool fails closed, which is correct — a not-yet-
@@ -1201,10 +1202,11 @@ impl WalletServer {
         // operation), so there is no counterparty identity to feed
         // `home_domain_resolved`.
         let floor = match self
-            .classic_floor_source(
+            .classic_commit_floor_source(
                 &client,
                 &account_view.account_id,
-                &["stellar_create_account_commit", "stellar_create_account"],
+                "stellar_create_account_commit",
+                "stellar_create_account",
             )
             .await
         {

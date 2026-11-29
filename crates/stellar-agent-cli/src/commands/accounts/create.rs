@@ -108,9 +108,11 @@
 //! # Endpoint identity (sponsored mode)
 //!
 //! Sponsored mode builds one client and asks the endpoint which network it
-//! serves before the sponsor read. That one sponsor observation feeds the
-//! policy gate, the witness and the envelope sequence. The reconcile, the fee
-//! read and the send use the same client. The submit layer checks the sending
+//! serves before the sponsor read. That observation feeds the witness and
+//! envelope sequence. Policy reuses it unless a matched balance floor
+//! supplies another observed sponsor read with retained reservations.
+//! The reconcile, fee read, and send use the same client.
+//! The submit layer checks the sending
 //! client again before the send, and it separately reads the sponsor's signer
 //! set to verify the signature binding.
 //!
@@ -152,9 +154,10 @@ use stellar_agent_network::{
 use stellar_agent_network::{FriendbotResult, fund_with_friendbot};
 
 use crate::commands::policy_engine::{
-    build_v1_policy_engine, create_policy_args, effective_classic_fee_cap, envelope_total_fee,
-    evaluate_mainnet_policy, evaluate_value_moving_policy, load_mainnet_policy_engine,
-    mainnet_floor_source, reload_mainnet_policy_engine, with_total_fee,
+    classic_floor_source, create_policy_args, effective_classic_fee_cap, envelope_total_fee,
+    evaluate_mainnet_policy, evaluate_value_moving_policy, floor_error_envelope,
+    load_mainnet_policy_engine, load_policy_engine, mainnet_floor_source,
+    reload_mainnet_policy_engine, with_total_fee,
 };
 use crate::common::business_entry::{
     Bound, ClassicStart, Staging, bind_signing, classic_start, entry_business_id,
@@ -718,13 +721,14 @@ fn build_friendbot_result(new_account: &NewAccount, fb: &FriendbotResult) -> Cre
 /// `profile` is the profile `run_with_dependencies` loaded at entry. This
 /// function does not re-resolve it. The platform keyring store that
 /// `run_sponsored` initialised ahead of its origin-aware audit pre-flight
-/// therefore stays registered for the `build_v1_policy_engine` owner-key read
+/// therefore stays registered for the `load_policy_engine` owner-key read
 /// below.
 #[allow(
     clippy::too_many_arguments,
     reason = "the gate inputs of sponsored mode, each read by a different earlier step"
 )]
-fn evaluate_create_policy(
+async fn evaluate_create_policy(
+    client: &StellarRpcClient,
     args: &CreateArgs,
     profile: &Profile,
     profile_name: &str,
@@ -734,18 +738,35 @@ fn evaluate_create_policy(
     sponsor_account_view: &stellar_agent_network::AccountView,
     total_fee: u32,
 ) -> Result<Option<stellar_agent_core::policy::v1::ValueEffects>, i32> {
-    let policy_engine = match build_v1_policy_engine(
+    let loaded = match load_policy_engine(
         "accounts create",
         &profile.policy.engine,
         profile,
         profile_name,
     ) {
-        Ok(pe) => pe,
+        Ok(loaded) => loaded,
         Err(msg) => {
             print_error(
                 &Envelope::<()>::err_raw(msg.code(), msg.to_string()),
                 args.output,
             );
+            return Err(1);
+        }
+    };
+    let floor = match classic_floor_source(
+        loaded.v1.as_deref(),
+        client,
+        profile,
+        profile_name,
+        chain_id,
+        "stellar_create_account",
+        &sponsor_account_view.account_id,
+    )
+    .await
+    {
+        Ok(floor) => floor,
+        Err(e) => {
+            print_error(&floor_error_envelope(&e, "accounts create"), args.output);
             return Err(1);
         }
     };
@@ -765,14 +786,14 @@ fn evaluate_create_policy(
     let sponsor_adapter =
         stellar_agent_network::policy_view::AccountViewAdapter::new(sponsor_account_view);
     match evaluate_value_moving_policy(
-        policy_engine.as_ref(),
+        loaded.engine.as_ref(),
         profile,
         "stellar_create_account",
         stellar_agent_core::policy::ToolValueKind::MovesValue,
         chain_id,
         &policy_args,
         "accounts create",
-        Some(&sponsor_adapter),
+        Some(FloorSource::view_or(floor.as_ref(), &sponsor_adapter)),
         None,
     ) {
         Ok(effects) => Ok(effects),
@@ -896,7 +917,8 @@ where
         }
     }
 
-    // One primary sponsor observation feeds policy, the witness, and the builder.
+    // The witness and builder share the primary sponsor observation.
+    // Policy reuses it unless a matched balance floor requires another read.
     // The checked client also resolves the fee and submits the transaction.
     let client = match context.primary_client() {
         Ok(c) => c,
@@ -989,6 +1011,7 @@ where
     let starting_balance_stroops = starting_balance.as_stroops();
     crate::commands::submission_record::observe_intents(profile, &resolved.name).await;
     let create_effects = match evaluate_create_policy(
+        &client,
         args,
         profile,
         &resolved.name,
@@ -997,7 +1020,9 @@ where
         chain_id,
         &sponsor_account_view,
         total_fee,
-    ) {
+    )
+    .await
+    {
         Ok(effects) => effects,
         Err(code) => return code,
     };
@@ -1598,7 +1623,7 @@ where
     .await
     {
         Ok(floor) => floor,
-        Err(e) => return fail(&Envelope::<()>::err(&e)),
+        Err(e) => return fail(&floor_error_envelope(&e, "accounts create")),
     };
     let sponsor_adapter =
         stellar_agent_network::policy_view::AccountViewAdapter::new(&sponsor_account_view);
@@ -2917,7 +2942,7 @@ pub(crate) mod tests {
     // ── keyring store initialisation ordering (issue #41) ────────────────────
 
     /// The platform keyring store must be initialised before the V1 policy
-    /// gate's owner-key read (`build_v1_policy_engine`), on the sponsored
+    /// gate's owner-key read (`load_policy_engine`), on the sponsored
     /// path (`run_sponsored`). Both dependencies are injected, so no OS
     /// keychain or on-disk profile is touched and no process-global keyring
     /// store is registered. The halt check before the keyring initialiser
@@ -4391,6 +4416,49 @@ pub(crate) mod tests {
             assert_refused_before_confirmation(&fixture, &run, "account.floor_refused").await;
         }
 
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn the_floor_unread_denial_renders_the_create_policy_envelope_on_mainnet() {
+            let agent =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+            let fixture = Spec::new("mainnet-create-floor-unread-wire")
+                .primary(
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                        .entries_at_readiness_ledger(),
+                )
+                .rules(vec![create_rule("require_approval", &balance_floor(1))])
+                .build()
+                .await;
+            let signs_before =
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+            crate::common::render::take_rendered_for_test();
+            let code = run_with_dependencies(
+                &mainnet_args(&fixture),
+                fixture.loader(),
+                fixture.initializer(),
+            )
+            .await;
+            let raw = crate::test_rpc::last_rendered_raw();
+            assert_eq!(code, 1, "{raw}");
+            assert_eq!(
+                crate::test_rpc::normalize_request_id(&raw),
+                r#"{"ok":false,"error":{"code":"account.unread","message":"accounts create operation denied by operator policy"},"request_id":"REQUEST_ID"}"#
+            );
+            assert_eq!(
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
+                signs_before
+            );
+            assert!(fixture.sent_envelopes().await.is_empty());
+            assert!(
+                open_authorizations_of(
+                    fixture.name,
+                    stellar_agent_core::timefmt::now_unix_ms().unwrap()
+                )
+                .is_empty()
+            );
+            fixture.assert_no_consent_ceremony();
+        }
+
         /// Fee in the policy arguments, testnet.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
@@ -4522,5 +4590,48 @@ pub(crate) mod tests {
                 assert_eq!(state.bytes(), before);
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn create_policy_load_error_renders_code_and_verb() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let primary = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(crate::test_rpc::ClassicRpc::testnet(&[SOURCE_G]))
+            .mount(&primary)
+            .await;
+        let name = "create-load-err";
+        let mut profile = Profile::builder_testnet_named(name, "signer", SOURCE_G, "nonce", name)
+            .rpc_url(primary.uri())
+            .build();
+        profile.policy.engine = PolicyEngineKind::Noop;
+        let entry = &profile.policy_owner_key_id;
+        stellar_agent_test_support::keyring_mock::inject_error(
+            &entry.service,
+            &entry.account,
+            keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))),
+        )
+        .unwrap();
+        let mut args = minimal_sponsored_args();
+        args.profile = Some(name.into());
+        args.rpc_url = Some(primary.uri());
+        args.fee = Some("100".into());
+        crate::common::render::take_rendered_for_test();
+        let code = run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())).await;
+        assert_eq!(code, 1);
+        let rendered = crate::test_rpc::last_rendered();
+        assert_eq!(
+            rendered["error"]["code"], "auth.keyring_platform_error",
+            "{rendered}"
+        );
+        let message = rendered["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("accounts create") && message.contains("fail closed"),
+            "{message}"
+        );
     }
 }

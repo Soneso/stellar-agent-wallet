@@ -1,10 +1,11 @@
 //! Exact JSON wire text of the four value verbs on testnet, run through the
 //! `stellar-agent` binary without a business id.
 //!
-//! Each case provisions an isolated data root with the signed V1 policy
-//! ceremony on testnet and reads and sends through a [`ClassicLedger`]. It
-//! compares the whole stdout, key order included, with its expected file.
-//! [`normalize`] masks the only value that varies between invocations.
+//! Wire cases provision isolated data roots with signed policies on testnet.
+//! [`ClassicLedger`] serves reads and records submissions.
+//! Success and refusal fixtures compare whole stdout, including key order.
+//! Refusal cases assert that no signature or submission occurs.
+//! [`normalize`] masks the request id, which varies between invocations.
 
 #![allow(
     clippy::unwrap_used,
@@ -13,14 +14,27 @@
     reason = "test assertions"
 )]
 
+use std::sync::Arc;
+
 use serde_json::Value;
+use serial_test::serial;
+use stellar_agent_core::profile::receipt::default_receipts_dir;
+use stellar_agent_core::profile::schema::{
+    default_approval_dir, default_policy_window_state_path_for,
+};
+use stellar_agent_headless_keyring::{crypto::ProtectionMode, store::HeadlessStore};
+use stellar_agent_network::policy_state::PersistedWindowStore;
+use stellar_agent_test_support::xdr_fixtures::{
+    account_entry_xdr, account_ledger_key_xdr, trustline_entry_xdr, trustline_ledger_key_xdr,
+};
+use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock::DefaultStoreGuard};
 use stellar_xdr::{
     AccountId, Asset, ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt,
     ClaimableBalanceId, Claimant, ClaimantV0, Hash, LedgerEntryData, LedgerKey,
     LedgerKeyClaimableBalance, Limits, PublicKey, Uint256, WriteXdr as _,
 };
 
-use crate::classic_ledger::ClassicLedger;
+use crate::classic_ledger::{ACCOUNT_BALANCE, ClassicLedger};
 use crate::v1_ceremony::{IsolatedHome, Keypair, policy_document, policy_rule};
 
 const SIGNER_SEED: [u8; 32] = [0x14; 32];
@@ -29,6 +43,15 @@ const ISSUER_SEED: [u8; 32] = [0x34; 32];
 
 /// The variable the value verbs read the signer secret from.
 const SIGNER_ENV: &str = "VALUE_VERB_GUARD_SIGNER_SECRET";
+
+const COUNT_SIGNS_ENV: &str = "STELLAR_AGENT_TEST_COUNT_SIGNS";
+
+// Past the unexported 300 s native-coverage establishment allowance so an observation now is covered.
+const NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS: u64 = 310_000;
+
+// Past MAX_OBSERVATION_AGE_MS with margin for child-process startup so evaluation sees a stale read.
+const STALE_OBSERVATION_AGE_LEAD_MS: u64 =
+    stellar_agent_core::policy::v1::criteria::balance_floor::MAX_OBSERVATION_AGE_MS + 80_000;
 
 /// The payment destination, funded on the mock ledger.
 const DESTINATION: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
@@ -182,8 +205,12 @@ async fn check(verb: Verb) {
     let mut args = verb.args(signer.public(), issuer.public());
     args.extend(["--profile".to_owned(), PROFILE.to_owned()]);
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let run = home.run(&argv, &[(SIGNER_ENV, signer.secret())]);
+    let run = home.run(
+        &argv,
+        &[(SIGNER_ENV, signer.secret()), (COUNT_SIGNS_ENV, "1")],
+    );
     assert_eq!(run.code, 0, "{} stderr={}", run.stdout, run.stderr);
+    assert_eq!(home.sign_requests(), 1, "the transaction is signed once");
     assert_eq!(ledger.sends(), 1, "the transaction is sent once");
     let actual = normalize(&run.stdout);
     assert_eq!(actual, verb.expected(), "{actual}");
@@ -207,4 +234,728 @@ async fn trustline_wire_text() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_account_wire_text() {
     check(Verb::Create).await;
+}
+
+#[derive(Clone, Copy)]
+enum PayRefusal {
+    TotalBudgetExhausted,
+    UnlistedBudgetExceeded,
+    MemoBindingMismatch,
+    AccountFloorRefused,
+    AccountUnread,
+    AccountStale,
+}
+
+impl PayRefusal {
+    fn expected(self) -> &'static str {
+        match self {
+            Self::TotalBudgetExhausted => {
+                include_str!("value_verb_wire_guard/pay_total_budget_exhausted.json")
+            }
+            Self::UnlistedBudgetExceeded => {
+                include_str!("value_verb_wire_guard/pay_unlisted_budget_exceeded.json")
+            }
+            Self::MemoBindingMismatch => {
+                include_str!("value_verb_wire_guard/pay_memo_binding_mismatch.json")
+            }
+            Self::AccountFloorRefused => {
+                include_str!("value_verb_wire_guard/pay_account_floor_refused.json")
+            }
+            Self::AccountUnread => include_str!("value_verb_wire_guard/pay_account_unread.json"),
+            Self::AccountStale => include_str!("value_verb_wire_guard/pay_account_stale.json"),
+        }
+    }
+
+    fn criteria(self) -> String {
+        match self {
+            Self::TotalBudgetExhausted => {
+                r#"[{ kind = "total_budget", asset = "native", max_stroops = "5000000" }]"#.to_owned()
+            }
+            Self::UnlistedBudgetExceeded => r#"[{ kind = "counterparty_allowlist", kinds = ["G_ACCOUNT"], allowlist = [], unlisted = { mode = "budget", asset = "native", per_tx_stroops = "5000000", per_period_stroops = "20000000", window = "1d" } }]"#.to_owned(),
+            Self::MemoBindingMismatch => format!(
+                r#"[{{"kind" = "memo_binding", "bindings" = [{{"destination" = "{DESTINATION}", "kind" = "id", "value" = "42"}}] }}]"#
+            ),
+            Self::AccountFloorRefused => {
+                format!(r#"[{{"kind" = "balance_floor", "min_stroops" = "{ACCOUNT_BALANCE}"}}]"#)
+            }
+            Self::AccountUnread | Self::AccountStale => {
+                r#"[{ kind = "balance_floor", min_stroops = "1" }]"#.to_owned()
+            }
+        }
+    }
+
+    fn covers_native_history(self) -> bool {
+        matches!(self, Self::AccountFloorRefused | Self::AccountStale)
+    }
+
+    fn stale_observation(self) -> bool {
+        matches!(self, Self::AccountStale)
+    }
+}
+
+fn v2_policy_document(profile: &str, rules: &[String]) -> String {
+    let mut document = format!("version = 2\nscope = \"profile:{profile}\"\nsequence = 1\n");
+    for rule in rules {
+        document.push('\n');
+        document.push_str(rule);
+    }
+    document
+}
+
+fn with_home_store<T>(home: &IsolatedHome, f: impl FnOnce() -> T) -> T {
+    let _home_guard = StellarAgentHomeGuard::new(home.path());
+    let store: Arc<keyring_core::CredentialStore> = Arc::new(HeadlessStore::new(
+        home.keyring_path(),
+        ProtectionMode::EnvKey(Arc::new(zeroize::Zeroizing::new(home.headless_key()))),
+    ));
+    let _store_guard = DefaultStoreGuard::install(store);
+    f()
+}
+
+fn cover_native_history(home: &IsolatedHome) {
+    with_home_store(home, || {
+        let profile = home.load_profile(PROFILE);
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            now - NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS,
+        );
+        PersistedWindowStore::for_profile(PROFILE)
+            .record_and_persist(&profile, &[])
+            .unwrap();
+    });
+}
+
+fn assert_refusal_wrote_nothing(
+    home: &IsolatedHome,
+    ledger: &ClassicLedger,
+    window_path: &std::path::Path,
+    window_before: Option<&[u8]>,
+) {
+    assert_eq!(home.sign_requests(), 0);
+    assert_eq!(ledger.sends(), 0);
+    assert!(home.audit_rows(PROFILE, "value_action_pending").is_empty());
+    assert_eq!(std::fs::read(window_path).ok().as_deref(), window_before);
+    with_home_store(home, || {
+        let approval_path = default_approval_dir()
+            .unwrap()
+            .join(format!("{PROFILE}.toml"));
+        assert!(
+            !approval_path.exists(),
+            "unexpected approval store file at {}",
+            approval_path.display()
+        );
+        let receipt_path = default_receipts_dir()
+            .unwrap()
+            .join(format!("{PROFILE}.json"));
+        assert!(
+            !receipt_path.exists(),
+            "unexpected receipt store file at {}",
+            receipt_path.display()
+        );
+        let profile = home.load_profile(PROFILE);
+        assert!(
+            PersistedWindowStore::for_profile(PROFILE)
+                .pending_reservations(&profile)
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+async fn check_refusal(refusal: PayRefusal) {
+    let signer = Keypair::from_seed(SIGNER_SEED);
+    let owner = Keypair::from_seed(OWNER_SEED);
+    let issuer = Keypair::from_seed(ISSUER_SEED);
+    let ledger = ClassicLedger::new(
+        &[signer.public(), DESTINATION, issuer.public()],
+        &[claimable_entry(signer.public())],
+    );
+    let rpc = ledger.serve().await;
+    let home = IsolatedHome::new();
+    let document = v2_policy_document(
+        PROFILE,
+        &[policy_rule(
+            Verb::Pay.tool(),
+            "stellar:testnet",
+            &refusal.criteria(),
+            "allow",
+        )],
+    );
+    home.provision_v1_profile(
+        PROFILE,
+        &["--rpc-url", &rpc.uri()],
+        &signer,
+        &owner,
+        &document,
+    );
+    if refusal.covers_native_history() {
+        cover_native_history(&home);
+    }
+    let (window_path, window_before) = with_home_store(&home, || {
+        let path = default_policy_window_state_path_for(PROFILE);
+        let before = std::fs::read(&path).ok();
+        (path, before)
+    });
+    let mut args = Verb::Pay.args(signer.public(), issuer.public());
+    args.extend(["--profile".to_owned(), PROFILE.to_owned()]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let stale_now = (stellar_agent_core::timefmt::now_unix_ms().unwrap()
+        + STALE_OBSERVATION_AGE_LEAD_MS)
+        .to_string();
+    let mut envs = vec![(SIGNER_ENV, signer.secret()), (COUNT_SIGNS_ENV, "1")];
+    if refusal.stale_observation() {
+        envs.push(("STELLAR_AGENT_TEST_POLICY_NOW_MS", stale_now.as_str()));
+    }
+    let run = home.run(&argv, &envs);
+    assert_eq!(run.code, 1, "{} stderr={}", run.stdout, run.stderr);
+    let actual = normalize(&run.stdout);
+    assert_eq!(actual, refusal.expected(), "{actual}");
+    assert_refusal_wrote_nothing(&home, &ledger, &window_path, window_before.as_deref());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_total_budget_exhausted_wire_text() {
+    check_refusal(PayRefusal::TotalBudgetExhausted).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_unlisted_budget_exceeded_wire_text() {
+    check_refusal(PayRefusal::UnlistedBudgetExceeded).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_memo_binding_mismatch_wire_text() {
+    check_refusal(PayRefusal::MemoBindingMismatch).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_account_floor_refused_wire_text() {
+    check_refusal(PayRefusal::AccountFloorRefused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_account_unread_wire_text() {
+    check_refusal(PayRefusal::AccountUnread).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_account_stale_wire_text() {
+    check_refusal(PayRefusal::AccountStale).await;
+}
+
+#[derive(Clone, Copy)]
+enum FloorRoute {
+    PayBuildOnly,
+    PaySignOnly,
+    PaySubmitOnly,
+    Claim,
+    ClaimBuildOnly,
+    ClaimSignOnly,
+    ClaimSubmitOnly,
+    Trustline,
+    Create,
+}
+
+#[derive(Clone, Copy)]
+enum FloorKind {
+    FloorRefused,
+    Unread,
+}
+
+impl FloorRoute {
+    fn tool(self) -> &'static str {
+        match self {
+            Self::PayBuildOnly => "stellar_pay",
+            Self::PaySignOnly | Self::PaySubmitOnly => "stellar_pay_commit",
+            Self::Claim | Self::ClaimBuildOnly => "stellar_claim",
+            Self::ClaimSignOnly | Self::ClaimSubmitOnly => "stellar_claim_commit",
+            Self::Trustline => "stellar_trustline",
+            Self::Create => "stellar_create_account",
+        }
+    }
+
+    fn expected(self, kind: FloorKind) -> &'static str {
+        match (self, kind) {
+            (
+                Self::PayBuildOnly | Self::PaySignOnly | Self::PaySubmitOnly,
+                FloorKind::FloorRefused,
+            ) => include_str!("value_verb_wire_guard/pay_account_floor_refused.json"),
+            (Self::PayBuildOnly | Self::PaySignOnly | Self::PaySubmitOnly, FloorKind::Unread) => {
+                include_str!("value_verb_wire_guard/pay_account_unread.json")
+            }
+            (Self::Claim | Self::ClaimBuildOnly, FloorKind::FloorRefused) => {
+                include_str!("value_verb_wire_guard/claim_account_floor_refused.json")
+            }
+            (Self::Claim | Self::ClaimBuildOnly, FloorKind::Unread) => {
+                include_str!("value_verb_wire_guard/claim_account_unread.json")
+            }
+            (Self::ClaimSignOnly | Self::ClaimSubmitOnly, FloorKind::FloorRefused) => {
+                include_str!("value_verb_wire_guard/staged_claim_account_floor_refused.json")
+            }
+            (Self::ClaimSignOnly | Self::ClaimSubmitOnly, FloorKind::Unread) => {
+                include_str!("value_verb_wire_guard/staged_claim_account_unread.json")
+            }
+            (Self::Trustline, FloorKind::FloorRefused) => {
+                include_str!("value_verb_wire_guard/trustline_account_floor_refused.json")
+            }
+            (Self::Trustline, FloorKind::Unread) => {
+                include_str!("value_verb_wire_guard/trustline_account_unread.json")
+            }
+            (Self::Create, FloorKind::FloorRefused) => {
+                include_str!("value_verb_wire_guard/create_account_floor_refused.json")
+            }
+            (Self::Create, FloorKind::Unread) => {
+                include_str!("value_verb_wire_guard/create_account_unread.json")
+            }
+        }
+    }
+}
+
+fn stage_pay_envelope(rpc_uri: &str, signer: &Keypair, owner: &Keypair, signed: bool) -> String {
+    let setup = IsolatedHome::new();
+    let doc = policy_document(
+        PROFILE,
+        &[
+            policy_rule("stellar_pay", "stellar:testnet", "[]", "allow"),
+            policy_rule("stellar_pay_commit", "stellar:testnet", "[]", "allow"),
+        ],
+    );
+    setup.provision_v1_profile(PROFILE, &["--rpc-url", rpc_uri], signer, owner, &doc);
+    let built = setup.run_ok(
+        &[
+            "pay",
+            DESTINATION,
+            "1 XLM",
+            "--source",
+            signer.public(),
+            "--build-only",
+            "--output",
+            "json",
+            "--profile",
+            PROFILE,
+        ],
+        &[],
+    );
+    let unsigned = built["data"]["envelope_xdr"].as_str().unwrap().to_owned();
+    if !signed {
+        return unsigned;
+    }
+    let out = setup.run_ok(
+        &[
+            "pay",
+            DESTINATION,
+            "1 XLM",
+            "--source",
+            signer.public(),
+            "--sign-only",
+            &unsigned,
+            "--secret-env",
+            SIGNER_ENV,
+            "--output",
+            "json",
+            "--profile",
+            PROFILE,
+        ],
+        &[(SIGNER_ENV, signer.secret())],
+    );
+    out["data"]["envelope_xdr"].as_str().unwrap().to_owned()
+}
+
+fn stage_claim_envelope(rpc_uri: &str, signer: &Keypair, owner: &Keypair, signed: bool) -> String {
+    let setup = IsolatedHome::new();
+    let doc = policy_document(
+        PROFILE,
+        &[
+            policy_rule("stellar_claim", "stellar:testnet", "[]", "allow"),
+            policy_rule("stellar_claim_commit", "stellar:testnet", "[]", "allow"),
+        ],
+    );
+    setup.provision_v1_profile(PROFILE, &["--rpc-url", rpc_uri], signer, owner, &doc);
+    let built = setup.run_ok(
+        &[
+            "claim",
+            BALANCE_ID_HEX64,
+            "--source",
+            signer.public(),
+            "--build-only",
+            "--output",
+            "json",
+            "--profile",
+            PROFILE,
+        ],
+        &[],
+    );
+    let unsigned = built["data"]["envelope_xdr"].as_str().unwrap().to_owned();
+    if !signed {
+        return unsigned;
+    }
+    let out = setup.run_ok(
+        &[
+            "claim",
+            BALANCE_ID_HEX64,
+            "--source",
+            signer.public(),
+            "--sign-only",
+            &unsigned,
+            "--secret-env",
+            SIGNER_ENV,
+            "--output",
+            "json",
+            "--profile",
+            PROFILE,
+        ],
+        &[(SIGNER_ENV, signer.secret())],
+    );
+    out["data"]["envelope_xdr"].as_str().unwrap().to_owned()
+}
+
+async fn check_route_floor(route: FloorRoute, kind: FloorKind) {
+    let signer = Keypair::from_seed(SIGNER_SEED);
+    let owner = Keypair::from_seed(OWNER_SEED);
+    let issuer = Keypair::from_seed(ISSUER_SEED);
+    let ledger = ClassicLedger::new(
+        &[signer.public(), DESTINATION, issuer.public()],
+        &[claimable_entry(signer.public())],
+    );
+    let rpc = ledger.serve().await;
+    let home = IsolatedHome::new();
+    let criteria = match kind {
+        FloorKind::FloorRefused => {
+            format!(r#"[{{"kind" = "balance_floor", "min_stroops" = "{ACCOUNT_BALANCE}"}}]"#)
+        }
+        FloorKind::Unread => r#"[{ kind = "balance_floor", min_stroops = "1" }]"#.to_owned(),
+    };
+    let document = v2_policy_document(
+        PROFILE,
+        &[policy_rule(
+            route.tool(),
+            "stellar:testnet",
+            &criteria,
+            "allow",
+        )],
+    );
+    home.provision_v1_profile(
+        PROFILE,
+        &["--rpc-url", &rpc.uri()],
+        &signer,
+        &owner,
+        &document,
+    );
+    if matches!(kind, FloorKind::FloorRefused) {
+        cover_native_history(&home);
+    }
+    let (window_path, window_before) = with_home_store(&home, || {
+        let path = default_policy_window_state_path_for(PROFILE);
+        let before = std::fs::read(&path).ok();
+        (path, before)
+    });
+    let mut args = match route {
+        FloorRoute::PayBuildOnly => vec![
+            "pay".to_owned(),
+            DESTINATION.to_owned(),
+            "1 XLM".to_owned(),
+            "--source".to_owned(),
+            signer.public().to_owned(),
+            "--build-only".to_owned(),
+            "--output".to_owned(),
+            "json".to_owned(),
+        ],
+        FloorRoute::PaySignOnly => {
+            let xdr = stage_pay_envelope(&rpc.uri(), &signer, &owner, false);
+            vec![
+                "pay".to_owned(),
+                DESTINATION.to_owned(),
+                "1 XLM".to_owned(),
+                "--source".to_owned(),
+                signer.public().to_owned(),
+                "--sign-only".to_owned(),
+                xdr,
+                "--secret-env".to_owned(),
+                SIGNER_ENV.to_owned(),
+                "--output".to_owned(),
+                "json".to_owned(),
+            ]
+        }
+        FloorRoute::PaySubmitOnly => {
+            let xdr = stage_pay_envelope(&rpc.uri(), &signer, &owner, true);
+            vec![
+                "pay".to_owned(),
+                DESTINATION.to_owned(),
+                "1 XLM".to_owned(),
+                "--source".to_owned(),
+                signer.public().to_owned(),
+                "--submit-only".to_owned(),
+                xdr,
+                "--output".to_owned(),
+                "json".to_owned(),
+            ]
+        }
+        FloorRoute::Claim => Verb::Claim.args(signer.public(), issuer.public()),
+        FloorRoute::ClaimBuildOnly => vec![
+            "claim".to_owned(),
+            BALANCE_ID_HEX64.to_owned(),
+            "--source".to_owned(),
+            signer.public().to_owned(),
+            "--build-only".to_owned(),
+            "--output".to_owned(),
+            "json".to_owned(),
+        ],
+        FloorRoute::ClaimSignOnly => {
+            let xdr = stage_claim_envelope(&rpc.uri(), &signer, &owner, false);
+            vec![
+                "claim".to_owned(),
+                BALANCE_ID_HEX64.to_owned(),
+                "--source".to_owned(),
+                signer.public().to_owned(),
+                "--sign-only".to_owned(),
+                xdr,
+                "--secret-env".to_owned(),
+                SIGNER_ENV.to_owned(),
+                "--output".to_owned(),
+                "json".to_owned(),
+            ]
+        }
+        FloorRoute::ClaimSubmitOnly => {
+            let xdr = stage_claim_envelope(&rpc.uri(), &signer, &owner, true);
+            vec![
+                "claim".to_owned(),
+                BALANCE_ID_HEX64.to_owned(),
+                "--source".to_owned(),
+                signer.public().to_owned(),
+                "--submit-only".to_owned(),
+                xdr,
+                "--output".to_owned(),
+                "json".to_owned(),
+            ]
+        }
+        FloorRoute::Trustline => Verb::Trustline.args(signer.public(), issuer.public()),
+        FloorRoute::Create => Verb::Create.args(signer.public(), issuer.public()),
+    };
+    args.extend(["--profile".to_owned(), PROFILE.to_owned()]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let run = home.run(
+        &argv,
+        &[(SIGNER_ENV, signer.secret()), (COUNT_SIGNS_ENV, "1")],
+    );
+    assert_eq!(run.code, 1, "{} stderr={}", run.stdout, run.stderr);
+    let actual = normalize(&run.stdout);
+    assert_eq!(actual, route.expected(kind), "{actual}");
+    assert_refusal_wrote_nothing(&home, &ledger, &window_path, window_before.as_deref());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_sign_only_account_floor_refused_wire_text() {
+    check_route_floor(FloorRoute::PaySignOnly, FloorKind::FloorRefused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_submit_only_account_floor_refused_wire_text() {
+    check_route_floor(FloorRoute::PaySubmitOnly, FloorKind::FloorRefused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_sign_only_account_unread_wire_text() {
+    check_route_floor(FloorRoute::PaySignOnly, FloorKind::Unread).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn claim_account_floor_refused_wire_text() {
+    check_route_floor(FloorRoute::Claim, FloorKind::FloorRefused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn claim_account_unread_wire_text() {
+    check_route_floor(FloorRoute::Claim, FloorKind::Unread).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn claim_sign_only_account_floor_refused_wire_text() {
+    check_route_floor(FloorRoute::ClaimSignOnly, FloorKind::FloorRefused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn claim_submit_only_account_floor_refused_wire_text() {
+    check_route_floor(FloorRoute::ClaimSubmitOnly, FloorKind::FloorRefused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn claim_sign_only_account_unread_wire_text() {
+    check_route_floor(FloorRoute::ClaimSignOnly, FloorKind::Unread).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn trustline_account_floor_refused_wire_text() {
+    check_route_floor(FloorRoute::Trustline, FloorKind::FloorRefused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn trustline_account_unread_wire_text() {
+    check_route_floor(FloorRoute::Trustline, FloorKind::Unread).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn create_account_floor_refused_wire_text() {
+    check_route_floor(FloorRoute::Create, FloorKind::FloorRefused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn create_account_unread_wire_text() {
+    check_route_floor(FloorRoute::Create, FloorKind::Unread).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_build_only_account_floor_refused_wire_text() {
+    check_route_floor(FloorRoute::PayBuildOnly, FloorKind::FloorRefused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn claim_build_only_account_floor_refused_wire_text() {
+    check_route_floor(FloorRoute::ClaimBuildOnly, FloorKind::FloorRefused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn trustline_held_under_floor_and_reserve_passes_wire_text() {
+    let signer = Keypair::from_seed(SIGNER_SEED);
+    let owner = Keypair::from_seed(OWNER_SEED);
+    let issuer = Keypair::from_seed(ISSUER_SEED);
+    // 1.6 XLM with 1 subentry (the held USD trustline): passes 1.5 XLM reserve only when the floor read requests the trustline.
+    let ledger = ClassicLedger::new(
+        &[issuer.public()],
+        &[
+            (
+                account_ledger_key_xdr(signer.public()),
+                account_entry_xdr(signer.public(), 16_000_000, 1),
+            ),
+            (
+                trustline_ledger_key_xdr(signer.public(), "USD", issuer.public()),
+                trustline_entry_xdr(signer.public(), "USD", issuer.public(), 0),
+            ),
+        ],
+    );
+    let rpc = ledger.serve().await;
+    let home = IsolatedHome::new();
+    let document = v2_policy_document(
+        PROFILE,
+        &[policy_rule(
+            "stellar_trustline",
+            "stellar:testnet",
+            r#"[{ kind = "minimum_reserve", margin_stroops = 0 }, { kind = "balance_floor", min_stroops = "1" }]"#,
+            "allow",
+        )],
+    );
+    home.provision_v1_profile(
+        PROFILE,
+        &["--rpc-url", &rpc.uri()],
+        &signer,
+        &owner,
+        &document,
+    );
+    cover_native_history(&home);
+    let asset = format!("USD:{}", issuer.public());
+    let run = home.run(
+        &[
+            "trustline",
+            "--from",
+            signer.public(),
+            "--asset",
+            &asset,
+            "--limit-stroops",
+            "0",
+            "--profile",
+            PROFILE,
+        ],
+        &[(COUNT_SIGNS_ENV, "1")],
+    );
+    assert_eq!(run.code, 0, "{} stderr={}", run.stdout, run.stderr);
+    assert_eq!(home.sign_requests(), 1);
+    assert_eq!(ledger.sends(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[serial(mainnet_clock)]
+async fn sign_observer_panics_when_counter_path_is_directory() {
+    let signer = Keypair::from_seed(SIGNER_SEED);
+    let owner = Keypair::from_seed(OWNER_SEED);
+    let issuer = Keypair::from_seed(ISSUER_SEED);
+    let ledger = ClassicLedger::new(
+        &[signer.public(), DESTINATION, issuer.public()],
+        &[claimable_entry(signer.public())],
+    );
+    let rpc = ledger.serve().await;
+    let home = IsolatedHome::new();
+    home.provision_v1_profile(
+        PROFILE,
+        &["--rpc-url", &rpc.uri()],
+        &signer,
+        &owner,
+        &policy_document(
+            PROFILE,
+            &[policy_rule(
+                Verb::Pay.tool(),
+                "stellar:testnet",
+                "[]",
+                "allow",
+            )],
+        ),
+    );
+    std::fs::create_dir(home.path().join("sign-requests")).unwrap();
+    let mut args = Verb::Pay.args(signer.public(), issuer.public());
+    args.extend(["--profile".to_owned(), PROFILE.to_owned()]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = home
+        .command(&argv)
+        .env(SIGNER_ENV, signer.secret())
+        .env(COUNT_SIGNS_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "observer open failure must abort");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("acceptance sign counter"),
+        "expected observer open panic, got stderr={stderr}"
+    );
+    assert_eq!(ledger.sends(), 0);
 }

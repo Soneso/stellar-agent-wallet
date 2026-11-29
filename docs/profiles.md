@@ -1179,9 +1179,12 @@ decides `allow`, and sets `allow_opaque_signing = false`.
   `profile reset-window-state` keeps total-budget usage.
 - `stellar_pay` and `stellar_pay_commit` add `balance_floor` at `M`. The
   floor needs an observed account read with its reservation sum. Mainnet
-  `stellar-agent pay` supplies both, so a payment that would breach the floor
-  refuses `account.floor_refused`. Mainnet MCP `stellar_pay` reads both as
-  well. On either path a floor that passes still refuses `account.unread`
+  `stellar-agent pay` supplies both. With usable observed facts and covered
+  reservations, a breach refuses `account.floor_refused`. Mainnet MCP `stellar_pay` reads both as
+  well. These floor reads also apply to matching testnet rules, including
+  CLI build-only, sign-only, and submit-only pay routes and MCP pay commits.
+  The generated preset's rules match mainnet only.
+  A matched floor refuses `account.unread` before comparing the balance
   while the window store lacks the native coverage marker.
 - Each payment rule's `counterparty_allowlist` selects `G_ACCOUNT` and
   `C_ACCOUNT` with `allowlist = []`. G, M, and C recipients share that one

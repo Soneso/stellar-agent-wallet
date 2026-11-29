@@ -275,7 +275,7 @@ without a policy verdict.
 The policy engine returns one verdict:
 
 - `Allow`: the tool proceeds.
-- `Deny`: refused with wire code `policy.deny.<reason>`.
+- `Deny`: refused with wire code `policy.deny.<reason>` or the balance floor's `account.*` code.
 - `RequireApproval`: an out-of-band operator approval is required.
 
 ### Classic mainnet authorization
@@ -300,11 +300,14 @@ in one call. Under RequireApproval it takes two calls. [x402](#x402) describes
 both.
 
 Paired preparation refuses an undecodable envelope with `simulation.divergence`.
-On mainnet, a rule with `balance_floor` adds an endpoint readiness check and an
-operating account read to the preparation and commit of `stellar_pay`,
-`stellar_claim`, `stellar_trustline`, and `stellar_create_account`. A commit
-refuses `account.unread` when its rule's floor is missing or below the
-preparation rule's floor.
+On testnet and mainnet, a matched `balance_floor` adds an endpoint readiness
+check and an observed operating account read with retained reservations to
+the preparation and commit of `stellar_pay`, `stellar_claim`,
+`stellar_trustline`, and `stellar_create_account`.
+Off mainnet, each commit selects floors from its own rule. A floor only on
+the preparation rule adds no floor readiness, account, or history read to the commit.
+On mainnet, commits consider both rules and refuse `account.unread` when the
+commit rule's floor is missing or below the preparation rule's floor.
 A denied rule retains its wire code, `policy.deny.*` or a balance floor's
 `account.*`; an unknown decision uses
 `policy.unexpected_decision`. None of these refusals persists an approval.
@@ -1194,7 +1197,7 @@ returns the plain fields plus `authorization`, `home_domain`, and
 `payto_anchored`. `authorization` contains the Bearer JWT companion.
 
 For the plain tool, authorization refusals use
-`network.mainnet_authorization_refused`. Policy denials keep `policy.deny.*`.
+`network.mainnet_authorization_refused`. Policy denials keep `policy.deny.*` or the balance floor's `account.*` code.
 Other payment errors keep their own codes. For the authenticated tool,
 authorization refusals identify the withheld payment payload. Policy, endpoint,
 and witness errors keep their codes. Other payment-build failures use

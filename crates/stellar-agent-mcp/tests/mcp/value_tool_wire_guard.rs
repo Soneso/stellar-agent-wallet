@@ -14,14 +14,23 @@
     reason = "test-only"
 )]
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
 use serde_json::{Value, json};
 use serial_test::serial;
-use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::profile::receipt::default_receipts_dir;
+use stellar_agent_core::profile::schema::{
+    Profile, default_approval_dir, default_policy_dir, default_policy_window_state_path_for,
+};
 use stellar_agent_mcp::server::{
     StellarClaimArgs, StellarClaimCommitArgs, StellarCreateAccountArgs,
     StellarCreateAccountCommitArgs, StellarPayArgs, StellarPayCommitArgs, StellarTrustlineArgs,
     StellarTrustlineCommitArgs, WalletServer, X402AuthenticatedPaymentArgs, X402CreatePaymentArgs,
 };
+use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_test_support::keyring_mock;
 use stellar_agent_test_support::xdr_fixtures::{
     account_entry_xdr_with_seq, account_ledger_key_xdr,
@@ -660,4 +669,723 @@ async fn x402_authenticated_payment_wire_text() {
         .await
         .unwrap();
     assert_text(Text::X402AuthenticatedPayment, &result);
+}
+
+// Past the unexported 300 s native-coverage establishment allowance so an observation now is covered.
+const NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS: u64 = 360_000;
+
+// 1 ms past MAX_OBSERVATION_AGE_MS so the staleness threshold rejects the observation.
+const STALE_OBSERVATION_AGE_MS: u64 =
+    stellar_agent_core::policy::v1::criteria::balance_floor::MAX_OBSERVATION_AGE_MS + 1;
+
+#[derive(Clone, Copy, Debug)]
+enum PayRefusal {
+    TotalBudgetExhausted,
+    UnlistedBudgetExceeded,
+    MemoBindingMismatch,
+    AccountFloorRefused,
+    AccountUnread,
+    AccountStale,
+}
+
+impl PayRefusal {
+    fn account(self) -> &'static str {
+        match self {
+            Self::TotalBudgetExhausted => "acct-refuse-total-budget",
+            Self::UnlistedBudgetExceeded => "acct-refuse-unlisted-budget",
+            Self::MemoBindingMismatch => "acct-refuse-memo-binding",
+            Self::AccountFloorRefused => "acct-refuse-floor",
+            Self::AccountUnread => "acct-refuse-unread",
+            Self::AccountStale => "acct-refuse-stale",
+        }
+    }
+
+    fn expected(self) -> &'static str {
+        match self {
+            Self::TotalBudgetExhausted => {
+                include_str!("value_tool_wire_guard/pay_total_budget_exhausted.json")
+            }
+            Self::UnlistedBudgetExceeded => {
+                include_str!("value_tool_wire_guard/pay_unlisted_budget_exceeded.json")
+            }
+            Self::MemoBindingMismatch => {
+                include_str!("value_tool_wire_guard/pay_memo_binding_mismatch.json")
+            }
+            Self::AccountFloorRefused => {
+                include_str!("value_tool_wire_guard/pay_account_floor_refused.json")
+            }
+            Self::AccountUnread => include_str!("value_tool_wire_guard/pay_account_unread.json"),
+            Self::AccountStale => include_str!("value_tool_wire_guard/pay_account_stale.json"),
+        }
+    }
+
+    fn criteria(self, destination: &str) -> String {
+        match self {
+            Self::TotalBudgetExhausted => {
+                r#"[{ kind = "total_budget", asset = "native", max_stroops = "5000000" }]"#.to_owned()
+            }
+            Self::UnlistedBudgetExceeded => r#"[{ kind = "counterparty_allowlist", kinds = ["G_ACCOUNT"], allowlist = [], unlisted = { mode = "budget", asset = "native", per_tx_stroops = "5000000", per_period_stroops = "20000000", window = "1d" } }]"#.to_owned(),
+            Self::MemoBindingMismatch => format!(
+                r#"[{{"kind" = "memo_binding", "bindings" = [{{"destination" = "{destination}", "kind" = "id", "value" = "42"}}] }}]"#
+            ),
+            Self::AccountFloorRefused => format!(
+                r#"[{{"kind" = "balance_floor", "min_stroops" = "{SOURCE_BALANCE_STROOPS}"}}]"#
+            ),
+            Self::AccountUnread | Self::AccountStale => {
+                r#"[{ kind = "balance_floor", min_stroops = "1" }]"#.to_owned()
+            }
+        }
+    }
+
+    fn covers_native_history(self) -> bool {
+        matches!(self, Self::AccountFloorRefused | Self::AccountStale)
+    }
+
+    fn stale_observation(self) -> bool {
+        matches!(self, Self::AccountStale)
+    }
+}
+
+fn error_result_text(result: &rmcp::model::CallToolResult) -> String {
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    result
+        .content
+        .iter()
+        .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn assert_refusal_text(refusal: PayRefusal, result: &rmcp::model::CallToolResult) {
+    let raw = error_result_text(result);
+    let actual = normalize(&raw);
+    assert_eq!(actual, refusal.expected(), "{refusal:?}: {actual}");
+}
+
+async fn mount_classic_rpc(entries: Vec<(String, String)>) -> MockServer {
+    let rpc = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({ "method": "getLedgers" }),
+        ))
+        .respond_with(AgedLedgers)
+        .with_priority(1)
+        .mount(&rpc)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(crate::common::TimeoutRpc::new(entries).confirming_in(CONFIRM_LEDGER))
+        .mount(&rpc)
+        .await;
+    rpc
+}
+
+async fn check_pay_refusal(refusal: PayRefusal) {
+    let _root = crate::common::isolated_data_root();
+    let account = refusal.account();
+    let seed = [0xe4; 32];
+    let owner_seed = [0xd4; 32];
+    let source = gstrkey_for_seed(seed);
+    let destination = gstrkey_for_seed([0xea; 32]);
+    let signer_reads = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::clone(&signer_reads);
+    keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+        "svc",
+        account,
+        Arc::new(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+        }),
+    )])
+    .unwrap();
+    install_test_nonce_key();
+    keyring_core::Entry::new("svc", account)
+        .unwrap()
+        .set_password(&sstrkey_for_seed(seed))
+        .unwrap();
+    crate::common::store_signer_identity("svc", account, seed);
+    let entries = vec![account_entry(&source), account_entry(&destination)];
+    let prep_rpc = mount_classic_rpc(entries.clone()).await;
+    let prep_profile = crate::common::testnet_profile_for_account(&prep_rpc.uri(), account);
+    let prep_server = WalletServer::new(prep_profile).unwrap();
+    let prep_args = || StellarPayArgs {
+        chain_id: "stellar:testnet".to_owned(),
+        source: source.clone(),
+        destination: destination.clone(),
+        amount: Some(serde_json::from_str(r#""1 XLM""#).unwrap()),
+        amount_in_stroops: None,
+        asset: "native".to_owned(),
+        memo_text: None,
+        memo_id: None,
+        memo_hash_hex: None,
+        memo_return_hex: None,
+        classic_base: None,
+        business_id: None,
+    };
+    let prepared_res = prep_server.call_stellar_pay(prep_args()).await.unwrap();
+    let prepared_json: Value = serde_json::from_str(&result_text(&prepared_res)).unwrap();
+    let nonce = prepared_json["data"]["nonce"].as_str().unwrap().to_owned();
+    let expires_at_unix_ms = prepared_json["data"]["expires_at_unix_ms"]
+        .as_u64()
+        .unwrap();
+    let envelope_xdr = prepared_json["data"]["envelope_xdr"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let rpc = mount_classic_rpc(entries).await;
+    let mut profile =
+        Profile::builder_testnet_named(account, "svc", account, "n-svc", "n-acct").build();
+    profile.rpc_url = rpc.uri();
+    crate::common::install_test_audit_key(&mut profile);
+    let owner = ed25519_dalek::SigningKey::from_bytes(&owner_seed);
+    let owner_address =
+        stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()).to_string();
+    keyring_core::Entry::new(
+        &profile.policy_owner_key_id.service,
+        &profile.policy_owner_key_id.account,
+    )
+    .unwrap()
+    .set_password(&owner_address)
+    .unwrap();
+    let criteria = refusal.criteria(&destination);
+    let body = format!(
+        "version = 2\nscope = \"profile:{account}\"\nsequence = 1\n\n\
+         [[rules]]\nmatch = {{ tool = \"stellar_pay\", chain = \"stellar:testnet\" }}\n\
+         criteria = {criteria}\ndecision = \"allow\"\n\n\
+         [[rules]]\nmatch = {{ tool = \"stellar_pay_commit\", chain = \"stellar:testnet\" }}\n\
+         criteria = {criteria}\ndecision = \"allow\"\n"
+    );
+    let canon = stellar_agent_core::policy::v1::canonical::canonical_bytes(&body).unwrap();
+    let digest = stellar_agent_core::policy::v1::signature::digest(&canon);
+    let sig = stellar_agent_core::policy::v1::signature::sign(&digest, &owner);
+    let signed = format!(
+        "{body}\n[signature]\nowner_id = \"{owner_address}\"\nsig = \"{}\"\n",
+        stellar_agent_core::hex::encode(&sig)
+    );
+    let policy_dir = default_policy_dir().unwrap();
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    std::fs::write(policy_dir.join(format!("{account}.toml")), signed).unwrap();
+    if refusal.covers_native_history() {
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            now - NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS,
+        );
+        PersistedWindowStore::for_profile(account)
+            .record_and_persist(&profile, &[])
+            .unwrap();
+    }
+    let server = WalletServer::new_with_policy_dir_for_test(profile.clone(), &policy_dir).unwrap();
+    let window_path = default_policy_window_state_path_for(account);
+    let window_before = std::fs::read(&window_path).ok();
+    signer_reads.store(0, Ordering::SeqCst);
+
+    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+    let _obs_clock = refusal
+        .stale_observation()
+        .then(|| stellar_agent_network::mainnet::clock::set_now_ms_for_test(now));
+    let _policy_clock = refusal.stale_observation().then(|| {
+        stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
+            now + STALE_OBSERVATION_AGE_MS,
+        )
+    });
+
+    let prepare = server.call_stellar_pay(prep_args()).await.unwrap();
+    assert_refusal_text(refusal, &prepare);
+
+    let commit = server
+        .call_stellar_pay_commit(StellarPayCommitArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source,
+            destination,
+            amount: Some("1 XLM".to_owned()),
+            amount_in_stroops: None,
+            asset: "native".to_owned(),
+            memo_text: None,
+            memo_id: None,
+            memo_hash_hex: None,
+            memo_return_hex: None,
+            nonce: Some(nonce),
+            expires_at_unix_ms: Some(expires_at_unix_ms),
+            envelope_xdr: Some(envelope_xdr),
+            approval_nonce: None,
+            approval_attestation: None,
+            business_id: None,
+        })
+        .await
+        .unwrap();
+    assert_refusal_text(refusal, &commit);
+
+    assert_eq!(signer_reads.load(Ordering::SeqCst), 0);
+    let methods = crate::common::received_methods(&rpc).await;
+    assert!(
+        !methods.iter().any(|method| method == "sendTransaction"),
+        "{methods:?}"
+    );
+    assert!(
+        crate::common::rows_of_kind(&crate::common::audit_rows(&profile), "value_action_pending")
+            .is_empty()
+    );
+    let approval_path = default_approval_dir()
+        .unwrap()
+        .join(format!("{account}.toml"));
+    assert!(
+        !approval_path.exists(),
+        "unexpected approval store file at {}",
+        approval_path.display()
+    );
+    let receipt_path = default_receipts_dir()
+        .unwrap()
+        .join(format!("{account}.json"));
+    assert!(
+        !receipt_path.exists(),
+        "unexpected receipt store file at {}",
+        receipt_path.display()
+    );
+    assert_eq!(std::fs::read(&window_path).ok(), window_before);
+    assert!(
+        PersistedWindowStore::for_profile(account)
+            .pending_reservations(&profile)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_total_budget_exhausted_wire_text() {
+    check_pay_refusal(PayRefusal::TotalBudgetExhausted).await;
+}
+
+#[tokio::test]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_unlisted_budget_exceeded_wire_text() {
+    check_pay_refusal(PayRefusal::UnlistedBudgetExceeded).await;
+}
+
+#[tokio::test]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_memo_binding_mismatch_wire_text() {
+    check_pay_refusal(PayRefusal::MemoBindingMismatch).await;
+}
+
+#[tokio::test]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_account_floor_refused_wire_text() {
+    check_pay_refusal(PayRefusal::AccountFloorRefused).await;
+}
+
+#[tokio::test]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_account_unread_wire_text() {
+    check_pay_refusal(PayRefusal::AccountUnread).await;
+}
+
+#[tokio::test]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_account_stale_wire_text() {
+    check_pay_refusal(PayRefusal::AccountStale).await;
+}
+
+fn prepare_fields(result: &rmcp::model::CallToolResult) -> (String, u64, String) {
+    let data: Value = serde_json::from_str(&result_text(result)).unwrap();
+    (
+        data["data"]["nonce"].as_str().unwrap().to_owned(),
+        data["data"]["expires_at_unix_ms"].as_u64().unwrap(),
+        data["data"]["envelope_xdr"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn signed_v2_commit_server(
+    account: &str,
+    seed: [u8; 32],
+    entries: Vec<(String, String)>,
+    prepare: (&str, &str),
+    commit: (&str, &str),
+    cover_native_history: bool,
+) -> (MockServer, WalletServer, Arc<AtomicUsize>) {
+    let (prepare_tool, prepare_criteria) = prepare;
+    let (commit_tool, commit_criteria) = commit;
+    let owner_seed = [0xd5; 32];
+    let signer_reads = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::clone(&signer_reads);
+    keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+        "svc",
+        account,
+        Arc::new(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+        }),
+    )])
+    .unwrap();
+    install_test_nonce_key();
+    keyring_core::Entry::new("svc", account)
+        .unwrap()
+        .set_password(&sstrkey_for_seed(seed))
+        .unwrap();
+    crate::common::store_signer_identity("svc", account, seed);
+    let rpc = mount_classic_rpc(entries).await;
+    let mut profile =
+        Profile::builder_testnet_named(account, "svc", account, "n-svc", "n-acct").build();
+    profile.rpc_url = rpc.uri();
+    crate::common::install_test_audit_key(&mut profile);
+    let owner = ed25519_dalek::SigningKey::from_bytes(&owner_seed);
+    let owner_address =
+        stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()).to_string();
+    keyring_core::Entry::new(
+        &profile.policy_owner_key_id.service,
+        &profile.policy_owner_key_id.account,
+    )
+    .unwrap()
+    .set_password(&owner_address)
+    .unwrap();
+    let body = format!(
+        "version = 2\nscope = \"profile:{account}\"\nsequence = 1\n\n\
+         [[rules]]\nmatch = {{ tool = \"{prepare_tool}\", chain = \"stellar:testnet\" }}\n\
+         criteria = {prepare_criteria}\ndecision = \"allow\"\n\n\
+         [[rules]]\nmatch = {{ tool = \"{commit_tool}\", chain = \"stellar:testnet\" }}\n\
+         criteria = {commit_criteria}\ndecision = \"allow\"\n"
+    );
+    let canon = stellar_agent_core::policy::v1::canonical::canonical_bytes(&body).unwrap();
+    let digest = stellar_agent_core::policy::v1::signature::digest(&canon);
+    let sig = stellar_agent_core::policy::v1::signature::sign(&digest, &owner);
+    let signed = format!(
+        "{body}\n[signature]\nowner_id = \"{owner_address}\"\nsig = \"{}\"\n",
+        stellar_agent_core::hex::encode(&sig)
+    );
+    let policy_dir = default_policy_dir().unwrap();
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    std::fs::write(policy_dir.join(format!("{account}.toml")), signed).unwrap();
+    if cover_native_history {
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            now - NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS,
+        );
+        PersistedWindowStore::for_profile(account)
+            .record_and_persist(&profile, &[])
+            .unwrap();
+    }
+    let server = WalletServer::new_with_policy_dir_for_test(profile, &policy_dir).unwrap();
+    signer_reads.store(0, Ordering::SeqCst);
+    (rpc, server, signer_reads)
+}
+
+fn assert_no_floor_read(methods: &[String], expected_ledger_entry_reads: usize) {
+    assert!(
+        !methods.iter().any(|method| method == "getHealth"
+            || method == "getLedgers"
+            || method == "getLatestLedger"),
+        "expected no floor readiness read on commit: {methods:?}"
+    );
+    let ledger_entry_reads = methods
+        .iter()
+        .filter(|method| method.as_str() == "getLedgerEntries")
+        .count();
+    assert_eq!(
+        ledger_entry_reads, expected_ledger_entry_reads,
+        "expected no extra floor account read on commit: {methods:?}"
+    );
+    assert!(
+        methods.iter().any(|method| method == "sendTransaction"),
+        "expected commit to submit: {methods:?}"
+    );
+}
+
+#[tokio::test]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_commit_skips_prepare_only_floor_off_mainnet() {
+    let _root = crate::common::isolated_data_root();
+    let account = "acct-h1-pay-noread";
+    let seed = [0xe4; 32];
+    let source = gstrkey_for_seed(seed);
+    let destination = gstrkey_for_seed([0xea; 32]);
+    let entries = vec![account_entry(&source), account_entry(&destination)];
+    let (_prep_rpc, prep_server) = classic_server(account, seed, entries.clone()).await;
+    let prepared_res = prep_server
+        .call_stellar_pay(StellarPayArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source: source.clone(),
+            destination: destination.clone(),
+            amount: Some(serde_json::from_str(r#""1 XLM""#).unwrap()),
+            amount_in_stroops: None,
+            asset: "native".to_owned(),
+            memo_text: None,
+            memo_id: None,
+            memo_hash_hex: None,
+            memo_return_hex: None,
+            classic_base: None,
+            business_id: None,
+        })
+        .await
+        .unwrap();
+    let (nonce, expires_at_unix_ms, envelope_xdr) = prepare_fields(&prepared_res);
+    // Floor only on stellar_pay, unrestricted stellar_pay_commit, uncovered window history.
+    let floor =
+        format!(r#"[{{"kind" = "balance_floor", "min_stroops" = "{SOURCE_BALANCE_STROOPS}"}}]"#);
+    let (rpc, server, _) = signed_v2_commit_server(
+        account,
+        seed,
+        entries,
+        ("stellar_pay", &floor),
+        ("stellar_pay_commit", "[]"),
+        false,
+    )
+    .await;
+    let commit = server
+        .call_stellar_pay_commit(StellarPayCommitArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source,
+            destination,
+            amount: Some("1 XLM".to_owned()),
+            amount_in_stroops: None,
+            asset: "native".to_owned(),
+            memo_text: None,
+            memo_id: None,
+            memo_hash_hex: None,
+            memo_return_hex: None,
+            nonce: Some(nonce),
+            expires_at_unix_ms: Some(expires_at_unix_ms),
+            envelope_xdr: Some(envelope_xdr),
+            approval_nonce: None,
+            approval_attestation: None,
+            business_id: None,
+        })
+        .await
+        .unwrap();
+    assert_text(Text::PayCommit, &commit);
+    let methods = crate::common::received_methods(&rpc).await;
+    assert_no_floor_read(&methods, 4);
+}
+
+#[tokio::test]
+#[serial]
+#[serial(mainnet_clock)]
+async fn pay_commit_evaluates_commit_floor_off_mainnet() {
+    let _root = crate::common::isolated_data_root();
+    let account = "acct-h1-pay-commit-floor";
+    let seed = [0xe4; 32];
+    let source = gstrkey_for_seed(seed);
+    let destination = gstrkey_for_seed([0xea; 32]);
+    let entries = vec![account_entry(&source), account_entry(&destination)];
+    let (_prep_rpc, prep_server) = classic_server(account, seed, entries.clone()).await;
+    let prepared_res = prep_server
+        .call_stellar_pay(StellarPayArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source: source.clone(),
+            destination: destination.clone(),
+            amount: Some(serde_json::from_str(r#""1 XLM""#).unwrap()),
+            amount_in_stroops: None,
+            asset: "native".to_owned(),
+            memo_text: None,
+            memo_id: None,
+            memo_hash_hex: None,
+            memo_return_hex: None,
+            classic_base: None,
+            business_id: None,
+        })
+        .await
+        .unwrap();
+    let (nonce, expires_at_unix_ms, envelope_xdr) = prepare_fields(&prepared_res);
+    // Unrestricted stellar_pay, breaching floor on stellar_pay_commit with covered history.
+    let floor =
+        format!(r#"[{{"kind" = "balance_floor", "min_stroops" = "{SOURCE_BALANCE_STROOPS}"}}]"#);
+    let (rpc, server, signer_reads) = signed_v2_commit_server(
+        account,
+        seed,
+        entries,
+        ("stellar_pay", "[]"),
+        ("stellar_pay_commit", &floor),
+        true,
+    )
+    .await;
+    let commit = server
+        .call_stellar_pay_commit(StellarPayCommitArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source,
+            destination,
+            amount: Some("1 XLM".to_owned()),
+            amount_in_stroops: None,
+            asset: "native".to_owned(),
+            memo_text: None,
+            memo_id: None,
+            memo_hash_hex: None,
+            memo_return_hex: None,
+            nonce: Some(nonce),
+            expires_at_unix_ms: Some(expires_at_unix_ms),
+            envelope_xdr: Some(envelope_xdr),
+            approval_nonce: None,
+            approval_attestation: None,
+            business_id: None,
+        })
+        .await
+        .unwrap();
+    assert_refusal_text(PayRefusal::AccountFloorRefused, &commit);
+    assert_eq!(signer_reads.load(Ordering::SeqCst), 0);
+    let methods = crate::common::received_methods(&rpc).await;
+    assert!(
+        !methods.iter().any(|method| method == "sendTransaction"),
+        "{methods:?}"
+    );
+}
+
+#[tokio::test]
+#[serial]
+#[serial(mainnet_clock)]
+async fn claim_commit_skips_prepare_only_floor_off_mainnet() {
+    let _root = crate::common::isolated_data_root();
+    let account = "acct-h1-claim-noread";
+    let seed = [0xe7; 32];
+    let claimant = gstrkey_for_seed(seed);
+    let entries = vec![account_entry(&claimant), claimable_entry(&claimant)];
+    let (_prep_rpc, prep_server) = classic_server(account, seed, entries.clone()).await;
+    let prepared_res = prep_server
+        .call_stellar_claim(StellarClaimArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            balance_id: BALANCE_ID_HEX64.to_owned(),
+            source_account: Some(claimant.clone()),
+            business_id: None,
+        })
+        .await
+        .unwrap();
+    let (nonce, expires_at_unix_ms, envelope_xdr) = prepare_fields(&prepared_res);
+    // Floor only on stellar_claim, unrestricted stellar_claim_commit, uncovered window history.
+    let floor =
+        format!(r#"[{{"kind" = "balance_floor", "min_stroops" = "{SOURCE_BALANCE_STROOPS}"}}]"#);
+    let (rpc, server, _) = signed_v2_commit_server(
+        account,
+        seed,
+        entries,
+        ("stellar_claim", &floor),
+        ("stellar_claim_commit", "[]"),
+        false,
+    )
+    .await;
+    let commit = server
+        .call_stellar_claim_commit(StellarClaimCommitArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            balance_id: BALANCE_ID_HEX64.to_owned(),
+            source_account: Some(claimant),
+            nonce: Some(nonce),
+            expires_at_unix_ms: Some(expires_at_unix_ms),
+            envelope_xdr: Some(envelope_xdr),
+            approval_nonce: None,
+            approval_attestation: None,
+            business_id: None,
+        })
+        .await
+        .unwrap();
+    assert_text(Text::ClaimCommit, &commit);
+    let methods = crate::common::received_methods(&rpc).await;
+    assert_no_floor_read(&methods, 3);
+}
+
+#[tokio::test]
+#[serial]
+#[serial(mainnet_clock)]
+async fn trustline_commit_skips_prepare_only_floor_off_mainnet() {
+    let _root = crate::common::isolated_data_root();
+    let account = "acct-h1-trustline-noread";
+    let seed = [0xe6; 32];
+    let source = gstrkey_for_seed(seed);
+    let entries = vec![account_entry(&source), account_entry(USDC_TESTNET_ISSUER)];
+    let (_prep_rpc, prep_server) = classic_server(account, seed, entries.clone()).await;
+    let prepared_res = prep_server
+        .call_stellar_trustline(StellarTrustlineArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            from: source.clone(),
+            asset: "USDC".to_owned(),
+            limit_stroops: Some("1000000000".to_owned()),
+            classic_base: None,
+            business_id: None,
+        })
+        .await
+        .unwrap();
+    let (nonce, expires_at_unix_ms, envelope_xdr) = prepare_fields(&prepared_res);
+    // Floor only on stellar_trustline, unrestricted stellar_trustline_commit, uncovered history.
+    let floor =
+        format!(r#"[{{"kind" = "balance_floor", "min_stroops" = "{SOURCE_BALANCE_STROOPS}"}}]"#);
+    let (rpc, server, _) = signed_v2_commit_server(
+        account,
+        seed,
+        entries,
+        ("stellar_trustline", &floor),
+        ("stellar_trustline_commit", "[]"),
+        false,
+    )
+    .await;
+    let commit = server
+        .call_stellar_trustline_commit(StellarTrustlineCommitArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            from: source,
+            nonce: Some(nonce),
+            expires_at_unix_ms: Some(expires_at_unix_ms),
+            envelope_xdr: Some(envelope_xdr),
+            approval_nonce: None,
+            approval_attestation: None,
+            business_id: None,
+        })
+        .await
+        .unwrap();
+    assert_text(Text::TrustlineCommit, &commit);
+    let methods = crate::common::received_methods(&rpc).await;
+    assert_no_floor_read(&methods, 3);
+}
+
+#[tokio::test]
+#[serial]
+#[serial(mainnet_clock)]
+async fn create_account_commit_skips_prepare_only_floor_off_mainnet() {
+    let _root = crate::common::isolated_data_root();
+    let account = "acct-h1-create-noread";
+    let seed = [0xe5; 32];
+    let source = gstrkey_for_seed(seed);
+    let destination = gstrkey_for_seed([0xeb; 32]);
+    let entries = vec![account_entry(&source)];
+    let (_prep_rpc, prep_server) = classic_server(account, seed, entries.clone()).await;
+    let prepared_res = prep_server
+        .call_stellar_create_account(StellarCreateAccountArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source: source.clone(),
+            destination: destination.clone(),
+            starting_balance: serde_json::from_str(r#""2 XLM""#).unwrap(),
+            classic_base: None,
+            business_id: None,
+        })
+        .await
+        .unwrap();
+    let (nonce, expires_at_unix_ms, envelope_xdr) = prepare_fields(&prepared_res);
+    // Floor only on stellar_create_account, unrestricted commit, uncovered window history.
+    let floor =
+        format!(r#"[{{"kind" = "balance_floor", "min_stroops" = "{SOURCE_BALANCE_STROOPS}"}}]"#);
+    let (rpc, server, _) = signed_v2_commit_server(
+        account,
+        seed,
+        entries,
+        ("stellar_create_account", &floor),
+        ("stellar_create_account_commit", "[]"),
+        false,
+    )
+    .await;
+    let commit = server
+        .call_stellar_create_account_commit(StellarCreateAccountCommitArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source,
+            destination,
+            starting_balance: serde_json::from_str(r#""2 XLM""#).unwrap(),
+            nonce: Some(nonce),
+            expires_at_unix_ms: Some(expires_at_unix_ms),
+            envelope_xdr: Some(envelope_xdr),
+            approval_nonce: None,
+            approval_attestation: None,
+            business_id: None,
+        })
+        .await
+        .unwrap();
+    assert_text(Text::CreateAccountCommit, &commit);
+    let methods = crate::common::received_methods(&rpc).await;
+    assert_no_floor_read(&methods, 2);
 }

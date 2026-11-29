@@ -176,7 +176,7 @@ impl WalletServer {
         };
         // The rebuild reads the source once the endpoint shows the sequence
         // this process last confirmed for it, as the envelope route reads it.
-        // This read is the policy gate's account view.
+        // Policy uses this read unless a matched floor supplies another observed view.
         let source_view = match crate::sequence_floor::fetch_account_with_sequence_catchup(
             &self.sequence_floor,
             client,
@@ -224,11 +224,12 @@ impl WalletServer {
         .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
         args["chain_id"] = serde_json::Value::String(commit.chain_id.to_owned());
         let floor = match self
-            .classic_floor_source_requesting(
+            .classic_commit_floor_source_requesting(
                 client,
                 &rebuilt.account.account_id,
                 &requested,
-                &[commit.commit_tool, commit.prepare_tool],
+                commit.commit_tool,
+                commit.prepare_tool,
             )
             .await
         {

@@ -13,13 +13,13 @@
 //!    serving another network is refused before it answers any read.
 //! 3. Live issuer account fetch via `fetch_account` → `AccountFlagsView`
 //!    (for the clawback gate).
-//! 4. Source account fetch via `fetch_account` (for the policy gate's
-//!    `account_view`; sequence number consumed at envelope-build time).
+//! 4. Source account fetch via `fetch_account` for the envelope sequence.
+//!    Policy reuses it unless a matched floor requires another observed read.
 //! 5. Fee resolution, with the profile's per-operation fee as the default
 //!    source, and the unsigned `ChangeTrust` envelope via
 //!    `ClassicOpBuilder::change_trust`, so the policy counts the fee.
 //! 6. Operator policy evaluation: the shared
-//!    [`crate::commands::policy_engine::build_v1_policy_engine`]
+//!    [`crate::commands::policy_engine::load_policy_engine`]
 //!    (V1 `NoopPolicyEngine` / `PolicyEngineV1`; fail-closed on build
 //!    failures), once both views from steps 3-4 are populated, with the
 //!    envelope's total fee in the arguments. A denial is a clean refusal that
@@ -57,13 +57,15 @@
 //!
 //! # Policy engine
 //!
-//! Uses `commands::policy_engine::build_v1_policy_engine`, shared with the
-//! `vault` and `trade` CLI commands. Policy evaluation uses
+//! Uses `commands::policy_engine::load_policy_engine`, shared with the
+//! classic CLI verbs. Policy evaluation uses
 //! `evaluate_value_moving_policy`; `derive_value_class` derives the `Trustline`
 //! leg from `policy_args`. `commands::policy_engine::trustline_policy_args`
 //! builds those arguments with the MCP `stellar_trustline` tool's
 //! `{from, asset}` dispatch fields.
-//! `account_view` is the fetched source account; `identity_view` is `None`
+//! A matched balance floor supplies an observed source read with retained
+//! reservations and the requested trustline as `account_view`.
+//! Otherwise, policy uses the original source read. `identity_view` is `None`
 //! (the issuer's on-chain `home_domain` is self-asserted and must not feed
 //! allowlist matching, so identity-class criteria configured on this verb
 //! fail closed).
@@ -118,8 +120,9 @@ use stellar_agent_network::mainnet::MainnetConsumer;
 use stellar_agent_network::{ClassicFeeChoice, MainnetEndpointFlags};
 
 use crate::commands::policy_engine::{
-    build_v1_policy_engine, effective_classic_fee_cap, envelope_total_fee, evaluate_mainnet_policy,
-    evaluate_value_moving_policy, load_mainnet_policy_engine, mainnet_floor_source_requesting,
+    FloorRequest, classic_floor_source_requesting, effective_classic_fee_cap, envelope_total_fee,
+    evaluate_mainnet_policy, evaluate_value_moving_policy, floor_error_envelope,
+    load_mainnet_policy_engine, load_policy_engine, mainnet_floor_source_requesting,
     reload_mainnet_policy_engine, trustline_policy_args, with_total_fee,
 };
 
@@ -428,8 +431,8 @@ where
         .as_ref()
         .and_then(|v| v.account_flags.clone());
 
-    // ── GATE 3: Fetch source account (feeds the policy gate's account_view;
-    // sequence number also consumed by the envelope build below) ────────────
+    // Fetch the source for the envelope sequence and the policy's fallback view.
+    // A matched balance floor supplies a separate observed source read.
     let requested = Asset::trustline_request(&resolved.code, &resolved.issuer);
     let source_account_view = match fetch_account(&rpc_client, &args.from, &requested).await {
         Ok(v) => v,
@@ -491,41 +494,55 @@ where
     // `stellar_trustline` twin, which derives its `Trustline` leg from the
     // dispatch args via `derive_value_class` rather than a typed builder) ────
     crate::commands::submission_record::observe_intents(&profile, &profile_name).await;
-    let policy_engine = match build_v1_policy_engine(
-        "trustline",
-        &profile.policy.engine,
-        &profile,
-        &profile_name,
-    ) {
-        Ok(pe) => pe,
-        Err(msg) => {
-            return write_envelope(
-                out,
-                &Envelope::<()>::err_raw(
-                    msg.code_or("trustline.policy_engine_unavailable"),
-                    msg.to_string(),
-                ),
-                1,
-            );
-        }
+    let loaded =
+        match load_policy_engine("trustline", &profile.policy.engine, &profile, &profile_name) {
+            Ok(loaded) => loaded,
+            Err(msg) => {
+                return write_envelope(
+                    out,
+                    &Envelope::<()>::err_raw(
+                        msg.code_or("trustline.policy_engine_unavailable"),
+                        msg.to_string(),
+                    ),
+                    1,
+                );
+            }
+        };
+    let floor = match classic_floor_source_requesting(
+        loaded.v1.as_deref(),
+        FloorRequest {
+            client: &rpc_client,
+            profile: &profile,
+            profile_name: &profile_name,
+            chain_id,
+            tool_name: "stellar_trustline",
+            source: &source_account_view.account_id,
+            trustline_assets: &requested,
+        },
+    )
+    .await
+    {
+        Ok(floor) => floor,
+        Err(e) => return write_envelope(out, &floor_error_envelope(&e, "trustline"), 1),
     };
     // The leg names the asset the envelope carries: the resolved code and issuer.
     let leg_asset = format!("{}:{}", resolved.code, resolved.issuer);
     let policy_args = with_total_fee(trustline_policy_args(&args.from, &leg_asset), total_fee);
-    // `account_view` is the fetched source account (feeds `minimum_reserve`).
+    // A matched balance floor supplies account_view with the requested trustline.
+    // Otherwise, minimum_reserve uses the original source account read.
     // `identity_view` stays `None`, matching the MCP twin: the issuer's
     // self-asserted `home_domain` must not feed allowlist matching, so
     // identity-class criteria configured on this verb fail closed.
     let source_adapter = AccountViewAdapter::new(&source_account_view);
     let trustline_effects = match evaluate_value_moving_policy(
-        policy_engine.as_ref(),
+        loaded.engine.as_ref(),
         &profile,
         "stellar_trustline",
         stellar_agent_core::policy::ToolValueKind::MovesValue,
         chain_id,
         &policy_args,
         "trustline",
-        Some(&source_adapter),
+        Some(FloorSource::view_or(floor.as_ref(), &source_adapter)),
         None,
     ) {
         Ok(effects) => effects,
@@ -1474,7 +1491,7 @@ where
     .await
     {
         Ok(floor) => floor,
-        Err(e) => return write_envelope(out, &Envelope::<()>::err(&e), 1),
+        Err(e) => return write_envelope(out, &floor_error_envelope(&e, "trustline"), 1),
     };
     let source_adapter = AccountViewAdapter::new(&source_account_view);
     let evaluation = match evaluate_mainnet_policy(
@@ -3986,6 +4003,46 @@ pub(crate) mod tests {
             assert_refused_before_confirmation(&fixture, &run, "account.floor_refused").await;
         }
 
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn the_floor_unread_denial_renders_the_trustline_policy_envelope_on_mainnet() {
+            let fixture = Spec::new("mainnet-trustline-floor-unread-wire")
+                .primary(ledger(true, 0).entries_at_readiness_ledger())
+                .oracle(ledger(true, 0))
+                .rules(vec![trustline_rule("require_approval", &balance_floor(1))])
+                .build()
+                .await;
+            let signs_before =
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+            let mut out = Vec::new();
+            let code = run_with_dependencies(
+                &mainnet_args(&fixture),
+                fixture.loader(),
+                fixture.initializer(),
+                &mut out,
+            )
+            .await;
+            let raw = String::from_utf8(out).unwrap();
+            assert_eq!(code, 1, "{raw}");
+            assert_eq!(
+                crate::test_rpc::normalize_request_id(&raw),
+                "{\"ok\":false,\"error\":{\"code\":\"account.unread\",\"message\":\"trustline operation denied by operator policy\"},\"request_id\":\"REQUEST_ID\"}\n"
+            );
+            assert_eq!(
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
+                signs_before
+            );
+            assert!(fixture.sent_envelopes().await.is_empty());
+            assert!(
+                crate::common::mainnet_write_fixture::open_authorizations_of(
+                    fixture.name,
+                    stellar_agent_core::timefmt::now_unix_ms().unwrap()
+                )
+                .is_empty()
+            );
+            fixture.assert_no_consent_ceremony();
+        }
+
         /// Fee in the policy arguments, testnet.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
@@ -4088,5 +4145,83 @@ pub(crate) mod tests {
                 assert_eq!(state.bytes(), before);
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn trustline_policy_load_error_renders_code_and_verb() {
+        use stellar_agent_core::profile::schema::PolicyEngineKind;
+        use wiremock::{Mock, MockServer, matchers::method};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let primary = MockServer::start().await;
+        let source = stellar_strkey::ed25519::PublicKey([1; 32])
+            .to_string()
+            .to_string();
+        let issuer = stellar_strkey::ed25519::PublicKey([2; 32])
+            .to_string()
+            .to_string();
+        Mock::given(method("POST"))
+            .respond_with(crate::test_rpc::ClassicRpc::testnet(&[&source, &issuer]))
+            .mount(&primary)
+            .await;
+
+        let name = "trustline-load-err";
+        let mut v1_profile = Profile::builder_testnet_named(name, "signer", &source, "nonce", name)
+            .rpc_url(primary.uri())
+            .build();
+        v1_profile.policy.engine = PolicyEngineKind::V1;
+        let args = TrustlineArgs {
+            profile: Some(name.into()),
+            from: source.clone(),
+            asset: format!("USD:{issuer}"),
+            limit_stroops: None,
+            classic_base: Some("100".into()),
+            timeout_seconds: None,
+            business_id: None,
+        };
+        let mut out = Vec::new();
+        let code =
+            run_with_dependencies(&args, |_| Ok(v1_profile.clone()), || Ok(()), &mut out).await;
+        assert_eq!(code, 1);
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            value["error"]["code"], "trustline.policy_engine_unavailable",
+            "{value}"
+        );
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("trustline") && message.contains("fail closed"),
+            "{message}"
+        );
+
+        let mut noop_profile =
+            Profile::builder_testnet_named(name, "signer", &source, "nonce", name)
+                .rpc_url(primary.uri())
+                .build();
+        noop_profile.policy.engine = PolicyEngineKind::Noop;
+        let entry = &noop_profile.policy_owner_key_id;
+        stellar_agent_test_support::keyring_mock::inject_error(
+            &entry.service,
+            &entry.account,
+            keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let code =
+            run_with_dependencies(&args, |_| Ok(noop_profile.clone()), || Ok(()), &mut out).await;
+        assert_eq!(code, 1);
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            value["error"]["code"], "auth.keyring_platform_error",
+            "{value}"
+        );
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("trustline") && message.contains("fail closed"),
+            "{message}"
+        );
     }
 }

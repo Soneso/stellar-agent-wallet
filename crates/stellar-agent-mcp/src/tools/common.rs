@@ -1115,7 +1115,7 @@ pub(crate) fn build_tool_registry()
 
 /// Renders a typed policy denial as the wire error an agent branches on.
 ///
-/// The wire code is the reason's own `policy.deny.*` code and the message
+/// The wire code is the reason's `policy.deny.*` or `account.*` code; the message
 /// carries the redacted reason, so no structured detail is lost in the move
 /// from the JSON-RPC `data` field.
 ///
@@ -2213,9 +2213,9 @@ impl WalletServer {
         }))
     }
 
-    /// The observed source facts of the classic mainnet evaluations of
-    /// `tools`: `Some` when the server evaluates under a verified mainnet
-    /// policy whose first rule matching one of the tools carries a balance
+    /// The observed source facts of the classic evaluations of `tools`:
+    /// `Some` when the server evaluates under a verified policy whose
+    /// first rule matching one of the supplied tools carries a balance
     /// floor. One preparation or commit passes the same facts to each of its
     /// evaluations.
     ///
@@ -2248,7 +2248,7 @@ impl WalletServer {
         tools: &[&'static str],
     ) -> Result<Option<stellar_agent_network::policy_state::FloorSource>, ToolError> {
         use stellar_agent_network::policy_state::{FloorSource, floor_rule_matches};
-        let Some(policy) = self.mainnet_evaluation_policy() else {
+        let Some(policy) = self.verified_policy.as_deref() else {
             return Ok(None);
         };
         let engine = policy.engine();
@@ -2270,10 +2270,45 @@ impl WalletServer {
         .await
         .map(Some)
         .map_err(|error| {
-            ToolError::Business(ledger_err_result(&stellar_agent_core::WalletError::from(
-                error,
-            )))
+            let wallet_error = stellar_agent_core::WalletError::from(error);
+            ToolError::Business(
+                crate::tools::submission_record::policy_denial_result(&wallet_error)
+                    .unwrap_or_else(|| ledger_err_result(&wallet_error)),
+            )
         })
+    }
+
+    pub(crate) async fn classic_commit_floor_source(
+        &self,
+        client: &stellar_agent_network::StellarRpcClient,
+        source: &str,
+        commit_tool: &'static str,
+        prepare_tool: &'static str,
+    ) -> Result<Option<stellar_agent_network::policy_state::FloorSource>, ToolError> {
+        self.classic_commit_floor_source_requesting(client, source, &[], commit_tool, prepare_tool)
+            .await
+    }
+
+    pub(crate) async fn classic_commit_floor_source_requesting(
+        &self,
+        client: &stellar_agent_network::StellarRpcClient,
+        source: &str,
+        trustline_assets: &[stellar_agent_network::Asset],
+        commit_tool: &'static str,
+        prepare_tool: &'static str,
+    ) -> Result<Option<stellar_agent_network::policy_state::FloorSource>, ToolError> {
+        if self.mainnet_context.is_some() {
+            self.classic_floor_source_requesting(
+                client,
+                source,
+                trustline_assets,
+                &[commit_tool, prepare_tool],
+            )
+            .await
+        } else {
+            self.classic_floor_source_requesting(client, source, trustline_assets, &[commit_tool])
+                .await
+        }
     }
 
     /// Evaluates the paired commit before an admitted preparation persists approval.
@@ -2362,7 +2397,7 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// `policy.deny.<reason>` when the preparation name denies, and the
+    /// `policy.deny.<reason>` or `account.*` when the preparation name denies, and the
     /// evaluation's own refusal, such as `policy.engine_required` or
     /// `wallet.clock_error`, when it cannot evaluate. `account.unread` when
     /// the preparation name's rule carries a native `balance_floor` and the
@@ -2434,7 +2469,7 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// `policy.deny.<reason>` when the outer rule denies, on every chain;
+    /// The denial's wire code when the outer rule denies, on every chain;
     /// `policy.unexpected_decision` for an end that does not lie after the
     /// routed instant; and the outer evaluation's own refusals.
     #[allow(
@@ -2792,7 +2827,7 @@ fn invalid_policy_interval() -> ToolError {
 ///
 /// # Errors
 ///
-/// `policy.deny.<reason>` for a mainnet denial and
+/// `policy.deny.<reason>` or `account.*` for a mainnet denial and
 /// `policy.unexpected_decision` for a decision this build does not map or a
 /// lifetime the request cannot carry.
 fn stricter_outcome(
@@ -2911,7 +2946,7 @@ fn carried_outer_evaluation(
 ///
 /// # Errors
 ///
-/// `policy.deny.<reason>` for an outer denial and the refusals of
+/// The denial's wire code for an outer denial and the refusals of
 /// [`stricter_outcome`].
 fn compose_toolset_outer(
     routed: DispatchOutcome,
@@ -14440,6 +14475,23 @@ pub(crate) mod tests {
                 );
                 assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
             }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        async fn mcp_pay_commit_reads_prepare_floor_source_on_mainnet() {
+            // Mainnet keeps reading floor facts when only the prepare rule carries balance_floor.
+            let run =
+                ClassicRun::covered(Tool::Pay, |raw| with_floor(&raw, "stellar_pay", 1)).await;
+            let result = run.commit().await;
+            assert_eq!(result["error"]["code"], "account.unread", "{result}");
+            assert_eq!(
+                run.control.count("getHealth"),
+                2,
+                "mainnet commit still reads the prepare rule's floor source"
+            );
+            assert_eq!(run.control.count("sendTransaction"), 0);
         }
 
         async fn preparation_floor_matrix(tools: &[Tool]) {

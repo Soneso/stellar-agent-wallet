@@ -1534,6 +1534,11 @@ pub fn policy_now_ms() -> Result<u64, WalletLifecycleError> {
         if let Some(now) = QUERY_TIME.get() {
             return Ok(now);
         }
+        if let Ok(raw) = std::env::var("STELLAR_AGENT_TEST_POLICY_NOW_MS")
+            && let Ok(now) = raw.parse::<u64>()
+        {
+            return Ok(now);
+        }
     }
     crate::timefmt::now_unix_ms()
 }
