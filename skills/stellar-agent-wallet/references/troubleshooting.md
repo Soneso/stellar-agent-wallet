@@ -137,7 +137,7 @@ run.
 The policy engine evaluates every gated call before any signing, returning
 Allow, Deny, or RequireApproval. Reads the decision needs, such as the source
 account, can run first. The Noop engine allows every testnet action except
-`smart-account multicall`, allows read-only actions on mainnet, and refuses
+`smart-account multicall`, allows non-destructive tools on mainnet, and refuses
 that command on testnet and destructive tools on mainnet with
 `policy.engine_required`. The V1
 engine is first-match, default-deny over signed, typed criteria.
@@ -148,7 +148,7 @@ engine is first-match, default-deny over signed, typed criteria.
 | `policy.deny.unsizable_value_effect` | A value rule matched a tool whose value cannot be sized, including the raw signing tools. For a SEP-43 transaction tool it also means: the transaction holds an offer, pool deposit, sponsorship, wallet clawback or unvalued contract call without the tool rule's opt-in; or it merges an account or changes a signer, master weight or threshold, which always refuses. | Size the call through a supported verb, or ask the operator to set `allow_opaque_signing = true` on the matched rule if raw signing is intended. A merge or authority change cannot be signed through these tools. |
 | `sep43.invalid_xdr` (SEP-43 transaction tools) | The envelope is malformed or legacy V0, an operation amount is negative, the resource fee exceeds the transaction fee, or a valued transaction has a text memo that is not UTF-8. A wallet-sourced pool share `ChangeTrust` makes a transaction valued, as a credit `ChangeTrust` does. The message names the operation index, kind and field for a negative amount. | Rebuild the transaction. Not retryable with the same bytes. |
 | `policy.deny.unlisted_budget_exceeded` | A payment to an unlisted recipient exceeds the `unlisted` budget's per-payment or per-period bound; over MCP the message names the bound, its maximum, and the attempted amount, and the CLI message names no amount. This code refuses off mainnet only. On mainnet the same excess requests a per-payment approval with `policy.approval_required`. | Do not retry unchanged. A smaller payment fits the per-payment bound; the period bound frees as earlier unlisted payments leave the window. Listing the recipient is an operator policy change. |
-| `policy.deny.total_budget_exhausted` | The payment would exceed a `total_budget` allocation, which never renews; over MCP the message names the maximum and the remaining amount, and the CLI message names no amount. | Do not retry; waiting frees nothing. Only the operator can sign a new policy, which starts a new allocation. |
+| `policy.deny.total_budget_exhausted` | The payment would exceed a `total_budget` allocation, which never renews; over MCP the message names the maximum and the remaining amount, and the CLI message names no amount. | Do not retry unchanged; time never renews the allocation. Unclaimed authorization holds release on invalidation or a committed expiry sweep; checked failure or non-inclusion can release an attempt's debit. Only the operator can sign a new policy, which starts a new allocation. |
 | `policy.total_epoch_stale` | A total-budget debit was sized under a policy other than the pinned one. | Prepare the payment again. |
 | `policy.total_epoch_unavailable` | Total-budget accounting cannot read the policy pin. | Report it to the operator. |
 | `policy.total_epoch_retired` | The pinned policy admits no further total-budget debit from the spending window it loaded. | Report it to the operator, who signs and installs a new policy. |
@@ -183,7 +183,8 @@ Policy denials retain `policy.deny.*`. A balance floor denial retains
 `network.mainnet_keyring_backend_unsupported` means
 `STELLAR_AGENT_KEYRING_BACKEND` is set to any value. Mainnet readiness and
 `profile enable-mainnet` refuse such a process before the
-keyring initializes; mainnet needs the platform keyring. Do not retry and do
+keyring initializes.
+Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring. Do not retry and do
 not switch networks. Report it to the operator.
 
 After `network.mainnet_authorization_refused`, report the refusal to the operator.
@@ -520,9 +521,8 @@ placement against the provider's documentation.
 
 ## Submission codes (unresolved outcomes)
 
-Every value-moving verb records its transaction before it is sent: a submission
-receipt, a spending-window reservation under a policy with a stateful
-criterion, and a `value_action_pending` audit row.
+The shared submission recorder writes a receipt before sending a transaction.
+It reserves spending when the profile's policy produces window entries and writes a `value_action_pending` row when an audit writer is available.
 A submission whose outcome never comes back keeps that record, and the codes
 below report one. Three of them carry an `error.details` object with the full
 transaction hash the message redacts.
@@ -561,20 +561,20 @@ A `NOT_FOUND` answer alone neither allows a retry nor releases the spending rese
 
 What `stellar_transaction_status` reports, and what it means:
 
-A reported failure or missing transaction does not release possible spending.
+A reported failure or missing transaction alone does not release possible spending.
 
-- `chain_status: "SUCCESS"`: the endpoint reports that the payment went
+- On testnet, `chain_status: "SUCCESS"`: the endpoint reports that the payment went
   through. Report it as done. A time-bounded spend keeps counting through the
   transaction's accounting horizon, and no submitted row is written. A testnet
   classic envelope carries no time bound, so the hold of a testnet commit that
   reserved spending stays open, with `record.reservation_open: true`, until the
   operator clears it with both acknowledgement flags. A commit that reserved
   nothing answers `record.reservation_open: false`.
-- `chain_status: "FAILED"`: the endpoint reports that the transaction applied
+- On testnet, `chain_status: "FAILED"`: the endpoint reports that the transaction applied
   and failed. The record keeps its status, and the reservation keeps counting
   through its accounting horizon. Without a time bound it counts until the
   operator clears it with both acknowledgement flags.
-- `chain_status: "NOT_FOUND"` with `record.status: "pending"`: nothing is
+- On testnet, `chain_status: "NOT_FOUND"` with `record.status: "pending"`: nothing is
   established. The transaction can still apply. Wait and call again.
 - On a mainnet profile, an authenticated classic attempt reports `chain_status`
   from cached recovery evidence, or `UNKNOWN` without it, and sends no
@@ -582,7 +582,10 @@ A reported failure or missing transaction does not release possible spending.
   typed result: `Included`, `NeverApplicable`, or `NeedsEvidence`. A checked
   recovery decision settles it once this host's clock is at least six seconds
   past the envelope's maxTime. The decision needs identical answers from the
-  primary endpoint and the oracle, and the profile's audit writer. An unmanaged
+  primary endpoint and the oracle, and the profile's audit writer.
+  Checked success projects a `success` receipt; checked failure projects `failed`.
+  Checked non-inclusion projects `ambiguous` with `accounting.released_on_evidence`.
+  These decisions govern accounting and audit obligations. An unmanaged
   record gets only a primary status lookup, with no oracle lookup. That answer
   does not settle its mainnet reservation; the legacy reconciliation pass keeps
   unexpired mainnet reservations pending without a chain request.
@@ -599,22 +602,24 @@ A reported failure or missing transaction does not release possible spending.
   --acknowledge-unbounded`.
 - `record.status: "ambiguous"` with `record.release_code:
   "submission.accounting_expired"`: the accounting horizon has passed. The
-  horizon is the later of the signed time bound and the first local success
-  observation, plus each affected window's duration. The reservation has
+  horizon starts with the later of the recorded execution bound and first local
+  success observation. Add the longer of the admitted and stored windows,
+  then retain any longer recorded accounting horizon. A queried window can
+  lengthen counting only while the exposure remains open. Once every affected
+  stored horizon has passed, accounting expiry removes the exposure from all
+  windows; `total_budget` stays charged. The reservation has
   ended with the outcome unknown, and no failed row is written. A fresh
   simulate-and-commit is the next step.
-- A transaction without a time bound keeps its reservation until the operator
-  clears it with `--acknowledge --acknowledge-unbounded`, on every network and
-  whatever the endpoint reports.
-- `chain_status: "NOT_FOUND"` with `record.status: "ambiguous"` and no
+- Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+- On testnet, `chain_status: "NOT_FOUND"` with `record.status: "ambiguous"` and no
   `release_code`: the endpoint can no longer answer for it at all. A
   time-bounded reservation still ends at its accounting horizon. Once its
   execution bound has passed, an eligible receipt clears with
   `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge`, and the
   bounded spend stays charged through the horizon. An untimed hold clears with
   `--acknowledge --acknowledge-unbounded`.
-- A validation error for the envelope at the send, such as
-  `submission.tx_malformed` on testnet, records no failure. The record stays
+- On testnet, a validation error for the envelope at the send, such as
+  `submission.tx_malformed`, records no failure. The record stays
   `pending`. The reservation keeps counting through its accounting horizon,
   or, without a time bound, until the operator clears it with both
   acknowledgement flags. The wallet never sends those bytes again.
@@ -959,7 +964,7 @@ The recovery runbook that the rows below name is
 | `audit.outbox_loss_not_found` | No committed outbox loss remains to acknowledge. | No acknowledgement is written. Inspect the current condition; do not discard queued rows. |
 | `audit.chain_key_unavailable` (detail begins `audit.chain_key_unavailable` and ends `only a writer holding the profile's audit key appends to this log`) | A writer without the profile's audit key refused a log under entry tags: tags in force, or a row in the active file that carries an entry tag. A writer without the key and without the anchor store also refuses a log with a chain-root sidecar or an anchoring row. Read-only verbs whose audit key does not load, and `profile rotate-audit-key` with the key entry removed, answer this way. | Not agent-recoverable. Report it; the operator restores access to the profile's audit key. Do not mint a new one over a log under entry tags. |
 | `audit.chain_key_unavailable` (detail begins `audit.writer_locked`, `audit.rotation_bridge_unusable`, `audit.history_unverified`, `audit.chain_broken`, `audit.tip_anchor_unavailable`, `audit.io_error`, `audit.parse_error`, `audit.partial_rotation`, `audit.outbox_unusable`, `audit.outbox_rows_missing`, `audit.outbox_busy`, `audit.key_replaced`, an `audit.carrier_*` or `audit.carriers_*` code, `audit.row_too_large`, or `audit.path_contract`) | The pre-flight refused on a condition about the audit LOG rather than about the chain-root key. The message names the condition; the sub-code at the head of the detail is what to match on. | Not agent-recoverable. Report the detail; the operator follows the recovery runbook section for that sub-code. For `audit.history_unverified`, section 11 covers investigation and recovery. An archive without a root tag requires a history check before `profile rotate-audit-key` re-signs it. |
-| `audit.chain_key_unavailable` | A verb that writes audit rows proved the profile's audit chain-root key is NOT acquirable, before touching a signer or submitting anything. This covers the value-moving signing verbs (`pay`, `claim`, `accounts create` sponsored mode, `trustline`, `trade`, `vault`, and their MCP equivalents), the x402 payment tools, `stellar_sep43_sign_and_submit_transaction`, and `stellar_mpp_charge_commit`. It also covers the smart-account signing verbs and `smart-account rules verify-pins`, `signers list`, and `signers refresh`, which load no signer and refuse before any RPC. `profile init` mints the audit-log keyring coordinate only, no key material. This pre-flight fails closed only for a persisted profile. The zero-config synthesized profile `pay`/`claim`/`accounts create` fall back to when no profile was NAMED and no `default.toml` exists stays fail-open here. A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused with `profile.load_failed` instead. `stellar_sep43_sign_transaction`, `stellar_sep43_sign_auth_entry`, `stellar_sep43_sign_message`, and `stellar_sep53_sign_message` run the same pre-flight. | Not agent-recoverable. Report it. For a profile with no audit key, the operator runs `stellar-agent profile rotate-audit-key <name>`, then retries. That first mint applies only to a log without entry tags. A stored key that cannot be read or decoded is refused by that command too: the operator investigates, and if the stored audit key is corrupt, restores it from a copy of that keyring entry. A log under entry tags without a copy of its key takes no new key in place; the operator follows the recovery runbook, which moves the log aside as evidence first. Do not mint a new key over a log under entry tags. |
+| `audit.chain_key_unavailable` | A verb that writes audit rows proved the profile's audit chain-root key is NOT acquirable, before touching a signer or submitting anything. This covers the value-moving signing verbs (`pay`, `claim`, `accounts create` sponsored mode, `trustline`, `trade`, `vault`, and their MCP equivalents, plus CLI `pool init`), the x402 payment tools, `stellar_sep43_sign_and_submit_transaction`, and `stellar_mpp_charge_commit`. It also covers the smart-account signing verbs and `smart-account rules verify-pins`, `signers list`, and `signers refresh`, which load no signer and refuse before any RPC. `profile init` mints the audit-log keyring coordinate only, no key material. Persisted profiles require the audit writer. With no named profile or `default.toml`, `pay`, `claim`, and `accounts create` use a synthesized testnet profile that attempts keyed acquisition and tolerates an unavailable key or writer. A changed audit binding still refuses with `audit.log_binding_changed`. A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused with `profile.load_failed` instead. `stellar_sep43_sign_transaction`, `stellar_sep43_sign_auth_entry`, `stellar_sep43_sign_message`, and `stellar_sep53_sign_message` run the same pre-flight. | Not agent-recoverable. Report it. For a profile with no audit key, the operator runs `stellar-agent profile rotate-audit-key <name>`, then retries. That first mint applies only to a log without entry tags. A stored key that cannot be read or decoded is refused by that command too: the operator investigates, and if the stored audit key is corrupt, restores it from a copy of that keyring entry. A log under entry tags without a copy of its key takes no new key in place; the operator follows the recovery runbook, which moves the log aside as evidence first. Do not mint a new key over a log under entry tags. |
 
 This is distinct from `io.audit_writer_setup` above, which reports a smart-account
 verb whose profile cannot be resolved for its audit writer. An audit directory

@@ -434,9 +434,7 @@ pub(in crate::policy_state) fn select_wire_version(wire: &WireFile, committed: O
 /// round trips it can spend: at most this many reservations, each costing at
 /// most three transaction/account reads, plus one shared retention query and
 /// one ledger observation. Every RPC consumes that pass's `3 * budget + 2`
-/// allowance, including the ledger observation. On a mainnet profile a
-/// reservation can also cost the oracle's transaction read, the pass shares
-/// the oracle's identity read, and the allowance is `4 * budget + 3`.
+/// allowance, including the ledger observation. On mainnet the legacy reconciliation pass sends no chain request and keeps unexpired reservations pending.
 pub const RECONCILE_BUDGET: usize = 5;
 
 /// How long a reservation must stand before a reconciliation pass looks at it.
@@ -1078,8 +1076,8 @@ pub struct ReconcileReport {
     pub endpoint_failure: Option<ReconcileFailure>,
 }
 
-/// An endpoint read a reconciliation pass cannot complete, or the oracle a
-/// mainnet profile does not name.
+/// An unusable transaction, health, account or ledger-time read of the testnet
+/// primary during legacy reconciliation, or a missing-oracle condition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcileFailure {
     /// The endpoint's scheme, host and port; empty for
@@ -1095,11 +1093,9 @@ pub struct ReconcileFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReconcileFailureKind {
-    /// A read of the primary endpoint or the oracle did not complete.
+    /// A transaction, health, account or ledger-time read of the testnet primary was unusable.
     Unreachable,
-    /// A mainnet profile names no oracle, so a `FAILED` or `NOT_FOUND`
-    /// answer of the primary endpoint had no independent witness and settled
-    /// nothing.
+    /// Represents a missing oracle; the legacy mainnet reconciliation pass sends no chain request and does not emit this variant.
     OracleNotConfigured,
 }
 
@@ -1108,8 +1104,7 @@ impl ReconcileFailure {
     ///
     /// An endpoint that cannot be read reports `network.rpc_unreachable`,
     /// the code the status surfaces use for an unanswered transaction read.
-    /// A mainnet profile without an oracle reports
-    /// `network.witness_unavailable`, the code the cross-check uses.
+    /// The `OracleNotConfigured` variant maps to `network.witness_unavailable`, the code the cross-check uses.
     #[must_use]
     pub fn to_network_error(&self) -> stellar_agent_core::error::NetworkError {
         use stellar_agent_core::error::{NetworkError, WitnessUnavailableReason as Reason};
@@ -1148,8 +1143,7 @@ pub const RETENTION_EXPIRED_CODE: &str = "submission.retention_expired";
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportedAnswer {
-    /// The endpoint, or on mainnet the oracle, reports the transaction
-    /// `SUCCESS`.
+    /// The testnet primary reports `SUCCESS`; the legacy mainnet reconciliation pass sends no chain request and produces no success report.
     Success,
     /// The endpoint reports `NOT_FOUND` and the submission ledger is below its
     /// retention floor, so the answer does not establish the transaction's outcome.
@@ -3180,11 +3174,11 @@ impl PersistedWindowStore {
 
     /// Checks an explicit operator acknowledgement against authenticated exposure.
     ///
-    /// Bounded spending stays charged until its horizon. Untimed exposure, on
+    /// Bounded window spending stays charged until its horizon. Untimed exposure, on
     /// every network and whatever an endpoint reported about it, requires
     /// `acknowledge_unbounded`: the operator accepts indefinite possible
     /// execution and uncounted spend. The decision records that acceptance
-    /// with the transition that releases the capacity.
+    /// with the transition that releases window capacity; total-budget debits stay charged.
     ///
     /// # Errors
     /// Refuses a missing acknowledgement, an unelapsed execution bound, or
@@ -3329,11 +3323,21 @@ impl PersistedWindowStore {
     /// Reconciles up to `budget` reservations that have stood at least
     /// [`RECONCILE_MIN_AGE_MS`], oldest first, within the RPC budget.
     ///
-    /// Success preserves exposure through the later of first observation and the
-    /// signed deadline, plus every admitted window. Endpoint failure and absence
-    /// retain possible spending. Legacy anchors provide no independent provenance.
-    /// Accounting expiry records an unknown outcome and owes no failed audit row.
-    /// Untimed exposure requires an explicit operator acknowledgement.
+    /// A reported success preserves exposure. Its accounting-expiry horizon starts
+    /// with the later of the recorded execution bound and first local observation.
+    /// Add the longer of the admitted and stored windows, retaining any longer
+    /// recorded horizon. A queried window can lengthen counting only while exposure
+    /// remains open. Accounting expiry removes it from all windows once every
+    /// affected stored horizon has passed; total-budget debits stay charged.
+    /// Endpoint failure and absence retain possible spending. Legacy anchors
+    /// provide no independent provenance. Accounting expiry records an unknown
+    /// outcome and owes no failed audit row.
+    /// This legacy pass retains untimed exposure. Checked mainnet recovery cannot
+    /// prove its non-inclusion: it stays counted until checked inclusion or an
+    /// operator clear with `--acknowledge --acknowledge-unbounded`.
+    /// After checked inclusion, confirmed debit or fee records age out of their
+    /// recorded windows.
+    /// An operator clear leaves total-budget debits charged.
     ///
     /// The authenticated chain scope must match the profile before any endpoint
     /// read or accounting transition. A mainnet reservation sends no chain
@@ -6841,9 +6845,13 @@ fn collect_pending(wire: &WireFile) -> Result<Vec<SubmissionHold>, WindowStoreEr
 /// The window `key` holds in `wire` at `now_ms`, as
 /// [`PolicyStateStore::query_window`] computes it from the same records.
 ///
-/// A confirmed record ages out at `now_ms - window_secs * 1000`. A pending
-/// record counts whatever its age: it holds the operator's cap for a
-/// submission whose outcome is still open. Only host-dated pending records
+/// A confirmed record ages out at `now_ms - window_secs * 1000`.
+/// Pending exposure counts through its conservative accounting horizon.
+/// Untimed exposure has no horizon, and checked mainnet recovery cannot prove
+/// its non-inclusion. It stays counted until checked inclusion or an operator
+/// clear with `--acknowledge --acknowledge-unbounded`. After checked inclusion,
+/// confirmed debit or fee records age out of their recorded windows.
+/// An operator clear keeps total-budget debits charged. Only host-dated pending records
 /// are subject to [`CLOCK_SKEW_TOLERANCE_MS`]. Confirmed records, whether
 /// dated by a ledger close time or by the host at authorization, count even
 /// when they are ahead of the host clock. Every hold of an open mainnet

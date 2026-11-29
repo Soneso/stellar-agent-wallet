@@ -14,7 +14,7 @@
 //! - **Mainnet profiles + destructive tools**: `evaluate()` returns
 //!   `Err(PolicyError::NotImplemented)`, which the MCP dispatch site propagates
 //!   as `policy.engine_required`.
-//! - **Mainnet profiles + read-only tools**: `evaluate()` returns
+//! - **Mainnet profiles + non-destructive tools**: `evaluate()` returns
 //!   `Ok(Decision::Allow)`.
 //!
 //! The call site at `tools/call` dispatch is unchanged when a real
@@ -2045,7 +2045,7 @@ pub struct Evaluation {
 /// | Profile | Tool | Result |
 /// |---------|------|--------|
 /// | testnet | any  | `Ok(Decision::Allow)` |
-/// | mainnet | read-only (`destructive_hint = false`) | `Ok(Decision::Allow)` |
+/// | mainnet | non-destructive (`destructive_hint = false`) | `Ok(Decision::Allow)` |
 /// | mainnet | destructive (`destructive_hint = true`) | `Err(PolicyError::NotImplemented)` |
 ///
 /// This acts as the binding gate that prevents mainnet writes when no real
@@ -2077,7 +2077,7 @@ pub struct Evaluation {
 /// });
 /// assert_eq!(engine.evaluate(&tool, &args, &profile, None, None, None, None, None, 0).unwrap(), Decision::Allow);
 ///
-/// // Mainnet: read-only tool is allowed.
+/// // Mainnet: non-destructive tool is allowed.
 /// let profile_mainnet = Profile::builder_mainnet("https://rpc.example", "svc", "acct", "n-svc", "n-acct")
 ///     .with_noop_engine()
 ///     .build();
@@ -2165,7 +2165,7 @@ impl PolicyEngine for NoopPolicyEngine {
             return Ok(Decision::Allow);
         }
 
-        // Mainnet + read-only: allowed.
+        // Mainnet + non-destructive: allowed.
         if !tool.destructive_hint {
             return Ok(Decision::Allow);
         }

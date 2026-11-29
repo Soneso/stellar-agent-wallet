@@ -143,8 +143,9 @@ itself still reports as present. A name beginning with `-` is read as the next
 flag by every argument parser that has to take it, so `--profile -x` selects no
 profile at all.
 
-An unusable name is refused before the profile path is built: the CLI exits `1`
-with a typed refusal quoting the name and the rule it broke, and
+An unusable name is refused before the profile path is built.
+The CLI exits `1` with a typed refusal naming the violated rule.
+The diagnostic omits the rejected name.
 `stellar-agent-mcp` exits `2` before serving anything.
 
 A profile file with such a name (possible on Unix, where both classes are legal
@@ -289,6 +290,8 @@ The protected identity beside the seed names its profile and chain. On mainnet
 it also names its established owner and carries that owner's signature over
 the binding and seed coordinate. Mainnet signing requires this owner binding;
 message signing on every chain refuses a binding to another profile or chain.
+Binding or rebinding an enrolled mainnet signer requires the owner's seed to sign its identity binding.
+The owner key must differ from the signer key.
 
 ### Thresholds and fees
 
@@ -481,18 +484,18 @@ recovery driver. The legacy reservation reconciliation pass sends no chain
 request on mainnet and keeps unexpired reservations pending. For an unmanaged
 record, transaction status queries only the primary; its answer does not
 settle the reservation. Testnet reservation reconciliation reads the primary
-alone. Mainnet reconciliation runs
-only after the enablement verifies, with the primary and oracle the signed
-policy binds. A profile whose `rpc_url` or `oracle_provider_url` was removed
+alone. Mainnet reconciliation and recovery run
+only after the enablement verifies the profile's primary and oracle hosts against the signed policy.
+A profile whose `rpc_url` or `oracle_provider_url` was removed
 or moved to another host runs no reconciliation. `tx status`, `tx receipt
 clear` and the value verbs refuse with `profile.mainnet_enablement_invalid`,
 or with `profile.mainnet_oracle_required` for a value verb whose oracle was
 removed, and the reservation stays until the URL is restored. A mainnet profile whose
 signed policy has no `[mainnet]` table runs no reconciliation either; `tx
-status` answers from the stored state and the primary's lookup. Accounting
-expiry runs before any endpoint or oracle lookup of a reconciliation, so a
-time-bounded reservation ends at the first reconciliation after its
-accounting horizon. An untimed one stays until the operator clears it with
+status` answers from the stored state and the primary's lookup.
+For each reservation the legacy pass examines, accounting expiry runs before any primary lookup.
+A time-bounded reservation ends when examined after its accounting horizon.
+An untimed one stays until the operator clears it with
 `stellar-agent tx receipt clear`.
 
 ### Provider attestations
@@ -661,7 +664,7 @@ Ownerless profiles keep their engine behavior; unreadable owner state refuses.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `engine` | string | yes (in v2) | none | `"noop"` or `"v1"`. `noop`: testnet allow-all; mainnet read-only allowed; mainnet destructive operations refused with `policy.engine_required`; `smart-account multicall` refused on testnet with `policy.engine_required`, since mainnet refuses it earlier with `network.mainnet_write_forbidden`. `v1`: signature-verified typed-criteria engine, first-match default-deny. Newly minted profiles default to `v1`; a profile migrated from v1 is set to `noop` explicitly. |
+| `engine` | string | yes (in v2) | none | `"noop"` or `"v1"`. `noop`: testnet allow-all; mainnet non-destructive tools allowed; mainnet destructive operations refused with `policy.engine_required`; `smart-account multicall` refused on testnet with `policy.engine_required`, since mainnet refuses it earlier with `network.mainnet_write_forbidden`. `v1`: signature-verified typed-criteria engine, first-match default-deny. Newly minted profiles default to `v1`; a profile migrated from v1 is set to `noop` explicitly. |
 
 ### `[remote_approval]` block
 
@@ -736,8 +739,8 @@ and `STELLAR_AGENT_HEADLESS_KEYRING_KEY` in the process environment. The key mus
 encode 32 random bytes as URL-safe base64 without padding. See
 [Generate a headless keyring key](getting-started.md#generate-a-headless-keyring-key)
 for POSIX shell and PowerShell commands. Keep the key in your secret manager and
-reuse it for every process that opens the same store. The headless backends
-serve testnet only; mainnet needs the platform keyring and refuses them with
+reuse it for every process that opens the same store. The headless backends serve testnet.
+Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring and refuse headless backends with
 `network.mainnet_keyring_backend_unsupported`.
 
 ## Halt marker

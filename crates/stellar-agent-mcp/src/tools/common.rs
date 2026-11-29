@@ -1813,11 +1813,10 @@ impl WalletServer {
     ///
     /// On a mainnet profile the gate calls the pass only when
     /// [`WalletServer::settlement_allowed`] holds, so its clients are the
-    /// startup snapshot's, whose hosts the enablement binds. The pass consults
-    /// the oracle about a negative answer of the primary endpoint, and a
-    /// negative answer from either keeps the reservation. An oracle client that
-    /// cannot be built is logged, and the pass then keeps every reservation
-    /// the primary reports as failed or unknown.
+    /// startup snapshot's, whose hosts the enablement binds.
+    /// The recovery stage checks primary and oracle evidence for authenticated classic attempts through the committed recovery driver.
+    /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
+    /// An oracle client that cannot be built is logged and yields no oracle client for recovery.
     ///
     /// Every owed accounting obligation is then drained, also after a pass
     /// that was skipped or refused, so obligations of earlier passes are

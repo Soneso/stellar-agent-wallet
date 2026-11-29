@@ -47,7 +47,7 @@ Beyond the lints, a change is expected to:
 - Fail closed. A check that runs before signing or submission refuses on error
   rather than proceeds. The behaviors that deliberately differ are documented: the
   audit chain-key pre-flight on the synthesized zero-config profile in
-  [SECURITY.md](SECURITY.md#security-model-summary) and the audit rows written
+  [concepts](docs/concepts.md#fail-closed-on-an-unminted-audit-key) and the audit rows written
   after the chain action in [concepts](docs/concepts.md#the-hash-chained-audit-log). A
   change adds no new one without a security review.
 - Keep secrets out of logs, `Debug` output, and error messages. Account identifiers

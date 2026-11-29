@@ -89,9 +89,9 @@ pub(crate) struct SubmitRecord<'a> {
     pub effects: Option<&'a ValueEffects>,
     /// The reason a contract call has no measurable value effects.
     pub unvalued: Option<stellar_agent_core::policy::v1::OpaqueReason>,
-    /// The audit writer the origin-aware pre-flight acquired. `None` only on a
-    /// synthesized zero-configuration profile, which has no audit log to write
-    /// to.
+    /// The audit writer the origin-aware pre-flight acquired.
+    /// A synthesized profile attempts a keyed open and can return `None`
+    /// when the key or writer is unavailable; a changed audit binding refuses.
     pub audit: Option<Arc<Mutex<AuditWriter>>>,
     /// The caller's clock in unix milliseconds.
     pub now_ms: u64,
@@ -380,25 +380,19 @@ fn descriptor_for(tool: &'static str, chain_id: &str, value_kind: ToolValueKind)
     descriptor
 }
 
-/// The oracle a reconciliation pass of `profile` consults about a negative
-/// answer of the primary endpoint for a mainnet reservation, built from the
-/// profile. The reservation stands whatever the oracle answers negatively.
+/// Builds the profile's settlement oracle for checked mainnet outcome recovery of authenticated classic attempts alongside the primary RPC.
 ///
 /// See [`settlement_oracle_in`].
 pub(crate) fn settlement_oracle(profile: &Profile) -> Option<StellarRpcClient> {
     settlement_oracle_in(profile, &NetworkContext::from_profile(profile))
 }
 
-/// The oracle a reconciliation pass of `profile` consults about a negative
-/// answer of the primary endpoint for a mainnet reservation, built as
-/// `context` builds its clients. The reservation stands whatever the oracle
-/// answers negatively.
+/// Builds the settlement oracle through `context` for checked mainnet outcome recovery of authenticated classic attempts alongside the primary RPC.
 ///
 /// `None` for a profile on another chain, whose pass never reads an oracle,
 /// and for a mainnet profile that names none. An oracle client that cannot
-/// be built is logged and also yields `None`: the pass then keeps every
-/// reservation the primary reports as failed or unknown, as it does when the
-/// oracle cannot be reached.
+/// be built is logged and also yields `None`.
+/// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
 pub(crate) fn settlement_oracle_in(
     profile: &Profile,
     context: &NetworkContext,
@@ -419,8 +413,8 @@ pub(crate) fn settlement_oracle_in(
 /// reservation, accounting expiry runs before that reservation's endpoint
 /// reads.
 ///
-/// On a mainnet profile `oracle` witnesses the primary endpoint's negative
-/// answers; [`settlement_oracle`] builds it.
+/// On mainnet the recovery stage checks primary and oracle evidence for authenticated classic attempts; [`settlement_oracle`] builds the oracle.
+/// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
 ///
 /// Every owed accounting obligation is then drained under the audit binding
 /// check of `origin`, so a synthesized profile records no binding. The drain

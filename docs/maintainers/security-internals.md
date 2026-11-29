@@ -222,8 +222,8 @@ attempts to close the row. The attempt is best-effort. If written, the
 settlement lookup reads that row for the original submission too, unless the
 original's outcome row is newer.
 
-Automatic reconstruction needs a retained pending reservation and one of two
-paths. A success report restores the receipt through `finalize_receipt` before
+Legacy reconstruction needs a retained pending reservation and one of two
+paths. A testnet success report restores the receipt through `finalize_receipt` before
 the window records the answer. A committed accounting expiry rebuilds it
 through `project_accounting_expiry`. An operator clear after an acknowledged
 `NOT_FOUND` beyond retention restores the transaction identity too. Without a retained
@@ -412,6 +412,9 @@ and entry tags while root and marker tags await re-signing.
 Each log file gets a `<file>.root_hmac` sidecar holding an HMAC-SHA256 tag (`sha256:<hex>`) over the chain root, keyed by the profile's `audit_log_hash_chain_key_id`. `sign_chain_root` mints it; `verify_chain_root` checks it with a constant-time comparison (`subtle::ConstantTimeEq`) against the supplied key. The sidecar is renamed alongside the log file on rotation.
 
 ### What `audit verify` checks
+
+Profile verification checks the chain and HMAC sidecars before anchor agreement.
+The missing-anchor check takes precedence after an unkeyed chain walk when prior anchoring evidence requires it.
 
 `verify_log(log_path, hmac_key)` collects the file chain (rotated siblings oldest-first by filename, then the active file) and walks it. Per file it enforces:
 
@@ -707,7 +710,7 @@ Closing all three would need the anchor written BEFORE the entry it covers: an u
 - Code that can read the profile's audit key can compute valid tags.
 - Rows before the boundary row are covered by the anchor only; the boundary absorbs an unanchored tail once and records its count.
 - `audit verify` without `--profile` checks no tag.
-- Zero-config logs carry no tags.
+- Zero-config logs written without an audit key carry no tags.
 - Stripping tags inside the anchored prefix fails keyed verify until the next keyed open appends `audit_entry_tags_rekeyed { cause: open_repair }`.
 
 `audit verify --profile` applies the same three-way rule in the same order as the writer: shorter than the anchor, then the anchored entry's intactness, then the tip at the anchored offset. It reads through the writer's own backward scan rather than a second implementation. So the two surfaces cannot disagree about a given file. With tags in force it also requires a valid tag on every entry past the boundary, the anchored prefix included, and a checked keyed writer verifies those tags across the retained history after its open-time repairs and at every keyed acquisition.
@@ -1210,6 +1213,9 @@ Steps 4 and 5 are two reads ahead of the send, so inside the submit layer every 
 
 ### Authorized signing and submission
 
+Binding or rebinding an enrolled mainnet signer requires the owner's seed to sign its identity binding.
+The owner key must differ from the signer key.
+
 The four full-mode classic CLI verbs and four classic MCP commits resolve
 sealed authority before signing. Endpoint identity binds the originating client,
 network, and protocol. Transaction authority binds the envelope and signer.
@@ -1231,6 +1237,7 @@ signature, which the second check discards inside the process before it is
 returned.
 The signature must verify before it is returned. A refusal after the claim keeps
 its spend counted, because a local record cannot withdraw a produced signature.
+After a post-claim signer failure, an identical authorization request refuses while the claimed record remains live.
 
 The submit entry independently checks its grant, endpoint/client identity,
 transaction binding, and signatures. `SubmissionRecorder::pre_send_authorized`
@@ -1275,11 +1282,15 @@ mainnet binding with `approval.presence_required` before any row or store
 write, and `Mainnet` carries a `VerifiedMainnetPresence`, which only
 `verify_mainnet_presence` produces, with the current verified policy.
 
-A same-user process holding the audit HMAC key can wrap a version 5 or version 6 record
+A same-user process holding the attestation HMAC key can wrap a version 5 or version 6 record
 around a user-verified assertion that its own localhost page obtains. A
 misleading local page remains a risk. The owner seed admits approval
 credentials, so signing the policy on a host where same-user code runs
 exposes that seed.
+
+User verification proves the authenticator's verification ceremony, not that the operator read or understood the transaction.
+A compromised authenticator or browser, or operator error, can defeat consent.
+The wallet does not certify authenticator hardware.
 
 The relying party comes from the signed `[mainnet]` section of the verified
 policy, never from a request or a profile setting. A policy without
@@ -1529,6 +1540,7 @@ attempts, seven seconds apart. Disagreements, identity or credential refusals,
 invalid answers, and elapsed deadlines never retry.
 The MCP dispatch gate reconciles reservations on a client of its own.
 On the CLI, testnet reservation reconciliation uses the primary client. Mainnet outcome recovery uses the primary client and the settlement oracle.
+The legacy reconciliation pass sends no chain request on mainnet; it can expire accounting locally and otherwise keeps reservations pending.
 
 On mainnet a settlement step, meaning the reconcile pass, the recovery stage,
 a release, an operator clear or any terminal decision, runs only after
@@ -1620,8 +1632,9 @@ by returned key XDR and validates each entry's embedded identity.
 Duplicate, unrequested, malformed, or inconsistent entries refuse as
 `network.witness_unavailable`. The witness records the oracle authority, ledger,
 SHA-256 digest of compared inputs, and entry kinds. The pending audit row
-preserves this evidence. No endpoint answer or reconciliation writes an outcome
-row for the submission.
+preserves this evidence. An endpoint report alone writes no outcome row for the submission.
+Mainnet recovery appends the `operation_transition` audit row before committing the decision and aborts on an append failure.
+Only the receipt projection can remain pending after the commit.
 
 The chain enforces sequence, source balance, trustline existence, authorization,
 and limits; credit-payment destination existence; account-creation destination
@@ -1780,7 +1793,7 @@ On the authorized mainnet path the send-by instant is the envelope's `maxTime` l
 
 The confirmation poll asks `getTransaction` every 2 s under the send deadline. No poll request and no sleep between polls runs past it. An answer that arrives after it is not accepted. The caller gets the timeout outcome and reconciles the hash with `tx status`. The retention-aware poll of the idempotent path makes one exception. At the deadline it runs one final `getHealth` retention check, bounded to 2 s, so it returns within the deadline plus 2 s.
 
-With a submission recorder present, a timeout, poll failure, unexpected status, or uncertain send returns `submission.tx_timeout`. Each retains the receipt, pending audit row, and potential spending. A reported rejection or on-chain failure also retains accounting; no endpoint supplies definitive failure authority. Success stores the reported chain time separately from its first local observation. Bounded exposure counts through the later of that observation and the signed deadline, plus each admitted window. Untimed exposure stays reserved until an explicit recorded acknowledgement.
+With a submission recorder present, a timeout, poll failure, unexpected status, or uncertain send returns `submission.tx_timeout`. Each retains the receipt, pending audit row, and potential spending. A reported rejection or on-chain failure alone also retains accounting; no single endpoint supplies definitive failure authority. Checked mainnet recovery governs settlement and its accounting disposition. A reported success stores chain time separately from its first local observation. Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged. Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows. An operator clear keeps `total_budget` debits charged.
 
 A standalone identity check, the one a command or tool runs before its first read, runs under its own deadline. On CLI `pay`, `claim`, sponsored `accounts create`, and `trustline`, the identity check and each readiness check get a fresh `PRE_SEND_BUDGET` from their start. Their mainnet resolver probes also get fresh budgets. A standalone command or tool probe timeout returns `network.endpoint_identity_unavailable`; a mainnet authorization resolver probe timeout returns `network.mainnet_authorization_refused`. A readiness check or account read that exceeds its readiness deadline returns `network.endpoint_not_ready`.
 
@@ -1809,7 +1822,7 @@ Every signature must pass, and each signature set must have at least one. Hash-x
 
 ## Policy V1 evaluator
 
-`PolicyEngineV1` (`crates/stellar-agent-core/src/policy/v1/mod.rs`) is the signature-verified typed-criteria engine, active when the profile's `[policy]` table sets `engine = "v1"` (the default for a new profile). The alternative, `NoopPolicyEngine` (`policy/mod.rs`), is selected by `engine = "noop"`. It supplies one policy boundary alongside entry, signing, and submit checks. Testnet allows all tools. Mainnet read-only (`destructive_hint = false`) allows. Mainnet destructive returns `Err(PolicyError::NotImplemented)`, surfaced as `policy.engine_required`.
+`PolicyEngineV1` (`crates/stellar-agent-core/src/policy/v1/mod.rs`) is the signature-verified typed-criteria engine, active when the profile's `[policy]` table sets `engine = "v1"` (the default for a new profile). The alternative, `NoopPolicyEngine` (`policy/mod.rs`), is selected by `engine = "noop"`. It supplies one policy boundary alongside entry, signing, and submit checks. Testnet allows all tools. Mainnet tools with `destructive_hint = false` are allowed. Mainnet destructive returns `Err(PolicyError::NotImplemented)`, surfaced as `policy.engine_required`.
 
 An enrolled owner authorizes the engine selection through the signed V2
 policy's optional top-level `engine`. It accepts `v1` or `noop`; omission means
@@ -2047,12 +2060,12 @@ Stateful spending criteria read amounts and counts from `PolicyStateStore`. Conf
   The native coverage marker requires version 18 (`WIRE_VERSION_NATIVE_COVERAGE`). Builds capped at 17 refuse it, and a marker in a file below version 18 is invalid.
   Canonical C payment provenance requires version 19 (`WIRE_VERSION_CONTRACT_DESTINATION`). Readers capped at 18 or 16 refuse it before writing.
   Each committed version floor stays after its fields are removed.
-- Authorization ledger: open and claimed records hold window capacity outside the bucket records. Durable admission counts every total hold until a committed sweep removes it. Hydration counts total holds as an ordinary writer's sweep would leave them at its clock reading. Reconciliation, confirmation, and release never see a hold. Expiry is measured on the store's own clock, and a transaction sweeps expired authorizations under the lock before it counts. Invalidation or expiry releases only unclaimed holds. A signing claim records its time before the signer runs. Expiry converts claimed holds to confirmed spend dated at the claim and bound to its chain. A consumed transaction authorization's holds become submission pending records; a consumed Soroban intent's become confirmed authorized spend. Settled history is pruned after the retention window once its approval ends; open and claimed records stay. A record of a value-holding or fee-holding domain without a release row also stays, whatever its link, age or the store clock. A window state reset keeps every record whose approval can still be presented and every such unreleased record, and settles a record that holds capacity as expired.
+- Authorization ledger: open and claimed records hold window capacity outside the bucket records. Durable admission counts every total hold until a committed sweep removes it. Hydration counts total holds as an ordinary writer's sweep would leave them at its clock reading. Legacy reconciliation and confirmation operate on bucket records. Checked failure or non-inclusion can release an attempt's total holds; its other claimed holds remain charged. Expiry is measured on the store's own clock, and a transaction sweeps expired authorizations under the lock before it counts. Invalidation or expiry releases only unclaimed holds. A signing claim records its time before the signer runs. Expiry converts claimed holds to confirmed spend dated at the claim and bound to its chain. A consumed transaction authorization's holds become submission pending records; a consumed Soroban intent's become confirmed authorized spend. Settled history is pruned after the retention window once its approval ends; open and claimed records stay. A record of a value-holding or fee-holding domain without a release row also stays, whatever its link, age or the store clock. A window state reset keeps every record whose approval can still be presented and every such unreleased record, and settles a record that holds capacity as expired.
 - Key: the profile's `policy_window_state_key_id` keyring coordinate (`stellar-agent-policy-window-<profile>` by convention), lazily minted on first write.
 - Lock: `WindowStoreLock`, an OFD-advisory exclusive lock on a file in the policy-state directory named by the window-state keyring entry, serializes every read-modify-write (record, reset, resign, authorization transitions) across processes; every store handle and every pin operation over one entry takes the same lock, whatever store path it names. It lives in `stellar-agent-core::policy::state_lock`, and the policy pin at `(<window service>, <window account>-policy-pin)` is read and compared under it. The verified policy advance writes the pin under the same lock. Without `test-helpers`, no public function writes a pin the caller composes.
 - Admission: `record_pending` (the write that reserves a submission's spend, immediately before the send) re-applies the governing criterion's comparison under the lock it already holds, against the file it has just read and verified. Each entry carries the limit that governs its bucket (`WindowLimit::Amount { asset, window, max_stroops }` or `WindowLimit::Count { window, max_calls }`), derived from the same fields the criterion's `evaluate` compares against and never persisted. A batch any bucket can no longer admit is refused as `WindowStoreError::PolicyDenied`, carrying the `DenyReason` the criterion produces for that condition, and nothing is written; entries of one batch on one key accumulate against each other. A same-key pending record dated more than 30 seconds past the entry's own clock fails the gate's query closed, and admission refuses it as `policy.deny.evaluation_error`; the diagnostic names the host-clock offset. Confirmed ledger close times count toward the cap even when they are ahead of the host clock. The recorder maps that refusal to `WalletError::PolicyDenied`, which reports the gate's own `policy.deny.*` code at every surface, and unwinds the receipt, the pending audit row and the held sequence exactly as any other pre-send refusal does. The gate reads the window before the transaction is built and signed, so without this recheck two callers on one profile could each pass the gate against the same state and both spend against it. A total entry is admitted only under the pinned, unretired policy, and only when its limit and key agree. Rows and holds of its bucket and epoch count at any age. Every spelling of one asset, as any build stored it, counts in one bucket.
 - Atomic write: temp file + `sync_data` + rename + parent-directory fsync, the same discipline as the audit log's rotation `write_sidecar_atomic`.
-- Retention: confirmed entries older than the largest supported window (`1w` = 604,800s) are pruned on every write. Exposure remains through its execution and accounting horizon; missing bounds retain it indefinitely. Accounting expiry records survive ordinary pruning until audit acknowledgement and receipt projection both complete. An acknowledged, projected record is pruned only after its observation exceeds the retention interval. A counted total row never leaves the allocation by age. A final total row strictly older than the retention folds into the settled sum of its scope, canonical asset, and digest. The same commit removes the row, and the sum keeps its full amount. A final row whose decision's receipt projection is owed stays a row. A counted total row of an authorization whose retained attempt holds a checked success is final, whatever status it reached. Any other pending, exposed, or unresolved claimed row stays individual, and a negative legacy row is never folded. Sums exist for every digest and survive resets; they carry no row count. A sum that would overflow refuses the write as `Invalid` with `a total-budget sum overflows`, before any audit row. A released total row ages out with the retention once its decision's receipt projection is written. Operation capacity is measured after that pruning. Read-only operation status prunes its copy without folding.
+- Retention: confirmed entries older than the largest supported window (`1w` = 604,800s) are pruned on every write. Exposure remains through its execution and accounting horizon. Missing bounds prevent accounting expiry. Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows. Accounting expiry records survive ordinary pruning until audit acknowledgement and receipt projection both complete. An acknowledged, projected record is pruned only after its observation exceeds the retention interval. A counted total row never leaves the allocation by age. A final total row strictly older than the retention folds into the settled sum of its scope, canonical asset, and digest. The same commit removes the row, and the sum keeps its full amount. A final row whose decision's receipt projection is owed stays a row. A counted total row of an authorization whose retained attempt holds a checked success is final, whatever status it reached. Any other pending, exposed, or unresolved claimed row stays individual, and a negative legacy row is never folded. Sums exist for every digest and survive resets; they carry no row count. A sum that would overflow refuses the write as `Invalid` with `a total-budget sum overflows`, before any audit row. A released total row ages out with the retention once its decision's receipt projection is written. Operation capacity is measured after that pruning. Read-only operation status prunes its copy without folding.
 - Failure posture: a tampered (HMAC mismatch) or unparseable store file is fail closed. No verb recovers a tampered or unparseable store; create a profile under a new name. File I/O failures refuse without changing state; retry after access is restored. `PolicyEngineV1`'s construction site hydrates the store BEFORE the engine is usable. A hydration failure refuses engine construction (`policy.engine_unavailable` / `BuildRegistryError::PolicyEngineError`) rather than silently starting with an empty store. On every chain, an authenticated file of a newer format version refuses reads with `UnsupportedVersion` and the reset with `profile.reset_window_state_newer_version`; use the build that wrote it. Loading pre-release state below version 12 retires its pinned digest for totals without reconstructing debits. A file from version 12 through 14 moves to version 15 without retirement or a new signature once it holds a final charge or a sum. Its confirmed total rows become final only when their origin is proved. A policy with a different signed digest starts at zero.
 - Mainnet rule: in a build with mainnet writes, a mainnet profile's store that cannot be verified refuses every read and write with `policy.window_state_unverifiable`, naming the defect: a missing file with a committed generation, a missing or unusable key beside an existing file, a malformed file, an HMAC mismatch, or a generation mismatch. No write mints a key or a file over such a state. A missing file with no committed generation is a genuine first run. No verb recovers an unverifiable mainnet store; create a profile under a new name. A verifiable store that still holds an effective open or claimed mainnet authorization refuses the reset with `profile.reset_window_state_open_authorizations` and changes nothing; expiry releases unclaimed holds and retains claimed spend in memory, and nothing is written before the audit row. Testnet profiles and builds without mainnet writes also refuse unverifiable history.
 - Rotation: `stellar-agent profile rotate-policy-state-key <name>` first verifies an existing store file's tag under the old key. It refuses the rotation, changing nothing, when the tag does not verify or the file exists without a minted old key. It then mints a fresh key and re-signs the store file's existing body under it. The re-sign itself needs no old key. This is the same "recompute the tag over the unchanged body" shape as `rotate-audit-key`'s chain-root sidecar re-sign, so accumulated history survives rotation.
@@ -2137,7 +2150,7 @@ When an intent is open and the stored endpoint configuration cannot load, the in
 
 Stateful criteria derive window entries from the same `ValueEffects` used by evaluation and audit. Submission identity, chain scope, and the signed execution bound live in authenticated window state. Duplicate reservations refuse under the store lock.
 
-For bounded exposure, accounting starts at the later of the signed deadline and the first success observation. Each bucket adds its admitted duration with saturating arithmetic. Missing deadlines retain capacity indefinitely. Repeated reports cannot change the first observation. Endpoint timestamps remain reports.
+Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged. Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows. Repeated reports cannot change the first observation. Endpoint timestamps remain reports.
 
 Checked accounting decisions bind the chain, reservation, generation, and evidence. Proven pre-exposure cancellation, conservative expiry, and explicit operator override have separate transitions. Raw deletion is private. Accounting expiry commits its debit transition and owed event together. Receipt projection follows the commit.
 

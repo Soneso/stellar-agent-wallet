@@ -145,16 +145,13 @@ After the initialize response, send this notification:
 ```
 
 The first request must be `initialize`. A `ping` request before it is answered.
-Any other JSON-RPC message first ends the session before it starts, and the
-server exits 1. That includes a JSON-RPC notification with a method the server
-does not know. A line before it that is not a JSON-RPC message, or one over the
+Any other first JSON-RPC message, including notifications with unknown methods and `2026-07-28`'s `server/discover`, ends the session without a stdout answer.
+The server exits 1.
+Restart the server and open the session with `initialize`.
+A line before it that is not a JSON-RPC message, or one over the
 line limit, gets its `-32700` answer, and the server keeps waiting for
 `initialize`. A line before it that is not a JSON-RPC message and holds a
 `method` the server does not know and no `id` is skipped without an answer.
-
-A first request other than `initialize` or `ping`, such as `server/discover`
-from the `2026-07-28` specification, gets no answer; restart the server and
-open the session with `initialize`.
 
 List the tools and the resources, and read one resource:
 
@@ -418,8 +415,8 @@ Public SEP-43 signing, generic SEP-53 signing, DeFi, and rule writes are
 excluded on mainnet. On mainnet, `stellar_toolset_invoke` admits only its exact
 `stellar_pay` and `stellar_pay_commit` actions; every other toolset action
 refuses. Wallet guards use `network.mainnet_write_forbidden`.
-MPP uses `mpp.network_forbidden`. Noop allows mainnet reads and refuses
-destructive policy decisions with `policy.engine_required`.
+MPP uses `mpp.network_forbidden`. Noop allows non-destructive mainnet tools
+and refuses destructive policy decisions with `policy.engine_required`.
 
 In builds without `mainnet-write`, the four classic preparations refuse a mainnet
 profile at entry with `network.mainnet_write_forbidden`, before any endpoint request.
@@ -544,7 +541,7 @@ requests, key access, or state writes.
 | `stellar_create_account_commit` | Verify the nonce, re-check the envelope, sign, submit. | Signs and submits. Two-phase; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances. | Read-only. |
 | `stellar_friendbot` | Fund a testnet account via Friendbot. | Mutating, testnet-only; gated. |
-| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and record a reported success, by its receipt or, when the receipt is missing, by its reservation. Returns `record` (with `release_code`, `settlement_evidence: "unavailable"` and an optional `settlement_decision_id`) and `reservation`. `record` is display data and authenticates no settlement. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional transaction lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet it reconciles only with the startup enablement record and a fresh check of it, which refuses with `network.mainnet_write_forbidden`; without a record it answers from the stored state and the primary's lookup. | Reads the chain, writes the wallet's record; moves no value and never sends. The way out of `submission.tx_timeout`. |
+| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and, on testnet, record a reported success, by its receipt or, when the receipt is missing, by its reservation. Returns `record` (with `release_code`, `settlement_evidence: "unavailable"` and an optional `settlement_decision_id`) and `reservation`. `record` is display data and authenticates no settlement. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional transaction lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet it reconciles only with the startup enablement record and a fresh check of it, which refuses with `network.mainnet_write_forbidden`; without a record it answers from the stored state and the primary's lookup. | Reads the chain, writes the wallet's record; moves no value and never sends. The way out of `submission.tx_timeout`. |
 
 `stellar_transaction_status` refuses with `submission.record_unavailable` when the spending-window file cannot be read.
 
@@ -1324,7 +1321,7 @@ record that does not verify refuses with `toolset.pin_unverifiable`.
 
 ## Unresolved submissions
 
-Every value-moving tool records its transaction before it is sent. A submission
+The shared submission recorder writes a receipt before sending a transaction. A recorded submission
 whose outcome never comes back keeps that record, and three codes report one:
 
 | Code | What happened |
@@ -1364,11 +1361,11 @@ that sequence is refused with `submission.tx_already_submitted` while the first
 one's receipt remains pending. A different fee does not get around it. No
 recovery path sends a transaction again.
 
-`stellar_transaction_status` reports what the chain says and records a reported
-success on the wallet's record. A reported failure or missing transaction does not release
-possible spending:
+On testnet, `stellar_transaction_status` reports the endpoint's answer and records a reported success.
+On mainnet, managed attempts use checked recovery; unmanaged records report only the primary's answer.
+A reported failure or missing transaction alone does not release possible spending:
 
-- `SUCCESS`: the endpoint reports that the payment went through. Report it as
+- On testnet, `SUCCESS`: the endpoint reports that the payment went through. Report it as
   done. A time-bounded spend keeps counting against the window through the
   transaction's accounting horizon. A testnet classic envelope carries no time
   bound, so the hold of a testnet commit that reserved spending stays open,
@@ -1376,38 +1373,45 @@ possible spending:
   acknowledgement flags. A commit that reserved nothing answers
   `record.reservation_open: false`. No submitted row is written, and the
   pending row stays open.
-- `FAILED`: the endpoint reports that the transaction applied and failed. The
+- On testnet, `FAILED`: the endpoint reports that the transaction applied and failed. The
   record keeps its status, the reservation keeps counting through its
   accounting horizon, and no failed row is written. Without a time bound it
   counts until the operator clears it with both acknowledgement flags.
-- `NOT_FOUND` with `record.status: "pending"`: nothing is established. The
+- On testnet, `NOT_FOUND` with `record.status: "pending"`: nothing is established. The
   transaction can still apply. Wait and call again.
 - On a mainnet profile, an authenticated classic attempt reports cached recovery
   evidence or `UNKNOWN` as `chain_status` and sends no additional transaction
   lookup. A checked recovery decision settles it once this host's clock is at
   least six seconds past the envelope's maxTime. The decision needs identical
   answers from the primary endpoint and the oracle, and the profile's audit
-  writer. An unmanaged record gets only a primary status lookup, with no oracle
+  writer. Checked success projects a `success` receipt; checked failure projects `failed`.
+  Checked non-inclusion projects `ambiguous` with `accounting.released_on_evidence`.
+  These decisions govern accounting and audit obligations.
+  An unmanaged record gets only a primary status lookup, with no oracle
   lookup. That answer does not settle its mainnet reservation; the legacy
   reconciliation pass keeps unexpired mainnet reservations pending without a
   chain request.
 - `record.status: "ambiguous"` with `record.release_code:
   "submission.accounting_expired"`: the accounting horizon has passed. The
-  horizon is the later of the signed time bound and the first local success
-  observation, plus each affected window's duration. The reservation has
+  horizon starts with the later of the recorded execution bound and first local
+  success observation. Add the longer of the admitted and stored windows,
+  then retain any longer recorded accounting horizon. A queried window can
+  lengthen counting only while the exposure remains open. Once every affected
+  stored horizon has passed, accounting expiry removes the exposure from all
+  windows; `total_budget` stays charged. The reservation has
   ended with the outcome unknown, and no failed row is written. Its
   `submission_accounting_expired` audit event carries the authenticated
   decision identifier. A fresh
   simulate-and-commit is the next step.
-- `NOT_FOUND` with `record.status: "ambiguous"` and no `release_code`: the
+- On testnet, `NOT_FOUND` with `record.status: "ambiguous"` and no `release_code`: the
   endpoint can no longer answer for it at all. A time-bounded reservation
   still ends at its accounting horizon. Once its execution bound has passed,
   an eligible receipt clears with
   `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge`, and the
   bounded spend stays charged through the horizon. An untimed hold clears with
   `--acknowledge --acknowledge-unbounded`.
-- A validation error for the envelope at the send, such as
-  `submission.tx_malformed` on testnet, records no failure. The record stays
+- On testnet, a validation error for the envelope at the send, such as
+  `submission.tx_malformed`, records no failure. The record stays
   `pending`. The reservation keeps counting through its accounting horizon,
   or, without a time bound, until the operator clears it with both
   acknowledgement flags. The wallet never sends those bytes again.
@@ -1419,10 +1423,7 @@ possible spending:
   floor. On mainnet the oracle is asked as well and can refuse the clear. The
   bounded spend stays charged through the horizon. An untimed hold clears
   with `--acknowledge --acknowledge-unbounded`.
-- A transaction without a time bound keeps its reservation until the operator
-  clears it with `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge
-  --acknowledge-unbounded`, on every network and whatever the endpoint
-  reports. `--acknowledge` records the operator's decision; clearing
+- Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows. `--acknowledge` records the operator's decision; clearing
   establishes no chain outcome.
 
 When accounting delivery cannot read the retained audit history, the status

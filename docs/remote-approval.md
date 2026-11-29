@@ -14,7 +14,8 @@ runs on a headless host or a different machine than the one you carry around.
 ## Trust model
 
 The wallet host mints an attestation under the serving profile name and CAIP-2 chain id.
-The shared HMAC also binds the pending nonce, digest, and process uid.
+The shared HMAC also binds the pending nonce, subject digest, process uid, approval kind, creation time, expiry, and approver.
+Mainnet attestations also bind the passkey presence receipt.
 The detail page shows the profile, network, endpoint authority, and enrolled signer above the request summary.
 Pending detail pages show `Created <time>. Approve by <time> (in <duration>).`
 Only pending mainnet consent pages that render an intent add `After approval, the action must run within <window>.`

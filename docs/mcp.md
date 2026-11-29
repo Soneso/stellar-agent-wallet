@@ -191,8 +191,9 @@ DPAPI needs access to the current user's master key and can fail in
 key-authenticated SSH sessions. An interactive desktop logon may help.
 A protect failure reports `auth.keyring_platform_error`, naming DPAPI and its
 numeric error code when available. The `headless-env` backend avoids this DPAPI dependency
-and requires `STELLAR_AGENT_HEADLESS_KEYRING_KEY`. The headless backends serve testnet only: every mainnet write checks mainnet
-readiness, which refuses them with
+and requires `STELLAR_AGENT_HEADLESS_KEYRING_KEY`. The headless backends serve testnet.
+Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring.
+Mainnet readiness refuses headless backends with
 `network.mainnet_keyring_backend_unsupported`. See
 [security-internals.md's headless keyring section](maintainers/security-internals.md#headless-keyring-store)
 for the trust model before enabling it.
@@ -345,17 +346,13 @@ After the initialize response, send this notification:
 ```
 
 The first request must be `initialize`. A `ping` request before it is answered.
-Any other JSON-RPC message first ends the session before it starts: the server
-logs that the client must open the session with an initialize request and
-exits 1. That includes a JSON-RPC notification with a method the server does
-not know. A line before it that is not a JSON-RPC message, or one over the line
+Any other first JSON-RPC message, including notifications with unknown methods and `2026-07-28`'s `server/discover`, ends the session without a stdout answer.
+The server logs that the client must open the session with an initialize request and exits 1.
+Restart the server and open the session with `initialize`.
+A line before it that is not a JSON-RPC message, or one over the line
 limit, gets its `-32700` answer, and the server keeps waiting for
 `initialize`. A line before it that is not a JSON-RPC message and holds a
 `method` the server does not know and no `id` is skipped without an answer.
-
-A first request other than `initialize` or `ping`, such as `server/discover`
-from the `2026-07-28` specification, gets no answer; restart the server and
-open the session with `initialize`.
 
 List the tools and the resources, and read one resource:
 
@@ -689,8 +686,8 @@ excluded on mainnet. On mainnet, `stellar_toolset_invoke` admits only its exact
 `stellar_pay` and `stellar_pay_commit` actions; every other toolset action
 refuses. Wallet entry guards use
 `network.mainnet_write_forbidden`; library entry points retain their namespaced
-codes. MPP refuses with `mpp.network_forbidden`. Noop permits mainnet reads and
-refuses destructive policy decisions with `policy.engine_required`.
+codes. MPP refuses with `mpp.network_forbidden`. Noop allows non-destructive
+mainnet tools and refuses destructive policy decisions with `policy.engine_required`.
 
 The network layer does not take the profile's declared network on trust either.
 Before sending, it asks the endpoint which network it serves and which protocol
@@ -801,7 +798,7 @@ consumption. On mainnet a read-only lookup of the issued nonce supplies its
 prepared operation identity before consent is queued.
 
 The two [policy engines](./concepts.md) are Noop (testnet allow-all; mainnet
-read-only allow, mainnet destructive refused) and V1 (signature-verified typed
+non-destructive tools allowed, mainnet destructive refused) and V1 (signature-verified typed
 criteria, first-match default-deny).
 
 A tool that requires `chain_id` refuses any other chain with `invalid_params`
@@ -1048,7 +1045,7 @@ envelope.
 | `stellar_claim_commit` | Recheck record, witness, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances for an account. | Read-only. |
 | `stellar_friendbot` | Fund a testnet account via Friendbot. HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, returns `network.friendbot_account_already_funded`. Check the balance of an account created by an earlier attempt. | Mutating, testnet-only; gated. |
-| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and update the wallet's record of it, by its receipt or, when the receipt is missing, by its reservation. The way out of `submission.tx_timeout`. A reported failure or missing transaction does not release possible spending. Reports `record.release_code` for an accounting disposition such as `submission.accounting_expired`, `record.settlement_evidence: "unavailable"` with an optional `record.settlement_decision_id`, and `reservation` for a hold that remains. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet the call reconciles only with the startup enablement record and a fresh check of it, which refuses with `network.mainnet_write_forbidden`; without a record it answers from the stored state and the primary's lookup. | Reads the chain and writes the wallet's record; moves no value and never sends. Not annotated read-only. |
+| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and update the wallet's record of it, by its receipt or, when the receipt is missing, by its reservation. The way out of `submission.tx_timeout`. A reported failure or missing transaction alone does not release possible spending. Reports `record.release_code` for an accounting disposition such as `submission.accounting_expired`, `record.settlement_evidence: "unavailable"` with an optional `record.settlement_decision_id`, and `reservation` for a hold that remains. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet the call reconciles only with the startup enablement record and a fresh check of it, which refuses with `network.mainnet_write_forbidden`; without a record it answers from the stored state and the primary's lookup. | Reads the chain and writes the wallet's record; moves no value and never sends. Not annotated read-only. |
 
 `stellar_claim_commit` witnesses the source account and complete fresh
 claimable-balance record. It does not re-read the source trustline at commit.
