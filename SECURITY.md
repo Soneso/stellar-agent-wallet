@@ -55,7 +55,7 @@ The documented limits for code running as the same OS user are also out of scope
 - [Direct keyring access](docs/maintainers/security-internals.md#security-internals), including [keyring-state restoration](docs/maintainers/audit-log-recovery.md#1-tip-anchor-mismatch).
 - [Limits of passkey consent](docs/maintainers/security-internals.md#mainnet-presence-consent).
   User verification proves the authenticator's verification ceremony, not that the operator read or understood the transaction.
-  A compromised authenticator or browser, or an operator error, defeats consent.
+  A compromised authenticator or browser, or an operator error, can defeat consent.
   The wallet does not certify authenticator hardware.
   A misleading localhost consent page and an exposed owner seed remain risks.
 - [Audit-tag forgery by an audit-key holder](docs/maintainers/security-internals.md#keyring-held-tip-anchor) and [loss of unreferenced queued audit rows](docs/maintainers/audit-log-recovery.md#86-queue-under-owner-state).
@@ -63,15 +63,15 @@ The documented limits for code running as the same OS user are also out of scope
 ## Security model summary
 
 - [Key custody](docs/concepts.md#key-custody-and-the-unlock-window) uses the platform keyring by default.
-  Mainnet requires the platform keyring; its access controls define the custody boundary.
+  Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring; its access controls protect the secrets and trust records stored there.
 - The [policy engine](docs/concepts.md#the-policy-engine) allows, denies, or requires operator approval for gated actions.
   Required approvals bind the authorized request.
 - [Mainnet consent](docs/maintainers/security-internals.md#mainnet-presence-consent) binds a fresh, user-verified passkey assertion from a credential in the owner-signed policy.
   The CLI and approval inboxes run this ceremony when policy requires approval.
 - [Mainnet writes](docs/getting-started.md#mainnet-configurations-and-scope) require the `mainnet-write` build feature and authorization for the action.
   The owner-signed policy binds the primary and oracle hosts; required cross-check witnesses come from the signed oracle host.
-- [Submission accounting](docs/concepts.md#v1-engine) keeps the possible spending of every signed transaction counted.
-  An endpoint failure, a missing answer, or a reported timestamp never releases it.
+- [Submission accounting](docs/concepts.md#v1-engine) keeps the spending it recorded under the profile's policy counted against its limits.
+  An endpoint failure, a missing answer, or a reported timestamp alone never releases it.
 - The [audit log](docs/concepts.md#the-hash-chained-audit-log) provides tamper evidence through chained entries, keyed tags, and keyring-held anchors.
   Its documented checks and limits define the evidence it provides.
 - [Diagnostics](docs/maintainers/security-internals.md#security-internals) across errors, guidance, logs, MCP stderr, and CLI output name the failed check without repeating rejected values.
