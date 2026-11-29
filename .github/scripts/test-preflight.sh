@@ -120,6 +120,7 @@ self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check
 self-test:test-publish-crates-verify.sh	bash .github/scripts/test-publish-crates-verify.sh
 self-test:test-publish-release-evidence.py	python3 .github/scripts/test-publish-release-evidence.py --mutations
 self-test:test-rebuild-vendored-wasm.sh	bash .github/scripts/test-rebuild-vendored-wasm.sh
+self-test:test-rebuild-vendored-wasm.sh-mutations	bash .github/scripts/test-rebuild-vendored-wasm.sh --mutations
 self-test:test-run-testnet-acceptance.sh	bash .github/scripts/test-run-testnet-acceptance.sh
 self-test:test-sync-labels.py	python3 .github/scripts/test-sync-labels.py
 self-test:test-take-workflow.py	python3 .github/scripts/test-take-workflow.py
@@ -1708,8 +1709,8 @@ case_full() {
       *) original=$((original + 1)) ;;
     esac
   done
-  if [ "$original" -ne 68 ] || [ "$added" -ne 3 ]; then
-    fail "the expected registry requires 68 original rows, 2 changelog rows, and 1 classifier row"
+  if [ "$original" -ne 69 ] || [ "$added" -ne 3 ]; then
+    fail "the expected registry requires 69 original rows, 2 changelog rows, and 1 classifier row"
   fi
   expect_list --full "${ids[@]}"
 }
