@@ -25,6 +25,7 @@
 
 use serde_json::json;
 use stellar_agent_core::error::{NetworkError, WalletError};
+use stellar_agent_network::friendbot::fund_with_friendbot_allowing_loopback;
 use stellar_agent_network::fund_with_friendbot;
 use stellar_agent_test_support::EchoIdResponder;
 use wiremock::matchers::{method, path};
@@ -91,14 +92,14 @@ async fn fund_with_friendbot_happy_path() {
         .await;
     mount_account_present(&mock_server, TEST_ACCOUNT).await;
 
-    let result = fund_with_friendbot(
+    let result = fund_with_friendbot_allowing_loopback(
         &mock_server.uri(),
         TEST_ACCOUNT,
         TESTNET_PASSPHRASE,
         &mock_server.uri(),
     )
     .await
-    .expect("fund_with_friendbot must succeed for a mocked 200 response");
+    .expect("fund_with_friendbot_allowing_loopback must succeed for a mocked 200 response");
 
     assert_eq!(
         result.tx_hash, expected_hash,
@@ -193,7 +194,7 @@ async fn fund_with_friendbot_non_200_mapped_to_rpc_unreachable() {
         .mount(&mock_server)
         .await;
 
-    let result = fund_with_friendbot(
+    let result = fund_with_friendbot_allowing_loopback(
         &mock_server.uri(),
         TEST_ACCOUNT,
         TESTNET_PASSPHRASE,
@@ -232,7 +233,7 @@ async fn fund_with_friendbot_missing_hash_field_returns_error() {
         .mount(&mock_server)
         .await;
 
-    let result = fund_with_friendbot(
+    let result = fund_with_friendbot_allowing_loopback(
         &mock_server.uri(),
         TEST_ACCOUNT,
         TESTNET_PASSPHRASE,
@@ -276,7 +277,7 @@ async fn fund_with_friendbot_refuses_a_hash_that_is_not_64_hex() {
             .mount(&mock_server)
             .await;
 
-        let err = fund_with_friendbot(
+        let err = fund_with_friendbot_allowing_loopback(
             &mock_server.uri(),
             TEST_ACCOUNT,
             TESTNET_PASSPHRASE,
@@ -316,7 +317,7 @@ async fn fund_with_friendbot_refuses_a_hash_that_is_not_64_hex() {
         .mount(&mock_server)
         .await;
     mount_account_present(&mock_server, TEST_ACCOUNT).await;
-    let funded = fund_with_friendbot(
+    let funded = fund_with_friendbot_allowing_loopback(
         &mock_server.uri(),
         TEST_ACCOUNT,
         TESTNET_PASSPHRASE,
@@ -325,4 +326,43 @@ async fn fund_with_friendbot_refuses_a_hash_that_is_not_64_hex() {
     .await
     .unwrap();
     assert_eq!(funded.tx_hash, upper);
+}
+
+/// The normal library entry refuses a loopback URL even when the crate is
+/// built with `test-loopback` enabled.
+#[tokio::test]
+async fn fund_with_friendbot_refuses_loopback_with_test_loopback_enabled() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let error = fund_with_friendbot(
+        &mock_server.uri(),
+        TEST_ACCOUNT,
+        TESTNET_PASSPHRASE,
+        &mock_server.uri(),
+    )
+    .await
+    .expect_err("the normal entry must refuse loopback URLs");
+
+    assert_eq!(error.code(), "network.rpc_unreachable");
+    match error {
+        WalletError::Network(NetworkError::RpcUnreachable { url, reason }) => {
+            assert_eq!(url, "the friendbot endpoint");
+            assert_eq!(reason, "the friendbot URL must use HTTPS");
+        }
+        other => panic!("expected RpcUnreachable, got: {other:?}"),
+    }
+
+    mock_server.verify().await;
+    assert!(
+        mock_server
+            .received_requests()
+            .await
+            .expect("received_requests available")
+            .is_empty()
+    );
 }

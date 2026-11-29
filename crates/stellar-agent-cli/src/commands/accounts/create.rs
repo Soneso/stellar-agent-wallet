@@ -35,11 +35,14 @@
 //! Friendbot creates a missing account and pays an existing account whose
 //! balance is below the Friendbot starting balance. At or above the Friendbot
 //! starting balance, it refuses funding.
+//! `--friendbot-url` is checked against the Friendbot host allow-list inside
+//! `fund_with_friendbot` before any network request.
 //! Structurally refused on mainnet at two layers:
 //!
 //! 1. CLI enum: `TargetNetwork::Mainnet` returns
 //!    `network.friendbot_mainnet_forbidden` before any HTTP call.
-//! 2. Network layer: `fund_with_friendbot` rejects mainnet passphrases.
+//! 2. Network layer: `fund_with_friendbot` rejects mainnet passphrases and
+//!    refuses URLs outside the Friendbot allow-list.
 //!
 //! ## Keypair generation (`--generate`)
 //!
@@ -420,7 +423,7 @@ pub struct CreateArgs {
     #[arg(long, value_name = "NETWORK")]
     pub network: Option<TargetNetwork>,
 
-    /// Friendbot endpoint URL.
+    /// Friendbot endpoint URL. Checked against the Friendbot host allow-list.
     #[arg(
         long,
         default_value = DEFAULT_FRIENDBOT_URL,
@@ -637,6 +640,27 @@ fn resolve_new_account(args: &CreateArgs) -> Result<NewAccount, WalletError> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 async fn run_friendbot(context: &NetworkContext, args: &CreateArgs) -> i32 {
+    // Test hook: compiled only with the `test-loopback` feature, which no
+    // product feature enables, and active only when
+    // `STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK` is exactly `1`.
+    #[cfg(feature = "test-loopback")]
+    if std::env::var_os("STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        return run_friendbot_with(
+            context,
+            args,
+            stellar_agent_network::friendbot::fund_with_friendbot_allowing_loopback,
+        )
+        .await;
+    }
+    run_friendbot_with(context, args, fund_with_friendbot).await
+}
+
+async fn run_friendbot_with<F>(context: &NetworkContext, args: &CreateArgs, fund: F) -> i32
+where
+    F: AsyncFnOnce(&str, &str, &str, &str) -> Result<FriendbotResult, WalletError>,
+{
     // No operator-policy gate here: Friendbot mode funds the account from
     // the external testnet faucet and debits no wallet-held funds, so there is
     // no value-moving leg for the policy engine to evaluate.
@@ -659,8 +683,9 @@ async fn run_friendbot(context: &NetworkContext, args: &CreateArgs) -> i32 {
 
     let passphrase = context.network_passphrase();
 
-    // Second layer: fund_with_friendbot rejects mainnet passphrase.
-    match fund_with_friendbot(
+    // Second layer: the funding entry rejects mainnet passphrases and checks
+    // the Friendbot URL before any network call.
+    match fund(
         &args.friendbot_url,
         &new_account.g_strkey,
         passphrase,
@@ -4632,6 +4657,121 @@ pub(crate) mod tests {
         assert!(
             message.contains("accounts create") && message.contains("fail closed"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn default_friendbot_url_matches_network_default() {
+        use stellar_agent_core::profile::caip2::Caip2;
+        assert_eq!(
+            DEFAULT_FRIENDBOT_URL,
+            stellar_agent_network::default_friendbot_url(Caip2::Testnet).unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn run_friendbot_with_renders_result_propagates_errors_and_refuses_mainnet() {
+        use std::sync::Mutex;
+        use stellar_agent_core::profile::caip2::{Caip2, TESTNET_PASSPHRASE};
+
+        let expected_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let rpc_url = "https://rpc.testnet.example.invalid";
+        let context = NetworkContext::new(Caip2::Testnet, rpc_url.to_owned());
+        let args = CreateArgs {
+            profile: None,
+            new_account: Some(DEST_G.to_owned()),
+            generate: false,
+            starting_balance: None,
+            sponsor: None,
+            secret_env: None,
+            sign_with_ledger: false,
+            account_index: 0,
+            fund_with_friendbot: true,
+            network: Some(TargetNetwork::Testnet),
+            friendbot_url: DEFAULT_FRIENDBOT_URL.to_owned(),
+            output: OutputFormat::Json,
+            timeout_seconds: None,
+            rpc_url: Some(rpc_url.to_owned()),
+            fee: None,
+            business_id: Some("create-friendbot-bid-1".to_owned()),
+        };
+
+        let recorded: Mutex<Vec<(String, String, String, String)>> = Mutex::new(Vec::new());
+        let fixture: FriendbotResult = serde_json::from_value(serde_json::json!({
+            "tx_hash": expected_hash,
+            "account_id": DEST_G,
+            "friendbot_url_used": DEFAULT_FRIENDBOT_URL,
+            "funding_confirmed_after_ms": 12,
+        }))
+        .expect("FriendbotResult fixture");
+
+        crate::common::render::take_rendered_for_test();
+        let exit = run_friendbot_with(&context, &args, async |url, account, passphrase, rpc| {
+            recorded.lock().unwrap().push((
+                url.to_owned(),
+                account.to_owned(),
+                passphrase.to_owned(),
+                rpc.to_owned(),
+            ));
+            Ok(fixture)
+        })
+        .await;
+        assert_eq!(exit, 0);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        assert_eq!(rendered[0]["ok"], true);
+        assert_eq!(rendered[0]["data"]["mode"], "friendbot");
+        assert_eq!(rendered[0]["data"]["tx_hash"], expected_hash);
+        assert_eq!(
+            rendered[0]["data"]["friendbot_url_used"],
+            DEFAULT_FRIENDBOT_URL
+        );
+        assert_eq!(rendered[0]["data"]["business_id"], "create-friendbot-bid-1");
+        let calls = recorded.into_inner().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0],
+            (
+                DEFAULT_FRIENDBOT_URL.to_owned(),
+                DEST_G.to_owned(),
+                TESTNET_PASSPHRASE.to_owned(),
+                rpc_url.to_owned(),
+            )
+        );
+
+        crate::common::render::take_rendered_for_test();
+        let err_exit = run_friendbot_with(&context, &args, async |_, _, _, _| {
+            Err(WalletError::Network(NetworkError::RpcUnreachable {
+                url: "the friendbot endpoint".to_owned(),
+                reason: "the friendbot URL must use HTTPS".to_owned(),
+            }))
+        })
+        .await;
+        assert_eq!(err_exit, 1);
+        let err_rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(err_rendered.len(), 1, "{err_rendered:?}");
+        assert_eq!(err_rendered[0]["ok"], false);
+        assert_eq!(err_rendered[0]["error"]["code"], "network.rpc_unreachable");
+
+        let mainnet_context =
+            NetworkContext::new(Caip2::Mainnet, "https://rpc.mainnet.example.invalid".into());
+        let mainnet_called = Mutex::new(false);
+        crate::common::render::take_rendered_for_test();
+        let mainnet_exit = run_friendbot_with(&mainnet_context, &args, async |_, _, _, _| {
+            *mainnet_called.lock().unwrap() = true;
+            Err(WalletError::Network(
+                NetworkError::FriendbotMainnetForbidden,
+            ))
+        })
+        .await;
+        assert_eq!(mainnet_exit, 1);
+        assert!(!*mainnet_called.lock().unwrap());
+        let mainnet_rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(mainnet_rendered.len(), 1, "{mainnet_rendered:?}");
+        assert_eq!(
+            mainnet_rendered[0]["error"]["code"],
+            "network.friendbot_mainnet_forbidden"
         );
     }
 }

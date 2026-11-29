@@ -283,7 +283,7 @@ Argument groups (parser-enforced): mode (exactly one) `--sponsor` xor `--fund-wi
 | `--secret-env <VAR>` | Env-var name holding sponsor S-strkey; refused on a mainnet profile, which signs with the enrolled seed in the keyring | none |
 | `--sign-with-ledger` / `--account-index <INDEX>` | Ledger signer / BIP index | `false` / `0` |
 | `--fund-with-friendbot` | Fund via Friendbot (testnet only) | `false` |
-| `--friendbot-url <URL>` | Friendbot endpoint (Friendbot mode) | `https://friendbot.stellar.org` |
+| `--friendbot-url <URL>` | Friendbot endpoint (Friendbot mode); validated against the allow-list (`friendbot.stellar.org`, `friendbot-futurenet.stellar.org`), refusing others with `network.rpc_unreachable` | `https://friendbot.stellar.org` |
 | `--network` / `--fee` / `--timeout-seconds` / `--rpc-url` / `--output` | shared (sponsored mode) | as above |
 
 The sponsor public key must match the public key derived from the signer. `--generate` prints the new account's seed in `data.secret_key`; the command output holds the seed, so do not write it to a log or a shared terminal.

@@ -458,7 +458,9 @@ gate except `shellcheck-changed`, which needs a changed shell script.
    `Cross.toml`, a cargo config path, a build script, a Rust source under
    `crates/`, or this guide. Preflight runs the checker alone, using cached
    locked dependencies to check the topology, workflow commands, and resolved
-   features offline. CI keeps its separate fetch step.
+   features offline. CI keeps its separate fetch step. The same changes
+   select `consolidation`, which runs `check-consolidation.py base` with the
+   preflight base, and its self-test `test-check-consolidation.py --mutations`.
 4. Three self-tests, each on a change to itself or to a file in its list:
    - `test-check-binary-marker.sh`: `check-binary-marker.sh`
    - `test-release-checks.sh`: `check-binary-marker.sh`,
@@ -865,7 +867,12 @@ declared on individual crates (and on `stellar-agent-test-support`), are:
 - `test-hooks`: test-only observation and fault-injection hooks in
   `stellar-agent-network`, `stellar-agent-nonce`, `stellar-agent-pool`, and
   `stellar-agent-smart-account`.
-- `test-loopback`: loopback-listener test surface in `stellar-agent-network`.
+- `test-loopback`: loopback test surface in `stellar-agent-network`
+  (`friendbot::fund_with_friendbot_allowing_loopback`,
+  `validate_rpc_url_allowing_loopback`, and loopback addresses in the
+  counterparty fetch address check) and the
+  `accounts create --fund-with-friendbot` hook in `stellar-agent-cli` (active
+  only with `STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK=1`).
 - `testnet-helpers`: keypair generation, Friendbot HTTP, and live-network client
   helpers in `stellar-agent-test-support`. Pulled in transitively by the
   `testnet-acceptance` feature of the crates that submit on-chain.
@@ -1747,3 +1754,61 @@ outputs. Dispatch acceptance defaults to `mainnet_write=true`; the local driver
 defaults to off, and schedules alternate at Monday 00:00 UTC.
 The driver passes `--no-default-features` to every suite. `MAINNET_WRITE=on` adds the
 feature to each suite whose crate declares it.
+
+#### Consolidation inventory
+
+`check-consolidation.py` keeps the `mainnet-write` gates of the workspace
+from growing. `feature-gates.toml` records the measured gate count of every
+member per class: `positive`, `negative`, `mixed`, `cfg_attr`, `cfg_macro`,
+`required_features`, and `doctest`. Its `unassigned` count holds the
+production sites that no owner row or retained row covers.
+`consolidation-donors.toml` records the baseline commit, the change keys
+with their dependencies, and the landed keys.
+
+```bash
+python3 .github/scripts/check-consolidation.py tree
+python3 .github/scripts/check-consolidation.py base origin/next
+python3 .github/scripts/test-check-consolidation.py --mutations
+```
+
+`tree` checks the working tree: recorded counts equal measured counts, each
+owner span lies in its baseline file and covers a gate site there, and no
+unrecognized use of the feature exists. Once `adapter-removal-donor-closure`
+lands, every `unassigned` count must be 0. `base` also checks every
+first-parent pair from the merge base to `HEAD`, then `HEAD` against a dirty
+tree. In a pair, no count except `doctest` rises. The pair rules cover the
+members of both trees, so a member that leaves the workspace or is renamed
+falls to zero in every class and keeps an all-zero row. A named identity that
+loses its last gate needs an `ungated` row or a `moved` row from it. A
+non-doctest gate on an ungated identity, or inside one, fails. A newly gated
+identity needs a
+`retained` row, added in that commit, of the change that the commit lands,
+unless a `moved` row names it as its target. A member's `doctest` count
+may fall only in a commit that lands a change whose row declares
+`doctests_removed = { "<member>" = N }` with N equal to the number removed.
+A fall without that declaration, a different N, and a declaration for a
+member whose count did not fall each fail, naming the member, both counts,
+and the commit. N must be a positive integer for a member that
+`feature-gates.toml` lists.
+
+A gate site is test-only when a route reaches its file and every route from a
+production target (lib, main, bin, `build.rs`) passes a test-gated declaration.
+The check resolves file-level `mod` lines by Rust's default path, file-level
+`#[path]` modules, and `include!` with a string literal. Any other form, such
+as a `cfg_attr` carrying `path`, a non-literal `include!`, or a `mod` line
+inside an inline module, fails as an "unresolved module form". The check finds
+candidates in every member file, reached or not: each out-of-line `mod` item,
+each `path` or `cfg_attr` attribute, and each `include` macro, whatever the
+spacing or delimiter. A `cfg_attr` carrying `path` makes its `mod` item
+unresolved in any attribute order. A file that a production target names
+stays production when a test target names it too. A `module_form` row in
+`consolidation-donors.toml` declares an unresolved form by file and line, with
+its target file and its class, `test` or `production`; each row is checked,
+and a second row for the same file and line fails.
+
+The
+`feature-discipline` CI job runs `check-consolidation.py event` on a
+full-history checkout. A pull request into `next` checks its merge result
+against its base, and every commit when it lands change keys. An unforced
+push into `next` checks every commit it adds. Every other event checks the
+checked-out tree alone.

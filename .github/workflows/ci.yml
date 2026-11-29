@@ -467,8 +467,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      # The consolidation inventory reads the baseline commit and every
+      # commit of the checked range, so the checkout keeps full history.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -483,10 +486,25 @@ jobs:
             --require-hashes --only-binary :all: \
             -r .github/scripts/workflow-check-requirements.txt
           "$RUNNER_TEMP/feature-check/bin/python" .github/scripts/check-feature-discipline.py
+      # A pull request into next checks its merge result, and every commit of
+      # a stack that lands change keys; a push into next checks the commits it
+      # adds; every other event checks the checked-out tree.
+      - name: Check the consolidation inventory
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after }}
+          FORCED: ${{ github.event.forced }}
+        run: python3 .github/scripts/check-consolidation.py event
       - name: Self-test feature discipline and assertions
         if: needs.changes.outputs.selftest_rust != 'false'
         run: |
           "$RUNNER_TEMP/feature-check/bin/python" .github/scripts/test-check-feature-discipline.py --mutations
+          python3 .github/scripts/test-check-consolidation.py --mutations
           bash .github/scripts/test-check-binary-marker.sh
           bash .github/scripts/test-release-checks.sh
           "$RUNNER_TEMP/feature-check/bin/python" .github/scripts/test-check-provenance.py --mutations

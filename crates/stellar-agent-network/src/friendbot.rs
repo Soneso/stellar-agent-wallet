@@ -1,19 +1,20 @@
 //! Friendbot account funding via HTTP GET, and URL allow-list validation.
 //!
-//! `fund_with_friendbot` makes a single async HTTP GET to the Stellar
-//! Friendbot endpoint via `reqwest`. Mainnet is rejected structurally —
-//! the function returns
+//! `fund_with_friendbot` makes a single async HTTP GET to an allow-listed
+//! Stellar Friendbot endpoint via `reqwest`. Mainnet is rejected structurally:
+//! every funding entry returns
 //! `WalletError::Network(NetworkError::FriendbotMainnetForbidden)` before
-//! any network call when the passphrase matches the Stellar mainnet
-//! network passphrase.
+//! any URL check or network call when the passphrase matches Stellar mainnet.
 //!
 //! # URL allow-listing
 //!
 //! `validate_friendbot_url` enforces a compile-time constant allow-list of
-//! permitted Friendbot hosts (`ALLOWED_FRIENDBOT_HOSTS`).  Non-HTTPS URLs
-//! and hosts not on the list are rejected with a typed [`FriendbotUrlError`].
-//! The validation applies to both the MCP tool and the CLI command (with a
-//! CLI-only `--friendbot-url-unchecked` escape for test/development use).
+//! permitted Friendbot hosts (`ALLOWED_FRIENDBOT_HOSTS`). Non-HTTPS URLs,
+//! URLs carrying userinfo, and hosts outside the list return
+//! [`FriendbotUrlError`]. `fund_with_friendbot` applies this rule on every
+//! route before any request leaves the host. The CLI `friendbot
+//! --friendbot-url-unchecked` escape uses
+//! `fund_with_friendbot_unchecked_development` instead.
 
 use std::time::Duration;
 
@@ -34,23 +35,23 @@ use crate::submit::MAINNET_PASSPHRASE;
 
 /// Allowed Friendbot host names.
 ///
-/// Only HTTPS requests to these hosts are accepted by [`validate_friendbot_url`].
-/// The list is a `pub const` array of `&'static str` so it can be compared
-/// statically without heap allocation.
+/// Only HTTPS requests to these hosts are accepted by [`validate_friendbot_url`]
+/// and [`fund_with_friendbot`]. The list is a `pub const` array of
+/// `&'static str` so it can be compared statically without heap allocation.
 ///
 /// Entries: the SDF testnet Friendbot and the SDF futurenet Friendbot.
-/// Per-profile host customisation is deferred to a future release.
+/// Per-profile host customization is deferred to a future release.
 ///
 /// # Security note
 ///
-/// The MCP tool rejects unconditionally any URL not on this list.
-/// The CLI command adds a `--friendbot-url-unchecked` escape hatch for
-/// development use.
+/// [`fund_with_friendbot`] and the MCP tool refuse every URL outside this list.
+/// Only the CLI `friendbot --friendbot-url-unchecked` command calls
+/// [`fund_with_friendbot_unchecked_development`] to skip the host check in
+/// development or tests.
 pub const ALLOWED_FRIENDBOT_HOSTS: &[&str] =
     &["friendbot.stellar.org", "friendbot-futurenet.stellar.org"];
 
-/// Errors returned by [`validate_friendbot_url`] and
-/// `validate_friendbot_url_allowing_loopback`.
+/// Errors returned by [`validate_friendbot_url`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum FriendbotUrlError {
@@ -80,18 +81,22 @@ pub enum FriendbotUrlError {
 /// Validates a Friendbot endpoint URL against the production allow-list.
 ///
 /// Accepts only URLs with:
-/// 1. HTTPS scheme.
-/// 2. A host name present in [`ALLOWED_FRIENDBOT_HOSTS`].
+/// 1. No embedded credentials (userinfo).
+/// 2. HTTPS scheme.
+/// 3. A host name present in [`ALLOWED_FRIENDBOT_HOSTS`].
 ///
-/// This function is used by the MCP `stellar_friendbot` tool and (by default)
-/// the CLI `friendbot` command.  The MCP tool has no escape hatch; the CLI
-/// command adds `--friendbot-url-unchecked` for development/test use.
+/// This check runs inside [`fund_with_friendbot`] and at the MCP
+/// `stellar_friendbot` tool boundary. Only the CLI
+/// `friendbot --friendbot-url-unchecked` command calls
+/// [`fund_with_friendbot_unchecked_development`] to bypass it for development
+/// or tests.
 ///
 /// # Errors
 ///
-/// - [`FriendbotUrlError::InvalidUrl`] — the URL cannot be parsed.
-/// - [`FriendbotUrlError::NonHttps`] — the scheme is not `https`.
-/// - [`FriendbotUrlError::HostNotAllowed`] — the host is not in
+/// - [`FriendbotUrlError::InvalidUrl`] when the URL cannot be parsed.
+/// - [`FriendbotUrlError::CredentialsInUrl`] when the URL contains userinfo.
+/// - [`FriendbotUrlError::NonHttps`] when the scheme is not `https`.
+/// - [`FriendbotUrlError::HostNotAllowed`] when the host is not in
 ///   [`ALLOWED_FRIENDBOT_HOSTS`].
 ///
 /// # Examples
@@ -105,46 +110,6 @@ pub enum FriendbotUrlError {
 /// ```
 pub fn validate_friendbot_url(url: &str) -> Result<(), FriendbotUrlError> {
     validate_friendbot_url_inner(url, false)
-}
-
-/// Validates a Friendbot URL, additionally allowing loopback addresses.
-///
-/// Identical to [`validate_friendbot_url`] except that `127.0.0.1` and
-/// `localhost` are also accepted as hosts.  This variant is used **only in
-/// tests** where a wiremock server binds to localhost.
-///
-/// This function is available in tests (via `#[cfg(test)]`) or when the
-/// `test-loopback` feature is enabled.  Production builds that do not enable
-/// the feature will not see this symbol.
-///
-/// # Errors
-///
-/// Same as [`validate_friendbot_url`] except loopback hosts are accepted.
-///
-/// # Examples
-///
-/// ```
-/// # #[cfg(any(test, feature = "test-loopback"))]
-/// # {
-/// use stellar_agent_network::friendbot::validate_friendbot_url_allowing_loopback;
-///
-/// // Wiremock binds to 127.0.0.1; this variant accepts it.
-/// assert!(validate_friendbot_url_allowing_loopback(
-///     "http://127.0.0.1:9999/friendbot"
-/// ).is_ok());
-/// assert!(validate_friendbot_url_allowing_loopback(
-///     "http://localhost:8888"
-/// ).is_ok());
-/// // Non-loopback, non-allowlisted hosts are still rejected.
-/// assert!(validate_friendbot_url_allowing_loopback(
-///     "https://evil.example.com"
-/// ).is_err());
-/// # }
-/// ```
-#[cfg(any(test, feature = "test-loopback"))]
-#[doc(hidden)]
-pub fn validate_friendbot_url_allowing_loopback(url: &str) -> Result<(), FriendbotUrlError> {
-    validate_friendbot_url_inner(url, true)
 }
 
 /// Re-export of the core URL userinfo helper.
@@ -185,7 +150,8 @@ pub fn default_friendbot_url(
     }
 }
 
-/// Internal implementation shared by the public validation functions.
+/// Internal implementation shared by [`validate_friendbot_url`] and the
+/// funding entries.
 ///
 /// When `allow_loopback` is `true`, `127.0.0.1` and `localhost` are accepted
 /// regardless of scheme (wiremock in tests uses plain HTTP on loopback).
@@ -418,80 +384,37 @@ async fn verify_funding_landed_with(
     }
 }
 
-/// Funds a testnet account via the Stellar Friendbot HTTP endpoint, and
-/// verifies the funding landed before returning.
+/// URL rule applied by [`fund_with_friendbot_inner`].
+#[derive(Debug, Clone, Copy)]
+enum FriendbotUrlPolicy {
+    /// Enforce the production allow-list (`validate_friendbot_url_inner(url, false)`).
+    AllowList,
+    /// Enforce the production allow-list plus loopback (`validate_friendbot_url_inner(url, true)`).
+    #[cfg(any(test, feature = "test-loopback"))]
+    AllowLoopback,
+    /// Skip URL validation for the CLI `friendbot --friendbot-url-unchecked` escape.
+    UncheckedDevelopment,
+}
+
+/// Maps a refused Friendbot URL to `NetworkError::RpcUnreachable` without
+/// repeating any part of the rejected URL.
+fn refused_friendbot_url_error(err: &FriendbotUrlError) -> WalletError {
+    WalletError::Network(NetworkError::RpcUnreachable {
+        url: "the friendbot endpoint".to_owned(),
+        reason: err.to_string(),
+    })
+}
+
+/// Issues the Friendbot HTTP GET, classifies the response, and waits for the
+/// funded account to appear on `rpc_url`.
 ///
-/// Makes a single async HTTP GET to `{friendbot_url}?addr={account_id}`
-/// via `reqwest`. The caller awaits the future; the CLI binary runs under
-/// `#[tokio::main]`. On a successful HTTP response, polls `rpc_url` via
-/// `fetch_account` until the funded account is queryable (see
-/// `verify_funding_landed`) — Friendbot's HTTP response confirms the
-/// funding transaction was submitted, not that it has propagated to the
-/// queried RPC endpoint, and callers that build a follow-on transaction
-/// against an unpropagated account fail with a confusing `TxNoAccount`
-/// downstream. This verification is a read-side wait only: it never
-/// resubmits or rebuilds anything.
-/// For an existing account the first poll succeeds, so the check confirms
-/// only that the account exists.
-///
-/// Mainnet is rejected structurally before any network call: if
-/// `network_passphrase` equals the Stellar mainnet passphrase or if
-/// `friendbot_url` is `None`, the function returns an appropriate error.
-///
-/// # Errors
-///
-/// - [`WalletError::Network`] wrapping [`NetworkError::FriendbotMainnetForbidden`]
-///   if `network_passphrase` matches the Stellar mainnet passphrase.
-/// - [`WalletError::Network`] wrapping
-///   [`NetworkError::FriendbotAccountAlreadyFunded`] if Friendbot answers
-///   HTTP 400 with `already funded` or `createAccountAlreadyExist` in the
-///   first 64 KiB of the body, compared without regard to ASCII case.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if
-///   the Friendbot HTTP endpoint is unreachable or returns any other error
-///   status.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if
-///   the Friendbot response cannot be parsed, lacks a string `hash` field, or
-///   has a `hash` that is not exactly 64 hex characters.
-/// - [`WalletError::Network`] wrapping [`NetworkError::FriendbotFundingNotConfirmed`]
-///   if the funded account never becomes queryable on `rpc_url` within the
-///   verification window.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::fund_with_friendbot;
-///
-/// # async fn run() -> Result<(), stellar_agent_core::WalletError> {
-/// let result = fund_with_friendbot(
-///     "https://friendbot.stellar.org",
-///     "GABC...XYZ",
-///     "Test SDF Network ; September 2015",
-///     "https://soroban-testnet.stellar.org",
-/// ).await?;
-/// println!("funded with tx: {}", result.tx_hash);
-/// # Ok(()) }
-/// ```
-pub async fn fund_with_friendbot(
+/// Callers enforce the mainnet passphrase check, the entry's URL rule, and
+/// account strkey parsing before calling this function.
+async fn send_friendbot_request(
     friendbot_url: &str,
     account_id: &str,
-    network_passphrase: &str,
     rpc_url: &str,
 ) -> Result<FriendbotResult, WalletError> {
-    // Structural mainnet rejection — no network call on mainnet.
-    if network_passphrase == MAINNET_PASSPHRASE {
-        return Err(WalletError::Network(
-            NetworkError::FriendbotMainnetForbidden,
-        ));
-    }
-
-    // The request and its event carry only an account that passed this parse.
-    stellar_strkey::ed25519::PublicKey::from_string(account_id)
-        .map_err(|_| WalletError::Validation(ValidationError::address_argument("account_id")))?;
-
     let url = format!("{friendbot_url}?addr={account_id}");
 
     tracing::debug!(
@@ -577,6 +500,208 @@ pub async fn fund_with_friendbot(
     })
 }
 
+/// Shared body for all Friendbot funding entries.
+///
+/// Check order: mainnet passphrase refusal, entry URL rule, account strkey
+/// parse, then the HTTP request and confirmation poll.
+async fn fund_with_friendbot_inner(
+    friendbot_url: &str,
+    account_id: &str,
+    network_passphrase: &str,
+    rpc_url: &str,
+    url_policy: FriendbotUrlPolicy,
+) -> Result<FriendbotResult, WalletError> {
+    // Structural mainnet rejection: no URL check or network call on mainnet.
+    if network_passphrase == MAINNET_PASSPHRASE {
+        return Err(WalletError::Network(
+            NetworkError::FriendbotMainnetForbidden,
+        ));
+    }
+
+    let url_check = match url_policy {
+        FriendbotUrlPolicy::AllowList => validate_friendbot_url_inner(friendbot_url, false),
+        #[cfg(any(test, feature = "test-loopback"))]
+        FriendbotUrlPolicy::AllowLoopback => validate_friendbot_url_inner(friendbot_url, true),
+        FriendbotUrlPolicy::UncheckedDevelopment => Ok(()),
+    };
+    if let Err(err) = url_check {
+        return Err(refused_friendbot_url_error(&err));
+    }
+
+    // The request and its event carry only an account that passed this parse.
+    stellar_strkey::ed25519::PublicKey::from_string(account_id)
+        .map_err(|_| WalletError::Validation(ValidationError::address_argument("account_id")))?;
+
+    send_friendbot_request(friendbot_url, account_id, rpc_url).await
+}
+
+/// Funds a non-mainnet account via an allow-listed Stellar Friendbot endpoint,
+/// and verifies the funding landed before returning.
+///
+/// Mainnet is rejected structurally before any URL check or network call when
+/// `network_passphrase` matches the Stellar mainnet passphrase. Next,
+/// `friendbot_url` is validated against [`ALLOWED_FRIENDBOT_HOSTS`] via
+/// [`validate_friendbot_url`] in every build configuration, refusing unlisted
+/// URLs with zero requests. Next, `account_id` is parsed as a G-strkey.
+///
+/// Makes a single async HTTP GET to `{friendbot_url}?addr={account_id}`
+/// via `reqwest`, then polls `rpc_url` via `fetch_account` until the funded
+/// account is queryable (see `verify_funding_landed`). This verification is a
+/// read-side wait only: it never resubmits or rebuilds anything. For an
+/// existing account the first poll succeeds, so the check confirms only that
+/// the account exists.
+///
+/// # Errors
+///
+/// - [`WalletError::Network`] wrapping [`NetworkError::FriendbotMainnetForbidden`]
+///   if `network_passphrase` matches the Stellar mainnet passphrase.
+/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] with
+///   `url: "the friendbot endpoint"` if `friendbot_url` fails
+///   [`validate_friendbot_url`].
+/// - [`WalletError::Validation`] wrapping [`ValidationError::AddressInvalid`]
+///   if `account_id` is not a valid G-strkey.
+/// - [`WalletError::Network`] wrapping
+///   [`NetworkError::FriendbotAccountAlreadyFunded`] if Friendbot answers
+///   HTTP 400 with `already funded` or `createAccountAlreadyExist` in the
+///   first 64 KiB of the body, compared without regard to ASCII case.
+/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if
+///   the Friendbot HTTP endpoint is unreachable or returns any other error
+///   status.
+/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if
+///   the Friendbot response cannot be parsed, lacks a string `hash` field, or
+///   has a `hash` that is not exactly 64 hex characters.
+/// - [`WalletError::Network`] wrapping [`NetworkError::FriendbotFundingNotConfirmed`]
+///   if the funded account never becomes queryable on `rpc_url` within the
+///   verification window.
+///
+/// # Panics
+///
+/// Never panics.
+///
+/// # Examples
+///
+/// ```no_run
+/// use stellar_agent_network::fund_with_friendbot;
+///
+/// # async fn run() -> Result<(), stellar_agent_core::WalletError> {
+/// let result = fund_with_friendbot(
+///     "https://friendbot.stellar.org",
+///     "GABC...XYZ",
+///     "Test SDF Network ; September 2015",
+///     "https://soroban-testnet.stellar.org",
+/// ).await?;
+/// println!("funded with tx: {}", result.tx_hash);
+/// # Ok(()) }
+/// ```
+pub async fn fund_with_friendbot(
+    friendbot_url: &str,
+    account_id: &str,
+    network_passphrase: &str,
+    rpc_url: &str,
+) -> Result<FriendbotResult, WalletError> {
+    fund_with_friendbot_inner(
+        friendbot_url,
+        account_id,
+        network_passphrase,
+        rpc_url,
+        FriendbotUrlPolicy::AllowList,
+    )
+    .await
+}
+
+/// Funds a non-mainnet account via a caller-supplied Friendbot URL without
+/// checking [`ALLOWED_FRIENDBOT_HOSTS`].
+///
+/// Only the CLI `friendbot --friendbot-url-unchecked` path calls this entry
+/// for development or test endpoints. It still refuses the Stellar mainnet
+/// passphrase before any network call and refuses an invalid `account_id`
+/// before any request leaves the host.
+///
+/// # Errors
+///
+/// - [`WalletError::Network`] wrapping [`NetworkError::FriendbotMainnetForbidden`]
+///   if `network_passphrase` matches the Stellar mainnet passphrase.
+/// - [`WalletError::Validation`] wrapping [`ValidationError::AddressInvalid`]
+///   if `account_id` is not a valid G-strkey.
+/// - [`WalletError::Network`] wrapping
+///   [`NetworkError::FriendbotAccountAlreadyFunded`] if Friendbot answers
+///   HTTP 400 with `already funded` or `createAccountAlreadyExist` in the
+///   first 64 KiB of the body, compared without regard to ASCII case.
+/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] on
+///   transport failure, any other non-success status, or a malformed response
+///   or hash.
+/// - [`WalletError::Network`] wrapping [`NetworkError::FriendbotFundingNotConfirmed`]
+///   if the funded account never becomes queryable on `rpc_url` within the
+///   verification window.
+///
+/// # Panics
+///
+/// Never panics.
+///
+/// # Examples
+///
+/// ```no_run
+/// use stellar_agent_network::fund_with_friendbot_unchecked_development;
+///
+/// # async fn run() -> Result<(), stellar_agent_core::WalletError> {
+/// let result = fund_with_friendbot_unchecked_development(
+///     "http://127.0.0.1:8000/friendbot",
+///     "GABC...XYZ",
+///     "Test SDF Network ; September 2015",
+///     "http://127.0.0.1:8000/rpc",
+/// ).await?;
+/// println!("funded with tx: {}", result.tx_hash);
+/// # Ok(()) }
+/// ```
+pub async fn fund_with_friendbot_unchecked_development(
+    friendbot_url: &str,
+    account_id: &str,
+    network_passphrase: &str,
+    rpc_url: &str,
+) -> Result<FriendbotResult, WalletError> {
+    fund_with_friendbot_inner(
+        friendbot_url,
+        account_id,
+        network_passphrase,
+        rpc_url,
+        FriendbotUrlPolicy::UncheckedDevelopment,
+    )
+    .await
+}
+
+/// Funds a non-mainnet account via an allow-listed or loopback Friendbot URL.
+///
+/// Available only in tests or when the `test-loopback` feature is enabled.
+/// Accepts `127.0.0.1` and `localhost` over HTTP or HTTPS in addition to
+/// [`ALLOWED_FRIENDBOT_HOSTS`], and still refuses the mainnet passphrase,
+/// embedded URL credentials, non-loopback non-allow-listed hosts, and an
+/// invalid account.
+///
+/// # Errors
+///
+/// Same as [`fund_with_friendbot`], except loopback hosts are accepted.
+///
+/// # Panics
+///
+/// Never panics.
+#[cfg(any(test, feature = "test-loopback"))]
+#[doc(hidden)]
+pub async fn fund_with_friendbot_allowing_loopback(
+    friendbot_url: &str,
+    account_id: &str,
+    network_passphrase: &str,
+    rpc_url: &str,
+) -> Result<FriendbotResult, WalletError> {
+    fund_with_friendbot_inner(
+        friendbot_url,
+        account_id,
+        network_passphrase,
+        rpc_url,
+        FriendbotUrlPolicy::AllowLoopback,
+    )
+    .await
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -600,7 +725,7 @@ mod tests {
             .unwrap();
         let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
             let error = runtime
-                .block_on(fund_with_friendbot(
+                .block_on(fund_with_friendbot_allowing_loopback(
                     "http://127.0.0.1:9/friendbot",
                     "credmarker7",
                     "Test SDF Network ; September 2015",
@@ -614,9 +739,41 @@ mod tests {
         assert!(!logs.contains("fund_with_friendbot: GET"), "{logs}");
     }
 
-    #[test]
-    fn friendbot_url_marker_is_not_echoed() {
+    #[tokio::test]
+    async fn the_normal_entry_refuses_loopback() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+        let mock = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+
+        let error = fund_with_friendbot(
+            &mock.uri(),
+            FUNDED_ACCOUNT,
+            TESTNET_PASSPHRASE_FOR_TESTS,
+            &mock.uri(),
+        )
+        .await
+        .expect_err("the normal entry must refuse loopback URLs");
+
+        assert_eq!(error.code(), "network.rpc_unreachable");
+        let WalletError::Network(NetworkError::RpcUnreachable { url, reason }) = error else {
+            unreachable!("expected RpcUnreachable: {error:?}");
+        };
+        assert_eq!(url, "the friendbot endpoint");
+        assert_eq!(reason, "the friendbot URL must use HTTPS");
+        mock.verify().await;
+        assert!(mock.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn friendbot_url_marker_is_not_echoed() {
         use stellar_agent_test_support::rejected_value::{CREDENTIAL_MARKER, assert_no_marker};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
         for url in [
             CREDENTIAL_MARKER.to_owned(),
             format!("http://friendbot.stellar.org/{CREDENTIAL_MARKER}"),
@@ -627,15 +784,282 @@ mod tests {
             let error = validate_friendbot_url(&url).unwrap_err();
             assert_no_marker(&error, CREDENTIAL_MARKER);
             assert_no_marker(&error, &CREDENTIAL_MARKER.to_ascii_lowercase());
-            let wallet = WalletError::Network(NetworkError::RpcUnreachable {
-                url: "the friendbot endpoint".to_owned(),
-                reason: error.to_string(),
-            });
+        }
+
+        let mock = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+
+        let cases = [
+            (
+                format!("http://{CREDENTIAL_MARKER}:pass@{}", mock.address()),
+                "friendbot URL must not contain userinfo (user:pass@host)",
+            ),
+            (
+                format!("https://{}/{CREDENTIAL_MARKER}", mock.address()),
+                "the friendbot host is not in the allow-list (allowed: friendbot.stellar.org, friendbot-futurenet.stellar.org)",
+            ),
+            (
+                format!("not a url {CREDENTIAL_MARKER}"),
+                "the friendbot URL must be an absolute URL with a host",
+            ),
+        ];
+
+        for (refused_url, expected_reason) in cases {
+            let error = fund_with_friendbot(
+                &refused_url,
+                FUNDED_ACCOUNT,
+                TESTNET_PASSPHRASE_FOR_TESTS,
+                &mock.uri(),
+            )
+            .await
+            .expect_err("the normal entry must refuse the URL");
+            assert_eq!(error.code(), "network.rpc_unreachable");
+            assert_no_marker(&error, CREDENTIAL_MARKER);
+            assert_no_marker(&error, &CREDENTIAL_MARKER.to_ascii_lowercase());
             let json =
-                serde_json::to_string(&stellar_agent_core::envelope::Envelope::<()>::err(&wallet))
+                serde_json::to_string(&stellar_agent_core::envelope::Envelope::<()>::err(&error))
                     .unwrap();
             assert!(!json.to_ascii_uppercase().contains(CREDENTIAL_MARKER));
+            let WalletError::Network(NetworkError::RpcUnreachable { url, reason }) = error else {
+                unreachable!("expected RpcUnreachable: {error:?}");
+            };
+            assert_eq!(url, "the friendbot endpoint");
+            assert_eq!(reason, expected_reason);
         }
+
+        mock.verify().await;
+        assert!(mock.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_normal_entry_orders_mainnet_before_url_before_account() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+        let mock = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+
+        let url_error = fund_with_friendbot(
+            &mock.uri(),
+            "not-a-strkey",
+            TESTNET_PASSPHRASE_FOR_TESTS,
+            &mock.uri(),
+        )
+        .await
+        .expect_err("refused URL must fire before account parse");
+        assert_eq!(url_error.code(), "network.rpc_unreachable");
+        let WalletError::Network(NetworkError::RpcUnreachable { url, reason }) = url_error else {
+            unreachable!("expected RpcUnreachable: {url_error:?}");
+        };
+        assert_eq!(url, "the friendbot endpoint");
+        assert_eq!(reason, "the friendbot URL must use HTTPS");
+
+        let mainnet_error =
+            fund_with_friendbot(&mock.uri(), "not-a-strkey", MAINNET_PASSPHRASE, &mock.uri())
+                .await
+                .expect_err("mainnet refusal must fire before URL validation");
+        assert!(
+            matches!(
+                mainnet_error,
+                WalletError::Network(NetworkError::FriendbotMainnetForbidden)
+            ),
+            "expected FriendbotMainnetForbidden, got: {mainnet_error:?}"
+        );
+
+        mock.verify().await;
+        assert!(mock.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_loopback_entry_allows_loopback_and_enforces_other_rules() {
+        use stellar_agent_test_support::EchoIdResponder;
+        use stellar_agent_test_support::xdr_fixtures::{account_entry_xdr, account_ledger_key_xdr};
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let ok_mock = MockServer::start().await;
+        let expected_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "hash": expected_hash,
+                "_links": {}
+            })))
+            .expect(1)
+            .mount(&ok_mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "entries": [{
+                    "key": account_ledger_key_xdr(FUNDED_ACCOUNT),
+                    "xdr": account_entry_xdr(FUNDED_ACCOUNT, 100_000_000_000, 0),
+                    "lastModifiedLedgerSeq": 100
+                }],
+                "latestLedger": 100
+            })))
+            .mount(&ok_mock)
+            .await;
+
+        let funded = fund_with_friendbot_allowing_loopback(
+            &ok_mock.uri(),
+            FUNDED_ACCOUNT,
+            TESTNET_PASSPHRASE_FOR_TESTS,
+            &ok_mock.uri(),
+        )
+        .await
+        .expect("loopback entry must succeed against mocked 200");
+        assert_eq!(funded.tx_hash, expected_hash);
+        assert_eq!(funded.account_id, FUNDED_ACCOUNT);
+        assert_eq!(funded.friendbot_url_used, ok_mock.uri());
+        ok_mock.verify().await;
+
+        let zero_mock = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&zero_mock)
+            .await;
+
+        let cred_url = format!("http://user:pass@{}", zero_mock.address());
+        let cred_error = fund_with_friendbot_allowing_loopback(
+            &cred_url,
+            FUNDED_ACCOUNT,
+            TESTNET_PASSPHRASE_FOR_TESTS,
+            &zero_mock.uri(),
+        )
+        .await
+        .expect_err("loopback entry must still refuse userinfo");
+        assert_eq!(cred_error.code(), "network.rpc_unreachable");
+        let WalletError::Network(NetworkError::RpcUnreachable { url, reason }) = cred_error else {
+            unreachable!("expected RpcUnreachable: {cred_error:?}");
+        };
+        assert_eq!(url, "the friendbot endpoint");
+        assert_eq!(
+            reason,
+            "friendbot URL must not contain userinfo (user:pass@host)"
+        );
+
+        let remote_error = fund_with_friendbot_allowing_loopback(
+            "http://192.0.2.1/",
+            FUNDED_ACCOUNT,
+            TESTNET_PASSPHRASE_FOR_TESTS,
+            &zero_mock.uri(),
+        )
+        .await
+        .expect_err("loopback entry must refuse non-loopback HTTP hosts");
+        assert_eq!(remote_error.code(), "network.rpc_unreachable");
+        let WalletError::Network(NetworkError::RpcUnreachable { url, reason }) = remote_error
+        else {
+            unreachable!("expected RpcUnreachable: {remote_error:?}");
+        };
+        assert_eq!(url, "the friendbot endpoint");
+        assert_eq!(reason, "the friendbot URL must use HTTPS");
+
+        let mainnet_error = fund_with_friendbot_allowing_loopback(
+            &zero_mock.uri(),
+            FUNDED_ACCOUNT,
+            MAINNET_PASSPHRASE,
+            &zero_mock.uri(),
+        )
+        .await
+        .expect_err("loopback entry must refuse mainnet");
+        assert!(
+            matches!(
+                mainnet_error,
+                WalletError::Network(NetworkError::FriendbotMainnetForbidden)
+            ),
+            "expected FriendbotMainnetForbidden, got: {mainnet_error:?}"
+        );
+
+        zero_mock.verify().await;
+        assert!(zero_mock.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_development_entry_bypasses_url_check_and_keeps_mainnet_and_account_checks() {
+        use stellar_agent_test_support::EchoIdResponder;
+        use stellar_agent_test_support::xdr_fixtures::{account_entry_xdr, account_ledger_key_xdr};
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let ok_mock = MockServer::start().await;
+        let expected_hash = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "hash": expected_hash,
+                "_links": {}
+            })))
+            .expect(1)
+            .mount(&ok_mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "entries": [{
+                    "key": account_ledger_key_xdr(FUNDED_ACCOUNT),
+                    "xdr": account_entry_xdr(FUNDED_ACCOUNT, 100_000_000_000, 0),
+                    "lastModifiedLedgerSeq": 100
+                }],
+                "latestLedger": 100
+            })))
+            .mount(&ok_mock)
+            .await;
+
+        let funded = fund_with_friendbot_unchecked_development(
+            &ok_mock.uri(),
+            FUNDED_ACCOUNT,
+            TESTNET_PASSPHRASE_FOR_TESTS,
+            &ok_mock.uri(),
+        )
+        .await
+        .expect("development entry must reach the mock and return its outcome");
+        assert_eq!(funded.tx_hash, expected_hash);
+        assert_eq!(funded.account_id, FUNDED_ACCOUNT);
+        assert_eq!(funded.friendbot_url_used, ok_mock.uri());
+        ok_mock.verify().await;
+
+        let zero_mock = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&zero_mock)
+            .await;
+
+        let mainnet_error = fund_with_friendbot_unchecked_development(
+            &zero_mock.uri(),
+            FUNDED_ACCOUNT,
+            MAINNET_PASSPHRASE,
+            &zero_mock.uri(),
+        )
+        .await
+        .expect_err("development entry must refuse mainnet");
+        assert!(
+            matches!(
+                mainnet_error,
+                WalletError::Network(NetworkError::FriendbotMainnetForbidden)
+            ),
+            "expected FriendbotMainnetForbidden, got: {mainnet_error:?}"
+        );
+
+        let account_error = fund_with_friendbot_unchecked_development(
+            &zero_mock.uri(),
+            "not-a-strkey",
+            TESTNET_PASSPHRASE_FOR_TESTS,
+            &zero_mock.uri(),
+        )
+        .await
+        .expect_err("development entry must refuse invalid accounts");
+        assert_eq!(account_error.code(), "validation.address_invalid");
+
+        zero_mock.verify().await;
+        assert!(zero_mock.received_requests().await.unwrap().is_empty());
     }
 
     /// Accepts one request, answers with `headers`, then stalls forever.
@@ -752,14 +1176,9 @@ mod tests {
         let guard = tracing::dispatcher::set_default(&dispatch);
         tracing::callsite::rebuild_interest_cache();
 
-        let error = fund_with_friendbot(
-            &friendbot_url,
-            FUNDED_ACCOUNT,
-            "Test SDF Network ; September 2015",
-            "http://127.0.0.1:1",
-        )
-        .await
-        .expect_err("the mock returns HTTP 404");
+        let error = send_friendbot_request(&friendbot_url, FUNDED_ACCOUNT, "http://127.0.0.1:1")
+            .await
+            .expect_err("the mock returns HTTP 404");
         drop(guard);
         assert_eq!(error.code(), "network.rpc_unreachable");
         let WalletError::Network(NetworkError::RpcUnreachable { url, reason }) = error else {
@@ -786,7 +1205,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(status).set_body_string(body))
             .mount(&server)
             .await;
-        fund_with_friendbot(
+        fund_with_friendbot_allowing_loopback(
             &server.uri(),
             FUNDED_ACCOUNT,
             "Test SDF Network ; September 2015",
@@ -905,7 +1324,7 @@ mod tests {
               {\"detail\":\"account already funded to starting balance\"",
         )
         .await;
-        let error = fund_with_friendbot(
+        let error = fund_with_friendbot_allowing_loopback(
             &funded,
             FUNDED_ACCOUNT,
             "Test SDF Network ; September 2015",
@@ -919,7 +1338,7 @@ mod tests {
             b"HTTP/1.1 400 Bad Request\r\nContent-Length: 1024\r\n\r\n{\"detail\":\"acc",
         )
         .await;
-        let error = fund_with_friendbot(
+        let error = fund_with_friendbot_allowing_loopback(
             &cut,
             FUNDED_ACCOUNT,
             "Test SDF Network ; September 2015",
@@ -947,10 +1366,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_funding_request_reports_a_redacted_transport_error() {
-        let error = fund_with_friendbot(
+        let error = send_friendbot_request(
             "http://funding-user:funding-secret@127.0.0.1:1/private-funding-path",
             FUNDED_ACCOUNT,
-            "Test SDF Network ; September 2015",
             "http://127.0.0.1:1",
         )
         .await
@@ -1035,7 +1453,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let result = fund_with_friendbot(
+        let result = fund_with_friendbot_allowing_loopback(
             &mock_server.uri(),
             address,
             TESTNET_PASSPHRASE_FOR_TESTS,
@@ -1328,8 +1746,8 @@ mod tests {
         }
     }
 
-    /// Pins `validate_friendbot_url_allowing_loopback` acceptance for local HTTP
-    /// loopback hosts and rejection of non-allowlisted remote hosts.
+    /// Pins loopback-mode URL validation for local HTTP loopback hosts and
+    /// rejection of non-allow-listed remote hosts.
     #[test]
     fn validate_friendbot_url_loopback_cases() {
         const CASES: &[FriendbotUrlCase] = &[
@@ -1354,7 +1772,7 @@ mod tests {
         ];
 
         for case in CASES {
-            let result = validate_friendbot_url_allowing_loopback(case.url);
+            let result = validate_friendbot_url_inner(case.url, true);
             assert_friendbot_url_case(case, &result);
         }
     }
