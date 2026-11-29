@@ -21,7 +21,8 @@
 //! - `capability` == capability token (e.g. `"sign-payment"`).
 //! - A `sign-payment` grant for a G account covers that account and every M
 //!   address of it. A grant for an M address covers only that complete M
-//!   address. Other capabilities compare the destination text exactly.
+//!   address. A C grant covers only that C address. Other capabilities compare
+//!   the destination text exactly.
 //! - `asset` == canonical `code:issuer` or `"XLM"` of the envelope asset.
 //! - `amount_min_stroops` ≤ envelope_amount ≤ `amount_max_stroops`.
 //! - The grant is not expired (TTL check).
@@ -74,17 +75,18 @@ use crate::payment_accounts::PaymentAccount;
 /// The kind name a grant's version 3 attestation binds.
 pub const TOOLSET_GRANT_KIND: &str = "ToolsetGrant";
 
-/// The capability whose destination is a classic payment destination.
+/// The capability whose destination is a canonical payment destination.
 pub(crate) const SIGN_PAYMENT_CAPABILITY: &str = "sign-payment";
 
-/// Checks that a `sign-payment` destination is a canonical G account or M
+/// Checks that a `sign-payment` destination is a canonical G, M, or C
 /// address. Other capabilities keep their own destination forms, such as the
 /// smart-account contract of `sign-rule-create`.
 pub(crate) fn check_grant_destination(capability: &str, destination: &str) -> Result<(), String> {
-    if capability == SIGN_PAYMENT_CAPABILITY && PaymentAccount::parse(destination).is_err() {
-        return Err(
-            "a sign-payment destination must be a canonical G account or M address".to_owned(),
-        );
+    if capability == SIGN_PAYMENT_CAPABILITY
+        && PaymentAccount::parse(destination).is_err()
+        && !crate::sac_payment::is_canonical_contract(destination)
+    {
+        return Err("a sign-payment destination must be a canonical G, M, or C address".to_owned());
     }
     Ok(())
 }
@@ -93,7 +95,11 @@ pub(crate) fn check_grant_destination(capability: &str, destination: &str) -> Re
 ///
 /// A G grant covers its account and every M address of that account, which
 /// all credit the same balance. An M grant covers only its complete M address.
+/// A C grant covers only its complete C address. G grants never cover C.
 fn payment_grant_covers(granted: &str, destination: &str) -> bool {
+    if crate::sac_payment::is_canonical_contract(granted) {
+        return granted == destination;
+    }
     let (Ok(granted), Ok(destination)) = (
         PaymentAccount::parse(granted),
         PaymentAccount::parse(destination),
@@ -281,7 +287,7 @@ impl ToolsetGrant {
 
     /// Returns the destination from the authoritative envelope, as approved.
     ///
-    /// A `sign-payment` grant holds a canonical G account or M address.
+    /// A `sign-payment` grant holds a canonical G, M, or C address.
     #[must_use]
     pub fn destination(&self) -> &str {
         &self.destination
@@ -296,7 +302,7 @@ impl ToolsetGrant {
     /// Compares the installation, payment fields and clock against this grant's bucket and expiry.
     ///
     /// A `sign-payment` grant for a G account covers that account and its M
-    /// addresses; a grant for an M address covers only that address. Other
+    /// addresses; an M or C grant covers only that exact address. Other
     /// capabilities compare the destination text exactly.
     ///
     /// This is a field and clock comparison only. Use
@@ -507,7 +513,7 @@ fn load_grants(path: &Path) -> Result<Vec<ToolsetGrant>, ApprovalError> {
 /// Expired grants are pruned on each `open()` call.
 ///
 /// A stored grant loads as written, whatever its destination. A
-/// `sign-payment` grant whose destination is not a canonical G account or M
+/// `sign-payment` grant whose destination is not a canonical G, M, or C
 /// address is an ordinary grant that never matches an invocation.
 pub struct ToolsetGrantStore {
     path: PathBuf,
@@ -583,7 +589,7 @@ impl ToolsetGrantStore {
     /// Its issue time must meet the query's installation cutoff and must not lie
     /// after the query's current time, so a grant dated in the future never
     /// carries over to a later installation. A `sign-payment` grant whose
-    /// stored destination is not a canonical G account or M address covers
+    /// stored destination is not a canonical G, M, or C address covers
     /// no destination.
     #[must_use]
     pub fn find_matching(
@@ -607,7 +613,7 @@ impl ToolsetGrantStore {
     /// # Errors
     ///
     /// - [`ApprovalError::InvalidEntry`] if a `sign-payment` grant names a
-    ///   destination other than a canonical G account or M address.
+    ///   destination other than a canonical G, M, or C address.
     /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
     pub fn insert(&mut self, grant: ToolsetGrant) -> Result<(), ApprovalError> {
         check_grant_destination(&grant.capability, &grant.destination)
@@ -775,8 +781,8 @@ impl ToolsetGrantReader {
 /// # Errors
 ///
 /// Returns `approval.entry_inconsistent` when the installation fields are absent
-/// or malformed, or when a `sign-payment` destination is not a canonical G
-/// account or M address. Other approval kinds pass unchanged.
+/// or malformed, or when a `sign-payment` destination is not a canonical G, M,
+/// or C address. Other approval kinds pass unchanged.
 pub fn verify_toolset_gate_entry_terms(
     kind: &super::ApprovalKind,
 ) -> Result<(), crate::error::WalletError> {
@@ -824,7 +830,7 @@ pub fn verify_toolset_gate_entry_terms(
 /// - `package_version`: approved package version.
 /// - `package_shasum`: approved package SHA-256.
 /// - `capability`: capability token (e.g. `"sign-payment"`).
-/// - `destination`: the destination as approved; a canonical G account or M
+/// - `destination`: the destination as approved; a canonical G, M, or C
 ///   address for `sign-payment`.
 /// - `asset`: canonical asset identifier.
 /// - `amount_min_stroops`: bucket lower bound.
@@ -837,7 +843,7 @@ pub fn verify_toolset_gate_entry_terms(
 /// # Errors
 ///
 /// Returns [`ApprovalError::InvalidEntry`] when a `sign-payment` destination
-/// is not a canonical G account or M address.
+/// is not a canonical G, M, or C address.
 #[allow(clippy::too_many_arguments)]
 pub fn build_attested_grant(
     toolset_name: String,
@@ -2225,6 +2231,35 @@ mod tests {
     }
 
     #[test]
+    fn contract_payment_grants_are_exact_and_attested() {
+        let contract = stellar_strkey::Contract([1; 32]).to_string();
+        let other = stellar_strkey::Contract([2; 32]).to_string();
+        let grant = grant_to("sign-payment", &contract).unwrap();
+        assert!(grant.verify_attestation(&KEY, &binding()));
+        let dir = tempfile::TempDir::new().unwrap();
+        drop(store_with_grant(&dir, grant.clone()));
+        let store = ToolsetGrantStore::open(dir.path().join("default.toolset_grants.toml"), NOW_MS)
+            .unwrap();
+        assert!(found(&store, &contract));
+        for destination in [&other, DEST_G, DEST_M7, &contract.to_lowercase()] {
+            assert!(!found(&store, destination), "{destination}");
+        }
+        let mut edited = grant.clone();
+        edited.destination = other.to_string();
+        assert!(!edited.verify_attestation(&KEY, &binding()));
+        let base = grant_to("sign-payment", DEST_G).unwrap();
+        assert!(!base.covers_destination(&contract));
+        assert!(base.covers_destination(DEST_M7));
+        let same_payload = format!("{}", stellar_strkey::ed25519::PublicKey([1; 32]));
+        assert!(
+            !grant_to("sign-payment", &same_payload)
+                .unwrap()
+                .covers_destination(&contract)
+        );
+        assert!(!grant.covers_destination(&same_payload));
+    }
+
+    #[test]
     fn construction_refuses_a_malformed_payment_destination() {
         let contract = stellar_strkey::Contract([1; 32]).to_string();
         let muxed_contract = stellar_strkey::MuxedContract {
@@ -2234,7 +2269,7 @@ mod tests {
         .to_string();
         let corrupted = format!("{}A", &DEST_G[..55]);
         for destination in [
-            contract.as_str(),
+            &contract.to_lowercase(),
             muxed_contract.as_str(),
             corrupted.as_str(),
             &DEST_M7.to_lowercase(),
@@ -2257,7 +2292,7 @@ mod tests {
     fn loading_refuses_a_malformed_payment_destination() {
         let corrupted = format!("{}A", &DEST_M7[..68]);
         let contract = stellar_strkey::Contract([1; 32]).to_string().to_string();
-        for malformed in [corrupted.as_str(), contract.as_str(), "GBBBBBBBBB"] {
+        for malformed in [corrupted.as_str(), &contract.to_lowercase(), "GBBBBBBBBB"] {
             let dir = tempfile::TempDir::new().unwrap();
             let path = dir.path().join("default.toolset_grants.toml");
             let grant = grant_to("sign-payment", DEST_M7).unwrap();
@@ -2366,7 +2401,7 @@ mod tests {
         );
         let mut contract = grant_to("sign-rule-create", DEST_G).unwrap();
         contract.capability = SIGN_PAYMENT_CAPABILITY.to_owned();
-        contract.destination = stellar_strkey::Contract([1; 32]).to_string().to_string();
+        contract.destination = stellar_strkey::Contract([1; 32]).to_string().to_lowercase();
         assert!(store.insert(contract).is_err());
         assert!(store.is_empty());
         assert!(!path.exists());

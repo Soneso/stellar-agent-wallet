@@ -302,6 +302,15 @@ pub fn decode_sha256_hex(hex: &str) -> Result<[u8; 32], WalletError> {
 /// summary does not verify.
 #[must_use]
 pub fn classic_entry_summary(kind: &ApprovalKind) -> Option<Result<ClassicSummary, WalletError>> {
+    if matches!(
+        kind,
+        ApprovalKind::PaymentSimulated {
+            sac_payment_context: Some(_),
+            ..
+        }
+    ) {
+        return Some(sac_entry_payment(kind).map(|payment| payment.summary()));
+    }
     let (envelope_xdr_b64, envelope_sha256_hex, classic_kind) = match kind {
         ApprovalKind::PaymentSimulated {
             envelope_xdr_b64,
@@ -339,9 +348,20 @@ pub fn classic_entry_summary(kind: &ApprovalKind) -> Option<Result<ClassicSummar
             "the stored digest is not the digest of the stored envelope",
         )));
     }
-    // A contract payment record has no classic decoding a surface could show
-    // instead of its stored summary, so every stored fact must be verified.
-    if let ApprovalKind::PaymentSimulated {
+    Some(
+        classic_summary(envelope_xdr_b64, classic_kind).map_err(|error| {
+            super::inconsistent(&format!("the stored envelope does not decode: {error}"))
+        }),
+    )
+}
+
+/// Verifies the contextual envelope, its stored digest, and its display facts.
+pub(super) fn sac_entry_payment(
+    kind: &ApprovalKind,
+) -> Result<crate::sac_payment::VerifiedSacPayment, WalletError> {
+    let ApprovalKind::PaymentSimulated {
+        envelope_xdr_b64,
+        envelope_sha256_hex,
         summary_to,
         summary_amount_stroops,
         summary_asset,
@@ -349,38 +369,37 @@ pub fn classic_entry_summary(kind: &ApprovalKind) -> Option<Result<ClassicSummar
         summary_simulated_fee_stroops,
         summary_simulated_seq_num,
         sac_payment_context: Some(context),
-        ..
     } = kind
-    {
-        return Some(
-            crate::sac_payment::verify_sac_payment(envelope_xdr_b64, context)
-                .map_err(|error| {
-                    super::inconsistent(&format!(
-                        "the stored envelope is not the recorded contract payment: {}",
-                        error.message()
-                    ))
-                })
-                .and_then(|payment| {
-                    let summary = payment.summary();
-                    let stored = *summary_to == payment.destination()
-                        && *summary_amount_stroops == payment.amount_stroops()
-                        && *summary_asset == payment.asset_text()
-                        && summary_memo.is_none()
-                        && *summary_simulated_fee_stroops == summary.fee_stroops
-                        && *summary_simulated_seq_num == summary.seq_num;
-                    stored.then_some(summary).ok_or_else(|| {
-                        super::inconsistent(
-                            "the stored contract payment summary differs from its envelope",
-                        )
-                    })
-                }),
-        );
+    else {
+        return Err(super::inconsistent("contract payment context is required"));
+    };
+    let digest_matches = decode_sha256_hex(envelope_sha256_hex)
+        .is_ok_and(|stored| stored == approval_subject_classic(envelope_xdr_b64));
+    if !digest_matches {
+        return Err(super::inconsistent(
+            "the stored digest is not the digest of the stored envelope",
+        ));
     }
-    Some(
-        classic_summary(envelope_xdr_b64, classic_kind).map_err(|error| {
-            super::inconsistent(&format!("the stored envelope does not decode: {error}"))
-        }),
-    )
+    let payment =
+        crate::sac_payment::verify_sac_payment(envelope_xdr_b64, context).map_err(|error| {
+            super::inconsistent(&format!(
+                "the stored envelope is not the recorded contract payment: {}",
+                error.message()
+            ))
+        })?;
+    let summary = payment.summary();
+    let stored = *summary_to == payment.destination()
+        && *summary_amount_stroops == payment.amount_stroops()
+        && *summary_asset == payment.asset_text()
+        && summary_memo.is_none()
+        && *summary_simulated_fee_stroops == summary.fee_stroops
+        && *summary_simulated_seq_num == summary.seq_num;
+    if !stored {
+        return Err(super::inconsistent(
+            "the stored contract payment summary differs from its envelope",
+        ));
+    }
+    Ok(payment)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

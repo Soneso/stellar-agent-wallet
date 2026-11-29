@@ -276,6 +276,50 @@ impl PendingApprovalStore {
         request: &crate::policy::ApprovalRequest,
         subject_kind: super::super::subject::SubjectKind,
     ) -> Result<PendingApproval, ApprovalError> {
+        self.recover_payment_with_context(
+            context,
+            envelope,
+            uid,
+            created,
+            expires,
+            now,
+            request,
+            subject_kind,
+            None,
+        )
+    }
+
+    /// Recovers contextual C consent using the same route-free key and interval.
+    /// The supplied context is verified even when an earlier write is recovered.
+    /// Passing no context preserves classic payment recovery.
+    ///
+    /// # Errors
+    /// Returns the refusals of [`Self::recover_payment`], or inconsistent
+    /// facts when the SAC context does not match the envelope or recovery chain.
+    #[allow(clippy::too_many_arguments, reason = "captured recovery facts")]
+    pub fn recover_payment_with_context(
+        &mut self,
+        context: PaymentRecoveryContext<'_>,
+        envelope: &str,
+        uid: String,
+        created: u64,
+        expires: u64,
+        now: u64,
+        request: &crate::policy::ApprovalRequest,
+        subject_kind: super::super::subject::SubjectKind,
+        sac_context: Option<&crate::sac_payment::SacPaymentContext>,
+    ) -> Result<PendingApproval, ApprovalError> {
+        let payment = if let Some(sac) = sac_context {
+            if sac.chain() != context.chain {
+                return Err(ApprovalError::RecoveryInconsistent);
+            }
+            Some(
+                crate::sac_payment::verify_sac_payment(envelope, sac)
+                    .map_err(|_| ApprovalError::RecoveryInconsistent)?,
+            )
+        } else {
+            None
+        };
         let key = RecoveryKey::new(&context, envelope);
         // A binding whose retention has ended is absent; the insertion below
         // prunes it and its expired payload in the same write.
@@ -295,19 +339,50 @@ impl PendingApprovalStore {
             if now < binding.created || now < created || now >= expires {
                 return Err(ApprovalError::Expired);
             }
-            return self
+            let entry = self
                 .get(&binding.nonce)
-                .cloned()
-                .ok_or(ApprovalError::RecoveryInconsistent);
+                .ok_or(ApprovalError::RecoveryInconsistent)?;
+            if (sac_context.is_some()
+                || matches!(
+                    &entry.kind,
+                    ApprovalKind::PaymentSimulated {
+                        sac_payment_context: Some(_),
+                        ..
+                    }
+                ))
+                && (!matches!(&entry.kind, ApprovalKind::PaymentSimulated {
+                    sac_payment_context: stored, ..
+                } if stored.as_ref() == sac_context)
+                    || !matches!(
+                        super::super::classic_entry_summary(&entry.kind),
+                        Some(Ok(_))
+                    ))
+            {
+                return Err(ApprovalError::RecoveryInconsistent);
+            }
+            return Ok(entry.clone());
         }
-        let mut entry = PendingApproval::new_payment_pending_until(
-            envelope.to_owned(),
-            uid,
-            created,
-            expires,
-            now,
-            request.reason.clone(),
-        )?;
+        if now < created || now >= expires {
+            return Err(ApprovalError::Expired);
+        }
+        let mut entry = match payment {
+            Some(payment) => PendingApproval::from_verified_sac_payment_until(
+                envelope.to_owned(),
+                &payment,
+                uid,
+                created,
+                expires,
+            ),
+            None => PendingApproval::new_payment_pending_until(
+                envelope.to_owned(),
+                uid,
+                created,
+                expires,
+                now,
+                request.reason.clone(),
+            )?,
+        };
+        entry.reason = request.reason.clone();
         entry.subject_kind = subject_kind;
         self.insert_bound(key, context, entry, (created, expires), now)
     }

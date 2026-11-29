@@ -489,21 +489,32 @@ pub enum PaymentDestinations {
     /// No destination provenance.
     #[default]
     None,
-    /// Every payment operation names this canonical M destination.
+    /// Every payment operation names this canonical M destination, or the
+    /// verified single SAC payment names this canonical C destination.
     Single(String),
     /// Payment destinations differ, and at least one is muxed.
     PerOperation(Vec<OperationDestination>),
 }
 
 impl PaymentDestinations {
+    /// Projects the full C destination from a verified single SAC payment.
+    #[must_use]
+    pub fn from_sac_payment(payment: &crate::sac_payment::VerifiedSacPayment) -> Self {
+        Self::Single(payment.destination())
+    }
+
     /// Checks canonical addresses, operation order, and protocol bounds.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         use crate::payment_accounts::PaymentAccount;
         match self {
             Self::None => true,
-            Self::Single(value) => PaymentAccount::parse(value)
-                .is_ok_and(|account| account.muxed_id().is_some() && account.canonical() == value),
+            Self::Single(value) => {
+                crate::sac_payment::is_canonical_contract(value)
+                    || PaymentAccount::parse(value).is_ok_and(|account| {
+                        account.muxed_id().is_some() && account.canonical() == value
+                    })
+            }
             Self::PerOperation(entries) => {
                 (2..=100).contains(&entries.len())
                     && entries.iter().all(|entry| {
@@ -818,6 +829,7 @@ pub struct SubmissionReceipt {
     /// Complete payment provenance from the envelope or authenticated state.
     ///
     /// Payments sharing one M destination record it in `destination`.
+    /// A verified single SAC payment records its full C in `destination`.
     /// Differing destinations with at least one M record every payment in `destinations`.
     /// All-G payments and legacy records carry neither field.
     /// Reservation, expiry, and checked recovery projections preserve this display data.
@@ -1403,11 +1415,11 @@ impl ReceiptStore {
         )
     }
 
-    /// The claim of [`Self::try_begin`] that also records the full muxed
-    /// destination decoded from the supplied envelope on the new receipt.
+    /// The claim of [`Self::try_begin`] that also records complete payment
+    /// provenance, including a verified single SAC payment's C destination.
     ///
-    /// `destinations` is `None` for every envelope without a muxed payment
-    /// destination. An existing receipt is returned unchanged.
+    /// `destinations` is `None` without muxed payment or verified SAC provenance.
+    /// An existing receipt is returned unchanged.
     ///
     /// # Errors
     ///
@@ -1634,7 +1646,7 @@ impl ReceiptStore {
     }
 
     /// Claims a receipt as [`Self::begin_submission_releasing`] does and
-    /// records the original muxed destination on the new receipt.
+    /// records the original M or verified C destination on the new receipt.
     ///
     /// `releases` of `None` admits no released claimant.
     /// An approval nonce another receipt holds refuses as

@@ -14,6 +14,249 @@ const START: u64 = 1_800_000_000_000;
 const END: u64 = START + 1_001;
 const RETAIN: u64 = START + 10_000;
 
+#[test]
+#[serial_test::serial]
+fn contract_recovery_keeps_the_captured_interval_and_context() {
+    use crate::approval::{IntentAsset, fixtures};
+    let fixture = MainnetConsentFixture::new("recovery");
+    let policy = fixture.current_policy();
+    let sample = fixtures::sac_payment_pending(Caip2::Testnet, IntentAsset::Native);
+    let ApprovalKind::PaymentSimulated {
+        envelope_xdr_b64: envelope,
+        sac_payment_context: Some(sac),
+        ..
+    } = &sample.kind
+    else {
+        panic!("fixture");
+    };
+    let context = PaymentRecoveryContext {
+        profile: "recovery",
+        chain: Caip2::Testnet,
+        policy: &policy,
+        operation: None,
+    };
+    let request = ApprovalRequest::new("review".into(), 600).with_reason("review".into());
+    let path = fixture.store_path();
+    let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+    for now in [START - 1, END] {
+        assert!(matches!(
+            store.recover_payment_with_context(
+                context,
+                envelope,
+                "1000".into(),
+                START,
+                END,
+                now,
+                &request,
+                SubjectKind::EnvelopeText,
+                Some(sac)
+            ),
+            Err(ApprovalError::Expired)
+        ));
+    }
+    let wrong_asset = crate::sac_payment::SacPaymentContext::new(
+        Caip2::Testnet,
+        IntentAsset::Issued {
+            code: "USD".into(),
+            issuer: format!("{}", stellar_strkey::ed25519::PublicKey([9; 32])),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        store.recover_payment_with_context(
+            context,
+            envelope,
+            "1000".into(),
+            START,
+            END,
+            START,
+            &request,
+            SubjectKind::EnvelopeText,
+            Some(&wrong_asset)
+        ),
+        Err(ApprovalError::RecoveryInconsistent)
+    ));
+    let first = store
+        .recover_payment_with_context(
+            context,
+            envelope,
+            "1000".into(),
+            START,
+            END,
+            START + 50,
+            &request,
+            SubjectKind::EnvelopeText,
+            Some(sac),
+        )
+        .unwrap();
+    assert_eq!(
+        (first.created_at_unix_ms, first.expires_at_unix_ms),
+        (START, END)
+    );
+    assert_eq!(first.reason.as_deref(), Some("review"));
+    assert_eq!(first.subject_kind, SubjectKind::EnvelopeText);
+    let wire = std::fs::read(&path).unwrap();
+    drop(store);
+    let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+    let again = store
+        .recover_payment_with_context(
+            context,
+            envelope,
+            "1001".into(),
+            START + 100,
+            END + 100,
+            START + 100,
+            &request,
+            SubjectKind::EnvelopeText,
+            Some(sac),
+        )
+        .unwrap();
+    assert_eq!(again.approval_nonce, first.approval_nonce);
+    assert_eq!(again.expires_at_unix_ms, END);
+    assert_eq!(store.len(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), wire);
+    assert!(matches!(
+        store.recover_payment(
+            context,
+            envelope,
+            "1000".into(),
+            START,
+            END,
+            START,
+            &request,
+            SubjectKind::EnvelopeText
+        ),
+        Err(ApprovalError::RecoveryInconsistent)
+    ));
+    for now in [START - 1, END] {
+        assert!(
+            store
+                .recover_payment_with_context(
+                    context,
+                    envelope,
+                    "retry".into(),
+                    START,
+                    END,
+                    now,
+                    &request,
+                    SubjectKind::EnvelopeText,
+                    Some(sac)
+                )
+                .is_err()
+        );
+    }
+    let wrong =
+        crate::sac_payment::SacPaymentContext::new(Caip2::Mainnet, IntentAsset::Native).unwrap();
+    assert!(matches!(
+        store.recover_payment_with_context(
+            context,
+            envelope,
+            "retry".into(),
+            START,
+            END,
+            START,
+            &request,
+            SubjectKind::EnvelopeText,
+            Some(&wrong)
+        ),
+        Err(ApprovalError::RecoveryInconsistent)
+    ));
+    let mut entry = first.clone();
+    store.payment_recovery[0].disposition = Disposition::Active;
+    if let ApprovalKind::PaymentSimulated {
+        sac_payment_context,
+        ..
+    } = &mut store.entries[0].kind
+    {
+        *sac_payment_context = None;
+    }
+    assert!(matches!(
+        store.recover_payment_with_context(
+            context,
+            envelope,
+            "1000".into(),
+            START,
+            END,
+            START,
+            &request,
+            SubjectKind::EnvelopeText,
+            Some(sac)
+        ),
+        Err(ApprovalError::RecoveryInconsistent)
+    ));
+    if let ApprovalKind::PaymentSimulated {
+        summary_amount_stroops,
+        ..
+    } = &mut entry.kind
+    {
+        *summary_amount_stroops += 1;
+    }
+    store.entries[0] = entry;
+    assert!(matches!(
+        store.recover_payment_with_context(
+            context,
+            envelope,
+            "retry".into(),
+            START,
+            END,
+            START,
+            &request,
+            SubjectKind::EnvelopeText,
+            Some(sac)
+        ),
+        Err(ApprovalError::RecoveryInconsistent)
+    ));
+    for now in [START - 1, END] {
+        assert_eq!(
+            PendingApproval::new_sac_payment_pending_until(
+                envelope.clone(),
+                sac.clone(),
+                "uid".into(),
+                START,
+                END,
+                now
+            )
+            .unwrap_err()
+            .code(),
+            "approval.expired"
+        );
+    }
+}
+
+#[test]
+fn contextual_constructor_keeps_verified_context() {
+    use crate::approval::{IntentAsset, fixtures};
+    use stellar_xdr::{Limits, TransactionEnvelope, WriteXdr};
+    let context =
+        crate::sac_payment::SacPaymentContext::new(Caip2::Testnet, IntentAsset::Native).unwrap();
+    let envelope = TransactionEnvelope::Tx(fixtures::sac_transfer(&context))
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+    let entry = PendingApproval::new_sac_payment_pending_until(
+        envelope,
+        context.clone(),
+        "captured-uid".into(),
+        START,
+        END,
+        START,
+    )
+    .unwrap();
+    assert_eq!(entry.process_uid, "captured-uid");
+    assert_eq!(entry.created_at_unix_ms, START);
+    assert_eq!(entry.expires_at_unix_ms, END);
+    assert!(
+        matches!(
+            &entry.kind,
+            ApprovalKind::PaymentSimulated {
+                sac_payment_context: Some(stored),
+                ..
+            } if stored == &context
+        ),
+        "{:?}",
+        entry.kind
+    );
+}
+
 fn envelope() -> String {
     crate::approval::fixtures::payment_envelope(
         &stellar_strkey::ed25519::PublicKey([3; 32]).to_string(),

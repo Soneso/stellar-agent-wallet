@@ -53,13 +53,44 @@ bound is separate from per-operation classic limits.
 
 ## Network SAC construction
 
+Support APIs preserve the ordinary payment producers' C and W refusals.
+Exact C sign-payment grants can be attested, reopened, and leased offline.
+G grants never cover C. M and C grants match only their complete address.
+Contextual approval recovery uses the existing route-free key and captured
+absolute interval. Repeated requests retain the original nonce and expiry.
+
+`PendingApprovalView::sac_payment` builds consent and response display from
+the retained envelope, contextual entry, canonical intent, and verified policy.
+It checks their bindings and shows the full C, total, inclusion, resources,
+effective total cap, and cap origin. Reopened entries require those bindings
+afresh; stored display metadata supplies no fee authority.
+Payment audit legs use `ValueLegRecord::from_payment_leg`, retaining a redacted
+C and SHA-256 of the full destination. Generic conversion supplies no hash.
+
+`WalletSubmissionRecorder::with_sac_payment` binds verified facts to the
+submission's network, source, sequence, and hash before projecting C provenance.
+Each callback receiving a transaction checks that binding, including
+`pre_send_authorized`. `pre_send_bound` binds once before recording the send.
+In each pre-send callback, a contract-fact mismatch ends an attached operation
+attempt as `NotSent` with `validation.contract_payment_invalid` through the existing
+attempt recorder. Its audit-writer requirement and failure recovery remain unchanged.
+The existing recorder keeps uncertain sends reserved and refuses duplicate sends.
+Authenticated recovery projects the same full C into receipts.
+Window files carrying C provenance require version 19 and retain that floor.
+Files with neither C provenance nor a committed C floor follow the existing
+version selection and serialization.
+Receipt JSON keeps its tolerant, unversioned format. C preservation applies to
+the new receipt reader. Older receipt readers drop C display provenance to
+`None` when reading or rewriting.
+
 `sac_payment::prepare_sac_payment` builds one intent-derived SAC transfer from
 an unmuxed payer to a C recipient. It uses the supplied final sequence once
 and constructs SourceAccount authorization locally for assembled envelopes.
 The simulation envelope has no authorization entries, selecting recording mode.
 The simulation authorization must independently match that exact entry.
 The decoded allocation object contains no authorization to copy.
-Only the validator checks its footprint and restoration indices.
+The validator checks its footprint and restoration indices. Preparation also
+checks the absent instance's index in the read-write footprint.
 
 An explicit fee is the inclusion bid. Automatic selection uses the Soroban
 distribution; ProfileDefault uses the supplied default inclusion bid.

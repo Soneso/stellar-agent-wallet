@@ -25,6 +25,9 @@ fn destination_list() -> PaymentDestinations {
 fn payment_destinations_validate_their_shape() {
     use serde_json::json;
     assert!(PaymentDestinations::None.is_valid());
+    let contract = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
+    assert_eq!(PaymentDestinations::from_stored(&json!(contract)), PaymentDestinations::Single(contract.into()));
+    assert_eq!(PaymentDestinations::from_stored(&json!(contract.to_lowercase())), PaymentDestinations::None);
     assert!(PaymentDestinations::Single(destination_muxed(0)).is_valid());
     assert!(PaymentDestinations::Single(destination_muxed(u64::MAX)).is_valid());
     assert!(!PaymentDestinations::Single(destination_muxed(0).to_lowercase()).is_valid());
@@ -84,6 +87,21 @@ fn receipt_destinations_round_trip() {
     assert_eq!(serde_json::to_string(&receipt).unwrap(), GOLDEN);
     let legacy: SubmissionReceipt = serde_json::from_str(GOLDEN).unwrap();
     assert_eq!(legacy.destinations, PaymentDestinations::None);
+    let contract = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
+    let c = PaymentDestinations::Single(contract.into());
+    let (cdir, cstore) = open_temp_store();
+    cstore
+        .finalize_to("c", ReceiptStatus::Success, Some(8), &c)
+        .unwrap();
+    let file = std::fs::read(cstore.file_path().unwrap()).unwrap();
+    let reopened = ReceiptStore::open_at(cdir.path(), "test").unwrap();
+    assert_eq!(reopened.get("c").unwrap().unwrap().destinations, c);
+    reopened
+        .finalize_to("c", ReceiptStatus::Success, Some(8), &c)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(cstore.file_path().unwrap()).unwrap(), file, "whole C receipt file"
+    );
     receipt.destinations = PaymentDestinations::Single(destination_muxed(0));
     let golden_muxed = format!(
         "{},\"destination\":\"{}\"}}",

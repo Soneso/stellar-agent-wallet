@@ -29,7 +29,8 @@ fn a_stale_second_process_keeps_the_destination() {
     let store = PersistedWindowStore::at_path(dir.join("destinations.window"));
     let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
     let first = destination_hold(&"a1".repeat(32), 1);
-    let second = destination_hold(&"a2".repeat(32), 2);
+    let mut second = destination_hold(&"a2".repeat(32), 2);
+    second.destinations = verified_contract_destinations();
     let mut third = destination_hold(&"a3".repeat(32), 3);
     third.destinations =
         PaymentDestinations::Single(crate::submit::destination_tests::muxed_destination(0));
@@ -52,6 +53,8 @@ fn a_stale_second_process_keeps_the_destination() {
         assert_eq!(holds[0].destinations, second.destinations);
         assert_eq!(holds[1].destinations, third.destinations);
         assert!(!store.holds_reservation(&profile, &first.id).unwrap());
+        let receipts = ReceiptStore::open_at(dir, "destinations").unwrap();
+        finalize_receipt(Some(&receipts), &holds[0], ReceiptStatus::Success, Some(8)).unwrap();
         return;
     }
     store
@@ -92,6 +95,12 @@ fn a_stale_second_process_keeps_the_destination() {
         .write_all(b"continue\n")
         .unwrap();
     assert!(child.wait().unwrap().success());
+    let receipts = ReceiptStore::open_at(dir, "destinations").unwrap();
+    assert_eq!(
+        receipts.get(&second.id).unwrap().unwrap().destinations,
+        second.destinations,
+        "fresh-process recovery projects the exact C"
+    );
     assert_eq!(
         store.pending_reservations(&profile).unwrap(),
         vec![second, third]
@@ -100,26 +109,33 @@ fn a_stale_second_process_keeps_the_destination() {
 
 #[test]
 fn a_crash_between_receipt_and_reservation_keeps_the_destination_in_a_receipt_only_hold() {
-    let dir = TempDir::new().unwrap();
-    let receipts = ReceiptStore::open_at(dir.path(), "destinations").unwrap();
-    let hold = destination_hold(&"a1".repeat(32), 1);
-    receipts
-        .try_begin_to(
-            &hold.id,
-            &hold.tx_hash,
-            &hold.source,
-            hold.sequence,
-            0,
-            1000,
-            &hold.destinations,
-        )
-        .unwrap();
-    assert_eq!(
-        reservation_from_receipt(&receipts, &hold.id, hold.chain_scope)
-            .unwrap()
-            .destinations,
-        hold.destinations
-    );
+    for destinations in [
+        crate::submit::destination_tests::destination_provenance(),
+        PaymentDestinations::Single(crate::submit::destination_tests::muxed_destination(0)),
+        verified_contract_destinations(),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let receipts = ReceiptStore::open_at(dir.path(), "destinations").unwrap();
+        let mut hold = destination_hold(&"a1".repeat(32), 1);
+        hold.destinations = destinations;
+        receipts
+            .try_begin_to(
+                &hold.id,
+                &hold.tx_hash,
+                &hold.source,
+                hold.sequence,
+                0,
+                1000,
+                &hold.destinations,
+            )
+            .unwrap();
+        assert_eq!(
+            reservation_from_receipt(&receipts, &hold.id, hold.chain_scope)
+                .unwrap()
+                .destinations,
+            hold.destinations
+        );
+    }
 }
 
 fn destination_hold(id: &str, sequence: i64) -> SubmissionHold {
@@ -140,6 +156,137 @@ fn destination_entry(amount: i128) -> WindowEntry {
     entry(key("destinations", "native", 60), 1000, amount)
 }
 
+fn verified_contract_destinations() -> PaymentDestinations {
+    use stellar_agent_core::approval::{ApprovalKind, IntentAsset, fixtures};
+    let sample = fixtures::sac_payment_pending(
+        stellar_agent_core::profile::caip2::Caip2::Testnet,
+        IntentAsset::Native,
+    );
+    let ApprovalKind::PaymentSimulated {
+        envelope_xdr_b64,
+        sac_payment_context: Some(context),
+        ..
+    } = sample.kind else {
+        panic!("fixture");
+    };
+    let payment =
+        stellar_agent_core::sac_payment::verify_sac_payment(&envelope_xdr_b64, &context).unwrap();
+    PaymentDestinations::from_sac_payment(&payment)
+}
+
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn contract_provenance_selects_and_retains_version_nineteen() {
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    let (_dir, profile, store) = destination_fixture();
+    let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let destination = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
+    let mut hold = destination_hold(&"a1".repeat(32), 1);
+    hold.destinations = verified_contract_destinations();
+    assert_eq!(
+        hold.destinations,
+        PaymentDestinations::Single(destination.into())
+    );
+    store
+        .record_pending(&profile, &[destination_entry(7)], &hold)
+        .unwrap();
+    let current = store.read_for_inspection(&profile).unwrap().unwrap();
+    assert_eq!(current.version, 19);
+    assert_eq!(
+        collect_pending(&current).unwrap()[0].destinations,
+        hold.destinations
+    );
+    let (state_key, _) = store.load_or_mint_key(&profile).unwrap();
+    let before = fs::read(&store.path).unwrap();
+    for cap in [16, 18] {
+        READER_VERSION_CAP.set(Some(cap));
+        let read = store.read_for_inspection(&profile);
+        let write = store.record_and_persist(&profile, &[]);
+        let snapshot = check_snapshot(&current);
+        READER_VERSION_CAP.set(None);
+        assert!(matches!(snapshot, Err(WindowStoreError::UnsupportedVersion)),
+            "snapshot {cap}");
+        assert!(matches!(read, Err(WindowStoreError::UnsupportedVersion)),
+            "reader {cap}");
+        assert!(matches!(write, Err(WindowStoreError::UnsupportedVersion)),
+            "writer {cap}");
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+    }
+    let reloaded = store.verify_with_key(&state_key, &before).unwrap();
+    store.write_atomic(&state_key, &reloaded).unwrap();
+    assert_eq!(fs::read(&store.path).unwrap(), before, "whole new file");
+    for version in [16, 17, 18] {
+        let mut legacy = current.clone();
+        legacy.version = version;
+        legacy.entries[0].records[0].destinations = StoredDestinations::Missing;
+        if version < 18 {
+            strip_native_coverage_for_test(&mut legacy);
+        }
+        let body = serde_json::to_vec(&legacy).unwrap();
+        let mut bytes = compute_tag(state_key.as_ref(), &body).unwrap().to_vec();
+        bytes.extend_from_slice(&body);
+        let read = store.verify_with_key(&state_key, &bytes).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&read).unwrap(), body, "whole old file {version}"
+        );
+        assert_eq!(select_wire_version(&legacy, Some(version)), version);
+        legacy.entries[0].records[0].destinations = (&hold.destinations).into();
+        assert!(matches!(
+            check_snapshot(&legacy), Err(WindowStoreError::Invalid { .. })
+        ));
+    }
+    let mut pruned = current.clone();
+    pruned.entries.clear();
+    assert_eq!(select_wire_version(&pruned, Some(19)), 19);
+    assert_eq!(select_wire_version(&pruned, Some(18)), 18);
+    store
+        .commit_generation(&state_key, &generation_entry_ref(&profile), current, pruned)
+        .unwrap();
+    assert_eq!(
+        store.read_for_inspection(&profile).unwrap().unwrap().version,
+        19
+    );
+}
+
+#[test]
+fn contract_provenance_version_sources() {
+    let legacy: WireFile = serde_json::from_str(DESTINATION_LEGACY_BODY).unwrap();
+    let contract = StoredDestinations::Value(serde_json::json!(
+        "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ"
+    ));
+    for source in 0..3 {
+        let mut wire = legacy.clone();
+        match source {
+            0 => wire.entries[0].records[0].destinations = contract.clone(),
+            1 => wire.accounting_expiries[0].destinations = contract.clone(),
+            _ => {
+                wire.authorizations[0].consumption =
+                    Some(ledger::ConsumptionBinding::Transaction(ledger::SubmissionBinding {
+                        destinations: contract.clone(),
+                        chain_scope: wire.chain_scope,
+                        fee_bump: None,
+                        envelope_hash: [1; 32],
+                        tx_hash: [2; 32],
+                        source: "source".into(),
+                        sequence: 1,
+                        max_time: 0,
+                        pending_since_ms: 1000,
+                        submission_ledger: 1,
+                        submission_anchor: None,
+                    }));
+            }
+        }
+        assert_eq!(select_wire_version(&wire, None), 19, "source {source}");
+    }
+    let mut invalid = legacy.clone();
+    invalid.entries[0].records[0].destinations =
+        StoredDestinations::Value(serde_json::json!("C-invalid"));
+    assert_eq!(select_wire_version(&invalid, None), 14);
+    assert_eq!(select_wire_version(&legacy, None), 12);
+}
+
 #[test]
 #[serial(mainnet_clock)]
 #[serial]
@@ -147,7 +294,7 @@ fn reservations_carry_destinations_at_the_current_version() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_NATIVE_COVERAGE);
+    assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_CONTRACT_DESTINATION);
     assert_eq!(
         serde_json::from_str::<StoredDestinations>("null").unwrap(),
         StoredDestinations::Null
@@ -160,7 +307,7 @@ fn reservations_carry_destinations_at_the_current_version() {
         .unwrap();
     let wire = store.read_for_inspection(&profile).unwrap().unwrap();
     assert_eq!(wire.version, WIRE_VERSION_NATIVE_COVERAGE);
-    assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_NATIVE_COVERAGE);
+    assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_CONTRACT_DESTINATION);
     assert_eq!(
         store.pending_reservations(&profile).unwrap()[0].destinations,
         hold.destinations
@@ -447,20 +594,27 @@ fn every_rebuilt_receipt_keeps_its_destination() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let (dir, profile, store) = destination_fixture();
-    let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
-    let hold = destination_hold(&"a1".repeat(32), 1);
-    store
-        .record_pending(&profile, &[destination_entry(7)], &hold)
-        .unwrap();
-    let receipts = ReceiptStore::open_at(dir.path(), "destinations").unwrap();
-    for _ in 0..2 {
-        let held = store.pending_reservations(&profile).unwrap().remove(0);
-        finalize_receipt(Some(&receipts), &held, ReceiptStatus::Success, Some(8)).unwrap();
-        assert_eq!(
-            receipts.get(&hold.id).unwrap().unwrap().destinations,
-            hold.destinations
-        );
+    for destinations in [
+        crate::submit::destination_tests::destination_provenance(),
+        PaymentDestinations::Single(crate::submit::destination_tests::muxed_destination(0)),
+        verified_contract_destinations(),
+    ] {
+        let (dir, profile, store) = destination_fixture();
+        let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let mut hold = destination_hold(&"a1".repeat(32), 1);
+        hold.destinations = destinations;
+        store
+            .record_pending(&profile, &[destination_entry(7)], &hold)
+            .unwrap();
+        let receipts = ReceiptStore::open_at(dir.path(), "destinations").unwrap();
+        for _ in 0..2 {
+            let held = store.pending_reservations(&profile).unwrap().remove(0);
+            finalize_receipt(Some(&receipts), &held, ReceiptStatus::Success, Some(8)).unwrap();
+            assert_eq!(
+                receipts.get(&hold.id).unwrap().unwrap().destinations,
+                hold.destinations
+            );
+        }
     }
 }
 
@@ -488,7 +642,8 @@ fn destination_commit_survives_cut(fault: u8) {
     let (_dir, profile, store) = destination_fixture();
     let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
     let first = destination_hold(&"a1".repeat(32), 1);
-    let second = destination_hold(&"a2".repeat(32), 2);
+    let mut second = destination_hold(&"a2".repeat(32), 2);
+    second.destinations = verified_contract_destinations();
     store
         .record_pending(&profile, &[destination_entry(7)], &first)
         .unwrap();
@@ -499,6 +654,14 @@ fn destination_commit_survives_cut(fault: u8) {
             .is_err()
     );
     drop(armed);
+    let before = fs::read(&store.path).unwrap();
+    for cap in [16, 18] {
+        READER_VERSION_CAP.set(Some(cap));
+        let refused = store.record_and_persist(&profile, &[]);
+        READER_VERSION_CAP.set(None);
+        assert!(matches!(refused, Err(WindowStoreError::UnsupportedVersion)));
+        assert_eq!(fs::read(&store.path).unwrap(), before, "prepared reader {cap}");
+    }
     let reopened = PersistedWindowStore::at_path(store.path.clone());
     let read = reopened.read_for_inspection(&profile).unwrap().unwrap();
     let holds = reopened.pending_reservations(&profile).unwrap();
@@ -533,71 +696,83 @@ fn an_expiry_keeps_its_destination_across_clock_moves() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let (dir, profile, store) = destination_fixture();
-    let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
-    let mut hold = destination_hold(&"a1".repeat(32), 1);
-    hold.max_time = 61;
-    store
-        .record_pending(&profile, &[destination_entry(7)], &hold)
-        .unwrap();
-    let receipts = ReceiptStore::open_at(dir.path(), "destinations").unwrap();
-    receipts
-        .try_begin_to(
-            &hold.id,
-            &hold.tx_hash,
-            &hold.source,
-            hold.sequence,
-            hold.max_time,
-            hold.submission_ledger,
-            &hold.destinations,
-        )
-        .unwrap();
-    let before = fs::read(&store.path).unwrap();
-    clock.set(500);
-    assert!(
+    for destinations in [
+        crate::submit::destination_tests::destination_provenance(),
+        PaymentDestinations::Single(crate::submit::destination_tests::muxed_destination(0)),
+        verified_contract_destinations(),
+    ] {
+        let (dir, profile, store) = destination_fixture();
+        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let mut hold = destination_hold(&"a1".repeat(32), 1);
+        hold.destinations = destinations;
+        hold.max_time = 61;
         store
-            .expire_accounting(&profile, Some(&receipts), &hold, 500)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(fs::read(&store.path).unwrap(), before);
-    assert_eq!(
-        receipts.get(&hold.id).unwrap().unwrap().destinations,
-        hold.destinations
-    );
-    fs::write(receipts.file_path().unwrap(), b"{}").unwrap();
-    clock.set(1_000_000);
-    assert!(matches!(
-        store
-            .expire_accounting(&profile, Some(&receipts), &hold, 1_000_000)
-            .unwrap(),
-        Some(Settlement::AccountingExpired { .. })
-    ));
-    assert_eq!(
-        receipts.get(&hold.id).unwrap().unwrap().destinations,
-        hold.destinations
-    );
-    clock.set(500);
-    let reopened = PersistedWindowStore::at_path(store.path.clone());
-    assert!(reopened.pending_reservations(&profile).unwrap().is_empty());
-    assert_eq!(
-        receipts.get(&hold.id).unwrap().unwrap().destinations,
-        hold.destinations
-    );
-    let wire = reopened.read_for_inspection(&profile).unwrap().unwrap();
-    assert_eq!(wire.accounting_expiries.len(), 1);
-    assert_eq!(
-        wire.accounting_expiries[0].projection().destinations,
-        hold.destinations
-    );
-    let mut invalid = serde_json::to_value(&wire).unwrap();
-    invalid["accounting_expiries"][0]["unknown"] = serde_json::json!(true);
-    let body = serde_json::to_vec(&invalid).unwrap();
-    let (state_key, _) = store.load_or_mint_key(&profile).unwrap();
-    let mut bytes = compute_tag(state_key.as_ref(), &body).unwrap().to_vec();
-    bytes.extend(body);
-    assert!(matches!(
-        store.verify_with_key(&state_key, &bytes),
-        Err(WindowStoreError::Invalid { .. })
-    ));
+            .record_pending(&profile, &[destination_entry(7)], &hold)
+            .unwrap();
+        let receipts = ReceiptStore::open_at(dir.path(), "destinations").unwrap();
+        receipts
+            .try_begin_to(
+                &hold.id,
+                &hold.tx_hash,
+                &hold.source,
+                hold.sequence,
+                hold.max_time,
+                hold.submission_ledger,
+                &hold.destinations,
+            )
+            .unwrap();
+        let before = fs::read(&store.path).unwrap();
+        let snapshot = store.read_for_inspection(&profile).unwrap().unwrap();
+        assert!(
+            !accounting_expired(&snapshot, &hold.id, 61_001),
+            "an execution deadline is not an accounting horizon"
+        );
+        clock.set(500);
+        assert!(
+            store
+                .expire_accounting(&profile, Some(&receipts), &hold, 500)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+        assert_eq!(
+            receipts.get(&hold.id).unwrap().unwrap().destinations,
+            hold.destinations
+        );
+        fs::write(receipts.file_path().unwrap(), b"{}").unwrap();
+        clock.set(1_000_000);
+        assert!(matches!(
+            store
+                .expire_accounting(&profile, Some(&receipts), &hold, 1_000_000)
+                .unwrap(),
+            Some(Settlement::AccountingExpired { .. })
+        ));
+        assert_eq!(
+            receipts.get(&hold.id).unwrap().unwrap().destinations,
+            hold.destinations
+        );
+        clock.set(500);
+        let reopened = PersistedWindowStore::at_path(store.path.clone());
+        assert!(reopened.pending_reservations(&profile).unwrap().is_empty());
+        assert_eq!(
+            receipts.get(&hold.id).unwrap().unwrap().destinations,
+            hold.destinations
+        );
+        let wire = reopened.read_for_inspection(&profile).unwrap().unwrap();
+        assert_eq!(wire.accounting_expiries.len(), 1);
+        assert_eq!(
+            wire.accounting_expiries[0].projection().destinations,
+            hold.destinations
+        );
+        let mut invalid = serde_json::to_value(&wire).unwrap();
+        invalid["accounting_expiries"][0]["unknown"] = serde_json::json!(true);
+        let body = serde_json::to_vec(&invalid).unwrap();
+        let (state_key, _) = store.load_or_mint_key(&profile).unwrap();
+        let mut bytes = compute_tag(state_key.as_ref(), &body).unwrap().to_vec();
+        bytes.extend(body);
+        assert!(matches!(
+            store.verify_with_key(&state_key, &bytes),
+            Err(WindowStoreError::Invalid { .. })
+        ));
+    }
 }

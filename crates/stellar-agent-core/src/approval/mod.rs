@@ -168,8 +168,8 @@ pub use view::{ApprovalSummaryView, IntentPayloadView, IntentView, PendingApprov
 /// # Errors
 ///
 /// Returns `approval.entry_inconsistent` when a stored binding disagrees, or
-/// when a `sign-payment` request destination is not a canonical G account or
-/// M address. A payment summary destination is not read here: a payment's
+/// when a `sign-payment` request destination is not a canonical G, M, or
+/// C address. A payment summary destination is not read here: a payment's
 /// consent terms come from its envelope, and approval and use check the
 /// stored summary through [`verify_stored_destination`].
 pub fn verify_entry_terms(kind: &ApprovalKind) -> Result<(), crate::error::WalletError> {
@@ -182,7 +182,7 @@ pub fn verify_entry_terms(kind: &ApprovalKind) -> Result<(), crate::error::Walle
 ///
 /// A stored payment summary must name a canonical G account or M address,
 /// or a canonical C contract when it records a contract payment context. A
-/// `sign-payment` request must name a canonical G account or M address.
+/// `sign-payment` request must name a canonical G, M, or C address.
 /// Every other kind passes.
 ///
 /// # Errors
