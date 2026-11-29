@@ -47,7 +47,7 @@ jobs:
   check:
     name: tree check
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 45
     outputs:
       rebuild: ${{ steps.decide.outputs.rebuild }}
     steps:
@@ -59,6 +59,8 @@ jobs:
         run: bash .github/scripts/rebuild-vendored-wasm.sh --check-tree --repo-root .
       - name: Self-test (bash 5, GNU tools)
         run: bash .github/scripts/test-rebuild-vendored-wasm.sh
+      - name: Mutation controls
+        run: bash .github/scripts/test-rebuild-vendored-wasm.sh --mutations
       - name: Decide whether the change needs a rebuild
         id: decide
         env:
