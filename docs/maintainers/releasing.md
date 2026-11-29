@@ -269,7 +269,7 @@ name, count, and digest: exactly five archives must be present. `all-signatures`
 must hold six regular, non-symlink bundles: `<archive>.sigstore.json` for each
 archive and `SHA256SUMS.sigstore.json`. Missing, duplicate, or extra bundles fail publication.
 The signing job requires all five manifest-listed archives and `SHA256SUMS`,
-then signs all six files with cosign v3.1.4. Its upload fails on missing files.
+then signs all six files with cosign v3.1.6. Its upload fails on missing files.
 The uncredentialed `verify-provenance` job waits for signing and verifies every
 bundle with the same cosign version, identity, issuer, and workflow SHA.
 

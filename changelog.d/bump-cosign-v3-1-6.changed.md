@@ -1,0 +1,1 @@
+- The release and crate publication workflows sign and verify the release bundles with cosign v3.1.6.

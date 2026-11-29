@@ -6,7 +6,7 @@ Each release also publishes a `SHA256SUMS` manifest, a
 signature bundle for each archive and for `SHA256SUMS`, and SLSA build
 provenance. Signing requires five archives and the manifest as regular files.
 Before publication, a job without signing credentials verifies all six bundles
-with cosign v3.1.4 against the exact files, workflow identity, issuer, and SHA.
+with cosign v3.1.6 against the exact files, workflow identity, issuer, and SHA.
 Missing, duplicate, extra, symlinked, or non-file bundles fail the release.
 Crate publication verifies these six bundles again from the published GitHub
 Release. It verifies SLSA signatures for all five archives with slsa-verifier
@@ -47,7 +47,7 @@ signature from any other identity fails the check. Read `<commit>` with
 `git rev-parse v<version>^{commit}` in a clone to bind the certificate to that
 commit. The workflow uses `${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}` for the
 repository URL, `${GITHUB_REF}` for the tag ref, and `$GITHUB_SHA` for the commit.
-Signing and verification both install cosign v3.1.4. The verification script
+Signing and verification both install cosign v3.1.6. The verification script
 requires a non-empty identity, issuer, and workflow SHA:
 
 ```bash

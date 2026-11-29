@@ -200,7 +200,7 @@ runs the function.
   ``provenance``, ``hashes``, and ``sign``, or it does not run each command of
   ``PROVENANCE_CHECKS`` unconditionally.
 - ``release-signatures``: ``sign`` or ``verify-provenance`` lacks the pinned
-  cosign installer with ``cosign-release: v3.1.4``, or the signature upload
+  cosign installer with ``cosign-release: v3.1.6``, or the signature upload
   does not set ``if-no-files-found: error``.
 - ``publish-dry-gate``: the ``publish.yml`` publish job does not need
   ``verify``, or in ``verify`` and the rehearsal's ``verify-crates`` the
@@ -426,7 +426,7 @@ PUBLISH_EVIDENCE_API = {
 
 CHECKOUT_ACTION = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 COSIGN_INSTALLER = "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab"
-COSIGN_VERSION = "v3.1.4"
+COSIGN_VERSION = "v3.1.6"
 
 WASM_REBUILD_CONDITION = "needs.check.outputs.rebuild == 'true'"
 WASM_FULL_MODE = "rebuild-vendored-wasm.sh --repo-root"
@@ -1929,7 +1929,7 @@ class Checker:
                     COSIGN_INSTALLER]:
                 self.report(f"release.yml:{name}", "release-signatures", "requires the pinned cosign installer")
             if [(step.get("with") or {}).get("cosign-release") for step in installers] != [COSIGN_VERSION]:
-                self.report(f"release.yml:{name}", "release-signatures", "requires cosign-release: v3.1.4")
+                self.report(f"release.yml:{name}", "release-signatures", "requires cosign-release: v3.1.6")
         uploads = [step for step in (self.job("release.yml", "sign") or {}).get("steps", [])
                    if (step.get("with") or {}).get("name") == "signatures"]
         if [(step.get("with") or {}).get("if-no-files-found") for step in uploads] != ["error"]:
