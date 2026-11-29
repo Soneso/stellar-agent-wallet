@@ -10881,40 +10881,6 @@ mod tests {
         }
     }
 
-    fn write_v2_baseline_for_rule(
-        writer: &Arc<Mutex<AuditWriter>>,
-        target: &ScAddress,
-        rule_id: u32,
-    ) {
-        use stellar_agent_core::audit_log::signer_set::{
-            BaselineReason, SignerEntryV2, SignerIdentityV2, SignerSetSnapshotV2, account_digest,
-        };
-        let account = scaddress_to_strkey(target).unwrap();
-        let redacted = redact_strkey_first5_last5(&account);
-        let mut guard = writer.lock().unwrap();
-        let tip = guard.current_chain_tip();
-        let snapshot = SignerSetSnapshotV2 {
-            signers: vec![SignerEntryV2 {
-                id: 0,
-                identity: SignerIdentityV2::Ed25519 { pubkey: [0x71; 32] },
-            }],
-            threshold: None,
-        };
-        let entry = AuditEntry::new_sa_signer_set_baselined_v2(
-            rule_id,
-            &snapshot,
-            100,
-            1_700_000_000_000,
-            BaselineReason::first_observation(),
-            tip,
-            account_digest("Test SDF Network ; September 2015", &account),
-            RedactedStrkey::from_already_redacted(redacted),
-            "stellar:testnet",
-            format!("req-seed-v2-{rule_id}"),
-        );
-        guard.write_entry(entry).unwrap();
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn check_install_rule_local_refuses_mainnet_url() {
@@ -11528,7 +11494,7 @@ mod tests {
 
         // 2. Multiple unsorted/duplicate IDs: only rule 1 baselined -> rule 2 misses.
         let fx_multi = local_preflight_fixture().await;
-        write_v2_baseline_for_rule(&fx_multi.writer, &target, 1);
+        super::event_reason_tests::write_v2_baseline_for_rule(&fx_multi.writer, &target, 1);
         let multi_ids = [
             ContextRuleId::new(2),
             ContextRuleId::new(0),
@@ -11546,7 +11512,7 @@ mod tests {
             Err(SaError::SignerSetMissingBaseline { .. })
         ));
         // Now baseline rule 2 too; rule 0 stays unbaselined and succeeds.
-        write_v2_baseline_for_rule(&fx_multi.writer, &target, 2);
+        super::event_reason_tests::write_v2_baseline_for_rule(&fx_multi.writer, &target, 2);
         assert!(
             fx_multi
                 .manager
@@ -11556,7 +11522,7 @@ mod tests {
 
         // 3. Only rule 2 baselined -> rule 1 misses even when rule 2 comes first.
         let fx_r2_only = local_preflight_fixture().await;
-        write_v2_baseline_for_rule(&fx_r2_only.writer, &target, 2);
+        super::event_reason_tests::write_v2_baseline_for_rule(&fx_r2_only.writer, &target, 2);
         assert!(matches!(
             fx_r2_only.manager.check_install_rule_local(
                 &target,
@@ -13363,5 +13329,41 @@ pub(crate) mod event_reason_tests {
             .get_rule(address(SMART_ACCOUNT), 7, &source)
             .await;
         assert!(matches!(missing, Ok(None)), "{missing:?}");
+    }
+
+    /// Writes a version 2 signer-set baseline row for `rule_id` of `target`.
+    /// It lives in the last test module, which the direct-emit gate exempts.
+    pub(super) fn write_v2_baseline_for_rule(
+        writer: &Arc<Mutex<AuditWriter>>,
+        target: &ScAddress,
+        rule_id: u32,
+    ) {
+        use stellar_agent_core::audit_log::signer_set::{
+            BaselineReason, SignerEntryV2, SignerIdentityV2, SignerSetSnapshotV2, account_digest,
+        };
+        let account = scaddress_to_strkey(target).unwrap();
+        let redacted = redact_strkey_first5_last5(&account);
+        let mut guard = writer.lock().unwrap();
+        let tip = guard.current_chain_tip();
+        let snapshot = SignerSetSnapshotV2 {
+            signers: vec![SignerEntryV2 {
+                id: 0,
+                identity: SignerIdentityV2::Ed25519 { pubkey: [0x71; 32] },
+            }],
+            threshold: None,
+        };
+        let entry = AuditEntry::new_sa_signer_set_baselined_v2(
+            rule_id,
+            &snapshot,
+            100,
+            1_700_000_000_000,
+            BaselineReason::first_observation(),
+            tip,
+            account_digest("Test SDF Network ; September 2015", &account),
+            RedactedStrkey::from_already_redacted(redacted),
+            "stellar:testnet",
+            format!("req-seed-v2-{rule_id}"),
+        );
+        guard.write_entry(entry).unwrap();
     }
 }
