@@ -63,7 +63,11 @@ async fn fund_via_friendbot(g_strkey: &str) {
 
 /// Generates a fresh ed25519 keypair and returns `(g_strkey, signer)`.
 fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = format!(
         "{}",
@@ -77,7 +81,11 @@ fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
 
 /// Generates a fresh deployer keypair wrapped in `DeployerKeypair::SecretEnv`.
 fn fresh_deployer_keypair() -> (String, DeployerKeypair) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = format!(
         "{}",

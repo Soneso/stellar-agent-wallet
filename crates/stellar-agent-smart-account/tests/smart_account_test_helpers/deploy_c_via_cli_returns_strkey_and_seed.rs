@@ -90,7 +90,11 @@ macro_rules! assert_redacted_tx_hash_eq {
 
 /// Generates a fresh ed25519 keypair and returns `(g_strkey, seed_zeroizing)`.
 fn fresh_keypair() -> (String, Zeroizing<[u8; 32]>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = format!(
         "{}",
@@ -1728,7 +1732,11 @@ fn stateful_deploy_args_with_failing_signer(
     salt: [u8; 32],
     timeout: Duration,
 ) -> (String, DeploymentArgs, Arc<AtomicUsize>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let deployer_g = format!(
         "{}",
         stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())

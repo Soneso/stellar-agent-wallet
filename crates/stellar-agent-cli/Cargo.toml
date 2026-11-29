@@ -84,7 +84,7 @@ zeroize = { workspace = true }
 serde = { workspace = true }
 # In-process keypair generation for --generate (accounts/create.rs).
 ed25519-dalek = { workspace = true }
-# OsRng in SigningKey::generate (accounts/create.rs).
+# OsRng fills the --generate seed for SigningKey::from_bytes (accounts/create.rs).
 rand_core = { workspace = true }
 # Entry::new / set_password / get_password (key_ops.rs).
 keyring-core = { workspace = true }

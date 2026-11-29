@@ -14,7 +14,7 @@
 //! 5. Submit the signed challenge via
 //!    [`Sep10Client::submit_signed_challenge`] → return `Sep10Session`.
 //! 6. The `SigningKey` drops at end of function scope and is zeroed automatically
-//!    via `ed25519_dalek::SigningKey`'s `ZeroizeOnDrop` impl (dalek 2.x).
+//!    via `ed25519_dalek::SigningKey`'s `ZeroizeOnDrop` impl (dalek 3.0.0).
 //!
 //! A mainnet challenge is signed only in two steps.
 //! [`prepare_ephemeral_auth`] generates the key and fetches and validates the
@@ -87,7 +87,9 @@ thread_local! {
 fn generate_ephemeral_key() -> SigningKey {
     #[cfg(test)]
     GENERATED_KEYS.with(|count| count.set(count.get() + 1));
-    SigningKey::generate(&mut OsRng)
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand_core::RngCore::fill_bytes(&mut OsRng, &mut *seed);
+    SigningKey::from_bytes(&seed)
 }
 
 /// The refusal of a signing path on a mainnet client that holds no mainnet
@@ -1787,6 +1789,23 @@ mod tests {
                 crate::error::Sep10Error::XdrDecodeError { detail } if detail.contains("V1")
             ),
             "{err:?}"
+        );
+    }
+
+    // ── Ephemeral key generation ─────────────────────────────────────────────
+
+    /// Two generated keys differ, and neither is the key of the all-zero seed.
+    /// This detects an omitted RNG fill.
+    #[test]
+    fn generate_ephemeral_key_draws_a_fresh_random_seed() {
+        let zero_seed_key = SigningKey::from_bytes(&[0u8; 32]).verifying_key();
+        let first = super::generate_ephemeral_key().verifying_key();
+        let second = super::generate_ephemeral_key().verifying_key();
+        assert_ne!(first, second, "two generated keys must differ");
+        assert_ne!(first, zero_seed_key, "first key must not use the zero seed");
+        assert_ne!(
+            second, zero_seed_key,
+            "second key must not use the zero seed"
         );
     }
 }
