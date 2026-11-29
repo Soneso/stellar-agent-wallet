@@ -2,12 +2,12 @@
 //! the approval surfaces, and the halt and resume rows of `profile halt` and
 //! `profile resume`.
 
-use crate::commands::value_audit::{KeyedAcquireError, is_binding_refusal};
+use crate::commands::value_audit::KeyedAcquireError;
 use std::sync::{Arc, Mutex};
 use stellar_agent_core::approval::{DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF};
 use stellar_agent_core::audit_log::{
     AuditOutbox, BindingCheck, KeyedAuditAccess, drain_lock_is_held,
-    writer::{AuditWriter, AuditWriterRegistry, WriterError},
+    writer::{AuditWriter, WriterError},
 };
 use stellar_agent_core::{error::WalletError, profile::schema::Profile};
 
@@ -154,41 +154,22 @@ pub(crate) fn acquire_operator_row_sink(
     profile: &Profile,
     profile_name: &str,
 ) -> Result<OperatorRowSink, WalletError> {
-    let access = stellar_agent_network::keyring::keyed_audit_access(
+    let access = stellar_agent_network::audit_acquisition::keyed_access(
         profile,
         profile_name,
         BindingCheck::Enforce,
     )
-    .map_err(|error| {
-        let refusal = if is_binding_refusal(&error) {
-            tracing::warn!(
-                profile = %profile_name,
-                code = %error.code(),
-                "value audit: audit binding differs; refusing"
-            );
-            KeyedAcquireError::BindingChanged(error)
-        } else {
-            tracing::warn!(
-                profile = %profile_name,
-                error = %error,
-                "value audit: cannot load audit chain key; refusing"
-            );
-            KeyedAcquireError::KeyUnavailable
-        };
-        refusal.into_wallet_error(profile_name)
-    })?;
+    .map_err(|error| error.into_wallet_error(profile_name))?;
     let history = access.binding_history();
     let (key, anchor) = access.into_parts();
     let mut attempt = 0_u32;
     let contention = loop {
         attempt += 1;
-        match AuditWriterRegistry::get_or_open_keyed(
+        match stellar_agent_network::audit_acquisition::open_keyed(
+            profile,
             profile_name,
-            &profile.audit_log_path,
             KeyedAuditAccess::new(key.clone(), Arc::clone(&anchor)).with_binding_history(history),
-        )
-        .map_err(KeyedAcquireError::Writer)
-        {
+        ) {
             Ok(writer) => return Ok(OperatorRowSink::Writer(writer)),
             Err(error) if is_sidecar_contention(&error) => {
                 if attempt >= DEFAULT_RETRY_ATTEMPTS {
@@ -218,6 +199,8 @@ pub(crate) fn acquire_operator_row_sink(
 
 #[cfg(test)]
 mod tests {
+    use stellar_agent_core::audit_log::AuditWriterRegistry;
+
     use super::*;
 
     #[test]
@@ -435,7 +418,11 @@ mod tests {
             WriterError::FileLocked
         )));
         for refused in [
-            KeyedAcquireError::KeyUnavailable,
+            KeyedAcquireError::KeyUnavailable(WalletError::Auth(
+                stellar_agent_core::error::AuthError::KeyringNotFound {
+                    cause: stellar_agent_core::error::KeyringMissingCause::MissingEntry,
+                },
+            )),
             KeyedAcquireError::BindingChanged(WalletError::Validation(
                 stellar_agent_core::error::ValidationError::AuditLogBindingChanged {
                     profile: "p".to_owned(),
@@ -461,5 +448,95 @@ mod tests {
         ] {
             assert!(!is_sidecar_contention(&refused), "{refused:?}");
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn acquire_operator_row_sink_maps_access_and_non_contention_writer_errors() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Unminted audit key maps through keyed_access -> into_wallet_error.
+        let mut unminted = Profile::builder_testnet_named(
+            "sink-unminted",
+            "fixture",
+            "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+            "nonce-fixture",
+            "nonce-account",
+        )
+        .with_noop_engine()
+        .build();
+        unminted.audit_log_path = dir.path().join("unminted.jsonl");
+        let unminted_err = acquire_operator_row_sink(&unminted, "sink-unminted")
+            .err()
+            .unwrap();
+        assert_eq!(unminted_err.code(), "audit.chain_key_unavailable");
+        assert!(matches!(
+            unminted_err,
+            WalletError::Validation(
+                stellar_agent_core::error::ValidationError::AuditChainKeyUnavailable { .. }
+            )
+        ));
+
+        // 2. Changed audit binding maps through keyed_access -> into_wallet_error.
+        let mut repointed = keyed_profile("sink-binding", &dir);
+        let binding = stellar_agent_core::audit_log::AuditBinding::for_profile(&repointed);
+        stellar_agent_network::keyring::KeyringAuditBindingStore::for_profile("sink-binding")
+            .store(&binding)
+            .unwrap();
+        repointed.audit_log_path = dir.path().join("repointed.jsonl");
+        let binding_err = acquire_operator_row_sink(&repointed, "sink-binding")
+            .err()
+            .unwrap();
+        assert_eq!(binding_err.code(), "audit.log_binding_changed");
+
+        // 3. Non-contention writer error (directory at log path) returns immediately
+        // without falling back to the outbox.
+        let mut bad_path = keyed_profile("sink-non-contention", &dir);
+        bad_path.audit_log_path = dir.path().join("is-a-dir");
+        std::fs::create_dir(&bad_path.audit_log_path).unwrap();
+        let writer_err = acquire_operator_row_sink(&bad_path, "sink-non-contention")
+            .err()
+            .unwrap();
+        assert_eq!(writer_err.code(), "audit.chain_key_unavailable");
+        assert!(matches!(
+            writer_err,
+            WalletError::Validation(
+                stellar_agent_core::error::ValidationError::AuditLogUnusable { .. }
+            )
+        ));
+    }
+
+    /// The operator row sink loads its access under `BindingCheck::Enforce`:
+    /// on a persisted profile with a seeded key, acquiring the sink records the
+    /// absent audit binding.
+    #[test]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn acquire_operator_row_sink_records_an_absent_binding() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let name = "sink-records-binding";
+        let profile = keyed_profile(name, &dir);
+
+        let sink = acquire_operator_row_sink(&profile, name).unwrap();
+        assert!(matches!(sink, OperatorRowSink::Writer(_)));
+        assert_eq!(
+            stellar_agent_network::keyring::KeyringAuditBindingStore::for_profile(name)
+                .load_raw()
+                .unwrap(),
+            Some(
+                stellar_agent_core::audit_log::AuditBinding::for_profile(&profile)
+                    .to_keyring_value()
+            ),
+            "the operator row sink records an absent binding"
+        );
     }
 }

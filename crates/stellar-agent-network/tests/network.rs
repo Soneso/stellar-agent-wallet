@@ -4,6 +4,8 @@
 mod account_client_coverage;
 #[path = "network/accounts_create_integration.rs"]
 mod accounts_create_integration;
+#[path = "network/audit_acquisition_discipline.rs"]
+mod audit_acquisition_discipline;
 #[path = "network/balances_integration.rs"]
 mod balances_integration;
 #[path = "network/balances_live.rs"]

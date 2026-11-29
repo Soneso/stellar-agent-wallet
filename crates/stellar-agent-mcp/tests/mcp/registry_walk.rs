@@ -1109,17 +1109,11 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Walks every production source file in this crate and asserts the
-/// `AuditWriterRegistry::get_or_open` discipline: the registry pins one
-/// `(path, hmac_key)` pair per profile name for the process lifetime, so for
-/// a REAL profile name every open must register the profile's configured
-/// `audit_log_path` (value_audit.rs) or route through the keyed
-/// `require_value_audit_writer` acquisition (rule_create.rs). The only
-/// permitted `default_audit_log_path_for` registration is rules.rs's
-/// reserved observability profile name, which can never collide with an
-/// operator profile's registration in the same process.
-///
-/// A new call site in any other file fails this test until it is added here
-/// with its discipline verified.
+/// `AuditWriterRegistry::get_or_open` discipline: real profile writers open
+/// through `stellar_agent_network::audit_acquisition`, never directly in this
+/// crate. The only permitted direct registry open is `tools/rules.rs`'s
+/// reserved observability profile name, which cannot collide with an operator
+/// profile's registration in the same process.
 #[test]
 fn every_audit_writer_open_registers_the_profile_keyed_pair() {
     fn walk(dir: &std::path::Path, hits: &mut Vec<(String, String)>) {
@@ -1142,33 +1136,33 @@ fn every_audit_writer_open_registers_the_profile_keyed_pair() {
 
     assert!(
         !hits.is_empty(),
-        "expected at least the value_audit.rs and rules.rs call sites"
+        "expected the tools/rules.rs observability call site"
     );
 
     for (path, source) in &hits {
         let production = production_half(source);
-        if path.ends_with("tools/rules.rs") {
-            assert!(
-                production.contains("RULES_OBSERVABILITY_PROFILE"),
-                "{path}: rules.rs must register only the reserved observability profile"
-            );
-            continue;
-        }
         assert!(
-            path.ends_with("tools/value_audit.rs"),
-            "{path}: unexpected AuditWriterRegistry::get_or_open call site — register the \
-             profile's configured audit_log_path (or route through \
-             require_value_audit_writer) and add the file to this test's allow-set"
+            path.ends_with("tools/rules.rs"),
+            "{path}: unexpected AuditWriterRegistry::get_or_open call site; route profile \
+             writers through tools/value_audit.rs and stellar_agent_network::audit_acquisition"
         );
         assert!(
-            production.contains("&profile.audit_log_path"),
-            "{path}: value_audit.rs must register profile.audit_log_path"
-        );
-        assert!(
-            !production.contains("default_audit_log_path_for("),
-            "{path}: production code must not register a name-derived default path"
+            production.contains("RULES_OBSERVABILITY_PROFILE"),
+            "{path}: rules.rs must register only the reserved observability profile"
         );
     }
+
+    let value_audit = std::fs::read_to_string(src.join("tools/value_audit.rs"))
+        .expect("read tools/value_audit.rs");
+    let value_audit_prod = production_half(&value_audit);
+    assert!(
+        value_audit_prod.contains("audit_acquisition::"),
+        "tools/value_audit.rs must delegate to stellar_agent_network::audit_acquisition"
+    );
+    assert!(
+        !value_audit_prod.contains("AuditWriterRegistry::"),
+        "tools/value_audit.rs must not touch AuditWriterRegistry directly"
+    );
 }
 
 /// rule_create's audit-writer acquisition must route through the keyed
