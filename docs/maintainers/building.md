@@ -736,6 +736,7 @@ python3 .github/scripts/check-install-surface.py
 python3 .github/scripts/test-check-install-surface.py
 python3 .github/scripts/check-docs-style.py
 python3 .github/scripts/test-check-docs-style.py
+python3 .github/scripts/test-check-docs-style.py --mutations
 bash .github/scripts/check-gate-tool-versions.sh
 bash .github/scripts/test-check-gate-tool-versions.sh
 actionlint
@@ -746,7 +747,9 @@ pins, and secret-seed procedures, the binstall metadata of the CLI crate, and
 the library-only shape of the MCP crate, which names no executable target and
 no binstall table and is never an install target; its header defines each
 rule. Its self-test runs the check on copies of
-the tree, with one violation injected per case. The docs style check applies
+the tree, with one violation injected per case. The docs style self-test also
+runs 15 mutation controls. Each control changes one assertion in a temporary
+checker copy and requires its pinning case to fail. The docs style check applies
 the writing rules of CONTRIBUTING.md to the tracked Markdown files; its header
 defines each rule and the baseline. The Python scripts need Python 3.11 or
 later.

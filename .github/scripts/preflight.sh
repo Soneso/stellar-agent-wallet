@@ -137,6 +137,7 @@ self-test:test-check-coverage.py	python3 .github/scripts/test-check-coverage.py	
 self-test:test-check-crates-exist.sh	bash .github/scripts/test-check-crates-exist.sh	jq	ci.yml	release-contracts	Self-test the crates.io existence check
 self-test:test-check-docs-reads.py	python3 .github/scripts/test-check-docs-reads.py	-	ci.yml	release-contracts	Self-test the documentation read check
 self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style.py	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
+self-test:test-check-docs-style.py-mutations	python3 .github/scripts/test-check-docs-style.py --mutations	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-gate-tool-versions.sh	bash .github/scripts/test-check-gate-tool-versions.sh	-	install-surface.yml	install-surface	Self-test the gate tool version check
 self-test:test-check-install-surface.py	python3 .github/scripts/test-check-install-surface.py	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-no-direct-sasignersetbaselined-emit.sh	bash .github/scripts/test-check-no-direct-sasignersetbaselined-emit.sh	-	ci.yml	release-contracts	Self-test the signer-set baseline gate
@@ -345,7 +346,10 @@ select_self_tests() {
     .github/scripts/check-coverage.py) select_gate self-test:test-check-coverage.py ;;
     .github/scripts/check-crates-exist.sh) select_gate self-test:test-check-crates-exist.sh ;;
     .github/scripts/check-docs-reads.py) select_gate self-test:test-check-docs-reads.py ;;
-    .github/scripts/check-docs-style.py) select_gate self-test:test-check-docs-style.py ;;
+    .github/scripts/check-docs-style.py)
+      select_gate self-test:test-check-docs-style.py
+      select_gate self-test:test-check-docs-style.py-mutations
+      ;;
     .github/scripts/check-gate-tool-versions.sh) select_gate self-test:test-check-gate-tool-versions.sh ;;
     .github/scripts/check-install-surface.py) select_gate self-test:test-check-install-surface.py ;;
     .github/scripts/check-no-direct-sasignersetbaselined-emit.sh)
@@ -381,6 +385,10 @@ select_self_tests() {
     .github/workflows/triage-sweep.yml) select_gate self-test:test-triage-workflow.py ;;
     .github/scripts/validate-unsigned-archive.py) select_gate self-test:test-validate-unsigned-archive.py ;;
     .github/workflows/welcome.yml) select_gate self-test:test-welcome-workflow.py ;;
+    .github/scripts/test-check-docs-style.py)
+      select_gate self-test:test-check-docs-style.py
+      select_gate self-test:test-check-docs-style.py-mutations
+      ;;
     .github/scripts/test-*)
       find_gate "self-test:${1#.github/scripts/}"
       if [ "$GATE" -ge 0 ] && [ -f "$1" ]; then

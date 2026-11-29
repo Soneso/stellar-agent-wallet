@@ -103,6 +103,7 @@ self-test:test-check-coverage.py	python3 .github/scripts/test-check-coverage.py
 self-test:test-check-crates-exist.sh	bash .github/scripts/test-check-crates-exist.sh
 self-test:test-check-docs-reads.py	python3 .github/scripts/test-check-docs-reads.py
 self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style.py
+self-test:test-check-docs-style.py-mutations	python3 .github/scripts/test-check-docs-style.py --mutations
 self-test:test-check-gate-tool-versions.sh	bash .github/scripts/test-check-gate-tool-versions.sh
 self-test:test-check-install-surface.py	python3 .github/scripts/test-check-install-surface.py
 self-test:test-check-no-direct-sasignersetbaselined-emit.sh	bash .github/scripts/test-check-no-direct-sasignersetbaselined-emit.sh
@@ -805,9 +806,13 @@ check_registry_completeness() {
   local dir=$1 file
   (cd "$dir" && "$REAL_BASH" "$SCRIPT_REL" --full --list --base main) >"$dir.list" || return 1
   awk -F '\t' '
-    $1 ~ /^self-test:/ { print ".github/scripts/" substr($1, 11) }
+    $1 ~ /^self-test:/ {
+      suffix = substr($1, 11)
+      sub(/-mutations$/, "", suffix)
+      print ".github/scripts/" suffix
+    }
     $1 ~ /^interop:/ { print $2 }
-  ' "$dir.list" | sort >"$dir.registered"
+  ' "$dir.list" | sort -u >"$dir.registered"
   for file in "$dir"/.github/scripts/test-*; do
     if [ -f "$file" ]; then
       printf '%s\n' "${file#"$dir"/}"
@@ -1232,7 +1237,7 @@ case_python_check_script() {
   start_case
   edit .github/scripts/check-docs-style.py
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
-    self-test:test-check-docs-style.py
+    self-test:test-check-docs-style.py self-test:test-check-docs-style.py-mutations
 }
 
 # release.yml names the run evidence check, which selects its own self-test.
@@ -1698,8 +1703,8 @@ case_full() {
       *) original=$((original + 1)) ;;
     esac
   done
-  if [ "$original" -ne 67 ] || [ "$added" -ne 3 ]; then
-    fail "the expected registry requires 67 original rows, 2 changelog rows, and 1 classifier row"
+  if [ "$original" -ne 68 ] || [ "$added" -ne 3 ]; then
+    fail "the expected registry requires 68 original rows, 2 changelog rows, and 1 classifier row"
   fi
   expect_list --full "${ids[@]}"
 }
@@ -1823,7 +1828,7 @@ case_duplicate_triggers() {
   start_case
   edit .github/scripts/check-docs-style.py .github/scripts/test-check-docs-style.py
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
-    self-test:test-check-docs-style.py
+    self-test:test-check-docs-style.py self-test:test-check-docs-style.py-mutations
 }
 
 case_nextest_config() {
@@ -1916,10 +1921,11 @@ run_exit_aggregation() {
 case_exit_aggregation() {
   run_exit_aggregation
   expect_line "- \`actionlint\`: exit 3"
-  expect_end 1 "preflight: 8 gates run, 1 failed, 2 unavailable"
+  expect_end 1 "preflight: 9 gates run, 1 failed, 2 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
     "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" "actionlint" \
     "python3 .github/scripts/check-workflow-invariants.py" "python3 .github/scripts/test-check-docs-style.py" \
+    "python3 .github/scripts/test-check-docs-style.py --mutations" \
     "python3 .github/scripts/test-check-workflow-invariants.py"
   assert_clean_calls
 }
@@ -1947,17 +1953,18 @@ case_table() {
       "- \`python3 .github/scripts/test-check-feature-discipline.py --mutations\`: unavailable (cargo: install Rust with rustup from https://rustup.rs)" \
       "- \`python3 .github/scripts/check-workflow-invariants.py\`: exit 0" \
       "- \`python3 .github/scripts/test-check-docs-style.py\`: exit 0" \
+      "- \`python3 .github/scripts/test-check-docs-style.py --mutations\`: exit 0" \
       "- \`python3 .github/scripts/test-check-workflow-invariants.py\`: exit 0" \
       "- \`.github/scripts/test-mpp-interop.sh\`: not run (--full; needs Node $node and Corepack)" \
       "- \`.github/scripts/test-sdk-v17-interop.sh\`: not run (--full; needs Node $node and Corepack)" \
-      "preflight: 8 gates run, 1 failed, 2 unavailable"
+      "preflight: 9 gates run, 1 failed, 2 unavailable"
   } >"$CASE_DIR.expected-table"
   if ! diff -u "$CASE_DIR.expected-table" "$CASE_DIR.table" >&2; then
     fail "the table differs"
   fi
   rows=$(grep -c '^- ' "$CASE_DIR.table" || true)
-  if [ "$rows" -ne 12 ]; then
-    fail "the table holds $rows rows, expected 12"
+  if [ "$rows" -ne 13 ]; then
+    fail "the table holds $rows rows, expected 13"
   fi
   # shellcheck disable=SC2016 # The backticks are literal row characters.
   if grep '^- ' "$CASE_DIR.table" |
