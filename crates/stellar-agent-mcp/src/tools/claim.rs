@@ -1011,9 +1011,8 @@ impl WalletServer {
             Err(result) => return Ok(result),
         };
 
-        // ── Re-fetch source account (feeds the policy gate's `account_view`;
-        // sequence number also consumed by the rebuild below) ────────────────
-        // Reused for the whole commit path — no second fetch.
+        // Read the source for the rebuild sequence and policy's fallback view.
+        // A matched floor supplies another observed source read for policy.
         let account_view = match crate::sequence_floor::fetch_account_with_sequence_catchup(
             &self.sequence_floor,
             &client,
@@ -1040,7 +1039,7 @@ impl WalletServer {
         // phase: claim has no counterparty identity to feed
         // `home_domain_resolved`.
         let floor = match self
-            .classic_floor_source(&client, &source, &["stellar_claim_commit", "stellar_claim"])
+            .classic_commit_floor_source(&client, &source, "stellar_claim_commit", "stellar_claim")
             .await
         {
             Ok(floor) => floor,
@@ -1150,11 +1149,8 @@ impl WalletServer {
         };
 
         // ── Re-fetch the entry and re-check the claim guards ─────────────────
-        // Per commit-phase parity with pay: the ENTRY (existence, claimant,
-        // predicate) is re-fetched, but the account/trustline are not — a
-        // between-phase trustline change fails cleanly on-chain. Reuses the
-        // `client` constructed above (ahead of the policy gate); no second
-        // client construction.
+        // Recheck the entry's existence, claimant, and predicate on the same client.
+        // The source reads precede policy; a trustline change is checked on-chain.
         let entry = match fetch_claimable_balance_entry(&client, &id).await {
             Ok(e) => e,
             Err(err) => return Ok(claim_error_result(&err)),
@@ -1174,8 +1170,8 @@ impl WalletServer {
         }
 
         // `account_view`/`source_sequence` were fetched above (ahead of the
-        // policy gate) and are reused here for the envelope rebuild — no
-        // second source-account fetch.
+        // policy gate) and are reused here for the envelope rebuild.
+        // A matched floor has its own observed source read for policy.
 
         let total_fee_from_envelope = match authoritative_args
             .get("total_fee_stroops")

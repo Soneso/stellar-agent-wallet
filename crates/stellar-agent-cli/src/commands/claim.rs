@@ -165,9 +165,10 @@ use stellar_agent_network::{
 };
 
 use crate::commands::policy_engine::{
-    build_v1_policy_engine, claim_policy_args, effective_classic_fee_cap, envelope_total_fee,
+    claim_policy_args, classic_floor_source, effective_classic_fee_cap, envelope_total_fee,
     evaluate_mainnet_policy, evaluate_opaque_signing_policy, evaluate_value_moving_policy,
-    load_mainnet_policy_engine, mainnet_floor_source, reload_mainnet_policy_engine, with_total_fee,
+    floor_error_envelope, load_mainnet_policy_engine, load_policy_engine, mainnet_floor_source,
+    reload_mainnet_policy_engine, with_total_fee,
 };
 use crate::common::business_entry::{
     Bound, ClassicStart, Staging, bind_signing, classic_start, entry_business_id,
@@ -263,9 +264,9 @@ struct BuiltClaimEnvelope {
     /// The raw trustline entry the trustline guard read for an issued
     /// asset; `None` for a native balance or an absent trustline.
     trustline: Option<stellar_xdr::TrustLineEntry>,
-    /// The source account's fetched state — reused (not re-fetched) to feed
-    /// the policy gate's `account_view`, mirroring the `stellar_claim` MCP
-    /// twin's `AccountViewAdapter` wiring exactly.
+    /// The source account state used by the builder and witness.
+    /// Policy reuses it unless a matched balance floor supplies a separate
+    /// observed source read with retained reservations.
     account_view: stellar_agent_network::AccountView,
     /// The typed preview the build stage computed before the guards ran.
     preview: ClaimPreview,
@@ -586,7 +587,7 @@ where
     }
 
     // Every gated stage reads the owner key from the keyring through
-    // `build_v1_policy_engine` when the resolved profile is V1, including
+    // `load_policy_engine` when the resolved profile is V1, including
     // `--sign-only` and `--submit-only`, which gate the decoded envelope before
     // signing or broadcasting. All four stages therefore receive the loaded
     // profile and the keyring initialiser.
@@ -616,7 +617,7 @@ where
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
     // ── Conditionally initialise the platform keyring ─────────────────────────
-    // Must happen before any network build: `build_v1_policy_engine` (invoked
+    // Must happen before any network build: `load_policy_engine` (invoked
     // from `evaluate_claim_policy` below) reads the owner PUBLIC key from the
     // OS keyring only when `profile.policy.engine == V1`, so the platform
     // keyring store is registered here — and only then — ahead of that read.
@@ -658,8 +659,15 @@ where
     };
     // Build-only: gate but do not submit, so the gate-sized effects are
     // not recorded (no confirmed on-chain action to attest).
-    if let Err(envelope) =
-        evaluate_claim_policy(&built, chain_id, profile, &resolved.name, total_fee)
+    if let Err(envelope) = evaluate_claim_policy(
+        &client,
+        &built,
+        chain_id,
+        profile,
+        &resolved.name,
+        total_fee,
+    )
+    .await
     {
         return ClaimOutcome::failed_after_preview(built.preview, envelope);
     }
@@ -985,9 +993,8 @@ async fn evaluate_staged_claim_policy(
     profile_name: &str,
 ) -> Result<StagedClaimGate, Envelope<()>> {
     let chain_id = context.chain_id.caip2_str();
-    let policy_engine =
-        build_v1_policy_engine("claim", &profile.policy.engine, profile, profile_name)
-            .map_err(|msg| Envelope::<()>::err_raw(msg.code(), msg.to_string()))?;
+    let loaded = load_policy_engine("claim", &profile.policy.engine, profile, profile_name)
+        .map_err(|msg| Envelope::<()>::err_raw(msg.code(), msg.to_string()))?;
 
     let decode_result = stellar_agent_core::envelope_decode::decode_authoritative_args(
         envelope_xdr,
@@ -998,17 +1005,18 @@ async fn evaluate_staged_claim_policy(
     // bounded fetch of the decoded `source` (feeds `minimum_reserve`),
     // matching `claim`'s established posture.
     let mut source_view_holder = None;
+    let mut checked_client_holder = None;
+    let mut read_client = None;
     if let Ok(ref authoritative_args) = decode_result {
-        let checked;
         let client = match sending_client {
             Some(client) => client,
-            None => {
-                checked = checked_client(context)
+            None => checked_client_holder.insert(
+                checked_client(context)
                     .await
-                    .map_err(|e| Envelope::<()>::err(&e))?;
-                &checked
-            }
+                    .map_err(|e| Envelope::<()>::err(&e))?,
+            ),
         };
+        read_client = Some(client);
         let source = authoritative_args
             .get("source")
             .and_then(serde_json::Value::as_str)
@@ -1033,7 +1041,7 @@ async fn evaluate_staged_claim_policy(
     crate::commands::submission_record::observe_and_refresh_intents(
         profile,
         profile_name,
-        policy_engine.as_ref(),
+        loaded.engine.as_ref(),
     )
     .await
     .map_err(|error| {
@@ -1046,14 +1054,28 @@ async fn evaluate_staged_claim_policy(
             error.to_string(),
         )
     })?;
+    let floor = match (source_view_holder.as_ref(), read_client) {
+        (Some(source_view), Some(client)) => classic_floor_source(
+            loaded.v1.as_deref(),
+            client,
+            profile,
+            profile_name,
+            chain_id,
+            "stellar_claim_commit",
+            &source_view.account_id,
+        )
+        .await
+        .map_err(|e| floor_error_envelope(&e, "claim"))?,
+        _ => None,
+    };
     let effects = dispatch_staged_claim_gate(
-        policy_engine.as_ref(),
+        loaded.engine.as_ref(),
         profile,
         chain_id,
         decode_result,
         source_adapter
             .as_ref()
-            .map(|a| a as &dyn AccountReservesView),
+            .map(|a| FloorSource::view_or(floor.as_ref(), a)),
     )?;
     let claim = match (source_view_holder, total_fee_stroops) {
         (Some(source_view), Some(total_fee_stroops)) => Some(StagedClaim {
@@ -1081,7 +1103,8 @@ struct StagedClaimGate {
     claim: Option<StagedClaim>,
 }
 
-/// A decoded staged claim and the source view the gate evaluated.
+/// A decoded staged claim and the original source view for its witness.
+/// A matched floor supplies a separate source view for policy evaluation.
 ///
 /// The staged stages re-read only the source: the record and the trustline
 /// are checked by the chain at apply time.
@@ -1328,11 +1351,19 @@ where
         Err(e) => return failed(Envelope::<()>::err(&e)),
     };
     crate::commands::submission_record::observe_intents(profile, &resolved.name).await;
-    let claim_effects =
-        match evaluate_claim_policy(&built, chain_id, profile, &resolved.name, total_fee) {
-            Ok(effects) => effects,
-            Err(envelope) => return failed(envelope),
-        };
+    let claim_effects = match evaluate_claim_policy(
+        &client,
+        &built,
+        chain_id,
+        profile,
+        &resolved.name,
+        total_fee,
+    )
+    .await
+    {
+        Ok(effects) => effects,
+        Err(envelope) => return failed(envelope),
+    };
 
     // The fee is checked against the profile cap, then the oracle re-reads
     // the record, the source, and the trustline the decision used. Both
@@ -1702,7 +1733,7 @@ async fn guard_and_build(
 /// `profile` is the profile `claim_outcome` loaded at entry and passed
 /// to `run_build_only` / `run_full_pipeline`. This function does not
 /// re-resolve it. The platform keyring store the caller initialised therefore
-/// stays registered for the `build_v1_policy_engine` owner-key read below.
+/// stays registered for the `load_policy_engine` owner-key read below.
 /// `run_build_only` initialises the store only for a non-`Noop` engine;
 /// `run_full_pipeline` always does, ahead of its origin-aware audit pre-flight.
 ///
@@ -1710,16 +1741,27 @@ async fn guard_and_build(
 ///
 /// Returns the refusal envelope when the engine cannot be built or the
 /// operation must be refused.
-fn evaluate_claim_policy(
+async fn evaluate_claim_policy(
+    client: &StellarRpcClient,
     built: &BuiltClaimEnvelope,
     chain_id: &str,
     profile: &Profile,
     profile_name: &str,
     total_fee: u32,
 ) -> Result<Option<stellar_agent_core::policy::v1::ValueEffects>, Envelope<()>> {
-    let policy_engine =
-        build_v1_policy_engine("claim", &profile.policy.engine, profile, profile_name)
-            .map_err(|msg| Envelope::<()>::err_raw(msg.code(), msg.to_string()))?;
+    let loaded = load_policy_engine("claim", &profile.policy.engine, profile, profile_name)
+        .map_err(|msg| Envelope::<()>::err_raw(msg.code(), msg.to_string()))?;
+    let floor = classic_floor_source(
+        loaded.v1.as_deref(),
+        client,
+        profile,
+        profile_name,
+        chain_id,
+        "stellar_claim",
+        &built.account_view.account_id,
+    )
+    .await
+    .map_err(|e| floor_error_envelope(&e, "claim"))?;
     // `derive_value_class` ignores args for `stellar_claim` (a non-debit
     // Claim leg is always emitted); `balance_id` is carried for audit parity
     // with the MCP tool's dispatch args and for any future criterion that
@@ -1728,21 +1770,20 @@ fn evaluate_claim_policy(
     // gate the envelope they built, so the reserve check sees what that
     // envelope spends once signed.
     let policy_args = with_total_fee(claim_policy_args(&built.balance_id_hex72), total_fee);
-    // `account_view` reuses the source-account state `build_unsigned_envelope`
-    // already fetched (feeds `minimum_reserve`) — mirroring the MCP
-    // `stellar_claim` twin exactly. `identity_view` is `None`: `stellar_claim`
-    // has no destination concept, matching the twin.
+    // A matched balance floor supplies the policy's observed source view.
+    // Otherwise, policy reuses the builder's source account for minimum_reserve.
+    // identity_view is None because a claim has no destination.
     let source_adapter =
         stellar_agent_network::policy_view::AccountViewAdapter::new(&built.account_view);
     evaluate_value_moving_policy(
-        policy_engine.as_ref(),
+        loaded.engine.as_ref(),
         profile,
         "stellar_claim",
         stellar_agent_core::policy::ToolValueKind::MovesValue,
         chain_id,
         &policy_args,
         "claim",
-        Some(&source_adapter),
+        Some(FloorSource::view_or(floor.as_ref(), &source_adapter)),
         None,
     )
 }
@@ -2188,7 +2229,7 @@ where
     .await
     {
         Ok(floor) => floor,
-        Err(e) => return failed(Envelope::<()>::err(&e)),
+        Err(e) => return failed(floor_error_envelope(&e, "claim")),
     };
     let source_adapter =
         stellar_agent_network::policy_view::AccountViewAdapter::new(&built.account_view);
@@ -2905,7 +2946,7 @@ pub(crate) mod tests {
     // ── keyring store initialisation ordering (issue #41) ────────────────────
 
     /// The platform keyring store must be initialised before the V1 policy
-    /// gate's owner-key read (`build_v1_policy_engine`), on both gated
+    /// gate's owner-key read (`load_policy_engine`), on both gated
     /// stages (`--build-only` here). Both dependencies are injected, so no
     /// OS keychain or on-disk profile is touched and no process-global
     /// keyring store is registered — hence this test needs no `#[serial]`.
@@ -5793,6 +5834,38 @@ pub(crate) mod tests {
             assert_refused_before_confirmation(&fixture, &run, "account.floor_refused").await;
         }
 
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn the_floor_unread_denial_renders_the_claim_policy_envelope_on_mainnet() {
+            let fixture = Spec::new("mainnet-claim-floor-unread-wire")
+                .primary(ledger(true, 100_000_000).entries_at_readiness_ledger())
+                .oracle(ledger(true, 100_000_000))
+                .rules(vec![claim_rule("require_approval", &balance_floor(1))])
+                .build()
+                .await;
+            let signs_before =
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+            let (code, raw) = run_text(&fixture, &mainnet_args(&fixture)).await;
+            assert_eq!(code, 1, "{raw}");
+            assert_eq!(
+                crate::test_rpc::normalize_request_id(&raw),
+                "{\"ok\":false,\"error\":{\"code\":\"account.unread\",\"message\":\"claim operation denied by operator policy\",\"details\":{\"preview\":{\"amount_display\":\"10.0000000\",\"amount_stroops\":\"100000000\",\"asset_code\":null,\"asset_issuer\":null,\"balance_id_hex72\":\"00000000abababababababababababababababababababababababababababababababab\",\"balance_id_strkey\":\"BAAKXK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK6UVM\",\"claimants\":[{\"destination\":\"GDNZSX7CKFU5CQOKXG53VEV2UAPZ6LQ6ZZ67JSZKYBIZB437ZQPZ2L6I\",\"predicate_kind\":\"Unconditional\"}],\"clawback_enabled\":false,\"is_claimant\":true,\"predicate_satisfied\":true,\"window\":{\"valid_from\":null,\"valid_until\":null}}}},\"request_id\":\"REQUEST_ID\"}\n"
+            );
+            assert_eq!(
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
+                signs_before
+            );
+            assert!(fixture.sent_envelopes().await.is_empty());
+            assert!(
+                open_authorizations_of(
+                    fixture.name,
+                    stellar_agent_core::timefmt::now_unix_ms().unwrap()
+                )
+                .is_empty()
+            );
+            fixture.assert_no_consent_ceremony();
+        }
+
         /// Fee in the policy arguments, testnet.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
@@ -5979,5 +6052,224 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn staged_claim_policy_load_error_renders_code_and_verb() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let name = "claim-staged-load-err";
+        let mut profile =
+            Profile::builder_testnet_named(name, "signer", SOURCE_G, "nonce", name).build();
+        profile.policy.engine = PolicyEngineKind::Noop;
+        let entry = &profile.policy_owner_key_id;
+        stellar_agent_test_support::keyring_mock::inject_error(
+            &entry.service,
+            &entry.account,
+            keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))),
+        )
+        .unwrap();
+        let err = evaluate_staged_claim_policy(
+            None,
+            &NetworkContext::from_profile(&profile),
+            &claim_envelope_b64(),
+            &profile,
+            name,
+        )
+        .await
+        .err()
+        .expect("unreadable owner keyring must fail closed");
+        let detail = err.error.unwrap();
+        assert_eq!(detail.code, "auth.keyring_platform_error");
+        assert!(
+            detail.message.contains("claim") && detail.message.contains("fail closed"),
+            "{}",
+            detail.message
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn staged_claim_checked_client_error_renders_wallet_error() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let endpoint = crate::test_rpc::ClassicRpc::testnet(&[SOURCE_G]);
+        endpoint.report("Test SDF Future Network ; October 2022");
+        let server = endpoint.serve().await;
+        let name = "claim-staged-endpoint-err";
+        let mut profile = Profile::builder_testnet_named(name, "signer", SOURCE_G, "nonce", name)
+            .rpc_url(server.uri())
+            .build();
+        profile.policy.engine = PolicyEngineKind::Noop;
+        let err = evaluate_staged_claim_policy(
+            None,
+            &NetworkContext::from_profile(&profile),
+            &claim_envelope_b64(),
+            &profile,
+            name,
+        )
+        .await
+        .err()
+        .expect("wrong network must fail checked_client");
+        assert_eq!(err.error.unwrap().code, "network.endpoint_network_mismatch");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn staged_claim_refreshes_loaded_engine_before_gate() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use stellar_agent_core::policy::v1::{ActionKind, ValueClass, ValueEffects, ValueLeg};
+        use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
+        use stellar_agent_network::policy_state::PersistedWindowStore;
+        use wiremock::{Mock, MockServer, matchers::method};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let name = "claim-staged-refresh";
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[0x62; 32]);
+        let owner_pk = owner.verifying_key().to_bytes();
+        let mut profile =
+            Profile::builder_testnet_named(name, "signer", SOURCE_G, "nonce", name).build();
+        profile.policy.engine = PolicyEngineKind::V1;
+        let key = &profile.policy_owner_key_id;
+        keyring_core::Entry::new(&key.service, &key.account)
+            .unwrap()
+            .set_password(
+                &stellar_agent_core::profile::owner_key::encode_owner_public_key(&owner_pk),
+            )
+            .unwrap();
+        let body = format!(
+            "version = 1\nscope = \"profile:{name}\"\n[[rules]]\nmatch = {{ tool = \"*\", chain = \"*\" }}\ncriteria = [{{ kind = \"rate_limit\", window = \"1d\", max_calls = 1 }}]\ndecision = \"allow\"\n"
+        );
+        let digest = stellar_agent_core::policy::v1::signature::digest(
+            &stellar_agent_core::policy::v1::canonical::canonical_bytes(&body).unwrap(),
+        );
+        let sig = stellar_agent_core::policy::v1::signature::sign(&digest, &owner);
+        let policies = stellar_agent_core::profile::schema::default_policy_dir().unwrap();
+        std::fs::create_dir_all(&policies).unwrap();
+        std::fs::write(
+            policies.join(format!("{name}.toml")),
+            format!(
+                "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+                stellar_strkey::ed25519::PublicKey(owner_pk),
+                hex::encode(sig)
+            ),
+        )
+        .unwrap();
+        let pre = crate::commands::policy_engine::build_v1_policy_engine(
+            "claim",
+            &profile.policy.engine,
+            &profile,
+            name,
+        )
+        .unwrap();
+        let mut descriptor = ToolDescriptor::from_registration(&McpToolRegistration {
+            name: "stellar_claim_commit",
+            destructive_hint: true,
+            read_only_hint: false,
+            chain_id_required: true,
+            value_kind: ToolValueKind::MovesValue,
+        });
+        descriptor.chain_id = "stellar:testnet".to_owned();
+        let effects = ValueEffects::single(ValueLeg {
+            kind: ActionKind::Claim,
+            amount: None,
+            asset: None,
+            destination: None,
+        });
+        let entries = pre
+            .record_confirmed(&descriptor, &profile, &ValueClass::Value(effects))
+            .unwrap();
+
+        struct WriteDuringFetch {
+            inner: crate::test_rpc::ClassicRpc,
+            written: std::sync::Arc<AtomicBool>,
+            profile: Profile,
+            name: String,
+            entries: Vec<stellar_agent_core::policy::v1::criteria::state_store::WindowEntry>,
+        }
+        impl wiremock::Respond for WriteDuringFetch {
+            fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                if body["method"].as_str() == Some("getLedgerEntries")
+                    && !self.written.swap(true, Ordering::SeqCst)
+                {
+                    PersistedWindowStore::for_profile(&self.name)
+                        .record_and_persist(&self.profile, &self.entries)
+                        .unwrap();
+                }
+                self.inner.respond(request)
+            }
+        }
+        let written = std::sync::Arc::new(AtomicBool::new(false));
+        let primary = MockServer::start().await;
+        profile.rpc_url = primary.uri();
+        Mock::given(method("POST"))
+            .respond_with(WriteDuringFetch {
+                inner: crate::test_rpc::ClassicRpc::testnet(&[SOURCE_G]),
+                written: std::sync::Arc::clone(&written),
+                profile: profile.clone(),
+                name: name.to_owned(),
+                entries,
+            })
+            .mount(&primary)
+            .await;
+
+        let err = evaluate_staged_claim_policy(
+            None,
+            &NetworkContext::from_profile(&profile),
+            &claim_envelope_b64(),
+            &profile,
+            name,
+        )
+        .await
+        .err()
+        .expect("refreshed engine must see rate-limit entry written during fetch");
+        assert!(written.load(Ordering::SeqCst));
+        assert_eq!(err.error.unwrap().code, "policy.deny.rate_limit_exceeded");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn claim_policy_load_error_renders_code_and_verb() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let primary = mount_claim_rpc(SOURCE_G).await;
+        let name = "claim-load-err";
+        let mut profile = Profile::builder_testnet_named(name, "signer", SOURCE_G, "nonce", name)
+            .rpc_url(primary.uri())
+            .build();
+        profile.policy.engine = PolicyEngineKind::Noop;
+        let entry = &profile.policy_owner_key_id;
+        stellar_agent_test_support::keyring_mock::inject_error(
+            &entry.service,
+            &entry.account,
+            keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))),
+        )
+        .unwrap();
+        let mut args = one_envelope_args(&primary, "100");
+        args.profile = Some(name.into());
+        args.build_only = true;
+        let mut out = Vec::new();
+        let code = run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(()), &mut out).await;
+        assert_eq!(code, 1);
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            value["error"]["code"], "auth.keyring_platform_error",
+            "{value}"
+        );
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("claim") && message.contains("fail closed"),
+            "{message}"
+        );
     }
 }

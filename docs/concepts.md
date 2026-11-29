@@ -306,11 +306,15 @@ A missing or future-dated read refuses with `account.unread`, and a read older t
 refuses with `account.stale`. Any decision may carry the criterion.
 Provisional evaluation skips the floor; the strict evaluation before signing
 runs it. The criterion is enforceable only where a caller supplies an observed
-read with its reservation sum. No caller supplies the read off mainnet, so on
-testnet a strict evaluation of a matched floor refuses with `account.unread`.
-On mainnet, the CLI `pay`, `claim`, `trustline`, and `accounts create` verbs
-and the MCP pay, claim, create-account, and trustline tools supply both.
-Signing resolution reads them again before the mint. On mainnet, both x402
+read with its reservation sum. On testnet and mainnet, CLI `pay`, `claim`,
+`trustline`, and sponsored `accounts create` supply both for a matched floor.
+Testnet `pay` and `claim` include build-only, sign-only, and submit-only
+routes; the staged signing and submission routes use their commit tool's rule.
+The MCP pay, claim, create-account, and trustline preparations and commits
+also supply both. Off mainnet, a commit reads floor facts only for its own
+rule; a floor only on the preparation rule adds no floor read.
+On mainnet, commits consider both rules, and signing resolution reads the
+facts again before the mint. On mainnet, both x402
 tools also read the payer and its reservations, so a breach refuses with
 `account.floor_refused`.
 The SEP-43 transaction tools supply a plain account view for payment legs, and
@@ -327,9 +331,9 @@ first write that sets the marker requires a read closed at least 300 seconds
 later, past any envelope signed earlier. A transaction signed before the marker
 by a host whose clock later moved backward lies outside the coverage guarantee.
 A claimed obligation stored without amounts keeps floor use refused on its
-profile; use a new profile. A floor that passes on a covered store admits the
-action only if the mint, under its lock, finds the floor still met by the
-latest retained reservations. Re-signing and resetting do not reconstruct
+profile; use a new profile. On mainnet, a passing floor also needs the mint's
+locked check against the latest retained reservations.
+Re-signing and resetting do not reconstruct
 missing exposure.
 
 `memo_binding` requires the memo a destination expects, such as an exchange
@@ -348,8 +352,10 @@ A text value holds at most 28 bytes; an id is a decimal without sign or
 leading zero; a hash or return value is 64 lowercase hex digits.
 A payment to a bound destination, or to a muxed address on it, needs a memo
 of that kind and value.
-Without one the call is refused with `policy.deny.memo_binding_mismatch`,
-which names the required kind only. Unbound and contract destinations pass.
+Without one the call is refused with `policy.deny.memo_binding_mismatch`.
+The MCP message names the required kind only. The CLI message names the verb
+and says the operation is denied by operator policy.
+Unbound and contract destinations pass.
 
 CLI and MCP payment preparation evaluate the parsed memo. Signing and commit
 evaluate the memo encoded in the envelope. Caller fields cannot replace that

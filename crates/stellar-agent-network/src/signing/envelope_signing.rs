@@ -85,6 +85,8 @@ pub async fn attach_signature(
     let payload = TxSigningPayload::for_envelope(&envelope, network_passphrase)?;
 
     // Invoke the signer exactly once, then read the key for the hint.
+    #[cfg(feature = "test-hooks")]
+    record_sign_request_for_test();
     let sig_bytes = signer.sign_tx_payload(&payload).await?;
     let public_key = signer.public_key().await?;
     append_signature(envelope, &public_key.0, &sig_bytes)
@@ -175,6 +177,8 @@ pub(crate) async fn authorized_signature(
     let public_key = signer.public_key().await?;
     authorization.check_signer(&public_key.0, SignerRole::AgentSigner)?;
     authorization.claim()?;
+    #[cfg(feature = "test-hooks")]
+    record_sign_request_for_test();
     let sig_bytes = signer.sign_tx_payload(&payload).await?;
     authorization.check_not_expired(crate::mainnet::clock::now_ms()?)?;
     require(
@@ -182,6 +186,38 @@ pub(crate) async fn authorized_signature(
         MainnetPrecondition::SignatureInvalid,
     )?;
     Ok(append_signature(envelope, &public_key.0, &sig_bytes)?)
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static SIGN_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[must_use]
+pub fn sign_requests_on_this_thread() -> usize {
+    SIGN_REQUESTS.with(std::cell::Cell::get)
+}
+
+#[cfg(feature = "test-hooks")]
+#[allow(
+    clippy::expect_used,
+    reason = "an enabled acceptance observer must record every sign request"
+)]
+fn record_sign_request_for_test() {
+    SIGN_REQUESTS.with(|count| count.set(count.get() + 1));
+    if std::env::var_os("STELLAR_AGENT_TEST_COUNT_SIGNS").is_some() {
+        use std::io::Write as _;
+        let home = stellar_agent_core::profile::schema::sandboxed_override("STELLAR_AGENT_HOME")
+            .expect("the sign observer requires an isolated acceptance home");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(home.join("sign-requests"))
+            .expect("acceptance sign counter");
+        writeln!(file, "sign").expect("append acceptance sign count");
+    }
 }
 
 /// Refuses a decoded W address before an intake persists or accesses a key.
@@ -976,6 +1012,27 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn attach_signature_increments_sign_requests_without_writing_file_when_env_unset() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        assert!(std::env::var_os("STELLAR_AGENT_TEST_COUNT_SIGNS").is_none());
+        let before = sign_requests_on_this_thread();
+        let signer = CountingSigner::new([0x41; 32]);
+        let unsigned = unsigned_v1_envelope_b64();
+        attach_signature(&unsigned, &signer, TESTNET)
+            .await
+            .expect("testnet signing must succeed");
+        assert_eq!(sign_requests_on_this_thread(), before + 1);
+        assert!(
+            !storage_sandbox.path().join("sign-requests").exists(),
+            "sign-requests file must not be created when STELLAR_AGENT_TEST_COUNT_SIGNS is unset"
+        );
+    }
+
     // ── The authorized sibling ────────────────────────────────────────────────
 
     #[cfg(feature = "mainnet-write")]
@@ -1727,6 +1784,47 @@ mod tests {
             .expect_err("a bad signature is refused");
             assert_eq!(err.code(), "network.mainnet_authorization_refused");
             assert_eq!(signer.sign_calls(), 2);
+        }
+
+        #[cfg(feature = "test-hooks")]
+        #[tokio::test(flavor = "current_thread")]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn authorized_signature_increments_sign_requests_on_this_thread() {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            assert!(std::env::var_os("STELLAR_AGENT_TEST_COUNT_SIGNS").is_none());
+            let _clock = set_now_ms_for_test(NOW);
+            let case = Case::new();
+            let signer = CountingSigner::new(SIGNER_SEED);
+            let before = sign_requests_on_this_thread();
+
+            let refused = refusal(
+                case.unsigned.envelope_xdr(),
+                &signer,
+                MAINNET,
+                MainnetConsumer::McpPay,
+                &case.authorization(|_, _| {}),
+            )
+            .await;
+            assert_eq!(refused, P::ConsumerMismatch);
+            assert_eq!(sign_requests_on_this_thread(), before);
+
+            attach_signature_authorized(
+                case.unsigned.envelope_xdr(),
+                &signer,
+                MAINNET,
+                MainnetConsumer::CliPay,
+                &case.minted_authorization(),
+            )
+            .await
+            .expect("valid authorization must sign");
+            assert_eq!(sign_requests_on_this_thread(), before + 1);
+            assert!(
+                !storage_sandbox.path().join("sign-requests").exists(),
+                "sign-requests file must not be created when STELLAR_AGENT_TEST_COUNT_SIGNS is unset"
+            );
         }
     }
 }

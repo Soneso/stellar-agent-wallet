@@ -522,8 +522,10 @@ a fresh 30-second pre-send budget. Exhausting it returns
 an earlier signed send-by deadline ends it first with
 `network.mainnet_authorization_refused`. The mainnet authorization resolver's
 separate probe timeout also returns `network.mainnet_authorization_refused`.
-A readiness check or source-account read that exceeds its readiness deadline
-returns `network.endpoint_not_ready`. A prepare refuses an endpoint that is
+Before authorization resolution, a readiness check or source-account read that
+exceeds its readiness deadline returns `network.endpoint_not_ready`.
+The mainnet authorization resolver maps failed floor readiness or account reads
+to `network.mainnet_authorization_refused`. A prepare refuses an endpoint that is
 not healthy or not current with `network.endpoint_not_ready`, and its result
 names the observed ledger as `operational`. Credential refusals use
 `network.rpc_credential_refused`. Authorized mainnet operations require protocol 29 or 30.

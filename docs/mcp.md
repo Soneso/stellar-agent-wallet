@@ -563,7 +563,7 @@ in one call. Under RequireApproval it takes two calls. [x402](#x402) describes
 both.
 
 Paired preparation refuses an undecodable envelope with `simulation.divergence`.
-A denied rule retains `policy.deny.*`; an unknown decision uses
+A denied rule retains `policy.deny.*` or the balance floor's `account.*` code; an unknown decision uses
 `policy.unexpected_decision`. None of these refusals persists an approval.
 On mainnet, each commit evaluates both names before attestation validation. A
 proof supplied there under Allow to a classic commit or an x402 payment tool verifies
@@ -728,15 +728,21 @@ before their probe. The following reads are outside that deadline:
 Each classic commit's entry probe gets its own 30-second budget. The source
 sequence catch-up and other ledger reads do not share that probe's deadline.
 Each mainnet canonical rebuild gets a separate readiness deadline for its
-readiness check and source-account read. A matching mainnet balance-floor rule
-also gets its own deadline for readiness and its operating-account read.
+readiness check and source-account read. On testnet and mainnet, a matched
+balance-floor rule gets its own deadline for readiness and its observed
+operating-account read with retained reservations.
+Off mainnet, pay, claim, trustline, and create-account commits select floors
+from their own rule. A floor only on the preparation rule adds no floor read.
+On mainnet, the commit considers both preparation and commit rules.
 The mainnet authorization resolver's probe gets another 30-second budget.
 Submission then shares a fresh pre-send budget between identity and signer-set
 reads. The profile's `submit_timeout_seconds` bounds only send and confirmation.
 
 A standalone prepare or commit probe timeout returns
-`network.endpoint_identity_unavailable`. A readiness check or source-account
-read that exceeds its readiness deadline returns `network.endpoint_not_ready`.
+`network.endpoint_identity_unavailable`. Before authorization resolution, a readiness
+check or source-account read that exceeds its readiness deadline returns `network.endpoint_not_ready`.
+The mainnet authorization resolver maps failed floor readiness or account reads
+to `network.mainnet_authorization_refused`.
 A mainnet authorization resolver probe timeout returns
 `network.mainnet_authorization_refused`. These checks have no overall timer
 covering every read before signing.
@@ -1702,7 +1708,7 @@ tool returns the plain fields plus `authorization`, `home_domain`, and
 `payto_anchored`. `authorization` contains the Bearer JWT companion.
 
 For the plain tool, authorization refusals use
-`network.mainnet_authorization_refused`. Policy denials keep `policy.deny.*`.
+`network.mainnet_authorization_refused`. Policy denials keep `policy.deny.*` or the balance floor's `account.*` code.
 Other payment errors keep their own codes.
 
 For the authenticated tool, authorization refusals identify the withheld payment

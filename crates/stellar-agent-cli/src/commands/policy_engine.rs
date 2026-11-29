@@ -2,9 +2,10 @@
 //!
 //! # What this module does
 //!
-//! Provides [`build_v1_policy_engine`]: a single fail-closed builder for
-//! `PolicyEngineV1` (or `NoopPolicyEngine`) shared by the `vault`, `trade`,
-//! `trustline`, `pay`, `claim`, and sponsored `accounts create` CLI commands.
+//! Provides [`load_policy_engine`] for `trustline`, `pay`, `claim`, and
+//! sponsored `accounts create`. It retains the concrete V1 engine for floor reads.
+//! [`build_v1_policy_engine`] wraps that loader for callers needing only the
+//! policy trait, including `vault` and `trade`. Both fail closed.
 //! Its V1 branch is [`load_v1_policy_engine`], which `smart-account multicall`
 //! calls directly: the bundle gate is inherent to `PolicyEngineV1`, and
 //! multicall refuses every other engine kind.
@@ -138,6 +139,20 @@ pub(crate) fn build_v1_policy_engine(
     profile: &stellar_agent_core::profile::schema::Profile,
     requested_profile_name: &str,
 ) -> Result<Arc<dyn PolicyEngine>, EngineLoadError> {
+    load_policy_engine(verb, kind, profile, requested_profile_name).map(|loaded| loaded.engine)
+}
+
+pub(crate) struct LoadedPolicyEngine {
+    pub(crate) engine: Arc<dyn PolicyEngine>,
+    pub(crate) v1: Option<Arc<PolicyEngineV1>>,
+}
+
+pub(crate) fn load_policy_engine(
+    verb: &str,
+    kind: &PolicyEngineKind,
+    profile: &stellar_agent_core::profile::schema::Profile,
+    requested_profile_name: &str,
+) -> Result<LoadedPolicyEngine, EngineLoadError> {
     match kind {
         PolicyEngineKind::Noop => build_policy_engine(
             profile,
@@ -147,7 +162,10 @@ pub(crate) fn build_v1_policy_engine(
             [0; 32],
             OwnerKeySource::Keyring,
         )
-        .map(|built| built.engine)
+        .map(|built| LoadedPolicyEngine {
+            engine: built.engine,
+            v1: None,
+        })
         .map_err(|error| EngineLoadError {
             code: match &error {
                 PolicyEngineBuildError::OwnerKeyring(error) => error.code(),
@@ -160,11 +178,14 @@ pub(crate) fn build_v1_policy_engine(
             },
             message: format!("{error}; {verb} refuses (fail closed)"),
         }),
-        PolicyEngineKind::V1 => Ok(load_v1_policy_engine(
-            verb,
-            profile,
-            requested_profile_name,
-        )?),
+        PolicyEngineKind::V1 => {
+            let v1 = load_v1_policy_engine(verb, profile, requested_profile_name)?;
+            let engine: Arc<dyn PolicyEngine> = Arc::clone(&v1) as Arc<dyn PolicyEngine>;
+            Ok(LoadedPolicyEngine {
+                engine,
+                v1: Some(v1),
+            })
+        }
         _ => Err(
             format!("unsupported policy engine kind {kind:?}; {verb} refuses (fail closed)").into(),
         ),
@@ -842,6 +863,83 @@ pub(crate) async fn mainnet_floor_source(
     mainnet_floor_source_requesting(context, client, policy, tool_name, source, &[]).await
 }
 
+pub(crate) struct FloorRequest<'a> {
+    pub(crate) client: &'a stellar_agent_network::StellarRpcClient,
+    pub(crate) profile: &'a Profile,
+    pub(crate) profile_name: &'a str,
+    pub(crate) chain_id: &'a str,
+    pub(crate) tool_name: &'static str,
+    pub(crate) source: &'a str,
+    pub(crate) trustline_assets: &'a [stellar_agent_network::Asset],
+}
+
+async fn read_floor_source(
+    engine: &PolicyEngineV1,
+    request: FloorRequest<'_>,
+) -> Result<Option<FloorSource>, WalletError> {
+    let tool = value_descriptor(
+        request.tool_name,
+        ToolValueKind::MovesValue,
+        request.chain_id,
+    );
+    if !floor_rule_matches(engine, &tool) {
+        return Ok(None);
+    }
+    let store = stellar_agent_network::policy_state::PersistedWindowStore::for_profile(
+        request.profile_name,
+    );
+    FloorSource::read_requesting(
+        request.client,
+        request.source,
+        request.trustline_assets,
+        &store,
+        request.profile,
+        stellar_agent_network::operational::readiness_deadline(),
+    )
+    .await
+    .map(Some)
+    .map_err(WalletError::from)
+}
+
+pub(crate) fn floor_error_envelope(err: &WalletError, verb: &str) -> Envelope<()> {
+    crate::commands::submission_record::policy_denial_envelope(err, verb)
+        .unwrap_or_else(|| Envelope::<()>::err(err))
+}
+
+pub(crate) async fn classic_floor_source(
+    engine: Option<&PolicyEngineV1>,
+    client: &stellar_agent_network::StellarRpcClient,
+    profile: &Profile,
+    profile_name: &str,
+    chain_id: &str,
+    tool_name: &'static str,
+    source: &str,
+) -> Result<Option<FloorSource>, WalletError> {
+    classic_floor_source_requesting(
+        engine,
+        FloorRequest {
+            client,
+            profile,
+            profile_name,
+            chain_id,
+            tool_name,
+            source,
+            trustline_assets: &[],
+        },
+    )
+    .await
+}
+
+pub(crate) async fn classic_floor_source_requesting(
+    engine: Option<&PolicyEngineV1>,
+    request: FloorRequest<'_>,
+) -> Result<Option<FloorSource>, WalletError> {
+    let Some(engine) = engine else {
+        return Ok(None);
+    };
+    read_floor_source(engine, request).await
+}
+
 /// [`mainnet_floor_source`] whose account read also requests the trustlines
 /// of `trustline_assets`.
 ///
@@ -856,28 +954,19 @@ pub(crate) async fn mainnet_floor_source_requesting(
     source: &str,
     trustline_assets: &[stellar_agent_network::Asset],
 ) -> Result<Option<FloorSource>, WalletError> {
-    let tool = value_descriptor(
-        tool_name,
-        ToolValueKind::MovesValue,
-        context.chain().caip2_str(),
-    );
-    if !floor_rule_matches(&policy.engine(), &tool) {
-        return Ok(None);
-    }
-    let store = stellar_agent_network::policy_state::PersistedWindowStore::for_profile(
-        context.profile_name(),
-    );
-    FloorSource::read_requesting(
-        client,
-        source,
-        trustline_assets,
-        &store,
-        context.profile(),
-        stellar_agent_network::operational::readiness_deadline(),
+    read_floor_source(
+        &policy.engine(),
+        FloorRequest {
+            client,
+            profile: context.profile(),
+            profile_name: context.profile_name(),
+            chain_id: context.chain().caip2_str(),
+            tool_name,
+            source,
+            trustline_assets,
+        },
     )
     .await
-    .map(Some)
-    .map_err(WalletError::from)
 }
 
 /// The refusal of a policy evaluation whose instant cannot be read.
@@ -1074,15 +1163,12 @@ pub(crate) fn trustline_policy_args(from: &str, asset: &str) -> serde_json::Valu
 /// Callers render the envelope with their own `print_error` (JSON vs table)
 /// and exit `1`.
 ///
-/// `account_view` / `identity_view` mirror the MCP twin's
-/// `dispatch_gate_with_views` wiring exactly: `pay`, `claim`, and
-/// `accounts create` (sponsored) fetch the source account and supply it as
-/// `account_view` (feeds `minimum_reserve`); `pay` additionally supplies a
-/// destination-derived `identity_view` (feeds `home_domain_resolved`) where
-/// its MCP twin does; `claim` and `accounts create` pass `None` for
-/// `identity_view` exactly as their MCP twins do. `trustline`'s MCP twin
-/// calls the plain `dispatch_gate` (no views at all), so the `trustline` CLI
-/// caller passes `None` for both, matching that twin.
+/// All four verbs supply the operating source as `account_view`, matching
+/// their MCP twins. A matched balance floor supplies an observed read with
+/// retained reservations; otherwise the caller supplies its original account view.
+/// Only `pay` supplies a destination-derived `identity_view` when available.
+/// Claim, sponsored creation, and trustline pass `None` for identity.
+/// Trustline includes the requested trustline in its source read.
 ///
 /// # Errors
 ///
@@ -2209,10 +2295,10 @@ decision = "allow"
     //
     // Pins that each CLI classic verb populates `account_view` / `identity_view`
     // exactly as its MCP twin does: `pay` supplies both (source `account_view`,
-    // destination-derived `identity_view`); `claim` and `accounts create` supply
-    // only `account_view`; `trustline` supplies both (source `account_view`,
-    // asset-issuer-derived `identity_view` — its MCP twin calls
-    // `dispatch_gate_with_views` after fetching both accounts). Exercises the
+    // destination-derived `identity_view`); `claim`, `accounts create`, and
+    // `trustline` supply only the source `account_view`.
+    // Trustline leaves identity absent because the issuer's domain is self-asserted.
+    // Exercises the
     // REAL `MinimumReserveCriterion` / `HomeDomainResolvedCriterion` against a
     // synthesised `AccountView`, not a mock engine — proving the injected view
     // actually feeds the criterion, not just that a non-`None` value was passed.
@@ -4267,6 +4353,116 @@ decision = "allow"
         assert_eq!(
             error.message,
             "the signed policy changed after pay verified the mainnet enablement; run pay again"
+        );
+    }
+
+    fn balance_floor_engine(tool: &str) -> PolicyEngineV1 {
+        use stellar_agent_core::policy::v1::criteria::balance_floor::BalanceFloorCriterion;
+        use stellar_agent_core::policy::v1::{PolicyDocument, PolicyRule, RuleMatch, ScopeId};
+        PolicyEngineV1::new(
+            PolicyDocument {
+                version: 2,
+                scope: ScopeId::AllProfiles,
+                rules: vec![PolicyRule {
+                    r#match: RuleMatch {
+                        tool: tool.to_owned(),
+                        chain: "*".to_owned(),
+                    },
+                    criteria: vec![Box::new(BalanceFloorCriterion::new(1))],
+                    decision: Decision::Allow,
+                    allow_opaque_signing: false,
+                }],
+                signature: None,
+            },
+            "floor-read".to_owned(),
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn read_floor_source_propagates_non_policy_read_error() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let source = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+        let rpc = crate::test_rpc::ClassicRpc::testnet(&[source]);
+        rpc.report_health("unhealthy");
+        let server = rpc.serve().await;
+        let client = stellar_agent_network::StellarRpcClient::new(&server.uri()).unwrap();
+        let profile = make_profile(
+            PolicyEngineKind::V1,
+            &format!("{OWNER_KEY_SERVICE_PREFIX}floor-err"),
+        );
+        let engine = balance_floor_engine("stellar_pay");
+
+        let err = classic_floor_source(
+            Some(&engine),
+            &client,
+            &profile,
+            "floor-err",
+            "stellar:testnet",
+            "stellar_pay",
+            source,
+        )
+        .await
+        .expect_err("unhealthy endpoint must refuse the floor read");
+        assert_eq!(err.code(), "network.endpoint_not_ready");
+        let rendered = floor_error_envelope(&err, "pay").error.unwrap();
+        assert_eq!(rendered.code, "network.endpoint_not_ready");
+        assert!(
+            !rendered.message.contains("denied by operator policy"),
+            "{}",
+            rendered.message
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn read_floor_source_honors_readiness_deadline() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let source = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(200))
+                    .set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"status": "healthy", "latestLedger": 1001, "oldestLedger": 1, "ledgerRetentionWindow": 1000}
+                    })),
+            )
+            .mount(&server)
+            .await;
+        let client = stellar_agent_network::StellarRpcClient::new(&server.uri()).unwrap();
+        let profile = make_profile(
+            PolicyEngineKind::V1,
+            &format!("{OWNER_KEY_SERVICE_PREFIX}floor-deadline"),
+        );
+        let engine = balance_floor_engine("stellar_pay");
+        let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+            std::time::Duration::from_millis(20),
+        );
+
+        let err = classic_floor_source(
+            Some(&engine),
+            &client,
+            &profile,
+            "floor-deadline",
+            "stellar:testnet",
+            "stellar_pay",
+            source,
+        )
+        .await
+        .expect_err("delayed readiness check must exceed the readiness deadline");
+        assert_eq!(err.code(), "network.endpoint_not_ready");
+        assert!(
+            err.to_string().contains("exceeded the readiness deadline"),
+            "{err}"
         );
     }
 }
