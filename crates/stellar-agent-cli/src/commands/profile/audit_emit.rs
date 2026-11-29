@@ -9,11 +9,11 @@
 //! NEVER carries a key value, seed, base64 key material, an RPC credential, or
 //! any derived secret.
 
-use stellar_agent_network::keyring::keyed_audit_access;
+use stellar_agent_network::audit_acquisition::{self, KeyedAcquireError};
 use zeroize::Zeroizing;
 
 use stellar_agent_core::audit_log::{
-    AuditEntry, AuditWriter, AuditWriterRegistry, BindingCheck, KeyPurpose,
+    AuditEntry, AuditWriter, BindingCheck, KeyPurpose, audit_writer_refusal,
 };
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::observability::RedactedStrkey;
@@ -97,37 +97,21 @@ fn with_profile_writer(
     row: &'static str,
     write: impl FnOnce(&mut AuditWriter),
 ) {
-    let access = match keyed_audit_access(profile, profile_name, BindingCheck::Enforce) {
-        Ok(access) => access,
-        Err(e) if crate::commands::value_audit::is_binding_refusal(&e) => {
-            tracing::warn!(
-                profile = %profile_name,
-                code = %e.code(),
-                row,
-                "key write audit: audit binding changed; row NOT emitted"
-            );
-            return;
-        }
-        Err(e) => {
-            tracing::warn!(
-                profile = %profile_name,
-                error = %e,
-                row,
-                "key write audit: could not load audit chain key; row NOT emitted"
-            );
-            return;
-        }
-    };
     let writer_arc =
-        match AuditWriterRegistry::get_or_open_keyed(profile_name, &profile.audit_log_path, access)
-        {
+        match audit_acquisition::acquire_keyed(profile, profile_name, BindingCheck::Enforce) {
             Ok(arc) => arc,
-            Err(e) => {
+            Err(error) => {
+                let code = match error {
+                    KeyedAcquireError::KeyUnavailable(e) | KeyedAcquireError::BindingChanged(e) => {
+                        e.code()
+                    }
+                    KeyedAcquireError::Writer(e) => audit_writer_refusal(profile_name, &e).code(),
+                };
                 tracing::warn!(
                     profile = %profile_name,
-                    error = %e,
+                    code,
                     row,
-                    "key write audit: could not open audit writer; row NOT emitted"
+                    "key write audit: audit writer unavailable; row NOT emitted"
                 );
                 return;
             }
@@ -182,12 +166,13 @@ pub(super) fn emit_keyring_key_written_with_writer(
 /// Loads and decodes the profile's audit-log chain-root HMAC key from the
 /// platform keyring.
 ///
-/// Thin profile adapter over [`stellar_agent_network::keyring::load_hmac_key_32`]
-/// — the single source for chain-root HMAC key loading (same keyring-coordinate
-/// discipline and secret-safe error mapping; the MCP value-audit path adapts the
-/// same function). Shared by the key-write emission path and by
-/// `rotate-audit-key`, which reads the freshly rotated key back to re-sign the
-/// per-file chain-root sidecars.
+/// Thin profile adapter over [`stellar_agent_network::keyring::load_hmac_key_32`],
+/// the single source for chain-root HMAC key loading (using the same
+/// keyring-coordinate discipline and secret-safe error mapping as
+/// [`stellar_agent_network::keyring::keyed_audit_access`]). Its callers are
+/// `profile rotate-audit-key`, which reads the freshly rotated key back to
+/// re-sign the per-file chain-root sidecars, `pool init`, `audit reanchor`,
+/// and `audit acknowledge-outbox-loss`.
 ///
 /// A coordinate in the owner key namespace is refused before the read, and a
 /// key equal to the owner public key of `profile` selected as `profile_name`
@@ -395,5 +380,164 @@ mod tests {
             panic!("the load refuses");
         };
         assert_eq!(err.code(), "validation.key_matches_owner_public_key");
+    }
+
+    #[test]
+    #[serial]
+    fn emit_keyring_key_written_skips_when_key_unminted() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().expect("mock keyring store");
+
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let name = "k34-emit-unminted";
+        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
+        profile.audit_log_path = dir.path().join("unminted-audit.jsonl");
+
+        let written = profile.mcp_nonce_key_alias.clone();
+        let logs = stellar_agent_test_support::log_capture::with_captured_logs(|| {
+            emit_keyring_key_written(
+                &profile,
+                name,
+                "profile_rotate_nonce_key",
+                KeyPurpose::NonceHmac,
+                &written,
+                None,
+                "req-k34-unminted",
+            );
+        });
+        assert!(
+            !profile.audit_log_path.exists(),
+            "unminted key skips emission without creating the log file"
+        );
+        assert_eq!(
+            logs.lines().filter(|line| line.contains("WARN")).count(),
+            1,
+            "must emit exactly one warning: {logs}"
+        );
+        assert!(logs.contains("KeyringKeyWritten"), "{logs}");
+    }
+
+    #[test]
+    #[serial]
+    fn emit_keyring_key_written_skips_when_writer_locked_or_binding_changed() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().expect("mock keyring store");
+
+        // 1. Locked writer hits KeyedAcquireError::Writer and warns once.
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let locked_name = "k34-emit-locked";
+        let mut locked_profile =
+            Profile::builder_testnet_named(locked_name, "s", "a", "n", "a").build();
+        locked_profile.audit_log_path = dir.path().join("locked-audit.jsonl");
+        let coord = locked_profile.audit_log_hash_chain_key_id.clone();
+        stellar_agent_network::keyring::rotate_keyring_secret_32(&coord.service, &coord.account)
+            .expect("seed audit key");
+        let _held = AuditWriter::open(locked_profile.audit_log_path.clone(), None)
+            .expect("hold sidecar lock");
+
+        let written = locked_profile.mcp_nonce_key_alias.clone();
+        let logs = stellar_agent_test_support::log_capture::with_captured_logs(|| {
+            emit_keyring_key_written(
+                &locked_profile,
+                locked_name,
+                "profile_rotate_nonce_key",
+                KeyPurpose::NonceHmac,
+                &written,
+                None,
+                "req-k34-locked",
+            );
+        });
+        assert_eq!(
+            logs.lines().filter(|line| line.contains("WARN")).count(),
+            1,
+            "must emit exactly one warning on locked writer: {logs}"
+        );
+        assert!(logs.contains("audit.chain_key_unavailable"), "{logs}");
+        assert!(logs.contains("KeyringKeyWritten"), "{logs}");
+        drop(_held);
+
+        // 2. Changed audit binding hits KeyedAcquireError::BindingChanged and warns once.
+        let bind_name = "k34-emit-binding";
+        let mut bind_profile =
+            Profile::builder_testnet_named(bind_name, "s", "a", "n", "a").build();
+        let original_path = dir.path().join("original.jsonl");
+        bind_profile.audit_log_path = original_path;
+        let bind_coord = bind_profile.audit_log_hash_chain_key_id.clone();
+        stellar_agent_network::keyring::rotate_keyring_secret_32(
+            &bind_coord.service,
+            &bind_coord.account,
+        )
+        .expect("seed binding audit key");
+        let binding = stellar_agent_core::audit_log::AuditBinding::for_profile(&bind_profile);
+        stellar_agent_network::keyring::KeyringAuditBindingStore::for_profile(bind_name)
+            .store(&binding)
+            .expect("write recorded binding");
+        let moved_path = dir.path().join("moved.jsonl");
+        bind_profile.audit_log_path = moved_path.clone();
+
+        let logs = stellar_agent_test_support::log_capture::with_captured_logs(|| {
+            emit_keyring_key_written(
+                &bind_profile,
+                bind_name,
+                "profile_rotate_nonce_key",
+                KeyPurpose::NonceHmac,
+                &bind_profile.mcp_nonce_key_alias,
+                None,
+                "req-k34-binding",
+            );
+        });
+        assert!(!moved_path.exists(), "changed binding creates no new file");
+        assert_eq!(
+            logs.lines().filter(|line| line.contains("WARN")).count(),
+            1,
+            "must emit exactly one warning on changed binding: {logs}"
+        );
+        assert!(logs.contains("audit.log_binding_changed"), "{logs}");
+        assert!(logs.contains("KeyringKeyWritten"), "{logs}");
+    }
+
+    /// The key-write row acquires under `BindingCheck::Enforce`: on a
+    /// persisted profile with a seeded key, emission records the absent audit
+    /// binding.
+    #[test]
+    #[serial]
+    fn emit_keyring_key_written_records_an_absent_binding() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().expect("mock keyring store");
+
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let name = "k34-emit-records-binding";
+        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
+        profile.audit_log_path = dir.path().join("audit.jsonl");
+        let coord = profile.audit_log_hash_chain_key_id.clone();
+        stellar_agent_network::keyring::rotate_keyring_secret_32(&coord.service, &coord.account)
+            .expect("seed audit key");
+
+        emit_keyring_key_written(
+            &profile,
+            name,
+            "profile_rotate_nonce_key",
+            KeyPurpose::NonceHmac,
+            &profile.mcp_nonce_key_alias,
+            None,
+            "req-k34-records-binding",
+        );
+        assert!(profile.audit_log_path.exists(), "the row is written");
+        assert_eq!(
+            stellar_agent_network::keyring::KeyringAuditBindingStore::for_profile(name)
+                .load_raw()
+                .expect("read binding"),
+            Some(
+                stellar_agent_core::audit_log::AuditBinding::for_profile(&profile)
+                    .to_keyring_value()
+            ),
+            "the key-write row records an absent binding"
+        );
     }
 }

@@ -12,7 +12,7 @@ use hmac::{Hmac, KeyInit as _, Mac as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::{
-    audit_log::{AuditEntry, AuditWriterRegistry, BindingCheck},
+    audit_log::{AuditEntry, BindingCheck},
     error::{ValidationError, WalletError},
     file_lock::HeldFileLock,
     profile::owner_key::{self, OwnerKeyContext},
@@ -1461,15 +1461,7 @@ fn emit_state_audit(
             "MPP authorization state audit is unavailable",
         )
     };
-    let access = stellar_agent_network::keyring::keyed_audit_access(profile, profile_name, binding)
-        .map_err(|_| unavailable())?;
-    let writer =
-        AuditWriterRegistry::get_or_open_keyed(profile_name, &profile.audit_log_path, access)
-            .map_err(|_| unavailable())?;
-    writer
-        .lock()
-        .map_err(|_| unavailable())?
-        .write_entry(entry)
+    stellar_agent_network::audit_acquisition::write_strict(profile, profile_name, binding, entry)
         .map_err(|_| unavailable())
 }
 
