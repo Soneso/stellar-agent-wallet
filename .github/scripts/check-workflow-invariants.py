@@ -425,7 +425,7 @@ PUBLISH_EVIDENCE_API = {
 }
 
 CHECKOUT_ACTION = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
-COSIGN_INSTALLER = "sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532"
+COSIGN_INSTALLER = "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab"
 COSIGN_VERSION = "v3.1.4"
 
 WASM_REBUILD_CONDITION = "needs.check.outputs.rebuild == 'true'"
@@ -807,7 +807,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                     {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
                      'with': {'shared-key': 'test',
                               'save-if': "${{ github.event_name == 'push' && matrix.shard == 1 }}"}},
-                    {'uses': 'taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c',
+                    {'uses': 'taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e',
                      'with': {'tool': 'cargo-nextest@0.9.152'}},
                     {'name': 'Run the shard tests',
                      'run': 'cargo nextest run --workspace --no-default-features --features '
@@ -880,7 +880,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                                 'with': {'shared-key': 'feature-on',
                                          'save-if': "${{ github.event_name == 'push' && matrix.shard == 1 "
                                                     '}}'}},
-                               {'uses': 'taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c',
+                               {'uses': 'taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e',
                                 'with': {'tool': 'cargo-nextest@0.9.152'}},
                                {'name': 'Run the shard tests',
                                 'run': 'cargo nextest run --workspace --features '

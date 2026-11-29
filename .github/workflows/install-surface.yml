@@ -75,7 +75,7 @@ jobs:
         run: |
           python3 .github/scripts/test-check-install-surface.py
           python3 .github/scripts/test-check-docs-style.py
-      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
           tool: shellcheck@0.11.0
       - name: Install actionlint
