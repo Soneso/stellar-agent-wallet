@@ -131,7 +131,7 @@ The Noop engine is the binding gate used when no full engine is configured. Its 
 |---------|------|--------|
 | testnet | any except `smart-account multicall` | Allow |
 | testnet | `smart-account multicall` | refused with `policy.engine_required` |
-| mainnet | read-only | Allow |
+| mainnet | non-destructive (`destructive_hint = false`) | Allow |
 | mainnet | destructive | refused with `policy.engine_required` |
 
 A destructive tool on a mainnet profile cannot pass the Noop engine.
@@ -438,6 +438,8 @@ An untimed one counts until an operator clears its receipt with
 The classic envelopes the wallet builds on testnet carry no time bound, so
 each testnet submission counts until that clear. Classic mainnet envelopes
 carry a deadline of at most 120 seconds, which bounds their horizon.
+The authorization lifetime bounds when the wallet sends.
+The envelope's on-chain deadline bounds when the chain can apply it.
 The count is kept per profile and window, in the profile's window-state store.
 Every `rate_limit` and `bundle_rate_limit` criterion of the profile with the
 same window reads one shared count, whichever rule carries it.
@@ -463,7 +465,7 @@ In a multicall bundle, every call other than a typed transfer from the smart acc
 
 Each Deny carries a structured reason with a stable wire code. At the MCP boundary, account, strkey, and contract-id fields inside a deny reason are redacted to first-five-last-five characters before they cross the wire.
 
-The tool registry is also fail-closed at startup: a duplicate tool registration, or an unrecognized policy-engine kind, is a fatal error rather than a silent fallback. This prevents a registration that mislabels a destructive tool as read-only from shadowing the real one and slipping past the mainnet gate.
+The tool registry is also fail-closed at startup: a duplicate tool registration, or an unrecognized policy-engine kind, is a fatal error rather than a silent fallback. This prevents a registration that mislabels a destructive tool as non-destructive from shadowing the real one and slipping past the mainnet gate.
 
 ## The approval spine
 
@@ -523,6 +525,9 @@ The consent request ID names one ceremony; the approval nonce names the pending 
 The commit witness verifies the receipt again: it recomputes the challenge from the stored record and binding, checks the raw assertion under the credential key of the current signed policy, and requires that policy to be the one the receipt names.
 A version 4 blob never verifies as version 5.
 Signed-origin mainnet consent persists version 5 for an envelope and version 6 for a canonical intent digest, each with a version 2 presence receipt and the listener's verified policy identity.
+User verification is the authenticator's signed statement that its configured verification ceremony succeeded.
+The browser displays the transaction.
+The authenticator need not display it.
 Localhost ceremonies record signature counters without enforcing them.
 Signed-origin login and decisions enforce counters once per assertion; equal nonzero or lower counts refuse, while zero may follow zero.
 Receipt re-verification and commit do not update counters.

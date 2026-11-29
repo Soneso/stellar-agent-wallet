@@ -1,7 +1,4 @@
 {
-  "SECURITY.md": {
-    "em-dash": 7
-  },
   "crates/stellar-agent-headless-keyring/README.md": {
     "british-initialis": 1,
     "em-dash": 2

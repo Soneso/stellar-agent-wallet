@@ -402,9 +402,7 @@ pub(in crate::policy_state) fn select_wire_version(wire: &WireFile, committed: O
 /// round trips it can spend: at most this many reservations, each costing at
 /// most three transaction/account reads, plus one shared retention query and
 /// one ledger observation. Every RPC consumes that pass's `3 * budget + 2`
-/// allowance, including the ledger observation. On a mainnet profile a
-/// reservation can also cost the oracle's transaction read, the pass shares
-/// the oracle's identity read, and the allowance is `4 * budget + 3`.
+/// allowance, including the ledger observation. On mainnet the legacy reconciliation pass sends no chain request and keeps unexpired reservations pending.
 pub const RECONCILE_BUDGET: usize = 5;
 
 /// How long a reservation must stand before a reconciliation pass looks at it.
@@ -1046,8 +1044,8 @@ pub struct ReconcileReport {
     pub endpoint_failure: Option<ReconcileFailure>,
 }
 
-/// An endpoint read a reconciliation pass cannot complete, or the oracle a
-/// mainnet profile does not name.
+/// An unusable transaction, health, account or ledger-time read of the testnet
+/// primary during legacy reconciliation, or a missing-oracle condition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcileFailure {
     /// The endpoint's scheme, host and port; empty for
@@ -1063,11 +1061,9 @@ pub struct ReconcileFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReconcileFailureKind {
-    /// A read of the primary endpoint or the oracle did not complete.
+    /// A transaction, health, account or ledger-time read of the testnet primary was unusable.
     Unreachable,
-    /// A mainnet profile names no oracle, so a `FAILED` or `NOT_FOUND`
-    /// answer of the primary endpoint had no independent witness and settled
-    /// nothing.
+    /// Represents a missing oracle; the legacy mainnet reconciliation pass sends no chain request and does not emit this variant.
     OracleNotConfigured,
 }
 
@@ -1076,8 +1072,7 @@ impl ReconcileFailure {
     ///
     /// An endpoint that cannot be read reports `network.rpc_unreachable`,
     /// the code the status surfaces use for an unanswered transaction read.
-    /// A mainnet profile without an oracle reports
-    /// `network.witness_unavailable`, the code the cross-check uses.
+    /// The `OracleNotConfigured` variant maps to `network.witness_unavailable`, the code the cross-check uses.
     #[must_use]
     pub fn to_network_error(&self) -> stellar_agent_core::error::NetworkError {
         use stellar_agent_core::error::{NetworkError, WitnessUnavailableReason as Reason};
@@ -1116,8 +1111,7 @@ pub const RETENTION_EXPIRED_CODE: &str = "submission.retention_expired";
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportedAnswer {
-    /// The endpoint, or on mainnet the oracle, reports the transaction
-    /// `SUCCESS`.
+    /// The testnet primary reports `SUCCESS`; the legacy mainnet reconciliation pass sends no chain request and produces no success report.
     Success,
     /// The endpoint reports `NOT_FOUND` and the submission ledger is below its
     /// retention floor, so the answer does not establish the transaction's outcome.

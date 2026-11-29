@@ -200,7 +200,7 @@ Toolsets are manifests routed to trusted handlers, not executable sandboxes.
 | Guarantee | Enforcing component | Crate | Page to read |
 | --- | --- | --- | --- |
 | Default-deny signed policy | V1, the signed rule engine, verifies the owner's signature and denies when no rule matches. | `core` | [Policy](concepts.md#the-policy-engine) |
-| Approval matches the envelope | Attestation binds profile, chain, approval nonce, envelope hash, and user identity. | `core`, `mcp` | [Attestation](maintainers/security-internals.md#attestation-primitive) |
+| Approval matches the envelope | Pending-approval attestations bind profile, chain, nonce, subject digest, user identity, approval kind, lifetime, and approver. Mainnet consent also binds the passkey receipt. | `core`, `mcp` | [Attestation](maintainers/security-internals.md#attestation-primitive) |
 | Single-use commit nonce | HMAC verification and the replay window reject reuse; process boot binding rejects tokens after restart. | `nonce`, `mcp` | [Nonces](maintainers/security-internals.md#nonce-scheme) |
 | Audit intent precedes payment send | Submission recorder writes the pending row before transmission for profiles with an audit writer. | `network` | [Audit](concepts.md#what-is-recorded) |
 | Audit rollback detection | Hash chain and keyring tip anchor detect truncation or replacement relative to the retained anchor. | `core` | [Tip anchor](maintainers/security-internals.md#keyring-held-tip-anchor) |

@@ -55,6 +55,7 @@ dbg_macro = "deny"
 ```
 
 The workspace denies `unsafe_code`.
+The core library additionally forbids unsafe code with `#![forbid(unsafe_code)]`.
 Each production exception is a scoped `unsafe_code` allow around an operating system call.
 Tests have additional scoped allowances.
 Errors use typed results; output uses JSON envelopes and redacting logs.

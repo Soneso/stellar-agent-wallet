@@ -410,6 +410,9 @@ Each log file gets a `<file>.root_hmac` sidecar holding an HMAC-SHA256 tag (`sha
 
 ### What `audit verify` checks
 
+Profile verification checks the chain and HMAC sidecars before anchor agreement.
+The missing-anchor check takes precedence after an unkeyed chain walk when prior anchoring evidence requires it.
+
 `verify_log(log_path, hmac_key)` collects the file chain (rotated siblings oldest-first by filename, then the active file) and walks it. Per file it enforces:
 
 1. Each entry's `previous_entry_hash` equals the recomputed hash of the prior entry's canonical body; a mismatch is `ChainBroken`.
@@ -1207,6 +1210,9 @@ Steps 4 and 5 are two reads ahead of the send, so inside the submit layer every 
 
 ### Authorized signing and submission
 
+Binding or rebinding an enrolled mainnet signer requires the owner's seed to sign its identity binding.
+The owner key must differ from the signer key.
+
 The four full-mode classic CLI verbs and four classic MCP commits resolve
 sealed authority before signing. Endpoint identity binds the originating client,
 network, and protocol. Transaction authority binds the envelope and signer.
@@ -1228,6 +1234,7 @@ signature, which the second check discards inside the process before it is
 returned.
 The signature must verify before it is returned. A refusal after the claim keeps
 its spend counted, because a local record cannot withdraw a produced signature.
+After a post-claim signer failure, an identical authorization request waits until the claimed record expires.
 
 The submit entry independently checks its grant, endpoint/client identity,
 transaction binding, and signatures. `SubmissionRecorder::pre_send_authorized`
@@ -1272,11 +1279,15 @@ mainnet binding with `approval.presence_required` before any row or store
 write, and `Mainnet` carries a `VerifiedMainnetPresence`, which only
 `verify_mainnet_presence` produces, with the current verified policy.
 
-A same-user process holding the audit HMAC key can wrap a version 5 or version 6 record
+A same-user process holding the attestation HMAC key can wrap a version 5 or version 6 record
 around a user-verified assertion that its own localhost page obtains. A
 misleading local page remains a risk. The owner seed admits approval
 credentials, so signing the policy on a host where same-user code runs
 exposes that seed.
+
+User verification proves the authenticator's verification ceremony, not that the operator read or understood the transaction.
+A compromised authenticator or browser, or operator error, defeats consent.
+The wallet does not certify authenticator hardware.
 
 The relying party comes from the signed `[mainnet]` section of the verified
 policy, never from a request or a profile setting. A policy without
@@ -1525,7 +1536,8 @@ share a 15-second attempt deadline. Transport read failures retry up to three
 attempts, seven seconds apart. Disagreements, identity or credential refusals,
 invalid answers, and elapsed deadlines never retry.
 The MCP dispatch gate reconciles reservations on a client of its own.
-On the CLI, reconciliation uses the primary client.
+On the CLI, testnet reservation reconciliation uses the primary client.
+The legacy reconciliation pass sends no chain request on mainnet, subject to accounting expiry, and mainnet outcome recovery uses the primary client and the settlement oracle.
 
 On mainnet a settlement step, meaning the reconcile pass, the recovery stage,
 a release, an operator clear or any terminal decision, runs only after
@@ -1631,7 +1643,10 @@ Warnings for unexpected SEP-29 `config.memo_required` values report the value le
 A skipped or not-required outcome makes no oracle comparison of any kind.
 With an oracle configured, a memo-less payment requires a comparison even below
 threshold. Mainnet missing asset thresholds refuse before this memo rule.
-Reservation reconciliation reads the primary alone.
+Testnet reservation reconciliation reads the primary alone.
+The legacy reconciliation pass sends no chain request for a mainnet reservation.
+Mainnet outcome recovery uses checked evidence from the primary RPC and settlement oracle through the committed recovery driver.
+Accounting expiry remains a separate step.
 
 ### Classic fee cap
 
@@ -1790,7 +1805,7 @@ Every signature must pass, and each signature set must have at least one. Hash-x
 
 ## Policy V1 evaluator
 
-`PolicyEngineV1` (`crates/stellar-agent-core/src/policy/v1/mod.rs`) is the signature-verified typed-criteria engine, active when the profile's `[policy]` table sets `engine = "v1"` (the default for a new profile). The alternative, `NoopPolicyEngine` (`policy/mod.rs`), is selected by `engine = "noop"`. It supplies one policy boundary alongside entry, signing, and submit checks. Testnet allows all tools. Mainnet read-only (`destructive_hint = false`) allows. Mainnet destructive returns `Err(PolicyError::NotImplemented)`, surfaced as `policy.engine_required`.
+`PolicyEngineV1` (`crates/stellar-agent-core/src/policy/v1/mod.rs`) is the signature-verified typed-criteria engine, active when the profile's `[policy]` table sets `engine = "v1"` (the default for a new profile). The alternative, `NoopPolicyEngine` (`policy/mod.rs`), is selected by `engine = "noop"`. It supplies one policy boundary alongside entry, signing, and submit checks. Testnet allows all tools. Mainnet tools with `destructive_hint = false` are allowed. Mainnet destructive returns `Err(PolicyError::NotImplemented)`, surfaced as `policy.engine_required`.
 
 An enrolled owner authorizes the engine selection through the signed V2
 policy's optional top-level `engine`. It accepts `v1` or `noop`; omission means

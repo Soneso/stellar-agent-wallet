@@ -23,9 +23,7 @@
 //!   endpoint failure it met.
 //! - The receipt is never evidence: a release code it carries releases
 //!   nothing.
-//! - On a mainnet profile the primary's `FAILED` and `NOT_FOUND` decide
-//!   nothing alone: the oracle's own answers, retention, chain time and
-//!   account sequence are the ones read.
+//! - On mainnet the legacy reconciliation pass sends no chain request and keeps unexpired reservations pending.
 //! - Reconciliation never sends: no pass calls `sendTransaction`.
 
 #![allow(
@@ -265,8 +263,7 @@ fn fixture(name: &str) -> Fixture {
     fixture_for(name, test_profile(name))
 }
 
-/// A fixture over a mainnet profile, whose primary's negative answers need
-/// the oracle.
+/// A fixture over a mainnet profile, whose legacy reconciliation pass sends no chain request and keeps unexpired reservations pending.
 fn mainnet_fixture(name: &str) -> Fixture {
     fixture_for(name, mainnet_profile(name))
 }
@@ -2992,7 +2989,7 @@ async fn a_forged_release_code_does_not_stop_a_success_confirming() {
     );
 }
 
-// ── Mainnet: the oracle witnesses the primary's negative answers ─────────
+// Mainnet: the legacy reconciliation pass sends no chain request and keeps unexpired reservations pending.
 
 /// A `getTransaction` FAILED body carrying `result` as its result.
 fn get_transaction_failed_with(result: stellar_xdr::TransactionResultResult) -> serde_json::Value {

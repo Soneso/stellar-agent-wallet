@@ -58,7 +58,11 @@ approval attestations) see `./approvals-and-audit.md` and `./security.md`.
   continues. A line that is not a JSON-RPC message and holds a `method` the
   server does not know and no `id` is skipped without an answer. There is no
   HTTP or SSE transport.
-- Protocol version `2024-11-05`. Declared capabilities: `tools` and `resources`.
+- Protocol version: the server answers `initialize` with the requested version
+  when it is `2024-11-05`, `2025-03-26`, `2025-06-18`, or `2025-11-25`.
+  For a version it does not know, it answers with `2024-11-05`.
+  The `2026-07-28` revision is not supported. Declared capabilities: `tools`
+  and `resources`.
 - Server identity at `initialize`: name `stellar-agent-mcp`, version matching
   the workspace package version, `0.2.0-alpha.1`.
 - The server refuses to start if the active profile sets `mcp_disabled = true`,
@@ -138,9 +142,10 @@ After the initialize response, send this notification:
 ```
 
 The first request must be `initialize`. A `ping` request before it is answered.
-Any other JSON-RPC message first ends the session before it starts, and the
-server exits 1. That includes a JSON-RPC notification with a method the server
-does not know. A line before it that is not a JSON-RPC message, or one over the
+Any other first JSON-RPC message, including notifications with unknown methods and `2026-07-28`'s `server/discover`, ends the session without a stdout answer.
+The server exits 1.
+Restart the server and open the session with `initialize`.
+A line before it that is not a JSON-RPC message, or one over the
 line limit, gets its `-32700` answer, and the server keeps waiting for
 `initialize`. A line before it that is not a JSON-RPC message and holds a
 `method` the server does not know and no `id` is skipped without an answer.
@@ -407,8 +412,8 @@ Public SEP-43 signing, generic SEP-53 signing, DeFi, and rule writes are
 excluded on mainnet. On mainnet, `stellar_toolset_invoke` admits only its exact
 `stellar_pay` and `stellar_pay_commit` actions; every other toolset action
 refuses. Wallet guards use `network.mainnet_write_forbidden`.
-MPP uses `mpp.network_forbidden`. Noop allows mainnet reads and refuses
-destructive policy decisions with `policy.engine_required`.
+MPP uses `mpp.network_forbidden`. Noop allows non-destructive mainnet tools
+and refuses destructive policy decisions with `policy.engine_required`.
 
 The four classic preparations and commits probe endpoint identity before action
 reads. Commit checks before consuming the envelope nonce. Both use the smaller
@@ -525,7 +530,7 @@ their own `x402.*` code before the `chain_id` check.
 | `stellar_create_account_commit` | Verify the nonce, re-check the envelope, sign, submit. | Signs and submits. Two-phase; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances. | Read-only. |
 | `stellar_friendbot` | Fund a testnet account via Friendbot. | Mutating, testnet-only; gated. |
-| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and record a reported success, by its receipt or, when the receipt is missing, by its reservation. Returns `record` (with `release_code`, `settlement_evidence: "unavailable"` and an optional `settlement_decision_id`) and `reservation`. `record` is display data and authenticates no settlement. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional transaction lookup. For an unmanaged record the call also consults the oracle the enablement binds about the primary's `FAILED` and `NOT_FOUND`, and a negative answer from either retains the reservation. On mainnet it reconciles only with the startup enablement record and a fresh check of it, which refuses with `network.mainnet_write_forbidden`; without a record it answers from the stored state and the primary's lookup. | Reads the chain, writes the wallet's record; moves no value and never sends. The way out of `submission.tx_timeout`. |
+| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and record a reported success, by its receipt or, when the receipt is missing, by its reservation. Returns `record` (with `release_code`, `settlement_evidence: "unavailable"` and an optional `settlement_decision_id`) and `reservation`. `record` is display data and authenticates no settlement. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional transaction lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet it reconciles only with the startup enablement record and a fresh check of it, which refuses with `network.mainnet_write_forbidden`; without a record it answers from the stored state and the primary's lookup. | Reads the chain, writes the wallet's record; moves no value and never sends. The way out of `submission.tx_timeout`. |
 
 `stellar_transaction_status` refuses with `submission.record_unavailable` when the spending-window file cannot be read.
 
@@ -1368,9 +1373,8 @@ possible spending:
   lookup. A checked recovery decision settles it once this host's clock is at
   least six seconds past the envelope's maxTime. The decision needs identical
   answers from the primary endpoint and the oracle, and the profile's audit
-  writer. An unmanaged record keeps its primary lookup; its `FAILED` or
-  `NOT_FOUND` decides nothing alone, and the oracle named by
-  `oracle_provider_url` is asked as well.
+  writer. An unmanaged record queries only the primary; its answer does not
+  settle the reservation.
 - `record.status: "ambiguous"` with `record.release_code:
   "submission.accounting_expired"`: the accounting horizon has passed. The
   horizon is the later of the signed time bound and the first local success

@@ -145,9 +145,9 @@ impl NetworkContext {
     /// routed client, and every other oracle the profile's credential-bound
     /// client. No request is sent.
     ///
-    /// On a mainnet profile the submit path and reconciliation consult this
-    /// oracle about a negative answer of the primary endpoint. The
-    /// reservation stands whatever either endpoint answers negatively.
+    /// On mainnet the submit path consults this oracle about a primary `FAILED` confirmation, while retaining the reservation.
+    /// Outcome recovery checks primary and oracle evidence for authenticated classic attempts through the committed recovery driver.
+    /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
     ///
     /// `Ok(None)` when the profile sets no `oracle_provider_url`.
     ///

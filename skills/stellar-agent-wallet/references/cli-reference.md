@@ -1772,7 +1772,9 @@ either.
 ### Governance loop
 
 1. The agent surface evaluates an action against the policy engine; an action needing consent records a pending approval and returns its nonce instead of executing.
-2. The wallet owner runs `approve --id <NONCE> --profile <name>`, reads the wallet-controlled summary, and consents. The command writes an HMAC attestation (or toolset grant) bound to the profile name, chain id, nonce, envelope digest, and local user.
+2. The wallet owner runs `approve --id <NONCE> --profile <name>`, reads the wallet-controlled summary, and consents. The command records an attestation or a toolset grant.
+   Pending-approval attestations bind profile, chain, nonce, subject digest, local user, approval kind, creation time, expiry, and approver.
+   Mainnet attestations also bind the passkey presence receipt.
 3. The agent surface verifies the attestation and executes; the commit writes its transaction audit events to the hash-chained log.
 4. The operator periodically runs `audit verify <LOG_PATH> --profile <NAME>` to confirm the chain, the chain-root HMAC sidecars, and the tip anchor are intact.
 

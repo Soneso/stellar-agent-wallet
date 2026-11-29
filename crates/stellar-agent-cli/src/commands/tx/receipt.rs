@@ -60,9 +60,7 @@
 //! cannot be read. An oracle client that cannot be built refuses with its own
 //! error. A credential refusal keeps its code, such as
 //! `network.rpc_credential_refused`, and any other construction failure is
-//! `network.witness_unavailable`. Every oracle read
-//! of the command, these and reconciliation's below, ends by one deadline: the
-//! profile's submit timeout, counted from the oracle's identity read.
+//! `network.witness_unavailable`. Every oracle precheck read ends by one deadline: the profile's submit timeout, counted from the oracle's identity read.
 //!
 //! Without `--acknowledge` nothing is reconciled or written: the verb exits 1
 //! with `submission.acknowledgement_required`, and the message names the next
@@ -85,14 +83,9 @@
 //! - **Audit history lookup fails.** Refused with the verifier's code, such as
 //!   `audit.chain_broken` for a broken chain, where the profile has an audit
 //!   writer. The receipt remains clearable for a retry.
-//! - **Endpoint failure.** A reconciliation read of the endpoint or the
-//!   oracle failed, or a read of the oracle was still open at the command's
-//!   oracle deadline, and the reservation stood. Refused with
+//! - **Endpoint failure.** A testnet reconciliation read of the primary failed, and the reservation stood. Refused with
 //!   `network.rpc_unreachable`, the code `tx status` reports when the
-//!   endpoint cannot be asked; nothing more changes. Reconciliation asks the
-//!   oracle the pre-check found serving mainnet and does not read its
-//!   identity again, so the audit writer is held for at most that deadline
-//!   while the oracle is asked.
+//!   endpoint cannot be asked; nothing more changes. The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
 //! - **Untimed hold.** Without `--acknowledge-unbounded`, refused with
 //!   `submission.unbounded_exposure`. With it, the receipt is cleared and the
 //!   hold released whatever the receipt records; the clear row records the
@@ -525,14 +518,10 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         return 1;
     }
 
-    // One deadline ends every oracle read of this command: the pre-check's
-    // here and the reconciliation's below, which runs while the verb holds
-    // the audit writer, so a stalled oracle cannot keep the writer past the
-    // profile's submit timeout.
+    // One deadline bounds the oracle's identity and transaction precheck reads by the profile's submit timeout.
     let oracle_deadline = tokio::time::Instant::now() + profile.submit_timeout();
     // The oracle is refused on the same terms as the endpoint, and only an
-    // oracle that reports mainnet answers at all. The oracle checked here is
-    // the one reconciliation asks.
+    // oracle that reports mainnet answers at all. The legacy mainnet reconciliation pass below sends no chain request.
     let veto = if unbounded_hold {
         OracleVeto::Nothing
     } else if held.is_none() {
@@ -668,9 +657,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         }
     }
 
-    // Reconcile with the pass `tx status` runs, so the decision below rests
-    // on the chain's latest answer, asking the oracle the pre-check checked
-    // and ending each of its reads by the command's oracle deadline.
+    // Reconcile with the legacy pass `tx status` runs, applying accounting expiry before considering any chain request.
+    // On mainnet the pass sends no chain request and keeps unexpired reservations pending.
     let report = match window
         .reconcile_one_within(
             &profile,
@@ -1242,9 +1230,7 @@ fn clear_decision(
             unbounded_exposure: false,
         };
     }
-    // On a mainnet profile without an oracle, reconciliation reports the
-    // missing witness rather than an endpoint it could not read; the
-    // acknowledgement decides there.
+    // A supplied missing-oracle report leaves the acknowledgement to decide; the legacy mainnet pass does not emit this variant.
     let unwitnessed = report
         .endpoint_failure
         .as_ref()
@@ -1352,8 +1338,9 @@ impl OracleVeto {
 }
 
 /// Checks that the oracle serves mainnet and asks it what became of
-/// `tx_hash`, both reads bounded by `deadline`, and returns the checked
-/// oracle for the reconciliation that follows.
+/// `tx_hash`, both reads bounded by `deadline`. Returns the checked oracle
+/// to the caller, which passes it to `reconcile_one_within`; that legacy pass
+/// ignores the oracle and sends no chain request on mainnet.
 ///
 /// # Errors
 ///
@@ -3546,8 +3533,7 @@ mod tests {
             assert_enablement_refused(&fixture, true, "on_disk_oracle_host").await;
         }
 
-        /// With an oracle, a primary `FAILED` refuses the clear at the
-        /// pre-check, as it did: reconciliation settles it on the oracle.
+        /// A primary `FAILED` refuses this bounded hold's clear at the precheck, before any oracle request or reconciliation.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_failure_refuses_the_clear_with_an_oracle() {
@@ -4087,8 +4073,8 @@ mod tests {
             }
         }
 
-        /// Reconciles the seeded submission against the fixture's primary
-        /// endpoint with `receipts`, as the clear does.
+        /// Runs the legacy pass on the seeded submission with `receipts`, as
+        /// the clear does. This mainnet pass sends no chain request.
         async fn reconcile(fixture: &MainnetFixture, receipts: &ReceiptStore) -> ReconcileReport {
             let profile = fixture.profile();
             let client = crate::common::network::profile_network_context(&profile)
