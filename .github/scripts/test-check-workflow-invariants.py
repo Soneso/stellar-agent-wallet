@@ -2602,7 +2602,7 @@ CASES.append(("S27 archive name in another job", "selftest-checks", "check steps
      "      - name: Check the skill archive\n" + SKILL_ARCHIVE_IF, 1)]))
 PASSING.append(("S28 unknown registry group rejected", []))
 
-COSIGN_INSTALLER = "sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532"
+COSIGN_INSTALLER = "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab"
 for job in ("sign", "verify-provenance"):
     text = (ROOT / RELEASE).read_text()
     block = re.search(
@@ -3238,7 +3238,7 @@ EVIDENCE_PROPERTIES = [
     ("cross", '          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]',
      '          cross check\n          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]',
      "release-evidence template:"),
-    ("cosign-pin", "sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532",
+    ("cosign-pin", "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab",
      "sigstore/cosign-installer@" + PLACEHOLDER_REVISION, "release-evidence template:"),
     ("cosign-version", "cosign-release: v3.1.4", "cosign-release: v3.1.3", "release-evidence template:"),
 ]
