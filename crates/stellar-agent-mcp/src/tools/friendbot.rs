@@ -130,18 +130,30 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<StellarFriendbotArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        self.friendbot_with_url_validator(args, validate_friendbot_url)
+        self.friendbot_with(args, stellar_agent_network::fund_with_friendbot)
             .await
     }
 }
 
 impl WalletServer {
-    /// Runs Friendbot with the caller's URL validator; production supplies the allowlist.
-    async fn friendbot_with_url_validator(
+    /// Runs Friendbot with the caller's funding operation; production supplies
+    /// `stellar_agent_network::fund_with_friendbot`.
+    async fn friendbot_with<F>(
         &self,
         args: StellarFriendbotArgs,
-        validate_url: fn(&str) -> Result<(), stellar_agent_network::friendbot::FriendbotUrlError>,
-    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        fund: F,
+    ) -> Result<CallToolResult, rmcp::ErrorData>
+    where
+        F: AsyncFnOnce(
+            &str,
+            &str,
+            &str,
+            &str,
+        ) -> Result<
+            stellar_agent_network::FriendbotResult,
+            stellar_agent_core::error::WalletError,
+        >,
+    {
         // ── dispatch gate ─────────────────────────────────────────────────────
         // Called unconditionally on every tools/call.
         // NoopPolicyEngine rejects mainnet + destructive with NotImplemented.
@@ -174,20 +186,20 @@ impl WalletServer {
             .ok_or_else(|| {
                 rmcp::ErrorData::invalid_params("no default friendbot URL for this chain", None)
             })?;
-        if let Err(err) = validate_url(&friendbot_url) {
+        if let Err(err) = validate_friendbot_url(&friendbot_url) {
             return Err(rmcp::ErrorData::invalid_params(
                 format!("friendbot_url not allowed: {err}"),
                 None,
             ));
         }
 
-        // ── Call the Friendbot network layer ─────────────────────────────────
-        // Pass the profile's network passphrase (not the chain_id string) to
-        // fund_with_friendbot so the mainnet-passphrase gate fires even if
-        // the policy gate were somehow bypassed.
+        // ── Call the Friendbot funding operation ─────────────────────────────
+        // Pass the profile's network passphrase (not the chain_id string) so
+        // the mainnet-passphrase gate fires even if the policy gate were
+        // somehow bypassed.
         let network_passphrase = self.context.network_passphrase();
 
-        match stellar_agent_network::fund_with_friendbot(
+        match fund(
             &friendbot_url,
             &args.account_id,
             network_passphrase,
@@ -240,10 +252,76 @@ mod tests {
     #![allow(clippy::expect_used, reason = "test fixtures and assertions")]
 
     use super::*;
+    use std::sync::Mutex;
     use stellar_agent_core::profile::schema::Profile;
-    use stellar_agent_network::friendbot::validate_friendbot_url_allowing_loopback;
+    use stellar_agent_network::FriendbotResult;
+    use stellar_agent_network::friendbot::fund_with_friendbot_allowing_loopback;
     use wiremock::matchers::{method, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stellar_friendbot_forwards_arguments_and_renders_success_envelope() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let account = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+        let expected_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+            .with_noop_engine()
+            .build();
+        let expected_rpc = profile.rpc_url.clone();
+        let server = WalletServer::new(profile).expect("server");
+        let recorded: Mutex<Vec<(String, String, String, String)>> = Mutex::new(Vec::new());
+        let fixture: FriendbotResult = serde_json::from_value(json!({
+            "tx_hash": expected_hash,
+            "account_id": account,
+            "friendbot_url_used": "https://friendbot.stellar.org",
+            "funding_confirmed_after_ms": 17,
+        }))
+        .expect("FriendbotResult fixture");
+
+        let result = server
+            .friendbot_with(
+                StellarFriendbotArgs {
+                    chain_id: "stellar:testnet".to_owned(),
+                    account_id: account.to_owned(),
+                    friendbot_url: None,
+                },
+                async |url, account_id, passphrase, rpc_url| {
+                    recorded.lock().expect("lock").push((
+                        url.to_owned(),
+                        account_id.to_owned(),
+                        passphrase.to_owned(),
+                        rpc_url.to_owned(),
+                    ));
+                    Ok(fixture)
+                },
+            )
+            .await
+            .expect("tool result");
+
+        assert_ne!(result.is_error, Some(true));
+        let text = &result.content[0].as_text().expect("text envelope").text;
+        let envelope: serde_json::Value = serde_json::from_str(text).expect("JSON envelope");
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["data"]["tx_hash"], expected_hash);
+        assert_eq!(envelope["data"]["account_id"], account);
+        assert_eq!(
+            envelope["data"]["friendbot_url_used"],
+            "https://friendbot.stellar.org"
+        );
+        let calls = recorded.into_inner().expect("lock");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0],
+            (
+                "https://friendbot.stellar.org".to_owned(),
+                account.to_owned(),
+                "Test SDF Network ; September 2015".to_owned(),
+                expected_rpc,
+            )
+        );
+    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -267,14 +345,20 @@ mod tests {
             .with_noop_engine()
             .build();
         let server = WalletServer::new(profile).expect("server");
+        let mock_uri = mock.uri();
         let result = server
-            .friendbot_with_url_validator(
+            .friendbot_with(
                 StellarFriendbotArgs {
                     chain_id: "stellar:testnet".to_owned(),
                     account_id: account.to_owned(),
-                    friendbot_url: Some(mock.uri()),
+                    friendbot_url: None,
                 },
-                validate_friendbot_url_allowing_loopback,
+                async |_url, account_id, passphrase, rpc_url| {
+                    fund_with_friendbot_allowing_loopback(
+                        &mock_uri, account_id, passphrase, rpc_url,
+                    )
+                    .await
+                },
             )
             .await
             .expect("tool result");
@@ -292,6 +376,50 @@ mod tests {
                 .expect("message")
                 .contains(account)
         );
+        mock.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stellar_friendbot_refuses_loopback_url_before_funding_operation() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let account = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+        let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+            .with_noop_engine()
+            .build();
+        let server = WalletServer::new(profile).expect("server");
+        let calls: Mutex<usize> = Mutex::new(0);
+
+        let err = server
+            .friendbot_with(
+                StellarFriendbotArgs {
+                    chain_id: "stellar:testnet".to_owned(),
+                    account_id: account.to_owned(),
+                    friendbot_url: Some(mock.uri()),
+                },
+                async |_, _, _, _| {
+                    *calls.lock().expect("lock") += 1;
+                    Err(stellar_agent_core::error::WalletError::Network(
+                        stellar_agent_core::error::NetworkError::FriendbotMainnetForbidden,
+                    ))
+                },
+            )
+            .await
+            .expect_err("loopback URL must be rejected before calling the funding operation");
+
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(
+            err.message.as_ref(),
+            "friendbot_url not allowed: the friendbot URL must use HTTPS"
+        );
+        assert_eq!(*calls.lock().expect("lock"), 0);
         mock.verify().await;
     }
 }

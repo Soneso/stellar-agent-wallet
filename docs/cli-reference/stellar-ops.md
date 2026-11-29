@@ -180,7 +180,7 @@ Argument groups (enforced by the parser):
 | `--sign-with-ledger` | Sign with a connected Ledger | signer group (sponsored) | `false` |
 | `--account-index <INDEX>` | Ledger BIP-44 account index | optional | `0` |
 | `--fund-with-friendbot` | Fund the account via Friendbot (testnet only) | one of the mode group | `false` |
-| `--friendbot-url <URL>` | Friendbot endpoint URL (Friendbot mode) | optional | `https://friendbot.stellar.org` |
+| `--friendbot-url <URL>` | Friendbot endpoint URL (Friendbot mode); validated against the allow-list (`friendbot.stellar.org`, `friendbot-futurenet.stellar.org`), refusing others with `network.rpc_unreachable` | optional | `https://friendbot.stellar.org` |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
 | `--fee <STROOPS\|auto[:pNN]>` | Sponsored per-op fee | optional | command default (100) |
 | `--business-id <ID>` | Business id naming the operation; echoed on success on mainnet and testnet, including Friendbot mode on testnet | mainnet | none |

@@ -122,7 +122,8 @@ pub use fees::{
 };
 pub use friendbot::{
     ALLOWED_FRIENDBOT_HOSTS, FriendbotResult, FriendbotUrlError, default_friendbot_url,
-    fund_with_friendbot, redact_url_userinfo, validate_friendbot_url,
+    fund_with_friendbot, fund_with_friendbot_unchecked_development, redact_url_userinfo,
+    validate_friendbot_url,
 };
 pub use idempotent_submit::{reconcile_receipt, submit_transaction_idempotent};
 pub use keyring::{

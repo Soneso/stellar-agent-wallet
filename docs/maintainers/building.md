@@ -867,7 +867,12 @@ declared on individual crates (and on `stellar-agent-test-support`), are:
 - `test-hooks`: test-only observation and fault-injection hooks in
   `stellar-agent-network`, `stellar-agent-nonce`, `stellar-agent-pool`, and
   `stellar-agent-smart-account`.
-- `test-loopback`: loopback-listener test surface in `stellar-agent-network`.
+- `test-loopback`: loopback test surface in `stellar-agent-network`
+  (`friendbot::fund_with_friendbot_allowing_loopback`,
+  `validate_rpc_url_allowing_loopback`, and loopback addresses in the
+  counterparty fetch address check) and the
+  `accounts create --fund-with-friendbot` hook in `stellar-agent-cli` (active
+  only with `STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK=1`).
 - `testnet-helpers`: keypair generation, Friendbot HTTP, and live-network client
   helpers in `stellar-agent-test-support`. Pulled in transitively by the
   `testnet-acceptance` feature of the crates that submit on-chain.

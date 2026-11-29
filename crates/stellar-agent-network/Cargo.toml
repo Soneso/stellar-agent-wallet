@@ -19,10 +19,11 @@ live-platform-keyring = ["test-helpers"]
 # of network. Disabled by default.
 mainnet-write = ["stellar-agent-core/mainnet-write"]
 
-# Enables `validate_friendbot_url_allowing_loopback` for cross-crate integration
-# tests that need to point a wiremock server at 127.0.0.1. Never enable this
-# feature in production or release builds — the loopback escape is intentionally
-# absent from the production allow-list.
+# Enables `friendbot::fund_with_friendbot_allowing_loopback`,
+# `validate_rpc_url_allowing_loopback`, and loopback addresses in the
+# counterparty fetch address check, for cross-crate tests that point a
+# wiremock server at loopback. Never enable this feature in production or
+# release builds: loopback hosts stay outside the production allow-list.
 test-loopback = []
 
 # Exposes `keyring::PANIC_AFTER_LOAD` and `keyring::DROP_COUNTER` for integration
@@ -138,7 +139,7 @@ optional = true
 # Path-only self-reference: enables this crate's own test helpers for its
 # integration tests, which build window-store fixtures at explicit paths.
 # Naming no version, it is stripped from the published manifest.
-stellar-agent-network = { path = ".", features = ["test-helpers"] }
+stellar-agent-network = { path = ".", features = ["test-helpers", "test-loopback"] }
 stellar-agent-core = { path = "../stellar-agent-core", features = ["test-helpers"] }
 syn = { workspace = true, features = ["visit"] }
 proc-macro2 = { workspace = true, features = ["span-locations"] }

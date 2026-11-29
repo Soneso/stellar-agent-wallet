@@ -1341,7 +1341,7 @@ case_inbox_web() {
   start_case
   mkdir -p crates/stellar-agent-approval-ui/src/web
   edit crates/stellar-agent-approval-ui/src/web/app_shared.js
-  pin_packages "stellar-agent-approval-ui stellar-agent-approval-remote stellar-agent-cli stellar-agent-mcp stellar-agent-webauthn-bridge" test-helpers \
+  pin_packages "stellar-agent-approval-ui stellar-agent-approval-remote stellar-agent-cli stellar-agent-mcp stellar-agent-webauthn-bridge" test-helpers,test-loopback \
     crates/stellar-agent-approval-ui/src/web/app_shared.js
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on inbox-js mainnet-presence-js
 }
@@ -1350,7 +1350,7 @@ case_enroll_web() {
   start_case
   mkdir -p crates/stellar-agent-approval-ui/src/operator_enroll/web
   edit crates/stellar-agent-approval-ui/src/operator_enroll/web/operator-enroll.js
-  pin_packages "stellar-agent-approval-ui stellar-agent-approval-remote stellar-agent-cli stellar-agent-mcp stellar-agent-webauthn-bridge" test-helpers \
+  pin_packages "stellar-agent-approval-ui stellar-agent-approval-remote stellar-agent-cli stellar-agent-mcp stellar-agent-webauthn-bridge" test-helpers,test-loopback \
     crates/stellar-agent-approval-ui/src/operator_enroll/web/operator-enroll.js
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on inbox-js mainnet-presence-js
 }
@@ -1359,7 +1359,7 @@ case_bridge_web() {
   start_case
   mkdir -p crates/stellar-agent-webauthn-bridge/src/web
   edit crates/stellar-agent-webauthn-bridge/src/web/glue.js
-  pin_packages "stellar-agent-webauthn-bridge stellar-agent-approval-remote stellar-agent-cli stellar-agent-smart-account-acceptance" test-helpers \
+  pin_packages "stellar-agent-webauthn-bridge stellar-agent-approval-remote stellar-agent-cli stellar-agent-smart-account-acceptance" test-helpers,test-loopback \
     crates/stellar-agent-webauthn-bridge/src/web/glue.js
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on inbox-js
 }
@@ -1385,7 +1385,7 @@ PY
   if [ "$CASE_NAME" != remote-non-web ]; then
     inbox=(inbox-js)
   fi
-  pin_packages "stellar-agent-approval-remote stellar-agent-cli" test-helpers "$path"
+  pin_packages "stellar-agent-approval-remote stellar-agent-cli" test-helpers,test-loopback "$path"
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on ${inbox[@]+"${inbox[@]}"}
 }
 
@@ -1523,7 +1523,7 @@ case_feature_discipline_failure() { feature_discipline_run 7; }
 case_one_crate() {
   start_case
   edit crates/stellar-agent-sep7/src/lib.rs
-  pin_packages "stellar-agent-sep7 stellar-agent-mcp stellar-agent-cli" test-helpers crates/stellar-agent-sep7/src/lib.rs
+  pin_packages "stellar-agent-sep7 stellar-agent-mcp stellar-agent-cli" test-helpers,test-loopback crates/stellar-agent-sep7/src/lib.rs
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on
 }
 
@@ -1533,7 +1533,7 @@ case_sep43_through_mcp() {
   start_case
   mkdir -p crates/stellar-agent-sep43/src
   edit crates/stellar-agent-sep43/src/lib.rs
-  pin_packages "stellar-agent-sep43 stellar-agent-mcp stellar-agent-mpp stellar-agent-x402 stellar-agent-cli" test-helpers \
+  pin_packages "stellar-agent-sep43 stellar-agent-mcp stellar-agent-mpp stellar-agent-x402 stellar-agent-cli" test-helpers,test-loopback \
     crates/stellar-agent-sep43/src/lib.rs
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on
 }
@@ -1542,7 +1542,7 @@ case_two_owners() {
   start_case
   edit crates/stellar-agent-sep7/src/lib.rs crates/stellar-agent-sep5/src/lib.rs
   pin_packages "stellar-agent-sep5 stellar-agent-sep7 stellar-agent-cli stellar-agent-mcp stellar-agent-pool" \
-    test-helpers,test-hooks crates/stellar-agent-sep7/src/lib.rs crates/stellar-agent-sep5/src/lib.rs
+    test-helpers,test-hooks,test-loopback crates/stellar-agent-sep7/src/lib.rs crates/stellar-agent-sep5/src/lib.rs
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on
 }
 
@@ -1551,7 +1551,7 @@ case_two_owners() {
 case_target_specific_edge() {
   start_case
   edit crates/stellar-agent-windows-identity/src/lib.rs
-  pin_packages "stellar-agent-windows-identity stellar-agent-cli stellar-agent-core stellar-agent-headless-keyring" test-helpers \
+  pin_packages "stellar-agent-windows-identity stellar-agent-cli stellar-agent-core stellar-agent-headless-keyring" test-helpers,test-loopback \
     crates/stellar-agent-windows-identity/src/lib.rs
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on test-policy-pin-release-cfg
 }
@@ -1579,7 +1579,7 @@ case_optional_dependency_edge() {
   start_case
   mkdir -p crates/stellar-agent-sep48/src
   edit crates/stellar-agent-sep48/src/lib.rs
-  pin_packages "stellar-agent-sep48 stellar-agent-mcp stellar-agent-smart-account-acceptance stellar-agent-cli" test-helpers \
+  pin_packages "stellar-agent-sep48 stellar-agent-mcp stellar-agent-smart-account-acceptance stellar-agent-cli" test-helpers,test-loopback \
     crates/stellar-agent-sep48/src/lib.rs
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on
 }
@@ -1618,7 +1618,7 @@ case_unowned_rust_path() {
 case_wallet_manifest() {
   start_case
   edit crates/stellar-agent-cli/Cargo.toml
-  pin_packages stellar-agent-cli test-helpers crates/stellar-agent-cli/Cargo.toml
+  pin_packages stellar-agent-cli test-helpers,test-loopback crates/stellar-agent-cli/Cargo.toml
   expect_list "${ALWAYS[@]}" self-test:test-check-install-surface.py "${PACKAGE_GATES[@]}"
 }
 
@@ -1635,7 +1635,7 @@ case_untracked_test_file() {
   start_case
   printf '#[test]\nfn new_case() {}\n' >crates/stellar-agent-sep7/tests/new_case.rs
   assert_changed crates/stellar-agent-sep7/tests/new_case.rs
-  pin_packages "stellar-agent-sep7 stellar-agent-mcp stellar-agent-cli" test-helpers crates/stellar-agent-sep7/tests/new_case.rs
+  pin_packages "stellar-agent-sep7 stellar-agent-mcp stellar-agent-cli" test-helpers,test-loopback crates/stellar-agent-sep7/tests/new_case.rs
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on
 }
 
@@ -1645,7 +1645,7 @@ case_fixture_markdown() {
   mkdir -p crates/stellar-agent-sep7/tests/fixtures
   printf '# Fixture\n' >crates/stellar-agent-sep7/tests/fixtures/notes.md
   assert_changed crates/stellar-agent-sep7/tests/fixtures/notes.md
-  pin_packages "stellar-agent-sep7 stellar-agent-mcp stellar-agent-cli" test-helpers \
+  pin_packages "stellar-agent-sep7 stellar-agent-mcp stellar-agent-cli" test-helpers,test-loopback \
     crates/stellar-agent-sep7/tests/fixtures/notes.md
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on
 }
@@ -1656,7 +1656,7 @@ case_crate_sources_select_proof_matrix() {
   edit crates/stellar-agent-sep7/src/lib.rs
   printf '#[test]\nfn renamed_case() {}\n' >crates/stellar-agent-sep7/tests/renamed_case.rs
   assert_changed crates/stellar-agent-sep7/tests/renamed_case.rs
-  pin_packages "stellar-agent-sep7 stellar-agent-mcp stellar-agent-cli" test-helpers crates/stellar-agent-sep7/src/lib.rs \
+  pin_packages "stellar-agent-sep7 stellar-agent-mcp stellar-agent-cli" test-helpers,test-loopback crates/stellar-agent-sep7/src/lib.rs \
     crates/stellar-agent-sep7/tests/renamed_case.rs
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on
 }
@@ -1737,7 +1737,7 @@ case_vendored() {
   edit crates/stellar-agent-smart-account/vendor/cap85-beacon/v0.1.0/REFERENCE.md
   pin_packages "stellar-agent-smart-account stellar-agent-approval-remote stellar-agent-cli \
 stellar-agent-defindex stellar-agent-dex stellar-agent-mcp stellar-agent-smart-account-acceptance \
-stellar-agent-webauthn-bridge" test-helpers,test-hooks \
+stellar-agent-webauthn-bridge" test-helpers,test-hooks,test-loopback \
     crates/stellar-agent-smart-account/vendor/cap85-beacon/v0.1.0/REFERENCE.md
   expect_list "${ALWAYS[@]}" vendored-tree-check "${PACKAGE_GATES[@]}" test-vendored-release-cfg
 }
