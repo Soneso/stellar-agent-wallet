@@ -2232,13 +2232,51 @@ mod tests {
     /// leaves the repair successful and idempotent: no inbox row reappears,
     /// and the receipt keeps holding the spent nonce.
     #[test]
+    #[serial_test::serial]
     fn repair_after_gc_acknowledges_without_recreating_the_entry() {
         use stellar_agent_core::approval::{
-            ConsumedOutcome, PendingApproval, PendingApprovalStore,
+            ApprovalKind, ConsumedOutcome, PendingApproval, PendingApprovalStore,
+            RuleApprovalSpentStore, SpentSet, approval_nonce_spent_marker,
         };
-        use stellar_agent_core::profile::receipt::BeginSubmissionOutcome;
+        use stellar_agent_core::profile::receipt::{
+            AttemptRef, BeginSubmissionOutcome, SequenceReleases,
+        };
+        use stellar_agent_core::profile::schema::KeyringEntryRef;
+        use stellar_agent_headless_keyring::crypto::ProtectionMode;
+        use stellar_agent_headless_keyring::store::HeadlessStore;
+        use zeroize::Zeroizing;
+
+        struct RestoreKeyringStore(Option<std::sync::Arc<keyring_core::CredentialStore>>);
+        impl RestoreKeyringStore {
+            fn new() -> Self {
+                Self(keyring_core::unset_default_store())
+            }
+        }
+        impl Drop for RestoreKeyringStore {
+            fn drop(&mut self) {
+                keyring_core::unset_default_store();
+                if let Some(store) = self.0.take() {
+                    keyring_core::set_default_store(store);
+                }
+            }
+        }
+
+        struct PriorCarriesApproval([u8; 32]);
+        impl SequenceReleases for PriorCarriesApproval {
+            fn sequence_released(&self, _attempt: &AttemptRef) -> bool {
+                false
+            }
+            fn carries_approval(&self, holder: &AttemptRef) -> bool {
+                *holder == AttemptRef::EnvelopeHash(self.0)
+            }
+        }
+
+        // 1. Receipt-store precondition (`store.rs:6703`): a sibling submitted
+        //    receipt for the same nonce already acknowledged consumption, so
+        //    collection succeeds from the receipt store without any callback
+        //    while `"envelope"` still owes acknowledgement.
         let dir = tempfile::tempdir().unwrap();
-        let receipts = ReceiptStore::open_at(dir.path(), "repair").unwrap();
+        let receipts = ReceiptStore::open_at(&dir.path().join("receipts"), "repair").unwrap();
         let approvals = dir.path().join("approvals");
         let entry = PendingApproval::new_payment_pending(
             "b64xdr".to_owned(),
@@ -2257,6 +2295,121 @@ mod tests {
         .unwrap();
         let nonce = entry.approval_nonce.clone();
         let tx_hash = "a".repeat(64);
+        let prior_bytes = [0x11; 32];
+        let prior_envelope = stellar_agent_core::hex::encode(&prior_bytes);
+        assert!(matches!(
+            receipts
+                .begin_submission_with_approval(
+                    &prior_envelope,
+                    &"c".repeat(64),
+                    "source",
+                    0,
+                    0,
+                    99,
+                    Some(&nonce)
+                )
+                .unwrap(),
+            BeginSubmissionOutcome::Recorded
+        ));
+        receipts.mark_submitted(&prior_envelope).unwrap();
+        assert!(matches!(
+            receipts
+                .begin_submission_releasing(
+                    "envelope",
+                    &tx_hash,
+                    "source",
+                    1,
+                    0,
+                    100,
+                    Some(&nonce),
+                    &PriorCarriesApproval(prior_bytes),
+                )
+                .unwrap(),
+            BeginSubmissionOutcome::Recorded
+        ));
+        receipts.mark_submitted("envelope").unwrap();
+        {
+            let mut inbox = PendingApprovalStore::open(approvals.join("repair.toml")).unwrap();
+            let now = entry.created_at_unix_ms;
+            inbox.insert(entry, now).unwrap();
+            assert!(
+                inbox
+                    .consume(&nonce, &tx_hash, ConsumedOutcome::Unknown)
+                    .unwrap()
+            );
+            assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 0);
+            assert!(matches!(
+                inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed { .. }
+            ));
+            receipts.mark_approval_consumed(&prior_envelope).unwrap();
+            assert!(!receipts.get("envelope").unwrap().unwrap().approval_consumed);
+            assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 1);
+        }
+        for attempt in 0..2 {
+            repair_approval_consumption(&receipts, "envelope", &approvals, "repair", None).unwrap();
+            let inbox = PendingApprovalStore::open(approvals.join("repair.toml")).unwrap();
+            assert!(
+                inbox.get(&nonce).is_none(),
+                "attempt {attempt}: no entry reappears"
+            );
+            assert_eq!(inbox.len(), 0, "attempt {attempt}");
+            let receipt = receipts.get("envelope").unwrap().unwrap();
+            assert!(receipt.approval_consumed, "attempt {attempt}");
+            assert_eq!(receipt.approval_nonce.as_deref(), Some(nonce.as_str()));
+        }
+        assert!(receipts.find_by_approval_nonce(&nonce).unwrap().is_some());
+        assert!(matches!(
+            receipts
+                .begin_submission_with_approval(
+                    "again",
+                    &"b".repeat(64),
+                    "source",
+                    2,
+                    0,
+                    100,
+                    Some(&nonce)
+                )
+                .unwrap(),
+            BeginSubmissionOutcome::DuplicateApproval(_)
+        ));
+
+        // 2. Protected spent-record evidence: a lone unacknowledged receipt
+        //    cannot authorize collection on its own, and collection succeeds
+        //    only once the production `KeyringRuleApprovalSpentStore` writer
+        //    persists the profile/chain/nonce marker into the protected
+        //    on-disk keyring store; the collection callback reads that
+        //    persisted store, and repair still acknowledges `"envelope"`
+        //    idempotently.
+        let dir = tempfile::tempdir().unwrap();
+        let _restore_keyring = RestoreKeyringStore::new();
+        let keyring_path = dir.path().join("spent.keyring");
+        keyring_core::set_default_store(std::sync::Arc::new(HeadlessStore::new(
+            keyring_path.clone(),
+            ProtectionMode::EnvKey(std::sync::Arc::new(Zeroizing::new([0x42; 32]))),
+        )));
+        let attestation_key =
+            KeyringEntryRef::new("stellar-agent-attestation-repair-test", "repair");
+        let spent_store = crate::keyring::KeyringRuleApprovalSpentStore::new(&attestation_key);
+        let receipts = ReceiptStore::open_at(&dir.path().join("receipts"), "repair").unwrap();
+        let approvals = dir.path().join("approvals");
+        let entry = PendingApproval::new_payment_pending(
+            "b64xdr".to_owned(),
+            b"repair-envelope",
+            stellar_strkey::ed25519::PublicKey([0x21; 32])
+                .to_string()
+                .to_string(),
+            1_000_000,
+            "XLM".to_owned(),
+            None,
+            100,
+            7,
+            "1000".to_owned(),
+            600_000,
+        )
+        .unwrap();
+        let nonce = entry.approval_nonce.clone();
+        let expiry = entry.expires_at_unix_ms;
         assert!(matches!(
             receipts
                 .begin_submission_with_approval(
@@ -2281,7 +2434,38 @@ mod tests {
                     .consume(&nonce, &tx_hash, ConsumedOutcome::Unknown)
                     .unwrap()
             );
+            let read_persisted_evidence = |entry: &PendingApproval| {
+                let raw = crate::keyring::KeyringRuleApprovalSpentStore::new(&attestation_key)
+                    .load()
+                    .unwrap();
+                let persisted = SpentSet::parse(raw.as_deref()).unwrap();
+                persisted.contains(&approval_nonce_spent_marker(
+                    "repair",
+                    "stellar:testnet",
+                    &entry.approval_nonce,
+                ))
+            };
+            inbox.allow_collection_with(read_persisted_evidence);
+            assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 0);
+            assert!(matches!(
+                inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed { .. }
+            ));
+            let mut spent = SpentSet::parse(spent_store.load().unwrap().as_deref()).unwrap();
+            spent
+                .insert(
+                    approval_nonce_spent_marker("repair", "stellar:testnet", &nonce),
+                    expiry,
+                    now,
+                )
+                .unwrap();
+            spent_store.store(&spent.encode()).unwrap();
+            inbox.allow_collection_with(read_persisted_evidence);
             assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 1);
+            assert!(
+                keyring_path.is_file(),
+                "protected keyring store must persist the spent record on disk"
+            );
         }
         for attempt in 0..2 {
             repair_approval_consumption(&receipts, "envelope", &approvals, "repair", None).unwrap();

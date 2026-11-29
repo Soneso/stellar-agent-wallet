@@ -8741,7 +8741,7 @@ mod tests {
     #[serial(mainnet_clock)]
     #[serial]
     fn inbox_gc_leaves_the_durable_approval_record() {
-        use super::super::approvals::{ApprovalState, tests::Fx};
+        use super::super::approvals::{ApprovalState, ApprovalStatus, tests::Fx};
         use stellar_agent_core::approval::store::{
             ApprovalKind, ConsumedOutcome, PendingApprovalStore,
         };
@@ -8776,6 +8776,17 @@ mod tests {
             inbox.get(&fx.facts.nonce).unwrap().kind,
             ApprovalKind::Consumed { .. }
         ));
+        assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 0);
+        assert!(matches!(
+            inbox.get(&fx.facts.nonce).unwrap().kind,
+            ApprovalKind::Consumed { .. }
+        ));
+        let states = ApprovalStatus::new(&fx.store, fx.fixture.profile())
+            .states_by_nonce()
+            .unwrap();
+        inbox.allow_collection_with(|entry| {
+            states.get(&entry.approval_nonce) == Some(&ApprovalState::Consumed)
+        });
         assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 1);
         drop(inbox);
         assert!(

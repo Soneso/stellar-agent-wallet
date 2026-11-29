@@ -126,8 +126,9 @@ pub use friendbot::{
 };
 pub use idempotent_submit::{reconcile_receipt, submit_transaction_idempotent};
 pub use keyring::{
-    KeyringSignHandle, enrolled_keyring_signer, init_platform_keyring_store, read_rpc_credential,
-    rpc_credential_present, signer_from_keyring, write_rpc_credential,
+    KeyringSignHandle, enrolled_keyring_signer, enrolled_keyring_signer_sync,
+    init_platform_keyring_store, read_rpc_credential, rpc_credential_present, signer_from_keyring,
+    write_rpc_credential,
 };
 pub use retry::RetryPolicy;
 pub use rpc_endpoint::{is_credential_error, profile_rpc_client};

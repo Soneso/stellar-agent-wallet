@@ -1146,7 +1146,7 @@ impl MppArgs {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::commands) mod tests {
     #![allow(
         clippy::expect_used,
         clippy::panic,
@@ -1825,6 +1825,81 @@ mod tests {
             profile,
             signed,
         }
+    }
+
+    /// Seeds a validated authorization state for the GC command's join tests.
+    pub(in crate::commands) async fn gc_authorization_fixture(
+        status: stellar_agent_mpp::AuthorizationStatus,
+        nonce: &str,
+    ) -> impl Sized {
+        use stellar_agent_mpp::{AuthorizationRecord, AuthorizationStatus as S};
+        let name = "gc-mpp";
+        let case = stage_case(name, [0x69; 32], false, |_, _| {}).await;
+        stellar_agent_core::profile::loader::save(name, &case.profile).expect("save GC profile");
+        let now = now_unix();
+        let selected = select_and_validate(&sponsored_challenge(1), now).expect("GC challenge");
+        let rpc = StellarSponsoredRpc::new(&case.profile.rpc_url).expect("GC RPC");
+        let prepared = prepare_sponsored(
+            selected,
+            &case.profile.mcp_signer_default.account,
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+            &rpc,
+        )
+        .await
+        .expect("prepare GC authorization");
+        let record = AuthorizationRecord::new(
+            name,
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+            &prepared,
+            now,
+        )
+        .expect("GC authorization record");
+        let mut wire = serde_json::to_value(record).expect("encode GC authorization");
+        wire["status"] = serde_json::to_value(status).expect("encode GC status");
+        if status != S::Prepared {
+            wire["approval_nonce"] = json!(nonce);
+        }
+        if matches!(
+            status,
+            S::DeliveryPending
+                | S::Authorized
+                | S::AuthorizedWithheld
+                | S::ReceiptObserved
+                | S::Settled
+        ) {
+            wire["credential_digest"] = json!(([3; 32]));
+            wire["policy_accounted"] = json!(true);
+        }
+        if status == S::ReceiptObserved {
+            wire["host_observation"] = json!({
+                "receipt_digest": ([4; 32]), "reference_digest": ([5; 32]), "observed_at": now
+            });
+        }
+        if status == S::Settled {
+            wire["ledger_outcome"] =
+                json!({"outcome": "settled", "ledger": 7, "reconciled_at": now});
+        }
+        let state = MppAuthorizationStore::open_for_prepare(
+            name,
+            &case.profile,
+            stellar_agent_core::audit_log::BindingCheck::Enforce,
+        )
+        .expect("open GC authorization store");
+        state
+            .insert_prepared(
+                serde_json::from_value(wire).expect("decode GC authorization"),
+                now,
+            )
+            .expect("store GC authorization");
+        let states = state
+            .states_by_approval_nonce()
+            .expect("GC evidence states");
+        if status == S::Prepared {
+            assert!(states.is_empty(), "prepared records have no approval nonce");
+        } else {
+            assert_eq!(states.get(nonce), Some(&status));
+        }
+        case
     }
 
     #[tokio::test]

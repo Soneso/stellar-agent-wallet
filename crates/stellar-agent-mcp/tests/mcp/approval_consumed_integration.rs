@@ -101,6 +101,199 @@ impl PolicyEngine for RequireApprovalEngine {
     }
 }
 
+struct FixedDecisionEngine(Decision);
+
+impl PolicyEngine for FixedDecisionEngine {
+    fn record_confirmed_checked(
+        &self,
+        tool: &ToolDescriptor,
+        profile: &Profile,
+        value: &stellar_agent_core::policy::v1::ValueClass,
+    ) -> Result<stellar_agent_core::policy::v1::SizingOutcome, PolicyError> {
+        stellar_agent_core::policy::NoopPolicyEngine.record_confirmed_checked(tool, profile, value)
+    }
+    fn size_unvalued_call(
+        &self,
+        tool: &ToolDescriptor,
+        profile: &Profile,
+        reason: stellar_agent_core::policy::v1::OpaqueReason,
+        now_ms: u64,
+    ) -> Result<stellar_agent_core::policy::v1::SizingOutcome, PolicyError> {
+        stellar_agent_core::policy::NoopPolicyEngine
+            .size_unvalued_call(tool, profile, reason, now_ms)
+    }
+    fn size_no_value(
+        &self,
+        tool: &ToolDescriptor,
+        profile: &Profile,
+        now_ms: u64,
+    ) -> Result<stellar_agent_core::policy::v1::CheckedSizing, PolicyError> {
+        stellar_agent_core::policy::NoopPolicyEngine.size_no_value(tool, profile, now_ms)
+    }
+
+    fn evaluate(
+        &self,
+        _tool: &ToolDescriptor,
+        _args: &serde_json::Value,
+        _profile: &Profile,
+        _account_view: Option<&dyn AccountReservesView>,
+        _identity_view: Option<&dyn AccountIdentityView>,
+        _counterparty_cache: Option<&dyn CounterpartyCacheView>,
+        _sep10_sessions: Option<&dyn Sep10SessionView>,
+        _sep45_sessions: Option<&dyn Sep45SessionView>,
+        _now_ms: u64,
+    ) -> Result<Decision, PolicyError> {
+        Ok(self.0.clone())
+    }
+}
+
+async fn spent_pay_order_case(decision: Decision, invalid: bool) {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().unwrap();
+    let seed = [0x72; 32];
+    let source = gstrkey_for_seed(seed);
+    keyring_core::Entry::new("order-signer", &source)
+        .unwrap()
+        .set_password(&sstrkey_for_seed(seed))
+        .unwrap();
+    crate::common::store_signer_identity("order-signer", &source, seed);
+    keyring_core::Entry::new("order-nonce", "nonce")
+        .unwrap()
+        .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xC2; 32]))
+        .unwrap();
+    let rpc = if invalid {
+        None
+    } else {
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(TimeoutRpcResponder {
+                account_key_xdr: account_ledger_key_xdr(&source),
+                account_xdr: account_entry_xdr_with_seq(
+                    &source,
+                    100_000_000_000_000,
+                    0,
+                    SOURCE_SEQ,
+                ),
+                refuse_send: true,
+            })
+            .mount(&rpc)
+            .await;
+        Some(rpc)
+    };
+    let mut profile = Profile::builder_testnet("order-signer", &source, "order-nonce", "nonce")
+        .with_noop_engine()
+        .build();
+    profile.rpc_url = rpc
+        .as_ref()
+        .map_or_else(|| "http://127.0.0.1:1".to_owned(), MockServer::uri);
+    crate::common::install_test_audit_key(&mut profile);
+    let envelope = commit_envelope(&source, &profile.network_passphrase);
+    let expiry = u64::MAX;
+    let nonce = NonceMint::from_profile(&profile, "order")
+        .unwrap()
+        .mint(
+            &PayCommitCatalogue,
+            envelope.as_bytes(),
+            expiry - 60_000,
+            expiry,
+            "stellar_pay_commit",
+            "stellar:testnet",
+        )
+        .unwrap()
+        .to_base64();
+    let mut server = WalletServer::new(profile).unwrap();
+    server.set_policy_engine_for_test(Arc::new(FixedDecisionEngine(decision.clone())));
+    let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open(
+        &server.profile_name_for_approval(),
+    )
+    .unwrap();
+    let approval = "AAAAAAAAAAAAAAAAAAAAAA";
+    receipts
+        .begin_submission_with_approval(
+            "held",
+            &"ab".repeat(32),
+            &source,
+            1,
+            0,
+            100,
+            Some(approval),
+        )
+        .unwrap();
+    receipts.mark_submitted("held").unwrap();
+    receipts.mark_approval_consumed("held").unwrap();
+    let before = serde_json::to_value(receipts.all().unwrap()).unwrap();
+    let proof = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0; 32]);
+    let mut args = commit_args(&source, &envelope, nonce, expiry, approval, &proof);
+    if invalid {
+        args.destination = "invalid-address".to_owned();
+    }
+    let result = server.call_stellar_pay_commit(args).await;
+    let requests = match &rpc {
+        Some(rpc) => rpc.received_requests().await.unwrap(),
+        None => vec![],
+    };
+    let sends = requests
+        .iter()
+        .filter(|request| {
+            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["method"]
+                == "sendTransaction"
+        })
+        .count();
+    if invalid {
+        assert_eq!(
+            result.unwrap_err().code,
+            rmcp::model::ErrorCode::INVALID_PARAMS
+        );
+        assert_eq!(sends, 0);
+        assert_eq!(
+            serde_json::to_value(receipts.all().unwrap()).unwrap(),
+            before
+        );
+    } else if let Decision::Deny(reason) = decision {
+        assert_eq!(
+            crate::common::assert_business_envelope(&result.unwrap()).0,
+            reason.wire_code()
+        );
+        assert_eq!(sends, 0);
+        assert_eq!(
+            serde_json::to_value(receipts.all().unwrap()).unwrap(),
+            before
+        );
+    } else {
+        let result = result.unwrap();
+        assert_ne!(
+            crate::common::assert_business_envelope(&result).0,
+            "policy.approval_consumed"
+        );
+        assert_eq!(
+            sends, 1,
+            "Allow ignores a stray spent proof and reaches submission"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn spent_pay_proof_preserves_invalid_params() {
+    spent_pay_order_case(Decision::Allow, true).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn spent_pay_proof_preserves_policy_deny() {
+    spent_pay_order_case(
+        Decision::Deny(stellar_agent_core::policy::DenyReason::NoMatchingRule),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn spent_pay_proof_is_ignored_under_allow() {
+    spent_pay_order_case(Decision::Allow, false).await;
+}
+
 /// Answers a submit as accepted and never confirms it, or refuses it outright.
 struct TimeoutRpcResponder {
     account_key_xdr: String,
@@ -348,6 +541,7 @@ async fn exercise_approval_consumption(fail_once: bool) {
     }
 
     let lock_path = store_path.clone();
+    let before_consumption = std::fs::read(&store_path).unwrap();
     let hold = Arc::clone(&held_store);
     let responder = TimeoutRpcResponder {
         account_key_xdr: account_ledger_key_xdr(&source_g),
@@ -490,7 +684,7 @@ async fn exercise_approval_consumption(fail_once: bool) {
 
     // The approval is spent, not removed: the tombstone keeps the attestation
     // and names the transaction to reconcile.
-    let store = PendingApprovalStore::open(store_path).expect("approval store");
+    let mut store = PendingApprovalStore::open(store_path.clone()).expect("approval store");
     let tombstone = store
         .get(&approval_nonce)
         .expect("the approval entry must still be in the store");
@@ -515,7 +709,67 @@ async fn exercise_approval_consumption(fail_once: bool) {
         Some(attestation_b64.as_str()),
         "the attestation the submission was made under is retained, unchanged"
     );
+    store.allow_collection_with(|entry| {
+        receipts
+            .find_by_approval_nonce(&entry.approval_nonce)
+            .unwrap()
+            .is_some_and(|receipt| receipt.submitted && receipt.approval_consumed)
+    });
+    assert_eq!(store.gc_expired_and_consumed(now_unix_ms).unwrap(), 1);
     drop(store);
+    let receipts_before = serde_json::to_value(receipts.all().unwrap()).unwrap();
+    let sends = |requests: Vec<wiremock::Request>| {
+        requests
+            .iter()
+            .filter(|request| {
+                serde_json::from_slice::<serde_json::Value>(&request.body)
+                    .is_ok_and(|rpc| rpc["method"] == "sendTransaction")
+            })
+            .count()
+    };
+    let sends_before = sends(mock_server.received_requests().await.unwrap());
+    for state in ["collected", "deleted", "restored"] {
+        if state == "deleted" {
+            std::fs::remove_file(&store_path).unwrap();
+        } else if state == "restored" {
+            std::fs::write(&store_path, &before_consumption).unwrap();
+        }
+        let nonce = nonce_mint
+            .mint(
+                &PayCommitCatalogue,
+                envelope_xdr.as_bytes(),
+                now_ms + 2,
+                expiry,
+                "stellar_pay_commit",
+                "stellar:testnet",
+            )
+            .unwrap()
+            .to_base64();
+        let result = server
+            .call_stellar_pay_commit(commit_args(
+                &source_g,
+                &envelope_xdr,
+                nonce,
+                expiry,
+                &approval_nonce,
+                &attestation_b64,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::common::assert_business_envelope(&result).0,
+            "policy.approval_consumed"
+        );
+        assert_eq!(
+            serde_json::to_value(receipts.all().unwrap()).unwrap(),
+            receipts_before
+        );
+        assert_eq!(
+            sends(mock_server.received_requests().await.unwrap()),
+            sends_before,
+            "a spent proof submits no new transaction"
+        );
+    }
 }
 
 /// A commit the network refuses outright consumes its approval with an

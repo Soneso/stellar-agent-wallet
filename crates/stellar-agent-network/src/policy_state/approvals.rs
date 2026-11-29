@@ -1600,6 +1600,26 @@ impl<'a> ApprovalStatus<'a> {
             .map(|r| r.view(now)))
     }
 
+    /// Reads approval states by nonce from one authenticated snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns integrity, keyring and I/O errors from inspection.
+    pub fn states_by_nonce(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, ApprovalState>, WindowStoreError> {
+        Ok(self
+            .store
+            .read_for_inspection(self.profile)?
+            .map(|wire| {
+                records(&wire)
+                    .iter()
+                    .map(|record| (record.nonce.clone(), record.state))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     /// Looks up a record identity.
     ///
     /// # Errors
@@ -3578,6 +3598,47 @@ pub(in crate::policy_state) mod tests {
                     .is_err(),
                 "ended authority cannot mint"
             );
+        }
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn collection_snapshot_preserves_each_approval_state() {
+        for expected in [
+            ApprovalState::Pending,
+            ApprovalState::Consumed,
+            ApprovalState::Revoked,
+        ] {
+            let mut fx = Fx::new(300_000);
+            assert!(
+                ApprovalStatus::new(&fx.store, fx.fixture.profile())
+                    .states_by_nonce()
+                    .unwrap()
+                    .is_empty()
+            );
+            fx.open();
+            fx.consent();
+            match expected {
+                ApprovalState::Consumed => {
+                    fx.store
+                        .mint_authorization(fx.fixture.profile(), &fx.mint_request())
+                        .unwrap();
+                }
+                ApprovalState::Revoked => {
+                    let id = fx.id();
+                    fx.recorder().revoke(id).unwrap();
+                }
+                ApprovalState::Pending => {}
+            }
+            let bytes = fx.bytes();
+            assert_eq!(
+                ApprovalStatus::new(&fx.store, fx.fixture.profile())
+                    .states_by_nonce()
+                    .unwrap(),
+                std::collections::BTreeMap::from([(fx.facts.nonce.clone(), expected)])
+            );
+            assert_eq!(fx.bytes(), bytes, "inspection writes nothing");
         }
     }
 

@@ -360,7 +360,7 @@ impl CheckedSigningRules {
 
 /// The distinct rule ids of `rules`, in ascending order: the form the
 /// pinned-hash drift check runs over and a [`CheckedSigningRules`] binds.
-fn distinct_rule_ids(rules: &[ContextRuleId]) -> Vec<u32> {
+pub(crate) fn distinct_rule_ids(rules: &[ContextRuleId]) -> Vec<u32> {
     let mut ids: Vec<u32> = rules.iter().map(ContextRuleId::as_u32).collect();
     ids.sort_unstable();
     ids.dedup();

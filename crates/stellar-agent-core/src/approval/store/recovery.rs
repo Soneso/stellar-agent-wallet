@@ -236,12 +236,15 @@ impl PendingApprovalStore {
             .len()
     }
 
-    /// Counts the nonces that a write at `now` keeps after pruning expired
-    /// payloads and bindings past their retention.
-    fn retained_count_at(&self, now: u64) -> usize {
+    /// Counts nonces after eligible expiry pruning and binding retention.
+    fn retained_count_at(&self, now: u64, evidence: &std::collections::BTreeSet<String>) -> usize {
         self.entries
             .iter()
-            .filter(|e| !e.is_expired(now))
+            .filter(|e| {
+                !e.is_expired(now)
+                    || (matches!(e.kind, super::ApprovalKind::Consumed { .. })
+                        && !evidence.contains(&e.approval_nonce))
+            })
             .map(|e| &e.approval_nonce)
             .chain(
                 self.payment_recovery
@@ -322,7 +325,7 @@ impl PendingApprovalStore {
         };
         let key = RecoveryKey::new(&context, envelope);
         // A binding whose retention has ended is absent; the insertion below
-        // prunes it and its expired payload in the same write.
+        // prunes it and its expired unconsumed payload.
         if let Some(index) = self
             .payment_recovery
             .iter()
@@ -451,13 +454,14 @@ impl PendingApprovalStore {
         binding.check_link(std::slice::from_ref(&entry))?;
         // A refusal leaves memory and disk unchanged, so a binding past its
         // retention stays until a write that also stores the fresh consent.
-        if self.retained_count_at(now) >= super::MAX_PENDING_APPROVALS {
+        let evidence = self.collection_evidence();
+        if self.retained_count_at(now, &evidence) >= super::MAX_PENDING_APPROVALS {
             return Err(ApprovalError::pending_store_full(
                 super::MAX_PENDING_APPROVALS,
             ));
         }
         self.prune_recovery(now);
-        self.entries.retain(|e| !e.is_expired(now));
+        self.prune_payloads_with_evidence(now, false, &evidence);
         if self.get(&entry.approval_nonce).is_some() || self.binds_nonce(&entry.approval_nonce) {
             return Err(ApprovalError::duplicate_nonce(&entry.approval_nonce));
         }

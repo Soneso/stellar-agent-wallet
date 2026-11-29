@@ -16,8 +16,9 @@
 //! `PendingApprovalStore::verify_rule_proposal_gate` — the shared pay/claim
 //! `verify_attestation_gate` is NOT used here and its `other =>` fallback
 //! continues to reject this kind), re-derives the digest from the SAME
-//! stored snapshot to confirm no drift, and calls the unchanged
-//! `ContextRuleManager::install_rule`.
+//! stored snapshot to confirm no drift, runs the shared pre-spend local checks
+//! (`ContextRuleManager::check_install_rule_local`), spends the approval, and
+//! calls `ContextRuleManager::install_rule`.
 //!
 //! # Why no envelope_xdr / nonce_mint
 //!
@@ -74,7 +75,7 @@ use stellar_agent_core::approval::{
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::audit_log::{ExecutableRefPin, WasmHashPin};
 use stellar_agent_core::timefmt::now_unix_ms;
-use stellar_agent_network::keyring::enrolled_keyring_signer;
+use stellar_agent_network::keyring::enrolled_keyring_signer_sync as enrolled_keyring_signer;
 use stellar_agent_smart_account::error::SaError;
 use stellar_agent_smart_account::managers::credentials::CredentialsManager;
 use stellar_agent_smart_account::managers::rules::{
@@ -1126,8 +1127,11 @@ impl WalletServer {
     ///    a mismatch against the entry's own recorded digest is
     ///    `simulation.divergence` (store self-consistency, independent of
     ///    the operator-consent question).
-    /// 4. `install_rule` (unchanged) then runs its own full
-    ///    divergence/pin/auth machinery and submits.
+    /// 4. Pre-spend local checks run synchronously from the profile, rule
+    ///    definition, and stored baselines (taking no rule lock); after the
+    ///    approval is spent, `install_rule` acquires rule locks, runs
+    ///    deadline-bounded baseline reads, pinning, divergence, signing, and
+    ///    submission.
     ///
     /// # Tool annotations
     ///
@@ -1144,9 +1148,14 @@ impl WalletServer {
         description = "Verify the operator's attestation and install the proposed context rule (commit \
                        step). Testnet-only; refuses chain_id=stellar:mainnet. Always requires operator \
                        attestation, regardless of the policy verdict. Requires approval_nonce from \
-                       stellar_rule_create and approval_attestation. The commit spends the approval \
-                       before the install starts, so a retry with the same approval returns \
-                       policy.approval_consumed for every install outcome. An unusable spent record \
+                       stellar_rule_create and approval_attestation. The commit runs the local \
+                       pre-install checks decidable from the profile, rule definition, and stored \
+                       baselines before spending (leaving the approval unspent on refusal), then \
+                       spends the approval before rule locks, deadline-bounded baseline reads, \
+                       signing, and RPC calls start, so any outcome after the spend (including a \
+                       rule_lock timeout, baseline_read deadline, signer failure, or RPC failure) \
+                       leaves the approval spent and a retry with the same approval returns \
+                       policy.approval_consumed. An unusable spent record \
                        refuses with approval.spent_record_unavailable and installs nothing. Install \
                        and simulation refuse an invalid simple-threshold parameter with \
                        sa.simple_threshold_install_refused. A \
@@ -1216,11 +1225,7 @@ impl WalletServer {
         forced_dispatch_outcome: Option<DispatchOutcome>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         use crate::tools::common::approval_required_indistinguishable;
-        use stellar_agent_core::approval::{
-            RuleApprovalSpentStore, SpentSet, SpentSetError, rule_approval_spent_marker,
-        };
-        use stellar_agent_core::policy::state_lock::{StateLockError, WindowStoreLock};
-        use stellar_agent_core::profile::schema::rule_approval_spent_entry_ref;
+        use stellar_agent_core::approval::rule_approval_spent_marker;
 
         // Structural mainnet refusal, keyed on the server's profile context:
         // before the argument check below, the policy gate, any key access,
@@ -1290,6 +1295,13 @@ impl WalletServer {
             },
         };
 
+        let mut spent = match self.lock_approval_spent(&args.approval_nonce) {
+            Ok(spent) => spent,
+            Err(err) => {
+                return Ok(err.into_result(crate::tools::common::rule_proposal_consumed_error));
+            }
+        };
+
         // ── Load the pending entry (the SOLE source of the definition) ───────
         let approvals_dir = match self.resolve_approval_dir() {
             Ok(dir) => dir,
@@ -1329,7 +1341,7 @@ impl WalletServer {
 
         let now_ms = now_unix_ms()
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
-        if entry.is_expired(now_ms) {
+        if entry.is_expired(now_ms) || spent.check_expiry(entry.expires_at_unix_ms).is_err() {
             tracing::debug!(
                 tool = "stellar_rule_create_commit",
                 "approval entry expired"
@@ -1505,16 +1517,22 @@ impl WalletServer {
             ));
         }
 
-        // ── Load signer + build the write-capable manager ─────────────────────
+        // ── Load signer + build manager + run pre-spend local install checks ──
+        // Run synchronously before spending so a refusal of the enrolled
+        // signer load, the manager build, or the local install checks
+        // (mainnet-endpoint refusal, definition checks, witness configuration,
+        // smart-account validation, and non-zero auth-rule baseline reads)
+        // leaves the pending approval unspent and the spent record unchanged,
+        // without taking any rule lock or crossing an `.await`. Rule locks, baseline reads under their
+        // deadline, signing, and every RPC call run after the spend inside
+        // `install_rule`, and a refusal there leaves the approval spent.
         let source_g = self.profile.mcp_signer_default.account.clone();
         let handle = match enrolled_keyring_signer(
             &self.profile_name_for_approval(),
             &self.profile,
             &source_g,
             self.established_owner().as_ref(),
-        )
-        .await
-        {
+        ) {
             Ok(h) => h,
             Err(err) => {
                 let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
@@ -1537,94 +1555,34 @@ impl WalletServer {
             }
         };
 
+        let request_id = uuid::Uuid::new_v4().to_string();
+        if let Err(err) = manager.check_install_rule_local(
+            &smart_account,
+            &rule_definition,
+            &auth_rule_ids,
+            &request_id,
+        ) {
+            return Ok(sa_error_result(&err));
+        }
+
         // ── Spend the approval before the install can send ───────────────────
-        // The store lock serializes this read, modify and write across commits
-        // of this profile, and the spent-record lock, named by the keyring
-        // entry, extends that to every profile sharing the coordinate, so no
-        // concurrent commit passes the check before the marker is stored. The
-        // locks are always taken in this order.
+        // The spent-record lock precedes the pending-store lock and spans the
+        // load and store, including profiles sharing the keyring coordinate.
         // A marker-write error leaves the pending entry unconsumed but can
         // leave the marker stored. A stored marker keeps the approval spent.
         // It outlives a failed tombstone write and a restored pending file,
-        // and every install outcome leaves the approval spent, so a new
-        // install needs a new proposal.
-        let keyring_spent = stellar_agent_network::keyring::KeyringRuleApprovalSpentStore::new(
-            &self.profile.attestation_key_id,
-        );
-        let spent_store: &dyn RuleApprovalSpentStore = &keyring_spent;
-        #[cfg(any(test, feature = "test-helpers"))]
-        let spent_store = self
-            .rule_approval_spent_store_override
-            .as_deref()
-            .unwrap_or(spent_store);
-        let unavailable = |reason| {
-            let err = stellar_agent_core::error::ApprovalFailure::SpentRecordUnavailable { reason };
-            crate::tools::common::business_error_result(err.code(), err.to_string())
-        };
-        let backend_refused = |reason, error: SpentSetError| {
-            if let SpentSetError::Unavailable { code } = error {
-                tracing::debug!(
-                    tool = "stellar_rule_create_commit",
-                    code,
-                    "spent record backend refused"
-                );
-            }
-            unavailable(reason)
-        };
-        let window_path = self.resolve_policy_window_state_path();
-        let spent_lock = window_path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .map_err(|e| StateLockError::Io { kind: e.kind() })
-            .and_then(|()| {
-                WindowStoreLock::acquire_for_with_retry(
-                    &window_path,
-                    &rule_approval_spent_entry_ref(&self.profile.attestation_key_id),
-                )
-            });
-        let spent_lock = match spent_lock {
-            Ok(lock) => lock,
-            Err(error) => {
-                tracing::debug!(
-                    tool = "stellar_rule_create_commit",
-                    %error,
-                    "spent record lock refused"
-                );
-                return Ok(unavailable("it is busy"));
-            }
-        };
+        // and every post-spend install outcome (rule locks, deadline-bounded
+        // baseline reads, signing, and RPC calls) leaves the approval spent,
+        // so a new install needs a new proposal.
         let marker = rule_approval_spent_marker(
             &self.profile_name_for_approval(),
-            &entry_chain_id,
+            self.context.chain_id.caip2_str(),
             &args.approval_nonce,
             &recomputed_digest,
         );
-        let value = match spent_store.load() {
-            Ok(value) => value,
-            Err(error) => return Ok(backend_refused("it cannot be read", error)),
-        };
-        let mut spent = match SpentSet::parse(value.as_deref()) {
-            Ok(spent) => spent,
-            Err(_) => return Ok(unavailable("it does not parse")),
-        };
-        if spent.contains(&marker) {
-            return Ok(crate::tools::common::rule_proposal_consumed_error());
+        if let Err(result) = spent.record(Some(marker), entry.expires_at_unix_ms, now_ms) {
+            return Ok(result);
         }
-        // The record of a lapsed approval may be pruned, so the floor refuses
-        // it whatever the clock reads now.
-        if spent.lapsed(entry.expires_at_unix_ms) {
-            return Ok(unavailable("it is past this approval's expiry"));
-        }
-        if spent
-            .insert(marker, entry.expires_at_unix_ms, now_ms)
-            .is_err()
-        {
-            return Ok(unavailable("it is full until an approval expires"));
-        }
-        if let Err(error) = spent_store.store(&spent.encode()) {
-            return Ok(backend_refused("it cannot be written", error));
-        }
-        drop(spent_lock);
 
         let proposal_digest_hex = stellar_agent_core::hex::encode(&recomputed_digest);
         let mut consume = || {
@@ -1649,10 +1607,10 @@ impl WalletServer {
             }
             Err(e) => return Ok(consume_refusal(&e)),
         }
-        // Release the store lock before the install's network round trips.
+        // Release both locks before the install's network round trips.
         drop(store);
+        drop(spent);
 
-        let request_id = uuid::Uuid::new_v4().to_string();
         let install_result = manager
             .install_rule(
                 smart_account,
@@ -3461,6 +3419,881 @@ mod tests {
         assert_eq!(rpc.accepted(), 0);
     }
 
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn rule_commit_records_both_markers_before_install_and_survives_collection() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+        let (server, args, path, record) =
+            attested_commit_with_memory_record(dir.path(), "http://127.0.0.1:1".to_owned()).await;
+        let snapshot = std::fs::read(&path).unwrap();
+        CONSUME_REFUSAL.with(|fault| {
+            *fault.borrow_mut() = Some(stellar_agent_core::approval::ApprovalError::NotFound);
+        });
+        let result = server
+            .call_stellar_rule_create_commit(args.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "approval.not_found"
+        );
+        assert!(CONSUME_REFUSAL.with(|fault| fault.borrow().is_none()));
+        let spent = SpentSet::parse(record.load().unwrap().as_deref()).unwrap();
+        let nonce_marker = stellar_agent_core::approval::approval_nonce_spent_marker(
+            &server.profile_name_for_approval(),
+            "stellar:testnet",
+            &args.approval_nonce,
+        );
+        assert!(
+            spent.contains(&nonce_marker),
+            "marker precedes consumption and install"
+        );
+        let smart_account = parse_c_strkey_to_smart_account(TEST_SMART_ACCOUNT).unwrap();
+        assert!(spent.contains(&rule_approval_spent_marker(
+            &server.profile_name_for_approval(),
+            "stellar:testnet",
+            &args.approval_nonce,
+            &matching_digest_for(&smart_account),
+        )));
+        let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+        store
+            .consume(
+                &args.approval_nonce,
+                &"ab".repeat(32),
+                stellar_agent_core::approval::ConsumedOutcome::Unknown,
+            )
+            .unwrap();
+        store.allow_collection_with(|entry| {
+            spent.contains(&stellar_agent_core::approval::approval_nonce_spent_marker(
+                &server.profile_name_for_approval(),
+                "stellar:testnet",
+                &entry.approval_nonce,
+            ))
+        });
+        assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 1);
+        drop(store);
+        for state in ["collected", "deleted", "corrupt", "restored", "locked"] {
+            match state {
+                "deleted" => std::fs::remove_file(&path).unwrap(),
+                "corrupt" => std::fs::write(&path, "invalid [").unwrap(),
+                "restored" => std::fs::write(&path, &snapshot).unwrap(),
+                _ => {}
+            }
+            let _held =
+                (state == "locked").then(|| PendingApprovalStore::open(path.clone()).unwrap());
+            let result = server
+                .call_stellar_rule_create_commit(args.clone())
+                .await
+                .unwrap();
+            let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
+            assert_eq!(code, "policy.approval_consumed", "{state}");
+            assert_eq!(message, RULE_PROPOSAL_CONSUMED_MESSAGE, "{state}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_missing_or_locked_signer_refuses_and_leaves_the_approval_unspent() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+
+        // Locked / unreadable keyring refuses and leaves the approval unspent,
+        // and the next call after the lock clears reaches the install.
+        let dir = tempfile::tempdir().unwrap();
+        let rpc = FirstContactRpc::start();
+        let (server, args, store_path, record) =
+            attested_commit_with_memory_record(dir.path(), rpc.uri()).await;
+        let nonce = args.approval_nonce.clone();
+        keyring_mock::inject_error(
+            &server.profile.mcp_signer_default.service,
+            &server.profile.mcp_signer_default.account,
+            keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("keyring locked"))),
+        )
+        .unwrap();
+        let result = server
+            .call_stellar_rule_create_commit(args.clone())
+            .await
+            .unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "auth.keyring_platform_error");
+        assert_eq!(rpc.accepted(), 0);
+        assert_eq!(
+            stored_kind(&store_path, &nonce).kind_name(),
+            "RuleProposalSimulated"
+        );
+        assert_eq!(record.load().unwrap(), None);
+        // The injected error is single-shot; retrying now proceeds to install.
+        let retry = server.call_stellar_rule_create_commit(args).await.unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&retry);
+        assert!(code.starts_with("sa."), "{code}");
+        assert!(rpc.accepted() > 0);
+        assert_eq!(stored_kind(&store_path, &nonce).kind_name(), "Consumed");
+
+        // Missing signer refuses and leaves the approval unspent and retryable
+        // once the signer entry is restored.
+        let dir = tempfile::tempdir().unwrap();
+        let rpc = FirstContactRpc::start();
+        let (server, args, store_path, record) =
+            attested_commit_with_memory_record(dir.path(), rpc.uri()).await;
+        let nonce = args.approval_nonce.clone();
+        let entry = keyring_core::Entry::new(
+            &server.profile.mcp_signer_default.service,
+            &server.profile.mcp_signer_default.account,
+        )
+        .unwrap();
+        let saved_seed = entry.get_password().unwrap();
+        entry.delete_credential().unwrap();
+        let result = server
+            .call_stellar_rule_create_commit(args.clone())
+            .await
+            .unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "auth.keyring_not_found");
+        assert_eq!(rpc.accepted(), 0);
+        assert_eq!(
+            stored_kind(&store_path, &nonce).kind_name(),
+            "RuleProposalSimulated"
+        );
+        assert_eq!(record.load().unwrap(), None);
+        entry.set_password(&saved_seed).unwrap();
+        let retry = server.call_stellar_rule_create_commit(args).await.unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&retry);
+        assert!(code.starts_with("sa."), "{code}");
+        assert!(rpc.accepted() > 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_manager_build_failure_refuses_and_leaves_the_approval_unspent() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+        let (mut server, args, store_path, record) =
+            attested_commit_with_memory_record(dir.path(), "http://127.0.0.1:1".to_owned()).await;
+        let nonce = args.approval_nonce.clone();
+        server.context.rpc_url = "not-a-valid-url".to_owned();
+        let err = server
+            .call_stellar_rule_create_commit(args)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("smart_account_manager_error"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            stored_kind(&store_path, &nonce).kind_name(),
+            "RuleProposalSimulated"
+        );
+        assert_eq!(record.load().unwrap(), None);
+    }
+
+    async fn attested_commit_with_snapshot_and_memory_record(
+        dir: &std::path::Path,
+        rpc_url: String,
+        snapshot: ContextRuleProposalSnapshot,
+    ) -> (
+        WalletServer,
+        StellarRuleCreateCommitArgs,
+        std::path::PathBuf,
+        Arc<InMemoryRuleApprovalSpentStore>,
+    ) {
+        use stellar_agent_core::approval::attestation::compute_attestation_v4;
+
+        let (server, _default_args, store_path, record) =
+            attested_commit_with_memory_record(dir, rpc_url).await;
+        let summary = "Custom rule \"preflight-check\"".to_owned();
+        let entry = PendingApproval::new_rule_proposal_pending(
+            TEST_SMART_ACCOUNT.to_owned(),
+            NETWORK_PASSPHRASE.to_owned(),
+            "stellar:testnet".to_owned(),
+            snapshot.clone(),
+            summary.clone(),
+            process_uid_for_attestation().unwrap(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap();
+        let nonce = entry.approval_nonce.clone();
+        let lifetime = entry.attested_lifetime();
+        let smart_account = parse_c_strkey_to_smart_account(TEST_SMART_ACCOUNT).unwrap();
+        let digest = stellar_agent_core::approval::rule_proposal_digest(
+            &smart_account.to_string(),
+            NETWORK_PASSPHRASE,
+            "stellar:testnet",
+            &snapshot,
+            &summary,
+        );
+        let blob = compute_attestation_v4(
+            &RULE_ATTESTATION_KEY,
+            &stellar_agent_core::approval::AttestationBinding::new(
+                &server.profile_name_for_approval(),
+                "stellar:testnet",
+            ),
+            &nonce,
+            &digest,
+            &process_uid_for_attestation().unwrap(),
+            &lifetime,
+            &stellar_agent_core::approval::AttestedApprover::Local,
+        );
+        let mut store = PendingApprovalStore::open(store_path.clone()).unwrap();
+        store.insert(entry, now_unix_ms().unwrap()).unwrap();
+        store
+            .record_rule_proposal_attestation(
+                &nonce,
+                blob,
+                stellar_agent_core::approval::AttestedApprover::Local,
+            )
+            .unwrap();
+        drop(store);
+
+        let mut args = commit_args("stellar:testnet", nonce);
+        args.approval_attestation =
+            Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob));
+        (server, args, store_path, record)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_mainnet_endpoint_after_proposal_refuses_and_leaves_the_approval_unspent() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+        let rpc = FirstContactRpc::start();
+        let (mut server, args, store_path, record) =
+            attested_commit_with_memory_record(dir.path(), rpc.uri()).await;
+        let nonce = args.approval_nonce.clone();
+        let testnet_rpc = server.context.rpc_url.clone();
+
+        server.context.rpc_url = "https://soroban-mainnet.stellar.org".to_owned();
+        Arc::make_mut(&mut server.profile)
+            .rpc_url
+            .clone_from(&server.context.rpc_url);
+
+        let result = server
+            .call_stellar_rule_create_commit(args.clone())
+            .await
+            .unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "network.mainnet_write_forbidden");
+        assert_eq!(rpc.accepted(), 0);
+        assert_eq!(
+            stored_kind(&store_path, &nonce).kind_name(),
+            "RuleProposalSimulated"
+        );
+        assert_eq!(record.load().unwrap(), None);
+
+        server.context.rpc_url = testnet_rpc.clone();
+        Arc::make_mut(&mut server.profile).rpc_url = testnet_rpc;
+        let retry = server.call_stellar_rule_create_commit(args).await.unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&retry);
+        assert!(code.starts_with("sa."), "{code}");
+        assert!(rpc.accepted() > 0);
+        assert_eq!(stored_kind(&store_path, &nonce).kind_name(), "Consumed");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn local_install_preflight_refusals_leave_the_approval_unspent() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+
+        // Missing or same-host secondary witness refuses before spending and
+        // stays retryable once a distinct secondary endpoint is restored.
+        let dir = tempfile::tempdir().unwrap();
+        let rpc = FirstContactRpc::start();
+        let (mut server, args, store_path, record) =
+            attested_commit_with_memory_record(dir.path(), rpc.uri()).await;
+        let nonce = args.approval_nonce.clone();
+        let saved_secondary = server.context.secondary_rpc_url.take();
+        Arc::make_mut(&mut server.profile).secondary_rpc_url = None;
+
+        let missing = server
+            .call_stellar_rule_create_commit(args.clone())
+            .await
+            .unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&missing);
+        assert_eq!(code, "smart_account.ledger_witness_unavailable");
+        assert_eq!(rpc.accepted(), 0);
+        assert_eq!(
+            stored_kind(&store_path, &nonce).kind_name(),
+            "RuleProposalSimulated"
+        );
+        assert_eq!(record.load().unwrap(), None);
+
+        server.context.secondary_rpc_url = Some(server.context.rpc_url.clone());
+        Arc::make_mut(&mut server.profile)
+            .secondary_rpc_url
+            .clone_from(&server.context.secondary_rpc_url);
+        let same_host = server
+            .call_stellar_rule_create_commit(args.clone())
+            .await
+            .unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&same_host);
+        assert_eq!(code, "smart_account.ledger_witness_unavailable");
+        assert_eq!(rpc.accepted(), 0);
+        assert_eq!(
+            stored_kind(&store_path, &nonce).kind_name(),
+            "RuleProposalSimulated"
+        );
+        assert_eq!(record.load().unwrap(), None);
+
+        server
+            .context
+            .secondary_rpc_url
+            .clone_from(&saved_secondary);
+        Arc::make_mut(&mut server.profile).secondary_rpc_url = saved_secondary;
+        let retry = server.call_stellar_rule_create_commit(args).await.unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&retry);
+        assert!(code.starts_with("sa."), "{code}");
+        assert!(rpc.accepted() > 0);
+        assert_eq!(stored_kind(&store_path, &nonce).kind_name(), "Consumed");
+
+        // Non-zero auth_rule_ids without a signer-set baseline in the audit log.
+        let dir = tempfile::tempdir().unwrap();
+        let rpc = FirstContactRpc::start();
+        let missing_baseline = ContextRuleProposalSnapshot::new(
+            RuleProposalContextType::Default,
+            "spend-daily".to_owned(),
+            None,
+            vec![RuleProposalSigner::delegated(TEST_G.to_owned(), true)],
+            vec![],
+            vec![1],
+            false,
+            false,
+        );
+        let (server, args, store_path, record) = attested_commit_with_snapshot_and_memory_record(
+            dir.path(),
+            rpc.uri(),
+            missing_baseline,
+        )
+        .await;
+        let nonce = args.approval_nonce.clone();
+        let result = server.call_stellar_rule_create_commit(args).await.unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "sa.signer_set_missing_baseline");
+        assert_eq!(rpc.accepted(), 0);
+        assert_eq!(
+            stored_kind(&store_path, &nonce).kind_name(),
+            "RuleProposalSimulated"
+        );
+        assert_eq!(record.load().unwrap(), None);
+
+        // External signer with empty pubkey_data.
+        let dir = tempfile::tempdir().unwrap();
+        let rpc = FirstContactRpc::start();
+        let empty_ext = ContextRuleProposalSnapshot::new(
+            RuleProposalContextType::Default,
+            "spend-daily".to_owned(),
+            None,
+            vec![RuleProposalSigner::external(
+                TEST_C.to_owned(),
+                vec![],
+                false,
+            )],
+            vec![],
+            vec![0],
+            false,
+            false,
+        );
+        let (server, args, store_path, record) =
+            attested_commit_with_snapshot_and_memory_record(dir.path(), rpc.uri(), empty_ext).await;
+        let nonce = args.approval_nonce.clone();
+        let result = server.call_stellar_rule_create_commit(args).await.unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "sa.auth_entry_construction_failed");
+        assert_eq!(rpc.accepted(), 0);
+        assert_eq!(
+            stored_kind(&store_path, &nonce).kind_name(),
+            "RuleProposalSimulated"
+        );
+        assert_eq!(record.load().unwrap(), None);
+
+        // Duplicate policy address in the rule definition.
+        let dir = tempfile::tempdir().unwrap();
+        let rpc = FirstContactRpc::start();
+        let void_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(ScVal::Void.to_xdr(Limits::none()).unwrap());
+        let dup_policy = ContextRuleProposalSnapshot::new(
+            RuleProposalContextType::Default,
+            "spend-daily".to_owned(),
+            None,
+            vec![RuleProposalSigner::delegated(TEST_G.to_owned(), true)],
+            vec![
+                RuleProposalPolicy::new(TEST_C.to_owned(), void_b64.clone()),
+                RuleProposalPolicy::new(TEST_C.to_owned(), void_b64),
+            ],
+            vec![0],
+            false,
+            false,
+        );
+        let (server, args, store_path, record) =
+            attested_commit_with_snapshot_and_memory_record(dir.path(), rpc.uri(), dup_policy)
+                .await;
+        let nonce = args.approval_nonce.clone();
+        let result = server.call_stellar_rule_create_commit(args).await.unwrap();
+        let (code, msg, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "sa.deployment_failed");
+        assert!(msg.contains("policy address listed twice"), "{msg}");
+        assert_eq!(rpc.accepted(), 0);
+        assert_eq!(
+            stored_kind(&store_path, &nonce).kind_name(),
+            "RuleProposalSimulated"
+        );
+        assert_eq!(record.load().unwrap(), None);
+
+        // Muxed contract address (W...) inside a policy install parameter.
+        let dir = tempfile::tempdir().unwrap();
+        let rpc = FirstContactRpc::start();
+        let muxed = stellar_xdr::ScAddress::MuxedContract(stellar_xdr::MuxedContract {
+            contract_id: stellar_xdr::ContractId(stellar_xdr::Hash([0x22; 32])),
+            id: 7,
+        });
+        let muxed_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(ScVal::Address(muxed).to_xdr(Limits::none()).unwrap());
+        let muxed_policy = ContextRuleProposalSnapshot::new(
+            RuleProposalContextType::Default,
+            "spend-daily".to_owned(),
+            None,
+            vec![RuleProposalSigner::delegated(TEST_G.to_owned(), true)],
+            vec![RuleProposalPolicy::new(TEST_C.to_owned(), muxed_b64)],
+            vec![0],
+            false,
+            false,
+        );
+        let (server, args, store_path, record) =
+            attested_commit_with_snapshot_and_memory_record(dir.path(), rpc.uri(), muxed_policy)
+                .await;
+        let nonce = args.approval_nonce.clone();
+        let result = server.call_stellar_rule_create_commit(args).await.unwrap();
+        let (code, msg, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "sa.deployment_failed");
+        assert!(
+            msg.contains(stellar_agent_core::sc_address::MUXED_CONTRACT_REFUSAL),
+            "{msg}"
+        );
+        assert_eq!(rpc.accepted(), 0);
+        assert_eq!(
+            stored_kind(&store_path, &nonce).kind_name(),
+            "RuleProposalSimulated"
+        );
+        assert_eq!(record.load().unwrap(), None);
+    }
+
+    /// A held rule lock refuses after the approval is spent (taking no rule
+    /// lock before the spend): the commit returns `sa.auth_entry_construction_failed`
+    /// at stage `rule_lock`, installs nothing (zero RPCs and no created-rule
+    /// audit row), and a retry with the same approval refuses with
+    /// `policy.approval_consumed`.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_held_rule_lock_refuses_at_rule_lock_and_leaves_the_approval_spent() {
+        use stellar_agent_core::audit_log::entry::AuditEntry;
+        use stellar_agent_core::audit_log::signer_set::{
+            BaselineReason, SignerEntryV2, SignerIdentityV2, SignerSetSnapshotV2, account_digest,
+        };
+        use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+        let rpc = FirstContactRpc::start();
+        // Delegated-only rule with no policies under non-zero auth_rule_ids=[1],
+        // so pin_referenced_contracts issues no RPCs and install reaches rule_lock directly.
+        let snapshot = ContextRuleProposalSnapshot::new(
+            RuleProposalContextType::Default,
+            "spend-daily".to_owned(),
+            None,
+            vec![RuleProposalSigner::delegated(TEST_G.to_owned(), true)],
+            vec![],
+            vec![1],
+            false,
+            false,
+        );
+        let (server, args, store_path, record) =
+            attested_commit_with_snapshot_and_memory_record(dir.path(), rpc.uri(), snapshot).await;
+        let nonce = args.approval_nonce.clone();
+
+        // Seed a valid V2 signer-set baseline for rule 1 on TEST_SMART_ACCOUNT
+        // through the server's keyed audit writer so pre-spend checks pass.
+        let writer = crate::tools::value_audit::require_value_audit_writer(
+            &server.profile,
+            &server.profile_name_for_approval(),
+            server.audit_binding,
+        )
+        .unwrap();
+        {
+            let mut guard = writer.lock().unwrap();
+            let tip = guard.current_chain_tip();
+            let snapshot_v2 = SignerSetSnapshotV2 {
+                signers: vec![SignerEntryV2 {
+                    id: 0,
+                    identity: SignerIdentityV2::Ed25519 { pubkey: [0x11; 32] },
+                }],
+                threshold: None,
+            };
+            let entry = AuditEntry::new_sa_signer_set_baselined_v2(
+                1,
+                &snapshot_v2,
+                100,
+                1_700_000_000_000,
+                BaselineReason::first_observation(),
+                tip,
+                account_digest(NETWORK_PASSPHRASE, TEST_SMART_ACCOUNT),
+                RedactedStrkey::from_already_redacted(redact_strkey_first5_last5(
+                    TEST_SMART_ACCOUNT,
+                )),
+                "stellar:testnet",
+                "req-seed-baseline",
+            );
+            guard.write_entry(entry).unwrap();
+        }
+
+        // Hold rule 1's lock on TEST_SMART_ACCOUNT in the same audit log path.
+        let signers_manager = SignersManager::new(signers_manager_config(
+            &server.context,
+            Arc::clone(&writer),
+            server.profile.audit_log_path.clone(),
+            server.profile_name_for_approval(),
+            Duration::from_secs(1),
+        ))
+        .unwrap();
+        let held_lock = stellar_agent_smart_account::test_helpers::hold_rule_lock(
+            &signers_manager,
+            TEST_SMART_ACCOUNT,
+            1,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        tokio::time::pause();
+        let result = server
+            .call_stellar_rule_create_commit(args.clone())
+            .await
+            .unwrap();
+        tokio::time::resume();
+
+        let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "sa.auth_entry_construction_failed", "{message}");
+        assert!(
+            message.contains("rule_lock"),
+            "expected rule_lock refusal, got: {message}"
+        );
+        assert_eq!(rpc.accepted(), 0, "no RPC reached the network");
+        let log = std::fs::read_to_string(&server.profile.audit_log_path).unwrap();
+        assert!(
+            !log.contains("sa_context_rule_created"),
+            "no rule was installed: {log}"
+        );
+        assert!(
+            log.contains("sa.auth_entry_construction_failed"),
+            "install failure row recorded: {log}"
+        );
+        assert_eq!(stored_kind(&store_path, &nonce).kind_name(), "Consumed");
+        assert!(record.load().unwrap().is_some());
+
+        // Release the rule lock and retry with the same approval: stays spent.
+        drop(held_lock);
+        let retry = server.call_stellar_rule_create_commit(args).await.unwrap();
+        let (code, message, _) = crate::tools::common::assert_business_envelope(&retry);
+        assert_eq!(code, "policy.approval_consumed");
+        assert_eq!(message, RULE_PROPOSAL_CONSUMED_MESSAGE);
+        assert_eq!(rpc.accepted(), 0);
+    }
+
+    /// H3 (`R:787-793` at MCP boundary): an audit-log integrity error (here a
+    /// structurally malformed V2 signer-set snapshot that passes the writer's
+    /// tip-anchor check) refuses with `sa.audit_log` during pre-spend baseline
+    /// validation, making zero RPCs and leaving the approval unspent.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_tampered_audit_log_refuses_before_spending_the_rule_approval() {
+        use stellar_agent_core::audit_log::entry::AuditEntry;
+        use stellar_agent_core::audit_log::signer_set::{
+            BaselineReason, SignerEntryV2, SignerIdentityV2, SignerSetSnapshotV2, account_digest,
+        };
+        use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+        let rpc = FirstContactRpc::start();
+        let snapshot = ContextRuleProposalSnapshot::new(
+            RuleProposalContextType::Default,
+            "spend-daily".to_owned(),
+            None,
+            vec![RuleProposalSigner::delegated(TEST_G.to_owned(), true)],
+            vec![],
+            vec![1],
+            false,
+            false,
+        );
+        let (server, args, store_path, record) =
+            attested_commit_with_snapshot_and_memory_record(dir.path(), rpc.uri(), snapshot).await;
+        let nonce = args.approval_nonce.clone();
+
+        // Keep the active audit log hash chain and tip anchor intact so
+        // `require_value_audit_writer` succeeds, while writing a structurally
+        // malformed V2 snapshot (non-ascending signer IDs) so
+        // `check_install_rule_local`'s baseline scan through `AuditReader`
+        // refuses with `sa.audit_log` before spending.
+        let writer = crate::tools::value_audit::require_value_audit_writer(
+            &server.profile,
+            &server.profile_name_for_approval(),
+            server.audit_binding,
+        )
+        .unwrap();
+        {
+            let mut guard = writer.lock().unwrap();
+            let tip = guard.current_chain_tip();
+            let malformed_v2 = SignerSetSnapshotV2 {
+                signers: vec![
+                    SignerEntryV2 {
+                        id: 1,
+                        identity: SignerIdentityV2::Ed25519 { pubkey: [0x11; 32] },
+                    },
+                    SignerEntryV2 {
+                        id: 0,
+                        identity: SignerIdentityV2::Ed25519 { pubkey: [0x22; 32] },
+                    },
+                ],
+                threshold: None,
+            };
+            let entry = AuditEntry::new_sa_signer_set_baselined_v2(
+                1,
+                &malformed_v2,
+                100,
+                1_700_000_000_000,
+                BaselineReason::first_observation(),
+                tip,
+                account_digest(NETWORK_PASSPHRASE, TEST_SMART_ACCOUNT),
+                RedactedStrkey::from_already_redacted(redact_strkey_first5_last5(
+                    TEST_SMART_ACCOUNT,
+                )),
+                "stellar:testnet",
+                "req-malformed-v2-row",
+            );
+            guard.write_entry(entry).unwrap();
+        }
+
+        let result = server.call_stellar_rule_create_commit(args).await.unwrap();
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "sa.audit_log");
+        assert_eq!(rpc.accepted(), 0);
+        assert_eq!(
+            stored_kind(&store_path, &nonce).kind_name(),
+            "RuleProposalSimulated"
+        );
+        assert_eq!(record.load().unwrap(), None);
+    }
+
+    /// H3 (`M/rule_create.rs:1547`): each commit mints a fresh UUIDv4
+    /// `request_id` and forwards it into `install_rule`'s audit emission.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn rule_commit_correlates_a_unique_uuid_request_id_into_install() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+
+        let mut request_ids = Vec::new();
+        for _ in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let rpc = FirstContactRpc::start();
+            let (server, args, _, _) =
+                attested_commit_with_memory_record(dir.path(), rpc.uri()).await;
+            let result = server.call_stellar_rule_create_commit(args).await.unwrap();
+            let (code, _, _) = crate::tools::common::assert_business_envelope(&result);
+            assert!(code.starts_with("sa."), "{code}");
+            let log = std::fs::read_to_string(&server.profile.audit_log_path).unwrap();
+            let sa_rows: Vec<serde_json::Value> = log
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["kind"] == "sa_raw_invocation")
+                .collect();
+            assert_eq!(sa_rows.len(), 1, "expected one SaRawInvocation row: {log}");
+            let req_id = sa_rows[0]["request_id"].as_str().unwrap().to_owned();
+            let parsed = uuid::Uuid::parse_str(&req_id)
+                .unwrap_or_else(|e| panic!("expected UUID request_id, got {req_id:?}: {e}"));
+            assert_eq!(
+                parsed.get_version(),
+                Some(uuid::Version::Random),
+                "expected UUIDv4 request_id, got {req_id}"
+            );
+            request_ids.push(req_id);
+        }
+        assert_ne!(
+            request_ids[0], request_ids[1],
+            "distinct commits must mint distinct request_ids"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn rule_commit_and_sep43_share_one_lock_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        struct ConcurrentRecord {
+            inner: InMemoryRuleApprovalSpentStore,
+            pending: std::path::PathBuf,
+            entered: std::sync::mpsc::Sender<()>,
+            loads: AtomicUsize,
+            stores: AtomicUsize,
+        }
+        impl RuleApprovalSpentStore for ConcurrentRecord {
+            fn load(&self) -> Result<Option<String>, SpentSetError> {
+                assert!(
+                    PendingApprovalStore::open(self.pending.clone()).is_ok(),
+                    "the spent lock is acquired before the pending lock"
+                );
+                if self.loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.entered.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                self.inner.load()
+            }
+            fn store(&self, value: &str) -> Result<(), SpentSetError> {
+                self.stores.fetch_add(1, Ordering::SeqCst);
+                self.inner.store(value)
+            }
+        }
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+        let (mut server, args, path, _) =
+            attested_commit_with_memory_record(dir.path(), "http://127.0.0.1:1".to_owned()).await;
+        let xdr = crate::tools::sep43_effects::tests::bump_sequence([0; 32]);
+        let entry = stellar_agent_core::approval::PendingApproval::new_payment_pending(
+            xdr.clone(),
+            xdr.as_bytes(),
+            server.profile.mcp_signer_default.account.clone(),
+            1,
+            "XLM".to_owned(),
+            None,
+            100,
+            1,
+            stellar_agent_core::approval::process_uid_for_attestation().unwrap(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap();
+        let nonce = entry.approval_nonce.clone();
+        PendingApprovalStore::open(path.clone())
+            .unwrap()
+            .insert(entry, stellar_agent_core::timefmt::now_unix_ms().unwrap())
+            .unwrap();
+        let (entered, ready) = std::sync::mpsc::channel();
+        let record = Arc::new(ConcurrentRecord {
+            inner: InMemoryRuleApprovalSpentStore::default(),
+            pending: path,
+            entered,
+            loads: AtomicUsize::new(0),
+            stores: AtomicUsize::new(0),
+        });
+        server.rule_approval_spent_store_override = Some(record.clone());
+        let (finished, results) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let finished_rule = finished.clone();
+            let server_ref = &server;
+            scope.spawn(move || {
+                CONSUME_REFUSAL.with(|fault| {
+                    *fault.borrow_mut() =
+                        Some(stellar_agent_core::approval::ApprovalError::NotFound);
+                });
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(server_ref.call_stellar_rule_create_commit(args))
+                    .unwrap();
+                finished_rule
+                    .send((
+                        "rule",
+                        Some(crate::tools::common::assert_business_envelope(&result).0),
+                    ))
+                    .unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            scope.spawn(|| {
+                let result = server.sep43_spend_approval(&nonce, &xdr);
+                finished
+                    .send((
+                        "sep43",
+                        result.err().map(|result| {
+                            crate::tools::common::assert_business_envelope(&result).0
+                        }),
+                    ))
+                    .unwrap();
+            });
+            let mut outcomes = std::collections::BTreeMap::new();
+            for _ in 0..2 {
+                let (name, result) = results
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("both calls finish within the bound");
+                outcomes.insert(name, result);
+            }
+            assert_eq!(outcomes["rule"].as_deref(), Some("approval.not_found"));
+            assert_eq!(outcomes["sep43"], None, "SEP-43 releases its signature");
+        });
+        assert_eq!(record.loads.load(Ordering::SeqCst), 2, "one load per call");
+        assert_eq!(
+            record.stores.load(Ordering::SeqCst),
+            2,
+            "one store per call"
+        );
+        assert!(matches!(
+            PendingApprovalStore::open(record.pending.clone())
+                .unwrap()
+                .get(&nonce)
+                .unwrap()
+                .kind,
+            stellar_agent_core::approval::ApprovalKind::Consumed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn rule_commit_capacity_reserves_two_of_sixteen_records() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for count in [14, 15, 16] {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, args, _, record) =
+                attested_commit_with_memory_record(dir.path(), "http://127.0.0.1:1".to_owned())
+                    .await;
+            let original = live_spent_record(count);
+            record.store(&original).unwrap();
+            CONSUME_REFUSAL.with(|fault| {
+                *fault.borrow_mut() = Some(stellar_agent_core::approval::ApprovalError::NotFound);
+            });
+            let result = server.call_stellar_rule_create_commit(args).await.unwrap();
+            let reached = CONSUME_REFUSAL.with(|fault| fault.borrow_mut().take().is_none());
+            let code = crate::tools::common::assert_business_envelope(&result).0;
+            if count == 14 {
+                assert_eq!(code, "approval.not_found");
+                assert!(reached);
+                assert_ne!(record.load().unwrap(), Some(original));
+            } else {
+                assert_eq!(code, "approval.spent_record_unavailable");
+                assert!(
+                    !reached,
+                    "capacity refusal precedes consumption and install"
+                );
+                assert_eq!(record.load().unwrap(), Some(original));
+            }
+        }
+    }
+
     /// An encoded spent record holding `count` live records of other approvals.
     fn live_spent_record(count: usize) -> String {
         let mut set = SpentSet::default();
@@ -3593,6 +4426,68 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
+    async fn a_nonce_marker_refuses_a_collected_rule_payload_before_lookup() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (mut server, dir) = test_server();
+        let record = Arc::new(InMemoryRuleApprovalSpentStore::default());
+        server.rule_approval_spent_store_override = Some(record.clone());
+        let nonce = insert_rule_proposal_entry(&server, "stellar:testnet", None, 120_000);
+        let args = commit_args("stellar:testnet", nonce);
+        let path = dir
+            .path()
+            .join(format!("{}.toml", server.profile_name_for_approval()));
+        let snapshot = std::fs::read(&path).unwrap();
+        let expiry = stored_expiry(&path, &args.approval_nonce);
+        server
+            .record_approval_spent(&args.approval_nonce, expiry, 1)
+            .unwrap();
+        let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+        store
+            .consume(
+                &args.approval_nonce,
+                &"ab".repeat(32),
+                stellar_agent_core::approval::ConsumedOutcome::Unknown,
+            )
+            .unwrap();
+        store.allow_collection_with(|_| true);
+        assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 1);
+        drop(store);
+        let result = server
+            .call_stellar_rule_create_commit(args.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "policy.approval_consumed"
+        );
+        std::fs::write(&path, &snapshot).unwrap();
+        let result = server
+            .call_stellar_rule_create_commit(args.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "policy.approval_consumed"
+        );
+        let profile = (*server.profile).clone();
+        let window = server.policy_window_state_path_override.clone();
+        drop(server);
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_approval_dir_for_test(dir.path().to_path_buf());
+        server.policy_window_state_path_override = window;
+        server.rule_approval_spent_store_override = Some(record);
+        let result = server.call_stellar_rule_create_commit(args).await.unwrap();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "policy.approval_consumed"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), snapshot);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
     async fn a_restored_pending_store_does_not_rearm_a_spent_rule_approval() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -3612,8 +4507,8 @@ mod tests {
 
     /// A later commit prunes the marker of an approval past its expiry. With
     /// the clock back before that expiry and the pending entry restored, the
-    /// entry check and the gate pass and no marker refuses, so the time floor
-    /// alone keeps the approval from a second install.
+    /// protected floor rejects the restored expiry with `policy.approval_required`
+    /// before the gate or a second install.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -3654,9 +4549,8 @@ mod tests {
 
         std::fs::write(&store_path, snapshot).unwrap();
         let second = server.call_stellar_rule_create_commit(args).await.unwrap();
-        let (code, message, _) = crate::tools::common::assert_business_envelope(&second);
-        assert_eq!(code, "approval.spent_record_unavailable");
-        assert!(message.contains("it is past this approval's expiry"));
+        let (code, _, _) = crate::tools::common::assert_business_envelope(&second);
+        assert_eq!(code, "policy.approval_required");
         assert_eq!(rpc.accepted(), contacts);
         assert_eq!(record.load().unwrap(), Some(later_record));
     }
