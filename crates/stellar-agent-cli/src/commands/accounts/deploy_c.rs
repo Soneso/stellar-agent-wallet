@@ -42,7 +42,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{ArgGroup, Args};
 use rand_core::{OsRng, RngCore};
-use stellar_agent_core::audit_log::writer::{AuditWriter, AuditWriterRegistry};
+use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{InternalError, NetworkError, ValidationError, WalletError};
 use stellar_agent_core::profile::schema::Profile;
@@ -550,8 +550,8 @@ where
 /// CLI supplies a writer only when `--profile <name>` is provided.
 /// The network and signer controls always use the resolved profile.
 ///
-/// Delegates to [`AuditWriterRegistry::get_or_open_keyed`] so the same
-/// `Arc<Mutex<AuditWriter>>` is returned for every call with the same
+/// Delegates to [`stellar_agent_network::audit_acquisition::acquire_keyed`] so
+/// the same `Arc<Mutex<AuditWriter>>` is returned for every call with the same
 /// `profile_name` within the process, preventing multiple writers from racing
 /// to open the same file (single-writer invariant).
 fn resolve_audit_writer<InitKeyring>(
@@ -571,31 +571,32 @@ where
     open_profile_audit_writer_via_registry(profile_name, profile).map(Some)
 }
 
-/// Opens or retrieves the cached audit writer for `profile_name` via the
-/// [`AuditWriterRegistry`], loading the HMAC key from keyring first.
+/// Opens or retrieves the cached audit writer for `profile_name` through
+/// [`stellar_agent_network::audit_acquisition::acquire_keyed`].
 ///
-/// Using the registry instead of `AuditWriter::open` directly ensures the
-/// single-writer invariant: if another call site in
-/// the same process already holds an `Arc<Mutex<AuditWriter>>` for this
-/// profile, the same handle is returned rather than a second open attempt that
-/// would receive `FileLocked`.
+/// Using the shared acquisition owner preserves the single-writer invariant: if
+/// another call site in the same process already holds an
+/// `Arc<Mutex<AuditWriter>>` for this profile, the same handle is returned
+/// rather than a second open attempt that would receive `FileLocked`.
 fn open_profile_audit_writer_via_registry(
     profile_name: &str,
     profile: &Profile,
 ) -> Result<Arc<Mutex<AuditWriter>>, WalletError> {
-    let access = stellar_agent_network::keyring::keyed_audit_access(
+    stellar_agent_network::audit_acquisition::acquire_keyed(
         profile,
         profile_name,
         stellar_agent_core::audit_log::BindingCheck::Enforce,
-    )?;
-    AuditWriterRegistry::get_or_open_keyed(profile_name, &profile.audit_log_path, access).map_err(
-        |e| {
+    )
+    .map_err(|error| match error {
+        stellar_agent_network::audit_acquisition::KeyedAcquireError::KeyUnavailable(e)
+        | stellar_agent_network::audit_acquisition::KeyedAcquireError::BindingChanged(e) => e,
+        stellar_agent_network::audit_acquisition::KeyedAcquireError::Writer(e) => {
             tracing::debug!(error = %e, "deploy-c audit writer open failed");
             WalletError::Internal(InternalError::UnexpectedState {
                 detail: format!("audit.writer_open_failed: {e}"),
             })
-        },
-    )
+        }
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1178,6 +1179,61 @@ mod tests {
         assert!(
             profile.audit_log_path.exists(),
             "audit writer should create the profile audit log path"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn open_profile_audit_writer_preserves_access_and_writer_error_mapping() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+
+        let dir = TempDir::new().unwrap();
+        let unminted_name = "deploy-c-unminted-key";
+        let unminted_profile =
+            profile_with_audit_path(unminted_name, dir.path().join("unminted.jsonl"));
+        let expected_code = stellar_agent_network::keyring::keyed_audit_access(
+            &unminted_profile,
+            unminted_name,
+            stellar_agent_core::audit_log::BindingCheck::Enforce,
+        )
+        .unwrap_err()
+        .code();
+        let err =
+            open_profile_audit_writer_via_registry(unminted_name, &unminted_profile).unwrap_err();
+        assert_eq!(err.code(), expected_code);
+
+        let bound_name = "deploy-c-binding-changed";
+        let mut bound_profile = profile_with_audit_path(bound_name, dir.path().join("bound.jsonl"));
+        install_audit_key(&bound_profile);
+        stellar_agent_network::keyring::KeyringAuditBindingStore::for_profile(bound_name)
+            .store(&stellar_agent_core::audit_log::AuditBinding::for_profile(
+                &bound_profile,
+            ))
+            .unwrap();
+        bound_profile.audit_log_path = dir.path().join("repointed").join("bound.jsonl");
+        let binding_err =
+            open_profile_audit_writer_via_registry(bound_name, &bound_profile).unwrap_err();
+        assert_eq!(binding_err.code(), "audit.log_binding_changed");
+
+        let locked_name = "deploy-c-locked-writer";
+        let locked_profile = profile_with_audit_path(locked_name, dir.path().join("locked.jsonl"));
+        install_audit_key(&locked_profile);
+        let access = stellar_agent_network::keyring::keyed_audit_access(
+            &locked_profile,
+            locked_name,
+            stellar_agent_core::audit_log::BindingCheck::Enforce,
+        )
+        .unwrap();
+        let _holder =
+            AuditWriter::open(locked_profile.audit_log_path.clone(), Some(access)).unwrap();
+        let locked_err =
+            open_profile_audit_writer_via_registry(locked_name, &locked_profile).unwrap_err();
+        assert!(
+            locked_err.message().contains("audit.writer_open_failed"),
+            "{locked_err}"
         );
     }
 

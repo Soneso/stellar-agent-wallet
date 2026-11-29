@@ -1,0 +1,95 @@
+# The mainnet-write gate inventory. check-consolidation.py measures every count;
+# a pair may only lower a class count and the unassigned count.
+schema = 1
+feature = "mainnet-write"
+
+# Measured counts per crate and class, src/ and tests/ together. unassigned counts
+# the production sites whose baseline identity no owner span or retained row covers.
+crate = [
+  {name = "stellar-agent-anchor", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-approval-remote", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-approval-ui", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-claimable", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-cli", positive = 166, negative = 6, mixed = 0, cfg_attr = 0, cfg_macro = 9, required_features = 0, doctest = 0, unassigned = 3},
+  {name = "stellar-agent-core", positive = 10, negative = 2, mixed = 0, cfg_attr = 0, cfg_macro = 10, required_features = 0, doctest = 0, unassigned = 6},
+  {name = "stellar-agent-defi", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-defindex", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-dex", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-headless-keyring", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-loopback-http", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-mcp", positive = 91, negative = 15, mixed = 0, cfg_attr = 1, cfg_macro = 5, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-network", positive = 222, negative = 63, mixed = 1, cfg_attr = 8, cfg_macro = 7, required_features = 2, doctest = 1, unassigned = 20},
+  {name = "stellar-agent-nonce", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-pool", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-sep10", positive = 16, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
+  {name = "stellar-agent-sep43", positive = 6, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 1, unassigned = 0},
+  {name = "stellar-agent-sep45", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-sep48", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-sep5", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-sep53", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-sep7", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-smart-account", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-smart-account-acceptance", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-soroban-auth", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-stablecoin", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-test-support", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-toolsets", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-toolsets-install", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-toolsets-runtime", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-webauthn-bridge", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-windows-identity", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-x402", positive = 44, negative = 7, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
+  {name = "stellar-agent-x402-identity", positive = 23, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 4, unassigned = 0},
+  {name = "stellar-agent-xdr-limits", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
+]
+
+# The gate owner table at the baseline commit.
+owner = [
+  {change = "feature-independent-policy-verification", treatment = "migrate", spans = ["crates/stellar-agent-network/src/policy_engine.rs:203", "crates/stellar-agent-core/src/policy/v1/mainnet_minimum.rs:210"]},
+  {change = "chain-aware-endpoint-probes", treatment = "migrate", spans = ["crates/stellar-agent-network/src/client.rs:942", "crates/stellar-agent-network/src/client.rs:946"]},
+  {change = "checked-write-context", treatment = "migrate", spans = ["crates/stellar-agent-network/src/context.rs:221-535"]},
+  {change = "integrity-notices-reset", treatment = "migrate", spans = ["crates/stellar-agent-network/src/policy_state/mod.rs:625", "crates/stellar-agent-network/src/policy_state/mod.rs:749", "crates/stellar-agent-network/src/policy_state/store.rs:1817", "crates/stellar-agent-network/src/policy_state/store.rs:1856-1867", "crates/stellar-agent-network/src/policy_state/store.rs:3785", "crates/stellar-agent-network/src/policy_state/ledger.rs:1199"]},
+  {change = "policy-views-floors", treatment = "migrate", spans = ["crates/stellar-agent-network/src/policy_state/mod.rs:206"]},
+  {change = "consent-publication", treatment = "migrate", spans = ["crates/stellar-agent-network/src/policy_state/approvals.rs:1451"]},
+  {change = "refusal-classification-core", treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/refusal.rs:454", "crates/stellar-agent-network/src/mainnet/refusal.rs:499"]},
+  {changes = ["generic-authorization-representation", "authorization-claim-consume-checks"], treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/authorization.rs:355", "crates/stellar-agent-network/src/mainnet/authorization.rs:361-1465", "crates/stellar-agent-network/src/mainnet/authorization.rs:1214"]},
+  {change = "authorization-claim-consume-checks", treatment = "migrate", spans = ["crates/stellar-agent-network/src/policy_state/ledger.rs:1571"]},
+  {changes = ["resolver-requests", "resolver-endpoint-policy-witness-checks", "resolver-floor-reservation-restriction", "classic-authorization-mint", "soroban-authorization-use", "message-authorization-receipts"], treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/resolve.rs:271-737"]},
+  {change = "resolver-endpoint-policy-witness-checks", treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/authority.rs:64"]},
+  {change = "resolver-floor-reservation-restriction", treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/restriction.rs:58", "crates/stellar-agent-network/src/mainnet/restriction.rs:110"]},
+  {changes = ["refusal-classification-core", "classic-authorization-mint", "message-authorization-receipts"], treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/mod.rs:40"]},
+  {change = "classic-authorization-mint", treatment = "migrate", spans = ["crates/stellar-agent-network/src/policy_state/store.rs:588", "crates/stellar-agent-network/src/policy_state/operations.rs:5718"]},
+  {change = "message-authorization-receipts", treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/message.rs:68-256"]},
+  {change = "submission-engine-core", treatment = "migrate", spans = ["crates/stellar-agent-network/src/submit.rs:840", "crates/stellar-agent-network/src/submit.rs:998", "crates/stellar-agent-network/src/submit.rs:1089", "crates/stellar-agent-network/src/submit.rs:1091"]},
+  {change = "recovery-settlement-core", treatment = "migrate", spans = ["crates/stellar-agent-network/src/policy_state/recovery.rs:2886", "crates/stellar-agent-network/src/policy_state/recovery.rs:2894"]},
+  {change = "sep43-checked-soroban-signing", treatment = "migrate", spans = ["crates/stellar-agent-sep43/src/signing.rs:58-66", "crates/stellar-agent-sep43/src/signing.rs:300", "crates/stellar-agent-sep43/src/signing.rs:328", "crates/stellar-agent-sep43/src/signing.rs:356", "crates/stellar-agent-sep43/src/lib.rs:87"]},
+  {change = "sep10-checked-sessions", treatment = "migrate", spans = ["crates/stellar-agent-sep10/src/ephemeral.rs:44-52", "crates/stellar-agent-sep10/src/ephemeral.rs:260", "crates/stellar-agent-sep10/src/ephemeral.rs:404", "crates/stellar-agent-sep10/src/ephemeral.rs:471", "crates/stellar-agent-sep10/src/ephemeral.rs:525", "crates/stellar-agent-sep10/src/ephemeral.rs:579-616", "crates/stellar-agent-sep10/src/lib.rs:40-48"]},
+  {change = "x402-authority-hooks", treatment = "migrate", spans = ["crates/stellar-agent-x402/src/exact.rs:417-643", "crates/stellar-agent-x402/src/exact.rs:869-937", "crates/stellar-agent-x402/src/exact.rs:1067-1401", "crates/stellar-agent-x402/src/exact.rs:1491-1537", "crates/stellar-agent-x402/src/lib.rs:49-57"]},
+  {change = "x402-identity-gate", treatment = "migrate", spans = ["crates/stellar-agent-x402-identity/src/lib.rs:53-65", "crates/stellar-agent-x402-identity/src/lib.rs:74", "crates/stellar-agent-x402-identity/src/lib.rs:96", "crates/stellar-agent-x402-identity/src/gate.rs:79-111", "crates/stellar-agent-x402-identity/src/gate.rs:669-945"]},
+  {change = "mcp-x402-create-execution", treatment = "migrate", spans = ["crates/stellar-agent-mcp/src/tools/common.rs:2492", "crates/stellar-agent-mcp/src/tools/common.rs:2539"]},
+  {change = "x402-required-identity-interface", treatment = "migrate", spans = ["crates/stellar-agent-mcp/src/server.rs:841-858", "crates/stellar-agent-mcp/src/server.rs:1074", "crates/stellar-agent-mcp/src/server.rs:1449"]},
+  {changes = ["mcp-checked-admission", "policy-dispatch-snapshot"], treatment = "migrate", spans = ["crates/stellar-agent-mcp/src/tools/common.rs:2731"]},
+  {change = "mcp-x402-business-entry", treatment = "migrate", spans = ["crates/stellar-agent-mcp/src/tools/business_entry.rs:338", "crates/stellar-agent-mcp/src/tools/business_entry.rs:1479", "crates/stellar-agent-mcp/src/tools/business_entry.rs:1528", "crates/stellar-agent-mcp/src/tools/business_entry.rs:1537", "crates/stellar-agent-mcp/src/tools/business_entry.rs:1546"]},
+  {change = "mcp-x402-create-execution", treatment = "migrate", spans = ["crates/stellar-agent-mcp/src/tools/x402_create_payment.rs:297", "crates/stellar-agent-mcp/src/tools/x402_create_payment.rs:301", "crates/stellar-agent-mcp/src/tools/x402_create_payment.rs:660", "crates/stellar-agent-mcp/src/tools/x402_create_payment.rs:1445-1818"]},
+  {change = "x402-required-identity-interface", treatment = "migrate", spans = ["crates/stellar-agent-mcp/src/tools/x402_authenticated_payment.rs:308", "crates/stellar-agent-mcp/src/tools/x402_authenticated_payment.rs:465", "crates/stellar-agent-mcp/src/tools/x402_authenticated_payment.rs:481", "crates/stellar-agent-mcp/src/tools/x402_authenticated_payment.rs:1019", "crates/stellar-agent-mcp/src/tools/x402_authenticated_payment.rs:1509", "crates/stellar-agent-mcp/src/tools/x402_authenticated_payment.rs:1551"]},
+  {changes = ["mcp-classic-prepare-dispatch", "mcp-classic-commit-freshness"], treatment = "migrate", spans = ["crates/stellar-agent-mcp/src/tools/pay.rs:1185", "crates/stellar-agent-mcp/src/tools/create_account.rs:495", "crates/stellar-agent-mcp/src/tools/claim.rs:392", "crates/stellar-agent-mcp/src/tools/trustline.rs:634"]},
+  {change = "cli-build-refusal-routing", treatment = "migrate", spans = ["crates/stellar-agent-cli/src/common/mainnet_write.rs:182", "crates/stellar-agent-cli/src/common/mainnet_write.rs:194"]},
+  {changes = ["consent-publication", "cli-build-refusal-routing", "cli-confirmation-business-entry"], treatment = "migrate", spans = ["crates/stellar-agent-cli/src/common/mainnet_write.rs:103", "crates/stellar-agent-cli/src/common/mainnet_write.rs:131", "crates/stellar-agent-cli/src/common/mainnet_confirm.rs:901", "crates/stellar-agent-cli/src/common/mainnet_confirm.rs:993", "crates/stellar-agent-cli/src/common/mainnet_confirm.rs:1066", "crates/stellar-agent-cli/src/common/mainnet_confirm.rs:1072"]},
+  {changes = ["enrollment-signer-ceremony", "cli-build-refusal-routing", "cli-confirmation-business-entry"], treatment = "migrate", spans = ["crates/stellar-agent-cli/src/common/render.rs:38", "crates/stellar-agent-cli/src/common/render.rs:55", "crates/stellar-agent-cli/src/common/render.rs:63", "crates/stellar-agent-cli/src/common/mod.rs:51", "crates/stellar-agent-cli/src/common/mod.rs:56", "crates/stellar-agent-cli/src/common/mod.rs:59", "crates/stellar-agent-cli/src/common/mod.rs:63", "crates/stellar-agent-cli/src/common/signer_ceremony.rs:130", "crates/stellar-agent-cli/src/common/signer_ceremony.rs:133", "crates/stellar-agent-cli/src/common/signer_ceremony.rs:143", "crates/stellar-agent-cli/src/test_rpc.rs:94", "crates/stellar-agent-cli/src/test_rpc.rs:137", "crates/stellar-agent-cli/src/test_rpc.rs:165", "crates/stellar-agent-cli/src/test_rpc.rs:176", "crates/stellar-agent-cli/src/test_rpc.rs:190", "crates/stellar-agent-cli/src/test_rpc.rs:213", "crates/stellar-agent-cli/src/test_rpc.rs:235", "crates/stellar-agent-cli/src/test_rpc.rs:242", "crates/stellar-agent-cli/src/test_rpc.rs:249"]},
+  {change = "consolidation-gates", treatment = "retain", spans = ["crates/stellar-agent-network/src/lib.rs:38", "crates/stellar-agent-core/src/build_info.rs:10", "crates/stellar-agent-core/src/build_info.rs:14", "crates/stellar-agent-core/src/build_info.rs:18", "crates/stellar-agent-core/src/build_info.rs:22"]},
+]
+
+# Kept gates and the gates the merged changes after the baseline added.
+retained = [
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/lib::const _", change = "consolidation-gates", reason = "The feature-forwarding assertion; protected-testnet execution does not depend on it."},
+  {crate = "stellar-agent-core", identity = "stellar-agent-core:src/build_info::const MAINNET_WRITE_MARKER", change = "consolidation-gates", reason = "The truthful binary capability marker; protected-testnet execution does not depend on it."},
+  {crate = "stellar-agent-core", identity = "stellar-agent-core:src/build_info::const MAINNET_WRITE", change = "consolidation-gates", reason = "The build capability flag the forwarding assertion reads."},
+  {crate = "stellar-agent-cli", identity = "stellar-agent-cli:src/test_rpc::fn last_rendered_raw", change = "57ee7e200e9c3e1ff6b5eaaabfbe85aa7555cecb", reason = "Test helper gated after the baseline by the merged change #887."},
+  {crate = "stellar-agent-cli", identity = "stellar-agent-cli:src/test_rpc::fn normalize_request_id", change = "57ee7e200e9c3e1ff6b5eaaabfbe85aa7555cecb", reason = "Test helper gated after the baseline by the merged change #887."},
+]
+
+# Append-only.
+ungated = []
+moved = []

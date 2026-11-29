@@ -27,45 +27,31 @@ fn walk(dir: &std::path::Path, needle: &str, hits: &mut Vec<(String, String)>) {
     }
 }
 
-/// Every production `AuditWriterRegistry::get_or_open` call site registers
-/// the profile's configured `audit_log_path`. A new call site in a file
-/// outside the allow-set fails this test until its discipline is verified
-/// and the file is added here.
+/// No production source in the CLI crate opens [`AuditWriterRegistry`]
+/// directly: every CLI acquisition routes through
+/// `stellar_agent_network::audit_acquisition`.
 #[test]
-fn every_audit_writer_open_registers_the_profile_path() {
+fn no_cli_source_opens_the_audit_writer_registry() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut hits = Vec::new();
     walk(&src, "AuditWriterRegistry::get_or_open", &mut hits);
 
+    let paths: Vec<&str> = hits.iter().map(|(path, _)| path.as_str()).collect();
     assert!(
-        !hits.is_empty(),
-        "expected at least the value_audit.rs call sites"
+        paths.is_empty(),
+        "CLI production code must acquire audit writers through \
+         stellar_agent_network::audit_acquisition rather than \
+         AuditWriterRegistry::get_or_open directly. Call sites: {paths:?}"
     );
 
-    const ALLOWED: &[&str] = &[
-        "commands/value_audit.rs",
-        "commands/profile/audit_emit.rs",
-        "commands/accounts/deploy_c.rs",
-        "common/consent.rs",
-    ];
-
-    for (path, source) in &hits {
-        let production = production_half(source);
-        assert!(
-            ALLOWED.iter().any(|suffix| path.ends_with(suffix)),
-            "{path}: unexpected AuditWriterRegistry::get_or_open call site — register \
-             profile.audit_log_path (or route through the value_audit helpers) and add \
-             the file to this test's allow-set"
-        );
-        assert!(
-            production.contains("&profile.audit_log_path"),
-            "{path}: every open must register the profile's configured audit_log_path"
-        );
-        assert!(
-            !production.contains("default_audit_log_path_for("),
-            "{path}: production code must not register a name-derived default path"
-        );
-    }
+    let mut owner_hits = Vec::new();
+    walk(&src, "audit_acquisition::", &mut owner_hits);
+    assert!(
+        owner_hits
+            .iter()
+            .any(|(path, _)| path.ends_with("commands/value_audit.rs")),
+        "expected commands/value_audit.rs to delegate to audit_acquisition::"
+    );
 }
 
 /// No production code in this crate derives an audit-log path from a profile

@@ -746,6 +746,7 @@ SELFTEST_GROUPS = ("scripts", "rust", "docs", "preflight")
 SELFTESTS = {
     "ci.yml:feature-discipline": {
         "\"$RUNNER_TEMP/feature-check/bin/python\" .github/scripts/test-check-feature-discipline.py --mutations": "rust",
+        "python3 .github/scripts/test-check-consolidation.py --mutations": "rust",
         "bash .github/scripts/test-check-binary-marker.sh": "rust",
         "bash .github/scripts/test-release-checks.sh": "rust",
         "\"$RUNNER_TEMP/feature-check/bin/python\" .github/scripts/test-check-provenance.py --mutations": "rust",
@@ -777,6 +778,7 @@ SELFTESTS = {
     "install-surface.yml:install-surface": {
         "python3 .github/scripts/test-check-install-surface.py": "docs",
         "python3 .github/scripts/test-check-docs-style.py": "docs",
+        "python3 .github/scripts/test-check-docs-style.py --mutations": "docs",
         "bash .github/scripts/test-check-gate-tool-versions.sh": "docs",
         "bash .github/scripts/test-preflight.sh": "preflight",
         "bash .github/scripts/test-preflight.sh --mutations": "preflight",
@@ -932,7 +934,9 @@ CI_FEATURE_JOBS = {
     "feature-discipline": (
         "cargo fetch --locked",
         '"$RUNNER_TEMP/feature-check/bin/python" .github/scripts/check-feature-discipline.py',
+        "python3 .github/scripts/check-consolidation.py event",
         '"$RUNNER_TEMP/feature-check/bin/python" .github/scripts/test-check-feature-discipline.py --mutations',
+        "python3 .github/scripts/test-check-consolidation.py --mutations",
         "bash .github/scripts/test-check-binary-marker.sh",
         "bash .github/scripts/test-release-checks.sh",
         '"$RUNNER_TEMP/feature-check/bin/python" .github/scripts/test-check-provenance.py --mutations'),
