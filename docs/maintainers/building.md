@@ -736,6 +736,7 @@ python3 .github/scripts/check-install-surface.py
 python3 .github/scripts/test-check-install-surface.py
 python3 .github/scripts/check-docs-style.py
 python3 .github/scripts/test-check-docs-style.py
+python3 .github/scripts/test-check-docs-style.py --mutations
 bash .github/scripts/check-gate-tool-versions.sh
 bash .github/scripts/test-check-gate-tool-versions.sh
 actionlint
@@ -745,11 +746,35 @@ The install surface check covers the documented install commands, version
 pins, and secret-seed procedures, the binstall metadata of the CLI crate, and
 the library-only shape of the MCP crate, which names no executable target and
 no binstall table and is never an install target; its header defines each
-rule. Its self-test runs the check on copies of
-the tree, with one violation injected per case. The docs style check applies
-the writing rules of CONTRIBUTING.md to the tracked Markdown files; its header
+rule. Its self-test runs the check on copies of the tree, with one violation
+injected per case. The docs style self-test also runs 15 mutation controls.
+Each control changes one rule regex or checker guard in a temporary checker
+copy and requires its pinning case to fail. The docs style check applies the
+writing rules of CONTRIBUTING.md to the tracked Markdown files; its header
 defines each rule and the baseline. The Python scripts need Python 3.11 or
 later.
+
+The control names, and `all` for every control, are the values accepted by
+`--mutations <control>`. For every row, the pinning case passes on the
+original checker and must break on the mutant:
+
+| Control | Pinning case | Mutation in the checker copy | Expected break |
+| --- | --- | --- | --- |
+| `em-dash` | em dash | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `en-dash` | joined en dash | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `curly-quotes` | left single quote | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `filler` | lowercase filler | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `emoji` | face emoji | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `british-initialis` | initialization stem | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `british-serialis` | serialization stem | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `british-recognis` | recognition stem | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `british-authoris` | authorization stem | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `british-behaviour` | behavior stem | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `british-licence` | license noun | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `inline-mask` | inline span | Remove inline masking from the prose masker | All 11 rules reported inside one code span |
+| `link-mask` | link license destination | Remove link masking from the prose masker | `british-licence` reported in a link destination |
+| `allowance-boundary` | em-dash equals allowance | Change `count > allowed` to `count >= allowed` | One hit reported against an allowance of one |
+| `duplicate-key` | duplicate path | Remove the duplicate baseline key guard | Duplicate JSON keys accepted without an input error |
 
 The gate tool check compares the versions in [Gate tools](#gate-tools), in the
 other workflows, and in the composite actions with each tool's reference

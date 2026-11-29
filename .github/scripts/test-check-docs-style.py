@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 """Exercise the docs checker against scratch copies of tracked Markdown.
 
-Usage: test-check-docs-style.py [ROOT]
+Usage: test-check-docs-style.py [ROOT] [--mutations [CONTROL]]
 
 Each rule case checks every diagnostic line, hit count, and allowance.
 Passing cases cover code, links, spelling, exclusions, and baseline allowances.
 Explicit file cases cover untracked files, files outside the root by relative
 and absolute path, and files without .md.
 Scratch repositories use the system temp directory and are removed on exit.
+
+With --mutations, run named controls instead of the default suite.
+A control mutates one checker copy, then requires its pinning case to break.
+A rule control replaces only the source span of its RULES value, and the
+default suite checks that span edit.
+An unknown control exits 2.
 """
 
 from __future__ import annotations
 
+import argparse
+import ast
 import sys
 
 if sys.version_info < (3, 11):
@@ -43,11 +51,36 @@ POISON_RULES = (
     "british-authoris", "british-behaviour", "british-initialis", "british-licence",
     "british-recognis", "british-serialis", "curly-quotes", "em-dash", "emoji", "en-dash", "filler",
 )
+RULE_CONTROLS = {
+    "em-dash": "em dash",
+    "en-dash": "joined en dash",
+    "curly-quotes": "left single quote",
+    "filler": "lowercase filler",
+    "emoji": "face emoji",
+    "british-initialis": "initialization stem",
+    "british-serialis": "serialization stem",
+    "british-recognis": "recognition stem",
+    "british-authoris": "authorization stem",
+    "british-behaviour": "behavior stem",
+    "british-licence": "license noun",
+}
+TEXT_CONTROLS = {
+    "inline-mask": ("mask_links(mask_inline(part))", "mask_links(part)", "inline span"),
+    "link-mask": ("mask_links(mask_inline(part))", "mask_inline(part)", "link license destination"),
+    "allowance-boundary": ("if count > allowed:", "if count >= allowed:", "em-dash equals allowance"),
+    "duplicate-key": (
+        '        if key in result:\n            raise ValueError(f"duplicate baseline key: {key}")\n',
+        "",
+        "duplicate path",
+    ),
+}
 
 
-def load_check():
+def load_check(path: pathlib.Path | None = None):
+    target = path or CHECK
     sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("check_docs_style", CHECK)
+    name = f"check_docs_style_{abs(hash(str(target)))}"
+    spec = importlib.util.spec_from_file_location(name, target)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -328,51 +361,50 @@ def cases() -> list[Case]:
     return result
 
 
-def main(argv: list[str]) -> int:
-    root = pathlib.Path(argv[1] if len(argv) > 1 else HERE.parents[1]).resolve()
-    check = load_check()
-    tests = cases()
-    failures = 0
-    with tempfile.TemporaryDirectory(prefix="docs-style-") as scratch:
-        pristine = pathlib.Path(scratch) / "pristine"
-        for relative in [*check.scanned_files(root), str(BASELINE)]:
-            target = pristine / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(root / relative, target)
-        subprocess.run(["git", "init", "-q", str(pristine)], check=True, capture_output=True)
-        subprocess.run(["git", "add", "-A"], cwd=pristine, check=True, capture_output=True)
-        for index, case in enumerate(tests):
-            result = None
-            tree = pathlib.Path(scratch) / f"case-{index:03d}"
-            shutil.copytree(pristine, tree)
-            try:
-                case.mutate(tree)
-                args = [argument.replace(SCRATCH, scratch) for argument in case.args]
-                result = subprocess.run(
-                    [sys.executable, str(CHECK), "--root", str(tree), *args],
-                    capture_output=True, text=True, check=False,
-                )
-                assert result.returncode == case.code, f"exit {result.returncode}, expected {case.code}"
-                rules = case.rules or ((case.rule,) if case.rule else ())
-                if rules:
-                    violations = result.stdout.splitlines()
-                    path = case.path.replace(SCRATCH, scratch)
-                    expected = [
-                        f"{path}:{line}: rule {rule}: {case.hits} hits exceed baseline {case.allowed}"
-                        for rule in rules
-                        for line in (case.lines or (case.line,))
-                    ]
-                    assert violations == expected, f"expected {expected}, got {violations}"
-                if case.error:
-                    assert case.error in result.stderr, f"expected {case.error}"
-                print(f"ok    {case.name}: exit {result.returncode}")
-            except (AssertionError, OSError, subprocess.CalledProcessError) as error:
-                failures += 1
-                print(f"FAIL  {case.name}: {error}")
-                if result is not None:
-                    print(result.stdout + result.stderr)
-            finally:
-                shutil.rmtree(tree)
+def prepare_pristine(root: pathlib.Path, check, scratch: str) -> pathlib.Path:
+    pristine = pathlib.Path(scratch) / "pristine"
+    for relative in [*check.scanned_files(root), str(BASELINE)]:
+        target = pristine / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / relative, target)
+    subprocess.run(["git", "init", "-q", str(pristine)], check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=pristine, check=True, capture_output=True)
+    return pristine
+
+
+def execute_case(check_path: pathlib.Path, tree: pathlib.Path, case: Case, scratch: str):
+    result = None
+    try:
+        case.mutate(tree)
+        args = [argument.replace(SCRATCH, scratch) for argument in case.args]
+        result = subprocess.run(
+            [sys.executable, str(check_path), "--root", str(tree), *args],
+            capture_output=True, text=True, check=False,
+        )
+        assert result.returncode == case.code, f"exit {result.returncode}, expected {case.code}"
+        rules = case.rules or ((case.rule,) if case.rule else ())
+        if rules:
+            violations = result.stdout.splitlines()
+            path = case.path.replace(SCRATCH, scratch)
+            expected = [
+                f"{path}:{line}: rule {rule}: {case.hits} hits exceed baseline {case.allowed}"
+                for rule in rules
+                for line in (case.lines or (case.line,))
+            ]
+            assert violations == expected, f"expected {expected}, got {violations}"
+        if case.error:
+            assert case.error in result.stderr, f"expected {case.error}"
+        return True, [f"ok    {case.name}: exit {result.returncode}"], result
+    except (AssertionError, OSError, subprocess.CalledProcessError) as error:
+        lines = [f"FAIL  {case.name}: {error}"]
+        if result is not None:
+            lines.append(result.stdout + result.stderr)
+        return False, lines, result
+    finally:
+        shutil.rmtree(tree, ignore_errors=True)
+
+
+def run_masks(check):
     masks = [
         (
             "punctuation after a plain URL",
@@ -400,17 +432,253 @@ def main(argv: list[str]) -> int:
             "Read\u2028[terms]: docs/licence\n",
         ),
     ]
+    lines = []
+    failures = 0
     for name, text, expected in masks:
         try:
             masked = check.prose(text)
             assert masked == expected, f"expected {expected!r}, got {masked!r}"
-            print(f"ok    {name}")
+            lines.append(f"ok    {name}")
         except AssertionError as error:
             failures += 1
-            print(f"FAIL  {name}: {error}")
-    total = len(tests) + len(masks)
+            lines.append(f"FAIL  {name}: {error}")
+    return lines, failures, len(masks)
+
+
+def mutant_rule(source: str, control: str) -> str:
+    # ast offsets count UTF-8 bytes, so the splice works on the encoded source.
+    # Only the value span of the named RULES entry changes, together with any
+    # comment inside a multiline value. Comments outside that span and
+    # neighboring entries keep their bytes.
+    rules = [
+        node.value for node in ast.parse(source).body
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)
+        and any(isinstance(target, ast.Name) and target.id == "RULES" for target in node.targets)
+    ]
+    if len(rules) != 1:
+        raise ValueError(f"RULES found {len(rules)} times, want 1")
+    values = [
+        value for key, value in zip(rules[0].keys, rules[0].values)
+        if isinstance(key, ast.Constant) and key.value == control
+    ]
+    if len(values) != 1:
+        raise ValueError(f"rule {control} found {len(values)} times, want 1")
+    value = values[0]
+    data = source.encode("utf-8")
+    starts = [0]
+    for line in data.splitlines(keepends=True):
+        starts.append(starts[-1] + len(line))
+    begin = starts[value.lineno - 1] + value.col_offset
+    end = starts[value.end_lineno - 1] + value.end_col_offset
+    return (data[:begin] + b're.compile(r"(?!)")' + data[end:]).decode("utf-8")
+
+
+def mutant_source(source: str, control: str) -> str:
+    if control in RULE_CONTROLS:
+        return mutant_rule(source, control)
+    old, new, _ = TEXT_CONTROLS[control]
+    found = source.count(old)
+    if found != 1:
+        raise ValueError(f"pattern found {found} times, want 1")
+    return source.replace(old, new, 1)
+
+
+def changed_rules(before: str, after: str) -> list[str]:
+    def sources(text: str) -> dict[str, str]:
+        node = next(
+            item for item in ast.parse(text).body
+            if isinstance(item, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "RULES" for target in item.targets
+            )
+        )
+        return {
+            key.value: ast.get_source_segment(text, value)
+            for key, value in zip(node.value.keys, node.value.values)
+        }
+
+    old, new = sources(before), sources(after)
+    return sorted(name for name in old.keys() | new.keys() if old.get(name) != new.get(name))
+
+
+# A RULES source of the span checks' own, so the checks hold however the
+# checker formats its entries: a trailing comment after one space, and a value
+# split across lines with a comment inside it.
+SPAN_FIXTURE = (
+    "import re\n"
+    "RULES = {\n"
+    '    "em-dash": re.compile(r"\\u2014"), # U+2014\n'
+    '    "en-dash": re.compile(\n'
+    '        r"\\u2013",  # inside the value\n'
+    "    ),\n"
+    '    "filler": re.compile(r"\\bcomprehensive\\b", re.IGNORECASE),\n'
+    "}\n"
+)
+
+
+def run_spans():
+    source = CHECK.read_text(encoding="utf-8")
+    inline = 'RULES = {"em-dash": re.compile("é"), "en-dash": re.compile("x")}\n'
+    commented = SPAN_FIXTURE.replace('re.compile(r"\\u2014"), #', 're.compile(r"(?!)"), #', 1)
+    checks = [
+        ("rule mutation keeps a trailing comment", lambda: mutant_rule(SPAN_FIXTURE, "em-dash"), commented),
+        (
+            "rule mutation with a trailing comment leaves every other rule unchanged",
+            lambda: changed_rules(SPAN_FIXTURE, mutant_rule(SPAN_FIXTURE, "em-dash")),
+            ["em-dash"],
+        ),
+        (
+            "rule mutation replaces a multiline value with its inner comment",
+            lambda: mutant_rule(SPAN_FIXTURE, "en-dash"),
+            SPAN_FIXTURE.replace('re.compile(\n        r"\\u2013",  # inside the value\n    )', 're.compile(r"(?!)")', 1),
+        ),
+        ("mutant source sends a rule control to the span edit", lambda: mutant_source(SPAN_FIXTURE, "em-dash"), commented),
+        (
+            "rule mutation counts bytes on a line with a non-ASCII value",
+            lambda: mutant_rule(inline, "em-dash"),
+            'RULES = {"em-dash": re.compile(r"(?!)"), "en-dash": re.compile("x")}\n',
+        ),
+        ("rule mutation rejects a missing rule", lambda: mutant_rule(source, "absent"), "rule absent found 0 times, want 1"),
+        (
+            "rule mutation rejects a duplicate rule",
+            lambda: mutant_rule('RULES = {"a": 1, "a": 2}\n', "a"),
+            "rule a found 2 times, want 1",
+        ),
+        (
+            "rule mutation skips a dict unpacking entry",
+            lambda: mutant_rule('RULES = {**OTHER, "a": 1}\n', "a"),
+            'RULES = {**OTHER, "a": re.compile(r"(?!)")}\n',
+        ),
+        ("rule mutation rejects a missing RULES", lambda: mutant_rule("OTHER = {}\n", "a"), "RULES found 0 times, want 1"),
+        ("rule mutation rejects a RULES list", lambda: mutant_rule('RULES = ["a"]\n', "a"), "RULES found 0 times, want 1"),
+        (
+            "rule mutation rejects an attribute named RULES",
+            lambda: mutant_rule('OTHER.RULES = {"a": 1}\n', "a"),
+            "RULES found 0 times, want 1",
+        ),
+        (
+            "rule mutation rejects two RULES",
+            lambda: mutant_rule('RULES = {"a": 1}\nRULES = {"a": 1}\n', "a"),
+            "RULES found 2 times, want 1",
+        ),
+    ]
+    lines = []
+    failures = 0
+    for name, run, expected in checks:
+        try:
+            try:
+                actual = run()
+            # An exception message becomes the actual value: a rejection check
+            # expects that message, and any other check fails on it.
+            except Exception as error:
+                actual = str(error)
+            assert actual == expected, f"expected {expected!r}, got {actual!r}"
+            lines.append(f"ok    {name}")
+        except AssertionError as error:
+            failures += 1
+            lines.append(f"FAIL  {name}: {error}")
+    return lines, failures, len(checks)
+
+
+def mutant_detected(control: str, result) -> bool:
+    if result is None:
+        return False
+    if control in RULE_CONTROLS:
+        return result.returncode == 0 and "docs style:" in result.stdout
+    if control == "inline-mask":
+        expected = {f"{PROBE}:1: rule {rule}: 1 hits exceed baseline 0" for rule in POISON_RULES}
+        return result.returncode == 1 and expected.issubset(result.stdout.splitlines())
+    if control == "link-mask":
+        expected = {f"{PROBE}:1: rule british-licence: 1 hits exceed baseline 0"}
+        return result.returncode == 1 and expected.issubset(result.stdout.splitlines())
+    if control == "allowance-boundary":
+        expected = {f"{PROBE}:3: rule em-dash: 1 hits exceed baseline 1"}
+        return result.returncode == 1 and expected.issubset(result.stdout.splitlines())
+    if control == "duplicate-key":
+        passed = "docs style:" in result.stdout or (
+            result.returncode == 1 and result.stdout.strip() and "docs style:" not in result.stdout
+        )
+        return passed and "Traceback" not in result.stderr and "duplicate baseline key" not in result.stderr
+    return False
+
+
+def run_control(name: str, pristine: pathlib.Path, scratch: str):
+    pins = {**RULE_CONTROLS, **{key: value[2] for key, value in TEXT_CONTROLS.items()}}
+    case = next((item for item in cases() if item.name == pins[name]), None)
+    if case is None:
+        return False, [f"FAIL  control {name}: pinning case {pins[name]} is missing"]
+    original = pathlib.Path(scratch) / f"control-{name}-original"
+    shutil.copytree(pristine, original)
+    ok, lines, _ = execute_case(CHECK, original, case, scratch)
+    if not ok:
+        return False, [f"FAIL  control {name}: pinning case fails on the original checker"] + lines
+    try:
+        source = CHECK.read_text(encoding="utf-8")
+        mutant_path = pathlib.Path(scratch) / f"check-{name}.py"
+        mutant_path.write_text(mutant_source(source, name), encoding="utf-8")
+    except (OSError, ValueError) as error:
+        return False, [f"FAIL  control {name}: {error}"]
+    tree = pathlib.Path(scratch) / f"control-{name}-mutant"
+    shutil.copytree(pristine, tree)
+    broke, lines, result = execute_case(mutant_path, tree, case, scratch)
+    if broke or not mutant_detected(name, result):
+        return False, [f"FAIL  control {name}: mutant did not fail as predicted"] + lines
+    return True, [f"ok    control {name}: exit {result.returncode}; {pins[name]} broke"]
+
+
+def run_mutations(root: pathlib.Path, selected: str | None) -> int:
+    controls = [*RULE_CONTROLS, *TEXT_CONTROLS]
+    if selected is not None and selected not in controls:
+        print(f"test-check-docs-style: unknown mutation control: {selected}", file=sys.stderr)
+        return 2
+    wanted = [selected] if selected is not None else controls
+    failures = 0
+    with tempfile.TemporaryDirectory(prefix="docs-style-mutations-") as scratch:
+        pristine = prepare_pristine(root, load_check(), scratch)
+        for name in wanted:
+            ok, lines = run_control(name, pristine, scratch)
+            for line in lines:
+                print(line)
+            failures += not ok
+    print(f"docs style mutation controls: {len(wanted) - failures} of {len(wanted)} passed")
+    return 1 if failures else 0
+
+
+def run_default(root: pathlib.Path) -> int:
+    failures = 0
+    with tempfile.TemporaryDirectory(prefix="docs-style-") as scratch:
+        check = load_check()
+        tests = cases()
+        pristine = prepare_pristine(root, check, scratch)
+        for index, case in enumerate(tests):
+            tree = pathlib.Path(scratch) / f"case-{index:03d}"
+            shutil.copytree(pristine, tree)
+            ok, lines, _ = execute_case(CHECK, tree, case, scratch)
+            for line in lines:
+                print(line)
+            failures += not ok
+        mask_lines, mask_failures, mask_total = run_masks(check)
+        span_lines, span_failures, span_total = run_spans()
+        for line in mask_lines + span_lines:
+            print(line)
+        failures += mask_failures + span_failures
+    total = len(tests) + mask_total + span_total
     print(f"docs style self-test: {total - failures} of {total} passed")
     return 1 if failures else 0
+
+
+def main(argv: list[str]) -> int:
+    rest = argv[1:]
+    if rest and not rest[0].startswith("-"):
+        root = pathlib.Path(rest[0]).resolve()
+        rest = rest[1:]
+    else:
+        root = pathlib.Path(HERE.parents[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mutations", nargs="?", const="all", default=None, metavar="CONTROL")
+    args = parser.parse_args(rest)
+    if args.mutations is not None:
+        return run_mutations(root, None if args.mutations == "all" else args.mutations)
+    return run_default(root)
 
 
 if __name__ == "__main__":
