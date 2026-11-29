@@ -508,7 +508,7 @@ pub enum ApprovalKind {
         /// toolset-supplied args.
         ///
         /// Validated at construction, deserialization, and store insertion. A
-        /// `sign-payment` destination is a canonical G account or M address.
+        /// `sign-payment` destination is a canonical G, M, or C address.
         /// `sign-rule-create` carries the smart-account C-strkey it proposes
         /// against.
         destination: String,
@@ -1831,8 +1831,7 @@ fn strkey_shaped(text: &str, prefixes: &[u8], len: usize) -> bool {
 }
 
 /// Whether a payment summary names a destination its record does not admit,
-/// or a `sign-payment` request names one other than a canonical G account or
-/// M address.
+/// or a `sign-payment` request names one other than a canonical G, M, or C address.
 pub(crate) fn holds_refused_destination(kind: &ApprovalKind) -> bool {
     match kind {
         ApprovalKind::PaymentSimulated {
@@ -3658,7 +3657,6 @@ impl PendingApproval {
         ttl_ms: u64,
     ) -> Result<Self, crate::error::WalletError> {
         use crate::error::{ApprovalFailure, WalletError};
-        let payment = crate::sac_payment::verify_sac_payment(&envelope_xdr, &context)?;
         let record = |error| super::attest::record_error(&error);
         if ttl_ms == 0 {
             return Err(WalletError::Approval(ApprovalFailure::Expired {
@@ -3671,11 +3669,60 @@ impl PendingApproval {
                 detail: "the approval expiry exceeds the clock range".to_owned(),
             })
         })?;
+        Self::new_sac_payment_pending_until(
+            envelope_xdr,
+            context,
+            process_uid,
+            created_at_unix_ms,
+            expires_at_unix_ms,
+            created_at_unix_ms,
+        )
+    }
+
+    /// Constructs contextual consent with the captured absolute interval.
+    /// Persistence and retries never extend the supplied end.
+    ///
+    /// # Errors
+    /// Returns the closed SAC verification reasons, or `approval.expired`
+    /// when `now_ms` lies outside the captured interval.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "preserve the public constructor's owned context API"
+    )]
+    pub fn new_sac_payment_pending_until(
+        envelope_xdr: String,
+        context: crate::sac_payment::SacPaymentContext,
+        process_uid: String,
+        created_at_unix_ms: u64,
+        expires_at_unix_ms: u64,
+        now_ms: u64,
+    ) -> Result<Self, crate::error::WalletError> {
+        let payment = crate::sac_payment::verify_sac_payment(&envelope_xdr, &context)?;
+        if now_ms < created_at_unix_ms || now_ms >= expires_at_unix_ms {
+            return Err(super::attest::record_error(&ApprovalError::Expired));
+        }
+        Ok(Self::from_verified_sac_payment_until(
+            envelope_xdr,
+            &payment,
+            process_uid,
+            created_at_unix_ms,
+            expires_at_unix_ms,
+        ))
+    }
+
+    /// Builds an entry from verified facts after the caller checks the interval.
+    fn from_verified_sac_payment_until(
+        envelope_xdr: String,
+        payment: &crate::sac_payment::VerifiedSacPayment,
+        process_uid: String,
+        created_at_unix_ms: u64,
+        expires_at_unix_ms: u64,
+    ) -> Self {
         let mut raw = [0u8; 16];
         OsRng.fill_bytes(&mut raw);
         let envelope_sha256_hex =
             crate::hex::encode(&super::subject::approval_subject_classic(&envelope_xdr));
-        Ok(Self {
+        Self {
             approval_nonce: URL_SAFE_NO_PAD.encode(raw),
             process_uid,
             created_at_unix_ms,
@@ -3690,7 +3737,7 @@ impl PendingApproval {
                 summary_simulated_seq_num: payment.transaction().seq_num.0,
                 envelope_xdr_b64: envelope_xdr,
                 envelope_sha256_hex,
-                sac_payment_context: Some(context),
+                sac_payment_context: Some(payment.context().clone()),
             },
             attestation_blob_b64: None,
             passkey_assertion: None,
@@ -3699,7 +3746,7 @@ impl PendingApproval {
             mainnet_presence: None,
             consent_publication: None,
             subject_kind: SubjectKind::EnvelopeText,
-        })
+        }
     }
 
     /// Applies the policy rule's lifetime and explanation while retaining the wallet-issued nonce.
@@ -4164,8 +4211,8 @@ impl PendingApproval {
     /// - `package_version`: package version from that record.
     /// - `package_shasum`: package SHA-256 from that record.
     /// - `capability`: capability token (e.g. `"sign-payment"`).
-    /// - `destination`: canonical resolved G-strkey destination from the
-    ///   authoritative envelope.
+    /// - `destination`: canonical G, M, or C address for `sign-payment`,
+    ///   or C-strkey for `sign-rule-create`, from the authoritative envelope.
     /// - `asset`: full `"code:issuer"` or `"XLM"` from the authoritative envelope.
     /// - `amount_min_stroops`: bucket lower bound in stroops.
     /// - `amount_max_stroops`: bucket upper bound in stroops.
@@ -5002,7 +5049,7 @@ const TOOLSET_GATE_FIELD_MAX_BYTES: usize = 64;
 /// Validates:
 /// - `toolset_name`: `[a-z0-9-]` charset, 1–64 bytes.
 /// - `capability`: `[a-z0-9-]` charset, 1–64 bytes.
-/// - `destination`: a canonical G account or M address for `sign-payment`;
+/// - `destination`: a canonical G, M, or C address for `sign-payment`;
 ///   otherwise `^[GC][A-Z2-7]{55}$`. [`DestinationCheck::Shape`] admits a
 ///   stored `sign-payment` destination of that shape or `^M[A-Z2-7]{68}$`,
 ///   and each use of the entry checks the canonical form.
@@ -5055,8 +5102,8 @@ fn validate_toolset_first_invoke_gate_invariants(
         );
     }
 
-    // destination: a `sign-payment` destination is a canonical G account or
-    // M address. Other capabilities keep a G- or C-shaped strkey:
+    // destination: a `sign-payment` destination is a canonical G, M, or
+    // C address. Other capabilities keep a G- or C-shaped strkey:
     // `sign-rule-create` carries the smart-account contract it proposes
     // against, so a different smart account re-prompts.
     let shaped = strkey_shaped(destination, b"GC", 56);
@@ -5742,7 +5789,7 @@ impl PendingApprovalStore {
     }
 
     /// Refuses a use of the entry [`Self::get`] selects for `approval_nonce`
-    /// when its payment destination is not a canonical G account or M address.
+    /// when its destination fails the classic, contextual SAC, or grant checks.
     fn refuse_destination(&self, approval_nonce: &str) -> Result<(), ApprovalError> {
         match self.get(approval_nonce) {
             Some(entry) if holds_refused_destination(&entry.kind) => {
@@ -5876,7 +5923,7 @@ impl PendingApprovalStore {
     /// - [`ApprovalError::Expired`] if the entry's TTL has elapsed.
     /// - [`ApprovalError::AlreadyAttested`] if the blob is already set.
     /// - [`ApprovalError::DestinationRefused`] if the entry's payment
-    ///   destination is not a canonical G account or M address.
+    ///   destination fails the classic, contextual SAC, or grant checks.
     /// - [`ApprovalError::WrongKind`] if the entry is not a supported
     ///   digest-attested approval kind.
     /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
@@ -6166,7 +6213,7 @@ impl PendingApprovalStore {
     ///
     /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
     /// - [`ApprovalError::DestinationRefused`] if the entry's payment
-    ///   destination is not a canonical G account or M address; the entry
+    ///   destination fails the classic, contextual SAC, or grant checks; the entry
     ///   stays unchanged.
     /// - [`ApprovalError::InvalidEntry`] if `tx_hash` is not 64 lowercase hex
     ///   characters.
@@ -7630,6 +7677,11 @@ mod tests {
     #[test]
     fn malformed_payment_destinations_refuse_construction() {
         for destination in malformed_payment_destinations() {
+            if crate::sac_payment::is_canonical_contract(&destination) {
+                assert!(payment_entry_to(&destination).is_err());
+                assert!(toolset_gate_to("sign-payment", &destination).is_ok());
+                continue;
+            }
             for err in [
                 payment_entry_to(&destination).unwrap_err(),
                 toolset_gate_to("sign-payment", &destination).unwrap_err(),
@@ -7664,6 +7716,11 @@ mod tests {
                 payment_entry_to(&m_max).unwrap(),
                 toolset_gate_to("sign-payment", &m_max).unwrap(),
             ] {
+                if crate::sac_payment::is_canonical_contract(&malformed)
+                    && matches!(entry.kind, ApprovalKind::ToolsetFirstInvokeGate { .. })
+                {
+                    continue;
+                }
                 let nonce = entry.approval_nonce.clone();
                 let dir = TempDir::new().unwrap();
                 let path = dir.path().join("default.toml");
@@ -7712,7 +7769,7 @@ mod tests {
         drop(store);
         let reopened = PendingApprovalStore::open(path).unwrap();
         assert_eq!(stored_destination(&reopened.entries[0]), contract);
-        assert!(toolset_gate_to("sign-payment", &contract).is_err());
+        assert!(toolset_gate_to("sign-payment", &contract).is_ok());
     }
 
     /// Replaces the stored destination of a payment summary or a request.
@@ -11560,7 +11617,7 @@ amount_max_stroops = 1000000
         );
         assert_reason_exact(
             &toolset_gate_reason(name, capability, "creda_bad_value_mark7", "XLM", 0, 1),
-            "a sign-payment destination must be a canonical G account or M address; repair \
+            "a sign-payment destination must be a canonical G, M, or C address; repair \
              the pending approval record.",
             &["creda_bad_value_mark7", "creda", "mark7"],
         );

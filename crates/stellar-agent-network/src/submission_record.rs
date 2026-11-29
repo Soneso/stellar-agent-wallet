@@ -199,6 +199,38 @@ pub struct SubmissionIntent {
     pub destinations: PaymentDestinations,
 }
 
+impl SubmissionIntent {
+    /// Binds verified single-SAC provenance to this exact submission.
+    /// The existing recorder and recovery retain it through reservations and receipts.
+    /// No unverified contract-call shape supplies a C destination.
+    ///
+    /// # Errors
+    /// Returns the closed invalid-payment refusal for a different network,
+    /// source, sequence, or transaction hash, or an envelope hashing failure.
+    pub fn with_sac_payment(
+        mut self,
+        payment: &stellar_agent_core::sac_payment::VerifiedSacPayment,
+    ) -> Result<Self, WalletError> {
+        let envelope = stellar_xdr::TransactionEnvelope::Tx(stellar_xdr::TransactionV1Envelope {
+            tx: payment.transaction().clone(),
+            signatures: Default::default(),
+        });
+        if self.chain_scope.chain() != payment.context().chain()
+            || self.source != payment.summary().source
+            || self.sequence != payment.transaction().seq_num.0
+            || self.tx_hash
+                != crate::submit::compute_local_tx_hash_hex(
+                    &envelope,
+                    payment.context().chain().network_passphrase(),
+                )?
+        {
+            return Err(stellar_agent_core::sac_payment::SacPaymentError::Invalid.into());
+        }
+        self.destinations = PaymentDestinations::from_sac_payment(payment);
+        Ok(self)
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // SubmissionOutcome
 // ─────────────────────────────────────────────────────────────────────────────
@@ -495,6 +527,7 @@ pub fn end_operation_attempt_committed(
 /// MCP server owns, and the approval entry exists only on a commit path that
 /// presented one.
 pub struct WalletSubmissionRecorder<'a> {
+    sac_payment: Option<stellar_agent_core::sac_payment::VerifiedSacPayment>,
     signing_sizing: Option<stellar_agent_core::policy::v1::CheckedSizing>,
     witness: Option<stellar_agent_core::audit_log::CrossCheckRecord>,
     profile: &'a Profile,
@@ -601,6 +634,7 @@ impl<'a> WalletSubmissionRecorder<'a> {
         now_ms: u64,
     ) -> Self {
         Self {
+            sac_payment: None,
             signing_sizing: None,
             profile,
             profile_name: profile_name.into(),
@@ -624,6 +658,32 @@ impl<'a> WalletSubmissionRecorder<'a> {
             pre_exposure_ledger: None,
             observation: None,
             committed: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Supplies verified C provenance for submission callbacks.
+    /// Each callback receiving a transaction binds these facts before projection,
+    /// including the authorized pre-send callback.
+    /// A pre-send mismatch ends an attached attempt as `NotSent` with the refusal code.
+    #[must_use]
+    pub fn with_sac_payment(
+        mut self,
+        payment: stellar_agent_core::sac_payment::VerifiedSacPayment,
+    ) -> Self {
+        self.sac_payment = Some(payment);
+        self
+    }
+
+    fn sac_intent<'i>(
+        &self,
+        intent: &'i SubmissionIntent,
+    ) -> Result<std::borrow::Cow<'i, SubmissionIntent>, WalletError> {
+        match &self.sac_payment {
+            Some(payment) => intent
+                .clone()
+                .with_sac_payment(payment)
+                .map(std::borrow::Cow::Owned),
+            None => Ok(std::borrow::Cow::Borrowed(intent)),
         }
     }
 
@@ -731,8 +791,8 @@ impl<'a> WalletSubmissionRecorder<'a> {
         self
     }
 
-    /// Ends the operation attempt as `NotSent` for a submission the submit
-    /// layer refused before any pre-send record. Without an operation
+    /// Ends the operation attempt as `NotSent` for a refusal before sending,
+    /// including a contract-fact mismatch in a pre-send callback. Without an operation
     /// attempt or an audit writer it does nothing.
     pub fn end_unsent_attempt(&self, code: &str) {
         self.end_attempt(&AttemptEnd::NotSent {
@@ -1108,8 +1168,12 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
         intent: &SubmissionIntent,
         binding: &crate::IntentBinding<'_>,
     ) -> Result<(), WalletError> {
+        let projected = self
+            .sac_intent(intent)
+            .inspect_err(|error| self.end_unsent_attempt(error.code()))?;
+        let intent = projected.as_ref();
         let Some(id) = binding.exposure.intent_id() else {
-            return self.pre_send(intent).await;
+            return self.pre_send_inner(intent, None);
         };
         self.require_submission_scope(intent)
             .map_err(crate::signed_intent::store_refusal)?;
@@ -1129,7 +1193,10 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
     }
 
     async fn pre_send(&self, intent: &SubmissionIntent) -> Result<(), WalletError> {
-        self.pre_send_inner(intent, None)
+        let projected = self
+            .sac_intent(intent)
+            .inspect_err(|error| self.end_unsent_attempt(error.code()))?;
+        self.pre_send_inner(projected.as_ref(), None)
     }
 
     async fn pre_send_authorized(
@@ -1137,12 +1204,22 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
         intent: &SubmissionIntent,
         grant: MainnetSubmitGrant,
     ) -> Result<AuthorizationConsumed, WalletError> {
-        self.consume_for_submission(intent, grant)
+        let projected = self
+            .sac_intent(intent)
+            .inspect_err(|error| self.end_unsent_attempt(error.code()))?;
+        self.consume_for_submission(projected.as_ref(), grant)
             .map_err(|error| error.report("pre_send_authorized"))
             .inspect_err(|error| self.end_unsent_attempt(error.code()))
     }
 
     async fn outcome(&self, intent: &SubmissionIntent, outcome: &SubmissionOutcome) {
+        let Ok(projected) = self.sac_intent(intent) else {
+            tracing::warn!(
+                "submission record: mismatched contract facts; receipt and reservation retained"
+            );
+            return;
+        };
+        let intent = projected.as_ref();
         if let Err(error) = self.require_submission_scope(intent) {
             tracing::warn!(profile = %self.profile_name, tool = %self.tool, ?error,
                 "submission record: outcome not recorded; the receipt and reservation stand until reconciliation");
@@ -3661,6 +3738,375 @@ mod tests {
             .expect("the source and sequence are free again");
     }
 
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn contract_submission_recovery_retains_exact_provenance() {
+        use stellar_agent_core::approval::{ApprovalKind, IntentAsset, fixtures};
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::caip2::Caip2;
+        use stellar_xdr::{Limits, ReadXdr};
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let sample = fixtures::sac_payment_pending(Caip2::Testnet, IntentAsset::Native);
+        let ApprovalKind::PaymentSimulated {
+            envelope_xdr_b64,
+            sac_payment_context: Some(context),
+            ..
+        } = &sample.kind
+        else {
+            unreachable!("SAC fixture");
+        };
+        let payment =
+            stellar_agent_core::sac_payment::verify_sac_payment(envelope_xdr_b64, context).unwrap();
+        let value = stellar_agent_core::policy::v1::value::derive_value_class(
+            "stellar_pay_commit",
+            &payment.policy_args(),
+        );
+        let leg = ValueLegRecord::from_payment_leg(value.sole_value_leg().unwrap()).unwrap();
+        assert_eq!(
+            leg.destination_sha256.as_deref(),
+            Some("141bc40836f98ac606b04502c74283d06d6b427ed329bac4686a38b6d5c108d8")
+        );
+        let envelope =
+            stellar_xdr::TransactionEnvelope::from_xdr_base64(envelope_xdr_b64, Limits::none())
+                .unwrap();
+        let original = SubmissionIntent {
+            chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+            envelope_hash: crate::submit::envelope_hash_hex(envelope_xdr_b64),
+            tx_hash: crate::submit::compute_local_tx_hash_hex(
+                &envelope,
+                Caip2::Testnet.network_passphrase(),
+            )
+            .unwrap(),
+            source: payment.summary().source,
+            sequence: payment.transaction().seq_num.0,
+            max_time: 0,
+            submission_ledger: 123,
+            submission_anchor: None,
+            send_by_ms: None,
+            destinations: PaymentDestinations::None,
+        };
+        let intent = original.clone().with_sac_payment(&payment).unwrap();
+        let expected = PaymentDestinations::Single(
+            "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ".into(),
+        );
+        assert_eq!(intent.destinations, expected);
+        for defect in 0..4 {
+            let mut changed = original.clone();
+            match defect {
+                0 => {
+                    changed.chain_scope = crate::policy_state::ChainScope::for_chain(Caip2::Mainnet)
+                }
+                1 => changed.source = format!("{}", stellar_strkey::ed25519::PublicKey([9; 32])),
+                2 => changed.sequence += 1,
+                _ => changed.tx_hash = "00".repeat(32),
+            }
+            assert_eq!(
+                changed.with_sac_payment(&payment).unwrap_err().code(),
+                "validation.contract_payment_invalid"
+            );
+        }
+        for outcome in [
+            SubmissionOutcome::TransportAfterSend {
+                error: "response lost".into(),
+            },
+            SubmissionOutcome::Rejected {
+                code: "network.refused".into(),
+                error: "refused".into(),
+            },
+            SubmissionOutcome::Timeout {
+                tx_hash: intent.tx_hash.clone(),
+            },
+            SubmissionOutcome::Success {
+                ledger: 124,
+                created_at: Some(1),
+            },
+            SubmissionOutcome::NotSent {
+                code: "network.refused".into(),
+                error: "no attempt".into(),
+            },
+        ] {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut profile = Profile::builder_testnet("contract", "s", "n", "a").build();
+            profile.audit_log_path = dir.path().join("audit.jsonl");
+            let audit = Arc::new(Mutex::new(
+                AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+            ));
+            let receipts = ReceiptStore::open_at(dir.path(), "contract").unwrap();
+            let window = PersistedWindowStore::at_path(dir.path().join("contract.window"));
+            let make = || {
+                WalletSubmissionRecorder::new(
+                    &profile,
+                    "contract",
+                    "stellar_pay_commit",
+                    Some("stellar:testnet".into()),
+                    PolicyDecision::Allow,
+                    vec![leg.clone()],
+                    vec![WindowEntry::new(
+                        StateKey::new("contract", 1, "native", 86_400),
+                        1000,
+                        1,
+                        WindowLimit::Amount {
+                            asset: "native".into(),
+                            window: "1d".into(),
+                            max_stroops: 1000,
+                        },
+                    )],
+                    ReceiptStore::open_at(dir.path(), "contract").unwrap(),
+                    PersistedWindowStore::at_path(dir.path().join("contract.window")),
+                    Some(audit.clone()),
+                    None,
+                    "request",
+                    1000,
+                )
+                .with_sac_payment(payment.clone())
+            };
+            let recorder = make();
+            let mut sends = 0;
+            let (plan, _) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let exposure = crate::IntentProof::new(None, plan.clone()).expose();
+            recorder
+                .pre_send_bound(&original, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+                .unwrap();
+            if !matches!(outcome, SubmissionOutcome::NotSent { .. }) {
+                sends += 1;
+            }
+            let mut wrong = original.clone();
+            wrong.tx_hash = "00".repeat(32);
+            assert_eq!(
+                recorder.pre_send(&wrong).await.unwrap_err().code(),
+                "validation.contract_payment_invalid"
+            );
+            let linked = crate::IntentProof::new(Some("unrelated".into()), plan).expose();
+            assert_eq!(
+                recorder
+                    .pre_send_bound(&wrong, &crate::IntentBinding::new(&linked, &envelope))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "validation.contract_payment_invalid"
+            );
+            recorder
+                .outcome(
+                    &wrong,
+                    &SubmissionOutcome::Success {
+                        ledger: 999,
+                        created_at: None,
+                    },
+                )
+                .await;
+            assert_eq!(
+                receipts.get(&intent.envelope_hash).unwrap().unwrap().status,
+                ReceiptStatus::Pending
+            );
+            recorder.outcome(&original, &outcome).await;
+            if matches!(outcome, SubmissionOutcome::Success { .. }) {
+                std::fs::write(receipts.file_path().unwrap(), b"{}").unwrap();
+                assert!(receipts.get(&intent.envelope_hash).unwrap().is_none());
+                recorder.outcome(&original, &outcome).await;
+                assert_eq!(
+                    receipts
+                        .get(&intent.envelope_hash)
+                        .unwrap()
+                        .unwrap()
+                        .destinations,
+                    expected,
+                    "a missing receipt is rebuilt with the verified destination"
+                );
+            }
+            if !matches!(
+                outcome,
+                SubmissionOutcome::Success { .. } | SubmissionOutcome::NotSent { .. }
+            ) {
+                assert!(
+                    window
+                        .holds_reservation(&profile, &intent.envelope_hash)
+                        .unwrap(),
+                    "uncertain C send retains its hold"
+                );
+            }
+            drop(recorder);
+            let reopened = make();
+            if matches!(outcome, SubmissionOutcome::NotSent { .. }) {
+                assert_eq!(sends, 0);
+                assert!(receipts.get(&intent.envelope_hash).unwrap().is_none());
+                assert!(window.pending_reservations(&profile).unwrap().is_empty());
+                reopened.pre_send(&original).await.unwrap();
+                sends += 1;
+                reopened
+                    .outcome(
+                        &original,
+                        &SubmissionOutcome::Timeout {
+                            tx_hash: intent.tx_hash.clone(),
+                        },
+                    )
+                    .await;
+            }
+            match reopened.pre_send(&original).await {
+                Ok(()) => sends += 1,
+                Err(error) => assert_eq!(error.code(), "submission.tx_already_submitted"),
+            }
+            assert_eq!(sends, 1);
+            let state =
+                stellar_agent_core::policy::v1::criteria::state_store::PolicyStateStore::new();
+            window
+                .load_into_at("contract", &profile, &state, 1000)
+                .unwrap();
+            assert_eq!(
+                state
+                    .query_window(&StateKey::new("contract", 1, "native", 86_400), 1000)
+                    .unwrap(),
+                (1, 1),
+                "one debit after retry"
+            );
+            assert_eq!(
+                receipts
+                    .get(&intent.envelope_hash)
+                    .unwrap()
+                    .unwrap()
+                    .destinations,
+                expected
+            );
+            if !matches!(outcome, SubmissionOutcome::Success { .. }) {
+                let held = window.pending_reservations(&profile).unwrap();
+                assert_eq!(held.len(), 1);
+                assert_eq!(held[0].destinations, expected);
+            }
+            let rows = std::fs::read_to_string(&profile.audit_log_path).unwrap();
+            assert_eq!(
+                rows.matches("value_action_pending").count(),
+                if matches!(outcome, SubmissionOutcome::NotSent { .. }) {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert!(
+                rows.contains("141bc40836f98ac606b04502c74283d06d6b427ed329bac4686a38b6d5c108d8")
+            );
+            assert!(!rows.contains("CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ"));
+        }
+    }
+
+    fn contract_submission(
+        chain: stellar_agent_core::profile::caip2::Caip2,
+    ) -> (
+        stellar_agent_core::sac_payment::VerifiedSacPayment,
+        stellar_xdr::TransactionEnvelope,
+        SubmissionIntent,
+    ) {
+        use stellar_agent_core::approval::{ApprovalKind, IntentAsset, fixtures};
+        use stellar_xdr::{Limits, ReadXdr};
+        let sample = fixtures::sac_payment_pending(chain, IntentAsset::Native);
+        let ApprovalKind::PaymentSimulated {
+            envelope_xdr_b64,
+            sac_payment_context: Some(context),
+            ..
+        } = &sample.kind
+        else {
+            unreachable!("SAC fixture");
+        };
+        let payment =
+            stellar_agent_core::sac_payment::verify_sac_payment(envelope_xdr_b64, context).unwrap();
+        let envelope =
+            stellar_xdr::TransactionEnvelope::from_xdr_base64(envelope_xdr_b64, Limits::none())
+                .unwrap();
+        let intent = SubmissionIntent {
+            chain_scope: crate::policy_state::ChainScope::for_chain(chain),
+            envelope_hash: crate::submit::envelope_hash_hex(envelope_xdr_b64),
+            tx_hash: crate::submit::compute_local_tx_hash_hex(
+                &envelope,
+                chain.network_passphrase(),
+            )
+            .unwrap(),
+            source: payment.summary().source,
+            sequence: payment.transaction().seq_num.0,
+            max_time: 0,
+            submission_ledger: 123,
+            submission_anchor: None,
+            send_by_ms: None,
+            destinations: PaymentDestinations::None,
+        };
+        (payment, envelope, intent)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn contract_bound_submission_projects_an_admitted_intent() {
+        use stellar_agent_core::policy::v1::{CheckedSizing, SizingBasis};
+        use stellar_agent_core::profile::caip2::Caip2;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let (payment, envelope, original) = contract_submission(Caip2::Testnet);
+        let stellar_xdr::OperationBody::InvokeHostFunction(op) =
+            &payment.transaction().operations[0].body
+        else {
+            unreachable!("SAC invocation");
+        };
+        let plan = crate::SignedIntentPlan::new(
+            Caip2::Testnet.network_passphrase(),
+            &original.source,
+            &original.source,
+            original.sequence,
+            crate::intent_xdr_hash(&op.host_function).unwrap(),
+            op.auth
+                .iter()
+                .map(|entry| crate::IntentSubject::of_entry(entry, &original.source).unwrap())
+                .collect(),
+            None,
+        )
+        .unwrap();
+        let profile = Profile::builder_testnet("contract", "s", "n", "a").build();
+        let dir = tempfile::tempdir().unwrap();
+        let receipts = ReceiptStore::open_at(dir.path(), "contract").unwrap();
+        let window = PersistedWindowStore::at_path(dir.path().join("contract.window"));
+        let entries = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60)
+            .0
+            .legs()
+            .to_vec();
+        let recorder = WalletSubmissionRecorder::new(
+            &profile,
+            "contract",
+            "stellar_pay_commit",
+            Some("stellar:testnet".into()),
+            PolicyDecision::Allow,
+            vec![],
+            entries.clone(),
+            receipts.clone(),
+            window.clone(),
+            None,
+            None,
+            "request",
+            1000,
+        )
+        .with_signing_sizing(CheckedSizing::for_test(SizingBasis::MeasuredValue, entries).unwrap())
+        .with_sac_payment(payment.clone());
+        let exposure = recorder.admit_signed_intent(&plan).await.unwrap().expose();
+        assert!(exposure.intent_id().is_some(), "the intent is admitted");
+        recorder
+            .pre_send_bound(&original, &crate::IntentBinding::new(&exposure, &envelope))
+            .await
+            .unwrap();
+        assert_eq!(
+            receipts
+                .get(&original.envelope_hash)
+                .unwrap()
+                .unwrap()
+                .destinations,
+            PaymentDestinations::from_sac_payment(&payment)
+        );
+    }
+
     /// Runs the in-lock duplicate backstop: a first submission reserves the
     /// bytes, its receipt is lost, and a resend of the same bytes skips the
     /// window pre-check. `before_resend` runs between the receipt loss and
@@ -3961,6 +4407,63 @@ mod tests {
             }
         }
 
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn authorized_contract_submission_binds_before_projection() {
+            use stellar_agent_core::profile::caip2::Caip2;
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            let fx = LedgerFixture::new("contract-authorized", NOW);
+            let (payment, _, intent) = contract_submission(Caip2::Mainnet);
+            let sub = Submission {
+                binding: DomainBinding::Transaction {
+                    unsigned_envelope_sha256: decode_intent_hash(&intent.envelope_hash).unwrap(),
+                    tx_hash: decode_intent_hash(&intent.tx_hash).unwrap(),
+                    source: intent.source.clone(),
+                    sequence: intent.sequence,
+                },
+                intent,
+            };
+            let holds = holds(&fx, 100);
+            let (id, authorization) = grant(&fx, &sub, &holds, "contract-wrong");
+            let recorder = fx
+                .recorder(holds.clone(), Some(Arc::clone(&fx.writer)))
+                .with_sac_payment(payment.clone());
+            let mut wrong = sub.intent.clone();
+            wrong.tx_hash = "00".repeat(32);
+            assert_eq!(
+                recorder
+                    .pre_send_authorized(&wrong, MainnetSubmitGrant::Tx(authorization))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "validation.contract_payment_invalid"
+            );
+            assert!(fx.is_open(id));
+            assert!(receipt(&fx, &wrong).is_none());
+            assert_eq!(reservations(&fx), 0);
+            assert!(fx.audit_kinds().is_empty());
+            let fx = LedgerFixture::new("contract-matching", NOW);
+            let holds = vec![fixtures::hold(&fx.name, fx.now, 100)];
+            let recorder = fx
+                .recorder(holds.clone(), Some(Arc::clone(&fx.writer)))
+                .with_sac_payment(payment.clone());
+            let (id, authorization) = grant(&fx, &sub, &holds, "contract-matching");
+            let proof = recorder
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .await
+                .unwrap();
+            assert_eq!(proof.authorization_id(), id);
+            assert!(!fx.is_open(id));
+            let expected = PaymentDestinations::from_sac_payment(&payment);
+            assert_eq!(receipt(&fx, &sub.intent).unwrap().destinations, expected);
+            assert_eq!(
+                fx.window.pending_reservations(&fx.profile).unwrap()[0].destinations,
+                expected
+            );
+        }
+
         /// A grant is consumed with the submission: the record is used, its
         /// holds are the submission's pending records, the pending row is
         /// written, the receipt is claimed and marked submitted, and the proof
@@ -4090,6 +4593,75 @@ mod tests {
             let auth = fx.authorization_record(authorization);
             assert_eq!(auth["native_release"]["class"], "proved_unspent", "{auth}");
             assert_eq!(auth["native_release"]["bound"], "always", "{auth}");
+        }
+
+        enum ContractPreSendEntry {
+            Plain,
+            Bound,
+            Authorized,
+        }
+
+        async fn assert_contract_mismatch_ends_attempt(entry: ContractPreSendEntry) {
+            use stellar_agent_core::profile::caip2::Caip2;
+
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            let fx = LedgerFixture::new("contract-mismatch-attempt", NOW);
+            let (attempt, authorization) =
+                fx.linked_attempt(submission().binding, &[], "contract-mismatch");
+            let id = authorization.id();
+            assert_eq!(fx.operation_record(attempt)["state"], "sending");
+            let (payment, envelope, mut wrong) = contract_submission(Caip2::Mainnet);
+            wrong.tx_hash = "00".repeat(32);
+            let recorder = fx
+                .recorder(vec![], Some(Arc::clone(&fx.writer)))
+                .with_operation(Some(attempt))
+                .with_sac_payment(payment);
+            let error = match entry {
+                ContractPreSendEntry::Plain => recorder.pre_send(&wrong).await.unwrap_err(),
+                ContractPreSendEntry::Bound => {
+                    let (plan, _) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+                    let exposure = crate::IntentProof::new(None, plan).expose();
+                    recorder
+                        .pre_send_bound(&wrong, &crate::IntentBinding::new(&exposure, &envelope))
+                        .await
+                        .unwrap_err()
+                }
+                ContractPreSendEntry::Authorized => {
+                    let staged = crate::submission_flow::StageMarkedRecorder::new(recorder);
+                    let error = staged
+                        .pre_send_authorized(&wrong, MainnetSubmitGrant::Tx(authorization))
+                        .await
+                        .unwrap_err();
+                    assert!(staged.pre_send_entered());
+                    error
+                }
+            };
+            assert_eq!(error.code(), "validation.contract_payment_invalid");
+            assert_not_sent(&fx, attempt, id, "validation.contract_payment_invalid");
+            assert!(receipt(&fx, &wrong).is_none());
+            assert_eq!(reservations(&fx), 0);
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn contract_mismatch_in_pre_send_ends_attempt() {
+            assert_contract_mismatch_ends_attempt(ContractPreSendEntry::Plain).await;
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn contract_mismatch_in_pre_send_bound_ends_attempt() {
+            assert_contract_mismatch_ends_attempt(ContractPreSendEntry::Bound).await;
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn contract_mismatch_in_pre_send_authorized_ends_attempt() {
+            assert_contract_mismatch_ends_attempt(ContractPreSendEntry::Authorized).await;
         }
 
         /// A signer refusal after the attempt began ends it as `NotSent` with

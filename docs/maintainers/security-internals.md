@@ -104,8 +104,11 @@ Compatibility covers existing G/M records read by this reader.
 
 Approval JSON, local and remote pages, and CLI summaries show the full C
 recipient. Available resource and inclusion fees accompany the total fee.
-An intent supplies its total cap; an envelope-only record supplies no cap or
-signed-policy origin. The mainnet transaction confirmation entry requires a
+An intent supplies its total bound. `PendingApprovalView::sac_payment` checks
+the retained entry against that intent and the current verified policy digest.
+It displays the smaller intent and policy cap, with `signed_policy` or
+`testnet_default` provenance. An envelope-only record supplies no cap or origin.
+The mainnet transaction confirmation entry requires a
 classic envelope because the payment verb refuses a contract recipient before
 confirmation. These offline primitives do not enable contract execution.
 
@@ -277,7 +280,7 @@ The attestation tag is keyed by the live `attestation_key_id` entry. Rotating th
 
 Four approval kinds bind extra fields by hashing them into the 32-byte slot that `compute_attestation` treats as `envelope_sha256`. Each uses a versioned domain-separation tag. A layout change bumps the tag, and digests under the previous tag do not verify.
 
-- `ToolsetFirstInvokeGate`: `compute_toolset_gate_digest` hashes `TOOLSET_GATE_DOMAIN_TAG` (`stellar-agent-toolset-grant:v2`) first. Length-prefixed `toolset_name`, `install_id`, `package_version`, `package_shasum`, `capability`, `destination`, and `asset` follow, then `amount_min_stroops` and `amount_max_stroops` as fixed-width big-endian `i64`. The destination is the stored text: a G or M address for `sign-payment`, or a C-strkey for `sign-rule-create`. `verify_toolset_gate_attestation` recomputes this digest and feeds it through `verify_attestation`.
+- `ToolsetFirstInvokeGate`: `compute_toolset_gate_digest` hashes `TOOLSET_GATE_DOMAIN_TAG` (`stellar-agent-toolset-grant:v2`) first. Length-prefixed `toolset_name`, `install_id`, `package_version`, `package_shasum`, `capability`, `destination`, and `asset` follow, then `amount_min_stroops` and `amount_max_stroops` as fixed-width big-endian `i64`. The destination is the stored text: a G, M, or C address for `sign-payment`, or a C-strkey for `sign-rule-create`. `verify_toolset_gate_attestation` recomputes this digest and feeds it through `verify_attestation`.
 - `TrustlineClawbackOptIn`: `compute_trustline_clawback_opt_in_digest` hashes `TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG` (`stellar-agent-trustline-clawback-opt-in:v1`) followed by length-prefixed `network`, `code`, `issuer`.
 
 - `RuleProposalSimulated`: `rule_proposal_digest` hashes `PROPOSAL_DIGEST_TAG` (`stellar-agent-rule-proposal:v2\0`) followed by account, network passphrase, chain id, summary line, snapshot version, context variant and payload, name, optional expiry, signers, policies, authorization rule ids, then override flags.
@@ -323,7 +326,7 @@ JSON uses snake_case variant tags, 64 lowercase hex characters for the policy di
 
 A matching grant names the current install identity, package version and package shasum. It requires a version 3 HMAC that verifies under the profile's attestation key and profile/chain binding. It must be unexpired, with a lifetime of at most 30 days, and issued no later than the current time and at or after the second following the current installation. An invalid install time honors no grant. Consent issued in the install second re-prompts once. A forged or edited grant suppresses nothing.
 
-A `sign-payment` grant destination is a canonical, checksum-valid G account or M address, parsed by `payment_accounts::PaymentAccount`. Construction, deserialization, store insertion, and the pending request's invariants refuse any other text, including C, W, and noncanonical spellings. A G grant covers its account and every M address of that account, which credit the same balance. An M grant covers only its complete M address, so another ID or the base account re-prompts. Other capabilities compare the destination text exactly; `sign-rule-create` keeps its smart-account C-strkey. Coverage never rewrites a grant, and the attestation binds the stored destination bytes: an M grant and its base G grant have different digests.
+A `sign-payment` grant destination is a canonical, checksum-valid G, M, or C address. `payment_accounts::PaymentAccount` parses G and M; the SAC contract parser checks C. Construction, deserialization, store insertion, and the pending request's invariants refuse W and noncanonical spellings. A G grant covers its account and every M address of that account, which credit the same balance. An M grant covers only its complete M address, so another ID or the base account re-prompts. A C grant covers only that C address. G grants never cover C. Other capabilities compare the destination text exactly; `sign-rule-create` keeps its smart-account C-strkey. Coverage never rewrites a grant, and the attestation binds the stored destination bytes: an M grant and its base G grant have different digests.
 
 At construction, strict deserialization, and store insertion, a `PaymentSimulated` entry's `summary_to` must be a canonical C contract with `sac_payment_context`, or a canonical G account or M address without it. Existing checksum-valid G records load without changing their destination or attestation bytes.
 
@@ -2050,11 +2053,12 @@ Stateful spending criteria read amounts and counts from `PolicyStateStore`. Conf
   observations, and authorization links, dispositions and release rows. Every
   successor uses at least version 12, which carries total-budget epochs and an optional retired digest.
   An authenticated recovery run record requires version 13 (`WIRE_VERSION_RECOVERY_RUN`). Builds capped at 12 refuse it.
-  Destination fields on records, consumption bindings, or accounting expiries require version 14 (`WIRE_VERSION_DESTINATION`). Builds capped at 13 refuse it.
+  Destination fields on records, consumption bindings, or accounting expiries require at least version 14 (`WIRE_VERSION_DESTINATION`). Builds capped at 13 refuse it.
   Final total-budget charges and settled sums require version 15 (`WIRE_VERSION_TOTAL_SUMS`). Builds capped at 14 refuse it.
   Total-budget intent legs require version 16 (`WIRE_VERSION_TOTAL_INTENTS`). Builds capped at 15 refuse both current and prepared images.
   Canonical authorization lineage requires version 17 (`WIRE_VERSION_CANONICAL_LINEAGE`). Builds capped at 16 refuse it.
   The native coverage marker requires version 18 (`WIRE_VERSION_NATIVE_COVERAGE`). Builds capped at 17 refuse it, and a marker in a file below version 18 is invalid.
+  Canonical C payment provenance requires version 19 (`WIRE_VERSION_CONTRACT_DESTINATION`). Readers capped at 18 or 16 refuse it before writing.
   Each committed version floor stays after its fields are removed.
 - Authorization ledger: open and claimed records hold window capacity outside the bucket records. Durable admission counts every total hold until a committed sweep removes it. Hydration counts total holds as an ordinary writer's sweep would leave them at its clock reading. Legacy reconciliation and confirmation operate on bucket records. Checked failure or non-inclusion can release an attempt's total holds; its other claimed holds remain charged. Expiry is measured on the store's own clock, and a transaction sweeps expired authorizations under the lock before it counts. Invalidation or expiry releases only unclaimed holds. A signing claim records its time before the signer runs. Expiry converts claimed holds to confirmed spend dated at the claim and bound to its chain. A consumed transaction authorization's holds become submission pending records; a consumed Soroban intent's become confirmed authorized spend. Settled history is pruned after the retention window once its approval ends; open and claimed records stay. A record of a value-holding or fee-holding domain without a release row also stays, whatever its link, age or the store clock. A window state reset keeps every record whose approval can still be presented and every such unreleased record, and settles a record that holds capacity as expired.
 - Key: the profile's `policy_window_state_key_id` keyring coordinate (`stellar-agent-policy-window-<profile>` by convention), lazily minted on first write.
@@ -2078,10 +2082,12 @@ Stateful spending criteria read amounts and counts from `PolicyStateStore`. Conf
 A total debit leaves its sum in four ways. An unclaimed hold is invalidated, or a committed sweep expires it. A checked failure or non-inclusion of its own attempt releases it once. The writer that reserved it cancels it before the signed bytes leave the process. Every other transition keeps it counted, including operator clears, accounting expiry, and other cancellations. A fee that a failed transaction paid stays charged.
 
 `select_wire_version` writes version 12 unless stored fields or a committed floor require a higher version.
-A recovery run record requires at least version 13; destination fields require version 14; final total-budget charges and settled sums require version 15. Each committed floor stays after pruning.
+A recovery run record requires at least version 13; destination fields require at least version 14; final total-budget charges and settled sums require version 15. Each committed floor stays after pruning.
 Total-bearing intents require version 16. A committed version 16 floor stays after collection or cancellation.
 Canonical authorization intent digests and attempt predecessors require version 17. That floor stays after collection.
-Every write carries the native coverage marker, so it selects version 18 and keeps that floor.
+Every write carries the native coverage marker, so it selects at least version 18 and keeps that floor.
+Canonical C provenance in reservations, consumptions, or accounting expiries selects version 19.
+A committed version 19 floor remains after those records are collected.
 Absent lineage fields retain their legacy serialized form. Duplicate or unknown fields refuse the authenticated file.
 Builds capped at 12 refuse version 13, builds capped at 13 refuse version 14, and builds capped at 14 refuse version 15 with `UnsupportedVersion`.
 
@@ -2130,7 +2136,7 @@ Intents without an authenticated purpose remain open. Calls whose authorization 
 
 Timelock envelopes carry an exact maximum ledger before signing. The maximum ledger is exclusive.
 
-Snapshots containing signed intents or intent links need version 9 or later. Every write uses version 18. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
+Snapshots containing signed intents or intent links need version 9 or later. Writes without C provenance or a committed C floor use version 18. C provenance requires version 19. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
 
 An unavailable observation leaves retained charges unchanged while the policy check continues. Read only tools and preparation requests acquire no charge closure witnesses.
 
