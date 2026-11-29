@@ -637,7 +637,7 @@ refusals after an enabled profile's oracle is removed or moved.
 A process with `STELLAR_AGENT_KEYRING_BACKEND` set to
 any value is refused in every mode with
 `network.mainnet_keyring_backend_unsupported` before the keyring initializes:
-mainnet needs the platform keyring.
+running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring.
 Before the first nonce is written, a signed v2 policy
 establishes the pin with its verified sequence, digest, and owner.
 Create and sign that policy before running the ceremony.
@@ -1258,7 +1258,8 @@ Declining the prompt exits `1` with `error.code` `credentials.delete_canceled`; 
 The command renders the pending request alongside the serving profile context.
 The recorded process uid must match the approving local user.
 Consent records an HMAC attestation, or persists a toolset grant and consumes its pending request.
-The versioned HMAC binds the profile name, CAIP-2 chain id, approval nonce, digest, and process uid.
+Pending-approval attestations bind the profile, chain, nonce, subject digest, process uid, approval kind, creation time, expiry, and approver.
+Mainnet attestations also bind the passkey presence receipt.
 The agent verifies it before executing.
 Mainnet consent requires a verified passkey assertion from an approval credential in the owner-signed policy.
 The operator approves on the local passkey page or at the signed approval origin.
@@ -1938,7 +1939,7 @@ the policy at a higher sequence.
 
 The `audit` group verifies the per-profile audit log, an append-only, hash-chained JSONL record of transaction submissions, signed authorizations, approvals, and explicit key-management and lifecycle events. It also repairs the log's tip anchor, acknowledges outbox loss, and binds the audit carriers. MCP balance reads and payment simulations produce no automatic invocation row. Under V1, payment simulations can reconcile overdue reservations and deliver owed accounting events. Raw argument values are never logged; only argument key names are recorded. Typed value events retain each leg's amount, asset, and redacted destination, and a payment leg also retains the SHA-256 of its complete destination. The chain links each entry to the SHA-256 of the prior entry's canonical body, so any external modification breaks verification.
 
-The chain and the per-file chain-root signatures verify a prefix of the log, so an older copy of the active file, or a truncated one, passes both. What pins the end of the chain is the tip anchor: the active file's entry count, last-entry hash, and byte offset, held in the platform keyring per log path. Every value-moving verb checks it before signing, and `audit verify --profile` checks it too.
+The chain and the per-file chain-root signatures verify a prefix of the log, so an older copy of the active file, or a truncated one, passes both. What pins the end of the chain is the tip anchor: the active file's entry count, last-entry hash, and byte offset, held in the platform keyring per log path. MCP value-signing and commit/submit tools check it for every profile before signing; CLI value-moving signing verbs require the check for persisted profiles. Synthesized CLI `pay`, `claim`, and `accounts create` can continue without a writer after a keyed-open failure, except `audit.log_binding_changed`. `audit verify --profile` checks the anchor too.
 
 ### `audit verify <LOG_PATH>`
 
@@ -2076,7 +2077,9 @@ either.
 `approve` and `audit verify` are the operator's two touch points in the guardrail loop:
 
 1. The agent surface evaluates an action against the policy engine. An action that needs operator consent records a pending approval and returns its nonce instead of executing.
-2. The wallet owner runs `approve --id <NONCE> --profile <name>` in a trusted context, reads the wallet-controlled summary, and consents. The command writes an HMAC attestation (or a toolset grant) bound to the profile name, chain id, approval nonce, envelope digest, and local user.
+2. The wallet owner runs `approve --id <NONCE> --profile <name>` in a trusted context, reads the wallet-controlled summary, and consents. The command records an attestation or a toolset grant.
+   Pending-approval attestations bind profile, chain, nonce, subject digest, local user, approval kind, creation time, expiry, and approver.
+   Mainnet attestations also bind the passkey presence receipt.
 3. The agent surface verifies the attestation and executes. The commit writes its transaction audit events to the hash-chained audit log.
 4. The operator periodically runs `audit verify` to confirm the log has not been tampered with, supplying `--profile` to check the chain-root HMAC sidecars and the tip anchor as well as the hash chain.
 

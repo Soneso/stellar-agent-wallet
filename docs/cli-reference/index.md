@@ -197,7 +197,8 @@ entry refusal with the prerequisite named. Resolver refusal uses
 `network.mainnet_keyring_backend_unsupported` means
 `STELLAR_AGENT_KEYRING_BACKEND` is set to any value. Mainnet readiness and
 `profile enable-mainnet` refuse such a process before the
-keyring initializes; mainnet needs the platform keyring. Testnet is
+keyring initializes.
+Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring. Testnet is
 unaffected.
 
 CLI messages distinguish the withheld result:

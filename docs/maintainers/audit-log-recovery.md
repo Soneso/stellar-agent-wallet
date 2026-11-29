@@ -14,7 +14,9 @@ For the cryptographic detail behind these states see [Security internals](securi
 
 **Where it surfaces.**
 
-- Every value-moving CLI verb and MCP tool, before any signing key is touched or any transaction is submitted.
+- MCP value-signing and commit/submit tools require the keyed audit writer for persisted and synthesized profiles, before signing-key access or submission.
+- CLI value-moving signing verbs require it for persisted profiles; `pay`, `claim`, and `accounts create` attempt a keyed open for synthesized profiles and can continue without a writer.
+- CLI `tx receipt clear` uses the same origin-aware check before mutation; synthesized profiles still refuse `audit.log_binding_changed` in all these paths.
 - `stellar-agent audit verify --profile <name> <log-path>`, when the path is the one that profile configures.
 - `stellar-agent profile rotate-audit-key <name>`, before the key is rotated.
 
@@ -318,7 +320,7 @@ An append that never returned `Ok` can leave a torn final segment; the next appe
 
 **A row can record a consent that did not take effect.** The consent row is written, or queued, before the approval is persisted. A persist failure after the row, or a crash between the row and the persist, leaves an `approval_attested` row for an approval that never took effect. To tell, find the entry whose nonce starts with the row's `nonce_prefix` in `stellar-agent approve list --profile <name> --include-expired`. The approval took effect when the entry shows `attested: true` or kind `Consumed`. It did not when the entry still shows its original kind with `attested: false`, or is a `Rejected` tombstone. A listed toolset gate entry is inconclusive, because its removal after a persisted grant is best-effort. An entry already removed by `approve gc` cannot be judged from the store.
 
-**Timestamps.** A drained row keeps the timestamp of the operator action it records. Every draining writer drains before its own rows, so the log stays in time order. Three cases can still put an older timestamp after a newer one. The first is a row from a writer that does not drain: the CLI startup advisory, the zero-config path, or the `audit reanchor` repair rows. The second is a repeated row after a crash. The third is the adoption row an acquisition appends when its drain refuses. `audit verify` can then report `backward_timestamp_jump`; with the `request_id` of a repeated row, or the row's kind, that warning is explained.
+**Timestamps.** A drained row keeps the timestamp of the operator action it records. Every draining writer drains before its own rows, so the log stays in time order. Three cases can still put an older timestamp after a newer one. The first is a row from a writer that does not drain: the CLI startup advisory, an unkeyed zero-config writer, or the `audit reanchor` repair rows. The second is a repeated row after a crash. The third is the adoption row an acquisition appends when its drain refuses. `audit verify` can then report `backward_timestamp_jump`; with the `request_id` of a repeated row, or the row's kind, that warning is explained.
 
 **Legacy state only.** **Committed queue.** A missing, shortened, changed, or reordered committed prefix refuses with `audit.outbox_rows_missing` before delivery, as does a complete line past the commitment.
 This blocks keyed acquisition and approval consumption until the operator acknowledges the loss.
@@ -328,7 +330,7 @@ Approval consent and resuming a halted profile require the row to commit first, 
 A halt marker takes effect before its audit row is queued, so an uncommitted `profile_halted` row can record a halt that is in effect; `stellar-agent profile show <name>` reports the halt state from the marker.
 Until the acknowledgement, `approve --id` refuses, and so does `profile resume` on a halted profile.
 An absent keyring state reads as zero for an outbox without a commitment.
-Raw deletion or restore of keyring entries outside the wallet rests on the platform keyring, as described in SECURITY.md.
+Raw deletion or restoration of keyring entries rests on the [platform keyring's access controls](#1-tip-anchor-mismatch).
 The commitment does not authenticate who queued a row.
 
 `audit verify --profile` checks the commitment under the outbox lock when the path is the profile's log.
@@ -782,8 +784,8 @@ A resend that the reservation's duplicate check refuses after its row leaves
 that row open for the original submission's settlement. Nothing is sent.
 On testnet, an x402 refusal keeps the admitted spend. On mainnet, an anchor
 refusal follows the signature and precedes intent consumption, so the claimed
-intent keeps its spend counted until it is consumed or leaves the spending
-windows. A refusal after the authorized row also records
+intent keeps its capacity reserved until consumption records the debit or expiry converts the claim to spend.
+Window charges then age out; total-budget debits remain charged. A refusal after the authorized row also records
 `x402_authorization_withheld` with stage `anchor_unavailable`.
 MPP's charge row keeps its existing flow.
 

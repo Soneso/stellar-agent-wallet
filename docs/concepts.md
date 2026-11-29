@@ -13,10 +13,10 @@ An AI agent calls wallet tools on its own initiative. The model does not assume 
 - Out-of-band **operator approval** is required for the cases the policy engine flags, and the approval is cryptographically bound to the exact transaction that will be signed.
 - A **hash-chained audit log** records transaction submissions, signed
   authorizations, approvals, and explicit key-management and lifecycle events;
-  see [The hash-chained audit log](#the-hash-chained-audit-log). Value-moving signing
-  verbs acquire the audit writer before touching the signing key or submitting.
-  A persisted profile without its audit key refuses. A synthesized profile
-  attempts keyed audit acquisition and tolerates an unavailable key or writer.
+  see [The hash-chained audit log](#the-hash-chained-audit-log).
+  MCP value-signing and commit/submit tools require the audit writer for every profile before signing-key access or submission.
+  CLI value-moving signing verbs require it for persisted profiles.
+  CLI `pay`, `claim`, and `accounts create` attempt keyed acquisition for synthesized profiles and tolerate an unavailable key or writer.
   A changed audit binding still refuses with `audit.log_binding_changed`.
   Synthesis applies when no profile is named and no `default.toml` exists.
 - **Key custody** keeps signing seeds out of the reach of an agent that accesses the wallet over MCP. Seeds live in the platform keyring. Keyring signing loads a seed per signature into zeroize-on-drop buffers without memory locking. A CLI environment seed and its signing key stay in one zeroize-on-drop page, locked when the lock succeeds, until their wallet or signer drops them; Ledger seeds stay on the device.
@@ -131,7 +131,7 @@ The Noop engine is the binding gate used when no full engine is configured. Its 
 |---------|------|--------|
 | testnet | any except `smart-account multicall` | Allow |
 | testnet | `smart-account multicall` | refused with `policy.engine_required` |
-| mainnet | read-only | Allow |
+| mainnet | non-destructive (`destructive_hint = false`) | Allow |
 | mainnet | destructive | refused with `policy.engine_required` |
 
 A destructive tool on a mainnet profile cannot pass the Noop engine.
@@ -256,9 +256,10 @@ version 1 bytes keeps the allocation.
 Every spelling of one asset, such as `native` and its asset contract, counts
 against one allocation. The allocation persists across restarts, state
 refreshes, clock changes, and owner resets. A signed, sent, or confirmed debit
-stays counted. An operator clear keeps it counted. A checked failure or
-non-inclusion releases that attempt's debit and keeps its fee charged. An
-x402 or MPP debit stays counted for the life of the signed policy.
+stays counted through accounting expiry and operator clears.
+A checked failure or non-inclusion releases that attempt's total-budget debit as `proved_unspent`; a failed transaction's fee remains charged in the native window.
+An unclaimed authorization hold releases on invalidation or a committed expiry sweep; the original writer can cancel its reservation before exposure.
+An x402 or MPP debit stays counted for the life of the signed policy.
 Smart-account signing also charges total-budget legs under the pinned digest.
 Only cancellation with the original unexposed proof releases its intent charge.
 Replaying admission invalidates that proof, and binding prevents cancellation.
@@ -427,26 +428,31 @@ A recorded x402 or MPP authorization stays counted when a later step fails,
 such as signing or delivering the credential.
 For testnet x402 that includes a refused endpoint identity check. On mainnet
 the endpoint identity check runs before the intent is minted.
-A sent submission keeps counting whatever the endpoint reports, a failure on
-chain or a refusal at the send included.
-A time-bounded one counts through its accounting horizon: the later of its
-signed time bound and the first local success observation, plus the window's
-duration.
-A reported ledger close time does not backdate that horizon.
-An untimed one counts until an operator clears its receipt with
-`tx receipt clear --acknowledge --acknowledge-unbounded`.
-The classic envelopes the wallet builds on testnet carry no time bound, so
-each testnet submission counts until that clear. Classic mainnet envelopes
-carry a deadline of at most 120 seconds, which bounds their horizon.
+A sent submission keeps counting after an endpoint report alone, including a failure on chain or a refusal at the send.
+Windowed value caps, unlisted budgets, and call limits account for submissions as follows:
+
+- Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
+- Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+- Checked mainnet non-inclusion releases the attempt's exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
+- Checked success retains the debit and call count as confirmed records, which age out of their recorded window.
+- An operator override leaves timed exposure charged through its horizon; accounting expiry and operator clears never release `total_budget` debits.
+- A reported ledger close time alone never backdates the horizon or releases spending.
+
+Unclaimed mainnet authorization holds reserve capacity until consumed, invalidated, or swept as expired; consumption records the debit.
+Signed smart-account intents remain exposed until checked ledger progress proves their execution bound has passed, with a terminal-state witness also required for timelock schedules.
+Closed intents' window charges last through the later of the expiry observation plus the queried window and their admitted accounting horizon; their total-budget charges remain.
+Intents without an authenticated purpose or with retained allowance authority remain open.
+Only cancellation with the original unexposed proof releases a signed intent's charge before exposure.
+The classic envelopes the wallet builds on testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
+Classic mainnet envelopes carry a deadline of at most 120 seconds, which bounds their horizon.
+The authorization lifetime bounds when the wallet sends.
+The envelope's on-chain deadline bounds when the chain can apply it.
 The count is kept per profile and window, in the profile's window-state store.
 Every `rate_limit` and `bundle_rate_limit` criterion of the profile with the
 same window reads one shared count, whichever rule carries it.
 Each criterion compares that shared count against its own `max_calls`.
-A reservation that is still open also counts in the profile's count of every
-other window: an untimed one until its receipt is cleared, a time-bounded one
-through the later of its own accounting horizon and its accounting start plus
-that window's duration. A confirmed call counts only in the window it was
-recorded under.
+A reservation that is still exposed also counts in the profile's other windows under the exposure rules above.
+A confirmed call counts only in the window it was recorded under.
 `bundle_rate_limit` counts each inner call of a multicall bundle.
 
 Value criteria size a call through a typed value descriptor derived at the dispatch gate. A rule matching a value-moving tool constrains every debit leg, and per-asset caps aggregate across legs. A matched call whose value cannot be sized (including raw signing tools) denies fail-closed with `policy.deny.unsizable_value_effect` unless the rule sets `allow_opaque_signing = true`.
@@ -463,7 +469,7 @@ In a multicall bundle, every call other than a typed transfer from the smart acc
 
 Each Deny carries a structured reason with a stable wire code. At the MCP boundary, account, strkey, and contract-id fields inside a deny reason are redacted to first-five-last-five characters before they cross the wire.
 
-The tool registry is also fail-closed at startup: a duplicate tool registration, or an unrecognized policy-engine kind, is a fatal error rather than a silent fallback. This prevents a registration that mislabels a destructive tool as read-only from shadowing the real one and slipping past the mainnet gate.
+The tool registry is also fail-closed at startup: a duplicate tool registration, or an unrecognized policy-engine kind, is a fatal error rather than a silent fallback. This prevents a registration that mislabels a destructive tool as non-destructive from shadowing the real one and slipping past the mainnet gate.
 
 ## The approval spine
 
@@ -523,6 +529,9 @@ The consent request ID names one ceremony; the approval nonce names the pending 
 The commit witness verifies the receipt again: it recomputes the challenge from the stored record and binding, checks the raw assertion under the credential key of the current signed policy, and requires that policy to be the one the receipt names.
 A version 4 blob never verifies as version 5.
 Signed-origin mainnet consent persists version 5 for an envelope and version 6 for a canonical intent digest, each with a version 2 presence receipt and the listener's verified policy identity.
+User verification is the authenticator's signed statement that its configured verification ceremony succeeded.
+The browser displays the transaction.
+The authenticator need not display it.
 Localhost ceremonies record signature counters without enforcing them.
 Signed-origin login and decisions enforce counters once per assertion; equal nonzero or lower counts refuse, while zero may follow zero.
 Receipt re-verification and commit do not update counters.
@@ -603,8 +612,9 @@ A writer that holds the audit key also stores an `entry_tag` on every entry: an 
 
 `profile init` writes the audit keyring coordinate. Run
 `stellar-agent profile rotate-audit-key <name>` to mint the key material.
-Value-moving signing verbs using persisted profiles require the audit writer
-before signing-key access or submission. An unavailable key or writer refuses
+MCP value-signing and commit/submit tools require the audit writer for persisted and synthesized profiles before signing-key access or submission.
+CLI value-moving signing verbs require it for persisted profiles.
+An unavailable key or writer refuses
 with `audit.chain_key_unavailable`, subject to the specific audit refusals
 described in [Audit-log recovery](maintainers/audit-log-recovery.md).
 

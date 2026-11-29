@@ -618,7 +618,7 @@ terminal history and unreleased reservations survive.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `engine` | string | yes (in v2) | none | `"noop"` or `"v1"`. `noop`: testnet allow-all; mainnet read-only allowed; mainnet destructive operations refused with `policy.engine_required`; `smart-account multicall` refused on testnet with `policy.engine_required`, since mainnet refuses it earlier with `network.mainnet_write_forbidden`. `v1`: signature-verified typed-criteria engine, first-match default-deny. Newly minted profiles default to `v1`; a profile migrated from v1 is set to `noop` explicitly. |
+| `engine` | string | yes (in v2) | none | `"noop"` or `"v1"`. `noop`: testnet allow-all; mainnet non-destructive tools allowed; mainnet destructive operations refused with `policy.engine_required`; `smart-account multicall` refused on testnet with `policy.engine_required`, since mainnet refuses it earlier with `network.mainnet_write_forbidden`. `v1`: signature-verified typed-criteria engine, first-match default-deny. Newly minted profiles default to `v1`; a profile migrated from v1 is set to `noop` explicitly. |
 
 ## Conventions for amounts, assets, and result envelopes
 
@@ -795,7 +795,9 @@ with `auth.keyring_config_invalid` rather than switching stores. In `headless-en
 environment key is the custody boundary: whoever can read the process
 environment can decrypt the store, so scope it to the service user.
 
-The headless backends serve testnet only. Mainnet readiness and `profile
+The headless backends serve testnet.
+Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring.
+Mainnet readiness and `profile
 enable-mainnet` refuse them with `network.mainnet_keyring_backend_unsupported`:
 the store keeps the audit log's tip anchor in one file with no freshness
 witness, so a restored older copy of it agrees with a truncated log.
@@ -1170,7 +1172,7 @@ Without a display, mainnet consent refuses unless `--open-by-operator` prints th
 `--yes`, `--no-open` on the local inbox, and remote mainnet approval then refuse.
 With a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
-Ledger signing also requires this passkey ceremony.
+Ledger signing requires this passkey ceremony when the CLI policy requires approval.
 
 #### Enabled-policy minimum
 

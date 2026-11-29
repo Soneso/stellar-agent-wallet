@@ -250,7 +250,7 @@ A signer can run before verification rejects its signature.
 | Profile | Noop policy decision |
 |---|---|
 | Testnet | Allow. |
-| Mainnet read | Allow. |
+| Mainnet non-destructive tool | Allow. |
 | Mainnet destructive action | Refuse with `policy.engine_required`. |
 
 Smart-account multicall independently requires V1 even on testnet.
@@ -366,7 +366,8 @@ credential in the owner-signed policy; terminal input and the HMAC key alone
 record no mainnet consent. The local browser or the signed approval origin obtains the signed assertion. The attestation:
 
 - Is keyed by the profile's attestation key, which lives only in the keyring.
-- Binds the profile name, CAIP-2 chain id, approval nonce, envelope digest, and OS process uid under a versioned domain tag.
+- Binds the profile, chain, nonce, subject digest, process uid, approval kind, creation time, expiry, and approver.
+  Mainnet attestations also bind the passkey presence receipt.
 - Is recorded one-shot: a nonce that is expired, of the wrong kind, or already
   attested is rejected.
 - Is verified in constant time on the commit path.
@@ -464,13 +465,14 @@ receipt recording, and independent transaction reconciliation. MPP is
 testnet-only and absent from toolset routing; its configured RPC sees signed
 authorization during mandatory re-simulation.
 
-Every value-moving signing verb loaded from a persisted profile acquires the
-audit writer before it touches the signing key or submits a transaction. It
+MCP value-signing and commit/submit tools require the audit writer for persisted and synthesized profiles before signing-key access or submission.
+CLI value-moving signing verbs require it for persisted profiles. A verb that requires the writer
 refuses with `audit.chain_key_unavailable` if the profile's audit chain-root
 key was never minted. `profile init` mints the keyring coordinate only; run
 `profile rotate-audit-key <name>` to mint the key. `pay`, `claim`, and
 `accounts create` fall back to a synthesized profile when no profile is named
-and no `default.toml` exists. That profile stays fail-open for this check. A
+and no `default.toml` exists. That profile attempts keyed audit acquisition and tolerates an unavailable key or writer.
+A changed audit binding still refuses with `audit.log_binding_changed`. A
 profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does
 not exist refuses with `profile.load_failed`. A profile file whose owner-key
 coordinate names another profile refuses with `profile.name_mismatch`. The SEP-43

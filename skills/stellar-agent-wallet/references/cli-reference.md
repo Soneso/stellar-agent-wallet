@@ -202,7 +202,8 @@ entry refusal with the prerequisite named. Resolver refusal uses
 `network.mainnet_keyring_backend_unsupported` means
 `STELLAR_AGENT_KEYRING_BACKEND` is set to any value. Mainnet readiness and
 `profile enable-mainnet` refuse such a process before the
-keyring initializes; mainnet needs the platform keyring. Testnet is
+keyring initializes.
+Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring. Testnet is
 unaffected.
 
 CLI messages distinguish the withheld result:
@@ -1772,7 +1773,9 @@ either.
 ### Governance loop
 
 1. The agent surface evaluates an action against the policy engine; an action needing consent records a pending approval and returns its nonce instead of executing.
-2. The wallet owner runs `approve --id <NONCE> --profile <name>`, reads the wallet-controlled summary, and consents. The command writes an HMAC attestation (or toolset grant) bound to the profile name, chain id, nonce, envelope digest, and local user.
+2. The wallet owner runs `approve --id <NONCE> --profile <name>`, reads the wallet-controlled summary, and consents. The command records an attestation or a toolset grant.
+   Pending-approval attestations bind profile, chain, nonce, subject digest, local user, approval kind, creation time, expiry, and approver.
+   Mainnet attestations also bind the passkey presence receipt.
 3. The agent surface verifies the attestation and executes; the commit writes its transaction audit events to the hash-chained log.
 4. The operator periodically runs `audit verify <LOG_PATH> --profile <NAME>` to confirm the chain, the chain-root HMAC sidecars, and the tip anchor are intact.
 
@@ -1780,7 +1783,7 @@ either.
 
 ## tx
 
-Reconciles and clears the submission records the value verbs write. Every value-moving verb records a transaction before it is sent, so a submission whose confirmation never arrived leaves a receipt behind. It also leaves a spending-window reservation when the policy produced window entries for the submission. The reservation holds the operator's caps through its accounting horizon or, without a time bound, until an operator clears it. A pending receipt holds the wallet's duplicate check.
+Reconciles and clears the submission records the value verbs write. The shared submission recorder writes a receipt before sending, so an unconfirmed recorded submission leaves that receipt behind. It also leaves a spending-window reservation when the policy produced window entries for the submission. The reservation holds the operator's caps through its accounting horizon or, without a time bound, until an operator clears it. Checked mainnet recovery can resolve a managed attempt's exposure earlier. For untimed exposure, it cannot prove non-inclusion; the exposure stays counted until checked inclusion or an operator clear with `--acknowledge --acknowledge-unbounded`. A pending receipt holds the wallet's duplicate check.
 
 ### `tx status [<HASH>] [flags]`
 
@@ -1806,9 +1809,10 @@ Neither selector refuses with `validation.usage_error`. On mainnet an unknown bu
 
 Returns `{tx_hash, business_id, chain_status, ledger, record, reservation, recovery, operation}`, omitting absent fields except `operation`. `operation` is `null` on testnet and for a hash that no retained mainnet operation exposed. Otherwise it projects the stored record: `business_id`, `state`, `compacted`, `attempts`, `last_transition`, `hold`, `approval`, and `result`. A managed attempt also returns `recovery`: each attempt's typed `result` (`Included`, `NeverApplicable` or `NeedsEvidence`), `reason`, `class`, `earliest_retry_ms`, `next_action` and spent `reservations`, plus any `refusal` code. `record` is the wallet's receipt: `envelope_hash`, `status`, `failure_code`, `release_code`, `ledger`, `source_redacted`, `sequence`, `submitted`, `reservation_open`, `settlement_evidence`, `settlement_decision_id`, and `destination`, or `destinations` with one entry per payment operation, when the receipt holds them. Receipt output includes `settlement_evidence: unavailable` and an optional `settlement_decision_id`; these display fields do not authenticate settlement. `reservation` is a hold that remains after reconciliation, `{envelope_hash, operator_required}`; `operator_required: true` marks a reservation whose receipt is missing beyond the endpoint's retention window. A time-bounded one still ends at its accounting horizon. Once its execution bound has passed, `tx receipt clear --acknowledge` clears an eligible receipt, and the bounded spend stays charged through the horizon. An untimed hold clears with `--acknowledge --acknowledge-unbounded`.
 
-A reported failure or missing transaction does not release possible spending. Bounded uncertainty counts through the later of the signed deadline and the first local success observation, plus each affected spending window.
+A reported failure or missing transaction alone does not release possible spending. Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
 
-A reported success time does not backdate accounting. An untimed transaction remains reserved after every reported answer, a success included, until an explicit acknowledgement clears its unbounded exposure.
+A reported success time does not backdate accounting. Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+An untimed operator clear releases window capacity; every operator clear keeps `total_budget` debits charged.
 
 Classic mainnet envelopes carry a deadline at most 120 seconds after
 construction. For a canonical record, consent covers the stored intent.
@@ -1833,9 +1837,9 @@ Accounting audit delivery needs the audit writer's exclusive lock, and on mainne
 | Flag | Meaning |
 |---|---|
 | `--acknowledge` | Record the operator's decision and reconcile before clearing. Clearing establishes no chain outcome. |
-| `--acknowledge-unbounded` | Accept that this untimed transaction can still apply and that its spend is then not counted. Required beside `--acknowledge` on every network for an authenticated hold without a time bound, whatever its receipt records or the endpoint reports. Also required on mainnet for a sent `pending`, `ambiguous` or `failed` receipt without one when no hold exists. Both acknowledgement flags are also required to finish a recorded unbounded clear. |
+| `--acknowledge-unbounded` | Accept that this untimed transaction can still apply and that its spend leaves windowed limits; total-budget debits stay charged. Required beside `--acknowledge` on every network for an authenticated hold without a time bound, whatever its receipt records or the endpoint reports. Also required on mainnet for a sent `pending`, `ambiguous` or `failed` receipt without one when no hold exists. Both acknowledgement flags are also required to finish a recorded unbounded clear. |
 
-Closes a submission record after reconciling it against the chain. `--acknowledge` records the operator's decision; clearing establishes no chain outcome. A reported failure or missing transaction does not release possible spending.
+Closes a submission record after reconciling it against the chain. `--acknowledge` records the operator's decision; clearing establishes no chain outcome. A reported failure or missing transaction alone does not release possible spending.
 
 An authenticated hold without a time bound is cleared with `--acknowledge` and `--acknowledge-unbounded` on every network, whatever its receipt records and whatever the endpoint or the oracle reported before or during the clear. With `--acknowledge` alone it is refused with `submission.unbounded_exposure`. The clear row records `unbounded_exposure: true` before capacity changes, and the clear releases the hold: the output and the row carry `reservation_released: true`. An endpoint or oracle that cannot answer still refuses. A receipt that records `success`, `failed` or `reorged` keeps that record through the reconciliation. When the endpoint now reports `SUCCESS` for a receipt that records another answer, or `NOT_FOUND` below its retention floor, the clear row's `evidence` records that answer: `submission.reported_success` or `submission.retention_expired`.
 

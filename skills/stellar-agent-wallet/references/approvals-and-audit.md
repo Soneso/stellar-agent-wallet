@@ -26,9 +26,9 @@ For MCP pay, create-account, trustline, and claim, simulation records pending
 approval when either tool in the pair requires it. The response returns an
 `approval_nonce`. The wallet owner runs
 `stellar-agent approve --id <nonce> --profile <name>` out-of-band in a trusted
-context, reads a wallet-controlled summary, and consents. The command records an
-HMAC attestation bound to the profile name, CAIP-2 chain id, exact envelope, nonce, and
-local user, and returns `approval_attestation`. The agent presents that blob to
+context, reads a wallet-controlled summary, and consents. The command records an HMAC attestation and returns `approval_attestation`.
+It binds the profile, chain, nonce, subject digest, local user, approval kind, creation time, expiry, and approver.
+Mainnet attestations also bind the passkey presence receipt. The agent presents that blob to
 the matching `*_commit` tool, which constant-time-verifies it before executing.
 MPP prepare records a request when policy requires approval for prepare or
 `stellar_mpp_charge_commit`, and its preview returns the nonce as
@@ -103,7 +103,7 @@ Without a display, mainnet consent refuses unless `--open-by-operator` prints th
 `--yes`, `--no-open` on the local inbox, and remote mainnet approval then refuse.
 With a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
-Ledger signing also requires this passkey ceremony.
+Ledger signing requires this passkey ceremony when the CLI policy requires approval.
 
 A localhost ceremony binds `127.0.0.1` and `[::1]` on one port before it
 creates any token, serves the same session on both, and closes both together.
@@ -163,7 +163,7 @@ The policy boundary used when no full engine is configured. Behavior is fixed:
 |---|---|---|
 | testnet | any except `smart-account multicall` | Allow |
 | testnet | `smart-account multicall` | refused with `policy.engine_required` |
-| mainnet | read-only | Allow |
+| mainnet | non-destructive (`destructive_hint = false`) | Allow |
 | mainnet | destructive | refused with `policy.engine_required` |
 
 A destructive tool on a mainnet profile cannot pass the Noop engine.
@@ -278,26 +278,21 @@ A recorded x402 or MPP authorization stays counted when a later step fails,
 such as signing or delivering the credential.
 For testnet x402 that includes a refused endpoint identity check. On mainnet
 the endpoint identity check runs before the intent is minted.
-A sent submission keeps counting whatever the endpoint reports, a failure on
-chain or a refusal at the send included.
-A time-bounded one counts through its accounting horizon: the later of its
-signed time bound and the first local success observation, plus the window's
-duration.
-A reported ledger close time does not backdate that horizon.
-An untimed one counts until an operator clears its receipt with
-`tx receipt clear --acknowledge --acknowledge-unbounded`.
-The classic envelopes the wallet builds on testnet carry no time bound, so
-each testnet submission counts until that clear. Classic mainnet envelopes
+A sent submission keeps counting after an endpoint report alone, including a failure on chain or a refusal at the send.
+Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
+A reported ledger close time alone never backdates that horizon or releases spending.
+Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+Checked mainnet non-inclusion releases exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
+Checked success keeps the debit and call count as confirmed records, which age out of their recorded window.
+Operator overrides keep timed exposure through its horizon; neither clears nor accounting expiry release `total_budget` debits.
+The classic envelopes the wallet builds on testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear. Classic mainnet envelopes
 carry a deadline of at most 120 seconds, which bounds their horizon.
 The count is kept per profile and window, in the profile's window-state store.
 Every `rate_limit` and `bundle_rate_limit` criterion of the profile with the
 same window reads one shared count, whichever rule carries it.
 Each criterion compares that shared count against its own `max_calls`.
-A reservation that is still open also counts in the profile's count of every
-other window: an untimed one until its receipt is cleared, a time-bounded one
-through the later of its own accounting horizon and its accounting start plus
-that window's duration. A confirmed call counts only in the window it was
-recorded under.
+A reservation that is still exposed also counts in the profile's other windows under the exposure rules above.
+A confirmed call counts only in the window it was recorded under.
 `bundle_rate_limit` counts each inner call of a multicall bundle.
 
 `minimum_reserve` counts the envelope fee with the debit. MCP pay/create-account/trustline/claim commits supply it, as do CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` for the envelope they build. The required reserve is the account's reserve plus margin plus one base reserve for each trustline the call opens, two for a liquidity pool share trustline. A trustline the account read shows as held opens none, so removing it or changing its limit adds nothing; one the read cannot show counts as opened. The trustline commands judge the asset the transaction carries, the resolved `CODE:ISSUER`, whatever spelling the caller used. In SEP-43 signing, the `stellar_trustline_commit` rule judges each wallet-sourced pool share `ChangeTrust` as its own trustline operation, with or without other operations, and one with a limit of 0 opens nothing. Its leg carries no asset, so an `asset_allowlist` on that rule refuses it with `policy.deny.asset_not_allowlisted`. A balance after the debit and fee below that requirement refuses with `policy.deny.minimum_reserve_breached`; equality passes. MCP classic preparation selects the fee before the policy gate, so its `minimum_reserve` check counts `total_fee_stroops`. Its paired commit check counts the encoded envelope fee and can refuse preparation on mainnet.
@@ -817,8 +812,10 @@ below). Mainnet readiness refuses a headless backend with
 `network.mainnet_keyring_backend_unsupported`, because a restored copy of its
 file can make a truncated log and its anchor agree.
 
-Every value-moving verb checks the anchor before signing, on every acquisition of
-the audit writer. Nine outcomes:
+MCP value-signing and commit/submit tools require the keyed audit writer for persisted and synthesized profiles, checking its anchor before signing on every acquisition.
+CLI value-moving signing verbs require it for persisted profiles; `pay`, `claim`, and `accounts create` attempt a keyed open for synthesized profiles and can continue without a writer.
+CLI `tx receipt clear` uses the same origin-aware check before mutation; synthesized profiles still refuse `audit.log_binding_changed` in all these paths.
+Nine outcomes:
 
 | Log versus anchor | Result |
 |---|---|
@@ -1053,9 +1050,9 @@ establish why the log or the profile changed before accepting it.
 ### Fail-closed on an unminted audit key
 
 `profile init` mints the audit chain-root key's keyring coordinate only, no key
-material. Every value-moving signing verb, CLI and MCP alike, loaded from a
-persisted profile proves the audit writer is acquirable BEFORE the signing key
-is touched or a transaction is submitted. If the key was never minted (run
+material. MCP value-signing and commit/submit tools require the audit writer for persisted and synthesized profiles before signing-key access or submission.
+CLI value-moving signing verbs require it for persisted profiles.
+If the key was never minted (run
 `stellar-agent profile rotate-audit-key <name>`), the verb refuses
 `audit.chain_key_unavailable` instead of signing unaudited. This applies on
 both policy engines. The submission recorder writes the `value_action_pending`
@@ -1064,11 +1061,10 @@ further value-action outcome row.
 Read-only tools and the simulate steps of two-phase verbs never reach
 this pre-flight. `smart-account rules verify-pins`, `smart-account signers list`,
 and `smart-account signers refresh` record audit rows, so they reach it without loading a signer.
-The zero-config synthesized profile `pay`/`claim`/
-`accounts create` fall back to when no profile was NAMED and no `default.toml`
-exists stays fail-open for this specific check, matching its documented
-no-profile-required posture; a profile named through `--profile` or
-`STELLAR_AGENT_PROFILE` whose file does not exist is refused outright. The
+With no named profile or `default.toml`, `pay`, `claim`, and `accounts create` use a synthesized testnet profile.
+It attempts keyed audit acquisition and tolerates an unavailable key or writer.
+A changed audit binding still refuses with `audit.log_binding_changed`.
+A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused outright. The
 four sign-only tools (`stellar_sep43_sign_transaction`,
 `stellar_sep43_sign_auth_entry`, `stellar_sep43_sign_message`, and
 `stellar_sep53_sign_message`) run the same pre-flight. Each records an
@@ -1262,9 +1258,9 @@ either.
    needing operator consent records a pending approval and returns its nonce
    instead of executing.
 2. The wallet owner runs `approve --id <nonce> --profile <name>` in a trusted context, reads the
-   wallet-controlled summary, and consents. The command writes an HMAC
-   attestation (or a toolset grant) bound to the profile name, chain id, nonce,
-   envelope digest, and local user.
+   wallet-controlled summary, and consents. The command records an attestation or a toolset grant.
+   Pending-approval attestations bind profile, chain, nonce, subject digest, local user, approval kind, creation time, expiry, and approver.
+   Mainnet attestations also bind the passkey presence receipt.
 3. The agent surface verifies the attestation and executes. The commit writes its transaction audit events to
    the hash-chained audit log.
 4. The operator periodically runs `audit verify` with `--profile` to confirm the

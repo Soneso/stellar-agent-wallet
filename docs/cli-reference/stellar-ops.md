@@ -707,13 +707,12 @@ stellar-agent counterparty rotate-hmac-key --profile default
 
 ## `stellar-agent tx`
 
-Reconciles and clears the submission records the value verbs write. Every
-value-moving verb records a transaction before it is sent, so a submission
-whose confirmation never arrived leaves a receipt behind. It also leaves a
+Reconciles and clears recorded submissions. The shared submission recorder writes a receipt before sending, so an unconfirmed recorded submission leaves that receipt behind. It also leaves a
 spending-window reservation when the policy produced window entries for the
 submission. The reservation holds the operator's caps through its
-accounting horizon or, without a time bound, until an operator clears it. A
-pending receipt holds the wallet's duplicate check.
+accounting horizon or, without a time bound, until an operator clears it.
+Checked mainnet recovery can resolve a managed attempt's exposure earlier. For untimed exposure, it cannot prove non-inclusion; the exposure stays counted until checked inclusion or an operator clear with `--acknowledge --acknowledge-unbounded`.
+A pending receipt holds the wallet's duplicate check.
 
 ### `stellar-agent tx status [<HASH>] [flags]`
 
@@ -723,7 +722,7 @@ Other receipts omit both fields. Authenticated recovery preserves this display p
 
 Asks the endpoint what became of `<HASH>`. On testnet it records a reported
 success on the receipt, unless the receipt of an untimed hold already records
-another network answer. Mainnet follows the rule below. A reported success
+another network answer. The remaining reporting-only rules in this paragraph apply to testnet; mainnet follows the recovery rule below. A reported success
 writes no submitted row. A reported failure
 preserves the existing receipt status. So does a missing transaction while the
 endpoint retains the submission's ledger; beyond that retention it marks a
@@ -774,7 +773,7 @@ attempt has a null `tx_hash`. A compacted record has empty `attempts` and null
 `next` action and no recovery outcome; the payload's `recovery` field reports
 recovery results.
 
-What it changes:
+What legacy testnet reconciliation changes:
 
 - `SUCCESS` reports inclusion. The receipt records the report while conservative accounting continues.
 - `FAILED` reports failure and releases no possible spending.
@@ -865,9 +864,10 @@ under a new `--business-id`. A rebuilt transaction that no longer matches the
 stored intent, such as a claimable balance whose amount changed, refuses with
 `simulation.divergence` before any signature.
 
-A reported failure or missing transaction does not release possible spending. Bounded uncertainty counts through the later of the signed deadline and the first local success observation, plus each affected spending window.
+A reported failure or missing transaction alone does not release possible spending. Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
 
-A reported success time does not backdate accounting. An untimed transaction remains reserved after every reported answer, a success included, until an explicit acknowledgement clears its unbounded exposure.
+A reported success time does not backdate accounting. Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+An untimed operator clear releases window capacity; every operator clear keeps `total_budget` debits charged.
 
 Pending spending records retain their authenticated network. A profile whose
 network differs cannot reconcile or clear them. A checked independent anchor
@@ -882,8 +882,7 @@ committed accounting decision and audit obligation intact. Sequence and time
 observations authorize no refund.
 
 A transaction outside endpoint retention remains reserved through its horizon.
-An untimed transaction requires explicit operator acknowledgement. This rule
-also covers immediate send refusals, malformed failure results, and timeouts.
+Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows. This rule also covers immediate send refusals, malformed failure results, and timeouts.
 
 The JSON output carries `tx_hash`, `chain_status`, `ledger`, `record` and
 `reservation`. `record` is the wallet's receipt: `envelope_hash`, `status`,
@@ -1051,7 +1050,7 @@ reports `reservation_released: true`.
 | `<ENVELOPE_HASH>` (positional) | Envelope hash of the submission, 64 lowercase hex characters: `tx status` reports it as `record.envelope_hash` | yes | none |
 | `--profile <NAME>` | Profile whose record and spending window are cleared | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--acknowledge` | Record the operator's decision to clear, and reconcile before clearing; clearing establishes no chain outcome | yes | `false` |
-| `--acknowledge-unbounded` | Accept that this untimed transaction can still apply and that its spend is then not counted | for an authenticated hold without a time bound on every network, and on mainnet for a sent `pending`, `ambiguous` or `failed` receipt without one when no hold exists. Both acknowledgement flags are also required to finish a recorded unbounded clear | `false` |
+| `--acknowledge-unbounded` | Accept that this untimed transaction can still apply and that its spend leaves windowed limits; total-budget debits stay charged | for an authenticated hold without a time bound on every network, and on mainnet for a sent `pending`, `ambiguous` or `failed` receipt without one when no hold exists. Both acknowledgement flags are also required to finish a recorded unbounded clear | `false` |
 | `--output <FORMAT>` | Accepts `json` or `table`; both print the JSON envelope | optional | `json` |
 
 `--acknowledge` is required because the wallet cannot establish what became of
@@ -1075,9 +1074,8 @@ reconcile them:
 2. Ask: `tx status <HASH>` reconciles one submission by name, with no waiting
    period.
 
-A reservation with a time bound ends at its accounting horizon. One without a
-time bound stays until the operator clears it with
-`stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge --acknowledge-unbounded`.
+A reservation with a time bound ends at its accounting horizon unless checked mainnet recovery settles it earlier.
+Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 
 While its receipt remains pending, the same intent at the same sequence is refused with
 `submission.tx_already_submitted`. That refusal is what stops a double payment:
