@@ -3964,6 +3964,113 @@ attestation_version = 3
     #[test]
     #[cfg(feature = "test-helpers")]
     #[serial_test::serial]
+    fn contract_grant_first_invoke_reopen_and_lease() {
+        use stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence;
+        let _storage = storage_guard();
+        let fixture = GatedGrantFixture::new();
+        let contract = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
+        let mut params = fixture.params();
+        params.authoritative_destination = contract;
+        assert!(matches!(
+            resolve_toolset_sign_payment_gated(&params).unwrap(),
+            GatedResolveOutcome::FirstInvokeApprovalRequired { .. }
+        ));
+        fixture.record_grant();
+        assert!(matches!(
+            resolve_toolset_sign_payment_gated(&params).unwrap(),
+            GatedResolveOutcome::FirstInvokeApprovalRequired { .. }
+        ));
+        let recorded = record_first_invoke_grant(
+            "test",
+            "pay-toolset",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "1.0.0",
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "sign-payment",
+            contract,
+            "XLM",
+            0,
+            10,
+            "1000",
+            GatedGrantFixture::NOW_MS,
+            &GatedGrantFixture::KEY,
+            &fixture.binding,
+            Some(fixture.grants_path()),
+        )
+        .unwrap();
+        assert!(recorded.verify_attestation(&GatedGrantFixture::KEY, &fixture.binding));
+        for change in 0..3 {
+            let mut changed = fixture.params();
+            changed.authoritative_destination = contract;
+            match change {
+                0 => {
+                    changed.authoritative_destination =
+                        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+                }
+                1 => {
+                    changed.authoritative_asset =
+                        "USD:GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"
+                }
+                _ => changed.authoritative_amount_stroops = 11,
+            }
+            assert!(matches!(
+                resolve_toolset_sign_payment_gated(&changed).unwrap(),
+                GatedResolveOutcome::FirstInvokeApprovalRequired { .. }
+            ));
+        }
+        let GatedResolveOutcome::Resolved { grant, .. } =
+            resolve_toolset_sign_payment_gated(&params).unwrap()
+        else {
+            panic!("C grant resolves");
+        };
+        let mut recheck = fixture.recheck_params();
+        recheck.authoritative_destination = contract;
+        let lease =
+            acquire_lease_with_clock(&grant, &recheck, &mut || Ok(GatedGrantFixture::NOW_MS))
+                .unwrap();
+        assert_eq!(lease.facts().destination, contract);
+        assert!(matches!(
+            fixture.record_grant_result(),
+            Err(ToolsetRuntimeError::CoordinationBusy)
+        ));
+        drop(lease);
+        for change in 0..4 {
+            let mut changed = fixture.recheck_params();
+            changed.authoritative_destination = contract;
+            match change {
+                0 => {
+                    changed.authoritative_destination =
+                        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+                }
+                1 => {
+                    changed.authoritative_asset =
+                        "USD:GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"
+                }
+                2 => changed.authoritative_amount_stroops = 11,
+                _ => changed.action = "stellar_rule_create_commit",
+            }
+            assert!(matches!(
+                acquire_lease_with_clock(&grant, &changed, &mut || Ok(GatedGrantFixture::NOW_MS)),
+                Err(ToolsetRuntimeError::GrantInvocationMismatch)
+            ));
+        }
+        assert!(
+            acquire_lease_with_clock(&grant, &recheck, &mut || Ok(recorded.expires_at_unix_ms))
+                .is_err()
+        );
+        let mut store =
+            ToolsetGrantStore::open(fixture.grants_path(), GatedGrantFixture::NOW_MS).unwrap();
+        store.revoke_all().unwrap();
+        drop(store);
+        assert!(
+            acquire_lease_with_clock(&grant, &recheck, &mut || Ok(GatedGrantFixture::NOW_MS))
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "test-helpers")]
+    #[serial_test::serial]
     fn a_recheck_finds_only_the_verified_grant_and_installation() {
         let (_sandbox, fixture, token) = leased_fixture();
         let recheck = || fixture.recheck(&token);

@@ -1088,6 +1088,13 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
                 }
             }
             rows.push_str(&fact_row("Simulated seq num", &seq_num.to_string()));
+            if let Some(consent) = &view.sac_fee_consent {
+                rows.push_str(&fact_row(
+                    "Total fee cap (stroops)",
+                    &consent.total_cap_stroops.to_string(),
+                ));
+                rows.push_str(&fact_row("Fee cap origin", consent.origin));
+            }
             format!(
                 "{}{}{}{}",
                 amount_headline(*amount_stroops, asset),
@@ -1818,6 +1825,37 @@ mod tests {
             assert!(html.contains(fact), "missing {fact}");
         }
         assert!(!html.contains("Fee bound"), "no fabricated cap");
+        assert!(!html.contains("Total fee cap"));
+        assert!(!html.contains("Fee cap origin"));
+        let bound = fixtures::sac_payment_intent(&entry, [0; 32], 1_000_000);
+        let bound_view =
+            PendingApprovalView::sac_payment(&entry, &bound, None, entry.created_at_unix_ms)
+                .unwrap();
+        let rendered = render_summary_html(&bound_view);
+        assert!(rendered.contains("<dt>Total fee cap (stroops)</dt><dd>1000000</dd>"));
+        assert!(rendered.contains("<dt>Fee cap origin</dt><dd>testnet_default</dd>"));
+        let fixture = stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
+            "contract-render",
+        );
+        let body = fixture.policy_body(
+            2,
+            &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+        );
+        fixture.write_signed(&format!(
+            "contract_transfer_max_fee_stroops = 700000\n{body}"
+        ));
+        let policy = fixture.current_policy();
+        let signed = fixtures::sac_payment_intent(&entry, policy.digest(), 900_000);
+        let signed_view = PendingApprovalView::sac_payment(
+            &entry,
+            &signed,
+            Some(&policy),
+            entry.created_at_unix_ms,
+        )
+        .unwrap();
+        let rendered = render_summary_html(&signed_view);
+        assert!(rendered.contains("<dt>Total fee cap (stroops)</dt><dd>700000</dd>"));
+        assert!(rendered.contains("<dt>Fee cap origin</dt><dd>signed_policy</dd>"));
         let intent = intent_of(
             serde_json::json!({"base": intent_base(&serde_json::json!("none")), "payload": {"contract_pay": {
                 "destination": "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ", "asset": "native", "amount_stroops": "1", "explicit_inclusion_bid_stroops": "100"

@@ -61,7 +61,8 @@ pub struct SacSimulationData {
 
 impl SacSimulationData {
     /// Decoded simulation allocation, preserving footprint and restoration index order.
-    /// Only the validator checks the footprint and restoration indices.
+    /// The validator checks the footprint and restoration indices. Preparation
+    /// also requires an absent instance's index in the read-write footprint.
     pub fn transaction_data(&self) -> &SorobanTransactionData {
         &self.data
     }

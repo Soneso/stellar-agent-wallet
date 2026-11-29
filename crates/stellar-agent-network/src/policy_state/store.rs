@@ -268,7 +268,7 @@ pub(super) const WIRE_VERSION_LEDGER: u32 = 4;
 /// A file written by a newer build carries records this one cannot account
 /// for, so it is refused rather than read with the fields it happens to
 /// recognise.
-pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_NATIVE_COVERAGE;
+pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_CONTRACT_DESTINATION;
 
 /// Wire version binding the accounting network on every snapshot.
 #[cfg_attr(
@@ -329,12 +329,44 @@ pub(crate) const WIRE_VERSION_CANONICAL_LINEAGE: u32 = 17;
 /// refuse it, so no build without the retention rule rewrites a covered file.
 pub(crate) const WIRE_VERSION_NATIVE_COVERAGE: u32 = 18;
 
+/// Wire version retaining canonical C payment destination provenance.
+pub(crate) const WIRE_VERSION_CONTRACT_DESTINATION: u32 = 19;
+
+fn has_contract_destination(wire: &WireFile) -> bool {
+    wire.entries
+        .iter()
+        .flat_map(|bucket| &bucket.records)
+        .map(|record| &record.destinations)
+        .chain(
+            wire.accounting_expiries
+                .iter()
+                .map(|record| &record.destinations),
+        )
+        .chain(wire.authorizations.iter().filter_map(|authorization| {
+            match &authorization.consumption {
+                Some(ledger::ConsumptionBinding::Transaction(binding)) => {
+                    Some(&binding.destinations)
+                }
+                _ => None,
+            }
+        }))
+        .any(|stored| {
+            matches!(stored.project(), PaymentDestinations::Single(value)
+            if value.starts_with('C'))
+        })
+}
+
 /// Selects the format required by stored fields and retains each committed floor.
 ///
 /// Every committed write carries the native coverage marker, so it selects
-/// version 18. The lower branches serve only an unmarked image.
+/// at least version 18. Canonical C provenance requires version 19.
+/// The lower branches serve only an unmarked image.
 pub(in crate::policy_state) fn select_wire_version(wire: &WireFile, committed: Option<u32>) -> u32 {
-    if committed.is_some_and(|version| version >= WIRE_VERSION_NATIVE_COVERAGE)
+    if committed.is_some_and(|version| version >= WIRE_VERSION_CONTRACT_DESTINATION)
+        || has_contract_destination(wire)
+    {
+        WIRE_VERSION_CONTRACT_DESTINATION
+    } else if committed.is_some_and(|version| version >= WIRE_VERSION_NATIVE_COVERAGE)
         || wire.native_coverage.is_some()
     {
         WIRE_VERSION_NATIVE_COVERAGE
@@ -1202,6 +1234,7 @@ pub(super) struct WireTotalSum {
 /// [`WIRE_VERSION_CANONICAL_LINEAGE`] carries canonical intent digests and
 /// attempt predecessors at version 17, and [`WIRE_VERSION_NATIVE_COVERAGE`]
 /// the native coverage marker at version 18.
+/// [`WIRE_VERSION_CONTRACT_DESTINATION`] carries C provenance at version 19.
 /// Optional fields
 /// preserve the serialized shape of legacy snapshots for integrity checks;
 /// missing network provenance refuses at the authenticated read boundary.
@@ -5246,18 +5279,24 @@ fn authenticated_scope(wire: &WireFile) -> Result<ChainScope, WindowStoreError> 
 /// version 11. Total-budget epochs, links, and the retired digest need
 /// version 12; see [`check_total_fields`].
 /// Recovery run objects need [`WIRE_VERSION_RECOVERY_RUN`] (13).
-/// Writes with destination fields select [`WIRE_VERSION_DESTINATION`] (14).
+/// Destination fields require at least [`WIRE_VERSION_DESTINATION`] (14).
 /// Final total-budget charges and settled sums select
 /// [`WIRE_VERSION_TOTAL_SUMS`] (15). Builds capped at 12 refuse version 13;
 /// builds capped at 13 refuse version 14; builds capped at 14 refuse 15.
 /// Total-budget intent legs require version 16, which readers capped at 15 refuse.
 /// Canonical lineage requires version 17 and the native coverage marker 18.
+/// Canonical C destination provenance requires version 19.
 fn check_snapshot(wire: &WireFile) -> Result<(), WindowStoreError> {
     let max_version = WIRE_VERSION_MAX;
     #[cfg(test)]
     let max_version = READER_VERSION_CAP.get().unwrap_or(max_version);
     if wire.version > max_version {
         return Err(WindowStoreError::UnsupportedVersion);
+    }
+    if wire.version < WIRE_VERSION_CONTRACT_DESTINATION && has_contract_destination(wire) {
+        return Err(WindowStoreError::Invalid {
+            detail: "contract destination provenance requires wire version 19".to_owned(),
+        });
     }
     if wire.version < WIRE_VERSION_RECOVERY_RUN
         && wire.operations.as_ref().is_some_and(|section| {
@@ -22673,7 +22712,7 @@ mod tests {
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             assert_eq!(WIRE_VERSION_TOTAL_EPOCH, 12);
             assert_eq!(WIRE_VERSION_TOTAL_SUMS, WIRE_VERSION_DESTINATION + 1);
-            assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_NATIVE_COVERAGE);
+            assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_CONTRACT_DESTINATION);
             let f = fx("total-sums-version");
             let mut marked = version_twelve();
             f.push_final(&mut marked, 1, "total:native", 1, D1);

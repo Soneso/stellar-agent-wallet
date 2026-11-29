@@ -1757,13 +1757,23 @@ mod tests {
         store
             .insert(entry.clone(), entry.created_at_unix_ms)
             .unwrap();
-        let view = store.snapshot(entry.created_at_unix_ms).remove(0);
+        drop(store);
+        let store = stellar_agent_core::approval::PendingApprovalStore::open(
+            dir.path().join("contract.toml"),
+        )
+        .unwrap();
+        let entry = store.get(&entry.approval_nonce).unwrap();
+        let intent = fixtures::sac_payment_intent(entry, [0; 32], 1_000_000);
+        let view = PendingApprovalView::sac_payment(entry, &intent, None, entry.created_at_unix_ms)
+            .unwrap();
         let html = render_detail_page(&view, &test_context(), "csrf", None, None, &neutral());
         for fact in [
             "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ",
             "<dt>Simulated fee (stroops)</dt><dd>500100</dd>",
             "<dt>Inclusion fee (stroops)</dt><dd>100</dd>",
             "<dt>Resource fee (stroops)</dt><dd>500000</dd>",
+            "<dt>Total fee cap (stroops)</dt><dd>1000000</dd>",
+            "<dt>Fee cap origin</dt><dd>testnet_default</dd>",
         ] {
             assert!(html.contains(fact), "missing {fact}");
         }
