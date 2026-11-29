@@ -66,6 +66,13 @@ def q(value):
     return json.dumps(value)
 
 
+def toml_value(value):
+    """A TOML value: a table inline, everything else as JSON, which TOML reads alike."""
+    if isinstance(value, dict):
+        return '{' + ', '.join(f'{key} = {toml_value(item)}' for key, item in value.items()) + '}'
+    return q(value)
+
+
 def sites_of(m, text):
     return [(s['cls'], s['tail']) for s in m.analyse(text)['sites']]
 
@@ -121,8 +128,8 @@ class Fixture:
                 f'{q(member)} = {q(count)}' for member, count in removed.items()) + '}'
             return '  {' + f'key = {q(key)}, depends = {q(depends)}, change = "c"{declared}' + '}'
         rows = ',\n'.join(row(*change) for change in changes)
-        forms = ''.join(f'\n[[module_form]]\n' + ''.join(f'{k} = {q(v)}\n' for k, v in form.items())
-                        for form in self.tables.get('module_form', []))
+        forms = ''.join(f'\n[[{table}]]\n' + ''.join(f'{k} = {toml_value(v)}\n' for k, v in form.items())
+                        for table in ('module_form', 'donor', 'scanner') for form in self.tables.get(table, []))
         donors = manifest or (f'schema = 1\nbaseline = {q(self.baseline)}\nlanded = {q(self.landed)}\n'
                               f'change = [\n{rows}\n]\n{forms}')
         # The manifest goes first: its module_form rows decide the classes that the counts measure.
@@ -1012,6 +1019,374 @@ def case_module_form_duplicates(m, tmp):
     expect(errors, 'class must be test or production', 'module-form-duplicates')
 
 
+def donor(**fields):
+    """A remove row over beta's body; None drops a field."""
+    row = {'key': 'r1', 'summary': 's', 'owner': 'h', 'deletes': 'k', 'kind': 'remove', 'spans': [f'{LIB}:7-9'],
+           'symbols': ['beta'], 'scope': ['crates/a/src'], 'absent': ['beta']}
+    row.update(fields)
+    return {key: value for key, value in row.items() if value is not None}
+
+
+RETAIN = dict(key='r2', kind='retain', deletes='h', spans=[f'{LIB}:14'], symbols=['delta'], absent=None,
+              retain=['fn delta'], delegates_to='alpha', reason='r')
+
+
+def donor_errors(fixture, rows, landed=('g',)):
+    fixture.landed, fixture.tables['donor'] = list(landed), rows
+    fixture.data()
+    return fixture.tree_errors()
+
+
+@unit('donor-accept')
+def case_donor_accept(m, tmp):
+    clean(donor_errors(Fixture(m, tmp), [donor(), donor(**RETAIN)]), 'donor-accept')
+
+
+@unit('donor-refusals')
+def case_donor_refusals(m, tmp):
+    fixture = Fixture(m, tmp)
+    for rows, landed, text in (([donor(extra='x')], 'g', 'donor r1: unknown key extra'),
+                               ([donor(summary=None)], 'g', 'donor r1: missing key summary'),
+                               ([donor(), donor()], 'g', 'duplicate donor key r1'),
+                               ([donor(owner='zz')], 'g', 'donor r1: unknown owner key zz'),
+                               ([donor(kind='keep')], 'g', 'donor r1: kind must be remove or retain'),
+                               ([donor(kind='retain')], 'g', 'donor r1: a retain row needs reason, retain and delegates_to'),
+                               ([donor(spans=['nonsense'])], 'g', "donor r1: malformed span 'nonsense'"),
+                               ([donor(spans=[f'{LIB}:7-500'])], 'g', f'span {LIB}:7-500 is absent at the baseline'),
+                               ([donor(), donor(key='r2', spans=[f'{LIB}:8-12'], symbols=['x'])], 'g', 'overlaps donor r1'),
+                               ([donor(), donor(key='r2', spans=[f'{LIB}:14'])], 'g', 'symbol beta is reserved by r1'),
+                               ([donor(pending_expansion='p', absent=None)], 'gh', 'pending_expansion after its owner landed')):
+        expect(donor_errors(fixture, rows, landed), text, f'donor-refusals {text}')
+
+
+@unit('donor-absent-tokens')
+def case_donor_absent(m, tmp):
+    fixture = Fixture(m, tmp)
+    expect(donor_errors(fixture, [donor()], 'gk'), f'donor r1: beta remains at {LIB}:7', 'donor-absent-tokens')
+    clean(donor_errors(fixture, [donor(**{**RETAIN, 'deletes': 'k', 'absent': ['beta']})], 'gk'), 'donor-absent-tokens retain')
+    kept = SOURCE.replace('pub fn beta() {\n    if cfg!(feature = "mainnet-write") {}\n}\n',
+                          '// beta\nconst NOTE: &str = "beta";\n#[cfg(test)]\nmod t {\n    fn beta() {}\n}\n')
+    fixture.commit({LIB: kept, 'crates/a/tests/x.rs': 'fn beta() {}\n'})
+    clean(donor_errors(fixture, [donor()], 'gk'), 'donor-absent-tokens kept')
+
+
+@unit('donor-single')
+def case_donor_single(m, tmp):
+    fixture = Fixture(m, tmp)
+    clean(donor_errors(fixture, [donor(single='gamma', absent=None)], 'gh'), 'donor-single')
+    for name, count in (('alpha', 2), ('nothing', 0)):
+        expect(donor_errors(fixture, [donor(single=name, absent=None)], 'gh'),
+               f'donor r1: single {name} has {count} production definitions', f'donor-single {name}')
+
+
+@unit('donor-sequence')
+def case_donor_sequence(m, tmp):
+    fixture = Fixture(m, tmp)
+    fixture.commit({LIB: SOURCE + 'pub fn copy() {\n    alpha();\n    gamma();\n}\n'})
+    row = donor(sequences=[['alpha', 'gamma']], absent=None)
+    expect(donor_errors(fixture, [row], 'gh'), f'donor r1: {LIB} fn copy holds the sequence alpha -> gamma', 'donor-sequence')
+    clean(donor_errors(fixture, [{**row, 'single': 'copy'}], 'gh'), 'donor-sequence single')
+
+
+@unit('donor-adapter')
+def case_donor_adapter(m, tmp):
+    fixture = Fixture(m, tmp)
+    expect(donor_errors(fixture, [donor(**RETAIN)], 'gh'), f'donor r2: adapter delta at {LIB} does not reference alpha',
+           'donor-adapter')
+    expect(donor_errors(fixture, [donor(**{**RETAIN, 'retain': ['fn missing']})], 'gh'),
+           'donor r2: retained adapter missing is missing', 'donor-adapter missing')
+    fixture.commit({LIB: SOURCE.replace('pub fn delta() {}', 'pub fn delta() {\n    alpha()\n}')})
+    clean(donor_errors(fixture, [donor(**RETAIN)], 'gh'), 'donor-adapter delegates')
+
+
+@unit('donor-pair')
+def case_donor_pair(m, tmp):
+    fixture = Fixture(m, tmp)
+    fixture.tables['donor'] = [donor()]
+    parent = fixture.change()
+    fixture.tables['donor'] = []
+    fixture.change()
+    expect(fixture.pair_errors(parent), 'pair: donor row r1 removed', 'donor-pair removed')
+    fixture.tables['donor'] = [donor(summary='t')]
+    fixture.change()
+    expect(fixture.pair_errors(parent), 'pair: donor row r1 changed without landing its owner or deletion',
+           'donor-pair changed')
+    fixture.change(landed=['h'])
+    clean(fixture.pair_errors(parent), 'donor-pair owner')
+    deleted = fixture.change({LIB: SOURCE.replace('pub fn beta() {\n    if cfg!(feature = "mainnet-write") {}\n}\n', '')},
+                             landed=['k'], ungated=ungated('beta'))
+    fixture.tables['donor'] = [donor(summary='u')]
+    fixture.change()
+    expect(fixture.pair_errors(deleted), 'pair: donor row r1 changed after its deletion landed', 'donor-pair deleted')
+
+
+SCAN = 'crates/a/tests/scan.rs'
+
+
+def scan_source(items):
+    return f'const ALLOWED: &[&str] = &[{", ".join(q(i) for i in items)}];\nconst SOURCE: &str = include_str!("../src/lib.rs");\n'
+
+
+@unit('scanner-rows')
+def case_scanner_rows(m, tmp):
+    fixture = Fixture(m, tmp)
+    fixture.commit({SCAN: scan_source('ab')}, data=True)
+    expect(fixture.tree_errors(), f'scanner {SCAN} has no row', 'scanner-rows')
+    row = {'suite': SCAN, 'reads': ['../src/lib.rs'], 'allowlists': {'ALLOWED': 2}}
+    fixture.tables['scanner'] = [row]
+    parent = fixture.change()
+    clean(fixture.tree_errors(), 'scanner-rows listed')
+    for rows, text in (([{**row, 'reads': ['x.rs']}], f'scanner {SCAN}: reads differ'),
+                       ([row, {**row, 'suite': 'crates/a/tests/none.rs'}], 'scanner row crates/a/tests/none.rs names no scanner'),
+                       ([{**row, 'reads': ['x.rs']}, row], f'duplicate scanner key {SCAN}')):
+        fixture.tables['scanner'] = rows
+        fixture.data()
+        expect(fixture.tree_errors(), text, f'scanner-rows {text}')
+    fixture.tables['scanner'] = [{**row, 'allowlists': {'ALLOWED': 3}}]
+    fixture.change({SCAN: scan_source('abc')})
+    expect(fixture.pair_errors(parent), f'pair: {SCAN} allowlist ALLOWED rose to 3', 'scanner-rows rose')
+
+
+@unit('scanner-unresolved-read')
+def case_scanner_unresolved(m, tmp):
+    fixture = Fixture(m, tmp)
+    fixture.commit({SCAN: 'const A: &str = include_str!(concat!("../src/", "lib.rs"));\n'
+                          'const B: &str = include_str !("../src/lib.rs");\n'
+                          'const C: &str = include_str! ["../src/other.rs"];\n'}, data=True)
+    errors = fixture.tree_errors()
+    expect(errors, f'{SCAN}:1: unresolved source read', 'scanner-unresolved-read 1')
+    unread = [e for e in errors if 'unresolved source read' in e]
+    assert unread == [f'{SCAN}:1: unresolved source read; include_str! needs one string literal'], \
+        f'scanner-unresolved-read plain: {unread}'
+    with inside(fixture.root):
+        reads = m.measured_scanners(m.Tree())[0][SCAN]['reads']
+    assert reads == ['../src/lib.rs', '../src/other.rs'], f'scanner-unresolved-read inventory: {reads}'
+
+
+@unit('raw-attribute-names')
+def case_raw_attribute_names(m, tmp):
+    fixture = Fixture(m, tmp, SOURCE + '#[r#path = "../tests/shared.rs"]\nmod shared;\n')
+    fixture.commit(SHARED, data=True)
+    assert shared_class(m, fixture) == {'crates/a/tests/shared.rs': False}, f'raw-attribute-names: {shared_class(m, fixture)}'
+    (tmp / 'cfg').mkdir()
+    fixture = Fixture(m, tmp / 'cfg', SOURCE + '#[r#cfg_attr(not(test), path = "../tests/shared.rs")]\nmod shared;\n')
+    fixture.commit(SHARED, data=True)
+    expect(fixture.tree_errors(), f'{LIB}:21: unresolved module form', 'raw-attribute-names cfg_attr')
+    (tmp / 'inline').mkdir()  # Only candidate discovery sees a path attribute on an inline module.
+    fixture = Fixture(m, tmp / 'inline', SOURCE + '#[r#path = "inline"]\nmod inline {}\n')
+    fixture.commit(data=True)
+    expect(fixture.tree_errors(), f'{LIB}:21: unresolved module form', 'raw-attribute-names candidate')
+
+
+@unit('include-space-before-paren')
+def case_include_space(m, tmp):
+    fixture = Fixture(m, tmp, SOURCE + 'include! ("../tests/shared.rs");\n')
+    fixture.tables['scanner'] = [{'suite': LIB, 'reads': ['../tests/shared.rs'], 'allowlists': {}}]  # A path literal reads.
+    fixture.commit(SHARED, data=True)
+    clean(fixture.tree_errors(), 'include-space-before-paren')
+    assert shared_class(m, fixture) == {'crates/a/tests/shared.rs': False}, f'include-space-before-paren: {shared_class(m, fixture)}'
+
+
+@unit('module-form-lookup-validated')
+def case_module_form_lookup(m, tmp):
+    fixture = Fixture(m, tmp, SOURCE + 'include!(concat!("../tests/", "shared.rs"));\n')
+    fixture.commit(SHARED)
+    fixture.tables['module_form'] = [{**SHARED_FORM, 'class': 'bench'}, SHARED_FORM]
+    fixture.data()
+    expect(fixture.tree_errors(), f'module_form {LIB}:21 is declared twice', 'module-form-lookup-validated')
+    assert shared_class(m, fixture) == {'crates/a/tests/shared.rs': True}, \
+        f'module-form-lookup-validated: a duplicated row reached the lookup: {shared_class(m, fixture)}'
+
+
+@unit('donor-path-target')
+def case_donor_path_target(m, tmp):
+    fixture = Fixture(m, tmp, SOURCE + '#[path = "../shared.rs"]\nmod shared;\n')
+    fixture.commit({'crates/a/shared.rs': 'pub fn shared_only() {}\npub fn gamma() {}\n',
+                    'crates/a/tests/t.rs': 'fn gamma() {}\n'}, data=True)
+    expect(donor_errors(fixture, [donor(scope=['crates/a'], absent=['shared_only'])], 'gk'),
+           'donor r1: shared_only remains at crates/a/shared.rs:1', 'donor-path-target')
+    clean(donor_errors(fixture, [donor(absent=['shared_only'])], 'gk'), 'donor-path-target scope')
+    expect(donor_errors(fixture, [donor(scope=['crates/a'], single='gamma', absent=None)], 'gh'),
+           'donor r1: single gamma has 2 production definitions', 'donor-path-target single')
+
+
+@unit('donor-token-spelling')
+def case_donor_tokens(m, tmp):
+    fixture = Fixture(m, tmp, SOURCE + 'pub fn\nsubmit_unauthorized() {}\npub fn uses() {\n    canonical_commit :: run();\n}\n'
+                      'pub fn r#raw_name() {}\n')
+    errors = donor_errors(fixture, [donor(absent=['fn submit_unauthorized', 'canonical_commit::', 'fn raw_name'])], 'gk')
+    for text in ('fn submit_unauthorized remains at crates/a/src/lib.rs:21', 'canonical_commit:: remains at crates/a/src/lib.rs:24',
+                 'fn raw_name remains at crates/a/src/lib.rs:26'):
+        expect(errors, text, f'donor-token-spelling {text}')
+    fixture.commit({LIB: SOURCE + 'pub struct S {\n    canonical_commit: ::std::string::String,\n}\n'})
+    clean([e for e in donor_errors(fixture, [donor(absent=['canonical_commit::'])], 'gk') if 'canonical' in e],
+          'donor-token-spelling field')
+
+
+@unit('donor-definitions')
+def case_donor_definitions(m, tmp):
+    fixture = Fixture(m, tmp, SOURCE + 'pub static mut OWNER: usize = 0;\nmacro_rules! made {\n    () => {};\n}\n'
+                      'pub fn adapter(shared: fn()) {}\npub fn copy(alpha: u8, gamma: u8) {}\n'
+                      'pub fn reverse() {\n    gamma();\n    alpha();\n}\n')
+    for name in ('OWNER', 'made'):
+        clean(donor_errors(fixture, [donor(single=name, absent=None)], 'gh'), f'donor-definitions {name}')
+    retain = donor(**{**RETAIN, 'retain': ['fn adapter'], 'delegates_to': 'shared'})
+    expect(donor_errors(fixture, [retain], 'gh'), f'donor r2: adapter adapter at {LIB} does not reference shared',
+           'donor-definitions body')
+    clean(donor_errors(fixture, [donor(sequences=[['alpha', 'gamma']], absent=None)], 'gh'), 'donor-definitions parameters')
+
+
+DEFINED = ('fn d_fn() {}\nconst d_const: u8 = 0;\nstatic d_static: u8 = 0;\nstatic mut d_mut: u8 = 0;\nstruct d_struct;\n'
+           'enum d_enum {}\nunion d_union {}\ntype d_type = u8;\ntrait d_trait {}\nmod d_mod {}\n'
+           'macro_rules! d_macro {\n    () => {};\n}\nfn twice() {}\nfn\ntwice() {}\n')
+
+
+@unit('definition-forms')
+def case_definition_forms(m, tmp):
+    names = ('d_fn', 'd_const', 'd_static', 'd_mut', 'd_struct', 'd_enum', 'd_union', 'd_type', 'd_trait', 'd_mod',
+             'd_macro', 'twice')
+    found = {name: m.definitions(m.blank(DEFINED)[0], name) for name in names}
+    assert found == {**dict.fromkeys(names, 1), 'twice': 2}, f'definition-forms: {found}'
+
+
+@unit('token-find')
+def case_token_find(m, tmp):
+    code = 'pub fn\n    r#submit() { x x }'
+    assert m.find('fn submit', code)[0] == 4, f'token-find offset: {m.find("fn submit", code)}'
+    assert m.holds_sequence(['x', 'x'], code) and not m.holds_sequence(['x', 'x', 'x'], code), 'token-find sequence'
+
+
+@unit('donor-single-scope')
+def case_donor_single_scope(m, tmp):
+    fixture = Fixture(m, tmp)
+    fixture.commit({'crates/b/src/lib.rs': 'pub fn other() {}\npub fn gamma() {}\n'})
+    clean(donor_errors(fixture, [donor(single='gamma', absent=None)], 'gh'), 'donor-single-scope')
+    expect(donor_errors(fixture, [donor(single='other', absent=None)], 'gh'),
+           'donor r1: single other has 0 production definitions', 'donor-single-scope outside')
+
+
+@unit('pattern-comment')
+def case_pattern_comment(m, tmp):
+    fixture = Fixture(m, tmp)
+    for kind, row, pattern in (('absent', donor(absent=['fn /* obsolete */ beta']), 'fn /* obsolete */ beta'),
+                               ('single', donor(absent=None, single='gamma // old'), 'gamma // old'),
+                               ('sequence', donor(absent=None, sequences=[['alpha', '/* x */ gamma']]), '/* x */ gamma')):
+        expect(donor_errors(fixture, [row]), f'donor r1: pattern {pattern!r} holds a comment', f'pattern-comment {kind}')
+    for pattern in ('1.', '1e-3'):
+        expect(donor_errors(fixture, [donor(absent=[pattern])]), f'donor r1: pattern {pattern!r} holds a numeric literal',
+               f'pattern-comment number {pattern}')
+    errors = donor_errors(fixture, [donor(absent=['"https://host:8080"'])])
+    assert not [e for e in errors if 'pattern' in e], f'pattern-comment string: {errors}'
+
+
+BODIES = {'f': 'f(_: [u8; ({1})])', 'g': 'g() -> [u8; {1} + 1]', 'k': 'k() -> Vec<u8>', 'an': 'an() -> B<{ A > C }>',
+          'pt': 'pt(P { x }: P)'}
+
+
+@unit('function-body-rule')
+def case_function_body_rule(m, tmp):
+    source = ''.join(f'pub fn {signature} {{\n    a();\n    b();\n}}\n' for signature in BODIES.values())
+    source += ('pub trait T {\n    fn decl();\n}\npub fn later() {\n    a();\n    b();\n}\n'
+               'macro_rules! m {\n    ($i:item,) => {\n        $i\n    };\n}\nm! {\n    fn h() {\n        shared();\n    }\n,}\n')
+    fixture = Fixture(m, tmp, SOURCE + source)
+    errors = donor_errors(fixture, [donor(sequences=[['a', 'b']], absent=None)], 'gh')
+    for name in [*BODIES, 'later']:
+        expect(errors, f'{LIB} fn {name} holds the sequence a -> b', f'function-body-rule {name}')
+    assert not [e for e in errors if 'fn decl' in e], f'function-body-rule decl: {errors}'
+    clean(donor_errors(fixture, [donor(**{**RETAIN, 'retain': ['fn h'], 'delegates_to': 'shared'})], 'gh'),
+          'function-body-rule macro item')
+    found = {f['name']: f['test'] for f in m.analyse('#[cfg(test)]\nmod t {\n    fn x() {}\n}\nfn y() {}\n')['fns']}
+    assert found == {'x': True, 'y': False}, f'function-body-rule test: {found}'
+
+
+@unit('macro-signature')
+def case_macro_signature(m, tmp):
+    fixture = Fixture(m, tmp, SOURCE + 'macro_rules! ty {\n    ($t:ty) => {\n        $t\n    };\n}\n'
+                      'pub fn nv() -> ! {\n    alpha();\n    gamma();\n}\n'
+                      'pub fn mf() -> ty!{()} {\n    alpha();\n}\npub fn mp() -> ty!(u8) {\n    alpha();\n}\n')
+    errors = donor_errors(fixture, [donor(**{**RETAIN, 'retain': ['fn mf'], 'delegates_to': 'alpha'})], 'gh')
+    expect(errors, f'donor r2: {LIB} fn mf: macro in a function signature', 'macro-signature')
+    assert not [e for e in errors if 'is missing' in e], f'macro-signature missing: {errors}'
+    errors = donor_errors(fixture, [donor(sequences=[['alpha', 'gamma']], absent=None)], 'gh')
+    expect(errors, f'donor r1: {LIB} fn mp: macro in a function signature', 'macro-signature paren')
+    expect(errors, f'{LIB} fn nv holds the sequence alpha -> gamma', 'macro-signature never')
+
+
+@unit('scanner-ambiguous-allowlist')
+def case_scanner_ambiguous(m, tmp):
+    fixture = Fixture(m, tmp)
+    text = ('mod a {\n    fn scan(_: [u8; {1}]) {\n        const ALLOWED: &[&str] = &["x"];\n    }\n}\nmod b {\n'
+            '    fn scan(_: [u8; {1}]) {\n'
+            '        const ALLOWED: &[&str] = &["y", "z"];\n    }\n}\n')
+    fixture.commit({SCAN: text + 'const SOURCE: &str = include_str!("../src/lib.rs");\n', 'crates/a/tests/plain.rs': text},
+                   data=True)
+    errors = fixture.tree_errors()
+    expect(errors, f'{SCAN}:3 and {SCAN}:8: ambiguous allowlist scan::ALLOWED', 'scanner-ambiguous-allowlist')
+    assert not [e for e in errors if 'plain.rs' in e], f'scanner-ambiguous-allowlist plain: {errors}'
+
+
+@unit('nested-fn-excluded')
+def case_nested_fn(m, tmp):
+    fixture = Fixture(m, tmp, SOURCE + 'pub fn outer() {\n    fn one() {\n        alpha();\n    }\n    fn two() {\n'
+                      '        gamma();\n    }\n    fn three() {\n        alpha();\n        gamma();\n    }\n}\n'
+                      'pub fn wrap() {\n    fn inner(_: [u8; {1}]) {\n        shared();\n    }\n}\n')
+    errors = donor_errors(fixture, [donor(sequences=[['alpha', 'gamma']], absent=None)], 'gh')
+    expect(errors, f'{LIB} fn three holds the sequence', 'nested-fn-excluded')
+    assert not [e for e in errors if 'fn outer' in e], f'nested-fn-excluded outer: {errors}'
+    expect(donor_errors(fixture, [donor(**{**RETAIN, 'retain': ['fn wrap'], 'delegates_to': 'shared'})], 'gh'),
+           f'donor r2: adapter wrap at {LIB} does not reference shared', 'nested-fn-excluded wrap')
+
+
+@unit('include-import')
+def case_include_import(m, tmp):
+    fixture = Fixture(m, tmp, SOURCE + 'use std::include as load;\n')
+    fixture.commit({SCAN: 'use std::include_str as read;\nconst S: &str = read!(concat!("../src/", "lib.rs"));\n',
+                    'crates/a/tests/bytes.rs': 'use std::{include_bytes};\n'}, data=True)
+    errors = fixture.tree_errors()
+    for where in (f'{LIB}:21', f'{SCAN}:1', 'crates/a/tests/bytes.rs:1'):
+        expect(errors, f'{where}: unresolved module form', f'include-import {where}')
+    fixture.tables['module_form'] = [{'file': file, 'line': line, 'target': LIB, 'class': 'test'}
+                                     for file, line in ((LIB, 21), (SCAN, 1), ('crates/a/tests/bytes.rs', 1))]
+    fixture.data()
+    clean(fixture.tree_errors(), 'include-import declared')
+
+
+@unit('scanner-local-allowlists')
+def case_scanner_local(m, tmp):
+    text = ('fn one() {\n    const ALLOWED: &[&str] = &["a"];\n}\nfn two() {\n    const ALLOWED: &[&str] = &["b", "c"];\n}\n'
+            'fn three() {\n    { const ALLOWED: &[&str] = &["d"]; }\n    { const ALLOWED: &[&str] = &["e"]; }\n}\n'
+            'fn outer() {\n    fn inner() {\n        const ALLOWED: &[&str] = &["f"];\n    }\n}\n'
+            'const ALLOWED: &[&str] = &[];\n')
+    found = m.analyse(text)['allowlists']
+    assert found == {'one::ALLOWED': 1, 'two::ALLOWED': 2, 'three::ALLOWED': 2, 'inner::ALLOWED': 1, 'ALLOWED': 0}, \
+        f'scanner-local-allowlists: {found}'
+    assert m.analyse(text)['ambiguous'] == [], f'scanner-local-allowlists ambiguous: {m.analyse(text)["ambiguous"]}'
+
+
+@unit('scanner-renamed')
+def case_scanner_renamed(m, tmp):
+    fixture = Fixture(m, tmp)
+    row = {'suite': SCAN, 'reads': ['../src/lib.rs'], 'allowlists': {'ALLOWED': 2}}
+    fixture.tables['scanner'] = [row]
+    parent = fixture.change({SCAN: scan_source('ab')})
+    fixture.tables['scanner'] = [{**row, 'suite': 'crates/a/tests/moved.rs'}]
+    fixture.change({SCAN: None, 'crates/a/tests/moved.rs': scan_source('ab')})
+    expect(fixture.pair_errors(parent), 'pair: crates/a/tests/moved.rs allowlist ALLOWED rose to 2', 'scanner-renamed')
+
+
+@unit('donor-pair-added')
+def case_donor_pair_added(m, tmp):
+    fixture = Fixture(m, tmp)
+    fixture.tables['donor'] = [donor()]
+    parent = fixture.change()
+    clean(fixture.pair_errors(), 'donor-pair-added initial')
+    fixture.tables['donor'] = [donor(), donor(**{**RETAIN, 'deletes': 'k'})]
+    fixture.change()
+    expect(fixture.pair_errors(parent), 'pair: donor row r2 added without landing its owner or deletion', 'donor-pair-added')
+    fixture.change({LIB: SOURCE.replace('pub fn delta() {}', 'pub fn delta() {\n    alpha()\n}')}, landed=['h'])
+    clean(fixture.pair_errors(parent), 'donor-pair-added owner')
+
+
 @unit('inner-frame-propagation')
 def case_inner_frames(m, tmp):
     text = '#![cfg(feature = "mainnet-write")]\n#![cfg(test)]\nfn x() {}\n'
@@ -1088,20 +1463,20 @@ MUTATIONS = {
     'renamed-member': ('member-renamed', 'was, now = gated(old_sites), gated(new_sites)',
                        "was, now = gated([s for s in old_sites if s['crate'] in child.members()]), gated(new_sites)",
                        'member-renamed:'),
-    'spaced-path': ('declared-spaced-path', "head = re.compile(r'\\s*(\\w+)\\s*(\\(|=)?')",
-                    "head = re.compile(r'(\\w+)\\s*(\\(|=)?')", 'declared-spaced-path:'),
+    'spaced-path': ('declared-spaced-path', "head = re.compile(r'\\s*(?:r#)?(\\w+)\\s*(\\(|=)?')",
+                    "head = re.compile(r'(?:r#)?(\\w+)\\s*(\\(|=)?')", 'declared-spaced-path:'),
     'inline-path': ('declared-inline-module', 'or len(stack) > 1 or len(paths) > 1', 'or len(paths) > 1',
                     'declared-inline-module alone:'),
     'declared-twice': ('declared-twice', 'edges.setdefault((path, mod_rs), []).append(((target, child_rs), gated))',
                        'edges[(path, mod_rs)] = [e for e in edges.get((path, mod_rs), []) if e[0][0] != target]'
                        ' + [((target, child_rs), gated)]', 'declared-twice:'),
-    'multiline-path': ('route-multiline-path', "head = re.compile(r'\\s*(\\w+)\\s*(\\(|=)?')",
-                       "head = re.compile(r'(\\w+)\\s*(\\(|=)?')", 'route-multiline-path:'),
+    'multiline-path': ('route-multiline-path', "head = re.compile(r'\\s*(?:r#)?(\\w+)\\s*(\\(|=)?')",
+                       "head = re.compile(r'(?:r#)?(\\w+)\\s*(\\(|=)?')", 'route-multiline-path:'),
     'cfg-attr-path': ('route-cfg-attr-path', "PATH_ARG = re.compile(r'\\bpath\\s*=')", "PATH_ARG = re.compile(r'(?!x)x')",
                       'route-cfg-attr-path:'),
     'include-literal': ('route-include-concat', "            else ('unresolved', None, test, line(m.start())))",
                         "            else ('include', 'missing.rs', test, line(m.start())))", 'route-include-concat:'),
-    'form-class': ('module-form-rows-invalid', "if row['class'] not in ('test', 'production'):", 'if False:',
+    'form-class': ('module-form-rows-invalid', "* (row['class'] not in ('test', 'production'))", '* False',
                    'module-form-rows-invalid class must be test or production:'),
     'lib-and-main': ('route-lib-and-main', "parts in (['src', 'lib.rs'], ['src', 'main.rs'], ['build.rs'])",
                      "parts in (['src', 'lib.rs'], ['build.rs'])", 'route-lib-and-main:'),
@@ -1118,11 +1493,174 @@ MUTATIONS = {
     'every-file': ('unreached-file-forms', "if crate:  # Every member file's unresolved forms count, reached or not.",
                    'if False:', 'unreached-file-forms:'),
     'root-merge': ('root-merge', 'roots[path] = roots.get(path, test) and test', 'roots[path] = test', 'root-merge:'),
-    'duplicate-rows': ('module-form-duplicates', 'for path, number in sorted({key for key in keys if keys.count(key) > 1}):',
-                       'for path, number in []:', 'module-form-duplicates:'),
-    'every-row': ('module-form-duplicates', "for row in donors.get('module_form', []):  # Every row, a duplicate included.",
-                  "for row in {(r['file'], r['line']): r for r in donors.get('module_form', [])}.values():",
-                  'module-form-duplicates:'),
+    'duplicate-rows': ('module-form-duplicates', "bad += [f'{where} is declared twice'] * (keys.count(key) > 1)",
+                       'bad += []', 'module-form-duplicates:'),
+    'every-row': ('module-form-duplicates', 'for row, key in zip(rows, keys):',
+                  'for row, key in list({k: (r, k) for r, k in zip(rows, keys)}.values()):', 'module-form-duplicates:'),
+    'lookup-after-validation': ('module-form-lookup-validated', '        if not bad:\n            lookup[key] = row',
+                                '        lookup[key] = row', 'module-form-lookup-validated:'),
+    'raw-attribute': ('raw-attribute-names', "head = re.compile(r'\\s*(?:r#)?(\\w+)\\s*(\\(|=)?')",
+                      "head = re.compile(r'\\s*(\\w+)\\s*(\\(|=)?')", 'raw-attribute-names'),
+    'include-space': ('include-space-before-paren', "re.compile(r'include!\\s*\\(\\s*\"[^\"]*\"\\s*\\)')",
+                      "re.compile(r'include!\\(\\s*\"[^\"]*\"\\s*\\)')", 'include-space-before-paren'),
+    'donor-accept': ('donor-accept', 'path2 == path and first <= last2 and first2 <= last', 'path2 == path',
+                     'donor-accept:'),
+    'donor-kind': ('donor-refusals', "if row['kind'] not in ('remove', 'retain'):", 'if False:',
+                   'donor-refusals donor r1: kind must'),
+    'donor-owner': ('donor-refusals', "        for name in ('owner', 'deletes'):\n            if row[name] not in known:",
+                    "        for name in ('owner', 'deletes'):\n            if False:", 'donor-refusals donor r1: unknown owner'),
+    'donor-retain': ('donor-refusals', "if row['kind'] == 'retain' and not all(", "if False and not all(",
+                     'donor-refusals donor r1: a retain row'),
+    'donor-pending': ('donor-refusals', "if 'pending_expansion' in row and row['owner'] in landed:", 'if False:',
+                      'donor-refusals pending_expansion'),
+    'donor-symbol': ('donor-refusals', "if claimed.setdefault(symbol, row['key']) != row['key']:", 'if False:',
+                     'donor-refusals symbol beta'),
+    'donor-overlap': ('donor-refusals', "if other != row['key'] and path2 == path", "if False and path2 == path",
+                      'donor-refusals overlaps'),
+    'donor-duplicate': ('donor-refusals', ", ('donor', [r['key'] for r in donors.get('donor', [])])", '',
+                        'donor-refusals duplicate donor key'),
+    'donor-absent': ('donor-absent-tokens', '    if removal:\n', '    if False:\n', 'donor-absent-tokens:'),
+    'donor-deletes-landed': ('donor-accept', "removal = row['kind'] == 'remove' and row['deletes'] in landed",
+                             "removal = row['kind'] == 'remove'", 'donor-accept:'),
+    'donor-remove-kind': ('donor-absent-tokens', "removal = row['kind'] == 'remove' and ", 'removal = ',
+                          'donor-absent-tokens retain:'),
+    'donor-production': ('donor-absent-tokens', 'files = [(path, tree.production(path)) for path in',
+                         'files = [(path, tree.read(path)) for path in', 'donor-absent-tokens kept:'),
+    'donor-single': ('donor-single', 'if count != 1:', 'if count > 1:', 'donor-single nothing:'),
+    'donor-sequence': ('donor-sequence', 'if holds_sequence(sequence, body):', 'if False:', 'donor-sequence:'),
+    'donor-sequence-single': ('donor-sequence', "if fn['name'] != row.get('single') else []", 'if True else []',
+                              'donor-sequence single:'),
+    'donor-delegates': ('donor-adapter', "if not find(row['delegates_to'], body):", 'if False:',
+                        'donor-adapter:'),
+    'donor-adapter-missing': ('donor-adapter', 'for name in sorted(adapters - found):', 'for name in []:',
+                              'donor-adapter missing:'),
+    'donor-changed': ('donor-pair', "elif change not in (row['owner'], row['deletes']):", 'elif False:',
+                      'donor-pair changed:'),
+    'donor-deleted': ('donor-pair', "if row['deletes'] in old_donors['landed']:", 'if False:', 'donor-pair deleted:'),
+    'scanner-unlisted': ('scanner-rows', 'for suite in sorted(found.keys() - rows.keys()):', 'for suite in []:',
+                         'scanner-rows:'),
+    'scanner-reads': ('scanner-rows', "if sorted(rows[suite]['reads']) != found[suite]['reads']:", 'if False:',
+                      'scanner-rows scanner'),
+    'scanner-allowlist': ('scanner-rows', 'if count > before.get(name, 0):', 'if False:', 'scanner-rows rose:'),
+    'scanner-duplicate': ('scanner-rows', "('scanner', [r['suite'] for r in donors.get('scanner', [])])", "('scanner', [])",
+                          'scanner-rows duplicate scanner key'),
+    'scanner-rename': ('scanner-renamed', "before = old_scan.get(suite, {}).get('allowlists', {})",
+                       "before = old_scan.get(suite, {}).get('allowlists', row['allowlists'])", 'scanner-renamed:'),
+    'allowlist-fn-key': ('scanner-local-allowlists', "name = f'{inner[\"name\"]}::{m[1]}' if inner else m[1]", 'name = m[1]',
+                         'scanner-local-allowlists:'),
+    'allowlist-sum': ('scanner-local-allowlists', "out['allowlists'].get(name, 0) + sum(", 'sum(', 'scanner-local-allowlists:'),
+    'allowlist-innermost': ('scanner-local-allowlists', "key=lambda f: f['start'], default=None)",
+                            "key=lambda f: -f['start'], default=None)", 'scanner-local-allowlists:'),
+    'read-spacing': ('scanner-unresolved-read', "PLAIN_READ = re.compile(r'include_str\\s*!", "PLAIN_READ = re.compile(r'include_str!",
+                     'scanner-unresolved-read plain:'),
+    'read-delimiter': ('scanner-unresolved-read', "[(\\[{]\\s*\"[^\"]*\"\\s*[)\\]}]')", "\\(\\s*\"[^\"]*\"\\s*\\)')",
+                       'scanner-unresolved-read plain:'),
+    'single-scope': ('donor-single-scope', "count = sum(definitions(code, row['single']) for _, code in files)",
+                     "count = sum(definitions(tree.production(p), row['single']) for p in sorted(tree.routes()[4])"
+                     " if p.endswith('.rs'))", 'donor-single-scope:'),
+    'pattern-comment': ('pattern-comment', "if FD['rust_code'](pattern)[0] != pattern:", 'if False:',
+                        'pattern-comment absent:'),
+    'pattern-string': ('pattern-comment', "if FD['rust_code'](pattern)[0] != pattern:", "if re.search(r'//|/\\*', pattern):",
+                       'pattern-comment string:'),
+    'pattern-single': ('pattern-comment', "+ [row.get('single', '')] +", '+', 'pattern-comment single:'),
+    'pattern-sequences': ('pattern-comment', "+ sum(row.get('sequences', []), [])", '', 'pattern-comment sequence:'),
+    'pattern-numeric': ('pattern-comment', 'if any(word[0].isdigit() for word in LEX.findall(blank(pattern)[0])):', 'if False:',
+                        'pattern-comment number 1.:'),
+    'pattern-numeric-string': ('pattern-comment', 'LEX.findall(blank(pattern)[0])', 'LEX.findall(pattern)',
+                               'pattern-comment string:'),
+    'body-groups': ('function-body-rule', "if code[pos] in '([' or code[pos] == '{' and depth:",
+                    "if code[pos] == '{' and depth:", 'function-body-rule f:'),
+    'body-paren': ('function-body-rule', "if code[pos] in '([' or", "if code[pos] in '[' or", 'function-body-rule pt:'),
+    'body-bracket': ('function-body-rule', "if code[pos] in '([' or", "if code[pos] in '(' or", 'function-body-rule g:'),
+    'body-brace-depth': ('function-body-rule', " or code[pos] == '{' and depth:", ':', 'function-body-rule an:'),
+    'body-arrow': ('function-body-rule', " and code[pos - 1] != '-')", ')', 'function-body-rule g:'),
+    'body-angle': ('function-body-rule', "depth += (code[pos] == '<') -", 'depth += 0 -', 'function-body-rule k:'),
+    'body-semicolon': ('function-body-rule', "if code[pos] in '{;':", "if code[pos] == '{':", 'function-body-rule decl:'),
+    'body-test': ('function-body-rule', "'test': any(a <= m.start() < b for a, b in tests)", "'test': False",
+                  'function-body-rule test:'),
+    'ambiguous-signature': ('scanner-ambiguous-allowlist', "if code[pos] in '([' or code[pos] == '{' and depth:",
+                            "if code[pos] == '{' and depth:", 'scanner-ambiguous-allowlist:'),
+    'body-following-token': ('function-body-rule', "            if fn['test']:\n                continue\n",
+                             "            if fn['test']:\n                continue\n"
+                             "            if re.compile(r'\\s*[>\\],]').match(code, fn['end']):\n"
+                             "                errors.append(f'{where}: {path} fn {fn[\"name\"]} has a brace in its signature')\n"
+                             "                continue\n", 'function-body-rule macro item:'),
+    'macro-detect': ('macro-signature', "'macro': bool(re.compile(r'\\w\\s*!\\s*(?:[(\\[{]|$)').search(code, m.end(), pos))",
+                     "'macro': False", 'macro-signature:'),
+    'macro-chosen-body': ('macro-signature', "!\\s*(?:[(\\[{]|$)')", "!\\s*[(\\[{]')", 'macro-signature:'),
+    'macro-group': ('macro-signature', "!\\s*(?:[(\\[{]|$)')", "!\\s*(?:$)')", 'macro-signature paren:'),
+    'macro-path': ('macro-signature', "re.compile(r'\\w\\s*!\\s*", "re.compile(r'!\\s*", 'macro-signature never:'),
+    'macro-sequences': ('macro-signature', "if fn['macro'] and (fn['name'] in adapters or row.get('sequences')):",
+                        "if fn['macro'] and (fn['name'] in adapters):", 'macro-signature paren:'),
+    'macro-found': ('macro-signature', "                found.add(fn['name'])\n                continue",
+                    '                continue', 'macro-signature missing:'),
+    'macro-bounds': ('macro-signature', '.search(code, m.end(), pos))', '.search(code, m.end()))', 'macro-signature never:'),
+    'nested-signature':('nested-fn-excluded', "if code[pos] in '([' or code[pos] == '{' and depth:",
+                         "if code[pos] == '{' and depth:", 'nested-fn-excluded wrap:'),
+    'ambiguous-allowlist': ('scanner-ambiguous-allowlist', "if other[0] != (inner and inner['start']):", 'if False:',
+                            'scanner-ambiguous-allowlist:'),
+    'ambiguous-same-fn': ('scanner-local-allowlists', "if other[0] != (inner and inner['start']):", 'if other:',
+                          'scanner-local-allowlists ambiguous:'),
+    'ambiguous-reported': ('scanner-ambiguous-allowlist', "for first, second, name in result['ambiguous'] if result['reads']]",
+                           'for first, second, name in []]', 'scanner-ambiguous-allowlist:'),
+    'ambiguous-scanners-only': ('scanner-ambiguous-allowlist', "in result['ambiguous'] if result['reads']]",
+                                "in result['ambiguous']]", 'scanner-ambiguous-allowlist plain:'),
+    'nested-blanked': ('nested-fn-excluded', "for inner in (f for f in fns if fn['body'] < f['start'] and f['end'] <= fn['end']):",
+                       'for inner in ():', 'nested-fn-excluded outer:'),
+    'nested-not-self': ('donor-adapter', "if fn['body'] < f['start'] and", "if fn['start'] <= f['start'] and",
+                        'donor-adapter delegates:'),
+    'donor-file-set': ('donor-path-target', 'for path in sorted(tree.routes()[4]) if in_scope(path, scope)]',
+                       "for path in sorted(tree.routes()[4]) if in_scope(path, scope) and '/src/' in path]", 'donor-path-target:'),
+    'donor-single-count': ('donor-single', 'count, pos = count + 1, found[1]', 'count, pos = 1, found[1]', 'donor-single alpha:'),
+    'donor-early-return': ('donor-single', "if not removal and row['owner'] not in landed:", 'if not removal:',
+                           'donor-single alpha:'),
+    'donor-tokens': ('donor-token-spelling', 'if (found := find(pattern, code)):',
+                     'if (found := (lambda m: m and (m.start(), 0))(re.search(re.escape(pattern), code))):',
+                     'donor-token-spelling fn submit_unauthorized'),
+    'lex-path-separator': ('donor-token-spelling', "LEX = re.compile(r'::|", "LEX = re.compile(r'",
+                           'donor-token-spelling field:'),
+    'lex-punctuation': ('donor-token-spelling', "|(?:r#)?\\w+|\\S')", "|(?:r#)?\\w+')", 'donor-token-spelling field:'),
+    'lex-raw-prefix': ('donor-token-spelling', "|(?:r#)?\\w+|\\S')", "|\\w+|\\S')", 'donor-token-spelling fn raw_name'),
+    'spans-malformed': ('donor-refusals', '        found = spans(texts)\n    except ValueError as error:',
+                        '        found = spans(texts)\n    except KeyError as error:', 'donor-refusals donor r1: malformed'),
+    'donor-scope': ('donor-path-target', 'if in_scope(path, scope)]', ']', 'donor-path-target scope:'),
+    'donor-removed': ('donor-pair', "errors.append(f'pair: donor row {key} removed')", 'pass', 'donor-pair removed:'),
+    'donor-compare': ('donor-pair', 'elif rows[key] != old.get(key):', 'elif rows[key] != rows[key]:', 'donor-pair changed:'),
+    'lex-offset':('donor-token-spelling', 'where[at], at = start, at + len(word) + 1', 'where[at], at = 0, at + len(word) + 1',
+                   'donor-token-spelling fn submit_unauthorized'),
+    'find-end': ('token-find', 'at + len(needle) - 1)', 'at + len(needle))', 'token-find sequence'),
+    'sequence-order': ('donor-definitions', '        pos = found[1]\n    return True', '        pos = 0\n    return True',
+                       'donor-definitions parameters:'),
+    'include-import-path': ('include-import', "INCLUDE_USE = re.compile(r'\\buse\\b[^;]*", "INCLUDE_USE = re.compile(r'\\buse\\b\\s*",
+                            'include-import crates/a/src/lib.rs:21:'),
+    'allowlist-file-level': ('scanner-local-allowlists', "if inner else m[1]", "if inner else 'x'", 'scanner-local-allowlists:'),
+    'allowlist-enclosing': ('scanner-local-allowlists', "if f['body'] <= m.start() < f['end']", "if f['body'] <= m.start()",
+                            'scanner-local-allowlists:'),
+    'lex-raw': ('donor-token-spelling', "m[0].removeprefix('r#')", 'm[0]', 'donor-token-spelling fn raw_name'),
+    'defines-static-mut': ('donor-definitions', "'static', 'static mut', ", "'static', ", 'donor-definitions OWNER:'),
+    'defines-macro': ('donor-definitions', "'mod', 'macro_rules !')", "'mod')", 'donor-definitions made:'),
+    'donor-body': ('donor-definitions', "body = list(code[fn['body']:fn['end']])", "body = list(code[fn['start']:fn['end']])",
+                   'donor-definitions body:'),
+    'fn-body-start': ('donor-definitions', "'body': pos,", "'body': m.start(),", 'donor-definitions body:'),
+    'include-import': ('include-import', 'for m in INCLUDE_USE.finditer(code):', 'for m in []:',
+                       'include-import crates/a/src/lib.rs:21:'),
+    'include-import-str': ('include-import', 'include(?:_str|_bytes)?', 'include(?:_bytes)?',
+                           'include-import crates/a/tests/scan.rs:1:'),
+    'include-import-bytes': ('include-import', 'include(?:_str|_bytes)?', 'include(?:_str)?',
+                             'include-import crates/a/tests/bytes.rs:1:'),
+    'donor-added-rows': ('donor-pair-added', 'for key in sorted(old.keys() | (rows.keys() if old else set())):',
+                         'for key in sorted(old.keys()):', 'donor-pair-added:'),
+    'donor-initialization': ('donor-pair-added', '(rows.keys() if old else set())', '(rows.keys())',
+                             'donor-pair-added initial:'),
+    'donor-added-owner': ('donor-pair-added', 'row, verb = old.get(key, rows.get(key)), ',
+                          "row, verb = old.get(key, {'owner': '', 'deletes': ''}), ", 'donor-pair-added owner:'),
+    'donor-added-verb': ('donor-pair-added', "'changed' if key in old else 'added'", "'changed'", 'donor-pair-added:'),
+    'b5-removed': ('donor-refusals', '    check_donor_rows(tree, donors, known, landed, base, errors)\n', '',
+                   'donor-refusals donor r1: unknown owner'),
+    'raw-candidate': ('raw-attribute-names', "\\[\\s*(?:r#)?(path|cfg_attr)\\b|' + INCLUDE", "\\[\\s*(path|cfg_attr)\\b|' + INCLUDE",
+                      'raw-attribute-names candidate:'),
+    'scanner-unread': ('scanner-unresolved-read', "out['unread'].append(line(m.start()))", 'pass',
+                       'scanner-unresolved-read 1:'),
     'inner-frames': ('inner-frame-propagation', "'frames': list(stack)", "'frames': [list(f) for f in stack]",
                      'inner-frame-propagation:'),
     'r6-kept': ('r6-retained-doctest-accept', 'if was > now and crate not in declared:',
@@ -1142,6 +1680,10 @@ MUTATIONS = {
     'closure': ('closure-unassigned', 'if CLOSURE in landed and unassigned:', 'if False:', 'closure-unassigned:'),
     'owner-eof': ('owner-span-past-eof', "if text is None or last > text.count('\\n') + (not text.endswith('\\n')):",
                   'if text is None:', 'owner-span-past-eof:'),
+    'owner-spans': ('owner-span-past-eof', "found = baseline_spans(base, row['spans'], where, errors)",
+                    "found = spans(row['spans'])", 'owner-span-past-eof:'),
+    'donor-spans': ('donor-refusals', "in baseline_spans(base, row['spans'], where, errors):", "in spans(row['spans']):",
+                    'donor-refusals donor r1: malformed'),
     'owner-treatment': ('owner-rows-invalid', "if row['treatment'] not in ('migrate', 'retain'):", 'if False:',
                         'owner-rows-invalid treatment must be migrate or retain:'),
     'parent-pair': ('parent-inventory-malformed',
@@ -1149,8 +1691,8 @@ MUTATIONS = {
                     'parent-inventory-malformed single:'),
     'moved-append-only': ('r3-moved-shrunk', "for table in ('ungated', 'moved'):", "for table in ('ungated',):",
                           'r3-moved-shrunk:'),
-    'landed-duplicates': ('manifest-tree', "for kind, rows in (('change', keys), ('landed', donors['landed'])):",
-                          "for kind, rows in (('change', keys),):", 'manifest-tree duplicate landed key g:'),
+    'landed-duplicates': ('manifest-tree', "(('change', keys), ('landed', donors['landed']), ", "(('change', keys), ",
+                          'manifest-tree duplicate landed key g:'),
     'merge-result': ('event-merge-result', "pairs = [('HEAD^1', 'HEAD')]", 'pairs = []', 'event-merge-result:'),
     'base-tree': ('base-no-pair', "            if not pairs:\n                check_tree(Tree(), errors)\n        elif argv[1:] == ['event']:",
                   "            if not pairs:\n                pass\n        elif argv[1:] == ['event']:", 'base-no-pair:'),
@@ -1171,6 +1713,10 @@ MUTATIONS = {
     'event-stack': ('event-stack', "if landed(env['BASE_SHA']) != landed(env['HEAD_SHA']):", 'if False:',
                     'event-stack:'),
 }
+DEFINES_LINE = "DEFINES = ('fn', 'const', 'static', 'static mut', 'struct', 'enum', 'union', 'type', 'trait', 'mod', 'macro_rules !')"
+MUTATIONS.update({f'defines-{kind}': ('definition-forms', DEFINES_LINE,
+                                      DEFINES_LINE.replace(f"'{kind}', ", '').replace(f", '{kind}')", ')'), 'definition-forms:')
+                  for kind in ('fn', 'const', 'static', 'struct', 'enum', 'union', 'type', 'trait', 'mod')})
 
 
 def run_case(script, checker, case):
