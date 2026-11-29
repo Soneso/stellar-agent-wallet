@@ -746,17 +746,17 @@ The install surface check covers the documented install commands, version
 pins, and secret-seed procedures, the binstall metadata of the CLI crate, and
 the library-only shape of the MCP crate, which names no executable target and
 no binstall table and is never an install target; its header defines each
-rule. Its self-test runs the check on copies of
-the tree, with one violation injected per case. The docs style self-test also
-runs 15 mutation controls. Each control changes one assertion in a temporary
-checker copy and requires its pinning case to fail. The docs style check applies
-the writing rules of CONTRIBUTING.md to the tracked Markdown files; its header
+rule. Its self-test runs the check on copies of the tree, with one violation
+injected per case. The docs style self-test also runs 15 mutation controls.
+Each control changes one rule regex or checker guard in a temporary checker
+copy and requires its pinning case to fail. The docs style check applies the
+writing rules of CONTRIBUTING.md to the tracked Markdown files; its header
 defines each rule and the baseline. The Python scripts need Python 3.11 or
 later.
 
-The control names are the values accepted by `--mutations <control>`. For every
-row, the pinning case passes on the original checker and must break on the
-mutant:
+The control names, and `all` for every control, are the values accepted by
+`--mutations <control>`. For every row, the pinning case passes on the
+original checker and must break on the mutant:
 
 | Control | Pinning case | Mutation in the checker copy | Expected break |
 | --- | --- | --- | --- |
@@ -773,7 +773,7 @@ mutant:
 | `british-licence` | license noun | Rule regex replaced with a never matching pattern | Checker reports no violation |
 | `inline-mask` | inline span | Remove inline masking from the prose masker | All 11 rules reported inside one code span |
 | `link-mask` | link license destination | Remove link masking from the prose masker | `british-licence` reported in a link destination |
-| `allowance-boundary` | em dash equals allowance | Change `count > allowed` to `count >= allowed` | One hit reported against an allowance of one |
+| `allowance-boundary` | em-dash equals allowance | Change `count > allowed` to `count >= allowed` | One hit reported against an allowance of one |
 | `duplicate-key` | duplicate path | Remove the duplicate baseline key guard | Duplicate JSON keys accepted without an input error |
 
 The gate tool check compares the versions in [Gate tools](#gate-tools), in the

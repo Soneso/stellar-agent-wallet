@@ -149,7 +149,7 @@ self-test:test-classify-docs-only.py	python3 .github/scripts/test-classify-docs-
 self-test:test-classify-self-tests.py	python3 .github/scripts/test-classify-self-tests.py	-	ci.yml	release-contracts	Self-test the self-test classifier
 self-test:test-ci-result.py	python3 .github/scripts/test-ci-result.py	-	ci.yml	release-contracts	Self-test the CI result gate
 self-test:test-compare-crate-sums.py	python3 .github/scripts/test-compare-crate-sums.py	-	ci.yml	release-contracts	Self-test the crate checksum comparison
-self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh	-	install-surface.yml	install-surface	Self-test the preflight
+self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations	-	install-surface.yml	install-surface	Self-test the preflight
 self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check.sh	cargo	ci.yml	release-contracts	Self-test the publish tier check
 self-test:test-publish-crates-verify.sh	bash .github/scripts/test-publish-crates-verify.sh	cargo	ci.yml	release-contracts	Self-test the publish verification
 self-test:test-publish-release-evidence.py	python3 .github/scripts/test-publish-release-evidence.py --mutations	jq	ci.yml	release-contracts	Self-test the publish release evidence
@@ -386,8 +386,10 @@ select_self_tests() {
     .github/scripts/validate-unsigned-archive.py) select_gate self-test:test-validate-unsigned-archive.py ;;
     .github/workflows/welcome.yml) select_gate self-test:test-welcome-workflow.py ;;
     .github/scripts/test-check-docs-style.py)
-      select_gate self-test:test-check-docs-style.py
-      select_gate self-test:test-check-docs-style.py-mutations
+      if [ -f "$1" ]; then
+        select_gate self-test:test-check-docs-style.py
+        select_gate self-test:test-check-docs-style.py-mutations
+      fi
       ;;
     .github/scripts/test-*)
       find_gate "self-test:${1#.github/scripts/}"

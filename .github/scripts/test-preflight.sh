@@ -63,7 +63,7 @@ full vendored contracts action-script invariants-helper release-build-scripts du
 publish-evidence-workflow publish-evidence-provenance publish-evidence-sums publish-evidence-fixture publish-evidence-jq
 deleted-shell-script deleted-self-test unavailable-tool missing-pyyaml
 exit-aggregation table bad-base missing-next-upstream-hint malformed-manifest unloadable-install-surface-check
-the-preflight-itself registry-completeness
+the-preflight-itself preflight-self-test-run registry-completeness
 drift drift-new-step drift-unnamed-step drift-removed-step drift-renamed-step
 install-hint coverage-suppression coverage-unavailable coverage-written coverage-off-only-fails coverage-on-only-fails
 release-shape-libudev remote-web remote-web-deleted remote-non-web
@@ -115,7 +115,7 @@ self-test:test-classify-docs-only.py	python3 .github/scripts/test-classify-docs-
 self-test:test-classify-self-tests.py	python3 .github/scripts/test-classify-self-tests.py
 self-test:test-ci-result.py	python3 .github/scripts/test-ci-result.py
 self-test:test-compare-crate-sums.py	python3 .github/scripts/test-compare-crate-sums.py
-self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh
+self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations
 self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check.sh
 self-test:test-publish-crates-verify.sh	bash .github/scripts/test-publish-crates-verify.sh
 self-test:test-publish-release-evidence.py	python3 .github/scripts/test-publish-release-evidence.py --mutations
@@ -506,7 +506,9 @@ registry_scripts() {
 #           EXPECTED_REGISTRY runs with python3, it exits the configured
 #           status. Any other call logs UNEXPECTED and exits 97.
 #   bash    For a script that EXPECTED_REGISTRY runs with bash, it exits the
-#           configured status. Any other call runs the real bash.
+#           configured status, of "<script> --mutations" when that is the
+#           second argument. It never runs that script, so no case starts
+#           the real test-preflight.sh. Any other call runs the real bash.
 #   cargo   Exits the configured status of "cargo <subcommand>", or of
 #           "cargo <subcommand> --version" for that probe. A passing
 #           llvm-cov run writes the file its --output-path names.
@@ -579,6 +581,9 @@ SHIM
       bash)
         cat <<'SHIM'
 if is_gate "${1-}"; then
+  if [ "${2-}" = --mutations ]; then
+    exit "$(status_of "$1 --mutations")"
+  fi
   exit "$(status_of "$1")"
 fi
 exec "$REAL_BASH" "$@"
@@ -735,7 +740,7 @@ expect_calls() {
 # Rejects unexpected Python invocations and cargo metadata calls. Other calls
 # must match an expected registry command, a Cargo requirement probe, or an
 # extra call supplied by the case. Registry commands omit their environment
-# prefix. Calls compare as call records, and each extra call is an
+# prefix, and each part of a command chained with && is one expected command. Calls compare as call records, and each extra call is an
 # argv_record line.
 assert_clean_calls() {
   local id command
@@ -752,7 +757,7 @@ assert_clean_calls() {
         if { [ "$id" = rustdoc ] || [ "$id" = feature-on:doc ]; }; then
           command=${command#"$RUSTDOC_PREFIX"}
         fi
-        printf '%s\n' "$command"
+        printf '%s\n' "${command// && /$'\n'}"
       done <<<"$EXPECTED_REGISTRY"
       printf '%s\n' "cargo llvm-cov --version" "cargo machete --version" "cargo deny --version"
     } | command_records
@@ -1841,9 +1846,10 @@ case_nextest_config() {
 
 case_changed_self_test() {
   start_case
-  edit .github/scripts/test-compare-crate-sums.py
+  edit .github/scripts/test-compare-crate-sums.py .github/scripts/test-check-docs-style.py
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-compare-crate-sums.py \
-    self-test:test-check-workflow-invariants.py
+    self-test:test-check-workflow-invariants.py \
+    self-test:test-check-docs-style.py self-test:test-check-docs-style.py-mutations
 }
 
 # A deleted script still selects the gates of its scope, but it is never an
@@ -1857,12 +1863,12 @@ case_deleted_shell_script() {
     self-test:test-check-workflow-invariants.py
 }
 
-# A deleted self-test file selects neither its own record nor shellcheck.
+# A deleted self-test file selects neither its own records nor shellcheck.
 # ci.yml names it, so the workflow checks run.
 case_deleted_self_test() {
   start_case
-  git rm -q .github/scripts/test-check-ref-on-main.sh
-  assert_changed .github/scripts/test-check-ref-on-main.sh
+  git rm -q .github/scripts/test-check-ref-on-main.sh .github/scripts/test-check-docs-style.py
+  assert_changed .github/scripts/test-check-ref-on-main.sh .github/scripts/test-check-docs-style.py
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py
 }
 
@@ -2064,6 +2070,42 @@ case_the_preflight_itself() {
   edit .github/scripts/preflight.sh
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
     self-test:test-preflight.sh shellcheck-preflight
+}
+
+# The preflight self-test row runs the default suite, then the mutation
+# controls, as install-surface.yml does, and a failing mutation run fails the
+# row. The bash shim answers both calls, so the real suite never starts.
+case_preflight_self_test_run() {
+  start_run_case
+  edit .github/scripts/preflight.sh
+  write_shim "$BIN/shellcheck" shellcheck plain
+  echo ".github/scripts/test-preflight.sh --mutations=1" >>"$STATE/status"
+  run_preflight
+  expect_line "- \`bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations\`: exit 1"
+  expect_end 1 "preflight: 8 gates run, 1 failed, 2 unavailable"
+  expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
+    "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" \
+    "python3 .github/scripts/check-workflow-invariants.py" "python3 .github/scripts/test-check-workflow-invariants.py" \
+    "bash .github/scripts/test-preflight.sh" "bash .github/scripts/test-preflight.sh --mutations" \
+    "shellcheck -s bash .github/scripts/preflight.sh .github/scripts/test-preflight.sh"
+  assert_clean_calls
+
+  # A failing default suite fails the row and skips the mutation controls,
+  # as the bash -e step of install-surface.yml stops.
+  CASE_NAME="$CASE_NAME-first"
+  start_run_case
+  edit .github/scripts/preflight.sh
+  write_shim "$BIN/shellcheck" shellcheck plain
+  echo ".github/scripts/test-preflight.sh=1" >>"$STATE/status"
+  run_preflight
+  expect_line "- \`bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations\`: exit 1"
+  expect_end 1 "preflight: 8 gates run, 1 failed, 2 unavailable"
+  expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
+    "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" \
+    "python3 .github/scripts/check-workflow-invariants.py" "python3 .github/scripts/test-check-workflow-invariants.py" \
+    "bash .github/scripts/test-preflight.sh" \
+    "shellcheck -s bash .github/scripts/preflight.sh .github/scripts/test-preflight.sh"
+  assert_clean_calls
 }
 
 case_registry_completeness() {
@@ -2334,7 +2376,7 @@ mutation_case() {
     dev-dependencies) echo "dev-dependency-edge $differs" ;;
     target-dependencies) echo "target-specific-edge $differs" ;;
     unique-gates) echo "duplicate-triggers $differs" ;;
-    failed-gate) echo "exit-aggregation $end1 8 gates run, 1 failed, 2 unavailable'" ;;
+    failed-gate) echo "exit-aggregation $end1 9 gates run, 1 failed, 2 unavailable'" ;;
     unavailable-gate) echo "unavailable-tool $end 6 gates run, 0 failed, 3 unavailable'" ;;
     fresh-coverage)
       floors=$(registry_row coverage-floors | cut -f 2)

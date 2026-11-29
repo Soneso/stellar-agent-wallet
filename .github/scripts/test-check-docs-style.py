@@ -11,12 +11,15 @@ Scratch repositories use the system temp directory and are removed on exit.
 
 With --mutations, run named controls instead of the default suite.
 A control mutates one checker copy, then requires its pinning case to break.
+A rule control replaces only the source span of its RULES value, and the
+default suite checks that span edit.
 An unknown control exits 2.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import sys
 
 if sys.version_info < (3, 11):
@@ -442,27 +445,138 @@ def run_masks(check):
     return lines, failures, len(masks)
 
 
+def mutant_rule(source: str, control: str) -> str:
+    # ast offsets count UTF-8 bytes, so the splice works on the encoded source.
+    # Only the value span of the named RULES entry changes, together with any
+    # comment inside a multiline value. Comments outside that span and
+    # neighboring entries keep their bytes.
+    rules = [
+        node.value for node in ast.parse(source).body
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)
+        and any(isinstance(target, ast.Name) and target.id == "RULES" for target in node.targets)
+    ]
+    if len(rules) != 1:
+        raise ValueError(f"RULES found {len(rules)} times, want 1")
+    values = [
+        value for key, value in zip(rules[0].keys, rules[0].values)
+        if isinstance(key, ast.Constant) and key.value == control
+    ]
+    if len(values) != 1:
+        raise ValueError(f"rule {control} found {len(values)} times, want 1")
+    value = values[0]
+    data = source.encode("utf-8")
+    starts = [0]
+    for line in data.splitlines(keepends=True):
+        starts.append(starts[-1] + len(line))
+    begin = starts[value.lineno - 1] + value.col_offset
+    end = starts[value.end_lineno - 1] + value.end_col_offset
+    return (data[:begin] + b're.compile(r"(?!)")' + data[end:]).decode("utf-8")
+
+
 def mutant_source(source: str, control: str) -> str:
     if control in RULE_CONTROLS:
-        lines = source.splitlines(keepends=True)
-        prefix = f'    "{control}": re.compile('
-        starts = [index for index, line in enumerate(lines) if line.startswith(prefix)]
-        if len(starts) != 1:
-            raise ValueError(f"rule {control} found {len(starts)} times, want 1")
-        index = starts[0]
-        end = index
-        if not lines[index].rstrip("\n").endswith("),"):
-            while end + 1 < len(lines) and lines[end].strip() != "),":
-                end += 1
-            if lines[end].strip() != "),":
-                raise ValueError(f"rule {control} has no closing line")
-        lines[index:end + 1] = [f'    "{control}": re.compile(r"(?!)"),\n']
-        return "".join(lines)
+        return mutant_rule(source, control)
     old, new, _ = TEXT_CONTROLS[control]
     found = source.count(old)
     if found != 1:
         raise ValueError(f"pattern found {found} times, want 1")
     return source.replace(old, new, 1)
+
+
+def changed_rules(before: str, after: str) -> list[str]:
+    def sources(text: str) -> dict[str, str]:
+        node = next(
+            item for item in ast.parse(text).body
+            if isinstance(item, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "RULES" for target in item.targets
+            )
+        )
+        return {
+            key.value: ast.get_source_segment(text, value)
+            for key, value in zip(node.value.keys, node.value.values)
+        }
+
+    old, new = sources(before), sources(after)
+    return sorted(name for name in old.keys() | new.keys() if old.get(name) != new.get(name))
+
+
+# A RULES source of the span checks' own, so the checks hold however the
+# checker formats its entries: a trailing comment after one space, and a value
+# split across lines with a comment inside it.
+SPAN_FIXTURE = (
+    "import re\n"
+    "RULES = {\n"
+    '    "em-dash": re.compile(r"\\u2014"), # U+2014\n'
+    '    "en-dash": re.compile(\n'
+    '        r"\\u2013",  # inside the value\n'
+    "    ),\n"
+    '    "filler": re.compile(r"\\bcomprehensive\\b", re.IGNORECASE),\n'
+    "}\n"
+)
+
+
+def run_spans():
+    source = CHECK.read_text(encoding="utf-8")
+    inline = 'RULES = {"em-dash": re.compile("é"), "en-dash": re.compile("x")}\n'
+    commented = SPAN_FIXTURE.replace('re.compile(r"\\u2014"), #', 're.compile(r"(?!)"), #', 1)
+    checks = [
+        ("rule mutation keeps a trailing comment", lambda: mutant_rule(SPAN_FIXTURE, "em-dash"), commented),
+        (
+            "rule mutation with a trailing comment leaves every other rule unchanged",
+            lambda: changed_rules(SPAN_FIXTURE, mutant_rule(SPAN_FIXTURE, "em-dash")),
+            ["em-dash"],
+        ),
+        (
+            "rule mutation replaces a multiline value with its inner comment",
+            lambda: mutant_rule(SPAN_FIXTURE, "en-dash"),
+            SPAN_FIXTURE.replace('re.compile(\n        r"\\u2013",  # inside the value\n    )', 're.compile(r"(?!)")', 1),
+        ),
+        ("mutant source sends a rule control to the span edit", lambda: mutant_source(SPAN_FIXTURE, "em-dash"), commented),
+        (
+            "rule mutation counts bytes on a line with a non-ASCII value",
+            lambda: mutant_rule(inline, "em-dash"),
+            'RULES = {"em-dash": re.compile(r"(?!)"), "en-dash": re.compile("x")}\n',
+        ),
+        ("rule mutation rejects a missing rule", lambda: mutant_rule(source, "absent"), "rule absent found 0 times, want 1"),
+        (
+            "rule mutation rejects a duplicate rule",
+            lambda: mutant_rule('RULES = {"a": 1, "a": 2}\n', "a"),
+            "rule a found 2 times, want 1",
+        ),
+        (
+            "rule mutation skips a dict unpacking entry",
+            lambda: mutant_rule('RULES = {**OTHER, "a": 1}\n', "a"),
+            'RULES = {**OTHER, "a": re.compile(r"(?!)")}\n',
+        ),
+        ("rule mutation rejects a missing RULES", lambda: mutant_rule("OTHER = {}\n", "a"), "RULES found 0 times, want 1"),
+        ("rule mutation rejects a RULES list", lambda: mutant_rule('RULES = ["a"]\n', "a"), "RULES found 0 times, want 1"),
+        (
+            "rule mutation rejects an attribute named RULES",
+            lambda: mutant_rule('OTHER.RULES = {"a": 1}\n', "a"),
+            "RULES found 0 times, want 1",
+        ),
+        (
+            "rule mutation rejects two RULES",
+            lambda: mutant_rule('RULES = {"a": 1}\nRULES = {"a": 1}\n', "a"),
+            "RULES found 2 times, want 1",
+        ),
+    ]
+    lines = []
+    failures = 0
+    for name, run, expected in checks:
+        try:
+            try:
+                actual = run()
+            # An exception message becomes the actual value: a rejection check
+            # expects that message, and any other check fails on it.
+            except Exception as error:
+                actual = str(error)
+            assert actual == expected, f"expected {expected!r}, got {actual!r}"
+            lines.append(f"ok    {name}")
+        except AssertionError as error:
+            failures += 1
+            lines.append(f"FAIL  {name}: {error}")
+    return lines, failures, len(checks)
 
 
 def mutant_detected(control: str, result) -> bool:
@@ -543,10 +657,11 @@ def run_default(root: pathlib.Path) -> int:
                 print(line)
             failures += not ok
         mask_lines, mask_failures, mask_total = run_masks(check)
-        for line in mask_lines:
+        span_lines, span_failures, span_total = run_spans()
+        for line in mask_lines + span_lines:
             print(line)
-        failures += mask_failures
-    total = len(tests) + mask_total
+        failures += mask_failures + span_failures
+    total = len(tests) + mask_total + span_total
     print(f"docs style self-test: {total - failures} of {total} passed")
     return 1 if failures else 0
 
