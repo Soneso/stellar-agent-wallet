@@ -1504,9 +1504,10 @@ See [../../CONTRIBUTING.md](../../CONTRIBUTING.md) for the contribution workflow
 exception allows `LGPL-3.0-or-later` for `nacl`, a wasm32-only transitive of
 `stellar-baselib` that is never compiled into the native binaries this project
 builds. The advisories section denies yanked crates and active security
-advisories. `deny.toml` ignores four advisories, each with its rationale:
+advisories. `deny.toml` ignores five advisories, each with its rationale:
 RUSTSEC-2024-0436 on `paste`, RUSTSEC-2026-0387 on `crypto-bigint`,
-RUSTSEC-2026-0462 on `rmcp`, and RUSTSEC-2026-0543 on `chrono`. The lockfile
+RUSTSEC-2026-0462 on `rmcp`, RUSTSEC-2026-0543 on `chrono`, and
+RUSTSEC-2026-0620 on `curve25519-dalek`. The lockfile
 resolves `zip` 9.5.1, and `deny.toml` accepts no advisory on `zip`. Unknown
 registries and unknown git sources are denied.
 
