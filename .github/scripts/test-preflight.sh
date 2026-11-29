@@ -62,7 +62,7 @@ committed-cross-scope-rename staged-rename-record spaces-and-an-apostrophe
 full vendored contracts action-script invariants-helper release-build-scripts duplicate-triggers changed-self-test
 publish-evidence-workflow publish-evidence-provenance publish-evidence-sums publish-evidence-fixture publish-evidence-jq
 deleted-shell-script deleted-self-test unavailable-tool missing-pyyaml
-exit-aggregation table bad-base missing-next-upstream-hint malformed-manifest unloadable-install-surface-check
+exit-aggregation table gate-count-pinning bad-base missing-next-upstream-hint malformed-manifest unloadable-install-surface-check
 the-preflight-itself registry-completeness
 drift drift-new-step drift-unnamed-step drift-removed-step drift-renamed-step
 install-hint coverage-suppression coverage-unavailable coverage-written coverage-off-only-fails coverage-on-only-fails
@@ -1911,6 +1911,24 @@ run_exit_aggregation() {
   write_shim "$BIN/actionlint" actionlint plain
   echo actionlint=3 >>"$STATE/status"
   run_preflight
+}
+
+# The exit aggregation case, its table, and the two mutation messages quote
+# gate totals by hand. Keep those numbers pinned together so adding a gate
+# cannot leave one of them stale.
+case_gate_count_pinning() {
+  local script="$ROOT/.github/scripts/test-preflight.sh"
+  local aggregation table failed_mutation unavailable unavailable_mutation
+  aggregation=$(sed -n 's/^  expect_end 1 "preflight: \([0-9][0-9]*\) gates run, 1 failed, 2 unavailable"$/\1/p' "$script" | head -n 1)
+  table=$(sed -n 's/^      "preflight: \([0-9][0-9]*\) gates run, 1 failed, 2 unavailable"$/\1/p' "$script" | head -n 1)
+  failed_mutation=$(mutation_case failed-gate | sed -n "s/.*preflight: \([0-9][0-9]*\) gates run, 1 failed, 2 unavailable'.*/\1/p")
+  unavailable=$(sed -n 's/^  expect_end 1 "preflight: \([0-9][0-9]*\) gates run, 0 failed, 3 unavailable"$/\1/p' "$script" | head -n 1)
+  unavailable_mutation=$(mutation_case unavailable-gate | sed -n "s/.*preflight: \([0-9][0-9]*\) gates run, 0 failed, 3 unavailable'.*/\1/p")
+  [ -n "$aggregation" ] || fail "no exit aggregation gate count found"
+  [ "$aggregation" = "$table" ] || fail "table quotes $table gates, expected $aggregation"
+  [ "$aggregation" = "$failed_mutation" ] || fail "failed-gate quotes $failed_mutation gates, expected $aggregation"
+  [ -n "$unavailable" ] || fail "no unavailable-tool gate count found"
+  [ "$unavailable" = "$unavailable_mutation" ] || fail "unavailable-gate quotes $unavailable_mutation gates, expected $unavailable"
 }
 
 case_exit_aggregation() {
