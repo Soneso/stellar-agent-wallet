@@ -142,6 +142,7 @@ self-test:test-check-coverage.py	python3 .github/scripts/test-check-coverage.py	
 self-test:test-check-crates-exist.sh	bash .github/scripts/test-check-crates-exist.sh	jq	ci.yml	release-contracts	Self-test the crates.io existence check
 self-test:test-check-docs-reads.py	python3 .github/scripts/test-check-docs-reads.py	-	ci.yml	release-contracts	Self-test the documentation read check
 self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style.py	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
+self-test:test-check-docs-style.py-mutations	python3 .github/scripts/test-check-docs-style.py --mutations	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-gate-tool-versions.sh	bash .github/scripts/test-check-gate-tool-versions.sh	-	install-surface.yml	install-surface	Self-test the gate tool version check
 self-test:test-check-install-surface.py	python3 .github/scripts/test-check-install-surface.py	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-no-direct-sasignersetbaselined-emit.sh	bash .github/scripts/test-check-no-direct-sasignersetbaselined-emit.sh	-	ci.yml	release-contracts	Self-test the signer-set baseline gate
@@ -153,7 +154,7 @@ self-test:test-classify-docs-only.py	python3 .github/scripts/test-classify-docs-
 self-test:test-classify-self-tests.py	python3 .github/scripts/test-classify-self-tests.py	-	ci.yml	release-contracts	Self-test the self-test classifier
 self-test:test-ci-result.py	python3 .github/scripts/test-ci-result.py	-	ci.yml	release-contracts	Self-test the CI result gate
 self-test:test-compare-crate-sums.py	python3 .github/scripts/test-compare-crate-sums.py	-	ci.yml	release-contracts	Self-test the crate checksum comparison
-self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh	-	install-surface.yml	install-surface	Self-test the preflight
+self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations	-	install-surface.yml	install-surface	Self-test the preflight
 self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check.sh	cargo	ci.yml	release-contracts	Self-test the publish tier check
 self-test:test-publish-crates-verify.sh	bash .github/scripts/test-publish-crates-verify.sh	cargo	ci.yml	release-contracts	Self-test the publish verification
 self-test:test-publish-release-evidence.py	python3 .github/scripts/test-publish-release-evidence.py --mutations	jq	ci.yml	release-contracts	Self-test the publish release evidence
@@ -350,7 +351,10 @@ select_self_tests() {
     .github/scripts/check-coverage.py) select_gate self-test:test-check-coverage.py ;;
     .github/scripts/check-crates-exist.sh) select_gate self-test:test-check-crates-exist.sh ;;
     .github/scripts/check-docs-reads.py) select_gate self-test:test-check-docs-reads.py ;;
-    .github/scripts/check-docs-style.py) select_gate self-test:test-check-docs-style.py ;;
+    .github/scripts/check-docs-style.py)
+      select_gate self-test:test-check-docs-style.py
+      select_gate self-test:test-check-docs-style.py-mutations
+      ;;
     .github/scripts/check-gate-tool-versions.sh) select_gate self-test:test-check-gate-tool-versions.sh ;;
     .github/scripts/check-install-surface.py) select_gate self-test:test-check-install-surface.py ;;
     .github/scripts/check-no-direct-sasignersetbaselined-emit.sh)
@@ -386,6 +390,12 @@ select_self_tests() {
     .github/workflows/triage-sweep.yml) select_gate self-test:test-triage-workflow.py ;;
     .github/scripts/validate-unsigned-archive.py) select_gate self-test:test-validate-unsigned-archive.py ;;
     .github/workflows/welcome.yml) select_gate self-test:test-welcome-workflow.py ;;
+    .github/scripts/test-check-docs-style.py)
+      if [ -f "$1" ]; then
+        select_gate self-test:test-check-docs-style.py
+        select_gate self-test:test-check-docs-style.py-mutations
+      fi
+      ;;
     .github/scripts/test-*)
       find_gate "self-test:${1#.github/scripts/}"
       if [ "$GATE" -ge 0 ] && [ -f "$1" ]; then
