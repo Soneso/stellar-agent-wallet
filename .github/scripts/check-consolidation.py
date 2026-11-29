@@ -1,0 +1,847 @@
+#!/usr/bin/env python3
+"""Check the consolidation inventory: the change manifest and the gate inventory.
+
+Usage: check-consolidation.py tree | base REV | event
+
+consolidation-donors.toml records the baseline commit, the change keys in
+merge order with their dependencies, and the landed change keys.
+feature-gates.toml records the mainnet-write gate counts of every workspace
+member, the gate owners and the retained, ungated and moved identities.
+tree checks the working tree; base checks each first-parent pair from
+merge-base(REV, HEAD) to HEAD, then HEAD against a dirty working tree; event
+selects the pairs from the CI event: a pull request into next checks its
+merge result against its base and, when its range changes landed, every
+first-parent pair of the range; an unforced push into next checks every
+first-parent pair it adds; any other event checks the working tree. Other
+commits are read through git ls-tree, git show and git cat-file only.
+
+Sites are cfg and cfg_attr attributes, outer or inner, cfg! calls and
+required-features entries whose predicate names the feature, read after the
+feature-discipline lexer blanks comments. Polarity comes from every
+assignment of the predicate's atoms: positive is false whenever the feature
+is off, negative false whenever it is on, mixed otherwise. A cfg_attr doc
+string holding compile_fail is a doctest. Any other use of the feature
+string, and CARGO_FEATURE_MAINNET_WRITE, is an unrecognized gate. An
+identity is crate:file-stem::chain::kind name; a statement, expression,
+parameter or cfg! site belongs to its enclosing named item. An enum body
+splits into variants at its top-level commas: each unit, tuple or
+struct-like variant has its own identity, and each field of a struct-like
+variant its own under the variant. A test site is in a test file, in a
+module or item whose cfg is false whenever test is false, under such a
+predicate, or on an item that carries such a cfg before or after the site.
+Routes start at each member's targets: lib, main and bin files and build.rs
+are production roots, top-level tests/, benches/ and examples/ files test
+roots, and a file that any production target names stays production.
+Module forms are read from the whole lexed file of every member file,
+reached or not: every out-of-line mod item (raw identifiers included), every
+path or cfg_attr attribute with any spacing, and every include macro with
+any spacing and delimiter is a candidate, and a candidate that no exact form
+holds is unresolved. All attributes of a mod item count before an exact
+path is chosen. Exact forms resolve by Rust's rules in every reached file: a
+file-level mod line by its default path, a file-level #[path] module and a
+literal include! relative to the declaring file. Any other form (a cfg_attr
+path, a non-literal include!, a mod line or #[path] inside a block) fails as
+an unresolved module form unless a module_form row declares its target and
+class. A file is a test file when a route reaches it and no production root
+reaches it through routes that are not test-gated.
+
+Tree rules: both files exist and hold exactly their known keys with the
+right types; change and landed keys are unique, landed and depends keys are
+known; counts per crate and class equal the measured counts; the literal
+#[cfg(feature = "mainnet-write")] counts under src/ at the baseline commit
+equal BASELINE_LITERALS; each owner span lies in its baseline file and
+covers a baseline site; unassigned counts the production sites whose
+baseline identity no owner span or retained row covers, and is 0 in every
+crate once CLOSURE landed; once every change of a migrate owner row landed,
+no production site keeps an identity that row covered, apart from a retained
+one; retained, ungated and moved rows name known changes, and a retained row
+may name a merged commit SHA instead; a change row's optional
+doctests_removed table maps members of feature-gates.toml to positive
+integers; each module_form row names a found unresolved form by file and
+line, an existing target and a class of test or production.
+
+Pair rules (parent to child) cover the members of both trees and the
+declared ones; a member that leaves the workspace or is renamed falls to
+zero in every class and keeps an all-zero crate row: schema and baseline stay; landed and change
+keys cannot be removed, and ungated and moved are append-only; each class
+count except doctest, and each unassigned count, only falls; an identity
+whose gates fall to zero needs an ungated row or a moved row from it; a
+moved row stays in its crate and moves a gated identity; no gate site but a
+doctest lands on an ungated identity or inside one; a newly gated identity
+needs a retained row that the commit adds, at any position, of the change
+the commit lands, or a moved row to it; R6: a member's doctest count may
+fall only when the changes the commit lands declare doctests_removed for it
+with exactly the number removed, and a declaration for a member whose count
+did not fall fails too; a rise is allowed.
+"""
+import bisect
+import fnmatch
+import itertools
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tomllib
+
+HERE = pathlib.Path(__file__).resolve().parent
+FD = {'__name__': 'feature_discipline'}
+exec(compile((HERE / 'check-feature-discipline.py').read_bytes(), 'check-feature-discipline.py', 'exec',
+             dont_inherit=True), FD)
+FEATURE = 'mainnet-write'
+ATOM = 'feature=' + FEATURE
+DONORS, GATES = '.github/scripts/consolidation-donors.toml', '.github/scripts/feature-gates.toml'
+CLASSES = ('positive', 'negative', 'mixed', 'cfg_attr', 'cfg_macro', 'required_features', 'doctest')
+RATCHET = CLASSES[:-1]
+CLOSURE = 'adapter-removal-donor-closure'
+LITERAL = '#[cfg(feature = "mainnet-write")]'
+BASELINE_LITERALS = {'stellar-agent-network': 196, 'stellar-agent-x402': 42, 'stellar-agent-x402-identity': 21,
+                     'stellar-agent-sep10': 10, 'stellar-agent-sep43': 6, 'stellar-agent-mcp': 73}
+SHA = re.compile(r'[0-9a-f]{40}')
+ZERO = '0' * 40
+S, I = (lambda v: isinstance(v, str)), (lambda v: isinstance(v, int) and not isinstance(v, bool))
+L = lambda v: isinstance(v, list) and all(map(S, v))
+T = lambda v: isinstance(v, list) and all(isinstance(r, dict) for r in v)
+SPECS = {
+    'donors': {'schema': (I, 1), 'baseline': (S, 1), 'landed': (L, 1), 'change': (T, 1), 'module_form': (T, 0)},
+    'module_form': {'file': (S, 1), 'line': (I, 1), 'target': (S, 1), 'class': (S, 1)},
+    'change': {'key': (S, 1), 'change': (S, 1), 'depends': (L, 1), 'doctests_removed': (lambda v: isinstance(v, dict), 0)},
+    'gates': {'schema': (I, 1), 'feature': (S, 1), 'crate': (T, 1), 'owner': (T, 0), 'retained': (T, 0),
+              'ungated': (T, 0), 'moved': (T, 0)},
+    'crate': {'name': (S, 1), 'unassigned': (I, 1), **{c: (I, 1) for c in CLASSES}},
+    'owner': {'change': (S, 0), 'changes': (L, 0), 'spans': (L, 1), 'treatment': (S, 1)},
+    'retained': {'crate': (S, 1), 'identity': (S, 1), 'change': (S, 1), 'reason': (S, 1)},
+    'ungated': {'crate': (S, 1), 'identity': (S, 1), 'change': (S, 1)},
+    'moved': {'crate': (S, 1), 'from': (S, 1), 'to': (S, 1), 'change': (S, 1)},
+}
+VIS = r'(?:pub\s*(?:\([^)]*\)\s*)?)?'
+ITEM = re.compile(r'\s*' + VIS + r'(?:(?:const|async|unsafe|safe|default|auto|extern\s*(?:"\s*")?)\s+)*'
+                  r'(fn|struct|enum|union|trait|type|const|static|mod|use|impl|macro_rules\s*!)(?!\w)'
+                  r'\s*(?:mut\s+)?(?:r#)?(\w*)')
+TOKEN = re.compile(r'#\s*!?\s*\[|\bcfg!\s*\(|[{};]')
+# Loose candidates of forms that can bring a file into the build: an
+# out-of-line mod item, a path or cfg_attr attribute and an include macro.
+INCLUDE = r'\binclude\s*!\s*[(\[{]'
+PATH_ARG = re.compile(r'\bpath\s*=')  # A cfg_attr that carries path.
+CANDIDATE = re.compile(r'(?<![\w$])mod\s+(?:r#)?\w+\s*;|#\s*!?\s*\[\s*(path|cfg_attr)\b|' + INCLUDE)
+PRED = re.compile(r'\s*(?:(?P<word>[A-Za-z_]\w*)|(?P<string>"[^"]*")|(?P<punct>[(),=]))')
+SPAN = re.compile(r'([^:\s]+):(\d+)(?:-(\d+))?')
+ANALYSES = {}
+
+
+def git(*args, check=True):
+    result = subprocess.run(['git', *args], capture_output=True, text=True)
+    if check and result.returncode:
+        raise ValueError(f'git {" ".join(args)}: {result.stderr.strip()}')
+    return result.stdout if check else (result.returncode, result.stdout.strip())
+
+
+def close(code, start, opening, closing):
+    depth = 0
+    for index in range(start, len(code)):
+        depth += (code[index] == opening) - (code[index] == closing)
+        if depth == 0:
+            return index + 1
+    raise ValueError(f'unbalanced {opening}')
+
+
+def blank(text):
+    """Comments and string contents blanked, char literals emptied; string values by start."""
+    code, strings = FD['rust_code'](text)
+    chars, values = list(code), {}
+    for start, end, value in strings:
+        values[start] = value
+        chars[start:end] = ['"'] + [c if c == '\n' else ' ' for c in chars[start + 1:end - 1]] + ['"']
+    for match in FD['RUST_TOKEN'].finditer(''.join(chars)):
+        if match['char']:
+            chars[match.start() + 1:match.end() - 1] = ' ' * (match.end() - match.start() - 2)
+    return ''.join(chars), values
+
+
+def parse_predicate(code, values, start, end):
+    tokens, pos = [], start
+    while code[pos:end].strip():
+        match = PRED.match(code, pos)
+        if match is None or match.end() > end:
+            raise ValueError(f'unparsed cfg predicate: {code[start:end].strip()}')
+        tokens.append(('s', values[match.start('string')]) if match['string'] else match[0].strip())
+        pos = match.end()
+    if tokens[-1:] == [',']:
+        tokens.pop()  # The terminal comma that cfg, cfg_attr and cfg! accept.
+    def node(i):
+        word = tokens[i]
+        if word in ('all', 'any', 'not') and tokens[i + 1:i + 2] == ['(']:
+            items, i = [], i + 2
+            while tokens[i] != ')':
+                item, i = node(i)
+                items.append(item)
+                i += tokens[i] == ','
+            return (word, items), i + 1
+        if tokens[i + 1:i + 2] == ['=']:
+            return ('atom', f'{word}={tokens[i + 2][1]}'), i + 3
+        return ('atom', word), i + 1
+    try:
+        tree, used = node(0)
+    except (IndexError, TypeError):
+        raise ValueError(f'unparsed cfg predicate: {code[start:end].strip()}') from None
+    if used != len(tokens):
+        raise ValueError(f'unparsed cfg predicate: {code[start:end].strip()}')
+    return tree
+
+
+def atoms(node):
+    return {node[1]} if node[0] == 'atom' else set().union(*map(atoms, node[1]))
+
+
+def holds(node, env):
+    if node[0] == 'atom':
+        return env[node[1]]
+    results = [holds(item, env) for item in node[1]]
+    return all(results) if node[0] == 'all' else any(results) if node[0] == 'any' else not results[0]
+
+
+def never(node, fixed):
+    free = sorted(atoms(node) - fixed.keys())
+    return not any(holds(node, {**fixed, **dict(zip(free, bits))})
+                   for bits in itertools.product((False, True), repeat=len(free)))
+
+
+def polarity(node):
+    if never(node, {ATOM: False}):
+        return 'positive'
+    return 'negative' if never(node, {ATOM: True}) else 'mixed'
+
+
+def test_only(node):
+    return node is not None and never(node, {'test': False})
+
+
+def scope_name(code, start, end):
+    item = ITEM.match(code, start, end)
+    if item is None:
+        return None
+    kind = 'macro' if item[1].startswith('macro') else item[1]
+    if kind == 'impl':
+        rest = code[item.start(1) + 4:end]
+        if rest.lstrip().startswith('<'):
+            rest = rest.lstrip()
+            rest = rest[close(rest, 0, '<', '>'):]
+        return kind, ' '.join(re.split(r'\bwhere\b', rest)[0].split())
+    if kind == 'use':
+        return kind, ' '.join(code[item.end(1):code.find(';', item.end(1))].split())
+    return kind, item[2]
+
+
+def analyse(text):
+    """Gate sites, test ranges, module declarations and includes of one Rust file."""
+    code, values = blank(text)
+    starts = [0] + [m.end() for m in re.finditer('\n', code)]
+    line = lambda pos: bisect.bisect_right(starts, pos)
+    stack = [['file', 'self', False, 0]]
+    pending, boundary, pos = [], 0, 0
+    out, held = {'sites': [], 'tests': [], 'claimed': set(), 'forms': []}, set()
+    def chain(frames):
+        return [f'{k} {n}' for k, n, _, _ in frames[1:] if k != 'block']
+    def site(start, end, cls, pred, tail, later=False):
+        # The frames are kept by reference: an inner #![cfg(test)] later in a
+        # scope still marks the sites before it.
+        test = later or test_only(pred) or any(test_only(p[2]) for p in pending)
+        out['sites'].append({'line': line(start), 'end': line(end - 1), 'cls': cls,
+                             'tail': '::'.join(tail or ['mod self']), 'test': test, 'frames': list(stack),
+                             'literal': text[start:end] == LITERAL})
+    def target(end):
+        """The identity tail of the item after an outer attribute, and whether
+        a later cfg attribute of the same item limits it to test."""
+        pos, later = end, False
+        while (attr := re.compile(r'\s*#\[').match(code, pos)):
+            cfg = re.compile(r'\s*cfg\s*\(').match(code, attr.end())
+            if cfg:
+                later |= test_only(parse_predicate(code, values, cfg.end(), close(code, cfg.end() - 1, '(', ')') - 1))
+            pos = close(code, attr.end() - 1, '[', ']')
+        stop = min([i for i in (code.find('{', pos), code.find(';', pos)) if i >= 0] or [len(code)])
+        named = scope_name(code, pos, stop)
+        if named:
+            return chain(stack) + [f'{named[0]} {named[1]}'], later
+        top = stack[-1][0]
+        member = re.compile(r'\s*' + VIS + r'(\w+)\s*(:(?!:))?').match(code, pos)
+        if top in ('struct', 'enum', 'union', 'variant') and member:
+            return chain(stack) + [f'{"field" if member[2] else "variant"} {member[1]}'], later
+        macro = re.compile(r'\s*([\w:]+)\s*!').match(code, pos)
+        if top not in ('fn', 'block') and macro:
+            return chain(stack) + [f'macro {macro[1]}'], later
+        segment = code[boundary:end]
+        owner = re.findall(r'\bfn\s+(\w+)', segment) if segment.count('(') > segment.count(')') else []
+        return chain(stack) + [f'fn {owner[-1]}' for _ in owner[-1:]], later
+    while (match := TOKEN.search(code, pos)) is not None:
+        token = match[0]
+        if token[0] == '#':
+            token = '#![' if '!' in token else '#['
+            end = close(code, match.end() - 1, '[', ']')
+            head = re.compile(r'\s*(\w+)\s*(\(|=)?').match(code, match.end())
+            name, pred = (head[1], head[2]) if head else ('', None)
+            if name == 'path' and pred == '=':
+                literal = re.compile(r'\s*"[^"]*"\s*\]').match(code, head.end())
+                pending.append((match.start(), end, None, ('path', values[head.end() + literal[0].index('"')] if literal else None)))
+            elif name in ('cfg', 'cfg_attr') and pred == '(':
+                opening = head.end() - 1
+                closing = close(code, opening, '(', ')') - 1
+                split, depth = closing, 0
+                for i in range(opening + 1, closing):
+                    depth += (code[i] == '(') - (code[i] == ')')
+                    if code[i] == ',' and depth == 0 and name == 'cfg_attr':
+                        split = i
+                        break
+                node = parse_predicate(code, values, opening + 1, split)
+                # A cfg_attr that carries path leaves its module's file unresolved.
+                unresolved = name == 'cfg_attr' and PATH_ARG.search(code[split:closing])
+                pending.append((match.start(), end, node if name == 'cfg' else None, ('cfg_attr', None) if unresolved else None))
+                if token == '#![' and name == 'cfg' and test_only(node):
+                    stack[-1][2] = True
+                if ATOM in atoms(node):
+                    out['claimed'].update(s for s in values if opening < s < split)
+                    rest = code[split + 1:closing]
+                    doc = re.match(r'\s*doc\s*=\s*"', rest)
+                    value = values.get(split + 1 + doc.end() - 1, '') if doc else ''
+                    cls = (polarity(node) if name == 'cfg' else 'doctest' if 'compile_fail' in value
+                           else 'cfg_attr')
+                    tail, later = (chain(stack), False) if token == '#![' else target(end)
+                    site(match.start(), end, cls, node, tail, later)
+            else:
+                pending.append((match.start(), end, None, None))
+            segment = code[boundary:match.start()]
+            if segment.count('(') > segment.count(')'):
+                pending.pop()  # A parameter attribute leaves the item header intact.
+            pos = end
+            continue
+        if token[0] == 'c':
+            closing = close(code, match.end() - 1, '(', ')')
+            node = parse_predicate(code, values, match.end(), closing - 1)
+            if ATOM in atoms(node):
+                out['claimed'].update(s for s in values if match.end() <= s < closing)
+                site(match.start(), closing, 'cfg_macro', None, chain(stack))
+            pos = closing
+            continue
+        start = max([boundary] + [p[1] for p in pending])
+        first = pending[0][0] if pending else start
+        test = stack[-1][2] or any(test_only(p[2]) for p in pending)
+        pos = match.end()
+        if token == '{':
+            if re.compile(r'\s*' + VIS + r'use\b').match(code, start):
+                pos = close(code, match.start(), '{', '}')
+                continue
+            named = scope_name(code, start, match.start()) or ('block', None)
+            if stack[-1][0] == 'enum':
+                # An enum body splits into variants at its top-level commas;
+                # the comma before a variant's name is always top-level.
+                head = code[start:match.start()]
+                variant = re.fullmatch(r'\s*(\w+)\s*', head[head.rfind(',') + 1:])
+                named = ('variant', variant[1]) if variant else ('block', None)
+            stack.append([named[0], named[1], test, first])
+        elif token == '}':
+            if len(stack) > 1:
+                _, _, test, begin = stack.pop()
+                if test:
+                    out['tests'].append((begin, match.end()))
+        else:
+            segment = code[boundary:match.start()]
+            if segment.count('(') > segment.count(')') or segment.count('[') > segment.count(']'):
+                continue
+            if test:
+                out['tests'].append((first, match.end()))
+            mod = re.compile(r'\s*' + VIS + r'(mod)\s+(?:r#)?(\w+)\s*$').match(code, start, match.start())
+            if mod:
+                # Every attribute of the item counts before an exact path is chosen:
+                # a cfg_attr carrying path, a non-literal or second path, or a
+                # block around the item leaves it unresolved.
+                marks = [p for p in pending if p[3] is not None]
+                held.update([mod.start(1)] + [p[0] for p in marks])
+                paths = [p[3][1] for p in marks if p[3][0] == 'path']
+                where = line(next((p[0] for p in marks if p[3][0] == 'cfg_attr'), mod.start(1)))
+                if len(paths) < len(marks) or len(stack) > 1 or len(paths) > 1 or None in paths:
+                    out['forms'].append(('unresolved', None, test, where))
+                else:
+                    out['forms'].append(('path', paths[0], test, where) if paths else ('mod', mod[2], test, where))
+        pending, boundary = [], match.end()
+    for found in out['sites']:
+        found['test'] = found['test'] or any(f[2] for f in found.pop('frames'))
+    for m in re.finditer(INCLUDE, code):
+        test = any(a <= m.start() < b for a, b in out['tests'])
+        exact = re.compile(r'include!\(\s*"[^"]*"\s*\)').match(code, m.start())
+        held.add(m.start())
+        out['forms'].append(('include', values[code.index('"', m.start())], test, line(m.start())) if exact
+                            else ('unresolved', None, test, line(m.start())))
+    # Any candidate that no form above holds is an unresolved form.
+    for m in CANDIDATE.finditer(code):
+        carries = m[1] != 'cfg_attr' or PATH_ARG.search(code[m.start():close(code, code.index('[', m.start()), '[', ']')])
+        if carries and m.start() not in held:
+            out['forms'].append(('unresolved', None, False, line(m.start())))
+    out['free'] = [(line(s), v) for s, v in values.items()
+                   if (v == FEATURE and s not in out['claimed']) or 'CARGO_FEATURE_MAINNET_WRITE' in v]
+    return out
+
+
+class Tree:
+    """One commit, or the working tree when rev is None."""
+
+    def __init__(self, rev=None):
+        self.rev, self.texts, self.cache = rev, {}, {}
+        if rev is None:
+            listed = git('ls-files', '-z', '--cached', '--others', '--exclude-standard').split('\0')
+            self.blobs = {path: None for path in listed if path and os.path.isfile(path)}
+        else:
+            self.blobs = {}
+            for entry in git('ls-tree', '-r', '-z', rev).split('\0'):
+                if entry:
+                    meta, path = entry.split('\t', 1)
+                    if meta.split()[1] == 'blob':
+                        self.blobs[path] = meta.split()[2]
+
+    def read(self, path):
+        if path not in self.blobs:
+            return None
+        if path not in self.texts:
+            self.texts[path] = (pathlib.Path(path).read_text() if self.rev is None
+                                else git('cat-file', 'blob', self.blobs[path]))
+        return self.texts[path]
+
+    def preload(self, paths):
+        """Reads the blobs of paths with one git cat-file --batch."""
+        wanted = [p for p in paths if self.rev and p in self.blobs and p not in self.texts]
+        batch = subprocess.run(['git', 'cat-file', '--batch'], input=''.join(self.blobs[p] + '\n' for p in wanted).encode(),
+                               capture_output=True, check=True).stdout if wanted else b''
+        pos = 0
+        for path in wanted:
+            header = batch.index(b'\n', pos)
+            size = int(batch[pos:header].split()[2])
+            self.texts[path], pos = batch[header + 1:header + 1 + size].decode(), header + 2 + size
+
+    def grep(self, *patterns):
+        args = [arg for pattern in patterns for arg in ('-e', pattern)]
+        code, output = git('grep', '-l', '-I', *(['--untracked'] if self.rev is None else []), *args,
+                           *([self.rev] if self.rev else []), '--', '*.rs', check=False)
+        return sorted(line.split(':', 1)[1] if self.rev else line for line in output.splitlines() if line)
+
+    def analysis(self, path):
+        key = self.read(path)  # Equal contents share one analysis across trees.
+        if key not in ANALYSES:
+            try:
+                ANALYSES[key] = analyse(self.read(path))
+            except ValueError as error:
+                raise ValueError(f'{path}: {error}') from None
+        return ANALYSES[key]
+
+    def members(self):
+        if 'members' not in self.cache:
+            found = {}
+            for pattern in tomllib.loads(self.read('Cargo.toml'))['workspace']['members']:
+                for path in sorted(self.blobs):
+                    if path.endswith('/Cargo.toml') and fnmatch.fnmatchcase(path[:-11], pattern):
+                        found[tomllib.loads(self.read(path))['package']['name']] = path[:-11]
+            self.cache['members'] = found
+        return self.cache['members']
+
+    def crate_of(self, path):
+        hits = [(len(d), c, d) for c, d in self.members().items() if path.startswith(d + '/')]
+        return max(hits)[1:] if hits else (None, None)
+
+    def routes(self):
+        """The test-only files, the unresolved module forms and the declared rows.
+
+        Roots are each member's targets: lib, main and bin files and build.rs
+        are production; top-level tests/, benches/ and examples/ files are
+        test. From each reached file, a file-level mod line resolves by Rust's
+        default path (beside a mod.rs-like file, under its stem otherwise), a
+        file-level #[path] module and a literal include! relative to the file;
+        a module_form row stands for an unresolved form. A file is test-only
+        when a route reaches it and no production root reaches it through
+        routes that are not test-gated."""
+        if 'routes' in self.cache:
+            return self.cache['routes']
+        try:
+            rows = tomllib.loads(self.read(DONORS) or '').get('module_form', [])
+            declared = {(r['file'], r['line']): r for r in rows if isinstance(r, dict)}
+        except (tomllib.TOMLDecodeError, KeyError, TypeError, AttributeError):
+            declared = {}
+        roots, edges, unresolved = {}, {}, set()
+        self.preload([p for p in self.blobs if p.endswith(('.rs', 'Cargo.toml'))])
+        def root(path, test):
+            roots[path] = roots.get(path, test) and test  # A production target keeps its root production.
+        for path in self.blobs:
+            crate, directory = self.crate_of(path) if path.endswith('.rs') else (None, None)
+            parts = path[len(directory) + 1:].split('/') if crate else []
+            if crate:  # Every member file's unresolved forms count, reached or not.
+                unresolved |= {(path, line) for kind, _, _, line in self.analysis(path)['forms'] if kind == 'unresolved'}
+            if parts in (['src', 'lib.rs'], ['src', 'main.rs'], ['build.rs']) or parts[:2] == ['src', 'bin'] \
+                    and (len(parts) == 3 or parts[3:] == ['main.rs']):
+                root(path, False)
+            elif parts[:1] in (['tests'], ['benches'], ['examples']) and (len(parts) == 2 or parts[2:] == ['main.rs']):
+                root(path, True)
+        for crate, directory in self.members().items():
+            manifest = tomllib.loads(self.read(directory + '/Cargo.toml'))
+            for kind in ('lib', 'bin', 'test', 'bench', 'example'):
+                for entry in manifest.get(kind, []) if kind != 'lib' else [manifest.get('lib', {})]:
+                    if 'path' in entry:
+                        root(os.path.normpath(f'{directory}/{entry["path"]}'), kind not in ('lib', 'bin'))
+        queue = [(path, True) for path in roots if path in self.blobs]
+        seen = set(queue)
+        while queue:
+            path, mod_rs = queue.pop()
+            here = os.path.dirname(path) if mod_rs else path[:-3]
+            for kind, value, test, line in self.analysis(path)['forms']:
+                if kind == 'unresolved':
+                    row = declared.get((path, line))
+                    found = [(row['target'], row.get('class') == 'test', True)] if row else []
+                elif kind == 'mod':
+                    found = [(f'{here}/{value}.rs', test, False), (f'{here}/{value}/mod.rs', test, True)]
+                else:
+                    found = [(os.path.normpath(os.path.join(os.path.dirname(path), value)), test, True)]
+                for target, gated, child_rs in found:
+                    if target in self.blobs:
+                        # Edges join (file, mod.rs mode) nodes: each way of loading a
+                        # file resolves its own mod lines.
+                        edges.setdefault((path, mod_rs), []).append(((target, child_rs), gated))
+                        if (target, child_rs) not in seen:
+                            seen.add((target, child_rs))
+                            queue.append((target, child_rs))
+        reached = {path for path, _ in seen}
+        production = [(path, True) for path, test in roots.items() if not test and path in self.blobs]
+        closed = set(production)
+        while production:
+            for node, gated in edges.get(production.pop(), []):
+                if not gated and node not in closed:
+                    closed.add(node)
+                    production.append(node)
+        self.cache['routes'] = reached - {path for path, _ in closed}, unresolved, declared
+        return self.cache['routes']
+
+    def test_file(self, path):
+        return path in self.routes()[0]
+
+    def sites(self):
+        """Every gate site of every member, and the unrecognized uses."""
+        if 'sites' in self.cache:
+            return self.cache['sites']
+        sites, free = [], []
+        for crate, directory in self.members().items():
+            manifest = tomllib.loads(self.read(directory + '/Cargo.toml'))
+            for kind in ('bin', 'test', 'example', 'bench'):
+                for entry in manifest.get(kind, []):
+                    if FEATURE in entry.get('required-features', []):
+                        sites.append({'crate': crate, 'path': directory + '/Cargo.toml', 'line': 0, 'end': 0,
+                                      'cls': 'required_features',
+                                      'identity': f'{crate}:Cargo.toml::{kind} {entry.get("name")}',
+                                      'test': kind != 'bin', 'literal': False})
+        for path in self.grep(FEATURE, 'MAINNET_WRITE'):
+            crate, directory = self.crate_of(path)
+            relative = path[len(directory or '') + 1:]
+            if crate is None or not relative.startswith(('src/', 'tests/')):
+                continue
+            result = self.analysis(path)
+            test = self.test_file(path)
+            for found in result['sites']:
+                sites.append({**found, 'crate': crate, 'path': path, 'test': found['test'] or test,
+                              'identity': f'{crate}:{relative[:-3]}::{found["tail"]}'})
+            free += [f'{path}:{number}: unrecognized gate {value!r}' for number, value in result['free']]
+        self.cache['sites'] = sites, free
+        return sites, free
+
+
+def fields(where, row, spec, errors):
+    for key in sorted(row.keys() - spec.keys()):
+        errors.append(f'{where}: unknown key {key}')
+    for key, (kind, required) in spec.items():
+        if key not in row:
+            if required:
+                errors.append(f'{where}: missing key {key}')
+        elif not kind(row[key]):
+            errors.append(f'{where}: {key} has the wrong type')
+
+
+def load(tree, path, spec, errors):
+    text = tree.read(path)
+    if text is None:
+        return None
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        errors.append(f'{path}: {error}')
+        return None
+    before = len(errors)
+    fields(path, data, SPECS[spec], errors)
+    for table, (kind, _) in SPECS[spec].items():
+        if kind is T:
+            for index, row in enumerate(data.get(table, []) if T(data.get(table, [])) else []):
+                fields(f'{path}: {table} {row.get("key", row.get("name", index + 1))}', row, SPECS[table], errors)
+    if data.get('schema') != 1:
+        errors.append(f'{path}: schema must be 1')
+    return data if len(errors) == before else None
+
+
+def spans(texts):
+    result = []
+    for text in texts:
+        match = SPAN.fullmatch(text)
+        if match is None or int(match[2]) > int(match[3] or match[2]) or int(match[2]) < 1:
+            raise ValueError(f'malformed span {text!r}')
+        result.append((match[1], int(match[2]), int(match[3] or match[2])))
+    return result
+
+
+def landed_key(parent, child):
+    added = [key for key in child['landed'] if key not in (parent or {}).get('landed', [])]
+    return added[0] if len(added) == 1 else None
+
+
+def check_tree(tree, errors, baselines={}):
+    donors = load(tree, DONORS, 'donors', errors)
+    gates = load(tree, GATES, 'gates', errors)
+    for name, data in ((DONORS, donors), (GATES, gates)):
+        if tree.read(name) is None:
+            errors.append(f'{name}: missing')
+    if donors is None or gates is None:
+        return donors, gates
+    if gates['feature'] != FEATURE:
+        errors.append(f'{GATES}: feature must be {FEATURE}')
+    keys = [row['key'] for row in donors['change']]
+    known, landed = set(keys), set(donors['landed'])
+    if not SHA.fullmatch(donors['baseline']) or git('cat-file', '-t', donors['baseline'], check=False)[1] != 'commit':
+        errors.append(f'{DONORS}: baseline commit {donors["baseline"]} is missing')
+        return donors, gates
+    if donors['baseline'] not in baselines:
+        baselines[donors['baseline']] = Tree(donors['baseline'])
+    base = baselines[donors['baseline']]
+    for kind, rows in (('change', keys), ('landed', donors['landed'])):
+        for key in sorted({k for k in rows if rows.count(k) > 1}):
+            errors.append(f'{DONORS}: duplicate {kind} key {key}')
+    for key in sorted(landed - known):
+        errors.append(f'{DONORS}: unknown landed key {key}')
+    for row in donors['change']:
+        for key in row['depends']:
+            if key not in known:
+                errors.append(f'{DONORS}: change {row["key"]}: unknown depends key {key}')
+        members = {crate['name'] for crate in gates['crate']}
+        for member, count in row.get('doctests_removed', {}).items():
+            if member not in members:
+                errors.append(f'{DONORS}: change {row["key"]}: doctests_removed names unknown member {member}')
+            elif not I(count) or count < 1:
+                errors.append(f'{DONORS}: change {row["key"]}: doctests_removed for {member} must be a positive integer')
+    sites, free = tree.sites()
+    errors.extend(free)
+    _, unresolved, _ = tree.routes()
+    keys = [(row['file'], row['line']) for row in donors.get('module_form', [])]
+    for path, number in sorted({key for key in keys if keys.count(key) > 1}):
+        errors.append(f'{DONORS}: module_form {path}:{number} is declared twice')
+    for path, number in sorted(unresolved - set(keys)):
+        errors.append(f'{path}:{number}: unresolved module form; declare it with a module_form row')
+    for row in donors.get('module_form', []):  # Every row, a duplicate included.
+        path, number = row['file'], row['line']
+        where = f'{DONORS}: module_form {path}:{number}'
+        if (path, number) not in unresolved:
+            errors.append(f'{where} matches no unresolved module form')
+        if row['target'] not in tree.blobs:
+            errors.append(f'{where}: target {row["target"]} is absent')
+        if row['class'] not in ('test', 'production'):
+            errors.append(f'{where}: class must be test or production')
+    measured = {crate: dict.fromkeys(CLASSES, 0) for crate in tree.members()}
+    for site in sites:
+        measured[site['crate']][site['cls']] += 1
+    base_sites = base.sites()[0]
+    literals = {crate: sum(1 for s in base_sites if s['crate'] == crate and s['literal']
+                           and s['path'].startswith(f'{base.members().get(crate)}/src/')) for crate in BASELINE_LITERALS}
+    if literals != BASELINE_LITERALS:
+        errors.append(f'{GATES}: baseline literal counts {literals} differ from {BASELINE_LITERALS}')
+    covered = set()
+    for row in gates.get('owner', []):
+        changes = row.get('changes', [row['change']] if 'change' in row else [])
+        where = f'{GATES}: owner {",".join(changes)}'
+        if ('change' in row) == ('changes' in row) or not changes or set(changes) - known:
+            errors.append(f'{where}: needs exactly one of change or changes with known keys')
+        if row['treatment'] not in ('migrate', 'retain'):
+            errors.append(f'{where}: treatment must be migrate or retain')
+        try:
+            hit = {s['identity'] for path, first, last in spans(row['spans']) for s in base_sites
+                   if s['path'] == path and s['line'] <= last and first <= s['end']}
+            for path, first, last in spans(row['spans']):
+                text = base.read(path)
+                if text is None or last > text.count('\n') + (not text.endswith('\n')):
+                    errors.append(f'{where}: span {path}:{first}-{last} is absent at the baseline')
+                elif not any(s['path'] == path and s['line'] <= last and first <= s['end'] for s in base_sites):
+                    errors.append(f'{where}: span {path}:{first}-{last} covers no baseline gate site')
+        except ValueError as error:
+            errors.append(f'{where}: {error}')
+            continue
+        covered |= hit
+        if row['treatment'] == 'migrate' and set(changes) <= landed:
+            kept = {r['identity'] for r in gates.get('retained', [])}
+            for site in sites:
+                if site['identity'] in hit - kept and not site['test'] and site['cls'] != 'doctest':
+                    errors.append(f'{site["path"]}:{site["line"]}: migrated identity {site["identity"]} keeps a gate')
+    for row in gates.get('retained', []):
+        if row['change'] not in known and not SHA.fullmatch(row['change']):
+            errors.append(f'{GATES}: retained {row["identity"]}: unknown change {row["change"]}')
+        covered.add(row['identity'])
+    for row in [*gates.get('ungated', []), *gates.get('moved', [])]:
+        if row['change'] not in known:
+            errors.append(f'{GATES}: {row.get("identity", row.get("from"))}: unknown change {row["change"]}')
+    recorded = {row['name']: row for row in gates['crate']}
+    for crate in sorted(measured.keys() | recorded.keys()):
+        row = recorded.get(crate)
+        unassigned = sum(1 for s in sites if s['crate'] == crate and not s['test'] and s['cls'] != 'doctest'
+                         and s['identity'] not in covered)
+        counts = {**measured.get(crate, dict.fromkeys(CLASSES, 0)), 'unassigned': unassigned}
+        actual = {key: row[key] for key in counts} if row else None
+        if actual != counts:  # A departed member keeps an all-zero row.
+            errors.append(f'{GATES}: crate {crate}: recorded {actual} differ from measured {counts}')
+        if CLOSURE in landed and unassigned:
+            errors.append(f'{GATES}: crate {crate}: {unassigned} unassigned sites remain after {CLOSURE}')
+    return donors, gates
+
+
+def gated(sites):
+    counts = {}
+    for site in sites:
+        if site['cls'] != 'doctest':
+            counts[(site['crate'], site['identity'])] = counts.get((site['crate'], site['identity']), 0) + 1
+    return counts
+
+
+def check_pair(parent, child, errors):
+    before = len(errors)
+    donors, gates = check_tree(child, errors)
+    if donors is None or gates is None:
+        return
+    quiet = []
+    old_donors = load(parent, DONORS, 'donors', quiet) if parent.read(DONORS) else None
+    old_gates = load(parent, GATES, 'gates', quiet) if parent.read(GATES) else None
+    if quiet or (parent.read(DONORS) is None) != (parent.read(GATES) is None):
+        errors.append(f'{parent.rev}: the parent inventory does not load')
+        return
+    change = landed_key(old_donors, donors)
+    if old_donors:
+        if (old_donors['schema'], old_donors['baseline']) != (donors['schema'], donors['baseline']) \
+                or old_gates['schema'] != gates['schema']:
+            errors.append('pair: schema or baseline changed')
+        for key in old_donors['landed']:
+            if key not in donors['landed']:
+                errors.append(f'pair: landed lost {key}')
+        for key in sorted({r['key'] for r in old_donors['change']} - {r['key'] for r in donors['change']}):
+            errors.append(f'pair: change row {key} removed')
+    old_gates = old_gates or {}
+    for table in ('ungated', 'moved'):
+        old, new = old_gates.get(table, []), gates.get(table, [])
+        if new[:len(old)] != old:
+            errors.append(f'pair: {table} is not append-only')
+    old_sites, new_sites = parent.sites()[0], child.sites()[0]
+    for crate in sorted(child.members()):
+        for cls in RATCHET:
+            was = sum(1 for s in old_sites if s['crate'] == crate and s['cls'] == cls)
+            now = sum(1 for s in new_sites if s['crate'] == crate and s['cls'] == cls)
+            if now > was:
+                errors.append(f'R2: {crate} {cls} rose from {was} to {now}')
+    old_rows = {r['name']: r['unassigned'] for r in old_gates.get('crate', [])}
+    for row in gates['crate']:
+        if row['unassigned'] > old_rows.get(row['name'], row['unassigned']):
+            errors.append(f'pair: {row["name"]} unassigned rose to {row["unassigned"]}')
+    was, now = gated(old_sites), gated(new_sites)
+    ungated = {(r['crate'], r['identity']) for r in gates.get('ungated', [])}
+    new_moves = gates.get('moved', [])[len(old_gates.get('moved', [])):]
+    moved = {(r['crate'], r['from']) for r in gates.get('moved', [])}
+    for row in new_moves:
+        if not (row['from'].startswith(row['crate'] + ':') and row['to'].startswith(row['crate'] + ':')):
+            errors.append(f'R3: moved {row["from"]} -> {row["to"]} crosses crates')
+        if (row['crate'], row['from']) not in was:
+            errors.append(f'R3: moved {row["from"]} was not gated')
+    for key in sorted(was.keys() - now.keys()):
+        if key not in ungated and key not in moved:
+            errors.append(f'R3: {key[1]} lost its gates without an ungated row')
+    for site in new_sites:
+        if site['cls'] != 'doctest' and any(site['crate'] == c and (site['identity'] == i or site['identity'].startswith(i + '::'))
+                                            for c, i in ungated):
+            errors.append(f'R4: {site["path"]}:{site["line"]}: gate on ungated identity {site["identity"]}')
+    retained = [r for r in gates.get('retained', []) if r not in old_gates.get('retained', [])]
+    justified = {(r['crate'], r['identity']) for r in retained if r['change'] == change}
+    justified |= {(r['crate'], r['to']) for r in new_moves}
+    for key in sorted(now.keys() - was.keys()):
+        if key not in justified:
+            errors.append(f'R5: {key[1]} is newly gated without a retained row of {change}')
+    # R6: a member's doctest count falls only by the number that the changes
+    # this commit lands declare in doctests_removed.
+    added = [key for key in donors['landed'] if key not in (old_donors or {}).get('landed', [])]
+    declared = {}
+    for row in donors['change']:
+        for member, count in row.get('doctests_removed', {}).items() if row['key'] in added else ():
+            declared[member] = declared.get(member, 0) + count
+    commit = child.rev or 'the working tree'
+    for crate in sorted(parent.members().keys() | child.members().keys() | declared.keys()):
+        was = sum(1 for s in old_sites if s['crate'] == crate and s['cls'] == 'doctest')
+        now = sum(1 for s in new_sites if s['crate'] == crate and s['cls'] == 'doctest')
+        if was > now and crate not in declared:
+            errors.append(f'R6: {crate} doctest count fell from {was} to {now} in {commit}; '
+                          'the commit declares no doctests_removed for it')
+        elif was > now and declared[crate] != was - now:
+            errors.append(f'R6: {crate} doctest count fell from {was} to {now} in {commit}; '
+                          f'the commit declares {declared[crate]}')
+        elif was <= now and crate in declared:
+            errors.append(f'R6: {crate} doctest count went from {was} to {now} in {commit}; '
+                          f'the commit declares {declared[crate]} removed')
+    if len(errors) > before:
+        errors.insert(before, f'pair {parent.rev} -> {child.rev or "working tree"}:')
+
+
+def first_parent(base, head):
+    commits = git('rev-list', '--first-parent', '--reverse', f'{base}..{head}').split()
+    return list(zip([base] + commits, commits))
+
+
+def landed(rev):
+    text = git('show', f'{rev}:{DONORS}', check=False)
+    if text[0]:
+        return []
+    try:
+        value = tomllib.loads(text[1]).get('landed', [])
+    except tomllib.TOMLDecodeError:
+        raise ValueError(f'{rev}: {DONORS} does not parse') from None
+    return value if L(value) else []
+
+
+def main(argv):
+    errors, env = [], os.environ
+    try:
+        if argv[1:] == ['tree']:
+            check_tree(Tree(), errors)
+        elif argv[1:2] == ['base'] and len(argv) == 3:
+            base = git('merge-base', argv[2], 'HEAD').strip()
+            pairs = [(Tree(a), Tree(b)) for a, b in first_parent(base, 'HEAD')]
+            if git('status', '--porcelain').strip():
+                pairs.append((Tree('HEAD'), Tree()))
+            for parent, child in pairs:
+                check_pair(parent, child, errors)
+            if not pairs:
+                check_tree(Tree(), errors)
+        elif argv[1:] == ['event']:
+            pairs = []
+            if env.get('EVENT_NAME') == 'pull_request' and env.get('BASE_REF') == 'next':
+                pairs = [('HEAD^1', 'HEAD')]
+                if landed(env['BASE_SHA']) != landed(env['HEAD_SHA']):
+                    pairs += first_parent(env['BASE_SHA'], env['HEAD_SHA'])
+            elif (env.get('EVENT_NAME') == 'push' and env.get('REF') == 'refs/heads/next'
+                  and env.get('FORCED') == 'false' and env.get('BEFORE_SHA', ZERO) != ZERO):
+                pairs = first_parent(env['BEFORE_SHA'], env['AFTER_SHA'])
+            for parent, child in pairs:
+                check_pair(Tree(git('rev-parse', parent).strip()), Tree(git('rev-parse', child).strip()), errors)
+            if not pairs:
+                check_tree(Tree(), errors)
+        else:
+            print(__doc__.split('\n\n')[1], file=sys.stderr)
+            return 2
+    except (ValueError, OSError, KeyError) as error:
+        errors.append(f'error: {error}')
+    for error in errors:
+        print(error, file=sys.stderr)
+    if not errors:
+        print('consolidation inventory holds')
+    return int(bool(errors))
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

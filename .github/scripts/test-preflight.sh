@@ -51,7 +51,7 @@ REAL_BASH=$(command -v bash)
 REAL_PYTHON=$(python3 -c 'import sys; print(sys.executable)')
 FIXTURE="$TMP/fixture"
 
-CASES="changelog-fragments changelog-selection changelog-registry docs-only upstream-base origin-base synced-fork-base next-before-main-base local-next-base install-surface-doc deleted-install-surface-doc welcome-workflow release-workflow
+CASES="changelog-fragments changelog-selection consolidation-base-quoting changelog-registry docs-only upstream-base origin-base synced-fork-base next-before-main-base local-next-base install-surface-doc deleted-install-surface-doc welcome-workflow release-workflow
 release-rehearsal-workflow vendored-wasm-workflow unlisted-workflow yaml-workflow
 triage-workflow triage-review-workflow triage-sweep-workflow
 nextest-config ci-yml-only python-check-script run-evidence-script proof-matrix-only shell-check-script testnet-driver-script payment-evidence-script deploy-scripts deploy-scripts-run skill inbox-web enroll-web bridge-web one-crate sep43-through-mcp two-owners
@@ -98,6 +98,8 @@ self-test:test-check-feature-discipline.py	python3 .github/scripts/test-check-fe
 self-test:test-check-binary-marker.sh	bash .github/scripts/test-check-binary-marker.sh
 self-test:test-release-checks.sh	bash .github/scripts/test-release-checks.sh
 self-test:test-check-provenance.py	python3 .github/scripts/test-check-provenance.py --mutations
+consolidation	python3 .github/scripts/check-consolidation.py base main
+self-test:test-check-consolidation.py	python3 .github/scripts/test-check-consolidation.py --mutations
 workflow-invariants	python3 .github/scripts/check-workflow-invariants.py
 self-test:test-check-coverage.py	python3 .github/scripts/test-check-coverage.py
 self-test:test-check-crates-exist.sh	bash .github/scripts/test-check-crates-exist.sh
@@ -353,9 +355,9 @@ expect_list() {
   local extra=() argument
   case "$CASE_NAME" in
     build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed)
-      extra+=(feature-discipline self-test:test-check-feature-discipline.py) ;;
+      extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py) ;;
     deleted-install-surface-doc | welcome-workflow | release-workflow | release-rehearsal-workflow | vendored-wasm-workflow | triage-workflow | triage-review-workflow | triage-sweep-workflow | ci-yml-only | python-check-script | run-evidence-script | proof-matrix-only | shell-check-script | one-crate | sep43-through-mcp | two-owners | target-specific-edge | dev-dependency-edge | optional-dependency-edge | root-manifest | lockfile | wallet-manifest | removed-member | untracked-test-file | crate-sources-select-proof-matrix | staged-rename-record | spaces-and-an-apostrophe | action-script | invariants-helper | release-build-scripts | duplicate-triggers | changed-self-test | deleted-shell-script | deleted-self-test | the-preflight-itself)
-      extra+=(feature-discipline self-test:test-check-feature-discipline.py)
+      extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py)
       ;;
   esac
   for argument in "$@"; do
@@ -1017,19 +1019,33 @@ case_changelog_fragments() {
   expect_list "${ALWAYS[@]}" changelog self-test:test-changelog.py
 }
 
+# The consolidation row carries the resolved base shell-quoted, so a revision
+# with braces reaches the checker as one argument after eval.
+case_consolidation_base_quoting() {
+  local rc=0 row
+  start_case
+  edit .github/scripts/changelog.py
+  "$REAL_BASH" "$SCRIPT_REL" --list --base 'HEAD@{0}' >"$CASE_DIR.out" 2>&1 || rc=$?
+  row=$(printf '%s\t%s' consolidation 'python3 .github/scripts/check-consolidation.py base HEAD@\{0\}')
+  if [ "$rc" -ne 0 ] || ! grep -qxF -- "$row" "$CASE_DIR.out"; then
+    cat "$CASE_DIR.out" >&2
+    fail "the consolidation row does not quote the base HEAD@{0}"
+  fi
+}
+
 case_changelog_selection() {
   start_case
   edit .github/scripts/changelog.py
   expect_list "${ALWAYS[@]}" changelog self-test:test-changelog.py \
-    feature-discipline self-test:test-check-feature-discipline.py
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py
   git checkout -q -- .github/scripts/changelog.py
   edit .github/scripts/test-changelog.py
   expect_list "${ALWAYS[@]}" changelog self-test:test-changelog.py \
-    feature-discipline self-test:test-check-feature-discipline.py
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py
   git checkout -q -- .github/scripts/test-changelog.py
   edit .github/workflows/changelog.yml
   expect_list "${ALWAYS[@]}" actionlint \
-    feature-discipline self-test:test-check-feature-discipline.py workflow-invariants self-test:test-check-workflow-invariants.py
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py workflow-invariants self-test:test-check-workflow-invariants.py
 }
 
 case_changelog_registry() {
@@ -1218,14 +1234,14 @@ case_unlisted_workflow() {
   start_case
   edit .github/workflows/sbom.yml
   expect_list "${ALWAYS[@]}" actionlint workflow-invariants self-test:test-check-workflow-invariants.py \
-    feature-discipline self-test:test-check-feature-discipline.py
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py
 }
 
 case_yaml_workflow() {
   start_case
   edit .github/workflows/extra.yaml
   expect_list "${ALWAYS[@]}" actionlint workflow-invariants self-test:test-check-workflow-invariants.py \
-    feature-discipline self-test:test-check-feature-discipline.py
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py
 }
 
 case_python_check_script() {
@@ -1265,7 +1281,7 @@ case_testnet_driver_script() {
   start_case
   edit .github/scripts/run-testnet-acceptance.sh
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
-    feature-discipline self-test:test-check-feature-discipline.py \
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py \
     self-test:test-run-testnet-acceptance.sh \
     "shellcheck-changed=shellcheck -s bash .github/scripts/run-testnet-acceptance.sh"
 }
@@ -1275,7 +1291,7 @@ case_payment_evidence_script() {
   start_case
   edit .github/scripts/check-payment-evidence.py
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
-    feature-discipline self-test:test-check-feature-discipline.py \
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py \
     self-test:test-run-testnet-acceptance.sh
 }
 
@@ -1675,7 +1691,7 @@ case_spaces_and_an_apostrophe() {
   : >".github/scripts/it's.sh"
   write_shim "$BIN/shellcheck" shellcheck plain
   run_preflight
-  expect_end 1 "preflight: 5 gates run, 0 failed, 2 unavailable"
+  expect_end 1 "preflight: 7 gates run, 0 failed, 2 unavailable"
   shellcheck_call=$(argv_record shellcheck -s bash ".github/scripts/it's.sh" ".github/scripts/with space.sh")
   record_gate_calls
   if [ "$(grep -c '^\["shellcheck"' "$CASE_DIR.calls")" -ne 1 ] ||
@@ -1694,12 +1710,13 @@ case_full() {
   local original=0 added=0 id
   for id in "${ids[@]}"; do
     case "$id" in
-      changelog | self-test:test-changelog.py | self-test:test-classify-self-tests.py) added=$((added + 1)) ;;
+      changelog | self-test:test-changelog.py | self-test:test-classify-self-tests.py | consolidation | \
+        self-test:test-check-consolidation.py) added=$((added + 1)) ;;
       *) original=$((original + 1)) ;;
     esac
   done
-  if [ "$original" -ne 67 ] || [ "$added" -ne 3 ]; then
-    fail "the expected registry requires 67 original rows, 2 changelog rows, and 1 classifier row"
+  if [ "$original" -ne 67 ] || [ "$added" -ne 5 ]; then
+    fail "the expected registry requires 67 original rows, 2 changelog rows, 1 classifier row, and 2 consolidation rows"
   fi
   expect_list --full "${ids[@]}"
 }
@@ -1787,7 +1804,7 @@ case_publish_evidence_workflow() {
   edit .github/workflows/publish.yml
   expect_list "${ALWAYS[@]}" actionlint workflow-invariants self-test:test-check-workflow-invariants.py \
     self-test:test-publish-release-evidence.py \
-    feature-discipline self-test:test-check-feature-discipline.py
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py
 }
 
 case_publish_evidence_provenance() {
@@ -1795,21 +1812,21 @@ case_publish_evidence_provenance() {
   edit .github/scripts/check-provenance.py
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
     self-test:test-check-provenance.py self-test:test-publish-release-evidence.py \
-    feature-discipline self-test:test-check-feature-discipline.py
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py
 }
 
 case_publish_evidence_sums() {
   start_case
   edit .github/scripts/fixtures/SHA256SUMS
   expect_list "${ALWAYS[@]}" self-test:test-check-provenance.py self-test:test-publish-release-evidence.py \
-    feature-discipline self-test:test-check-feature-discipline.py
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py
 }
 
 case_publish_evidence_fixture() {
   start_case
   edit .github/scripts/fixtures/stellar-agent-0.1.0-alpha.12.intoto.jsonl
   expect_list "${ALWAYS[@]}" self-test:test-check-provenance.py self-test:test-publish-release-evidence.py \
-    feature-discipline self-test:test-check-feature-discipline.py
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py
 }
 
 case_publish_evidence_jq() {
@@ -1875,9 +1892,11 @@ case_unavailable_tool() {
   version=$(sed -n 's/.*actionlint_\([0-9][0-9.]*\)_linux_amd64.*/\1/p' .github/workflows/install-surface.yml)
   [ -n "$version" ] || fail "install-surface.yml pins no actionlint archive"
   expect_line "- \`actionlint\`: unavailable (actionlint: brew install actionlint, or the $version release archive for your platform (actionlint_${version}_<os>_<arch>.tar.gz))"
-  expect_end 1 "preflight: 6 gates run, 0 failed, 3 unavailable"
+  expect_end 1 "preflight: 8 gates run, 0 failed, 3 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
     "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" \
+    "python3 .github/scripts/check-consolidation.py base main" \
+    "python3 .github/scripts/test-check-consolidation.py --mutations" \
     "python3 .github/scripts/check-workflow-invariants.py" \
     "python3 .github/scripts/test-check-workflow-invariants.py"
   assert_clean_calls
@@ -1897,9 +1916,11 @@ case_missing_pyyaml() {
   hint='python3 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && export PATH=$PWD/.venv/bin:$PATH'
   expect_line "- \`python3 .github/scripts/check-workflow-invariants.py\`: unavailable (yaml: $hint)"
   expect_line "- \`python3 .github/scripts/test-check-workflow-invariants.py\`: unavailable (yaml: $hint)"
-  expect_end 1 "preflight: 5 gates run, 0 failed, 4 unavailable"
+  expect_end 1 "preflight: 7 gates run, 0 failed, 4 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
-    "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" "actionlint"
+    "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" "actionlint" \
+    "python3 .github/scripts/check-consolidation.py base main" \
+    "python3 .github/scripts/test-check-consolidation.py --mutations"
   assert_clean_calls
 }
 
@@ -1916,9 +1937,11 @@ run_exit_aggregation() {
 case_exit_aggregation() {
   run_exit_aggregation
   expect_line "- \`actionlint\`: exit 3"
-  expect_end 1 "preflight: 8 gates run, 1 failed, 2 unavailable"
+  expect_end 1 "preflight: 10 gates run, 1 failed, 2 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
     "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" "actionlint" \
+    "python3 .github/scripts/check-consolidation.py base main" \
+    "python3 .github/scripts/test-check-consolidation.py --mutations" \
     "python3 .github/scripts/check-workflow-invariants.py" "python3 .github/scripts/test-check-docs-style.py" \
     "python3 .github/scripts/test-check-workflow-invariants.py"
   assert_clean_calls
@@ -1945,19 +1968,21 @@ case_table() {
       "- \`actionlint\`: exit 3" \
       "- \`python3 .github/scripts/check-feature-discipline.py\`: unavailable (cargo: install Rust with rustup from https://rustup.rs)" \
       "- \`python3 .github/scripts/test-check-feature-discipline.py --mutations\`: unavailable (cargo: install Rust with rustup from https://rustup.rs)" \
+      "- \`python3 .github/scripts/check-consolidation.py base main\`: exit 0" \
+      "- \`python3 .github/scripts/test-check-consolidation.py --mutations\`: exit 0" \
       "- \`python3 .github/scripts/check-workflow-invariants.py\`: exit 0" \
       "- \`python3 .github/scripts/test-check-docs-style.py\`: exit 0" \
       "- \`python3 .github/scripts/test-check-workflow-invariants.py\`: exit 0" \
       "- \`.github/scripts/test-mpp-interop.sh\`: not run (--full; needs Node $node and Corepack)" \
       "- \`.github/scripts/test-sdk-v17-interop.sh\`: not run (--full; needs Node $node and Corepack)" \
-      "preflight: 8 gates run, 1 failed, 2 unavailable"
+      "preflight: 10 gates run, 1 failed, 2 unavailable"
   } >"$CASE_DIR.expected-table"
   if ! diff -u "$CASE_DIR.expected-table" "$CASE_DIR.table" >&2; then
     fail "the table differs"
   fi
   rows=$(grep -c '^- ' "$CASE_DIR.table" || true)
-  if [ "$rows" -ne 12 ]; then
-    fail "the table holds $rows rows, expected 12"
+  if [ "$rows" -ne 14 ]; then
+    fail "the table holds $rows rows, expected 14"
   fi
   # shellcheck disable=SC2016 # The backticks are literal row characters.
   if grep '^- ' "$CASE_DIR.table" |
@@ -2327,8 +2352,8 @@ mutation_case() {
     dev-dependencies) echo "dev-dependency-edge $differs" ;;
     target-dependencies) echo "target-specific-edge $differs" ;;
     unique-gates) echo "duplicate-triggers $differs" ;;
-    failed-gate) echo "exit-aggregation $end1 8 gates run, 1 failed, 2 unavailable'" ;;
-    unavailable-gate) echo "unavailable-tool $end 6 gates run, 0 failed, 3 unavailable'" ;;
+    failed-gate) echo "exit-aggregation $end1 10 gates run, 1 failed, 2 unavailable'" ;;
+    unavailable-gate) echo "unavailable-tool $end 8 gates run, 0 failed, 3 unavailable'" ;;
     fresh-coverage)
       floors=$(registry_row coverage-floors | cut -f 2)
       echo "coverage-suppression the run printed no line '- \`$floors\`:" \
