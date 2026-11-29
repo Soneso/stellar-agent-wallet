@@ -2609,7 +2609,7 @@ for job in ("sign", "verify-provenance"):
         rf"(?ms)^  {job}:\n.*?(?=^  [a-z][a-z-]*:|\Z)", text).group()
     for label, old, new, message in (
             ("installer pin", COSIGN_INSTALLER, COSIGN_INSTALLER[:-1] + "0", "requires the pinned cosign installer"),
-            ("cosign version", "cosign-release: v3.1.4", "cosign-release: v3.0.0", "requires cosign-release: v3.1.4")):
+            ("cosign version", "cosign-release: v3.1.6", "cosign-release: v3.0.0", "requires cosign-release: v3.1.6")):
         CASES.append((f"{job} {label}", "release-signatures", f"{message}", [
             (RELEASE, block, block.replace(old, new), 1)]))
 
@@ -3240,7 +3240,7 @@ EVIDENCE_PROPERTIES = [
      "release-evidence template:"),
     ("cosign-pin", "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab",
      "sigstore/cosign-installer@" + PLACEHOLDER_REVISION, "release-evidence template:"),
-    ("cosign-version", "cosign-release: v3.1.4", "cosign-release: v3.1.3", "release-evidence template:"),
+    ("cosign-version", "cosign-release: v3.1.6", "cosign-release: v3.1.3", "release-evidence template:"),
 ]
 for name, old, new, message in EVIDENCE_PROPERTIES:
     assert PUBLISH_EVIDENCE.count(old) == 1, name
