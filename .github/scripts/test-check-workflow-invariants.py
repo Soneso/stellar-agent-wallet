@@ -1120,7 +1120,7 @@ CASES = [
      "vendored-wasm.yml:rebuild: release-wasm-gate: rebuild step 8 suppresses failures", [
         (WASM, WASM_COMPARE, WASM_COMPARE.replace('-work"\n', '-work" || true\n'), 1)], 1),
     ("Wasm check turns off errexit", "release-wasm-gate",
-     "vendored-wasm.yml:check: release-wasm-gate: check step 4 suppresses failures", [
+     "vendored-wasm.yml:check: release-wasm-gate: check step 5 suppresses failures", [
         (WASM, WASM_DECIDE_RUN, WASM_DECIDE_RUN + "          set +e\n", 1)], 1),
     ("Wasm gate suppresses a failure", ("release-wasm-gate", "release-wasm-gate"),
      ("vendored-wasm.yml:vendored-wasm: release-wasm-gate: vendored-wasm step 2 suppresses failures",

@@ -1430,6 +1430,47 @@ global or system configuration and a placeholder identity, and sets
 `CARGO_HOME` to an empty scratch directory, so the host's settings never reach
 its cases.
 
+The self-test's `--mutations` mode runs 26 controls. Each control compares the original
+checker with a one-string mutant using scratch fixtures. Some controls reuse
+a fixture; full rebuild controls use separate scratch repositories.
+The replacement must match exactly once. Each control checks exit codes and
+the relevant diagnostics, table columns, or command environment on each side.
+A control passes only when it observes the declared change. Run all controls with
+`bash .github/scripts/test-rebuild-vendored-wasm.sh --mutations`, or one with
+`--mutations <control>`. An unknown or empty name prints the list and exits 2. The full
+mode runs each control in its own process and, on failure, names every failed
+control before exiting 1. The `vendored-wasm` workflow runs the full control set
+in its own step.
+
+| Control | Clause under test | Fixture result |
+| --- | --- | --- |
+| `row_output_deletion` | Each row deletes its build output before writing | Stale output masks a missing build |
+| `rustup_auto_install` | `--exec` sets `RUSTUP_AUTO_INSTALL=0` | The command loses that variable |
+| `refused_rustflags` | `^(RUSTFLAGS\|` | `RUSTFLAGS` is no longer refused |
+| `refused_cargo_encoded_rustflags` | `\|CARGO_ENCODED_RUSTFLAGS` | That variable is no longer refused |
+| `refused_cargo_build_rustflags` | `\|CARGO_BUILD_RUSTFLAGS` | That variable is no longer refused |
+| `refused_target_rustflags` | `\|TARGET_[^=]*_RUSTFLAGS` | Target flags are no longer refused |
+| `refused_cargo_target_rustflags` | `\|CARGO_TARGET_[^=]*_RUSTFLAGS` | Target flags are no longer refused |
+| `refused_rustc` | `\|RUSTC\|` | `RUSTC` is no longer refused |
+| `refused_rustc_wrapper` | `\|RUSTC_WRAPPER\|` | `RUSTC_WRAPPER` is no longer refused |
+| `refused_rustc_workspace_wrapper` | `\|RUSTC_WORKSPACE_WRAPPER\|` | That wrapper is no longer refused |
+| `refused_cargo_build_rustc` | `\|CARGO_BUILD_RUSTC[^=]*\|` | Build rustc overrides are no longer refused |
+| `refused_cargo_profile` | `\|CARGO_PROFILE_[^=]*` | Profile overrides are no longer refused |
+| `vendored_digest` | End-of-run comparison of vendored digests | The vendored-file failure disappears |
+| `gate_cli25_success` | The Stellar CLI 25 success predicate in `--gate` | A failed job no longer fails the gate |
+| `gate_unknown_ref_type` | Unknown ref-type rejection | An unknown ref type passes the gate |
+| `gate_tag_rebuild` | A tag must rebuild | A skipped rebuild passes the gate |
+| `rebuild_needed_event` | Only pull requests and pushes compare commits | Another event reports `false` |
+| `rebuild_needed_no_renames` | `--rebuild-needed` disables rename detection | A rename reports `false` |
+| `non_literal_includes` | The smart-account include argument check | A non-literal include passes |
+| `initializer_direct_value` | Direct-value check for watched initializers | An identifier initializer passes |
+| `known_macro_name` | Added macros are matched by name | A renamed macro passes |
+| `known_macro_file` | Added macros are matched by file | A macro in another file passes |
+| `known_macro_body` | Known macro bodies are compared | A changed body passes |
+| `known_macro_owner_scope` | A known macro must end inside its owner | A file-scope macro passes |
+| `inner_cfg` | Inner cfg attributes are rejected in watched files | An inner attribute passes |
+| `literal_audit_status` | Audit statuses use literal fields | An identifier status passes |
+
 ### Add or re-vendor a file
 
 Adding a vendored file takes, in one change:

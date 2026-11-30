@@ -159,6 +159,7 @@ self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check
 self-test:test-publish-crates-verify.sh	bash .github/scripts/test-publish-crates-verify.sh	cargo	ci.yml	release-contracts	Self-test the publish verification
 self-test:test-publish-release-evidence.py	python3 .github/scripts/test-publish-release-evidence.py --mutations	jq	ci.yml	release-contracts	Self-test the publish release evidence
 self-test:test-rebuild-vendored-wasm.sh	bash .github/scripts/test-rebuild-vendored-wasm.sh	shasum	vendored-wasm.yml	check	Self-test (bash 5, GNU tools)
+self-test:test-rebuild-vendored-wasm.sh-mutations	bash .github/scripts/test-rebuild-vendored-wasm.sh --mutations	shasum	vendored-wasm.yml	check	Mutation controls
 self-test:test-run-testnet-acceptance.sh	bash .github/scripts/test-run-testnet-acceptance.sh	-	ci.yml	release-contracts	Self-test the testnet acceptance driver
 self-test:test-sync-labels.py	python3 .github/scripts/test-sync-labels.py	yaml	ci.yml	release-contracts	Self-test the workflow structure and the label sync
 self-test:test-take-workflow.py	python3 .github/scripts/test-take-workflow.py	yaml,jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
@@ -379,7 +380,15 @@ select_self_tests() {
       select_gate self-test:test-publish-crates-check.sh
       select_gate self-test:test-publish-crates-verify.sh
       ;;
-    .github/scripts/rebuild-vendored-wasm.sh) select_gate self-test:test-rebuild-vendored-wasm.sh ;;
+    .github/scripts/rebuild-vendored-wasm.sh)
+      select_gate self-test:test-rebuild-vendored-wasm.sh
+      select_gate self-test:test-rebuild-vendored-wasm.sh-mutations ;;
+    .github/scripts/test-rebuild-vendored-wasm.sh)
+      if [ -f "$1" ]; then
+        select_gate self-test:test-rebuild-vendored-wasm.sh
+        select_gate self-test:test-rebuild-vendored-wasm.sh-mutations
+      fi
+      ;;
     .github/scripts/run-testnet-acceptance.sh | .github/scripts/check-payment-evidence.py) select_gate self-test:test-run-testnet-acceptance.sh ;;
     .github/scripts/sync-labels.py | .github/labels.yml | .github/workflows/labels.yml)
       select_gate self-test:test-sync-labels.py
