@@ -90,8 +90,11 @@
 //! authenticated successor. Delivery verifies retained history, appends at
 //! most one event per decision identifier in that history, and commits
 //! acknowledgement.
-//! An explicit operator clear records its acknowledgement before releasing
-//! untimed exposure. Bounded clears preserve the accounting horizon.
+//! An explicit operator clear records acknowledgement before releasing unlinked
+//! untimed window entries. Bounded entries preserve their accounting horizon.
+//! Classified bound signed-intent window legs keep their ledger-witness horizon
+//! after clear; intents without an authenticated purpose or execution bound
+//! never close and count indefinitely.
 //!
 //! A reservation id names one signed envelope. Duplicate admission refuses
 //! under the store lock. Independent witness anchors bind the subject, chain,
@@ -266,7 +269,6 @@ pub use recovery_run::{
     recovery_backoff, recovery_deadline, recovery_expiry, recovery_exposure_digest,
     recovery_retry_time,
 };
-pub(crate) use store::UnsentReservation;
 pub use store::{
     AccountingDecision, ChainScope, DeliveryReport, MintOutcome, OwedAccountingExpiries,
     OwnerResetSignature, POLICY_STATE_KEY_FIELD, PersistedWindowStore, RECONCILE_BUDGET,
@@ -277,6 +279,7 @@ pub use store::{
     deliver_accounting_expiries, deliver_accounting_expiry, drain_accounting_obligations,
     project_accounting_expiries,
 };
+pub(crate) use store::{EnvelopeExposure, UnsentReservation};
 
 /// Records a confirmed call's contribution into `engine`'s window state and
 /// persists the new entries to the on-disk store for `profile_name`.

@@ -1118,9 +1118,11 @@ After a reported `SUCCESS` the call answers `chain_status: SUCCESS` with
 A commit whose policy produced no window entries holds nothing and answers
 `record.reservation_open: false`.
 
-On mainnet only a checked recovery decision settles a managed attempt. The
-decision runs once this host's clock is at least six seconds past the
-envelope's maxTime. It needs the oracle the enablement binds and identical
+On mainnet only a checked recovery decision settles a managed attempt.
+A first automatic run waits until six seconds past a finite, representable maxTime expiry.
+Otherwise it waits until `send_by_ms` and uses hash-pair inclusion checks.
+Recovery treats zero, `u64::MAX` and an overflowing expiry as untimed.
+Untimed recovery cannot establish non-inclusion. It needs the oracle the enablement binds and identical
 answers from the primary endpoint and the oracle. It also takes the profile's
 audit writer. While this server holds that writer, a CLI `tx status` for the
 profile answers `chain_status: UNKNOWN`, `record.reservation_open: true` and
@@ -1200,8 +1202,9 @@ compacted retry carries neither, and other operations carry neither.
 `next` is `none` once the operation ended and `wait` while it is prepared,
 sending or of unknown outcome. It is `approve` while it awaits approval and
 `retry` while it is authorized or not included. A sent attempt reads
-`sent_outcome_unknown` with its transaction hash until reconciliation settles
-it.
+`sent_outcome_unknown` with its transaction hash until checked recovery settles
+it. An eligible operator receipt clear can instead cancel a classic unknown
+operation; see [receipt clear](cli-reference/stellar-ops.md#stellar-agent-tx-receipt-clear-envelope_hash---acknowledge-flags).
 
 Every success result of a call that names an id carries it in
 `data.business_id`. On mainnet these are each preparation, commit and payment.

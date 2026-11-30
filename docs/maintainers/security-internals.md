@@ -219,24 +219,30 @@ admitted canonical operation, and an unreadable receipt store refuses with
 `submission.record_unavailable`.
 
 Under a policy with a stateful criterion, the window store refuses an envelope
-hash that any pending or confirmed record carries, and a release removes
-pending records only. Without window entries, a byte-identical resend after a
+hash that any pending or confirmed record carries. Unlinked window entries leave
+through an accounting decision; total debits require their own release proof.
+Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
+Intents without an authenticated purpose or execution bound never close and count indefinitely.
+Without window entries, a byte-identical resend after a
 lost receipt can reach the chain, which does not apply the consumed sequence
-twice. After receipt loss, if a byte-identical resend is refused after its
+twice. After receipt loss, if an unexposed byte-identical resend is refused after its
 pending row for a reason other than duplicate reservation, the recorder
 attempts to close the row. The attempt is best-effort. If written, the
 settlement lookup reads that row for the original submission too, unless the
-original's outcome row is newer.
+original's outcome row is newer. An exposed refusal leaves the pending row open.
 
-Legacy reconstruction needs a retained pending reservation and one of two
+Legacy reservation reconstruction needs a retained pending reservation and one of two
 paths. A testnet success report restores the receipt through `finalize_receipt` before
 the window records the answer. A committed accounting expiry rebuilds it
 through `project_accounting_expiry`. An operator clear after an acknowledged
 `NOT_FOUND` beyond retention restores the transaction identity too. Without a retained
-reservation, a lost receipt loses the reconciliation identity. Reconstruction
+reservation, that path loses the reconciliation identity. Legacy reconstruction
 does not recover the approval nonce, so the owed approval-consumption repair is
 lost, and the previous operator-clear state is lost. The pending audit row
 carries the approval nonce but not the time bound or the submission ledger.
+Mainnet checked recovery can instead reconstruct a receipt from authenticated
+operation facts, including its approval nonce. Receipt projection follows the
+decision commit and leaves the pending value-action row owed.
 
 ## Attestation primitive
 
@@ -610,24 +616,27 @@ after the authorization row. On mainnet, this gate precedes intent consumption
 and signed re-simulation.
 
 A failed row settles every pending row with the same envelope hash. For an
-anchor refusal, the recorder attempts to close the row after the reservation's
+unexposed anchor refusal, the recorder attempts to close the row after the reservation's
 duplicate check under the window lock passes or, without window entries, after
 the receipt gate records a new receipt. A resend that the duplicate check
-refuses leaves its row open for the original submission's settlement. For a
-`record_pending` error other than the duplicate refusal, the recorder also
-attempts to close the row. That error can precede the duplicate decision, so it
+refuses leaves its row open for the original submission's settlement. For an
+unexposed reservation error other than the duplicate refusal, the recorder
+also attempts to close the row. That error can precede the duplicate decision, so it
 does not prove exclusive ownership of the hash. A reservation persisted before
 the error counts through its accounting horizon when it has an execution bound.
 Without one, it stands until an operator clears it. Without current window
 entries, a reservation from an earlier stateful policy can also remain.
 A closing row can settle that submission too.
 
-A pending-row anchor refusal before the row writes no receipt and no row.
-After the row, the check under the guard that appended it can refuse with
-`submission.record_unavailable`, with `audit.tip_anchor_unavailable` in the
-message. The recorder attempts the reservation release, a
-`value_action_failed` row carrying that wire code, and receipt removal. Each
-cleanup step is best-effort and logged; nothing is sent.
+For an unexposed submission, a pending-row anchor refusal before receipt
+claiming writes no receipt and no row.
+After the row, the check under the writer guard can refuse with
+`submission.record_unavailable`, naming `audit.tip_anchor_unavailable`.
+Unexposed cleanup attempts reservation release, a `value_action_failed` row
+and receipt removal, each best-effort and logged.
+For an exposed intent, receipt claiming precedes the first anchor check.
+An anchor refusal retains existing records and attempts reservation recording,
+the submitted mark and approval consumption. No send starts.
 
 Check semantics, applied at writer open and again on every keyed acquisition by the writer registry (which caches one writer per profile for the process lifetime, so a check only at open would miss a file replaced underneath a live writer). The check sits in the registry rather than in each caller because the registry is the only way a keyed writer is reached, and a caller that omitted it would append to a log nothing had proved current:
 
@@ -890,11 +899,32 @@ On mainnet, where canonical records exist, a receipt of a canonical
 operation's attempt keeps the nonce for a successor attempt instead. Its
 tombstone stays owed while the operation is neither terminal nor past its
 execution expiry. The next repair after that writes the tombstone and
-acknowledges every sent receipt of the nonce. The receipt
+acknowledges eligible receipts of the nonce. Durable `NotSent` receipts remain
+unacknowledged when no independent exposure evidence overrides that outcome.
+The receipt
 claim, under the writer, window and receipt locks, and the CLI and MCP
 receipt checks admit a nonce that another receipt holds only when that
 receipt's attempt has a checked non-inclusion of the same canonical
 operation.
+Approval repair uses the window on testnet and mainnet.
+A bound signed intent establishes exposure. Otherwise it examines every
+matching classic operation attempt.
+Any outcome other than `NotSent` establishes exposure; an outcome still
+absent makes the evidence ambiguous.
+Matching attempts all ending `NotSent`, without a bound intent, prevent
+consumption and acknowledgement even when the receipt is marked submitted.
+The same exclusion applies to sibling receipts of that nonce.
+A reservation alone proves no exposure.
+A submitted receipt with ambiguous or missing evidence remains eligible.
+An unsubmitted receipt needs durable exposure or the live recorder's exposure
+knowledge before repair consumes its approval.
+With durable exposure, repair also attempts the missing submitted mark.
+
+If the recorder is gone and no durable identity or attempt identifies the
+exposure, an unmarked receipt remains diagnostically ambiguous.
+The receipt's approval binding still refuses a second commit of that nonce.
+No storage format or version changes for this repair.
+
 The sign-only tool opens the approval store after signing and, under the
 store's writer lock, checks the entry is live and consumes it with the local
 transaction hash and `ConsumedOutcome::Unknown`. A failed check or write
@@ -1807,13 +1837,42 @@ The identity check, the signer-set fetch, and `sendTransaction` share one retry 
 - After failed attempt n, counted from 0, a random sleep in `0..=min(8 s, 500 ms × 2^n)` precedes the next attempt. The four sleep caps are 0.5, 1, 2, and 4 s.
 - Each attempt and each sleep ends at the deadline of the invocation that started it. A sleep that reaches the deadline ends the retries with the last error.
 
-Two retry scopes are distinct, and only the first exists. Inside one submission, the retry combinator wraps `sendTransaction`, and the submit layer reads the send status itself. A `TRY_AGAIN_LATER` answer means the endpoint did not take the transaction, so the same bytes are sent again under the backoff while the earlier of the send-by instant and the send deadline has not passed. An end without a resolved status records the submission as sent with an unknown outcome. Every transport failure on send becomes `TransactionSubmissionFailed` with the `No status yet:` marker, an `ERROR` answer with a result the same variant, and one without a result `MissingError`; the send classifier retries none of them. An HTTP 500 on send therefore ends as one send and an unknown outcome, which `a_transport_failure_after_the_record_returns_the_timeout_shape` pins with an exact send count. The combinator also covers `TransactionSubmissionTimeout` and `JsonRpc`, and its own tests drive those. A submission with a send-by instant checks it before every send attempt, and a backoff sleep ends at it. When the instant has passed before the first send, nothing is sent and the submission is reported as unsent: the receipt is removed, the pending row is closed by a failed row, and the reservation is released, so the same source and sequence can be submitted again. A submission bound to a signed intent keeps its receipt, pending row and reservation instead, and is reported as rejected. When the instant passes before a resend, the resend does not start and the submission stays unresolved, because the earlier send may have reached the network.
+Two retry scopes are distinct, and only the first exists. Inside one submission, the retry combinator wraps `sendTransaction`, and the submit layer reads the send status itself. A `TRY_AGAIN_LATER` answer means the endpoint did not take the transaction, so the same bytes are sent again under the backoff while the earlier of the send-by instant and the send deadline has not passed. An end without a resolved status records the submission as sent with an unknown outcome. Every transport failure on send becomes `TransactionSubmissionFailed` with the `No status yet:` marker, an `ERROR` answer with a result the same variant, and one without a result `MissingError`; the send classifier retries none of them. An HTTP 500 on send therefore ends as one send and an unknown outcome, which `a_transport_failure_after_the_record_returns_the_timeout_shape` pins with an exact send count. The combinator also covers `TransactionSubmissionTimeout` and `JsonRpc`, and its own tests drive those. A submission with a send-by instant checks it before every send attempt, and a backoff sleep ends at it. Before exposure and before the first send, expiry reports `NotSent`. Cleanup attempts receipt removal, a failed row closing the pending row, and release of windowed reservation entries. Total-budget debits stay charged. Approval remains unspent; a used mainnet authorization stays used.
+
+An attempt is exposed for refusal handling once a send starts or an
+`ExposedIntent` exists, with or without a durable intent identity.
+For either intent form, the submit wrapper converts `NotSent` to `Rejected`.
+The wallet recorder also retains a direct `NotSent` report for an envelope
+it marks exposed.
+A refusal keeps any recorded receipt, open pending row, reservation and spent approval.
+Deferred or failed approval consumption remains owed.
+An attached operation ends as `SentOutcomeUnknown`.
+When expiry prevents a resend, `TransportAfterSend` retains the same state
+and the refusal carries the earlier send's transaction hash.
+
+The deadline prevents a new `sendTransaction` attempt.
+It does not revoke signatures or prove that they remain private.
+Soroban address authorization entries can authorize another transaction
+through their signature expiration ledger.
+Send expiry alone therefore proves nothing about their external use.
+A classic `SentOutcomeUnknown` attempt needs checked two-endpoint outcome
+or non-inclusion evidence, or the explicit operator receipt-clear procedure.
+The operation transitions and recovery rules below describe those exits.
+
+For exposed intents, an endpoint-identity or signature-binding read refusal
+calls `pre_send_bound` when local identity facts decode, before returning the
+read error. Only a successful call leads to the `outcome` callback.
+A scope error, binding storage error or fact/plan mismatch returns before
+`pre_send_inner` and skips its receipt, row, reservation and approval writes.
+Inside `pre_send_inner`, a window precheck error skips the pending row and reservation write.
+Exposed refusal handling preserves existing records and attempts retention
+only at the stages it reaches.
 
 On the authorized mainnet path the send-by instant is the envelope's `maxTime` less `MAINNET_SEND_MARGIN_SECONDS` (30 s). The resolver, the MCP commit and the submit entry refuse a deadline inside that margin before any request; the submit layer and the resolver refuse with `network.mainnet_authorization_refused` and the logged label `deadline_within_margin`, and the MCP commit with `simulation.deadline_invalid`. A margin of 30 s leaves the network time to take a transaction sent at the send-by instant before its time bound closes. Across submissions there is no retry: no recovery path sends. `tx status`, `stellar_transaction_status`, the reconciliation pass before each value verb's gate, and `tx receipt clear` read the chain and write the wallet's records, and their tests count zero sends. The idempotent helpers `submit_transaction_idempotent`, `reconcile_receipt` and `submit_fee_bump_idempotent` have no caller in the shipped verbs and are not part of the recovery protocol.
 
 The confirmation poll asks `getTransaction` every 2 s under the send deadline. No poll request and no sleep between polls runs past it. An answer that arrives after it is not accepted. The caller gets the timeout outcome and reconciles the hash with `tx status`. The retention-aware poll of the idempotent path makes one exception. At the deadline it runs one final `getHealth` retention check, bounded to 2 s, so it returns within the deadline plus 2 s.
 
-With a submission recorder present, a timeout, poll failure, unexpected status, or uncertain send returns `submission.tx_timeout`. Each retains the receipt, pending audit row, and potential spending. A reported rejection or on-chain failure alone also retains accounting; no single endpoint supplies definitive failure authority. Checked mainnet recovery governs settlement and its accounting disposition. A reported success stores chain time separately from its first local observation. Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged. Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows. An operator clear keeps `total_budget` debits charged.
+With a submission recorder present, a timeout, poll failure, unexpected status, or uncertain send returns `submission.tx_timeout`. Each retains the receipt, pending audit row, and potential spending. A reported rejection or on-chain failure alone also retains accounting; no single endpoint supplies definitive failure authority. Checked mainnet recovery governs settlement and its accounting disposition. A reported success stores chain time separately from its first local observation. Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged. Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows. Classified bound signed-intent window legs retain their ledger-witness horizon after clear. Intents without an authenticated purpose or execution bound count indefinitely. An operator clear keeps `total_budget` debits charged.
 
 A standalone identity check, the one a command or tool runs before its first read, runs under its own deadline. On CLI `pay`, `claim`, sponsored `accounts create`, and `trustline`, the identity check and each readiness check get a fresh `PRE_SEND_BUDGET` from their start. Their mainnet resolver probes also get fresh budgets. A standalone command or tool probe timeout returns `network.endpoint_identity_unavailable`; a mainnet authorization resolver probe timeout returns `network.mainnet_authorization_refused`. Before authorization resolution, a readiness check or account read that exceeds its readiness deadline returns `network.endpoint_not_ready`. The mainnet authorization resolver maps failed floor readiness or account reads to `network.mainnet_authorization_refused`.
 
@@ -2091,7 +2150,7 @@ Stateful spending criteria read amounts and counts from `PolicyStateStore`. Conf
 - Authorization ledger: open and claimed records hold window capacity outside the bucket records. Durable admission counts every total hold until a committed sweep removes it. Hydration counts total holds as an ordinary writer's sweep would leave them at its clock reading. Legacy reconciliation and confirmation operate on bucket records. Checked failure or non-inclusion can release an attempt's total holds; its other claimed holds remain charged. Expiry is measured on the store's own clock, and a transaction sweeps expired authorizations under the lock before it counts. Invalidation or expiry releases only unclaimed holds. A signing claim records its time before the signer runs. Expiry converts claimed holds to confirmed spend dated at the claim and bound to its chain. A consumed transaction authorization's holds become submission pending records; a consumed Soroban intent's become confirmed authorized spend. Settled history is pruned after the retention window once its approval ends; open and claimed records stay. A record of a value-holding or fee-holding domain without a release row also stays, whatever its link, age or the store clock. A window state reset keeps every record whose approval can still be presented and every such unreleased record, and settles a record that holds capacity as expired.
 - Key: the profile's `policy_window_state_key_id` keyring coordinate (`stellar-agent-policy-window-<profile>` by convention), lazily minted on first write.
 - Lock: `WindowStoreLock`, an OFD-advisory exclusive lock on a file in the policy-state directory named by the window-state keyring entry, serializes every read-modify-write (record, reset, resign, authorization transitions) across processes; every store handle and every pin operation over one entry takes the same lock, whatever store path it names. It lives in `stellar-agent-core::policy::state_lock`, and the policy pin at `(<window service>, <window account>-policy-pin)` is read and compared under it. The verified policy advance writes the pin under the same lock. Without `test-helpers`, no public function writes a pin the caller composes.
-- Admission: `record_pending` (the write that reserves a submission's spend, immediately before the send) re-applies the governing criterion's comparison under the lock it already holds, against the file it has just read and verified. Each entry carries the limit that governs its bucket (`WindowLimit::Amount { asset, window, max_stroops }` or `WindowLimit::Count { window, max_calls }`), derived from the same fields the criterion's `evaluate` compares against and never persisted. A batch any bucket can no longer admit is refused as `WindowStoreError::PolicyDenied`, carrying the `DenyReason` the criterion produces for that condition, and nothing is written; entries of one batch on one key accumulate against each other. A same-key pending record dated more than 30 seconds past the entry's own clock fails the gate's query closed, and admission refuses it as `policy.deny.evaluation_error`; the diagnostic names the host-clock offset. Confirmed ledger close times count toward the cap even when they are ahead of the host clock. The recorder maps that refusal to `WalletError::PolicyDenied`, which reports the gate's own `policy.deny.*` code at every surface, and unwinds the receipt, the pending audit row and the held sequence exactly as any other pre-send refusal does. The gate reads the window before the transaction is built and signed, so without this recheck two callers on one profile could each pass the gate against the same state and both spend against it. A total entry is admitted only under the pinned, unretired policy, and only when its limit and key agree. Rows and holds of its bucket and epoch count at any age. Every spelling of one asset, as any build stored it, counts in one bucket.
+- Admission: `record_pending` (the write that reserves a submission's spend, immediately before the send) re-applies the governing criterion's comparison under the lock it already holds, against the file it has just read and verified. Each entry carries the limit that governs its bucket (`WindowLimit::Amount { asset, window, max_stroops }` or `WindowLimit::Count { window, max_calls }`), derived from the same fields the criterion's `evaluate` compares against and never persisted. A batch any bucket can no longer admit is refused as `WindowStoreError::PolicyDenied`, carrying the `DenyReason` the criterion produces for that condition, and nothing is written; entries of one batch on one key accumulate against each other. A same-key pending record dated more than 30 seconds past the entry's own clock fails the gate's query closed, and admission refuses it as `policy.deny.evaluation_error`; the diagnostic names the host-clock offset. Confirmed ledger close times count toward the cap even when they are ahead of the host clock. The recorder maps that refusal to `WalletError::PolicyDenied`, reporting the gate's `policy.deny.*` code at every surface. Unexposed cleanup unwinds the receipt, pending row and held sequence. An exposed intent retains existing records and attempts approval consumption. The gate reads the window before the transaction is built and signed, so without this recheck two callers on one profile could each pass the gate against the same state and both spend against it. A total entry is admitted only under the pinned, unretired policy, and only when its limit and key agree. Rows and holds of its bucket and epoch count at any age. Every spelling of one asset, as any build stored it, counts in one bucket.
 - Atomic write: temp file + `sync_data` + rename + parent-directory fsync, the same discipline as the audit log's rotation `write_sidecar_atomic`.
 - Retention: confirmed entries older than the largest supported window (`1w` = 604,800s) are pruned on every write. Exposure remains through its execution and accounting horizon. Missing bounds prevent accounting expiry. Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows. Accounting expiry records survive ordinary pruning until audit acknowledgement and receipt projection both complete. An acknowledged, projected record is pruned only after its observation exceeds the retention interval. A counted total row never leaves the allocation by age. A final total row strictly older than the retention folds into the settled sum of its scope, canonical asset, and digest. The same commit removes the row, and the sum keeps its full amount. A final row whose decision's receipt projection is owed stays a row. A counted total row of an authorization whose retained attempt holds a checked success is final, whatever status it reached. Any other pending, exposed, or unresolved claimed row stays individual, and a negative legacy row is never folded. Sums exist for every digest and survive resets; they carry no row count. A sum that would overflow refuses the write as `Invalid` with `a total-budget sum overflows`, before any audit row. A released total row ages out with the retention once its decision's receipt projection is written. Operation capacity is measured after that pruning. Read-only operation status prunes its copy without folding.
 - Failure posture: a tampered (HMAC mismatch) or unparseable store file is fail closed. No verb recovers a tampered or unparseable store; create a profile under a new name. File I/O failures refuse without changing state; retry after access is restored. `PolicyEngineV1`'s construction site hydrates the store BEFORE the engine is usable. A hydration failure refuses engine construction (`policy.engine_unavailable` / `BuildRegistryError::PolicyEngineError`) rather than silently starting with an empty store. On every chain, an authenticated file of a newer format version refuses reads with `UnsupportedVersion` and the reset with `profile.reset_window_state_newer_version`; use the build that wrote it. Loading pre-release state below version 12 retires its pinned digest for totals without reconstructing debits. A file from version 12 through 14 moves to version 15 without retirement or a new signature once it holds a final charge or a sum. Its confirmed total rows become final only when their origin is proved. A policy with a different signed digest starts at zero.
@@ -2491,9 +2550,11 @@ consumed.
 Each classic attempt begins before the signature: the mint carries the link to
 the next attempt, and the begin commits `authorized` and `sending` in one
 commit. The consumption commits the exposure with the attempt still `sending`.
-A refusal before any send ends the attempt as `not_sent` with its code and
-the `proved_unspent` row. A send ends it as `sent_outcome_unknown` with its
-transaction hash, and only recovery settles what the network did. An x402
+Without an `ExposedIntent`, a refusal before any send ends the attempt as
+`not_sent`, with its code and a `proved_unspent` release row.
+The consumption's durable exposure record alone does not establish a send.
+A send or a recorder-marked exposed intent ends as `sent_outcome_unknown`
+with its transaction hash. Only recovery settles what the network did. An x402
 record holds an `X402` slot with the digest the x402 crate computes. Its
 attempt begins after the intent mint and before the signature. Its exposure
 names the intent authorization, the signed entries' digest and their
@@ -2502,19 +2563,62 @@ before the signed re-simulation. A returned payload ends it as `payload_released
 dispatch-time reconciliation pass of the CLI and the MCP server applies the expiry edges
 once on a mainnet profile whose enablement verified, before any work reads a record.
 
-The operator clear moves `sent_outcome_unknown` to `cancelled` and writes the
+The operator uses `tx receipt clear --acknowledge` for an eligible bounded
+receipt after its execution bound. An untimed hold on every network also
+requires `--acknowledge-unbounded`. On mainnet, so do a sent untimed receipt and
+an untimed unknown operation without a hold, whatever time bound the receipt
+records. Reconciliation refusals still apply.
+On mainnet, an authenticated transaction lookup identifies the operation and attempt.
+The attempt's authenticated classic exposure must name the cleared receipt's
+envelope; the receipt's unauthenticated transaction hash alone selects no
+operation, and another envelope's operation stays untouched.
+The clear moves a linked `sent_outcome_unknown` operation to `cancelled` and writes the
 last exposed attempt's release row of class `unknown` in the same commit: an
 `Always` row for an exposure without `max_time`, or a `CloseTime` row at
 `max_time` in milliseconds for one with it.
+A timed native release needs an observation at or past that close-time bound
+before its reserved stroops stop counting.
 
-A `sent_outcome_unknown` attempt settles only through a checked recovery
-decision. The primary endpoint and the oracle must agree in one pass on the
+Cancellation preflight precedes audit writer acquisition, including on resumes.
+A refused preflight leaves the audit log, queued rows, receipt and window unchanged.
+The clear row precedes the accounting decision and receipt mark; operation cancellation follows.
+State-transition refusals report `submission.record_unavailable`.
+Other window failures keep their submission codes.
+Transition audit append failures keep `audit.append_failed`.
+Cancellation reports `audit.chain_key_unavailable` for a missing or poisoned writer.
+If cancellation fails after clearing, a rerun with the required flags finishes it.
+A cleared receipt with a retained clear row resumes without reconciliation and reports `reservation_released: false`.
+The rerun performs no second accounting release or `submission_receipt_cleared` append.
+A failed window generation commit can leave an `operation_transition` row.
+A retry uses a fresh `CommitId`; the uncommitted row establishes no cancellation or release.
+
+A classic `sent_outcome_unknown` attempt settles through a checked recovery
+decision, or becomes `cancelled` through the operator clear above.
+A plain transition to `expired`, `succeeded`, `failed` or `not_included`
+refuses without changing state. The primary endpoint and the oracle must agree in one pass on the
 inclusion, or both prove that the transaction never applies. One commit holds
 the new state, the agreed outcome or non-inclusion proof, the accounting
 disposition, the native release row and one transition audit row. The audit
 row names the evidence digest and both deciding ledgers. A decision after the
 attempt's accounting expiry commits too: expired rows stay expired and are
 neither charged again nor released twice.
+
+These paths retain the operation record and handle the other records as follows:
+
+| Exit from classic unknown outcome | Receipt and window entries | Total-budget debits | Pending audit row and approval |
+| --- | --- | --- | --- |
+| Agreed success | Receipt repair projects `success` unless it preserves an operator clear. Exposed window entries become confirmed; expired entries stay expired. | Remain charged. | Any pending value-action row stays owed. Spent approval stays spent; terminal-state repair attempts owed consumption. |
+| Agreed failure | Receipt repair projects `failed` unless it preserves an operator clear. Exposed `native`-bucket period-cap entries retain the charged fee. Other exposed value amounts, including `unlisted:native`, become zero. Confirmed rate-limit call counts remain. Expired entries stay expired. | The attempt's debits are released. | Any pending value-action row stays owed. Spent approval stays spent; terminal-state repair attempts owed consumption. |
+| Agreed non-inclusion | Receipt repair projects `ambiguous` with `accounting.released_on_evidence` unless it preserves an operator clear. Exposed window entries are released. | The attempt's debits are released. | Any pending value-action row stays owed. Spent approval stays spent. A live canonical operation can defer consumption for a successor. |
+| Operator clear | Receipt stays as `cleared_by_operator`. Unlinked untimed window entries stop counting. Bounded entries keep their horizon. Classified bound signed-intent window legs retain their ledger-witness horizon; intents without an authenticated purpose or execution bound count indefinitely. | Remain charged. | Any pending value-action row stays owed. Approval is unchanged; deferred consumption remains owed. |
+
+Checked success and failure record a `settled` native release at the outcome ledger.
+Checked non-inclusion records a `proved_unspent` native release with bound `Always`.
+Receipt projection follows the decision commit and can require a later repair.
+An existing `cleared_by_operator` receipt keeps that status with no ledger.
+Neither a checked operation transition nor receipt repair appends a value-action settlement row.
+Operator clear establishes no chain outcome, revokes no signatures and grants
+no retry under the canceled operation's business id.
 
 Disagreement, a pending answer or one endpoint's failed read decides nothing.
 The answers that were read stay on the attempt as evidence with a
@@ -2549,9 +2653,10 @@ store with candidates and no classic work still reads the prefix, so x402-only
 and terminal-only stores free capacity. Each release uses the smaller paired
 ledger and the smaller paired close time, never the local clock or one
 endpoint. It commits through the window's own strict due check and atomic
-release, without the operator's clear. An untimed terminal attempt starts no
-pass and keeps its hold until `tx receipt clear --acknowledge
---acknowledge-unbounded`. Targeted status releases only its own attempt's
+release, without the operator's clear. An untimed terminal classic obligation
+has no automatic release. Receipt clear cancels only unknown operations;
+it supplies no missing native release for an already terminal operation.
+Targeted status releases only its own attempt's
 obligation. Releases take no classic slot. Each starts only before the call
 deadline and while both observations are fresh; a committed release stands
 when a later one refuses.
@@ -3253,7 +3358,16 @@ Signing the digest rather than the raw `signature_payload` closes the rule-id do
 
 The digest covers the invocation tree inside `signature_payload`. Address credentials are not bound to a transaction, so whoever holds a signed entry can submit it in a transaction of its own until the signature expiration ledger. The rule ids do not narrow the tree either: under an OpenZeppelin `Default` rule, such as the bootstrap rule 0 the DeFi adapters sign under, `__check_auth` accepts any context. The tree the wallet signs therefore comes from the wallet, not from the RPC.
 
-The wallet therefore charges a smart-account intent durably before its first signature. A failed re-simulation or send leaves that charge in place.
+The wallet charges a recorded smart-account intent before its first signature.
+A failed signed re-simulation or send leaves an existing charge in place.
+After envelope signing, smart-account and timelock submission with
+`SigningAdmission::Recorded` pass the recorder and the gate's exposure to the
+shared submit layer. `SigningAdmission::NoValue` passes neither.
+A send-by refusal then retains records with or without durable intent identity.
+Failures during signed re-simulation return before that submission binding.
+They retain an admitted charge but create no final-envelope submission receipt.
+Those errors keep their existing diagnostics and may lack a transaction hash
+or an operation state.
 
 `submit_signed_invoke` (`crates/stellar-agent-smart-account/src/submit.rs`) requires the simulated root invocation of the wallet's entry to equal the caller's host function in contract, function name, and every argument. The sub-invocations under it must match the caller's `DeclaredSubInvocations`:
 

@@ -580,7 +580,10 @@ its stored envelope. Another intent under the same id returns
 `operation.business_id_conflict`, and so does a commit of an envelope the id's
 record does not bind. A commit under another id than its preparation's
 returns `operation.business_id_mismatch`. A sent attempt reads
-`sent_outcome_unknown` until reconciliation settles it. Every success result
+`sent_outcome_unknown` until checked recovery settles it. An eligible operator
+receipt clear can instead cancel a classic unknown operation; see
+[receipt clear](cli-reference.md#tx-receipt-clear-envelope_hash---acknowledge-flags).
+Every success result
 of a call with an id carries it in `data.business_id`. Off mainnet a supplied
 id is validated and echoed, and no record exists.
 
@@ -1394,9 +1397,11 @@ that sequence is refused with `submission.tx_already_submitted` while the first
 one's receipt remains pending. A different fee does not get around it. No
 recovery path sends a transaction again.
 
-On testnet, `stellar_transaction_status` reports the endpoint's answer and records a reported success.
+`stellar_transaction_status` reports chain evidence and repairs the wallet's records.
+On testnet, it reports the endpoint's answer and records a reported success.
 On mainnet, managed attempts use checked recovery; unmanaged records report only the primary's answer.
-A reported failure or missing transaction alone does not release possible spending:
+A single endpoint's reported failure or absence alone releases no possible spending.
+For endpoint reports without a checked recovery decision:
 
 - On testnet, `SUCCESS`: the endpoint reports that the payment went through. Report it as
   done. A time-bounded spend keeps counting against the window through the
@@ -1408,14 +1413,16 @@ A reported failure or missing transaction alone does not release possible spendi
   pending row stays open.
 - On testnet, `FAILED`: the endpoint reports that the transaction applied and failed. The
   record keeps its status, the reservation keeps counting through its
-  accounting horizon, and no failed row is written. Without a time bound it
+  accounting horizon, and no failed row is written. Without a time bound, an unlinked window entry
   counts until the operator clears it with both acknowledgement flags.
 - On testnet, `NOT_FOUND` with `record.status: "pending"`: nothing is established. The
   transaction can still apply. Wait and call again.
 - On a mainnet profile, an authenticated classic attempt reports cached recovery
   evidence or `UNKNOWN` as `chain_status` and sends no additional transaction
-  lookup. A checked recovery decision settles it once this host's clock is at
-  least six seconds past the envelope's maxTime. The decision needs identical
+  lookup. A first automatic recovery run waits until six seconds past a finite,
+  representable maxTime expiry. Otherwise it waits until `send_by_ms`.
+  Recovery treats zero, `u64::MAX` and an overflowing expiry as untimed.
+  Untimed attempts use hash-pair inclusion checks and cannot establish non-inclusion. A decision needs identical
   answers from the primary endpoint and the oracle, and the profile's audit
   writer. Checked success projects a `success` receipt; checked failure projects `failed`.
   Checked non-inclusion projects `ambiguous` with `accounting.released_on_evidence`.
@@ -1434,8 +1441,9 @@ A reported failure or missing transaction alone does not release possible spendi
   windows; `total_budget` stays charged. The reservation has
   ended with the outcome unknown, and no failed row is written. Its
   `submission_accounting_expired` audit event carries the authenticated
-  decision identifier. A fresh
-  simulate-and-commit is the next step.
+  decision identifier. Accounting expiry grants no retry of an unknown operation.
+  Continue recovery or use an eligible operator clear. New operations still
+  face retained total-budget charges.
 - On testnet, `NOT_FOUND` with `record.status: "ambiguous"` and no `release_code`: the
   endpoint can no longer answer for it at all. A time-bounded reservation
   still ends at its accounting horizon. Once its execution bound has passed,
@@ -1446,7 +1454,7 @@ A reported failure or missing transaction alone does not release possible spendi
 - On testnet, a validation error for the envelope at the send, such as
   `submission.tx_malformed`, records no failure. The record stays
   `pending`. The reservation keeps counting through its accounting horizon,
-  or, without a time bound, until the operator clears it with both
+  or, for unlinked entries without a time bound, until the operator clears it with both
   acknowledgement flags. The wallet never sends those bytes again.
 - No `record` and a `reservation` with `operator_required: true`: the receipt
   is missing and the endpoint can no longer answer for the transaction. A
@@ -1456,8 +1464,27 @@ A reported failure or missing transaction alone does not release possible spendi
   floor. On mainnet the oracle is asked as well and can refuse the clear. The
   bounded spend stays charged through the horizon. An untimed hold clears
   with `--acknowledge --acknowledge-unbounded`.
-- Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows. `--acknowledge` records the operator's decision; clearing
+- Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion.
+  Its window entries stay counted, on every network and whatever the endpoint reports, until checked recovery
+  proves inclusion or the operator clears the receipt with `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge
+  --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+  Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
+  Intents without an authenticated purpose or execution bound never close and count indefinitely. `--acknowledge` records the operator's decision; clearing
   establishes no chain outcome.
+
+Checked mainnet recovery keeps the operation record with its agreed decision.
+Receipt repair projects `success` or `failed` for inclusion.
+Non-inclusion projects `ambiguous` with `accounting.released_on_evidence`.
+An existing `cleared_by_operator` receipt keeps that status with no ledger.
+Success confirms window entries and keeps total-budget debits.
+Failure retains the charged fee only in exposed `native`-bucket period-cap entries.
+Other exposed value amounts, including `unlisted:native`, become zero.
+Confirmed rate-limit call counts remain. Failure releases the attempt's total debits. Non-inclusion releases window entries and
+the attempt's total debits. Expired window entries stay expired.
+Any pending value-action row stays owed, and spent approval stays spent.
+A live canonical operation can defer approval consumption for a successor.
+An eligible operator clear instead cancels the unknown operation with the
+records described in [receipt clear](cli-reference.md#tx-receipt-clear-envelope_hash---acknowledge-flags).
 
 When accounting delivery cannot read the retained audit history, the status
 call still answers; it logs the refusal, and the obligation stays owed.
@@ -1478,7 +1505,7 @@ An anchor failure carries `audit.tip_anchor_unavailable` in the message.
 The same code can report a receipt or spending-window failure during recovery
 of an existing submission. After the operator repairs that failure, call
 `stellar_transaction_status` again; do not rebuild or resubmit the transaction.
-Retry submission only when the failure is known to precede the send.
+Retry submission only when the failure precedes exposure and every send.
 
 `policy.approval_consumed` means the approval you presented was already spent on
 a submission. Check that transaction's status before asking for the action

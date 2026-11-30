@@ -509,8 +509,13 @@ signed policy has no `[mainnet]` table runs no reconciliation either; `tx
 status` answers from the stored state and the primary's lookup.
 For each reservation the legacy pass examines, accounting expiry runs before any primary lookup.
 A time-bounded reservation ends when examined after its accounting horizon.
-An untimed one stays until the operator clears it with
-`stellar-agent tx receipt clear`.
+Without checked recovery, an unlinked untimed window entry
+stays until the operator clears its receipt with `stellar-agent tx receipt clear
+--acknowledge --acknowledge-unbounded`.
+Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
+Intents without an authenticated purpose or execution bound never close and count indefinitely. An eligible clear cancels a linked mainnet unknown
+operation but leaves its total-budget debit and any pending value-action row.
+Its receipt and operation record remain, and approval is not restored.
 
 ### Provider attestations
 
