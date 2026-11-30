@@ -1762,7 +1762,8 @@ member per class: `positive`, `negative`, `mixed`, `cfg_attr`, `cfg_macro`,
 `required_features`, and `doctest`. Its `unassigned` count holds the
 production sites that no owner row or retained row covers.
 `consolidation-donors.toml` records the baseline commit, the change keys
-with their dependencies, and the landed keys.
+with their dependencies, the landed keys, the donor rows, and the
+source-scanning suites.
 
 ```bash
 python3 .github/scripts/check-consolidation.py tree
@@ -1798,12 +1799,16 @@ as a `cfg_attr` carrying `path`, a non-literal `include!`, or a `mod` line
 inside an inline module, fails as an "unresolved module form". The check finds
 candidates in every member file, reached or not: each out-of-line `mod` item,
 each `path` or `cfg_attr` attribute, and each `include` macro, whatever the
-spacing or delimiter. A `cfg_attr` carrying `path` makes its `mod` item
+spacing or delimiter. A `use` item that imports `include`, `include_str`, or
+`include_bytes`, renamed or not, is an unresolved form too. A `cfg_attr`
+carrying `path` makes its `mod` item
 unresolved in any attribute order. A file that a production target names
 stays production when a test target names it too. A `module_form` row in
 `consolidation-donors.toml` declares an unresolved form by file and line, with
-its target file and its class, `test` or `production`; each row is checked,
-and a second row for the same file and line fails.
+its target file and its class, `test` or `production`. Each row is checked
+before any row classifies a file, and a second row for the same file and line
+fails. An attribute name written as a raw identifier, such as `r#path`,
+counts as its plain spelling.
 
 The
 `feature-discipline` CI job runs `check-consolidation.py event` on a
@@ -1811,3 +1816,54 @@ full-history checkout. A pull request into `next` checks its merge result
 against its base, and every commit when it lands change keys. An unforced
 push into `next` checks every commit it adds. Every other event checks the
 checked-out tree alone.
+
+#### Donor manifest
+
+Each `[[donor]]` row of `consolidation-donors.toml` names a duplicated body
+at the baseline commit: its `spans`, the `symbols` it reserves, its `owner`
+change, the change that `deletes` it, and its `kind`, `remove` or `retain`.
+A `retain` row also names its `retain` adapters, the body they
+`delegates_to`, and a `reason`. `check-consolidation.py tree` refuses
+unknown or duplicate keys, an unknown owner or deleting change, a span
+outside its baseline file or overlapping another row's span, a symbol in two
+rows, and a `pending_expansion` after its owner lands.
+
+Production code is every file that a production route reaches, including a
+`#[path]` target outside `src/`. Comments, strings, test items, and test
+files do not count. The checks match tokens, so whitespace and line breaks
+do not matter: `fn` and its name on two lines, or `canonical_commit :: x`,
+still match. A pattern that holds a comment or a numeric literal is refused,
+naming its row. The source lexer reads the pattern, so `//` inside a string
+literal is no comment. Once the deleting change of a `remove`
+row lands, no `absent` pattern stays in the production code of its `scope`.
+Once its owner lands, `single` has exactly one definition in that code,
+counting `fn`, `const`, `static`, `static mut`, `struct`, `enum`, `union`,
+`type`, `trait`, `mod`, and `macro_rules!` items. No other production
+function body of the scope holds a `sequences` entry in order. Each
+retained adapter exists, and its body names `delegates_to`. A function body
+is the first `{` group after its name at depth zero of parentheses,
+brackets, and angle brackets, where the `>` of `->` closes nothing.
+Parenthesized and bracketed groups, and brace groups inside angle brackets,
+are skipped whole, so `[u8; {1}]` in a signature is never the body. The body
+excludes the `fn` items nested in it. The same span decides the function
+that keys a scanner allowlist. A function whose signature holds a macro
+invocation, such as `-> ty!{()}`, is refused as a "macro in a function
+signature", naming the file and the function.
+
+In a pair, a donor row is never removed. A row changes, or is added, only in
+a commit that lands its owner or deleting change, and never after its
+deleting change landed. The commit that adds the first donor rows adds them
+freely.
+
+Each `[[scanner]]` row names a member `src/` or `tests/` file that reads Rust
+source, and no two rows name the same suite. A row lists the files the suite
+reads and its allowlist constants with their element counts. A constant
+inside a function is keyed `function::NAME`, by its innermost enclosing
+function. When two functions of one name in a suite declare the same
+constant, the suite fails as ambiguous, naming both lines. A read is an
+`include_str!` of one string literal naming a `.rs`
+file, with any spacing around the `!`, or a string literal naming a `.rs`
+path with a slash outside a `path` attribute. An `include_str!` of any other
+argument fails as an "unresolved source read". The rows must equal the
+measured suites, and no allowlist count rises in a pair. A suite that the
+parent commit lacks, such as a renamed one, counts from an empty allowlist.
