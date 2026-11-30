@@ -1,7 +1,7 @@
 # The consolidation donor manifest. check-consolidation.py checks it; see its docstring.
 schema = 1
 baseline = "0ddf274f0b36d964e19a1ba7e3898157115caa8e"
-landed = ["consolidation-gates", "consolidation-donors"]
+landed = ["consolidation-gates", "consolidation-donors", "protection-requirements"]
 
 # Changes in merge order.
 change = [
@@ -340,11 +340,11 @@ kind = "retain"
 spans = ["crates/stellar-agent-core/src/profile/schema.rs:1739-1781", "crates/stellar-agent-core/src/profile/schema.rs:1829-1869"]
 symbols = ["builder_testnet", "builder_mainnet"]
 scope = ["crates/stellar-agent-core/src/profile/schema.rs"]
-sequences = [["default_audit_key", "default_owner_key", "default_attestation_key", "default_counterparty_key", "default_policy_window_state_key"]]
+single = "for_chain"
+sequences = [["MINIMUM_FLOOR", "default_audit_key", "default_owner_key", "default_attestation_key", "default_counterparty_key", "default_policy_window_state_key", "PolicyConfig::default", "WalletConfig::default"]]
 retain = ["fn builder_mainnet", "fn builder_testnet"]
-delegates_to = "pending"
+delegates_to = "ProfileBuilder::for_chain"
 reason = "The convenience APIs builder_mainnet and builder_testnet."
-pending_expansion = "The one chain- and default-parameterized field-initialization body does not exist on the base tree; protection-requirements names it in delegates_to and single."
 
 [[donor]]
 key = "cli-surface-glue"
