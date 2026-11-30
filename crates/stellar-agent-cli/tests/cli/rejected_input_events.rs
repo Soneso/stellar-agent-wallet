@@ -35,6 +35,16 @@ const SECRET_VAR: &str = "EVENT_FIXTURE_SIGNER_SECRET";
 const OPERATION_ID: &str = "c0ffee42abababababababababababababababababababababababab1ced7ea5";
 
 fn run(home: &Path, args: &[&str], log_format: &str) -> Output {
+    run_with_key(home, args, log_format, HEADLESS_KEY, None)
+}
+
+fn run_with_key(
+    home: &Path,
+    args: &[&str],
+    log_format: &str,
+    key: [u8; 32],
+    removed: Option<&str>,
+) -> Output {
     let mut command = stellar_agent_test_support::cli_child::cli_command(
         env!("CARGO_BIN_EXE_stellar-agent"),
         home,
@@ -46,7 +56,7 @@ fn run(home: &Path, args: &[&str], log_format: &str) -> Output {
         .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
         .env(
             "STELLAR_AGENT_HEADLESS_KEYRING_KEY",
-            URL_SAFE_NO_PAD.encode(HEADLESS_KEY),
+            URL_SAFE_NO_PAD.encode(key),
         )
         .env(
             SECRET_VAR,
@@ -64,6 +74,9 @@ fn run(home: &Path, args: &[&str], log_format: &str) -> Output {
     let registry = home.join("networks.toml");
     if registry.exists() {
         command.env("STELLAR_AGENT_NETWORKS_TOML", registry);
+    }
+    if let Some(name) = removed {
+        command.env_remove(name);
     }
     command.output().expect("CLI executes")
 }
@@ -1004,7 +1017,24 @@ fn verifier_address_refusals_hold_no_address() {
     let webauthn = ["--signer-webauthn", "laptop"];
     let ed25519 = ["--signer-ed25519", pubkey.as_str()];
     let override_flag = ["--verifier", MARKER];
-    let cases: [(Vec<&str>, &str); 9] = [
+    let create = [
+        "smart-account",
+        "rules",
+        "create",
+        "--profile",
+        PROFILE,
+        "--account",
+        ACCOUNT,
+        "--name",
+        "rule",
+        "--accept-no-delegated-fallback",
+        "--signer-secret-env",
+        SECRET_VAR,
+    ];
+    let cases: [(Vec<&str>, &str); 12] = [
+        ([&create[..], &webauthn].concat(), WEBAUTHN),
+        ([&create[..], &ed25519].concat(), ED25519),
+        ([&create[..], &ed25519, &override_flag].concat(), ED25519),
         ([&deploy[..], &webauthn].concat(), WEBAUTHN),
         ([&add[..], &webauthn].concat(), WEBAUTHN),
         ([&batch[..], &webauthn].concat(), WEBAUTHN),
@@ -1065,4 +1095,246 @@ fn deploy_c_audit_event_holds_no_path() {
             "{log_format}"
         );
     }
+}
+
+const UNUSED_RULE_SIGNER: &str = "RULE_CREATE_SIGNER_SENTINEL_REMOVED";
+
+fn save_rule_passkey(home: &Path, marker: u8, id_length: usize) {
+    let mut key = [7; 65];
+    key[0] = marker;
+    std::fs::create_dir_all(home.join("passkeys")).expect("passkeys directory");
+    let data = format!(
+        "[[credentials]]\ncredential_name = \"laptop\"\ncredential_id_b64url = \"{}\"\nrp_id = \"localhost\"\ntransports = \"\"\nregistered_at_unix_ms = 0\npublic_key_sec1_b64 = \"{}\"\n",
+        URL_SAFE_NO_PAD.encode(vec![8; id_length]),
+        URL_SAFE_NO_PAD.encode(key),
+    );
+    std::fs::write(home.join("passkeys").join(format!("{PROFILE}.toml")), data)
+        .expect("passkey fixture");
+}
+
+async fn rule_creation_refusals(rows: &[&str]) {
+    let rpc = MockServer::start().await;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+    save_profile(home.path(), &rpc.uri());
+    let mut registry =
+        VerifierRegistry::open_at(home.path().join("networks.toml")).expect("registry");
+    registry
+        .record_webauthn_verifier(
+            TESTNET_PASSPHRASE,
+            ACCOUNT.to_owned(),
+            WEBAUTHN_VERIFIER_WASM_SHA256.to_owned(),
+        )
+        .expect("verifier");
+    registry.persist().expect("persist");
+    let account = account_id_for_seed([9; 32]);
+    for row in rows {
+        let mut name = "rule".to_owned();
+        let mut flags: Vec<String> = vec!["--signer-delegated".to_owned(), account.clone()];
+        let (code, message) = match *row {
+            "empty_name" => {
+                name.clear();
+                (
+                    "validation.address_invalid",
+                    "--name must not be empty".to_owned(),
+                )
+            }
+            "long_name" => {
+                name = "a".repeat(21);
+                ("validation.rule_name_too_long", "21".to_owned())
+            }
+            "repeated_signer" => {
+                flags.extend(["--signer-delegated".to_owned(), account.clone()]);
+                (
+                    "validation.address_invalid",
+                    "signers[1] repeats signers[0]".to_owned(),
+                )
+            }
+            "external_fallback" => {
+                flags = vec![
+                    "--signer-ed25519".to_owned(),
+                    "ab".repeat(32),
+                    "--verifier".to_owned(),
+                    ACCOUNT.to_owned(),
+                ];
+                (
+                    "validation.passkey_only_rule_no_delegated_fallback",
+                    "external-only rule refused: 1 ".to_owned(),
+                )
+            }
+            "empty_key_data" => {
+                flags = ["--signer-ed25519", "", "--verifier", ACCOUNT]
+                    .map(str::to_owned)
+                    .to_vec();
+                ("validation.address_invalid", "--signer-ed25519 must decode to exactly 32 bytes (a raw Ed25519 public key), got 0 bytes".to_owned())
+            }
+            "too_many_signers" => {
+                flags = (0..16)
+                    .flat_map(|_| ["--signer-delegated".to_owned(), account.clone()])
+                    .collect();
+                (
+                    "validation.context_rule_caps_exceeded",
+                    "cannot add Signer #16".to_owned(),
+                )
+            }
+            "key_marker" | "empty_credential_id" | "long_credential_id" => {
+                let (marker, length, text) = match *row {
+                    "key_marker" => (
+                        2,
+                        16,
+                        "public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)",
+                    ),
+                    "empty_credential_id" => (
+                        4,
+                        0,
+                        "credential_id_b64url is empty (corrupted credential store entry; delete and re-register)",
+                    ),
+                    _ => (
+                        4,
+                        192,
+                        "resolved pubkey_data is 257 bytes, max is 256 (OZ MAX_EXTERNAL_KEY_SIZE)",
+                    ),
+                };
+                save_rule_passkey(home.path(), marker, length);
+                flags = ["--signer-webauthn", "laptop"].map(str::to_owned).to_vec();
+                (
+                    "validation.address_invalid",
+                    format!("--signer-webauthn: {text}"),
+                )
+            }
+            _ => panic!("unknown row: {row}"),
+        };
+        let mut args = [
+            "smart-account",
+            "rules",
+            "create",
+            "--profile",
+            PROFILE,
+            "--account",
+            ACCOUNT,
+            "--accept-no-delegated-fallback",
+            "--signer-secret-env",
+            UNUSED_RULE_SIGNER,
+            "--name",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        args.push(name);
+        args.extend(flags);
+        if *row == "external_fallback" {
+            args.retain(|arg| arg != "--accept-no-delegated-fallback");
+        }
+        let refs: Vec<_> = args.iter().map(String::as_str).collect();
+        let output = run_with_key(
+            home.path(),
+            &refs,
+            "pretty",
+            [0x43; 32],
+            Some(UNUSED_RULE_SIGNER),
+        );
+        assert!(!output.status.success(), "{row}");
+        let error = error_of(&output);
+        assert_eq!(error["code"], code, "{row}: {error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .expect("message")
+                .contains(&message),
+            "{row}: {error}"
+        );
+        if *row == "external_fallback" {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("WARNING: External-only context rule"),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("add: --accept-no-delegated-fallback"),
+                "{stderr}"
+            );
+        }
+        assert!(
+            rpc.received_requests().await.expect("requests").is_empty(),
+            "{row}"
+        );
+        assert!(
+            !home
+                .path()
+                .join("audit")
+                .join(format!("{PROFILE}.jsonl"))
+                .exists(),
+            "{row}"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn rules_create_refusal_parity() {
+    rule_creation_refusals(&[
+        "empty_name",
+        "repeated_signer",
+        "empty_key_data",
+        "too_many_signers",
+        "key_marker",
+        "empty_credential_id",
+    ])
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn rules_create_fallback_warning_precedes_effects() {
+    rule_creation_refusals(&["external_fallback"]).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn rules_create_refuses_malformed_passkey_metadata() {
+    rule_creation_refusals(&["key_marker", "empty_credential_id", "long_credential_id"]).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn rules_create_refuses_a_repeated_signer_and_an_empty_name() {
+    rule_creation_refusals(&["repeated_signer", "empty_name", "long_name"]).await;
+}
+
+#[test]
+#[serial]
+fn rules_create_signer_count_precedes_credential_lookup() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+    save_profile(home.path(), "http://127.0.0.1:1");
+    let mut args = vec![
+        "smart-account",
+        "rules",
+        "create",
+        "--profile",
+        PROFILE,
+        "--account",
+        ACCOUNT,
+        "--name",
+        "rule",
+        "--accept-no-delegated-fallback",
+        "--signer-secret-env",
+        UNUSED_RULE_SIGNER,
+    ];
+    for _ in 0..16 {
+        args.extend(["--signer-webauthn", "missing"]);
+    }
+    let output = run_with_key(
+        home.path(),
+        &args,
+        "pretty",
+        [0x43; 32],
+        Some(UNUSED_RULE_SIGNER),
+    );
+    assert!(!output.status.success());
+    let error = error_of(&output);
+    assert_eq!(error["code"], "validation.context_rule_caps_exceeded");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("message")
+            .contains("cannot add Signer #16")
+    );
 }

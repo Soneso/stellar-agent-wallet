@@ -856,6 +856,29 @@ impl Clone for CredentialsManager {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Sec1Fault {
+    Missing,
+    Base64Url,
+    Length { got: usize },
+    Marker,
+}
+
+fn decode_sec1(b64url: &str) -> Result<[u8; 65], Sec1Fault> {
+    if b64url.is_empty() {
+        return Err(Sec1Fault::Missing);
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(b64url)
+        .map_err(|_| Sec1Fault::Base64Url)?;
+    let got = bytes.len();
+    let key: [u8; 65] = bytes.try_into().map_err(|_| Sec1Fault::Length { got })?;
+    if key[0] != 0x04 {
+        return Err(Sec1Fault::Marker);
+    }
+    Ok(key)
+}
+
 /// Decode and validate a SEC1-uncompressed P-256 public key from base64url.
 ///
 /// Returns the validated 65-byte array on success. Used by both
@@ -873,36 +896,87 @@ impl Clone for CredentialsManager {
 ///   fails, the decoded length is not exactly 65 bytes, OR byte 0 is not
 ///   the SEC1 uncompressed-point marker (`0x04` per ANSI X9.62 §4.3.6).
 fn decode_validated_sec1(name: &str, b64url: &str) -> Result<[u8; 65], CredentialsError> {
-    if b64url.is_empty() {
-        return Err(CredentialsError::MissingPublicKey {
+    decode_sec1(b64url).map_err(|fault| {
+        let reason = match fault {
+            Sec1Fault::Missing => {
+                return CredentialsError::MissingPublicKey {
+                    name: name.to_owned(),
+                };
+            }
+            Sec1Fault::Base64Url => "base64url decode failed",
+            Sec1Fault::Length { .. } => "expected 65 bytes (SEC1 uncompressed P-256)",
+            Sec1Fault::Marker => "missing 0x04 uncompressed point marker",
+        };
+        CredentialsError::MalformedPublicKey {
             name: name.to_owned(),
-        });
+            reason,
+        }
+    })
+}
+
+/// A stored passkey that cannot become a rule's WebAuthn signer key data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WebauthnKeyDataError {
+    /// The public key is absent.
+    #[error("credential is missing public_key_sec1_b64 (delete and re-register)")]
+    PublicKeyMissing,
+    /// The public key is not unpadded base64url.
+    #[error("public_key_sec1_b64 is not valid base64url")]
+    PublicKeyNotBase64Url,
+    /// The public key must contain 65 bytes.
+    #[error("public_key_sec1_b64 decodes to {got} bytes, expected 65")]
+    PublicKeyLength {
+        /// Decoded byte length.
+        got: usize,
+    },
+    /// SEC1 uncompressed points start with 0x04.
+    #[error("public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)")]
+    PublicKeyNotUncompressed,
+    /// The credential id is not unpadded base64url.
+    #[error("credential_id_b64url is not valid base64url")]
+    CredentialIdNotBase64Url,
+    /// The credential id must be present.
+    #[error(
+        "credential_id_b64url is empty (corrupted credential store entry; delete and re-register)"
+    )]
+    CredentialIdEmpty,
+    /// The concatenation exceeds the External key-data limit.
+    #[error("resolved pubkey_data is {got} bytes, max is 256 (OZ MAX_EXTERNAL_KEY_SIZE)")]
+    KeyDataTooLong {
+        /// Combined key and credential-id byte length.
+        got: usize,
+    },
+}
+
+/// Decodes a passkey as the verifier's `65-byte public key || credential id`.
+/// Checks the public key's SEC1 shape, then the id and the combined byte limit.
+///
+/// # Errors
+/// Returns the first public-key, credential-id, or total-length fault.
+pub fn webauthn_signer_key_data(
+    metadata: &CredentialMetadata,
+) -> Result<Vec<u8>, WebauthnKeyDataError> {
+    let key = decode_sec1(&metadata.public_key_sec1_b64).map_err(|fault| match fault {
+        Sec1Fault::Missing => WebauthnKeyDataError::PublicKeyMissing,
+        Sec1Fault::Base64Url => WebauthnKeyDataError::PublicKeyNotBase64Url,
+        Sec1Fault::Length { got } => WebauthnKeyDataError::PublicKeyLength { got },
+        Sec1Fault::Marker => WebauthnKeyDataError::PublicKeyNotUncompressed,
+    })?;
+    let id = URL_SAFE_NO_PAD
+        .decode(&metadata.credential_id_b64url)
+        .map_err(|_| WebauthnKeyDataError::CredentialIdNotBase64Url)?;
+    if id.is_empty() {
+        return Err(WebauthnKeyDataError::CredentialIdEmpty);
     }
-    let pubkey_bytes =
-        URL_SAFE_NO_PAD
-            .decode(b64url)
-            .map_err(|_| CredentialsError::MalformedPublicKey {
-                name: name.to_owned(),
-                reason: "base64url decode failed",
-            })?;
-    if pubkey_bytes.len() != 65 {
-        return Err(CredentialsError::MalformedPublicKey {
-            name: name.to_owned(),
-            reason: "expected 65 bytes (SEC1 uncompressed P-256)",
-        });
+    let got = key.len() + id.len();
+    if got > super::rules::OZ_MAX_EXTERNAL_KEY_SIZE {
+        return Err(WebauthnKeyDataError::KeyDataTooLong { got });
     }
-    if pubkey_bytes[0] != 0x04 {
-        return Err(CredentialsError::MalformedPublicKey {
-            name: name.to_owned(),
-            reason: "missing 0x04 uncompressed point marker",
-        });
-    }
-    // len() == 65 is verified above; copy bytes into the fixed-size array.
-    // Avoids `try_into().expect()` (which would trip `clippy::expect_used` in
-    // non-test code) and removes the unreachable error arm.
-    let mut out = [0u8; 65];
-    out.copy_from_slice(&pubkey_bytes);
-    Ok(out)
+    let mut data = Vec::with_capacity(got);
+    data.extend_from_slice(&key);
+    data.extend_from_slice(&id);
+    Ok(data)
 }
 
 impl CredentialsManager {
@@ -3072,6 +3146,102 @@ mod tests {
     /// Build a read-only `CredentialsManager` (no approval store).
     fn test_manager_readonly(dir: &TempDir) -> CredentialsManager {
         CredentialsManager::new(dir.path().join("passkeys"), "default", "localhost", None)
+    }
+
+    #[test]
+    fn webauthn_key_data_layout_and_boundaries() {
+        let mut metadata = make_metadata("shape");
+        let key: Vec<u8> = (4..69).collect();
+        metadata.public_key_sec1_b64 = URL_SAFE_NO_PAD.encode(&key);
+        for length in [16, 191] {
+            let id = vec![0xa5; length];
+            metadata.credential_id_b64url = URL_SAFE_NO_PAD.encode(&id);
+            assert_eq!(
+                webauthn_signer_key_data(&metadata).unwrap(),
+                [key.clone(), id].concat()
+            );
+        }
+    }
+
+    #[test]
+    fn webauthn_key_data_faults_and_precedence() {
+        use WebauthnKeyDataError as E;
+        let key = URL_SAFE_NO_PAD.encode([4; 65]);
+        let id = URL_SAFE_NO_PAD.encode([7; 16]);
+        let cases = [
+            ("".to_owned(), "!".to_owned(), E::PublicKeyMissing),
+            (format!("{key}="), id.clone(), E::PublicKeyNotBase64Url),
+            ("!".to_owned(), "".to_owned(), E::PublicKeyNotBase64Url),
+            (
+                URL_SAFE_NO_PAD.encode([2; 64]),
+                "".to_owned(),
+                E::PublicKeyLength { got: 64 },
+            ),
+            (
+                URL_SAFE_NO_PAD.encode([4; 66]),
+                id.clone(),
+                E::PublicKeyLength { got: 66 },
+            ),
+            (
+                URL_SAFE_NO_PAD.encode([2; 65]),
+                "!".to_owned(),
+                E::PublicKeyNotUncompressed,
+            ),
+            (key.clone(), "!".to_owned(), E::CredentialIdNotBase64Url),
+            (key.clone(), "".to_owned(), E::CredentialIdEmpty),
+            (
+                key,
+                URL_SAFE_NO_PAD.encode([7; 192]),
+                E::KeyDataTooLong { got: 257 },
+            ),
+        ];
+        for (public_key_sec1_b64, credential_id_b64url, expected) in cases {
+            let mut metadata = make_metadata("shape");
+            metadata.public_key_sec1_b64 = public_key_sec1_b64;
+            metadata.credential_id_b64url = credential_id_b64url;
+            assert_eq!(
+                webauthn_signer_key_data(&metadata),
+                Err(expected),
+                "{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn webauthn_key_data_error_texts() {
+        use WebauthnKeyDataError as E;
+        for (error, text) in [
+            (
+                E::PublicKeyMissing,
+                "credential is missing public_key_sec1_b64 (delete and re-register)",
+            ),
+            (
+                E::PublicKeyNotBase64Url,
+                "public_key_sec1_b64 is not valid base64url",
+            ),
+            (
+                E::PublicKeyLength { got: 64 },
+                "public_key_sec1_b64 decodes to 64 bytes, expected 65",
+            ),
+            (
+                E::PublicKeyNotUncompressed,
+                "public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)",
+            ),
+            (
+                E::CredentialIdNotBase64Url,
+                "credential_id_b64url is not valid base64url",
+            ),
+            (
+                E::CredentialIdEmpty,
+                "credential_id_b64url is empty (corrupted credential store entry; delete and re-register)",
+            ),
+            (
+                E::KeyDataTooLong { got: 257 },
+                "resolved pubkey_data is 257 bytes, max is 256 (OZ MAX_EXTERNAL_KEY_SIZE)",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
     }
 
     /// A `CredentialMetadata` fixture for testing (includes the new `public_key_sec1_b64`).
