@@ -81,13 +81,19 @@ CI runs the offline gates on every pull request; a docs-only pull request into
 `next` runs the reduced set that
 [docs/maintainers/building.md](docs/maintainers/building.md) describes.
 Opening, pushing to, or reopening a pull request evaluates coverage.
-Coverage measures every pull request into `main` and code pull request into
-`next`.
-The required `coverage` job runs on every triggered event.
-It passes docs-only changes into `next` without measuring unless the pull request
-carries the `coverage` label.
-The `coverage` label requires measurement on the next push or reopen.
+The required `coverage` check stays on both branches and runs on every triggered event.
+An unlabeled pull request into `next` defers measurement to the push after merge.
+Deferral requires successful classification and both measurement jobs skipped.
+The `coverage` label requires both measurements and floors, including for docs-only pull requests.
+Adding or removing a label takes effect on the next push or reopen.
 Editing or labeling a pull request starts no Coverage run.
+Pull requests into `main` always require both floors.
+Pushes to `main`, schedules, and `workflow_dispatch` measure as well.
+Pushes to `next` measure unless classification proves the change is docs-only.
+A known red coverage floor on a push to `next` stops further merges into `next`.
+The corrective fix may merge to restore the floors.
+Ordinary integration resumes when that fix's push coverage is green.
+Merges need not wait for every pending coverage push; the stop applies when a failure is known.
 Self-tests run when their inputs change, and always on
 `main`; live acceptance uses its separate workflow. The exact commands, gate-tool installation, and test tiers are in
 [docs/maintainers/building.md](docs/maintainers/building.md).
@@ -96,6 +102,21 @@ See [Disk use](docs/maintainers/building.md#disk-use) for the disk space a prefl
 retains and for cleanup guidance.
 
 ## Review process
+
+An approved pull request whose current head passed every required check is not
+updated only because `next` moved.
+Before merging, a maintainer checks its merge with the latest locally available `next`.
+The maintainer runs local preflight on that candidate and the applicable changed-crate
+checks in both feature states, then records the result.
+A clean text merge alone does not prove compatibility.
+
+A full CI round on the updated head is required for merge conflicts, changes
+to the same dependency on both sides, or changes to the same source file under
+`crates/` on both sides.
+Full rounds retain every applicable named check and the coverage policy above.
+The `coverage` label remains the opt-in for measurement before merge.
+The second review for signing paths, key handling, or serialized state still applies.
+This policy requires no repository setting changes.
 
 Your first contribution, whether an issue or a pull request, gets an automatic welcome comment that names the next step.
 
@@ -265,9 +286,13 @@ That covers the behavior of a CLI command, an MCP tool, or a library API.
 It also covers configuration and the user documentation: `README.md`,
 `SECURITY.md`, `docs/` outside `docs/maintainers/`, and
 `skills/stellar-agent-wallet/`.
-A change under `skills/stellar-agent-wallet/` also rebuilds the skill archive
-`skills/stellar-agent-wallet.zip` with `bash .github/scripts/package-skill.sh`.
-`bash .github/scripts/package-skill.sh --check` confirms the rebuilt archive.
+A pull request into `next` validates skill source with
+`bash .github/scripts/package-skill.sh --check-source` and does not rebuild
+`skills/stellar-agent-wallet.zip`.
+The release pull request into `main` rebuilds it with
+`bash .github/scripts/package-skill.sh`.
+It verifies the archive with `bash .github/scripts/package-skill.sh --check`
+and runs `bash .github/scripts/preflight.sh --full`.
 The script refuses source files containing CR bytes.
 `.gitattributes` makes a checkout of the skill folder use LF line endings on
 every platform.

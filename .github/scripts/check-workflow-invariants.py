@@ -82,7 +82,9 @@ The check fails when any of these holds:
   that holds no shell operator. The step of that line sets ``if`` or
   ``continue-on-error``, or the job sets ``continue-on-error``. A
   ``publish.yml`` job passes the script the dispatch commit (``GITHUB_SHA``).
-- ``coverage-trigger``: ``coverage.yml`` has no ``pull_request`` trigger, a
+- ``coverage-trigger``: ``coverage.yml`` differs from the complete ``COVERAGE_TRIGGERS``
+  mapping, including both branch lists, schedule and dispatch, or has an extra trigger.
+  It has no ``pull_request`` trigger, a
   ``paths`` or ``paths-ignore`` filter, no ``types`` list, or a list missing
   an event in ``COVERAGE_EVENTS``, or includes an extra or duplicate event.
   The rule reports every missing event and rejects extra or duplicate types.
@@ -91,7 +93,7 @@ The check fails when any of these holds:
   ``COVERAGE_CONDITION``, or the gate's ``if`` is not a string equal to
   ``COVERAGE_GATE_CONDITION``, after the check strips the surrounding
   whitespace and one enclosing ``${{ }}``. The gate runs on always() only. Its first step must be ``decision`` and pass
-  ``MEASURE`` the label and push docs-only clauses of the measuring jobs,
+  ``MEASURE`` the next pull-request exclusion, label override, and push docs-only clauses,
   as the exact ``COVERAGE_MEASURE`` text, including ``${{ }}``.
   Every gate checkout, download and floor
   step must use the measured output guard, optionally enclosed in ``${{ }}``.
@@ -445,16 +447,26 @@ REUSABLE_NEEDS_ALLOWED = {
 }
 ANCESTRY_JOBS = {("release.yml", "preflight"), ("publish.yml", "verify"), ("publish.yml", "publish")}
 # Opening, pushing to, or reopening a pull request evaluates coverage.
+# Unlabeled next pull requests defer measurement to the push after merge.
+# The coverage label requires both measurements on the next push or reopen.
 # Editing or labeling a pull request starts no Coverage run.
 COVERAGE_WORKFLOW = "coverage.yml"
 COVERAGE_EVENTS = ("opened", "synchronize", "reopened")
-COVERAGE_LABEL = "github.event_name != 'pull_request' || github.base_ref == 'main' || !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') || contains(github.event.pull_request.labels.*.name, 'coverage')"
+COVERAGE_TRIGGERS = {
+    "pull_request": {"branches": ["main", "next"], "types": list(COVERAGE_EVENTS)},
+    "push": {"branches": ["next", "main"]},
+    "schedule": [{"cron": "41 4 * * 1"}],
+    "workflow_dispatch": None,
+}
+COVERAGE_LABEL = "!(github.event_name == 'pull_request' && github.base_ref == 'next') || contains(github.event.pull_request.labels.*.name, 'coverage')"
 COVERAGE_DOCS_SKIP = ("github.event_name == 'push' && needs.changes.result == 'success' && "
                       "needs.changes.outputs.docs_only == 'true'")
 COVERAGE_CONDITION = f"!cancelled() && ({COVERAGE_LABEL}) && !({COVERAGE_DOCS_SKIP})"
-# The gate reports on every triggered event, including docs-only changes.
+# The gate reports even when unlabeled next pull requests defer measurement
+# or proven docs-only pushes to next skip measurement.
 COVERAGE_GATE_CONDITION = "always()"
 COVERAGE_MEASURE = "${{ (" + COVERAGE_LABEL + ") && !(" + COVERAGE_DOCS_SKIP + ") }}"
+COVERAGE_SKIP_MESSAGE = "${{ github.event_name == 'pull_request' && github.base_ref == 'next' && !contains(github.event.pull_request.labels.*.name, 'coverage') && 'Coverage for a pull request into next is measured after the merge by the push run on next.' || 'The change is docs-only; nothing was measured.' }}"
 COVERAGE_MEASURED = "steps.decision.outputs.measured == 'true'"
 COVERAGE_NAMES = {"changes": "changes", "coverage-off": "coverage (feature-off)",
                   "coverage-on": "coverage (feature-on)", "coverage": "coverage"}
@@ -481,14 +493,16 @@ COVERAGE_EXPORTS = {"coverage-off": (f"cov-feature-off-{COVERAGE_ATTEMPT}", "cov
 COVERAGE_SELECTION_INPUTS = ("pattern", "merge-multiple")
 # The gate's first step reads both part results; the keys are quoted strings.
 COVERAGE_RESULT_ENV = {"OFF": "${{ needs.coverage-off.result }}", "ON": "${{ needs.coverage-on.result }}",
-                       "CHANGES": "${{ needs.changes.result }}", "MEASURE": COVERAGE_MEASURE}
+                       "CHANGES": "${{ needs.changes.result }}", "MEASURE": COVERAGE_MEASURE,
+                       "SKIP_MESSAGE": COVERAGE_SKIP_MESSAGE}
 COVERAGE_RESULT_CHECKS = ('test "$OFF" = success', 'test "$ON" = success')
 # Pin the complete decision script literally, including its final newline.
 COVERAGE_DECISION_RUN = '''test "$CHANGES" = success
 if [ "$MEASURE" = false ]; then
   test "$OFF" = skipped
   test "$ON" = skipped
-  echo "The change is docs-only; nothing was measured."
+  echo "$SKIP_MESSAGE"
+  echo "$SKIP_MESSAGE" >> "$GITHUB_STEP_SUMMARY"
   echo "measured=false" >> "$GITHUB_OUTPUT"
   exit 0
 fi
@@ -1379,6 +1393,8 @@ class Checker:
         # `on: pull_request` and `on: [pull_request, ...]`, and a null
         # `pull_request:` entry, name the event with an empty configuration.
         triggers = doc.get("on", doc.get(True))
+        if triggers != COVERAGE_TRIGGERS:
+            self.report(workflow, "coverage-trigger", "on block must match the complete coverage trigger mapping")
         if isinstance(triggers, dict) and "pull_request" in triggers:
             trigger = triggers["pull_request"]
         elif triggers == "pull_request" or (isinstance(triggers, list) and "pull_request" in triggers):

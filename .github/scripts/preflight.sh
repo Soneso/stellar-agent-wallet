@@ -170,6 +170,7 @@ shellcheck-preflight	shellcheck -s bash .github/scripts/preflight.sh .github/scr
 shellcheck-changed	shellcheck -s bash	shellcheck	-	-	-
 deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh	shellcheck	ci.yml	deploy-scripts	Shellcheck the deployment scripts
 deploy-harness	bash scripts/deploy/test-deploy.sh	perl	ci.yml	deploy-scripts	Run the deployment harness
+skill-source	bash .github/scripts/package-skill.sh --check-source	-	-	-	-
 package-skill	.github/scripts/package-skill.sh --check	zip,unzip,zipinfo,shasum	ci.yml	release-contracts	Check the skill archive
 vendored-tree-check	bash .github/scripts/rebuild-vendored-wasm.sh --check-tree --repo-root .	shasum	vendored-wasm.yml	check	Tree check
 publish-check	.github/scripts/publish-crates.sh --check	cargo	ci.yml	release-contracts	Check the publish tiers
@@ -375,7 +376,7 @@ select_self_tests() {
       select_gate self-test:test-check-docs-reads.py ;;
     .github/scripts/check-workflow-invariants.py) select_gate self-test:test-check-workflow-invariants.py ;;
     .github/scripts/compare-crate-sums.py) select_gate self-test:test-compare-crate-sums.py ;;
-    .github/scripts/preflight.sh) select_gate self-test:test-preflight.sh ;;
+    .github/scripts/preflight.sh | .github/scripts/package-skill.sh) select_gate self-test:test-preflight.sh ;;
     .github/scripts/publish-crates.sh)
       select_gate self-test:test-publish-crates-check.sh
       select_gate self-test:test-publish-crates-verify.sh
@@ -482,7 +483,7 @@ select_for_path() {
       ;;
   esac
   case "$path" in
-    skills/* | .claude-plugin/*) select_gate package-skill ;;
+    skills/* | .claude-plugin/*) select_gate skill-source ;;
   esac
   case "$path" in
     "crates/$VENDORED_CRATE/"* | contracts/* | .github/scripts/rebuild-vendored-wasm.sh)

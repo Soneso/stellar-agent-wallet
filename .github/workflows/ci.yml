@@ -9,7 +9,8 @@ name: CI
 # A manual dispatch runs the full suite on the ref it names; the release
 # preflight accepts one on main or on the tag in place of a missing or failed
 # push run.
-# Skill changes run the archive checks on main.
+# Skill changes into next validate source locally with package-skill.sh --check-source.
+# Release pull requests into main rebuild and check the archive and run preflight.sh --full.
 # Self-tests run when their inputs change on next, and always on main, a
 # dispatch, or an uncertain diff.
 # The suite covers format, lint, rustdoc, offline tests, dependencies, and licenses.
@@ -602,7 +603,7 @@ jobs:
         run: .github/scripts/test-publish-crates-check.sh
       - name: Check the publish tiers
         run: .github/scripts/publish-crates.sh --check
-      # Many open pull requests conflict in the binary archive on the integration branch; the pull request into main runs the check.
+      # Pull requests into next leave the archive for the release pull request into main to rebuild and verify.
       # A dispatch has no base ref, so a dispatch on main or on a tag runs the check as a push to main does.
       - name: Check the skill archive
         if: github.base_ref != 'next' && github.ref != 'refs/heads/next'

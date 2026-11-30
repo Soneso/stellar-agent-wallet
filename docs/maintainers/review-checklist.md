@@ -36,13 +36,16 @@ the review approves with no blocking findings.
 ### 3. Tests and coverage
 
 - Opening, pushing to, or reopening a pull request evaluates coverage.
-  Coverage measures code pull requests and every pull request into `main`.
-  The `coverage` check on the head is green.
-  The required job runs on every triggered event.
-  It passes docs-only changes into `next` without measuring unless the pull
-  request carries the `coverage` label.
-  The `coverage` label requires measurement on the next push or reopen.
+  The required `coverage` check stays on both branches and runs on every triggered event.
+  An unlabeled pull request into `next` defers measurement to the push after merge.
+  Deferral requires successful classification and both measurement jobs skipped.
+  The `coverage` label requires both measurements and floors, including for docs-only pull requests.
+  Adding or removing a label takes effect on the next push or reopen.
   Editing or labeling a pull request starts no Coverage run.
+  Pull requests into `main` always require both floors.
+  Pushes to `main`, schedules, and `workflow_dispatch` measure as well.
+  Pushes to `next` measure unless classification proves the change is docs-only.
+  The `coverage` check on the head is green.
 - Line coverage clears the per-crate floors enforced by
   `.github/scripts/check-coverage.py` (a regression ratchet set a few points
   below current offline coverage); 90% per crate is the aspirational target,

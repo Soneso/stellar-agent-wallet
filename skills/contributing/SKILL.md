@@ -37,13 +37,17 @@ in these steps from the checkout root.
    into `next` runs the reduced set that
    [docs/maintainers/building.md](../../docs/maintainers/building.md) describes.
    Opening, pushing to, or reopening a pull request evaluates coverage.
-   Coverage measures every pull request into `main` and code pull request into
-   `next`.
-   The required `coverage` job runs on every triggered event.
-   It passes docs-only changes into `next` without measuring unless the pull
-   request carries the `coverage` label.
-   The `coverage` label requires measurement on the next push or reopen.
+   The required `coverage` check stays on both branches and runs on every triggered event.
+   An unlabeled pull request into `next` defers measurement to the push after merge.
+   Deferral requires successful classification and both measurement jobs skipped.
+   The `coverage` label requires both measurements and floors, including for docs-only pull requests.
+   Adding or removing a label takes effect on the next push or reopen.
    Editing or labeling a pull request starts no Coverage run.
+   Pull requests into `main` always require both floors.
+   Pushes to `main`, schedules, and `workflow_dispatch` measure as well.
+   Pushes to `next` measure unless classification proves the change is docs-only.
+   Pull requests into `next` use `bash .github/scripts/package-skill.sh --check-source` for skill source.
+   The release pull request into `main` rebuilds the archive, verifies it with `--check`, and runs `preflight.sh --full`.
    Self-tests run when their inputs change, and always on `main`.
    Live acceptance uses its separate workflow.
    Follow [docs/maintainers/building.md](../../docs/maintainers/building.md#preflight)
