@@ -580,7 +580,8 @@ Other omissions include the
 measurement and cancellation checks of the `coverage` job, and the Python 3.11
 repeat of the Python self-tests, or the CI self-test selector step. Nor does it carry the
 rebuild of the `vendored-wasm` workflow: its two stellar-cli build jobs, its
-`rebuild` and `vendored-wasm` jobs, and the rebuild decision of its `check` job.
+`macos-portability`, `rebuild`, and `vendored-wasm` jobs, and the rebuild
+decision of its `check` job.
 
 Each registry entry names the workflow, job, and step of the CI step it
 mirrors, and the self-test checks those names against the workflows. Every
@@ -1312,6 +1313,11 @@ publication verifies that Release run's evidence for the tag and commit.
   reads those artifacts from the same run and uses no cache. It rebuilds every
   manifest file from its pinned source with its pinned toolchain and fails
   unless the rebuilt bytes equal the vendored file.
+  When a rebuild is needed, `macos-portability` runs after `check`, in parallel
+  with the stellar-cli jobs and `rebuild`. The rebuild waits for both CLI jobs.
+  Portability has a 60-minute timeout on `macos-26` and uses no cache.
+  It runs the rebuild script's self-test with `/bin/bash` for Bash 3.2 and BSD tools, using the
+  default shell and no workflow, job, or step environment overrides.
 - The unit tests in `src/vendored_wasm_tests.rs` and the integration target
   `tests/vendored_wasm_release_cfg.rs` bind the table, embedded constants,
   digest constants, and three allowlists to vendored files. The integration
@@ -1326,10 +1332,13 @@ publication verifies that Release run's evidence for the tag and commit.
   file. An exception is a vendored file that no pinned source rebuilds; the
   tree check holds its bytes at one frozen digest.
 
-The `vendored-wasm` job reads every job result. On a tag run it passes only
-after a rebuild. Apple signing and notarization, hashing,
-cosign signing, provenance, and publication wait for the rebuild of the tagged
-commit. Crate publication checks that run's latest successful attempt,
+The `vendored-wasm` job passes every job result to one gate command.
+Rebuild, macOS portability, and both CLI jobs must succeed when a rebuild is
+needed and must be skipped otherwise. Every gate message names the portability
+result. On a tag run the gate requires a rebuild.
+Apple signing and notarization, hashing, cosign signing, provenance, and
+publication wait for the rebuild and portability checks of the tagged commit.
+Crate publication checks that run's latest successful attempt,
 published signatures, provenance bound to the run, tag and commit, and the
 tagged tree offline. Its `release-evidence` job compiles nothing and runs
 even with `verify_only=true`.
@@ -1448,7 +1457,7 @@ global or system configuration and a placeholder identity, and sets
 `CARGO_HOME` to an empty scratch directory, so the host's settings never reach
 its cases.
 
-The self-test's `--mutations` mode runs 26 controls. Each control compares the original
+The self-test's `--mutations` mode runs 28 controls. Each control compares the original
 checker with a one-string mutant using scratch fixtures. Some controls reuse
 a fixture; full rebuild controls use separate scratch repositories.
 The replacement must match exactly once. Each control checks exit codes and
@@ -1476,6 +1485,8 @@ in its own step.
 | `refused_cargo_profile` | `\|CARGO_PROFILE_[^=]*` | Profile overrides are no longer refused |
 | `vendored_digest` | End-of-run comparison of vendored digests | The vendored-file failure disappears |
 | `gate_cli25_success` | The Stellar CLI 25 success predicate in `--gate` | A failed job no longer fails the gate |
+| `gate_portability_success` | Portability must succeed when a rebuild is needed | Canceled portability passes the gate |
+| `gate_portability_skipped` | Portability must be skipped when no rebuild is needed | Successful portability passes the gate |
 | `gate_unknown_ref_type` | Unknown ref-type rejection | An unknown ref type passes the gate |
 | `gate_tag_rebuild` | A tag must rebuild | A skipped rebuild passes the gate |
 | `rebuild_needed_event` | Only pull requests and pushes compare commits | Another event reports `false` |

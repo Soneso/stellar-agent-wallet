@@ -502,8 +502,9 @@ gate() {
 }
 gate_fails() {
   gate "$@"
-  expect_rc 1 "gate '$1' '$2' '$3' '$4' '$5' '$6'"
-  expect_out "gate FAIL" "gate '$1' '$2' '$3' '$4' '$5' '$6'"
+  expect_rc 1 "gate '$1' '$2' '$3' '$4' '$5' '$6' '$7'"
+  expect_out "gate FAIL" "gate '$1' '$2' '$3' '$4' '$5' '$6' '$7'"
+  expect_out "; macos-portability=$6" "gate failure names portability"
 }
 set_ed25519_hash() {
   HASH="$1" awk '
@@ -1215,7 +1216,7 @@ RS
 # Selectable mutation controls
 # ---------------------------------------------------------------------------
 
-MUTATION_NAMES='row_output_deletion rustup_auto_install refused_rustflags refused_cargo_encoded_rustflags refused_cargo_build_rustflags refused_target_rustflags refused_cargo_target_rustflags refused_rustc refused_rustc_wrapper refused_rustc_workspace_wrapper refused_cargo_build_rustc refused_cargo_profile vendored_digest gate_cli25_success gate_unknown_ref_type gate_tag_rebuild rebuild_needed_event rebuild_needed_no_renames non_literal_includes initializer_direct_value known_macro_name known_macro_file known_macro_body known_macro_owner_scope inner_cfg literal_audit_status'
+MUTATION_NAMES='row_output_deletion rustup_auto_install refused_rustflags refused_cargo_encoded_rustflags refused_cargo_build_rustflags refused_target_rustflags refused_cargo_target_rustflags refused_rustc refused_rustc_wrapper refused_rustc_workspace_wrapper refused_cargo_build_rustc refused_cargo_profile vendored_digest gate_cli25_success gate_portability_success gate_portability_skipped gate_unknown_ref_type gate_tag_rebuild rebuild_needed_event rebuild_needed_no_renames non_literal_includes initializer_direct_value known_macro_name known_macro_file known_macro_body known_macro_owner_scope inner_cfg literal_audit_status'
 MUTATION_TOTAL=0
 for _mut_name in $MUTATION_NAMES; do MUTATION_TOTAL=$((MUTATION_TOTAL + 1)); done
 MUTATION_PASSED=0
@@ -1422,25 +1423,47 @@ control_vendored_digest() {
 control_gate_cli25_success() {
   # shellcheck disable=SC2016 # The literal $cli25 belongs to the checker copy.
   MUTANT=$(mutant_copy gate_cli25_success '[ "$cli25" = success ] && ' '')
-  gate success true failure success success branch
+  gate success true failure success success success branch
   expect_rc 1 "control gate_cli25_success original"
   expect_out 'gate FAIL' "control gate_cli25_success original"
-  gate_mutant success true failure success success branch
+  gate_mutant success true failure success success success branch
   expect_rc 0 "control gate_cli25_success mutant"
   expect_out 'gate PASS: the vendored Wasm files were rebuilt and matched' "control gate_cli25_success mutant"
+}
+
+control_gate_portability_success() {
+  # shellcheck disable=SC2016 # The literal $portability belongs to the checker copy.
+  MUTANT=$(mutant_copy gate_portability_success ' && [ "$portability" = success ]' '')
+  gate success true success success success cancelled branch
+  expect_rc 1 "control gate_portability_success original"
+  expect_out 'gate FAIL' "control gate_portability_success original"
+  gate_mutant success true success success success cancelled branch
+  expect_rc 0 "control gate_portability_success mutant"
+  expect_out 'gate PASS' "control gate_portability_success mutant"
+}
+
+control_gate_portability_skipped() {
+  # shellcheck disable=SC2016 # The literal $portability belongs to the checker copy.
+  MUTANT=$(mutant_copy gate_portability_skipped ' && [ "$portability" = skipped ]' '')
+  gate success false skipped skipped skipped success branch
+  expect_rc 1 "control gate_portability_skipped original"
+  expect_out 'gate FAIL' "control gate_portability_skipped original"
+  gate_mutant success false skipped skipped skipped success branch
+  expect_rc 0 "control gate_portability_skipped mutant"
+  expect_out 'gate PASS' "control gate_portability_skipped mutant"
 }
 
 control_gate_unknown_ref_type() {
   # shellcheck disable=SC2016 # The literal $NAME and $ref_type belong to the checker copy.
   MUTANT=$(mutant_copy gate_unknown_ref_type '    *)
-      echo "$NAME: gate FAIL: the ref type is '"'"'$ref_type'"'"', not branch, tag, or empty"
+      echo "$NAME: gate FAIL: the ref type is '"'"'$ref_type'"'"', not branch, tag, or empty; macos-portability=$portability"
       return 1
       ;;
 ' '')
-  gate success true success success success pull_request
+  gate success true success success success success pull_request
   expect_rc 1 "control gate_unknown_ref_type original"
   expect_out "the ref type is 'pull_request', not branch, tag, or empty" "control gate_unknown_ref_type original"
-  gate_mutant success true success success success pull_request
+  gate_mutant success true success success success success pull_request
   expect_rc 0 "control gate_unknown_ref_type mutant"
   expect_out 'gate PASS: the vendored Wasm files were rebuilt and matched' "control gate_unknown_ref_type mutant"
 }
@@ -1448,14 +1471,14 @@ control_gate_unknown_ref_type() {
 control_gate_tag_rebuild() {
   # shellcheck disable=SC2016 # The literal $ref_type belongs to the checker copy.
   MUTANT=$(mutant_copy gate_tag_rebuild '      if [ "$ref_type" = tag ]; then
-        echo "$NAME: gate FAIL: a $ref_type run must rebuild the vendored Wasm files"
+        echo "$NAME: gate FAIL: a $ref_type run must rebuild the vendored Wasm files; macos-portability=$portability"
         return 1
       fi
 ' '')
-  gate success false skipped skipped skipped tag
+  gate success false skipped skipped skipped skipped tag
   expect_rc 1 "control gate_tag_rebuild original"
   expect_out 'a tag run must rebuild the vendored Wasm files' "control gate_tag_rebuild original"
-  gate_mutant success false skipped skipped skipped tag
+  gate_mutant success false skipped skipped skipped skipped tag
   expect_rc 0 "control gate_tag_rebuild mutant"
   expect_out 'gate PASS: no rebuild was needed, and the tree check passed' "control gate_tag_rebuild mutant"
 }
@@ -2129,54 +2152,62 @@ merge_change pr-docs docs/README.md "$CRATE/vendor/x/f"
 pass "18 --rebuild-needed prints true for each rebuild prefix, a move out of contracts/, bad bases, a failing diff, and other events, and false otherwise, also on a merge commit against HEAD^1"
 
 # 19. --gate.
-gate success true success success success branch
+gate success true success success success success branch
 expect_rc 0 "gate rebuild true"
-expect_out "check=success rebuild=true stellar-cli-25=success stellar-cli-28=success rebuild-job=success ref-type=branch" "gate rebuild true"
-gate success false skipped skipped skipped branch
+expect_out "check=success rebuild=true stellar-cli-25=success stellar-cli-28=success rebuild-job=success macos-portability=success ref-type=branch" "gate rebuild true"
+gate success false skipped skipped skipped skipped branch
 expect_rc 0 "gate rebuild false"
-expect_out "check=success rebuild=false stellar-cli-25=skipped stellar-cli-28=skipped rebuild-job=skipped ref-type=branch" "gate rebuild false"
-gate success true success success success tag
+expect_out "check=success rebuild=false stellar-cli-25=skipped stellar-cli-28=skipped rebuild-job=skipped macos-portability=skipped ref-type=branch" "gate rebuild false"
+gate success true success success success success tag
 expect_rc 0 "gate tag rebuild true"
-expect_out "gate PASS: the vendored Wasm files were rebuilt and matched" "gate tag rebuild true"
-gate success false skipped skipped skipped ""
+expect_out "gate PASS: the vendored Wasm files were rebuilt and matched; macos-portability=success" "gate tag rebuild true"
+gate success false skipped skipped skipped skipped ""
 expect_rc 0 "gate empty ref type rebuild false"
-expect_out "gate PASS: no rebuild was needed, and the tree check passed" "gate empty ref type rebuild false"
+expect_out "gate PASS: no rebuild was needed, and the tree check passed; macos-portability=skipped" "gate empty ref type rebuild false"
 for ref_type in branch tag ""; do
   for value in failure cancelled; do
-    gate_fails "$value" true success success success "$ref_type"
-    gate_fails "$value" false skipped skipped skipped "$ref_type"
-    gate_fails success true "$value" success success "$ref_type"
-    gate_fails success true success "$value" success "$ref_type"
-    gate_fails success true success success "$value" "$ref_type"
-    gate_fails success false "$value" skipped skipped "$ref_type"
-    gate_fails success false skipped "$value" skipped "$ref_type"
-    gate_fails success false skipped skipped "$value" "$ref_type"
+    gate_fails "$value" true success success success success "$ref_type"
+    gate_fails "$value" false skipped skipped skipped skipped "$ref_type"
+    gate_fails success true "$value" success success success "$ref_type"
+    gate_fails success true success "$value" success success "$ref_type"
+    gate_fails success true success success "$value" success "$ref_type"
+    gate_fails success false "$value" skipped skipped skipped "$ref_type"
+    gate_fails success false skipped "$value" skipped skipped "$ref_type"
+    gate_fails success false skipped skipped "$value" skipped "$ref_type"
   done
-  gate_fails skipped true success success success "$ref_type"
-  gate_fails skipped false skipped skipped skipped "$ref_type"
-  gate_fails success true skipped success success "$ref_type"
-  gate_fails success true success skipped success "$ref_type"
-  gate_fails success true success success skipped "$ref_type"
-  gate_fails success false success skipped skipped "$ref_type"
-  gate_fails success false skipped success skipped "$ref_type"
-  gate_fails success false skipped skipped success "$ref_type"
-  gate_fails success "" skipped skipped skipped "$ref_type"
-  gate_fails success "" success success success "$ref_type"
+  for value in failure cancelled skipped "" unknown; do
+    gate_fails success true success success success "$value" "$ref_type"
+    expect_out "macos-portability=$value" "gate portability rebuild true"
+  done
+  for value in failure cancelled success "" unknown; do
+    gate_fails success false skipped skipped skipped "$value" "$ref_type"
+    expect_out "macos-portability=$value" "gate portability rebuild false"
+  done
+  gate_fails skipped true success success success success "$ref_type"
+  gate_fails skipped false skipped skipped skipped skipped "$ref_type"
+  gate_fails success true skipped success success success "$ref_type"
+  gate_fails success true success skipped success success "$ref_type"
+  gate_fails success true success success skipped success "$ref_type"
+  gate_fails success false success skipped skipped skipped "$ref_type"
+  gate_fails success false skipped success skipped skipped "$ref_type"
+  gate_fails success false skipped skipped success skipped "$ref_type"
+  gate_fails success "" skipped skipped skipped success "$ref_type"
+  gate_fails success "" success success success success "$ref_type"
 done
-gate_fails success false skipped skipped skipped tag
+gate_fails success false skipped skipped skipped skipped tag
 expect_out "gate FAIL: a tag run must rebuild the vendored Wasm files" "gate tag rebuild false"
-gate_fails success false skipped skipped skipped publication
+gate_fails success false skipped skipped skipped skipped publication
 expect_out "gate FAIL: the ref type is 'publication', not branch, tag, or empty" "gate publication rebuild false"
-gate_fails success true success success success publication
+gate_fails success true success success success success publication
 expect_out "gate FAIL: the ref type is 'publication', not branch, tag, or empty" "gate publication rebuild true"
-gate_fails success true success success success pull_request
+gate_fails success true success success success success pull_request
 expect_out "gate FAIL: the ref type is 'pull_request', not branch, tag, or empty" "gate unknown ref type"
-gate success true success success success
-expect_rc 2 "gate with five arguments"
-expect_out "usage:" "gate with five arguments"
-gate success true success success success tag extra
-expect_rc 2 "gate with seven arguments"
-expect_out "usage:" "gate with seven arguments"
+gate success true success success success success
+expect_rc 2 "gate with six arguments"
+expect_out "usage:" "gate with six arguments"
+gate success true success success success success tag extra
+expect_rc 2 "gate with eight arguments"
+expect_out "usage:" "gate with eight arguments"
 pass "19 --gate passes only the two passing combinations, and on a tag run only the rebuild; every failure, cancelled, or skipped input elsewhere, an empty rebuild, an unknown ref type, and a wrong argument count fail"
 
 # 20. --exec refuses before running the command, and runs a passing command in

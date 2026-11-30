@@ -238,20 +238,27 @@ runs the function.
   ``vendored-wasm`` workflow call without inputs or secrets, or ``sign-macos``,
   ``hashes``, or ``publish`` does not need it, or ``sign-macos`` sets ``if``
   or ``continue-on-error``. Apple signing and notarization, hashing, cosign
-  signing, provenance, and publication therefore wait for the rebuild. The
+  signing, provenance, and publication wait for rebuild and macOS portability success. The
   called workflow must declare ``workflow_call``.
   Its cache guards must lead with
   ``github.ref_type != 'tag'``. Each cache step
   restores, or saves exactly on ``WASM_SAVE_CONDITION``, so only push and
   schedule runs save. Its rebuild
-  must read both stellar-cli artifacts of its own run and use no cache. No
+  must read both stellar-cli artifacts of its own run and use no cache.
+  ``macos-portability`` needs only ``check``, runs on ``macos-26`` with a
+  60-minute timeout when a rebuild is needed, and uses no cache.
+  It runs after ``check``, in parallel with the stellar-cli jobs and ``rebuild``.
+  The rebuild waits for both CLI jobs. The rebuild script's unconditional
+  self-test uses ``/bin/bash`` for Bash 3.2 and BSD tools, with the default shell and no
+  workflow, job, or step environment overrides. No
   job or step of it sets ``continue-on-error``, and no step of ``check``,
-  ``rebuild``, or ``vendored-wasm`` suppresses a failure as for
+  ``macos-portability``, ``rebuild``, or ``vendored-wasm`` suppresses a failure as for
   ``release-check-unconditional``. ``rebuild`` runs exactly on
   ``needs.check.outputs.rebuild == 'true'`` and its full-mode step
   unconditionally. The ``vendored-wasm`` job runs on ``always()``, needs
   exactly ``WASM_GATE_NEEDS``, and has one unconditional gate step that runs
-  ``WASM_GATE_CALL`` with ``WASM_GATE_ENV``.
+  ``WASM_GATE_CALL`` with ``WASM_GATE_ENV``. The gate requires successful
+  rebuild and portability results when needed, and skipped results otherwise.
 - ``publish-release-evidence``: publish needs the compile-free evidence job.
   It needs verify, runs on ubuntu-24.04 even for verify_only, and has exactly
   contents: read and actions: read, with no environment or id-token.
@@ -383,16 +390,18 @@ WASM_SAVE_CONDITION = ("github.ref_type != 'tag' && "
 SETUP_ACTION = re.compile(r"actions/setup-[\w.-]+@", re.IGNORECASE)
 # The jobs of vendored-wasm.yml whose results the gate job reads, the gate
 # command, and the environment it reads them from. A tag run passes the gate
-# only after a rebuild, so the release's dependents wait for one.
+# only after a rebuild and macOS portability success, so release dependents
+# wait for both. The single gate checks every result before reporting PASS.
 WASM_GATE_NEEDS = ["check", "macos-portability", "rebuild", "stellar-cli-25", "stellar-cli-28"]
 WASM_GATE_CALL = ('bash .github/scripts/rebuild-vendored-wasm.sh --gate "$CHECK" "$REBUILD" "$CLI25" "$CLI28" '
-                  '"$REBUILD_JOB" "$REF_TYPE"')
+                  '"$REBUILD_JOB" "$PORTABILITY" "$REF_TYPE"')
 WASM_GATE_ENV = {
     "CHECK": "${{ needs.check.result }}",
     "REBUILD": "${{ needs.check.outputs.rebuild }}",
     "CLI25": "${{ needs.stellar-cli-25.result }}",
     "CLI28": "${{ needs.stellar-cli-28.result }}",
     "REBUILD_JOB": "${{ needs.rebuild.result }}",
+    "PORTABILITY": "${{ needs.macos-portability.result }}",
     "REF_TYPE": "${{ github.ref_type }}",
 }
 # Commands that bind published Release evidence to the verified tag commit.
@@ -2151,12 +2160,12 @@ class Checker:
             for index, step in enumerate(job.get("steps", [])):
                 if "continue-on-error" in step:
                     self.report(where, rule, f"{name} step {index + 1} continues on error")
-                if name in ("check", "rebuild", "vendored-wasm") and self.suppresses(step):
+                if name in ("check", "macos-portability", "rebuild", "vendored-wasm") and self.suppresses(step):
                     self.report(where, rule, f"{name} step {index + 1} suppresses failures")
                 if not CACHE_ACTION.match(step.get("uses") or ""):
                     continue
-                if name == "rebuild":
-                    self.report(where, rule, "rebuild uses a cache")
+                if name in ("rebuild", "macos-portability"):
+                    self.report(where, rule, f"{name} uses a cache")
                 condition = self.unwrap_expression(step.get("if", ""))
                 guard = "github.ref_type != 'tag'"
                 if condition != guard and not condition.startswith(guard + " && "):
@@ -2168,7 +2177,35 @@ class Checker:
                 elif not re.match(r"actions/cache/restore@", uses, re.IGNORECASE):
                     self.report(where, rule, f"{name} step {index + 1} uses {uses}, which saves outside a save step")
         self.check_wasm_rebuild(workflow, rule)
+        self.check_wasm_portability(workflow, rule)
         self.check_wasm_gate_job(workflow, rule)
+
+    def check_wasm_portability(self, workflow, rule):
+        job = self.job(workflow, "macos-portability") or {}
+        needs = job.get("needs", [])
+        needs = [needs] if isinstance(needs, str) else needs
+        if needs != ["check"]:
+            self.report(workflow, rule, "macos-portability must need exactly check")
+        if self.unwrap_expression(job.get("if", "")) != WASM_REBUILD_CONDITION:
+            self.report(workflow, rule, f"macos-portability must run exactly on {WASM_REBUILD_CONDITION}")
+        if job.get("runs-on") != "macos-26":
+            self.report(workflow, rule, "macos-portability must run on macos-26")
+        if job.get("timeout-minutes") != 60:
+            self.report(workflow, rule, "macos-portability must have a 60-minute timeout")
+        tests = [step for step in job.get("steps", [])
+                 if step.get("name") == "Self-test (bash 3.2, BSD tools)"]
+        if len(tests) != 1:
+            self.report(workflow, rule, "macos-portability must have exactly one self-test step")
+            return
+        step = tests[0]
+        if "if" in step:
+            self.report(workflow, rule, "macos-portability self-test must run unconditionally")
+        if self.run_text(step).strip() != "/bin/bash .github/scripts/test-rebuild-vendored-wasm.sh":
+            self.report(workflow, rule, "macos-portability self-test command differs")
+        if self.effective_shell(workflow, "macos-portability", step) is not None:
+            self.report(workflow, rule, "macos-portability self-test must use the default shell")
+        if any(owner.get("env") for owner in (self.docs[workflow], job, step)):
+            self.report(workflow, rule, "macos-portability self-test must have no environment overrides")
 
     def check_wasm_rebuild(self, workflow, rule):
         job = self.job(workflow, "rebuild") or {}

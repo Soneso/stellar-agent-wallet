@@ -9,11 +9,16 @@ name: vendored-wasm
 # The check job runs the tree check and the script's self-test on every event.
 # When a change can affect a rebuild, two macOS jobs provide the pinned
 # stellar-cli binaries, and the rebuild job rebuilds every manifest file and
-# compares it byte for byte. The vendored-wasm job reads every job result,
-# and on a tag run it passes only after a rebuild. These
+# compares it byte for byte. The macos-portability job runs the self-test
+# with Bash 3.2 and BSD tools on macOS, with a 60-minute timeout.
+# It runs after check, in parallel with the stellar-cli jobs and rebuild.
+# The rebuild job waits for both stellar-cli jobs.
+# The vendored-wasm job passes every job result to one gate. It requires
+# success from both jobs and the CLI jobs when a rebuild is needed, and
+# skipped from all four otherwise. A tag run requires a rebuild. These
 # runs build both stellar-cli binaries from source. The rebuild reads the
 # install roots from this run's artifacts. No job or step continues on an
-# error, and no step of the check, rebuild, or vendored-wasm job suppresses a
+# error, and no step of check, macos-portability, rebuild, or vendored-wasm suppresses a
 # failure. The release's Apple signing and notarization, hashing, cosign
 # signing, provenance, and publication jobs see every failed check of this
 # workflow. Crate publication verifies the successful Release run's evidence.
@@ -228,21 +233,19 @@ jobs:
           path: ${{ runner.temp }}/stellar-cli-28
           key: ${{ steps.key.outputs.key }}
 
-  # Bash-3.2 + BSD portability of the self-test, split out of `rebuild` so the
-  # reproducible rebuild is not blocked behind the full self-test; both run in
-  # parallel. Same check, separate job; nothing is dropped from the gate.
+  # The rebuild script's Bash 3.2 and BSD self-test runs on macOS after check,
+  # in parallel with the stellar-cli jobs and rebuild. Rebuild waits for both CLI jobs.
   macos-portability:
-    name: macos portability (bash 3.2, BSD)
+    name: macOS portability (Bash 3.2, BSD tools)
     needs: check
     if: needs.check.outputs.rebuild == 'true'
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # /bin/bash is Bash 3.2 here; a bash placed earlier on PATH never
-      # replaces it.
+      # /bin/bash selects the runner's Bash 3.2.
       - name: Self-test (bash 3.2, BSD tools)
         run: /bin/bash .github/scripts/test-rebuild-vendored-wasm.sh
 
@@ -313,18 +316,6 @@ jobs:
           CLI25: ${{ needs.stellar-cli-25.result }}
           CLI28: ${{ needs.stellar-cli-28.result }}
           REBUILD_JOB: ${{ needs.rebuild.result }}
-          REF_TYPE: ${{ github.ref_type }}
-        run: bash .github/scripts/rebuild-vendored-wasm.sh --gate "$CHECK" "$REBUILD" "$CLI25" "$CLI28" "$REBUILD_JOB" "$REF_TYPE"
-      # macos-portability is only run when a rebuild is needed; require it
-      # only in that case, mirroring how `rebuild` is handled. Kept after the
-      # single `--gate` step so gate-step ordering is unchanged.
-      - name: Require macOS portability
-        env:
-          REBUILD: ${{ needs.check.outputs.rebuild }}
           PORTABILITY: ${{ needs.macos-portability.result }}
-        run: |
-          set -euo pipefail
-          if [ "$REBUILD" = "true" ] && [ "$PORTABILITY" != "success" ]; then
-            echo "macos-portability reported '$PORTABILITY', not success" >&2
-            exit 1
-          fi
+          REF_TYPE: ${{ github.ref_type }}
+        run: bash .github/scripts/rebuild-vendored-wasm.sh --gate "$CHECK" "$REBUILD" "$CLI25" "$CLI28" "$REBUILD_JOB" "$PORTABILITY" "$REF_TYPE"

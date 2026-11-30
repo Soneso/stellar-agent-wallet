@@ -824,14 +824,14 @@ WASM_GATE_NEEDS = "    needs: [check, stellar-cli-25, stellar-cli-28, rebuild, m
 WASM_GATE_IF = WASM_GATE_NEEDS + "    if: always()\n"
 WASM_GATE_STEP = "      - name: Gate on every job result\n"
 WASM_GATE_RUN = ('        run: bash .github/scripts/rebuild-vendored-wasm.sh --gate "$CHECK" "$REBUILD" "$CLI25" "$CLI28" '
-                 '"$REBUILD_JOB" "$REF_TYPE"\n')
+                 '"$REBUILD_JOB" "$PORTABILITY" "$REF_TYPE"\n')
 WASM_DECIDE_RUN = '          echo "rebuild=$rebuild" >>"$GITHUB_OUTPUT"\n'
 
 PUBLISH_EVIDENCE = live_text(PUBLISH, re.compile(r"  release-evidence:\n.*?(?=  publish:)", re.DOTALL),
                               "publication Release evidence")
 PUBLISH_SOURCE_STEP = live_text(PUBLISH, re.compile(
     r"      - name: Require the verified source commit\n.*?\n\n", re.DOTALL), "verified source step")
-WASM_REF_TYPE = "          REBUILD_JOB: ${{ needs.rebuild.result }}\n          REF_TYPE: ${{ github.ref_type }}\n"
+WASM_REF_TYPE = "          PORTABILITY: ${{ needs.macos-portability.result }}\n          REF_TYPE: ${{ github.ref_type }}\n"
 WASM_CACHE_COMBINED = ("      - uses: actions/cache@" + PLACEHOLDER_REVISION + "\n" + TAG_GUARD
                        + "        with:\n          path: x\n          key: y\n")
 WASM_SAVE_STEP = "      - name: Save the install root\n"
@@ -851,14 +851,13 @@ CI_FEATURE_ON_TEST_CACHE = live_text(CI, re.compile(r"^  feature-on-test" + JOB_
 # Insertion points for a vars reference in release.yml, the workflow it
 # calls and the signing action it uses, and the vendored-wasm tree check
 # step a local reference follows.
-WASM_JOBS = "permissions:\n  contents: read\n\njobs:\n"
 WASM_TREE_CHECK = "        run: bash .github/scripts/rebuild-vendored-wasm.sh --check-tree --repo-root .\n"
 ACTION_P12 = "        P12_B64: ${{ inputs.developer-id-p12-base64 }}\n"
 VARS_READ = "${{ vars.SAMPLE }}"
 VARS_TEXT = "vars.SAMPLE ${{ format('{0}', 'vars.SAMPLE') }}"
 VARS_LOCATIONS = (
     ("release.yml", RELEASE, RELEASE_WORKFLOW_ENV, RELEASE_WORKFLOW_ENV + "  SAMPLE: {}\n"),
-    ("the called vendored-wasm workflow", WASM, WASM_JOBS, "env:\n  SAMPLE: {}\n\n" + WASM_JOBS),
+    ("the called vendored-wasm workflow", WASM, WASM_TREE_CHECK, "        env:\n          SAMPLE: {}\n" + WASM_TREE_CHECK),
     ("the signing action", ACTION, ACTION_P12, "        SAMPLE: {}\n" + ACTION_P12),
 )
 
@@ -4338,6 +4337,99 @@ MUTATIONS["nextest-profile"] = (
     [case[0] for case in CASES if case[0].startswith("nextest profile ")])
 MUTATIONS["nextest-profile-baseline"] = (
     "if profile is not None and profile != NEXTEST_PROFILE:", "if True:", ["test-layout baseline"])
+
+
+
+# The portability job keeps the Bash 3.2 self-test's execution contract.
+WASM_PORTABILITY = live_text(WASM, re.compile(r"  macos-portability:\n.*?(?=  rebuild:)", re.DOTALL),
+                             "macOS portability job")
+WASM_PORTABILITY_STEP = ("      - name: Self-test (bash 3.2, BSD tools)\n"
+                         "        run: /bin/bash .github/scripts/test-rebuild-vendored-wasm.sh\n")
+PORTABILITY_CASES = [
+    ("job removed", WASM_PORTABILITY, "", "must need exactly check", 5),
+    ("needs", "    needs: check\n", "    needs: []\n", "must need exactly check", 1),
+    ("extra need", "    needs: check\n", "    needs: [check, rebuild]\n", "must need exactly check", 1),
+    ("if false", "    if: needs.check.outputs.rebuild == 'true'\n", "    if: false\n", "must run exactly on", 1),
+    ("runner", "    runs-on: macos-26\n", "    runs-on: ubuntu-24.04\n", "must run on macos-26", 1),
+    ("timeout", "    timeout-minutes: 60\n", "    timeout-minutes: 20\n", "must have a 60-minute timeout", 1),
+    ("step removed", WASM_PORTABILITY_STEP, "", "must have exactly one self-test step", 1),
+    ("step duplicated", WASM_PORTABILITY_STEP, WASM_PORTABILITY_STEP * 2, "must have exactly one self-test step", 1),
+    ("command", "/bin/bash .github/scripts/test-rebuild-vendored-wasm.sh", "bash .github/scripts/test-rebuild-vendored-wasm.sh",
+     "self-test command differs", 1),
+    ("step if", WASM_PORTABILITY_STEP, WASM_PORTABILITY_STEP + "        if: false\n",
+     "self-test must run unconditionally", 1),
+    ("step shell", WASM_PORTABILITY_STEP, WASM_PORTABILITY_STEP + "        shell: sh\n",
+     "self-test must use the default shell", 1),
+    ("job shell", "    steps:\n", "    defaults:\n      run:\n        shell: sh\n    steps:\n",
+     "self-test must use the default shell", 1),
+    ("step env", WASM_PORTABILITY_STEP, WASM_PORTABILITY_STEP + "        env:\n          BASH_ENV: override\n",
+     "self-test must have no environment overrides", 1),
+    ("job env", "    steps:\n", "    env:\n      BASH_ENV: override\n    steps:\n",
+     "self-test must have no environment overrides", 1),
+    ("job continue", "    steps:\n", "    continue-on-error: true\n    steps:\n", "continues on error", 1),
+    ("step continue", WASM_PORTABILITY_STEP, WASM_PORTABILITY_STEP + "        continue-on-error: true\n",
+     "step 2 continues on error", 1),
+    ("cache", "    steps:\n", "    steps:\n"
+     "      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n"
+     "        if: github.ref_type != 'tag'\n", "uses a cache", 1),
+]
+for suffix, old, new, message, count in PORTABILITY_CASES:
+    changed = new if old == WASM_PORTABILITY else WASM_PORTABILITY.replace(old, new)
+    CASES.append(("Wasm portability " + suffix, "release-wasm-gate", "macos-portability " + message,
+                  [(WASM, WASM_PORTABILITY, changed, 1)], count))
+for suffix, command in (("or true", "false || true"), ("or colon", "false || :"),
+                        ("or exit", "false || exit 0"), ("errexit", "set +e"),
+                        ("errexit option", "set +o errexit")):
+    CASES.append(("Wasm portability " + suffix, "release-wasm-gate",
+                  "macos-portability step 3 suppresses failures",
+                  [(WASM, WASM_PORTABILITY, WASM_PORTABILITY + "      - run: |\n          " + command + "\n", 1)], 1))
+for setting, text, message in (
+        ("shell", "defaults:\n  run:\n    shell: sh\n", "self-test must use the default shell"),
+        ("env", "env:\n  BASH_ENV: override\n", "self-test must have no environment overrides")):
+    CASES.append(("Wasm portability workflow " + setting, "release-wasm-gate",
+                  "macos-portability " + message, [(WASM, "jobs:\n", text + "jobs:\n", 1)], 1))
+PASSING.append(("Wasm portability list needs and wrapped condition pass", [
+    (WASM, WASM_PORTABILITY, WASM_PORTABILITY.replace("needs: check", "needs: [check]").replace(
+        "if: needs.check.outputs.rebuild == 'true'", "if: ${{ needs.check.outputs.rebuild == 'true' }}"), 1)]))
+for suffix, message, labels in (
+        ("needs", "must need exactly check", ["needs", "extra need", "job removed"]),
+        ("runner", "must run on macos-26", ["runner"]),
+        ("timeout", "must have a 60-minute timeout", ["timeout"]),
+        ("count", "must have exactly one self-test step", ["step removed", "step duplicated"]),
+        ("step-if", "self-test must run unconditionally", ["step if"]),
+        ("command", "self-test command differs", ["command"]),
+        ("shell", "self-test must use the default shell", ["step shell", "job shell", "workflow shell"]),
+        ("env", "self-test must have no environment overrides", ["step env", "job env", "workflow env"])):
+    MUTATIONS["portability-" + suffix] = (
+        'self.report(workflow, rule, "macos-portability ' + message + '")', "pass",
+        ["Wasm portability " + label for label in labels])
+MUTATIONS["portability-if"] = (
+    'self.report(workflow, rule, f"macos-portability must run exactly on {WASM_REBUILD_CONDITION}")', "pass",
+    ["Wasm portability if false"])
+MUTATIONS["portability-suppression"] = (
+    'name in ("check", "macos-portability", "rebuild", "vendored-wasm")',
+    'name in ("check", "rebuild", "vendored-wasm")',
+    ["Wasm portability " + name for name in ("or true", "or colon", "or exit", "errexit", "errexit option")])
+MUTATIONS["portability-cache"] = (
+    'if name in ("rebuild", "macos-portability"):', 'if name == "rebuild":', ["Wasm portability cache"])
+MUTATIONS["portability-job-continue"] = (
+    'self.report(where, rule, f"{name} continues on error")', 'pass', ["Wasm portability job continue"])
+MUTATIONS["portability-step-continue"] = (
+    'self.report(where, rule, f"{name} step {index + 1} continues on error")', 'pass', ["Wasm portability step continue"])
+for suffix, old, new, message in (
+        ("argument", ' "$PORTABILITY"', "", "the gate step must run exactly"),
+        ("environment", "          PORTABILITY: ${{ needs.macos-portability.result }}",
+         "          PORTABILITY: success", "the gate step must read each job result")):
+    CASES.append(("Wasm gate portability " + suffix, "release-wasm-gate", message, [
+        (WASM, old, new, 1)], 1))
+
+
+MUTATIONS["portability-gate-argument"] = (
+    'elif self.run_text(gates[0]).strip(BLANKS + "\\n") != WASM_GATE_CALL:', 'elif False:',
+    ["Wasm gate portability argument"])
+MUTATIONS["portability-gate-environment"] = (
+    'if len(gates) == 1 and gates[0].get("env") != WASM_GATE_ENV:', 'if False:',
+    ["Wasm gate portability environment"])
 
 
 def run_unit(tmp, kind, label, selected):

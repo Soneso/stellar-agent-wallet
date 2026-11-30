@@ -241,16 +241,23 @@ The `release-wasm-gate` rule requires `sign-macos`, `hashes`, and `publish` to
 depend on the unconditional local vendored Wasm workflow call without inputs or
 secrets. It also forbids job-level `if` and `continue-on-error` on `sign-macos`.
 Apple signing and notarization, hashing, cosign signing, provenance, and
-publication therefore wait for the rebuild. The called
+publication therefore wait for rebuild and macOS portability success. The called
 workflow declares `workflow_call`; every cache step starts its condition with
 `github.ref_type != 'tag'`, so tag runs
 use no cache. Its rebuild runs exactly when the tree check asks
 for one, reads both stellar-cli artifacts of its own run, uses no cache, and
-rebuilds and compares unconditionally. No job or step of it continues on an
-error, and no step of the tree check, the rebuild, or the gate suppresses a
-failure. The gate job runs on `always()`, needs the four other jobs, and runs
-the gate command with each job result and the run's ref type. On a tag the
-gate passes only after a rebuild.
+rebuilds and compares unconditionally. When a rebuild is needed,
+`macos-portability` runs after `check`, in parallel with the stellar-cli jobs
+and `rebuild`. The rebuild waits for both CLI jobs.
+Portability runs on `macos-26` with a 60-minute timeout and uses no cache.
+It runs the rebuild script's self-test with `/bin/bash` for Bash 3.2 and BSD tools,
+using the default shell and no workflow, job, or step environment overrides.
+No job or step continues on an error. No step of the tree check, portability,
+rebuild, or gate suppresses a failure.
+The gate job runs on `always()`, needs the five other jobs, and passes
+each job result and the run's ref type to one gate command.
+Rebuild, portability, and both CLI jobs must succeed when a rebuild is needed
+and must be skipped otherwise. A tag requires a rebuild.
 
 The `publish-release-evidence` rule makes crate publication depend on
 `release-evidence`. This job holds only `contents: read` and `actions: read`.
@@ -370,7 +377,8 @@ gh workflow run publish.yml --ref main -f tag=v<version>
   `verify-provenance` must succeed. It verifies the published release's six
   cosign bundles and the SLSA signatures for all five archives.
   The Wasm jobs must include the tree check, both stellar-cli builds, rebuild,
-  and gate. Each checked job belongs to that run and an attempt no later than its latest.
+  macOS portability, and gate.
+  Each checked job belongs to that run and an attempt no later than its latest.
   The release must be published, with exactly the five manifest archives,
   `SHA256SUMS`, six bundles, and the named provenance file. Any other asset fails.
   The provenance must name that run, an attempt no later than its latest,
