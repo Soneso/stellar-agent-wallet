@@ -1,7 +1,7 @@
 # The consolidation donor manifest. check-consolidation.py checks it; see its docstring.
 schema = 1
 baseline = "0ddf274f0b36d964e19a1ba7e3898157115caa8e"
-landed = ["consolidation-gates", "consolidation-donors", "protection-requirements", "signed-policy-chain-binding", "audit-acquisition-core", "operation-provenance-storage", "feature-independent-policy-verification"]
+landed = ["consolidation-gates", "consolidation-donors", "protection-requirements", "signed-policy-chain-binding", "audit-acquisition-core", "operation-provenance-storage", "feature-independent-policy-verification", "smart-account-definition-validation"]
 
 # Changes in merge order.
 change = [
@@ -447,10 +447,10 @@ owner = "smart-account-definition-validation"
 deletes = "rule-proposal-install"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/smart_account/rules.rs:1-3590", "crates/stellar-agent-mcp/src/tools/rule_create.rs:1-1810"]
-symbols = []
+symbols = ["ContextRuleDefinition::new_checked", "check_rule_signer_count", "webauthn_signer_key_data"]
 scope = ["crates/stellar-agent-cli/src/commands/smart_account/rules.rs", "crates/stellar-agent-mcp/src/tools/rule_create.rs"]
-reason = "The explicit operator and proposal authority distinction is kept."
-pending_expansion = "Unresolved: the duplicate WebAuthn decode and definition construction, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+sequences = [["ContextRuleDefinition::new"], ["URL_SAFE_NO_PAD", "public_key_sec1_b64", "URL_SAFE_NO_PAD", "credential_id_b64url", "ContextRuleSignerInput::External"], ["URL_SAFE_NO_PAD", "public_key_sec1_b64", "URL_SAFE_NO_PAD", "credential_id_b64url", "OZ_MAX_EXTERNAL_KEY_SIZE"]]
+reason = "Rule definitions and WebAuthn rule keys use the shared rule and credential managers. The explicit operator and proposal authority distinction and separate weighted-signer decoding are kept."
 
 [[donor]]
 key = "rule-reads"
