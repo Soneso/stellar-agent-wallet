@@ -2832,19 +2832,18 @@ pub enum NetworkError {
     #[error("the mainnet write was refused before submission; nothing was sent")]
     MainnetAuthorizationRefused,
 
-    /// The process uses a headless keyring backend, and mainnet needs a
-    /// platform keyring.
+    /// The process uses a headless keyring backend, and a profile with mainnet
+    /// protections needs a platform keyring.
     ///
     /// A headless backend keeps every keyring entry, the audit tip anchor
     /// among them, in one file on the same host with no generation or
     /// freshness witness. Restoring an older copy of that file together with a
     /// truncated audit log makes the two agree again, so the anchor cannot
-    /// prove the log was not rolled back. Mainnet readiness and
-    /// `profile enable-mainnet` refuse such a process. Testnet use of the
-    /// headless backends is unaffected.
+    /// prove the log was not rolled back. Audit readiness for a profile with
+    /// mainnet protections and `profile enable-mainnet` refuse such a process.
     #[error(
-        "mainnet needs a platform keyring; this process uses the {backend} keyring backend \
-         (STELLAR_AGENT_KEYRING_BACKEND), which serves testnet only. Unset \
+        "a profile with mainnet protections needs a platform keyring; this process uses the \
+         {backend} keyring backend (STELLAR_AGENT_KEYRING_BACKEND). Unset \
          STELLAR_AGENT_KEYRING_BACKEND and run with the platform keyring"
     )]
     MainnetKeyringBackendUnsupported {

@@ -1,0 +1,1 @@
+- `stellar_agent_network::mainnet::audit_readiness::require_platform_keyring` replaces `refuse_headless_keyring_backend` and enforces the platform keyring for protected profiles. `audit_readiness` refuses profiles with standard protections, and `network.mainnet_keyring_backend_unsupported` names a profile with mainnet protections.

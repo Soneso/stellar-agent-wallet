@@ -45,6 +45,7 @@ pub mod account;
 pub mod audit_acquisition;
 pub mod builder;
 pub mod client;
+pub mod clock;
 pub mod context;
 pub mod counterparty;
 pub mod cross_check;

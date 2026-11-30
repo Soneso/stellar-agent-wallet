@@ -264,8 +264,10 @@ fn check_mainnet_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
     if !profile.chain_id.is_mainnet() {
         return Err((NOT_MAINNET.0, NOT_MAINNET.1.into()));
     }
-    stellar_agent_network::mainnet::audit_readiness::refuse_headless_keyring_backend()
-        .map_err(|e| (e.code(), e.to_string()))
+    stellar_agent_network::mainnet::audit_readiness::require_platform_keyring(
+        profile.protection_requirements(),
+    )
+    .map_err(|e| (e.code(), e.to_string()))
 }
 
 /// Runs the ceremony or its read-only inspection and renders a JSON envelope.

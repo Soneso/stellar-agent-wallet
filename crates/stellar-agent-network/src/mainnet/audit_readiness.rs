@@ -2,10 +2,11 @@
 //! with the profile's keyring-held tip anchor, was verified and drained, and
 //! that the anchor covers its tip.
 //!
-//! [`audit_readiness`] is the only producer. It refuses a process on a
-//! headless keyring backend through [`refuse_headless_keyring_backend`], then
-//! loads the profile's audit key and anchor store through
-//! [`crate::keyring::keyed_audit_access`],
+//! [`audit_readiness`] is the only producer. It reads the profile's
+//! [`ProtectionRequirements`], refuses a profile with standard protections,
+//! refuses a protected profile on a headless keyring backend through
+//! [`require_platform_keyring`], then loads the profile's audit key and
+//! anchor store through [`crate::keyring::keyed_audit_access`],
 //! acquires the writer from the process registry under the profile's own
 //! name, and checks its keyring-backed anchor store and path under the same
 //! lock as its verified facts. Provenance belongs to the writer itself.
@@ -65,8 +66,9 @@ use stellar_agent_core::audit_log::writer::VerifiedTipFacts;
 use stellar_agent_core::audit_log::{
     AuditWriterRegistry, BindingCheck, TipAnchorStore, audit_writer_refusal,
 };
-use stellar_agent_core::error::{NetworkError, ValidationError, WalletError};
+use stellar_agent_core::error::{InternalError, NetworkError, ValidationError, WalletError};
 use stellar_agent_core::mainnet::fact::{FACT_LABEL_AUDIT, FactDigest};
+use stellar_agent_core::profile::ProtectionRequirements;
 use stellar_agent_core::profile::schema::Profile;
 
 use super::refusal::{MainnetAuthorizationError, MainnetPrecondition};
@@ -321,21 +323,26 @@ fn refuse_unless_covered(profile_name: &str, facts: &VerifiedTipFacts) -> Result
     Ok(())
 }
 
-/// Refuses a process whose keyring backend is not the platform keyring.
+/// Requires the platform keyring for a profile with mainnet protections.
 ///
 /// The tip anchor proves an audit log was not rolled back only while the
 /// anchor cannot be rolled back with it. A headless backend keeps every entry
 /// in one file on the same host with no generation or freshness witness, so
 /// restoring an older copy of that file together with a truncated log makes
-/// the two agree. Mainnet readiness and `profile enable-mainnet` call this;
-/// testnet paths do not.
+/// the two agree. The readiness producer and `profile enable-mainnet` call
+/// this.
+///
+/// Returns `Ok(())` when `requirements` carries standard protections.
 ///
 /// # Errors
 ///
-/// [`NetworkError::MainnetKeyringBackendUnsupported`] naming the backend, for
-/// any backend other than [`KeyringBackend::Platform`] as
-/// [`active_keyring_backend`] reports it.
-pub fn refuse_headless_keyring_backend() -> Result<(), WalletError> {
+/// [`NetworkError::MainnetKeyringBackendUnsupported`] naming the backend, when
+/// `requirements` carries mainnet protections and [`active_keyring_backend`]
+/// reports any backend other than [`KeyringBackend::Platform`].
+pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<(), WalletError> {
+    if !requirements.is_protected() {
+        return Ok(());
+    }
     match active_keyring_backend() {
         KeyringBackend::Platform => Ok(()),
         backend => Err(WalletError::Network(
@@ -346,11 +353,13 @@ pub fn refuse_headless_keyring_backend() -> Result<(), WalletError> {
     }
 }
 
-/// Verifies `profile`'s keyed audit writer as `profile_name` and returns
-/// the proof.
+/// Verifies a protected `profile`'s keyed audit writer as `profile_name` and
+/// returns the proof.
 ///
-/// Refuses a headless keyring backend first, through
-/// [`refuse_headless_keyring_backend`], before any keyring entry is read.
+/// Reads [`Profile::protection_requirements`] first and refuses a profile with
+/// standard protections before reading the keyring backend, any keyring entry,
+/// or the audit log. Then refuses a headless keyring backend through
+/// [`require_platform_keyring`] before any keyring entry is read.
 /// Checks the audit binding and loads the key and the keyring-backed anchor
 /// store, then acquires the writer and facts through
 /// [`AuditWriterRegistry::keyed_tip_facts`] under one verification guard.
@@ -360,6 +369,8 @@ pub fn refuse_headless_keyring_backend() -> Result<(), WalletError> {
 ///
 /// # Errors
 ///
+/// - [`InternalError::InvariantViolated`] when `profile` carries standard
+///   protections.
 /// - [`NetworkError::MainnetKeyringBackendUnsupported`] on a headless keyring
 ///   backend.
 /// - The errors of [`crate::keyring::keyed_audit_access`].
@@ -375,7 +386,15 @@ pub fn audit_readiness(
     profile: &Profile,
     profile_name: &str,
 ) -> Result<AuditReadiness, WalletError> {
-    refuse_headless_keyring_backend()?;
+    let requirements = profile.protection_requirements();
+    if !requirements.is_protected() {
+        return Err(WalletError::Internal(InternalError::InvariantViolated {
+            detail: format!(
+                "audit readiness requested for profile `{profile_name}` with standard protections"
+            ),
+        }));
+    }
+    require_platform_keyring(requirements)?;
     let access = crate::keyring::keyed_audit_access(profile, profile_name, BindingCheck::Enforce)?;
     let expected = KeyringTipAnchorStore::new(
         &profile.audit_log_hash_chain_key_id,
@@ -432,17 +451,40 @@ mod tests {
 
     use super::*;
     use serial_test::serial;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use stellar_agent_core::audit_log::tip_anchor::{InMemoryTipAnchorStore, KeyedAuditAccess};
     use stellar_agent_core::audit_log::{
         AuditEntry, AuditOutbox, NewToolInvocation, PolicyDecision,
     };
+    use stellar_agent_core::profile::ProtectionSetting;
+    use stellar_agent_core::profile::schema::KeyringEntryRef;
     use stellar_agent_test_support::keyring_mock;
     use tempfile::TempDir;
+
+    type ProfileFixture = fn(&std::path::Path, &str) -> Profile;
 
     fn profile(dir: &std::path::Path, name: &str) -> Profile {
         let mut profile =
             Profile::builder_mainnet_named(name, "https://rpc.example.invalid", "s", "a", "n", "a")
                 .build();
+        profile.audit_log_path = dir.join("audit").join(format!("{name}.jsonl"));
+        let key = &profile.audit_log_hash_chain_key_id;
+        crate::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
+        profile
+    }
+
+    fn protected_testnet_profile(dir: &std::path::Path, name: &str) -> Profile {
+        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+        profile.audit_log_path = dir.join("audit").join(format!("{name}.jsonl"));
+        let key = &profile.audit_log_hash_chain_key_id;
+        crate::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
+        profile
+    }
+
+    fn standard_testnet_profile(dir: &std::path::Path, name: &str) -> Profile {
+        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
         profile.audit_log_path = dir.join("audit").join(format!("{name}.jsonl"));
         let key = &profile.audit_log_hash_chain_key_id;
         crate::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
@@ -524,6 +566,111 @@ mod tests {
         expected.extend(second.verified_at_ms().to_be_bytes());
         let independent: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&expected).into();
         assert_eq!(second.fact_digest(), independent);
+
+        let protected_name = "readiness-accept-protected-testnet";
+        let protected = protected_testnet_profile(dir.path(), protected_name);
+        assert!(protected.protection_requirements().is_protected());
+        let protected_proof = audit_readiness(&protected, protected_name).unwrap();
+        assert_eq!(protected_proof.profile(), protected_name);
+        assert_eq!(
+            protected_proof.anchored_count(),
+            1,
+            "a fresh protected testnet log holds only the boundary row"
+        );
+        assert_eq!(
+            protected_proof.log_path_digest(),
+            stellar_agent_core::audit_log::log_path_sha256(&protected.audit_log_path)
+        );
+        assert!(protected_proof.fresh_facts().is_ok());
+    }
+
+    /// A profile with standard protections has no audit readiness: the
+    /// producer refuses with `internal.invariant_violated` before reading any
+    /// keyring entry, recording a binding, or opening the log, on both the
+    /// platform keyring and a seeded headless store.
+    #[test]
+    #[serial]
+    fn a_standard_profile_has_no_readiness() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let dir = TempDir::new().unwrap();
+        let name = "readiness-standard";
+        let path = dir.path().join("audit").join(format!("{name}.jsonl"));
+        let key = KeyringEntryRef::default_audit_key(name);
+        let binding = KeyringEntryRef::default_audit_binding(name);
+        let anchor_store = KeyringTipAnchorStore::new(&key, &path);
+        let anchor = anchor_store.anchor_entry_ref();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let hook_for = |entry: &KeyringEntryRef| {
+            let counter = Arc::clone(&reads);
+            keyring_mock::ReadHook::new(
+                &entry.service,
+                &entry.account,
+                Arc::new(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+        };
+        keyring_mock::install_with_read_hooks(vec![
+            hook_for(&key),
+            hook_for(&binding),
+            hook_for(anchor),
+        ])
+        .unwrap();
+        let standard = standard_testnet_profile(dir.path(), name);
+        assert_eq!(standard.audit_log_hash_chain_key_id, key);
+        assert_eq!(standard.audit_log_path, path);
+        assert!(!standard.protection_requirements().is_protected());
+
+        reads.store(0, Ordering::SeqCst);
+        let err = audit_readiness(&standard, name)
+            .expect_err("a standard profile must not yield readiness");
+        assert_eq!(err.code(), "internal.invariant_violated");
+        let message = err.to_string();
+        assert!(message.contains(name), "{message}");
+        assert!(message.contains("standard protections"), "{message}");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "the standard refusal must precede every keyring read"
+        );
+        assert!(
+            !standard.audit_log_path.exists(),
+            "the standard refusal must not open the log"
+        );
+        assert!(
+            crate::keyring::read_keyring_string(&binding)
+                .unwrap()
+                .is_none(),
+            "the standard refusal must not record a binding"
+        );
+
+        let _headless = keyring_mock::DefaultStoreGuard::install(Arc::new(
+            stellar_agent_headless_keyring::store::HeadlessStore::new(
+                dir.path().join("standard.keyring"),
+                stellar_agent_headless_keyring::crypto::ProtectionMode::EnvKey(Arc::new(
+                    zeroize::Zeroizing::new([0x41; 32]),
+                )),
+            ),
+        ));
+        crate::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
+        let err = audit_readiness(&standard, name)
+            .expect_err("a standard profile must refuse before the keyring check");
+        assert_eq!(err.code(), "internal.invariant_violated");
+        let message = err.to_string();
+        assert!(message.contains(name), "{message}");
+        assert!(message.contains("standard protections"), "{message}");
+        assert!(
+            !standard.audit_log_path.exists(),
+            "the standard refusal on a headless store must not open the log"
+        );
+        assert!(
+            crate::keyring::read_keyring_string(&binding)
+                .unwrap()
+                .is_none(),
+            "the standard refusal on a headless store must not record a binding"
+        );
     }
 
     #[test]
@@ -538,77 +685,106 @@ mod tests {
         };
         keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
-        let name = "readiness-edited-archive";
-        let profile = profile(dir.path(), name);
-        let proof = audit_readiness(&profile, name).unwrap();
-        {
-            let mut writer = proof.writer().lock().unwrap();
-            for _ in 0..3 {
-                writer.write_entry(row()).unwrap();
-                let _threshold = set_rotation_threshold(&profile.audit_log_path, 1);
-                writer.write_entry(row()).unwrap();
+        let cases: [(&str, ProfileFixture); 2] = [
+            ("readiness-edited-archive", profile),
+            (
+                "readiness-edited-archive-protected-testnet",
+                protected_testnet_profile,
+            ),
+        ];
+        for (name, build_profile) in cases {
+            let profile = build_profile(dir.path(), name);
+            assert!(profile.protection_requirements().is_protected());
+            let proof = audit_readiness(&profile, name).unwrap();
+            {
+                let mut writer = proof.writer().lock().unwrap();
+                for _ in 0..3 {
+                    writer.write_entry(row()).unwrap();
+                    let _threshold = set_rotation_threshold(&profile.audit_log_path, 1);
+                    writer.write_entry(row()).unwrap();
+                }
             }
+            let archives = rotated_archives_newest_first(&profile.audit_log_path);
+            assert_eq!(archives.len(), 3, "{name}");
+            let contents = std::fs::read_to_string(&archives[1]).unwrap();
+            assert!(contents.contains("stellar_pay_commit"), "{name}");
+            std::fs::write(
+                &archives[1],
+                contents.replacen("stellar_pay_commit", "stellar_pay_edited", 1),
+            )
+            .unwrap();
+            let error = audit_readiness(&profile, name).unwrap_err();
+            assert_eq!(error.code(), "audit.chain_key_unavailable", "{name}");
+            assert!(
+                error.to_string().contains("audit.history_unverified"),
+                "{name}: {error}"
+            );
+            assert!(proof.fresh_facts().is_err(), "{name}");
         }
-        let archives = rotated_archives_newest_first(&profile.audit_log_path);
-        assert_eq!(archives.len(), 3);
-        let contents = std::fs::read_to_string(&archives[1]).unwrap();
-        assert!(contents.contains("stellar_pay_commit"));
-        std::fs::write(
-            &archives[1],
-            contents.replacen("stellar_pay_commit", "stellar_pay_edited", 1),
-        )
-        .unwrap();
-        let error = audit_readiness(&profile, name).unwrap_err();
-        assert_eq!(error.code(), "audit.chain_key_unavailable");
-        assert!(
-            error.to_string().contains("audit.history_unverified"),
-            "{error}"
-        );
-        assert!(proof.fresh_facts().is_err());
     }
 
     /// A process whose default keyring store is the headless file store is
-    /// refused with the backend named, before the binding is read or the
-    /// writer opens.
+    /// refused for any protected profile with the backend named, before the
+    /// binding is read or the writer opens.
     #[test]
     #[serial]
-    fn a_headless_keyring_backend_refuses_mainnet_readiness() {
+    fn a_headless_keyring_backend_refuses_protected_readiness() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
-        let name = "readiness-headless";
-        let profile = profile(dir.path(), name);
-        keyring_core::set_default_store(Arc::new(
-            stellar_agent_headless_keyring::store::HeadlessStore::new(
-                dir.path().join("store.keyring"),
-                stellar_agent_headless_keyring::crypto::ProtectionMode::EnvKey(Arc::new(
-                    zeroize::Zeroizing::new([0x41; 32]),
-                )),
+        let cases: [(&str, ProfileFixture); 2] = [
+            ("readiness-headless-mainnet", profile),
+            (
+                "readiness-headless-protected-testnet",
+                protected_testnet_profile,
             ),
-        ));
-
-        let err = audit_readiness(&profile, name)
-            .expect_err("a headless backend must refuse mainnet readiness");
-        keyring_mock::install().unwrap();
-        assert_eq!(err.code(), "network.mainnet_keyring_backend_unsupported");
-        assert!(err.to_string().contains("headless-env"), "{err}");
-        assert!(
-            !profile.audit_log_path.exists(),
-            "the refusal comes before the writer opens"
-        );
-        assert!(
-            crate::keyring::read_keyring_string(
-                &stellar_agent_core::profile::schema::KeyringEntryRef::default_audit_binding(name)
-            )
-            .unwrap()
-            .is_none(),
-            "the refusal comes before the binding is recorded"
-        );
-        let key = &profile.audit_log_hash_chain_key_id;
-        crate::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
-        audit_readiness(&profile, name).expect("the platform keyring is accepted");
+        ];
+        for (name, build_profile) in cases {
+            let profile = {
+                let _headless = keyring_mock::DefaultStoreGuard::install(Arc::new(
+                    stellar_agent_headless_keyring::store::HeadlessStore::new(
+                        dir.path().join(format!("{name}.keyring")),
+                        stellar_agent_headless_keyring::crypto::ProtectionMode::EnvKey(Arc::new(
+                            zeroize::Zeroizing::new([0x41; 32]),
+                        )),
+                    ),
+                ));
+                let profile = build_profile(dir.path(), name);
+                assert!(profile.protection_requirements().is_protected());
+                let err = audit_readiness(&profile, name)
+                    .expect_err("a headless backend must refuse protected readiness");
+                assert_eq!(
+                    err.code(),
+                    "network.mainnet_keyring_backend_unsupported",
+                    "{name}"
+                );
+                let message = err.to_string();
+                assert!(message.contains("headless-env"), "{name}: {message}");
+                assert!(message.contains("mainnet protections"), "{name}: {message}");
+                assert!(
+                    !message.contains("serves testnet only"),
+                    "{name}: {message}"
+                );
+                assert!(
+                    !profile.audit_log_path.exists(),
+                    "{name}: the refusal comes before the writer opens"
+                );
+                assert!(
+                    crate::keyring::read_keyring_string(&KeyringEntryRef::default_audit_binding(
+                        name
+                    ))
+                    .unwrap()
+                    .is_none(),
+                    "{name}: the refusal comes before the binding is recorded"
+                );
+                profile
+            };
+            let key = &profile.audit_log_hash_chain_key_id;
+            crate::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
+            audit_readiness(&profile, name).expect("the platform keyring is accepted");
+        }
     }
 
     /// A writer this process first opened with an injected anchor store, at
@@ -623,23 +799,33 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
-        let name = "readiness-injected";
-        let profile = profile(dir.path(), name);
-        let key = crate::keyring::load_hmac_key_32(&profile.audit_log_hash_chain_key_id).unwrap();
-        let primed = AuditWriterRegistry::get_or_open_keyed(
-            name,
-            &profile.audit_log_path,
-            KeyedAuditAccess::new(key, Arc::new(InMemoryTipAnchorStore::new())),
-        )
-        .unwrap();
-        let err = audit_readiness(&profile, name).unwrap_err();
-        assert_eq!(err.code(), "audit.chain_key_unavailable");
-        assert!(
-            err.to_string()
-                .contains("audit.anchor_provenance_unverified"),
-            "{err}"
-        );
-        drop(primed);
+        let cases: [(&str, ProfileFixture); 2] = [
+            ("readiness-injected", profile),
+            (
+                "readiness-injected-protected-testnet",
+                protected_testnet_profile,
+            ),
+        ];
+        for (name, build_profile) in cases {
+            let profile = build_profile(dir.path(), name);
+            assert!(profile.protection_requirements().is_protected());
+            let key =
+                crate::keyring::load_hmac_key_32(&profile.audit_log_hash_chain_key_id).unwrap();
+            let primed = AuditWriterRegistry::get_or_open_keyed(
+                name,
+                &profile.audit_log_path,
+                KeyedAuditAccess::new(key, Arc::new(InMemoryTipAnchorStore::new())),
+            )
+            .unwrap();
+            let err = audit_readiness(&profile, name).unwrap_err();
+            assert_eq!(err.code(), "audit.chain_key_unavailable", "{name}");
+            assert!(
+                err.to_string()
+                    .contains("audit.anchor_provenance_unverified"),
+                "{name}: {err}"
+            );
+            drop(primed);
+        }
     }
 
     /// A keyring-backed store at another coordinate is not the profile's.
@@ -864,35 +1050,59 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let dir = TempDir::new().unwrap();
-        let name = "readiness-lag";
-        let path = dir.path().join("audit").join(format!("{name}.jsonl"));
-        let key = stellar_agent_core::profile::schema::KeyringEntryRef::default_audit_key(name);
-        let expected = KeyringTipAnchorStore::new(&key, &path);
-        let entry = expected.anchor_entry_ref();
-        let failing =
-            keyring_mock::install_with_write_failure_switch(&entry.service, &entry.account)
-                .unwrap();
-        let profile = profile(dir.path(), name);
-        let proof = audit_readiness(&profile, name).unwrap();
-        assert!(proof.fresh_facts().is_ok());
-        failing.store(true, std::sync::atomic::Ordering::SeqCst);
-        AuditOutbox::for_log(
-            &profile.audit_log_path,
-            crate::keyring::KeyringTipAnchorStore::shared(
-                &profile.audit_log_hash_chain_key_id,
+        let cases: [(&str, ProfileFixture); 2] = [
+            ("readiness-lag", profile),
+            ("readiness-lag-protected-testnet", protected_testnet_profile),
+        ];
+        for (name, build_profile) in cases {
+            let path = dir.path().join("audit").join(format!("{name}.jsonl"));
+            let key = KeyringEntryRef::default_audit_key(name);
+            let expected = KeyringTipAnchorStore::new(&key, &path);
+            let entry = expected.anchor_entry_ref();
+            let failing =
+                keyring_mock::install_with_write_failure_switch(&entry.service, &entry.account)
+                    .unwrap();
+            let profile = build_profile(dir.path(), name);
+            assert!(profile.protection_requirements().is_protected());
+            let proof = audit_readiness(&profile, name).unwrap();
+            assert!(proof.fresh_facts().is_ok(), "{name}");
+            failing.store(true, Ordering::SeqCst);
+            AuditOutbox::for_log(
                 &profile.audit_log_path,
-            ),
-        )
-        .append(&consent_row())
-        .unwrap();
-        assert!(matches!(
-            proof.fresh_facts(),
-            Err(MainnetAuthorizationError::Refused(
-                MainnetPrecondition::AuditNotAnchored
-            ))
-        ));
-        failing.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(proof.fresh_facts().unwrap().anchored_count, 2);
+                crate::keyring::KeyringTipAnchorStore::shared(
+                    &profile.audit_log_hash_chain_key_id,
+                    &profile.audit_log_path,
+                ),
+            )
+            .append(&consent_row())
+            .unwrap();
+            assert!(
+                matches!(
+                    proof.fresh_facts(),
+                    Err(MainnetAuthorizationError::Refused(
+                        MainnetPrecondition::AuditNotAnchored
+                    ))
+                ),
+                "{name}"
+            );
+            let producer_err = audit_readiness(&profile, name)
+                .expect_err("audit readiness must refuse while the tip anchor lags");
+            assert_eq!(
+                producer_err.code(),
+                "audit.chain_key_unavailable",
+                "{name}: {producer_err}"
+            );
+            assert!(
+                producer_err
+                    .to_string()
+                    .contains("audit.tip_anchor_unavailable"),
+                "{name}: {producer_err}"
+            );
+            failing.store(false, Ordering::SeqCst);
+            assert_eq!(proof.fresh_facts().unwrap().anchored_count, 2, "{name}");
+            let repaired = audit_readiness(&profile, name).unwrap();
+            assert_eq!(repaired.anchored_count(), 2, "{name}");
+        }
     }
 
     /// A keyring-anchored writer without the audit key leaves its log
