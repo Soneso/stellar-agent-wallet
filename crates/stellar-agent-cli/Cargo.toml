@@ -84,7 +84,7 @@ zeroize = { workspace = true }
 serde = { workspace = true }
 # In-process keypair generation for --generate (accounts/create.rs).
 ed25519-dalek = { workspace = true }
-# OsRng in SigningKey::generate (accounts/create.rs).
+# OsRng fills the --generate seed for SigningKey::from_bytes (accounts/create.rs).
 rand_core = { workspace = true }
 # Entry::new / set_password / get_password (key_ops.rs).
 keyring-core = { workspace = true }
@@ -208,6 +208,11 @@ mainnet-write = ["stellar-agent-core/mainnet-write", "stellar-agent-network/main
 # injection API.
 test-helpers = ["stellar-agent-mcp/test-helpers", "stellar-agent-core/test-helpers"]
 live-platform-keyring = ["test-helpers", "stellar-agent-network/live-platform-keyring"]
+# Enables the `accounts create --fund-with-friendbot` loopback test hook
+# (`stellar-agent-network/test-loopback`). The hook activates only when this
+# feature is enabled and `STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK=1` is set.
+# No product feature enables this feature.
+test-loopback = ["stellar-agent-network/test-loopback"]
 # Gate end-to-end testnet acceptance tests that require a live Friendbot + RPC.
 # These tests are NOT run under default `cargo test`; invoke with:
 #   cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance \

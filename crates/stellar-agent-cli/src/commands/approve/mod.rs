@@ -12,7 +12,7 @@
 //! - `stellar-agent approve gc`: evict expired pending approvals.
 //! - `stellar-agent approve gc --profile <name>`: per-profile gc.
 //! - `stellar-agent approve gc --include-consumed`: also evict consumed
-//!   approvals before their TTL elapses.
+//!   approvals before their TTL elapses, with independent consumption evidence.
 //! - `stellar-agent approve list`: enumerate pending approvals (read-only).
 //! - `stellar-agent approve serve`: local web UI for the pending-approval
 //!   queue (loopback HTTP; approve/reject in a browser).
@@ -96,8 +96,8 @@ pub enum ApproveSubcommand {
     Revoke(revoke::RevokeArgs),
     /// Garbage-collect expired pending approvals.
     ///
-    /// Removes entries whose TTL has elapsed from the pending-approvals store,
-    /// and with `--include-consumed` also every consumed entry.
+    /// Removes expired entries; consumed tombstones require durable evidence.
+    /// With `--include-consumed`, collects proven consumption before expiry.
     /// On success prints a JSON envelope with the count of evicted entries.
     Gc(gc::GcArgs),
 

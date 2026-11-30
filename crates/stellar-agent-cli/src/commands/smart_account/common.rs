@@ -809,7 +809,8 @@ pub(crate) fn open_audit_writer(
 /// `profile.mainnet_requires_explicit_profile`,
 /// `validation.mainnet_rpc_url_required` (a mainnet profile without
 /// `rpc_url`), and `validation.config_invalid` for an endpoint URL that
-/// breaks the endpoint rule keep their own wire codes.
+/// breaks the endpoint rule and for a `protections` setting or `version` that
+/// does not fit the chain keep their own wire codes.
 /// Invalid provider attestations keep `validation.provider_attestation_invalid`.
 /// Other load failures map to an audit-writer I/O error.
 pub(crate) fn map_access_error(
@@ -826,6 +827,8 @@ pub(crate) fn map_access_error(
             | ProfileLoadError::MainnetRequiresExplicitProfile { .. }
             | ProfileLoadError::MainnetRpcUrlRequired { .. }
             | ProfileLoadError::InvalidEndpointUrl { .. }
+            | ProfileLoadError::MainnetRequiresProtections { .. }
+            | ProfileLoadError::ProtectionsVersionMismatch { .. }
             | ProfileLoadError::InvalidProviderAttestation { .. },
         ) => err.to_wallet_error(),
         ProfileAccessError::Load(_) => wallet_io_error(

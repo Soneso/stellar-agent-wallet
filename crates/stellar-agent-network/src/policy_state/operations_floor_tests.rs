@@ -211,7 +211,7 @@ fn floor_duplicate_operation_identity_refuses() {
     fx.open_new(&open);
     let mut wire = fx.wire();
     let mut duplicate = records(&wire)[0].clone();
-    duplicate.business_id = BusinessId::parse("different-business").unwrap();
+    duplicate.business_id = Some(BusinessId::parse("different-business").unwrap());
     wire.operations.as_mut().unwrap().records.push(duplicate);
     wire.generation += 1;
     fx.store.seal_unchecked_for_test(&fx.profile, &wire);

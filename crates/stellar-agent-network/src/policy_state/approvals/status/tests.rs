@@ -138,21 +138,29 @@ fn approval_status_durable_lifecycle_and_clock_views() {
                     &operations::TransitionEvidence::default(),
                 )
                 .unwrap();
-            recorder
-                .transition(
-                    fx.operation,
-                    Some(1),
-                    operations::OperationState::Succeeded,
-                    &operations::TransitionEvidence {
-                        result: Some(operations::OperationResult {
-                            tx_hash: Some([2; 32]),
-                            ledger: Some(101),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                )
+            let attempt = operations::OperationStatus::new(&fx.store, fx.fixture.profile())
+                .outcome_snapshot(Some(&[2; 32]))
+                .unwrap()
+                .pop()
                 .unwrap();
+            let decision = crate::policy_state::CheckedRecoveryDecision::new(
+                &attempt,
+                [0xd1; 32],
+                (101, 101),
+                crate::policy_state::DecidedTransition::Succeeded(operations::AgreedOutcome {
+                    status: "SUCCESS".to_owned(),
+                    ledger: 101,
+                    created_at: consent.consent_at_ms / 1_000,
+                    result_xdr: "AAAB".to_owned(),
+                    envelope_xdr_sha256: [3; 32],
+                }),
+                operations::RecoveryUpdate {
+                    last_outcome: Some("concurring".to_owned()),
+                    ..attempt.recovery.clone()
+                },
+            )
+            .unwrap();
+            recorder.commit_decision(&decision).unwrap();
             let view = inspect(&fx, consent.consent_at_ms).unwrap();
             assert_eq!(
                 view["outcome"], "confirmed",
@@ -206,5 +214,44 @@ fn approval_status_duplicate_durable_identity_refuses() {
     assert_eq!(
         status_read_error(&result.err().unwrap()).code(),
         "submission.record_unavailable"
+    );
+}
+
+/// Approval status renders the retained business id of the linked operation
+/// record, and of its tombstone after compaction, verbatim.
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn approval_status_renders_retained_business_ids() {
+    let mut fx = Fx::new(300_000);
+    let opened = fx.open().record;
+    let retained = inspect(&fx, opened.created_at_ms).unwrap();
+    assert_eq!(retained["business_id"], "order-1");
+
+    let mut wire_tomb = fx.wire();
+    let section = wire_tomb.operations.as_mut().unwrap();
+    let rec = section.records.remove(0);
+    section.tombstones.push(operations::WireTombstone {
+        id: rec.id,
+        business_id: rec.business_id,
+        provenance: rec.provenance,
+        state: operations::OperationState::Expired,
+        result: rec.result,
+        intent_digest: rec.intent.intent_digest(),
+        slot_kind: rec.intent.kind(),
+        closed_at_ms: opened.created_at_ms,
+    });
+    let snapshot = ApprovalStatusSnapshot {
+        wire: Some(wire_tomb),
+        store: &fx.store,
+        name: fx.fixture.name(),
+        profile: fx.fixture.profile(),
+        now_ms: opened.created_at_ms,
+    };
+    assert_eq!(
+        snapshot
+            .inspect(&fx.facts.nonce, &fx.fixture.home().join("absent.toml"))
+            .unwrap()["business_id"],
+        "order-1"
     );
 }

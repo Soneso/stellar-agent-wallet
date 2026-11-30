@@ -4502,7 +4502,7 @@ mod durable_gate {
             .unwrap();
         let stale = crate::tools::common::tests::fresh_business_id();
         let request = OpenRequest {
-            business_id: BusinessId::parse(&stale).unwrap(),
+            business_id: Some(BusinessId::parse(&stale).unwrap()),
             tool: view.tool.unwrap(),
             kind: view.kind.unwrap(),
             intent: operation_entry::envelope_slot(

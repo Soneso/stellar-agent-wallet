@@ -1,11 +1,12 @@
-//! The operation record a business id names.
+//! The operation record an optional business id names.
 //!
-//! A mainnet value call has one authenticated operation record per retained
+//! A retained value call has one authenticated operation record per retained
 //! business id, kept in the window file beside the authorizations it links.
 //! The record carries the call's identity, its intent slot, its state, its
 //! attempts, their exposure and recovery evidence, its result and its
 //! clocks. No separate file or lock exists: every step takes the window lock
-//! once and commits one generation.
+//! once and commits one generation. Standard-testnet calls without a business
+//! id run through the same engine in process-local [`EphemeralOperations`].
 //!
 //! # Identity and replay
 //!
@@ -13,7 +14,7 @@
 //! profile's retained set of records and tombstones. Opening an id compares
 //! only the intent slot's kind and its `intent_digest`; the store never
 //! computes a digest. A business id becomes reusable once its tombstone is
-//! removed.
+//! removed. Standard-testnet calls without an id open a fresh [`OperationId`].
 //!
 //! # States and edges
 //!
@@ -70,16 +71,22 @@ use super::notices::{CommittedBatch, CommittedTransition};
 use super::recovery::{CheckedRecoveryDecision, DecidedTransition};
 use super::recovery_run::{RawRecoveryRun, RecoveryRunSnapshot};
 use super::store::{
-    ChainTransition, PersistedWindowStore, WireFile, generation_entry_ref, now_ms, prune_stale,
+    ChainScope, ChainTransition, PersistedWindowStore, WireFile, generation_entry_ref, now_ms,
+    prune_stale,
 };
 use crate::mainnet::MainnetPrecondition;
 use crate::mainnet::types::{AuthorizationId, hex32};
 
+mod ephemeral;
 mod projection;
+mod provenance;
+pub use ephemeral::EphemeralOperations;
 pub use projection::{
     ApprovalLink, AttemptProjection, HoldProjection, OperationProjection, StatusSelectors,
     StatusTarget, TransitionProjection,
 };
+pub use provenance::OperationProvenance;
+pub(super) use provenance::{check_records_profile, check_scope, has_explicit_provenance};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Limits
@@ -1360,9 +1367,12 @@ impl OperationResult {
 #[serde(deny_unknown_fields)]
 pub(super) struct WireOperation {
     pub(super) id: OperationId,
-    pub(super) business_id: BusinessId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) business_id: Option<BusinessId>,
     pub(super) profile: String,
     pub(super) chain_id: Caip2,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) provenance: Option<OperationProvenance>,
     pub(super) state: OperationState,
     pub(super) tool: OperationTool,
     pub(super) kind: OperationKind,
@@ -1475,6 +1485,7 @@ impl WireOperation {
         WireTombstone {
             id: self.id,
             business_id: self.business_id.clone(),
+            provenance: self.provenance,
             state: self.state,
             result: self.result.clone(),
             intent_digest: self.intent.intent_digest(),
@@ -1489,7 +1500,10 @@ impl WireOperation {
 #[serde(deny_unknown_fields)]
 pub(super) struct WireTombstone {
     pub(super) id: OperationId,
-    pub(super) business_id: BusinessId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) business_id: Option<BusinessId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) provenance: Option<OperationProvenance>,
     pub(super) state: OperationState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) result: Option<OperationResult>,
@@ -2319,7 +2333,7 @@ impl WindowSection for Operations {
     type Survivors = Option<OperationsSection>;
 
     fn validate(wire: &WireFile) -> Result<(), WindowStoreError> {
-        validate_section(wire)
+        validate_section(wire, RetentionMode::Durable)
     }
 
     /// Refuses while any record is not terminal once the sweep and the
@@ -2359,7 +2373,13 @@ impl WindowSection for Operations {
     }
 }
 
-fn validate_section(wire: &WireFile) -> Result<(), WindowStoreError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetentionMode {
+    Durable,
+    Ephemeral,
+}
+
+fn validate_section(wire: &WireFile, mode: RetentionMode) -> Result<(), WindowStoreError> {
     if wire.version < super::store::WIRE_VERSION_OPERATIONS && has_content(wire) {
         return Err(invalid(format!(
             "operation records, floors, observations and authorization links require wire \
@@ -2395,24 +2415,55 @@ fn validate_section(wire: &WireFile) -> Result<(), WindowStoreError> {
             ));
         }
     }
+    let ephemeral = mode == RetentionMode::Ephemeral;
+    if ephemeral
+        && (wire.version < super::store::WIRE_VERSION_OPERATION_PROVENANCE
+            || wire.chain_scope != Some(ChainScope::for_chain(Caip2::Testnet)))
+    {
+        return Err(invalid("ephemeral operations require standard testnet"));
+    }
     let Some(section) = &wire.operations else {
         return Ok(());
     };
+    if ephemeral && !section.tombstones.is_empty() {
+        return Err(invalid("ephemeral operations cannot retain tombstones"));
+    }
     if section.tombstones.len() > TOMBSTONES_MAX {
         return Err(invalid("the window holds more tombstones than it keeps"));
     }
     let mut ids = std::collections::HashSet::new();
     let mut business_ids = std::collections::HashSet::new();
-    let chain = wire.chain_scope.map(|scope| scope.chain());
     for record in &section.records {
-        if !ids.insert(record.id) || !business_ids.insert(record.business_id.as_str()) {
+        let duplicate = !ids.insert(record.id)
+            || match (mode, &record.business_id) {
+                (RetentionMode::Durable, Some(id)) => !business_ids.insert(id.as_str()),
+                (RetentionMode::Durable, None) => {
+                    return Err(invalid("a retained operation requires a business id"));
+                }
+                (RetentionMode::Ephemeral, Some(_)) => {
+                    return Err(invalid(
+                        "an ephemeral operation cannot retain a business id",
+                    ));
+                }
+                (RetentionMode::Ephemeral, None) => false,
+            };
+        if duplicate {
             return Err(invalid("an operation identity or business id repeats"));
         }
-        validate_record(record, chain)?;
+        let prov = provenance::resolve(record.provenance, Some(record.chain_id), wire.chain_scope)?;
+        if ephemeral && (prov.requirements()?.is_protected() || prov.chain() != Caip2::Testnet) {
+            return Err(invalid("ephemeral operations require standard testnet"));
+        }
+        validate_record(record)?;
     }
     for tombstone in &section.tombstones {
+        let Some(business_id) = &tombstone.business_id else {
+            return Err(invalid(
+                "a retained operation tombstone requires a business id",
+            ));
+        };
         if !ids.insert(tombstone.id)
-            || !business_ids.insert(tombstone.business_id.as_str())
+            || !business_ids.insert(business_id.as_str())
             || !tombstone.state.is_terminal()
             || !tombstone
                 .result
@@ -2421,6 +2472,7 @@ fn validate_section(wire: &WireFile) -> Result<(), WindowStoreError> {
         {
             return Err(invalid("an operation tombstone repeats or is not terminal"));
         }
+        provenance::resolve(tombstone.provenance, None, wire.chain_scope)?;
     }
     Ok(())
 }
@@ -2433,13 +2485,10 @@ fn serialized_len<T: Serialize>(value: &T) -> usize {
     clippy::too_many_lines,
     reason = "one pass over every bound and invariant of a record"
 )]
-fn validate_record(record: &WireOperation, chain: Option<Caip2>) -> Result<(), WindowStoreError> {
+fn validate_record(record: &WireOperation) -> Result<(), WindowStoreError> {
     let bad = |detail: &str| Err(invalid(format!("an operation record {detail}")));
     if record.profile.is_empty() || record.profile.len() > NAME_MAX {
         return bad("names no valid profile");
-    }
-    if !record.chain_id.is_mainnet() || chain.is_some_and(|chain| chain != record.chain_id) {
-        return bad("names a chain other than the window's mainnet scope");
     }
     if record.history.is_empty()
         || record.history.len() > HISTORY_MAX
@@ -2551,7 +2600,8 @@ fn validate_record(record: &WireOperation, chain: Option<Caip2>) -> Result<(), W
 /// Prunes tombstones, then compacts terminal records past retention or above
 /// the terminal cap. A record compacts only when every authorization it
 /// links has a release row; the linked authorizations ordinary pruning would
-/// drop are removed through [`remove_authorizations`].
+/// drop are removed through [`remove_authorizations`]. A compacted record
+/// without a business id is removed and leaves no tombstone.
 fn prune_section(wire: &mut WireFile, now_ms: u64) {
     let Some(section) = wire.operations.as_mut() else {
         return;
@@ -2628,7 +2678,11 @@ fn prune_section(wire: &mut WireFile, now_ms: u64) {
         let mut kept = Vec::with_capacity(section.records.len());
         for record in std::mem::take(&mut section.records) {
             if compact.contains(&record.id) {
-                section.tombstones.push(record.tombstone());
+                // An ephemeral record has no business id to retain, so it
+                // leaves the memory image without a tombstone.
+                if record.business_id.is_some() {
+                    section.tombstones.push(record.tombstone());
+                }
             } else {
                 kept.push(record);
             }
@@ -2687,11 +2741,13 @@ impl std::fmt::Display for CapacityDetail {
     }
 }
 
-/// What [`OperationRecorder::open`] records for an unknown business id.
+/// What [`OperationRecorder::open`] records for an unknown business id or an
+/// ephemeral operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRequest {
-    /// The caller's business id.
-    pub business_id: BusinessId,
+    /// The caller's business id; `None` selects process-local ephemeral state
+    /// on standard testnet.
+    pub business_id: Option<BusinessId>,
     /// The entry point.
     pub tool: OperationTool,
     /// The value call.
@@ -2830,6 +2886,18 @@ pub enum ClearForm {
     Timed,
 }
 
+impl ClearForm {
+    /// Returns `Timed` for a positive `max_time` and `Untimed` for zero.
+    #[must_use]
+    pub fn for_max_time(max_time: u64) -> Self {
+        if max_time > 0 {
+            Self::Timed
+        } else {
+            Self::Untimed
+        }
+    }
+}
+
 /// One evidence row a recovery pass offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvidenceRowInput {
@@ -2873,7 +2941,8 @@ pub struct EvidenceInput {
 #[derive(Debug, Clone)]
 pub struct OperationHandle {
     id: OperationId,
-    business_id: BusinessId,
+    business_id: Option<BusinessId>,
+    provenance: OperationProvenance,
     state: OperationState,
     kind: OperationKind,
     intent: IntentSlot,
@@ -2888,6 +2957,7 @@ impl OperationHandle {
         Self {
             id: record.id,
             business_id: record.business_id.clone(),
+            provenance: provenance::normalized(record.provenance),
             state: record.state,
             kind: record.kind,
             intent: record.intent.clone(),
@@ -2904,20 +2974,24 @@ impl OperationHandle {
         self.id
     }
 
-    /// The business id the record is bound to.
+    /// The business id, or `None` for an ephemeral operation.
     #[must_use]
-    pub fn business_id(&self) -> &BusinessId {
-        &self.business_id
+    pub fn business_id(&self) -> Option<&BusinessId> {
+        self.business_id.as_ref()
     }
 
-    /// Refuses a commit that presents another business id.
+    /// Normalized opening chain and protection provenance.
+    #[must_use]
+    pub const fn provenance(&self) -> OperationProvenance {
+        self.provenance
+    }
+
+    /// Refuses a commit presenting another id or targeting an ephemeral record.
     ///
     /// # Errors
-    ///
-    /// [`WindowStoreError::BusinessIdMismatch`] when `presented` is not the
-    /// record's business id.
+    /// [`WindowStoreError::BusinessIdMismatch`] when `presented` does not match.
     pub fn require_business_id(&self, presented: &BusinessId) -> Result<(), WindowStoreError> {
-        if presented == &self.business_id {
+        if self.business_id.as_ref() == Some(presented) {
             Ok(())
         } else {
             Err(WindowStoreError::BusinessIdMismatch)
@@ -3008,13 +3082,15 @@ pub struct CommitBinding {
     pub owners: Vec<OperationView>,
 }
 
-/// A read-only view of one retained record or tombstone.
+/// A read-only view of one retained or ephemeral record or tombstone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationView {
     /// The operation's identity.
     pub operation_id: OperationId,
-    /// The business id.
-    pub business_id: BusinessId,
+    /// The business id, or `None` for an ephemeral operation.
+    pub business_id: Option<BusinessId>,
+    /// Normalized stored provenance under which the operation opened.
+    pub provenance: OperationProvenance,
     /// The state.
     pub state: OperationState,
     /// The entry point; absent for a tombstone.
@@ -3056,6 +3132,8 @@ pub struct SubmissionProgress {
     pub attempt: u32,
     /// The authenticated transaction hash.
     pub tx_hash: [u8; 32],
+    /// The exposed transaction's `max_time` in Unix seconds; zero for none.
+    pub max_time: u64,
     /// Whether the selected attempt retains its exposure.
     pub exposure_present: bool,
     /// Whether ordinary evidence recovery is runnable at this read's time and configuration.
@@ -3075,6 +3153,21 @@ pub struct SubmissionProgress {
     pub disagreements: u8,
     /// The exact decision a current repair result can overlay.
     pub(crate) decision: Option<CommitId>,
+    /// The authenticated exposure's envelope digest.
+    pub(crate) envelope_sha256: [u8; 32],
+    /// The authenticated exposure's receipt key.
+    pub(crate) receipt: String,
+}
+
+impl SubmissionProgress {
+    /// Whether the authenticated exposure names `envelope_hash`, the receipt
+    /// key or envelope digest in 64 lowercase hex characters. A transaction
+    /// hash alone does not bind an operation to a receipt.
+    #[must_use]
+    pub fn names_envelope(&self, envelope_hash: &str) -> bool {
+        self.receipt == envelope_hash
+            || stellar_agent_core::hex::encode(&self.envelope_sha256) == envelope_hash
+    }
 }
 
 /// The destinations of a pay record, from its validated canonical intent or
@@ -3109,6 +3202,7 @@ impl OperationView {
         Self {
             operation_id: record.id,
             business_id: record.business_id.clone(),
+            provenance: provenance::normalized(record.provenance),
             state: record.state,
             tool: Some(record.tool),
             kind: Some(record.kind),
@@ -3130,6 +3224,7 @@ impl OperationView {
         Self {
             operation_id: tombstone.id,
             business_id: tombstone.business_id.clone(),
+            provenance: provenance::normalized(tombstone.provenance),
             state: tombstone.state,
             tool: None,
             kind: None,
@@ -3171,18 +3266,24 @@ impl OperationAudit for stellar_agent_core::audit_log::AuditWriter {
 // The recorder
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Records the steps of a profile's operations in its window file.
+enum RecorderBackend<'a> {
+    Persisted(&'a PersistedWindowStore),
+    Ephemeral(&'a mut EphemeralOperations),
+}
+
+/// Records the steps of a profile's operations in its window file or
+/// process-local [`EphemeralOperations`].
 ///
-/// Each method takes the window lock once and commits at most one
-/// generation. Audit rows are appended before the window write; an append
-/// failure returns `audit.append_failed` and commits nothing. A caller that
-/// holds an audit writer acquired it before calling, because the writer
+/// Each persisted method takes the window lock once and commits at most one
+/// generation. Audit rows are appended before the window write or publish; an
+/// append failure returns `audit.append_failed` and commits nothing. A caller
+/// that holds an audit writer acquired it before calling, because the writer
 /// lock precedes the window lock.
 ///
 /// The recorder keeps the state edges of every successful commit until
 /// [`Self::take_committed`] moves them out.
 pub struct OperationRecorder<'a> {
-    store: &'a PersistedWindowStore,
+    backend: RecorderBackend<'a>,
     profile: &'a Profile,
     audit: &'a mut dyn OperationAudit,
     request_id: String,
@@ -3297,7 +3398,7 @@ impl Session<'_> {
     fn retained(&self, business_id: &BusinessId) -> Option<(SlotKind, [u8; 32], LookupOutcome)> {
         if let Some(record) = records(&self.wire)
             .iter()
-            .find(|record| &record.business_id == business_id)
+            .find(|record| record.business_id.as_ref() == Some(business_id))
         {
             let found = if record.state.resumes() {
                 LookupOutcome::Resumable(OperationHandle::of(record))
@@ -3308,7 +3409,7 @@ impl Session<'_> {
         }
         tombstones(&self.wire)
             .iter()
-            .find(|tombstone| &tombstone.business_id == business_id)
+            .find(|tombstone| tombstone.business_id.as_ref() == Some(business_id))
             .map(|tombstone| {
                 (
                     tombstone.slot_kind,
@@ -3321,7 +3422,9 @@ impl Session<'_> {
     fn open(&mut self, request: &OpenRequest) -> Result<OpenOutcome, WindowStoreError> {
         use OperationState as S;
         self.settle()?;
-        if let Some((kind, digest, found)) = self.retained(&request.business_id) {
+        if let Some(business_id) = &request.business_id
+            && let Some((kind, digest, found)) = self.retained(business_id)
+        {
             if kind != request.intent.kind() || digest != request.intent.intent_digest() {
                 return Ok(OpenOutcome::Conflict);
             }
@@ -3398,11 +3501,13 @@ impl Session<'_> {
         if profile.is_empty() || profile.len() > NAME_MAX {
             return Err(invalid("the profile name exceeds its allowance"));
         }
+        let requirements = self.profile.protection_requirements();
         let record = WireOperation {
             id,
             business_id: request.business_id.clone(),
             profile,
-            chain_id: self.profile.chain_id,
+            chain_id: requirements.chain(),
+            provenance: Some(OperationProvenance::for_requirements(requirements)),
             state: OperationState::Prepared,
             tool: request.tool,
             kind: request.kind,
@@ -3446,11 +3551,13 @@ impl Session<'_> {
     )]
     fn begin(
         &mut self,
-        id: OperationId,
+        handle: &OperationHandle,
         request: &AttemptRequest,
         request_id: &str,
     ) -> Result<AttemptStarted, WindowStoreError> {
         use OperationState as S;
+        let id = handle.id;
+        provenance::check_attempt(handle, Some(&self.wire), self.profile)?;
         self.sweep_and_adopt()?;
         let index = record_index(&self.wire, id)?;
         let record = &records(&self.wire)[index];
@@ -3837,6 +3944,13 @@ impl Session<'_> {
             return Err(unexpected(
                 "an agreed outcome commits only through a checked recovery decision",
             ));
+        }
+        if record.state == S::SentOutcomeUnknown && to != S::Cancelled {
+            return Err(unexpected(format!(
+                "leaving {} to {} requires checked recovery evidence",
+                S::SentOutcomeUnknown.wire_name(),
+                to.wire_name()
+            )));
         }
         let clear = if to == S::Cancelled {
             Some(clear_release(&self.wire, &record, evidence.clear, commit)?)
@@ -4577,22 +4691,15 @@ pub(super) fn expose_in_consumption(
     now_ms: u64,
     exposure: &ConsumptionExposure<'_>,
 ) -> Result<Vec<AuditEntry>, WindowStoreError> {
-    let mut session = Session {
+    let mut session = Session::for_step(
         profile,
-        now: now_ms,
+        exposure.request_id,
+        now_ms,
         original,
-        wire: std::mem::take(wire),
-        mint_expires: None,
-        held: None,
-        audit: AuditBatch {
-            request_id: exposure.request_id,
-            chain_id: profile.chain_id.caip2_str(),
-            commit: CommitId::random(),
-            entries: Vec::new(),
-            committed: CommittedBatch::default(),
-        },
-        changed: false,
-    };
+        std::mem::take(wire),
+        None,
+        None,
+    );
     let exposed = session.expose_swept(
         exposure.operation_id,
         exposure.attempt_index,
@@ -4620,6 +4727,107 @@ fn store_observation(wire: &mut WireFile, observation: WindowObservation) -> boo
     newer
 }
 
+/// What one step returns: its value, the changed image, its audit rows and
+/// its edges.
+type StepOutput<T> = (T, Option<WireFile>, Vec<AuditEntry>, CommittedBatch);
+
+impl<'s> Session<'s> {
+    /// A step over `successor` that both the persisted and the memory
+    /// adapter run.
+    fn for_step(
+        profile: &'s Profile,
+        request_id: &'s str,
+        now: u64,
+        original: &'s WireFile,
+        successor: WireFile,
+        mint_expires: Option<u64>,
+        held: Option<(&'s WindowStoreLock, &'s PersistedWindowStore)>,
+    ) -> Self {
+        Self {
+            profile,
+            now,
+            original,
+            wire: successor,
+            mint_expires,
+            held,
+            audit: AuditBatch {
+                request_id,
+                chain_id: profile.chain_id.caip2_str(),
+                commit: CommitId::random(),
+                entries: Vec::new(),
+                committed: CommittedBatch::default(),
+            },
+            changed: false,
+        }
+    }
+
+    fn execute<T>(
+        mut self,
+        step: impl FnOnce(&mut Session<'_>) -> Result<T, WindowStoreError>,
+    ) -> Result<StepOutput<T>, WindowStoreError> {
+        let value = step(&mut self)?;
+        let next = self.changed.then_some(self.wire);
+        Ok((value, next, self.audit.entries, self.audit.committed))
+    }
+}
+
+fn append_audit(
+    audit: &mut dyn OperationAudit,
+    entries: Vec<AuditEntry>,
+) -> Result<(), WindowStoreError> {
+    for entry in entries {
+        audit
+            .append(entry)
+            .map_err(|detail| WindowStoreError::AuditAppendFailed { detail })?;
+    }
+    Ok(())
+}
+
+/// [`OperationRecorder::run`] on process-local state: the step runs on a
+/// copy, and `memory` takes the successor only after validation and every
+/// audit row succeeded.
+fn run_ephemeral<T>(
+    memory: &mut EphemeralOperations,
+    profile: &Profile,
+    audit: &mut dyn OperationAudit,
+    request_id: &str,
+    committed: &mut CommittedBatch,
+    mint: Option<(&MintRequest, &OperationHandle)>,
+    step: impl FnOnce(&mut Session<'_>) -> Result<T, WindowStoreError>,
+) -> Result<T, WindowStoreError> {
+    if mint.is_some() {
+        return Err(unexpected(
+            "an ephemeral operation cannot mint an authorization",
+        ));
+    }
+    // `OperationRecorder::ephemeral` checked the profile against the memory
+    // owner's identity, and every memory record opened under it.
+    let original = memory.snapshot().clone();
+    let now = now_ms()?;
+    let (value, next, entries, edges) = Session::for_step(
+        profile,
+        request_id,
+        now,
+        &original,
+        original.clone(),
+        None,
+        None,
+    )
+    .execute(step)?;
+    if let Some(mut next) = next {
+        next.generation = original
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("ephemeral operation revision counter overflow"))?;
+        prune_stale(&mut next, now)?;
+        validate_section(&next, RetentionMode::Ephemeral)?;
+        append_audit(audit, entries)?;
+        memory.commit(next);
+        committed.append(edges);
+    }
+    Ok(value)
+}
+
 impl<'a> OperationRecorder<'a> {
     /// A recorder for `profile`'s window in `store`. `request_id` names the
     /// caller's request on every audit row.
@@ -4631,12 +4839,34 @@ impl<'a> OperationRecorder<'a> {
         request_id: impl Into<String>,
     ) -> Self {
         Self {
-            store,
+            backend: RecorderBackend::Persisted(store),
             profile,
             audit,
             request_id: request_id.into(),
             committed: CommittedBatch::default(),
         }
+    }
+
+    /// A recorder for standard-testnet operations without a business id in `store`.
+    ///
+    /// Minting and `run_held` refuse with [`WindowStoreError::UnexpectedState`].
+    ///
+    /// # Errors
+    /// Refuses when `profile` disagrees with `store`'s identity or requirements.
+    pub fn ephemeral(
+        store: &'a mut EphemeralOperations,
+        profile: &'a Profile,
+        audit: &'a mut dyn OperationAudit,
+        request_id: impl Into<String>,
+    ) -> Result<Self, WindowStoreError> {
+        store.check_profile(profile)?;
+        Ok(Self {
+            backend: RecorderBackend::Ephemeral(store),
+            profile,
+            audit,
+            request_id: request_id.into(),
+            committed: CommittedBatch::default(),
+        })
     }
 
     /// The authenticated full slot, including terminal records before compaction.
@@ -4645,14 +4875,16 @@ impl<'a> OperationRecorder<'a> {
     ///
     /// The store's read refusals.
     pub fn retained_intent(&self, id: OperationId) -> Result<Option<IntentSlot>, WindowStoreError> {
-        Ok(OperationStatus::new(self.store, self.profile)
-            .read()?
-            .and_then(|wire| {
-                records(&wire)
-                    .iter()
-                    .find(|r| r.id == id)
-                    .map(|r| r.intent.clone())
-            }))
+        let status = match &self.backend {
+            RecorderBackend::Persisted(store) => OperationStatus::new(store, self.profile),
+            RecorderBackend::Ephemeral(store) => OperationStatus::ephemeral(store, self.profile)?,
+        };
+        Ok(status.read()?.and_then(|wire| {
+            records(&wire)
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| r.intent.clone())
+        }))
     }
 
     /// Runs one locked step and commits it when it changed the window. A
@@ -4660,28 +4892,36 @@ impl<'a> OperationRecorder<'a> {
     /// lock before creating a key or reading the successor image.
     pub(super) fn run<T>(
         &mut self,
-        mint: Option<(&MintRequest, OperationId)>,
+        mint: Option<(&MintRequest, &OperationHandle)>,
         step: impl FnOnce(&mut Session<'_>) -> Result<T, WindowStoreError>,
     ) -> Result<T, WindowStoreError> {
-        let store = self.store;
-        let profile = self.profile;
         // A malformed mint entry refuses before the lock, the key, and any
         // read.
-        if let Some((request, operation)) = mint {
-            handle_identity_only(request, operation)?;
+        if let Some((request, handle)) = mint {
+            handle_identity_only(request, handle.id())?;
             super::store::check_total_shape(&request.holds)?;
         }
-        if !profile.chain_id.is_mainnet() {
-            return Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ChainNotMainnet,
-            });
+        match &mut self.backend {
+            RecorderBackend::Persisted(store) => {
+                let store = *store;
+                ChainScope::for_profile(self.profile)?;
+                store.ensure_parent_dir()?;
+                let lock = WindowStoreLock::acquire_for_with_retry(
+                    store.path(),
+                    &self.profile.policy_window_state_key_id,
+                )?;
+                self.run_held(&lock, mint, step)
+            }
+            RecorderBackend::Ephemeral(memory) => run_ephemeral(
+                memory,
+                self.profile,
+                &mut *self.audit,
+                &self.request_id,
+                &mut self.committed,
+                mint,
+                step,
+            ),
         }
-        store.ensure_parent_dir()?;
-        let lock = WindowStoreLock::acquire_for_with_retry(
-            store.path(),
-            &profile.policy_window_state_key_id,
-        )?;
-        self.run_held(&lock, mint, step)
     }
 
     /// [`Self::run`] under `lock`, a guard the caller already holds and
@@ -4690,23 +4930,24 @@ impl<'a> OperationRecorder<'a> {
     /// # Errors
     ///
     /// The errors of [`Self::run`]; a guard of another window-state entry
-    /// refuses as `Invalid` and changes nothing.
+    /// refuses as `Invalid` and changes nothing. Ephemeral recorders refuse
+    /// with [`WindowStoreError::UnexpectedState`].
     pub(super) fn run_held<T>(
         &mut self,
         lock: &WindowStoreLock,
-        mint: Option<(&MintRequest, OperationId)>,
+        mint: Option<(&MintRequest, &OperationHandle)>,
         step: impl FnOnce(&mut Session<'_>) -> Result<T, WindowStoreError>,
     ) -> Result<T, WindowStoreError> {
-        if let Some((request, operation)) = mint {
-            handle_identity_only(request, operation)?;
+        let RecorderBackend::Persisted(store) = self.backend else {
+            return Err(unexpected(
+                "ephemeral operations cannot run under a persisted window lock",
+            ));
+        };
+        if let Some((request, handle)) = mint {
+            handle_identity_only(request, handle.id())?;
         }
-        let store = self.store;
         let profile = self.profile;
-        if !profile.chain_id.is_mainnet() {
-            return Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ChainNotMainnet,
-            });
-        }
+        ChainScope::for_profile(profile)?;
         if !lock.guards(store.path(), &profile.policy_window_state_key_id) {
             return Err(WindowStoreError::Invalid {
                 detail: "the held guard does not cover this window state".to_owned(),
@@ -4714,8 +4955,10 @@ impl<'a> OperationRecorder<'a> {
         }
         let now = now_ms()?;
         let mint_expires = match mint {
-            Some((request, operation)) => {
-                let cap = store.mint_record_checks(profile, request, Some(operation), now)?;
+            Some((request, handle)) => {
+                let wire = store.read_for_inspection(profile)?;
+                provenance::check_attempt(handle, wire.as_ref(), profile)?;
+                let cap = store.mint_record_checks(profile, request, Some(handle.id()), now)?;
                 Some(store.mint_prechecks(lock, profile, request, now, cap)?)
             }
             None => None,
@@ -4723,37 +4966,23 @@ impl<'a> OperationRecorder<'a> {
         let (key, _minted) = store.load_or_mint_key(profile)?;
         let gen_entry = generation_entry_ref(profile);
         let original = store.read_verified(profile, &key, &gen_entry)?;
+        provenance::check_records_profile(&original, profile)?;
         let successor = store.retired_successor(lock, profile, &original)?;
-        let (value, next, entries, committed) = {
-            let mut session = Session {
-                profile,
-                now,
-                original: &original,
-                wire: successor,
-                mint_expires,
-                held: Some((lock, store)),
-                audit: AuditBatch {
-                    request_id: &self.request_id,
-                    chain_id: profile.chain_id.caip2_str(),
-                    commit: CommitId::random(),
-                    entries: Vec::new(),
-                    committed: CommittedBatch::default(),
-                },
-                changed: false,
-            };
-            let value = step(&mut session)?;
-            let next = session.changed.then_some(session.wire);
-            (value, next, session.audit.entries, session.audit.committed)
-        };
+        let (value, next, entries, committed) = Session::for_step(
+            profile,
+            &self.request_id,
+            now,
+            &original,
+            successor,
+            mint_expires,
+            Some((lock, store)),
+        )
+        .execute(step)?;
         if let Some(mut next) = next {
             // Maintenance completes before the audit rows, so a refused fold
             // appends no row for a step that commits nothing.
             prune_stale(&mut next, now)?;
-            for entry in entries {
-                self.audit
-                    .append(entry)
-                    .map_err(|detail| WindowStoreError::AuditAppendFailed { detail })?;
-            }
+            append_audit(&mut *self.audit, entries)?;
             store.commit_generation(&key, &gen_entry, original, next)?;
             // Only edges whose commit returned success reach the recorder.
             self.committed.append(committed);
@@ -4769,20 +4998,33 @@ impl<'a> OperationRecorder<'a> {
 
     /// Opens or looks up the record `request.business_id` names.
     ///
-    /// Under the lock it first sweeps expired authorizations, adopts every
-    /// waiting record whose linked authorization is open, and applies the
-    /// expiry edges; then it compares the stored slot kind and intent
-    /// digest. An unknown id records a `Prepared` record whose waiting
-    /// window is the rule lifetime, at most the envelope's `max_time`.
+    /// Persisted recorders require `Some` and refuse `None` before store
+    /// effects; ephemeral recorders require `None` and open a fresh record
+    /// without lookup. Under the step boundary it sweeps expired
+    /// authorizations, adopts every waiting record whose linked authorization
+    /// is open, and applies the expiry edges; then it compares the stored slot
+    /// kind and intent digest.
     ///
     /// # Errors
     ///
+    /// - `Invalid` when `request.business_id` disagrees with retention mode.
     /// - `operation.capacity` for a new record: detail `envelope_size`,
     ///   `intent_size`, `waiting_operations`, `file_size` or `record_size`.
     /// - `audit.append_failed` when an audit row cannot be appended; nothing
     ///   is committed.
     /// - Every integrity, keyring, lock and I/O error of the store.
     pub fn open(&mut self, request: &OpenRequest) -> Result<OpenOutcome, WindowStoreError> {
+        match (&self.backend, &request.business_id) {
+            (RecorderBackend::Persisted(_), None) => {
+                return Err(invalid("a retained operation requires a business id"));
+            }
+            (RecorderBackend::Ephemeral(_), Some(_)) => {
+                return Err(invalid(
+                    "an ephemeral operation cannot retain a business id",
+                ));
+            }
+            _ => {}
+        }
         self.run(None, |session| session.open(request))
     }
 
@@ -4832,14 +5074,15 @@ impl<'a> OperationRecorder<'a> {
     ///   execution expiry, and with precondition `policy_pin_mismatch` for a
     ///   linked successor whose policy the current pin no longer names.
     /// - `operation.business_id_conflict` for another envelope under an
-    ///   `Envelope` record.
+    ///   `Envelope` record, or when the profile's current protection setting
+    ///   differs from the record's stored provenance.
     /// - `operation.attempt_open` and `operation.attempt_limit`.
     /// - `recovery.retry_refused` for a successor whose predecessor has no
     ///   current attempt, no non-inclusion proof, no checked decision, or no
     ///   projection marker.
     /// - `internal.unexpected_state` for an edge outside the table, an
-    ///   exposed authorization a remint would retire, or, before any read, a
-    ///   mint that carries a separate approval operation.
+    ///   exposed authorization a remint would retire, an ephemeral mint, or,
+    ///   before any read, a mint that carries a separate approval operation.
     /// - The mint's refusals and every store error. Nothing is written on a
     ///   refusal.
     pub fn begin_attempt(
@@ -4868,13 +5111,11 @@ impl<'a> OperationRecorder<'a> {
             return Err(capacity(CapacityDetail::EnvelopeSize));
         }
         let mint = match &request.authorization {
-            AttemptAuthorization::Mint(mint) => Some((mint.as_ref(), handle.id())),
+            AttemptAuthorization::Mint(mint) => Some((mint.as_ref(), handle)),
             AttemptAuthorization::Linked => None,
         };
         let request_id = self.request_id.clone();
-        self.run(mint, |session| {
-            session.begin(handle.id, request, &request_id)
-        })
+        self.run(mint, |session| session.begin(handle, request, &request_id))
     }
 
     /// Commits the exposure of attempt `attempt_index` before its signed
@@ -4906,13 +5147,16 @@ impl<'a> OperationRecorder<'a> {
     /// transition to the current state of the same attempt returns the
     /// record's last commit and writes nothing. A non-inclusion or an agreed
     /// outcome commits only through [`Self::commit_decision`].
+    /// From `SentOutcomeUnknown`, this method permits only the operator clear
+    /// to `Cancelled`; other exits require checked recovery evidence.
     ///
     /// # Errors
     ///
     /// `internal.unexpected_state` for an edge outside the table or owned by
     /// another step, a stale attempt index, a non-inclusion or agreed
-    /// outcome, an exposure edge without a committed exposure, or a
-    /// cancellation without the clear form its exposure needs;
+    /// outcome, an exposure edge without a committed exposure, a
+    /// cancellation without the clear form its exposure needs, or another
+    /// exit from `SentOutcomeUnknown`;
     /// `audit.append_failed`; and every store error.
     pub fn transition(
         &mut self,
@@ -4985,9 +5229,13 @@ impl<'a> OperationRecorder<'a> {
     /// row. One transition audit row names the evidence digest and both
     /// deciding ledgers.
     ///
-    /// Success keeps its debit; a failure keeps its counts and debits the
-    /// charged fee; a non-inclusion releases every hold under an `Always`
-    /// row of class `proved_unspent`. A failure or a non-inclusion also
+    /// Success confirms exposed window entries and keeps its debit. Failure
+    /// confirms exposed rate-limit counts and retains the charged fee only in
+    /// exposed `native`-bucket period-cap entries. Other exposed value amounts,
+    /// including `unlisted:native`, become zero. Non-inclusion releases exposed
+    /// window entries under an `Always` row of class `proved_unspent`.
+    /// Already-expired entries stay expired.
+    /// A failure or a non-inclusion also
     /// releases the attempt's total-budget debits once: its rows become
     /// `proved_unspent`, and an authorization that still holds is settled as
     /// expired with its total holds released and its other holds retained as
@@ -5154,7 +5402,7 @@ impl<'a> OperationRecorder<'a> {
                 section
                     .tombstones
                     .iter_mut()
-                    .find(|tombstone| &tombstone.business_id == business_id)
+                    .find(|tombstone| tombstone.business_id.as_ref() == Some(business_id))
             }) else {
                 return Ok(false);
             };
@@ -5169,10 +5417,16 @@ impl<'a> OperationRecorder<'a> {
 // Status reads and evidence classification
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Copy)]
+enum StatusBackend<'a> {
+    Persisted(&'a PersistedWindowStore),
+    Ephemeral(&'a EphemeralOperations),
+}
+
 /// Reads a profile's operation records without reconciliation or writes.
 #[derive(Debug, Clone, Copy)]
 pub struct OperationStatus<'a> {
-    store: &'a PersistedWindowStore,
+    backend: StatusBackend<'a>,
     profile: &'a Profile,
 }
 
@@ -5590,7 +5844,7 @@ impl<'a> OperationStatus<'a> {
         index: u32,
         now_ms: u64,
     ) -> Result<Option<super::RecoveryRunView>, WindowStoreError> {
-        let Some(wire) = self.store.read_for_inspection(self.profile)? else {
+        let Some(wire) = self.read_raw()? else {
             return Ok(None);
         };
         let Some(attempt) = records(&wire)
@@ -5626,14 +5880,47 @@ impl<'a> OperationStatus<'a> {
     /// A status reader for `profile`'s window in `store`.
     #[must_use]
     pub fn new(store: &'a PersistedWindowStore, profile: &'a Profile) -> Self {
-        Self { store, profile }
+        Self {
+            backend: StatusBackend::Persisted(store),
+            profile,
+        }
+    }
+
+    /// A status reader for `profile`'s process-local ephemeral operations.
+    ///
+    /// # Errors
+    /// Refuses when `profile` disagrees with `store`'s identity or requirements.
+    pub fn ephemeral(
+        store: &'a EphemeralOperations,
+        profile: &'a Profile,
+    ) -> Result<Self, WindowStoreError> {
+        store.check_profile(profile)?;
+        Ok(Self {
+            backend: StatusBackend::Ephemeral(store),
+            profile,
+        })
+    }
+
+    pub(super) fn read_raw(&self) -> Result<Option<WireFile>, WindowStoreError> {
+        ChainScope::for_profile(self.profile)?;
+        let wire = match self.backend {
+            StatusBackend::Persisted(store) => store.read_for_inspection(self.profile)?,
+            StatusBackend::Ephemeral(store) => {
+                store.check_profile(self.profile)?;
+                Some(store.snapshot().clone())
+            }
+        };
+        if let Some(wire) = &wire {
+            provenance::check_records_profile(wire, self.profile)?;
+        }
+        Ok(wire)
     }
 
     /// The verified window, pruned in memory on the store clock. A read
     /// applies only lifecycle pruning: it promotes and folds nothing, so it
     /// keeps every proof and never refuses on maintenance.
     pub(super) fn read(&self) -> Result<Option<WireFile>, WindowStoreError> {
-        let Some(mut wire) = self.store.read_for_inspection(self.profile)? else {
+        let Some(mut wire) = self.read_raw()? else {
             return Ok(None);
         };
         #[cfg(test)]
@@ -5659,10 +5946,17 @@ impl<'a> OperationStatus<'a> {
         let configuration = super::recovery_run::recovery_configuration_digest(self.profile);
         for record in records(&wire) {
             for attempt in &record.attempts {
-                if !matches!(
-                    attempt.exposure.as_ref().map(|exposure| &exposure.identity),
-                    Some(ExposureIdentity::Classic { tx_hash: stored, .. }) if stored == tx_hash
-                ) {
+                let Some(ExposureIdentity::Classic {
+                    tx_hash: stored,
+                    max_time,
+                    envelope_sha256,
+                    receipt,
+                    ..
+                }) = attempt.exposure.as_ref().map(|exposure| &exposure.identity)
+                else {
+                    continue;
+                };
+                if stored != tx_hash {
                     continue;
                 }
                 let decision = committed_decision(&wire, record, attempt);
@@ -5681,6 +5975,7 @@ impl<'a> OperationStatus<'a> {
                     operation: OperationView::of_record(record),
                     attempt: attempt.index,
                     tx_hash: *tx_hash,
+                    max_time: *max_time,
                     exposure_present: true,
                     outcome_recoverable: attempt_runnable(
                         &wire,
@@ -5706,10 +6001,47 @@ impl<'a> OperationStatus<'a> {
                         .as_ref()
                         .map_or(0, |recovery| recovery.disagreements),
                     decision: decision.map(|decision| decision.commit_id),
+                    envelope_sha256: *envelope_sha256,
+                    receipt: receipt.clone(),
                 }));
             }
         }
         Ok(None)
+    }
+
+    /// Checks whether [`OperationRecorder::transition`] would accept this edge without writing anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns the read, validation, and transition refusals of [`OperationRecorder::transition`].
+    pub fn check_transition(
+        &self,
+        operation_id: OperationId,
+        attempt_index: Option<u32>,
+        to: OperationState,
+        evidence: &TransitionEvidence,
+    ) -> Result<(), WindowStoreError> {
+        if !self.profile.chain_id.is_mainnet() {
+            return Err(WindowStoreError::AuthorizationRefused {
+                precondition: MainnetPrecondition::ChainNotMainnet,
+            });
+        }
+        let now = now_ms()?;
+        let original = self.read_raw()?.unwrap_or_default();
+        let mut session = Session::for_step(
+            self.profile,
+            "",
+            now,
+            &original,
+            original.clone(),
+            None,
+            None,
+        );
+        session.transition(operation_id, attempt_index, to, evidence)?;
+        if session.changed {
+            prune_stale(&mut session.wire, now)?;
+        }
+        Ok(())
     }
 
     /// The retained slot, the latest attempt's authorization and the
@@ -5811,7 +6143,7 @@ impl<'a> OperationStatus<'a> {
         &self,
         attempts: &[RecoveryAttempt],
     ) -> Result<Vec<Option<bool>>, WindowStoreError> {
-        let wire = self.store.read_for_inspection(self.profile)?;
+        let wire = self.read_raw()?;
         Ok(attempts
             .iter()
             .map(|selected| {
@@ -6051,12 +6383,12 @@ impl<'a> OperationStatus<'a> {
         };
         Ok(records(&wire)
             .iter()
-            .find(|record| &record.business_id == business_id)
+            .find(|record| record.business_id.as_ref() == Some(business_id))
             .map(OperationView::of_record)
             .or_else(|| {
                 tombstones(&wire)
                     .iter()
-                    .find(|tombstone| &tombstone.business_id == business_id)
+                    .find(|tombstone| tombstone.business_id.as_ref() == Some(business_id))
                     .map(OperationView::of_tombstone)
             }))
     }
@@ -6084,7 +6416,7 @@ impl<'a> OperationStatus<'a> {
             .collect();
         let target = match records
             .iter()
-            .find(|record| &record.business_id == business_id)
+            .find(|record| record.business_id.as_ref() == Some(business_id))
         {
             Some(record) => Some(CommitTarget::Record {
                 view: OperationView::of_record(record),
@@ -6092,7 +6424,7 @@ impl<'a> OperationStatus<'a> {
             }),
             None => tombstones(&wire)
                 .iter()
-                .find(|tombstone| &tombstone.business_id == business_id)
+                .find(|tombstone| tombstone.business_id.as_ref() == Some(business_id))
                 .map(|tombstone| CommitTarget::Tombstone(OperationView::of_tombstone(tombstone))),
         };
         Ok(CommitBinding { target, owners })
@@ -6115,7 +6447,7 @@ impl<'a> OperationStatus<'a> {
         attempt: &AttemptRef,
     ) -> Result<bool, WindowStoreError> {
         let AttemptRef::EnvelopeHash(signed) = attempt;
-        let Some(wire) = self.store.read_for_inspection(self.profile)? else {
+        let Some(wire) = self.read_raw()? else {
             return Ok(false);
         };
         Ok(records(&wire)
@@ -6210,8 +6542,7 @@ impl<'a> OperationStatus<'a> {
     /// Every integrity, keyring and I/O error of the store's reads.
     pub fn admissible_floors(&self) -> Result<AdmissibleFloors, WindowStoreError> {
         Ok(self
-            .store
-            .read_for_inspection(self.profile)?
+            .read_raw()?
             .map(|wire| AdmissibleFloors {
                 ledger: wire.admissible_floor_ledger,
                 close_time_ms: wire.admissible_floor_close_time_ms,
@@ -6288,7 +6619,7 @@ impl<'a> ApprovalLineage<'a> {
         let Some(operation) = self.operation else {
             return Ok(false);
         };
-        let Some(wire) = self.status.store.read_for_inspection(self.status.profile)? else {
+        let Some(wire) = self.status.read_raw()? else {
             return Ok(false);
         };
         Ok(
@@ -6311,7 +6642,7 @@ impl OperationStatus<'_> {
     /// Every integrity, keyring and I/O error of the store's read, and the
     /// clock's.
     pub fn approval_kept_for_retry(&self, signed: &[u8; 32]) -> Result<bool, WindowStoreError> {
-        let Some(wire) = self.store.read_for_inspection(self.profile)? else {
+        let Some(wire) = self.read_raw()? else {
             return Ok(false);
         };
         let now = now_ms()?;
@@ -6579,8 +6910,10 @@ pub(crate) mod tests {
     use crate::policy_state::store::{RETENTION_MS, ResetConsent, ResetError};
     use crate::policy_state::{ChainScope, WatchClass, WatchedOperation};
 
+    mod ephemeral;
     pub(crate) mod progress;
     mod projection;
+    mod provenance;
     include!("operations_canonical_tests.rs");
     mod preparation_tests;
 
@@ -7255,7 +7588,7 @@ pub(crate) mod tests {
             IntentSlot::Envelope { .. } | IntentSlot::Canonical { .. } => OperationKind::Pay,
         };
         OpenRequest {
-            business_id: BusinessId::parse(business_id).unwrap(),
+            business_id: Some(BusinessId::parse(business_id).unwrap()),
             tool: match kind {
                 OperationKind::X402Payment => OperationTool::X402CreatePayment,
                 _ => OperationTool::CliPay,
@@ -8267,9 +8600,13 @@ pub(crate) mod tests {
         };
         WireOperation {
             id: OperationId::from_bytes([0xff; 16]),
-            business_id: BusinessId::parse(&"\\".repeat(BUSINESS_ID_MAX)).unwrap(),
+            business_id: Some(BusinessId::parse(&"\\".repeat(BUSINESS_ID_MAX)).unwrap()),
             profile: "\\".repeat(NAME_MAX),
             chain_id: Caip2::Mainnet,
+            provenance: Some(OperationProvenance::for_requirements(
+                stellar_agent_core::profile::ProtectionRequirements::derive(Caip2::Mainnet, None)
+                    .unwrap(),
+            )),
             state: OperationState::SentOutcomeUnknown,
             tool: OperationTool::X402AuthenticatedPayment,
             kind: OperationKind::X402AuthenticatedPayment,
@@ -8407,13 +8744,14 @@ pub(crate) mod tests {
         use super::super::store::{WireBucket, WireRecord};
         let mut record = maximal_record(x402_slot_of_len(INTENT_SLOT_MAX));
         let before = serialized_len(&record);
-        assert_eq!(before, 142227);
+        // Explicit operation provenance adds 88 serialized bytes to the maximal record.
+        assert_eq!(before, 142315);
         let raw = format!("{{\"x\":\"{}\"}}", "x".repeat(1016));
         for attempt in &mut record.attempts {
             attempt.recovery_run = Some(serde_json::from_str(&raw).unwrap());
         }
         assert_eq!(serialized_len(&record) - before, 8 * (1024 + 16));
-        assert_eq!(serialized_len(&record), 150547);
+        assert_eq!(serialized_len(&record), 150635);
         assert!(serialized_len(&record) <= RECORD_MAX);
         for attempt in &mut record.attempts {
             attempt.recovery_run = None;
@@ -8478,7 +8816,7 @@ pub(crate) mod tests {
             });
             assert_eq!(
                 fx.wire().version,
-                super::super::store::WIRE_VERSION_NATIVE_COVERAGE
+                super::super::store::WIRE_VERSION_OPERATION_PROVENANCE
             );
             let error = fx.open(&request("capacity", canonical(2))).unwrap_err();
             assert_eq!(code(&error), "operation.capacity");
@@ -9553,7 +9891,7 @@ pub(crate) mod tests {
             bytes[..2].copy_from_slice(&n.to_be_bytes());
             bytes
         });
-        record.business_id = BusinessId::parse(&format!("order-{n}")).unwrap();
+        record.business_id = Some(BusinessId::parse(&format!("order-{n}")).unwrap());
         record.state = OperationState::Expired;
         record.attempts.clear();
         record.history.truncate(1);
@@ -10408,7 +10746,7 @@ pub(crate) mod tests {
             .map(|edge| {
                 (
                     edge.operation_id(),
-                    edge.business_id().as_str().to_owned(),
+                    edge.business_id().unwrap().as_str().to_owned(),
                     edge.approval_record_id(),
                 )
             })
@@ -10654,7 +10992,13 @@ pub(crate) mod tests {
         let ids = |views: Vec<OperationView>| {
             let mut ids: Vec<String> = views
                 .into_iter()
-                .map(|view| format!("{}:{}", view.business_id.as_str(), view.compacted))
+                .map(|view| {
+                    format!(
+                        "{}:{}",
+                        view.business_id.as_ref().unwrap().as_str(),
+                        view.compacted
+                    )
+                })
                 .collect();
             ids.sort();
             ids
@@ -10752,6 +11096,28 @@ pub(crate) mod tests {
         fx.recorder()
             .transition(handle.id(), attempt, to, &TransitionEvidence::default())
             .unwrap();
+    }
+
+    /// Rewrites an operation record to `Expired` in place without recording an authorization release.
+    fn rewrite_expired_without_release(fx: &Fx, id: OperationId, now: u64) {
+        fx.rewrite(|wire| {
+            let record = section_mut(wire)
+                .records
+                .iter_mut()
+                .find(|record| record.id == id)
+                .unwrap();
+            if let Some(current) = record.current_attempt().map(|attempt| attempt.index) {
+                record.attempt_mut(current).unwrap().outcome = Some(OperationState::Expired);
+            }
+            record
+                .step(
+                    OperationState::Expired,
+                    now,
+                    None,
+                    CommitId::from_bytes([0xee; 16]),
+                )
+                .unwrap();
+        });
     }
 
     #[test]
@@ -10869,7 +11235,7 @@ pub(crate) mod tests {
             Some(1),
             OperationState::SentOutcomeUnknown,
         );
-        step(&mut fx, &handle, Some(1), OperationState::Expired);
+        rewrite_expired_without_release(&fx, handle.id(), fx.now());
         let mut wire = fx.wire();
         let auth = wire
             .authorizations
@@ -11292,7 +11658,7 @@ pub(crate) mod tests {
                 assert!(
                     audited.contains(&commit.to_hex()),
                     "{} has no audit row for {commit:?}",
-                    record.business_id.as_str()
+                    record.business_id.as_ref().unwrap().as_str()
                 );
             }
         }
@@ -11350,7 +11716,7 @@ pub(crate) mod tests {
             Some(1),
             OperationState::SentOutcomeUnknown,
         );
-        step(&mut fx, &handle, Some(1), OperationState::Expired);
+        rewrite_expired_without_release(&fx, handle.id(), fx.now());
         fx.clock.set(T0 + APPROVAL_MS + 1);
         let now = fx.now();
         assert!(fx.auth(auth_id).authority_end_ms() <= now);
@@ -11373,21 +11739,624 @@ pub(crate) mod tests {
         assert_eq!(fx.record(handle.id()).state, OperationState::Expired);
     }
 
+    /// Plain transitions out of an exposed `SentOutcomeUnknown` record refuse without changing state or authorization release.
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
-    fn an_exposed_unknown_outcome_expires_without_a_row() {
+    fn plain_exits_from_exposed_unknown_outcome_are_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut fx = Fx::new();
         let handle = unknown_outcome(&mut fx);
         let auth_id = fx.record(handle.id()).attempts[0].authorization_id;
-        step(&mut fx, &handle, Some(1), OperationState::Expired);
-        assert_eq!(fx.record(handle.id()).state, OperationState::Expired);
-        let auth = fx.auth(auth_id);
-        assert_eq!(auth.disposition, None);
-        assert_eq!(auth.native_release, None);
+        let before = fx.generation();
+        for to in [
+            OperationState::Expired,
+            OperationState::Succeeded,
+            OperationState::Failed,
+            OperationState::NotIncluded,
+        ] {
+            let error = fx
+                .recorder()
+                .transition(handle.id(), Some(1), to, &TransitionEvidence::default())
+                .unwrap_err();
+            assert_eq!(
+                code(&error),
+                "internal.unexpected_state",
+                "{to:?}: {error:?}"
+            );
+            let expected_detail = if to == OperationState::NotIncluded {
+                "a non-inclusion commits only through a checked recovery decision".to_owned()
+            } else {
+                format!(
+                    "leaving sent_outcome_unknown to {} requires checked recovery evidence",
+                    to.wire_name()
+                )
+            };
+            assert!(
+                matches!(
+                    &error,
+                    WindowStoreError::UnexpectedState { detail } if detail == &expected_detail
+                ),
+                "{to:?}: {error:?}"
+            );
+            assert_eq!(fx.generation(), before, "{to:?}");
+            assert_eq!(
+                fx.record(handle.id()).state,
+                OperationState::SentOutcomeUnknown,
+                "{to:?}"
+            );
+            let auth = fx.auth(auth_id);
+            assert_eq!(auth.disposition, None, "{to:?}");
+            assert_eq!(auth.native_release, None, "{to:?}");
+        }
+    }
+
+    /// Evidence-backed recovery decisions, x402 expiry, and explicit operator clears all exit `SentOutcomeUnknown`.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn evidence_backed_exits_from_sent_outcome_unknown_succeed() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        // Succeeded via checked recovery decision.
+        {
+            let mut fx = Fx::new();
+            let (handle, attempt) = decided_attempt(&mut fx, 1);
+            fx.recorder()
+                .commit_decision(&decide(
+                    &attempt,
+                    DecidedTransition::Succeeded(agreed(1, "SUCCESS")),
+                ))
+                .unwrap();
+            assert_eq!(fx.record(handle.id()).state, OperationState::Succeeded);
+        }
+        // Failed via checked recovery decision.
+        {
+            let mut fx = Fx::new();
+            let (handle, attempt) = decided_attempt(&mut fx, 2);
+            fx.recorder()
+                .commit_decision(&decide(
+                    &attempt,
+                    DecidedTransition::Failed {
+                        outcome: agreed(2, "FAILED"),
+                        fee_charged: 100,
+                    },
+                ))
+                .unwrap();
+            assert_eq!(fx.record(handle.id()).state, OperationState::Failed);
+        }
+        // NotIncluded via checked recovery decision.
+        {
+            let mut fx = Fx::new();
+            let (handle, attempt) = decided_attempt(&mut fx, 3);
+            fx.recorder()
+                .commit_decision(&decide(
+                    &attempt,
+                    DecidedTransition::NotIncluded(not_included_proof()),
+                ))
+                .unwrap();
+            assert_eq!(fx.record(handle.id()).state, OperationState::NotIncluded);
+        }
+        // x402 Expired via release_obligation past signature_expiration_ledger.
+        {
+            let mut fx = Fx::new();
+            let mut req = request(
+                "x402-expire",
+                IntentSlot::X402 {
+                    intent_digest: [0x44; 32],
+                    intent: X402Intent {
+                        network: "stellar:pubnet".to_owned(),
+                        asset: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+                            .to_owned(),
+                        payer: SOURCE.to_owned(),
+                        pay_to: SOURCE.to_owned(),
+                        amount: "100".to_owned(),
+                    },
+                },
+            );
+            req.tool = OperationTool::X402CreatePayment;
+            req.kind = OperationKind::X402Payment;
+            req.envelope_xdr = None;
+            let handle = fx.open_new(&req);
+            let mint = fx.operation_mint_request(
+                &handle,
+                DomainBinding::Soroban {
+                    intent_digest: [0x44; 32],
+                },
+                fx.policy(),
+                vec![],
+            );
+            let started = fx.begin_mint(&handle, &mint).unwrap();
+            fx.claim(&mint, started.minted.as_ref().unwrap());
+            let exposure = ExposureIdentity::X402 {
+                authorization_id: started.authorization_id,
+                auth_entry_sha256: [0x46; 32],
+                signature_expiration_ledger: 100,
+            };
+            fx.recorder()
+                .expose(handle.id(), started.attempt_index, &exposure, None)
+                .unwrap();
+            step(
+                &mut fx,
+                &handle,
+                Some(1),
+                OperationState::SentOutcomeUnknown,
+            );
+            let observation = WindowObservation {
+                ledger: 101,
+                close_time_floor_ms: T0 + 1_000,
+                observed_at_ms: T0 + 1_000,
+            };
+            fx.recorder()
+                .release_obligation(handle.id(), 1, observation, false)
+                .unwrap();
+            assert_eq!(fx.record(handle.id()).state, OperationState::Expired);
+        }
+        // Cancelled via explicit operator clear.
+        {
+            let mut fx = Fx::new();
+            let handle = unknown_outcome(&mut fx);
+            fx.recorder()
+                .transition(
+                    handle.id(),
+                    Some(1),
+                    OperationState::Cancelled,
+                    &TransitionEvidence {
+                        clear: Some(ClearForm::Untimed),
+                        ..TransitionEvidence::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(fx.record(handle.id()).state, OperationState::Cancelled);
+        }
+    }
+
+    /// `ClearForm::for_max_time` and `SubmissionProgress::max_time` distinguish timed, untimed, x402, and absent exposures.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn clear_form_and_submission_progress_max_time() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        assert_eq!(ClearForm::for_max_time(0), ClearForm::Untimed);
+        assert_eq!(ClearForm::for_max_time(1), ClearForm::Timed);
+        assert_eq!(ClearForm::for_max_time(1_700_000_000), ClearForm::Timed);
+
+        let mut fx = Fx::new();
+        let mut x402_req = request("x402-skip", x402([0x55; 32]));
+        x402_req.tool = OperationTool::X402CreatePayment;
+        x402_req.kind = OperationKind::X402Payment;
+        x402_req.envelope_xdr = None;
+        let x402_op = fx.open_new(&x402_req);
+        let x402_mint = fx.operation_mint_request(&x402_op, soroban(55), fx.fresh_policy(), vec![]);
+        let x402_started = fx.begin_mint(&x402_op, &x402_mint).unwrap();
+        fx.claim(&x402_mint, x402_started.minted.as_ref().unwrap());
+        fx.recorder()
+            .expose(
+                x402_op.id(),
+                x402_started.attempt_index,
+                &ExposureIdentity::X402 {
+                    authorization_id: x402_started.authorization_id,
+                    auth_entry_sha256: [0x56; 32],
+                    signature_expiration_ledger: 200,
+                },
+                None,
+            )
+            .unwrap();
+
+        let timed = fx.open_new(&request("timed-progress", canonical(1)));
+        let timed_exp = ExposureIdentity::Classic {
+            envelope_sha256: [0x11; 32],
+            tx_hash: [0x21; 32],
+            sequence: 101,
+            max_time: 1_700_000_123,
+            receipt: stellar_agent_core::hex::encode(&[0x11; 32]),
+        };
+        exposed_attempt(&mut fx, &timed, 1, &timed_exp, vec![]);
+        step(&mut fx, &timed, Some(1), OperationState::SentOutcomeUnknown);
+
+        let untimed = fx.open_new(&request("untimed-progress", canonical(2)));
+        let untimed_exp = ExposureIdentity::Classic {
+            envelope_sha256: [0x12; 32],
+            tx_hash: [0x22; 32],
+            sequence: 102,
+            max_time: 0,
+            receipt: stellar_agent_core::hex::encode(&[0x12; 32]),
+        };
+        exposed_attempt(&mut fx, &untimed, 2, &untimed_exp, vec![]);
+        step(
+            &mut fx,
+            &untimed,
+            Some(1),
+            OperationState::SentOutcomeUnknown,
+        );
+
+        let status = OperationStatus::new(&fx.store, &fx.profile);
+        let found_timed = status.submission_progress(&[0x21; 32]).unwrap().unwrap();
+        assert_eq!(found_timed.max_time, 1_700_000_123);
+        assert_eq!(
+            ClearForm::for_max_time(found_timed.max_time),
+            ClearForm::Timed
+        );
+
+        let found_untimed = status.submission_progress(&[0x22; 32]).unwrap().unwrap();
+        assert_eq!(found_untimed.max_time, 0);
+        assert_eq!(
+            ClearForm::for_max_time(found_untimed.max_time),
+            ClearForm::Untimed
+        );
+        assert!(status.submission_progress(&[0x99; 32]).unwrap().is_none());
+    }
+
+    /// `OperationStatus::check_transition` validates edges, clear forms, capacity, and pruning without modifying disk or audit state.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn check_transition_validates_without_writing() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = Fx::new();
+        // Absent store refuses unknown operation without creating a file.
+        let missing_err = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                OperationId::random(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Untimed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(code(&missing_err), "internal.unexpected_state");
+        assert!(!fx.store.path().exists());
+
+        // Non-mainnet profile refuses with ChainNotMainnet.
+        let testnet = Profile::builder_testnet_named("tn", "s", "tn", "n", "tn").build();
+        let testnet_err = OperationStatus::new(&fx.store, &testnet)
+            .check_transition(
+                OperationId::random(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Untimed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            testnet_err,
+            WindowStoreError::AuthorizationRefused {
+                precondition: MainnetPrecondition::ChainNotMainnet
+            }
+        ));
+
+        let handle = unknown_outcome(&mut fx);
+        let gen_before = fx.generation();
+        let bytes_before = file_bytes(&fx);
+        let audit_before = fx.sink.entries.len();
+
+        // Matching clear form passes and writes nothing.
+        OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                handle.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Untimed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(fx.generation(), gen_before);
+        assert_eq!(file_bytes(&fx), bytes_before);
+        assert_eq!(fx.sink.entries.len(), audit_before);
+        assert_eq!(
+            fx.record(handle.id()).state,
+            OperationState::SentOutcomeUnknown
+        );
+
+        // Mismatched ClearForm and stale attempt index refuse without writing.
+        for (attempt, form) in [(Some(1), ClearForm::Timed), (Some(2), ClearForm::Untimed)] {
+            let err = OperationStatus::new(&fx.store, &fx.profile)
+                .check_transition(
+                    handle.id(),
+                    attempt,
+                    OperationState::Cancelled,
+                    &TransitionEvidence {
+                        clear: Some(form),
+                        ..TransitionEvidence::default()
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(code(&err), "internal.unexpected_state");
+            assert_eq!(fx.generation(), gen_before);
+            assert_eq!(file_bytes(&fx), bytes_before);
+        }
+
+        // Timed exposure accepts Timed and refuses Untimed without writing.
+        let timed = fx.open_new(&request("timed-check", canonical(9)));
+        let timed_exp = ExposureIdentity::Classic {
+            envelope_sha256: [0x31; 32],
+            tx_hash: [0x41; 32],
+            sequence: 109,
+            max_time: 1_700_000_500,
+            receipt: stellar_agent_core::hex::encode(&[0x31; 32]),
+        };
+        exposed_attempt(&mut fx, &timed, 9, &timed_exp, vec![]);
+        step(&mut fx, &timed, Some(1), OperationState::SentOutcomeUnknown);
+        let timed_gen = fx.generation();
+        let timed_bytes = file_bytes(&fx);
+        OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                timed.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Timed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(fx.generation(), timed_gen);
+        assert_eq!(file_bytes(&fx), timed_bytes);
+        let mismatch = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                timed.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Untimed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(code(&mismatch), "internal.unexpected_state");
+
+        // Full commit_ids refuses without writing.
+        fx.rewrite(|wire| {
+            let rec = wire
+                .operations
+                .as_mut()
+                .unwrap()
+                .records
+                .iter_mut()
+                .find(|r| r.id == timed.id())
+                .unwrap();
+            while rec.commit_ids.len() < COMMIT_IDS_MAX {
+                rec.commit_ids.push(CommitId::random());
+            }
+        });
+        let full_gen = fx.generation();
+        let full_bytes = file_bytes(&fx);
+        let full_err = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                timed.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Timed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(code(&full_err), "internal.unexpected_state");
+        assert_eq!(fx.generation(), full_gen);
+        assert_eq!(file_bytes(&fx), full_bytes);
+
+        // A failing prune_stale refuses a state-changing check_transition without writing,
+        // while an idempotent no-op transition (session.changed == false) skips prune_stale.
+        fx.rewrite(|wire| {
+            let epoch = [0xee; 32];
+            wire.entries.push(super::super::store::WireBucket {
+                scope_specificity: 0,
+                bucket: "total:native".to_owned(),
+                window_secs: 0,
+                records: vec![super::super::store::WireRecord {
+                    ts_ms: 1,
+                    amount: 1,
+                    status: super::super::store::RecordStatus::FinalTotal,
+                    epoch: Some(epoch),
+                    ..super::super::store::WireRecord::confirmed_defaults()
+                }],
+            });
+            wire.total_sums.push(super::super::store::WireTotalSum {
+                scope_specificity: 0,
+                bucket: "total:native".to_owned(),
+                epoch,
+                amount: i128::MAX,
+                settled_until_ms: 1,
+            });
+        });
+        let prune_bytes = file_bytes(&fx);
+        OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                handle.id(),
+                Some(1),
+                OperationState::SentOutcomeUnknown,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        let prune_err = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                handle.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Untimed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(prune_err, WindowStoreError::Invalid { .. }));
+        assert_eq!(file_bytes(&fx), prune_bytes);
+
+        // Corrupt store propagates its read error without writing.
+        fs::write(fx.store.path(), b"corrupt").unwrap();
+        let read_err = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                timed.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Timed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap_err();
+        assert_ne!(code(&read_err), "internal.unexpected_state");
+    }
+
+    /// Consumption exposure and recorder sessions carry the caller request ID, profile chain ID, and store clock into audit rows and exposure state.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn session_construction_carries_request_id_chain_id_and_clock() {
+        use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+        use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
+
+        /// Audit facts carried through consumption in the session construction test.
+        const AUDIT: AuditFacts = AuditFacts {
+            segment: [0; 32],
+            log_path_digest: [5; 32],
+            anchored_count: 0,
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = Fx::new();
+        let handle = fx.open_new(&request("order-session-audit", canonical(7)));
+        let binding = DomainBinding::Transaction {
+            unsigned_envelope_sha256: [7; 32],
+            tx_hash: [7 ^ 0x80; 32],
+            source: SOURCE.to_owned(),
+            sequence: 107,
+        };
+        let mint = fx.operation_mint_request(&handle, binding, fx.policy(), vec![]);
+        let started = fx.begin_mint(&handle, &mint).unwrap();
+        assert!(!fx.sink.entries.is_empty());
+        for entry in &fx.sink.entries {
+            assert_eq!(entry.request_id, REQUEST_ID);
+            assert_eq!(entry.chain_id.as_deref(), Some("stellar:mainnet"));
+        }
+
+        let minted = started.minted.as_ref().unwrap();
+        fx.claim(&mint, minted);
+        let auth = fx.auth(minted.id);
+        let envelope_sha256: [u8; 32] = Sha256::digest(envelope_text(7)).into();
+        let expose_time = T0 + 4_321;
+        fx.clock.set(expose_time);
+        let mut consume_sink = Sink::default();
+        let exposure_identity = ExposureIdentity::Classic {
+            envelope_sha256,
+            tx_hash: [7 ^ 0x80; 32],
+            sequence: 107,
+            max_time: expose_time / 1_000 + 60,
+            receipt: envelope_id(7),
+        };
+        fx.store
+            .consume_authorization_exposing(
+                &fx.profile,
+                minted.id,
+                &ConsumeExpect::new(
+                    auth.profile.clone(),
+                    auth.chain,
+                    auth.consumer,
+                    auth.binding.clone(),
+                    auth.policy_sequence,
+                    auth.policy_digest,
+                    mint.authority.clone(),
+                    auth.reservation,
+                    auth.bindings_digest,
+                    AUDIT,
+                    &RecomputedFacts {
+                        content_digest: auth.content_digest,
+                        entries_digest: auth.entries_digest,
+                        audit: AUDIT,
+                    },
+                ),
+                &ConsumptionBinding::Transaction(SubmissionBinding {
+                    destinations: Default::default(),
+                    chain_scope: Some(ChainScope::for_chain(Caip2::Mainnet)),
+                    fee_bump: None,
+                    envelope_hash: envelope_sha256,
+                    tx_hash: [7 ^ 0x80; 32],
+                    source: SOURCE.to_owned(),
+                    sequence: 107,
+                    max_time: expose_time / 1_000 + 60,
+                    pending_since_ms: expose_time,
+                    submission_ledger: CONSUMED_LEDGER,
+                    submission_anchor: None,
+                }),
+                ConsumptionExposure {
+                    operation_id: handle.id(),
+                    attempt_index: started.attempt_index,
+                    identity: exposure_identity.clone(),
+                    pre_exposure_ledger: Some(10),
+                    source: Some(SOURCE.to_owned()),
+                    submission_ledger: Some(CONSUMED_LEDGER),
+                    audit: &mut consume_sink,
+                    request_id: "req-consume-expose-4636",
+                },
+            )
+            .unwrap();
+        assert_eq!(consume_sink.entries.len(), 1);
+        assert_eq!(
+            consume_sink.entries[0].request_id,
+            "req-consume-expose-4636"
+        );
+        assert_eq!(
+            consume_sink.entries[0].chain_id.as_deref(),
+            Some("stellar:mainnet")
+        );
+        let record = fx.record(handle.id());
+        let stored_exposure = record.attempts[0].exposure.as_ref().unwrap();
+        assert_eq!(stored_exposure.exposed_at_ms, expose_time);
+        assert_eq!(stored_exposure.identity, exposure_identity);
+    }
+
+    /// `OperationStatus::check_transition` passes the store clock into its session so live authorization adoption reflects current time.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn check_transition_uses_session_clock_for_adoption() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = Fx::new();
+        let handle = fx.open_new(&request("order-check-clock", linkable(1)));
+        let mut linked = fx.operation_mint_request(&handle, tx(1), fx.fresh_policy(), vec![]);
+        linked.operation = Some(OperationLink {
+            operation_id: handle.id(),
+            attempt_index: 1,
+        });
+        let _minted = fx.store.mint_authorization(&fx.profile, &linked).unwrap();
+        assert_eq!(fx.record(handle.id()).state, OperationState::Prepared);
+
+        let before_bytes = file_bytes(&fx);
+        OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                handle.id(),
+                None,
+                OperationState::Authorized,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        let err = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                handle.id(),
+                None,
+                OperationState::Prepared,
+                &TransitionEvidence::default(),
+            )
+            .unwrap_err();
+        assert_eq!(code(&err), "internal.unexpected_state");
+        assert_eq!(file_bytes(&fx), before_bytes);
     }
 
     /// An expiry pass over an ended record leaves an open authorization an
@@ -11402,7 +12371,7 @@ pub(crate) mod tests {
         let mut fx = Fx::new();
         let handle = unknown_outcome(&mut fx);
         let auth_id = fx.record(handle.id()).attempts[0].authorization_id;
-        step(&mut fx, &handle, Some(1), OperationState::Expired);
+        rewrite_expired_without_release(&fx, handle.id(), fx.now());
         rewrite_auth(&fx, auth_id, |auth| {
             auth.state = AuthorizationState::Open;
             auth.claimed_ms = None;
@@ -14376,14 +15345,7 @@ pub(crate) mod tests {
     /// unknown outcome to `Expired`.
     pub(crate) fn terminal_classic(fx: &mut Fx, n: u8, max_time: u64) -> OperationHandle {
         let handle = unknown_with(fx, n, max_time, vec![]);
-        fx.recorder()
-            .transition(
-                handle.id(),
-                Some(1),
-                OperationState::Expired,
-                &TransitionEvidence::default(),
-            )
-            .unwrap();
+        rewrite_expired_without_release(fx, handle.id(), fx.now());
         handle
     }
 
@@ -14757,11 +15719,15 @@ pub(crate) mod tests {
         fx.recorder()
             .expose(successor.id(), 2, &classic_exposure(21), None)
             .unwrap();
-        for to in [OperationState::SentOutcomeUnknown, OperationState::Expired] {
-            fx.recorder()
-                .transition(successor.id(), Some(2), to, &TransitionEvidence::default())
-                .unwrap();
-        }
+        fx.recorder()
+            .transition(
+                successor.id(),
+                Some(2),
+                OperationState::SentOutcomeUnknown,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        rewrite_expired_without_release(&fx, successor.id(), fx.now());
         assert_eq!(
             candidates(&fx, Some(&[21 ^ 0x80; 32])),
             vec![(successor.id(), 2, ObligationKind::TerminalUntimed)]
@@ -15482,13 +16448,26 @@ pub(crate) mod tests {
             let _guard_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
             let mut fx = Fx::new();
-            let handle = fx.open_new(&request("order-1", canonical(1)));
+            let _ = fx.open_new(&request("order-1", canonical(1)));
             let mut wire = fx.wire();
             wire.version = super::super::super::store::WIRE_VERSION_OPERATIONS;
+            if let Some(section) = wire.operations.as_mut() {
+                for record in &mut section.records {
+                    record.provenance = None;
+                }
+            }
             super::super::super::store::strip_native_coverage_for_test(&mut wire);
             fx.store.seal_unchecked_for_test(&fx.profile, &wire);
             hydrated(&fx);
             assert_eq!(fx.wire().retired_total_epoch, Some(P7));
+            let Some(LookupOutcome::Resumable(handle)) = fx
+                .recorder()
+                .lookup(&BusinessId::parse("order-1").unwrap())
+                .unwrap()
+            else {
+                panic!("legacy operation remains resumable after retirement");
+            };
+            assert_eq!(handle.provenance().version(), 0);
             let mint = fx.operation_mint_request(&handle, tx(1), fx.policy(), vec![total(1)]);
             let error = fx.begin_mint(&handle, &mint).unwrap_err();
             assert!(matches!(error, WindowStoreError::TotalEpochRetired));
@@ -16317,7 +17296,7 @@ pub(crate) mod tests {
                     for n in first..first + count {
                         let mut extra = template.clone();
                         extra.id = OperationId::random();
-                        extra.business_id = BusinessId::parse(&format!("fill-{n}")).unwrap();
+                        extra.business_id = Some(BusinessId::parse(&format!("fill-{n}")).unwrap());
                         extra.updated_at_ms = fx.now();
                         extra.closed_at_ms = Some(extra.updated_at_ms);
                         section.records.push(extra);
@@ -16460,7 +17439,7 @@ pub(crate) mod tests {
                 for n in 0..TERMINAL_RECORDS_MAX {
                     let mut extra = template.clone();
                     extra.id = OperationId::random();
-                    extra.business_id = BusinessId::parse(&format!("fill-{n}")).unwrap();
+                    extra.business_id = Some(BusinessId::parse(&format!("fill-{n}")).unwrap());
                     section.records.push(extra);
                 }
             });
@@ -16870,7 +17849,7 @@ pub(crate) mod tests {
             let opened = fx
                 .recorder()
                 .open(&OpenRequest {
-                    business_id: BusinessId::parse(business_id).unwrap(),
+                    business_id: Some(BusinessId::parse(business_id).unwrap()),
                     tool: if kind == OperationKind::Pay {
                         OperationTool::CliPay
                     } else {

@@ -164,7 +164,11 @@ fn rid() -> String {
 }
 
 fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = format!(
         "{}",
@@ -177,7 +181,11 @@ fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
 }
 
 fn fresh_deployer() -> (String, DeployerKeypair) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = format!(
         "{}",
@@ -1660,7 +1668,11 @@ async fn install_rule_refuses_mutable_verifier_without_override() {
 
     // A separate keypair for the timelock deployer (avoids sequence-number
     // conflicts from two concurrent deploys by the same account).
-    let timelock_key = SigningKey::generate(&mut OsRng);
+    let timelock_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let timelock_g = format!(
         "{}",
         stellar_strkey::ed25519::PublicKey(timelock_key.verifying_key().to_bytes())
@@ -1779,7 +1791,11 @@ async fn accept_mutable_verifier_override_writes_no_row_for_a_failed_install() {
     let (sa_signer_g, sa_signer_box) = fresh_signer();
     fund_via_friendbot(&sa_signer_g).await;
 
-    let timelock_key = SigningKey::generate(&mut OsRng);
+    let timelock_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let timelock_g = format!(
         "{}",
         stellar_strkey::ed25519::PublicKey(timelock_key.verifying_key().to_bytes())

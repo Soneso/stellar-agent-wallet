@@ -562,7 +562,7 @@ pub(super) mod tests {
         let mut rows = Rows::default();
         let opened = OperationRecorder::new(store, profile, &mut rows, "open")
             .open(&OpenRequest {
-                business_id: BusinessId::parse(business).unwrap(),
+                business_id: Some(BusinessId::parse(business).unwrap()),
                 tool,
                 kind: operation_kind,
                 intent,

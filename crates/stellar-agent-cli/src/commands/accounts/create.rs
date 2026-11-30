@@ -35,16 +35,20 @@
 //! Friendbot creates a missing account and pays an existing account whose
 //! balance is below the Friendbot starting balance. At or above the Friendbot
 //! starting balance, it refuses funding.
+//! `--friendbot-url` is checked against the Friendbot host allow-list inside
+//! `fund_with_friendbot` before any network request.
 //! Structurally refused on mainnet at two layers:
 //!
 //! 1. CLI enum: `TargetNetwork::Mainnet` returns
 //!    `network.friendbot_mainnet_forbidden` before any HTTP call.
-//! 2. Network layer: `fund_with_friendbot` rejects mainnet passphrases.
+//! 2. Network layer: `fund_with_friendbot` rejects mainnet passphrases and
+//!    refuses URLs outside the Friendbot allow-list.
 //!
 //! ## Keypair generation (`--generate`)
 //!
 //! When `--generate` is present, a fresh ed25519 keypair is generated
-//! in-process using `SigningKey::generate(&mut OsRng)`. Both the G-strkey
+//! in-process: `OsRng` fills a 32-byte seed held in `Zeroizing`, and
+//! `SigningKey::from_bytes` builds the key from it. Both the G-strkey
 //! (public) and S-strkey (secret) are included in the output envelope's
 //! `data.secret_key` field. The S-strkey is NEVER emitted in table-mode
 //! output or in any `tracing` event.
@@ -420,7 +424,7 @@ pub struct CreateArgs {
     #[arg(long, value_name = "NETWORK")]
     pub network: Option<TargetNetwork>,
 
-    /// Friendbot endpoint URL.
+    /// Friendbot endpoint URL. Checked against the Friendbot host allow-list.
     #[arg(
         long,
         default_value = DEFAULT_FRIENDBOT_URL,
@@ -566,10 +570,10 @@ where
 /// `Zeroizing<String>` so the heap allocation is cleared when this struct
 /// drops.
 ///
-/// Implements `Debug` via `Zeroizing<String>`'s redacting `Debug` impl
-/// (prints `"[REDACTED]"` for the secret content) — safe to use in
-/// `assert!` / `unwrap_err` contexts without leaking secret bytes.
-#[derive(Debug)]
+/// The hand-written `Debug` prints `g_strkey` and prints `secret` as
+/// `Some("[REDACTED]")` or `None`, so `assert!` and `unwrap_err` output never
+/// holds the secret. `Zeroizing<String>` derives a plain `Debug` that prints
+/// its content, so the derive is not used.
 struct NewAccount {
     /// G-strkey of the new account.
     pub g_strkey: String,
@@ -577,6 +581,15 @@ struct NewAccount {
     ///
     /// Captured by the caller; never logged.
     pub secret: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for NewAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewAccount")
+            .field("g_strkey", &self.g_strkey)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Resolves or generates the new account keypair.
@@ -592,7 +605,9 @@ fn resolve_new_account(args: &CreateArgs) -> Result<NewAccount, WalletError> {
     if args.generate {
         // Generate a fresh ed25519 keypair in-process.
         // `SigningKey` is `ZeroizeOnDrop` via ed25519-dalek's `zeroize` feature.
-        let signing_key = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let mut generated_seed = Zeroizing::new([0u8; 32]);
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut *generated_seed);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&generated_seed);
         let verifying_key = signing_key.verifying_key();
 
         let g_strkey = stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
@@ -637,6 +652,27 @@ fn resolve_new_account(args: &CreateArgs) -> Result<NewAccount, WalletError> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 async fn run_friendbot(context: &NetworkContext, args: &CreateArgs) -> i32 {
+    // Test hook: compiled only with the `test-loopback` feature, which no
+    // product feature enables, and active only when
+    // `STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK` is exactly `1`.
+    #[cfg(feature = "test-loopback")]
+    if std::env::var_os("STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        return run_friendbot_with(
+            context,
+            args,
+            stellar_agent_network::friendbot::fund_with_friendbot_allowing_loopback,
+        )
+        .await;
+    }
+    run_friendbot_with(context, args, fund_with_friendbot).await
+}
+
+async fn run_friendbot_with<F>(context: &NetworkContext, args: &CreateArgs, fund: F) -> i32
+where
+    F: AsyncFnOnce(&str, &str, &str, &str) -> Result<FriendbotResult, WalletError>,
+{
     // No operator-policy gate here: Friendbot mode funds the account from
     // the external testnet faucet and debits no wallet-held funds, so there is
     // no value-moving leg for the policy engine to evaluate.
@@ -659,8 +695,9 @@ async fn run_friendbot(context: &NetworkContext, args: &CreateArgs) -> i32 {
 
     let passphrase = context.network_passphrase();
 
-    // Second layer: fund_with_friendbot rejects mainnet passphrase.
-    match fund_with_friendbot(
+    // Second layer: the funding entry rejects mainnet passphrases and checks
+    // the Friendbot URL before any network call.
+    match fund(
         &args.friendbot_url,
         &new_account.g_strkey,
         passphrase,
@@ -4632,6 +4669,179 @@ pub(crate) mod tests {
         assert!(
             message.contains("accounts create") && message.contains("fail closed"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn default_friendbot_url_matches_network_default() {
+        use stellar_agent_core::profile::caip2::Caip2;
+        assert_eq!(
+            DEFAULT_FRIENDBOT_URL,
+            stellar_agent_network::default_friendbot_url(Caip2::Testnet).unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn run_friendbot_with_renders_result_propagates_errors_and_refuses_mainnet() {
+        use std::sync::Mutex;
+        use stellar_agent_core::profile::caip2::{Caip2, TESTNET_PASSPHRASE};
+
+        let expected_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let rpc_url = "https://rpc.testnet.example.invalid";
+        let context = NetworkContext::new(Caip2::Testnet, rpc_url.to_owned());
+        let args = CreateArgs {
+            profile: None,
+            new_account: Some(DEST_G.to_owned()),
+            generate: false,
+            starting_balance: None,
+            sponsor: None,
+            secret_env: None,
+            sign_with_ledger: false,
+            account_index: 0,
+            fund_with_friendbot: true,
+            network: Some(TargetNetwork::Testnet),
+            friendbot_url: DEFAULT_FRIENDBOT_URL.to_owned(),
+            output: OutputFormat::Json,
+            timeout_seconds: None,
+            rpc_url: Some(rpc_url.to_owned()),
+            fee: None,
+            business_id: Some("create-friendbot-bid-1".to_owned()),
+        };
+
+        let recorded: Mutex<Vec<(String, String, String, String)>> = Mutex::new(Vec::new());
+        let fixture: FriendbotResult = serde_json::from_value(serde_json::json!({
+            "tx_hash": expected_hash,
+            "account_id": DEST_G,
+            "friendbot_url_used": DEFAULT_FRIENDBOT_URL,
+            "funding_confirmed_after_ms": 12,
+        }))
+        .expect("FriendbotResult fixture");
+
+        crate::common::render::take_rendered_for_test();
+        let exit = run_friendbot_with(&context, &args, async |url, account, passphrase, rpc| {
+            recorded.lock().unwrap().push((
+                url.to_owned(),
+                account.to_owned(),
+                passphrase.to_owned(),
+                rpc.to_owned(),
+            ));
+            Ok(fixture)
+        })
+        .await;
+        assert_eq!(exit, 0);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        assert_eq!(rendered[0]["ok"], true);
+        assert_eq!(rendered[0]["data"]["mode"], "friendbot");
+        assert_eq!(rendered[0]["data"]["tx_hash"], expected_hash);
+        assert_eq!(
+            rendered[0]["data"]["friendbot_url_used"],
+            DEFAULT_FRIENDBOT_URL
+        );
+        assert_eq!(rendered[0]["data"]["business_id"], "create-friendbot-bid-1");
+        let calls = recorded.into_inner().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0],
+            (
+                DEFAULT_FRIENDBOT_URL.to_owned(),
+                DEST_G.to_owned(),
+                TESTNET_PASSPHRASE.to_owned(),
+                rpc_url.to_owned(),
+            )
+        );
+
+        crate::common::render::take_rendered_for_test();
+        let err_exit = run_friendbot_with(&context, &args, async |_, _, _, _| {
+            Err(WalletError::Network(NetworkError::RpcUnreachable {
+                url: "the friendbot endpoint".to_owned(),
+                reason: "the friendbot URL must use HTTPS".to_owned(),
+            }))
+        })
+        .await;
+        assert_eq!(err_exit, 1);
+        let err_rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(err_rendered.len(), 1, "{err_rendered:?}");
+        assert_eq!(err_rendered[0]["ok"], false);
+        assert_eq!(err_rendered[0]["error"]["code"], "network.rpc_unreachable");
+
+        let mainnet_context =
+            NetworkContext::new(Caip2::Mainnet, "https://rpc.mainnet.example.invalid".into());
+        let mainnet_called = Mutex::new(false);
+        crate::common::render::take_rendered_for_test();
+        let mainnet_exit = run_friendbot_with(&mainnet_context, &args, async |_, _, _, _| {
+            *mainnet_called.lock().unwrap() = true;
+            Err(WalletError::Network(
+                NetworkError::FriendbotMainnetForbidden,
+            ))
+        })
+        .await;
+        assert_eq!(mainnet_exit, 1);
+        assert!(!*mainnet_called.lock().unwrap());
+        let mainnet_rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(mainnet_rendered.len(), 1, "{mainnet_rendered:?}");
+        assert_eq!(
+            mainnet_rendered[0]["error"]["code"],
+            "network.friendbot_mainnet_forbidden"
+        );
+    }
+
+    /// Two `--generate` calls give different accounts, and neither is the
+    /// account of the all-zero seed. This detects an omitted RNG fill.
+    #[test]
+    fn generate_draws_a_fresh_random_seed() {
+        let args = try_parse_create(&["create", "--generate", "--fund-with-friendbot"]).unwrap();
+        let zero_seed_g = format!(
+            "{}",
+            stellar_strkey::ed25519::PublicKey(
+                ed25519_dalek::SigningKey::from_bytes(&[0u8; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            )
+        );
+        let first = resolve_new_account(&args).unwrap();
+        let second = resolve_new_account(&args).unwrap();
+        assert!(first.secret.is_some() && second.secret.is_some());
+        assert_ne!(
+            first.g_strkey, second.g_strkey,
+            "two generated accounts must differ"
+        );
+        assert_ne!(
+            first.g_strkey, zero_seed_g,
+            "first account must not use the zero seed"
+        );
+        assert_ne!(
+            second.g_strkey, zero_seed_g,
+            "second account must not use the zero seed"
+        );
+    }
+
+    /// The `Debug` output of a `NewAccount` never contains the secret.
+    #[test]
+    fn new_account_debug_redacts_the_secret() {
+        let account = NewAccount {
+            g_strkey: SOURCE_G.to_owned(),
+            secret: Some(Zeroizing::new("sentinel".to_owned())),
+        };
+        let rendered = format!("{account:?}");
+        assert!(!rendered.contains("sentinel"), "{rendered}");
+        assert_eq!(
+            rendered,
+            format!("NewAccount {{ g_strkey: \"{SOURCE_G}\", secret: Some(\"[REDACTED]\") }}")
+        );
+    }
+
+    /// A `NewAccount` without a secret prints `secret: None`.
+    #[test]
+    fn new_account_debug_prints_none_without_a_secret() {
+        let account = NewAccount {
+            g_strkey: SOURCE_G.to_owned(),
+            secret: None,
+        };
+        assert_eq!(
+            format!("{account:?}"),
+            format!("NewAccount {{ g_strkey: \"{SOURCE_G}\", secret: None }}")
         );
     }
 }

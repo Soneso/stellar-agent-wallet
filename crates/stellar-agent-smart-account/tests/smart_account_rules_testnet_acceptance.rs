@@ -122,7 +122,11 @@ fn rid() -> String {
 /// `(g_strkey, software_signer)`. The signer is `Box<dyn Signer + Send + Sync>`
 /// for direct passing to manager methods.
 fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = format!(
         "{}",
@@ -137,7 +141,11 @@ fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
 /// Generates a fresh deployer keypair wrapped in `DeployerKeypair::SecretEnv`
 /// for `deploy_smart_account`.
 fn fresh_deployer_keypair() -> (String, DeployerKeypair) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = format!(
         "{}",

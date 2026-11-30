@@ -1587,13 +1587,29 @@ pub enum ValidationError {
         detail: String,
     },
 
-    /// A mainnet profile was selected without an explicit profile flag.
-    #[error("profile `{name}` is a mainnet profile and loads only with `--profile {name}`; {}", named_by.mainnet_selection_description())]
+    /// A protected profile was selected without an explicit `--profile` flag.
+    #[error(
+        "profile `{name}` carries mainnet protections and loads only with `--profile {name}`; {}",
+        named_by.mainnet_selection_description()
+    )]
     MainnetRequiresExplicitProfile {
         /// The selected profile name.
         name: String,
         /// The input that supplied the profile name.
         named_by: crate::profile::ProfileNameSource,
+    },
+
+    /// A protected testnet profile cannot run actions that sign or submit on this build.
+    ///
+    /// # Wire code
+    ///
+    /// `"profile.protected_writes_unavailable"`.
+    #[error(
+        "profile `{profile}` selects mainnet-equivalent protections on testnet; this build refuses every action that signs or submits on it"
+    )]
+    ProtectedWritesUnavailable {
+        /// The protected testnet profile.
+        profile: String,
     },
 
     /// The selected profile's `policy_owner_key_id.service` names a different
@@ -2602,6 +2618,9 @@ impl ValidationError {
             Self::MainnetRequiresExplicitProfile { .. } => {
                 "profile.mainnet_requires_explicit_profile"
             }
+            Self::ProtectedWritesUnavailable { .. } => {
+                crate::profile::protections::PROTECTED_WRITES_UNAVAILABLE_CODE
+            }
             Self::ProfileHalted { .. } => crate::profile::halt::HALTED_CODE,
             Self::ProfileHaltUnreadable { .. } => crate::profile::halt::HALT_UNREADABLE_CODE,
             // Audit taxonomy code on a validation-class variant: see
@@ -2813,19 +2832,18 @@ pub enum NetworkError {
     #[error("the mainnet write was refused before submission; nothing was sent")]
     MainnetAuthorizationRefused,
 
-    /// The process uses a headless keyring backend, and mainnet needs a
-    /// platform keyring.
+    /// The process uses a headless keyring backend, and a profile with mainnet
+    /// protections needs a platform keyring.
     ///
     /// A headless backend keeps every keyring entry, the audit tip anchor
     /// among them, in one file on the same host with no generation or
     /// freshness witness. Restoring an older copy of that file together with a
     /// truncated audit log makes the two agree again, so the anchor cannot
-    /// prove the log was not rolled back. Mainnet readiness and
-    /// `profile enable-mainnet` refuse such a process. Testnet use of the
-    /// headless backends is unaffected.
+    /// prove the log was not rolled back. Audit readiness for a profile with
+    /// mainnet protections and `profile enable-mainnet` refuse such a process.
     #[error(
-        "mainnet needs a platform keyring; this process uses the {backend} keyring backend \
-         (STELLAR_AGENT_KEYRING_BACKEND), which serves testnet only. Unset \
+        "a profile with mainnet protections needs a platform keyring; this process uses the \
+         {backend} keyring backend (STELLAR_AGENT_KEYRING_BACKEND). Unset \
          STELLAR_AGENT_KEYRING_BACKEND and run with the platform keyring"
     )]
     MainnetKeyringBackendUnsupported {
@@ -4741,6 +4759,12 @@ mod tests {
                 "profile.mainnet_requires_explicit_profile",
             ),
             (
+                ValidationError::ProtectedWritesUnavailable {
+                    profile: "staging".to_owned(),
+                },
+                "profile.protected_writes_unavailable",
+            ),
+            (
                 ValidationError::ProfileHalted {
                     profile: "alice".to_owned(),
                     halted_at: "2026-10-31T12:00:00Z".to_owned(),
@@ -5175,6 +5199,11 @@ mod tests {
                     ValidationError::MainnetRequiresExplicitProfile {
                         name: name.clone(),
                         named_by: *named_by,
+                    }
+                }
+                ValidationError::ProtectedWritesUnavailable { profile } => {
+                    ValidationError::ProtectedWritesUnavailable {
+                        profile: profile.clone(),
                     }
                 }
                 ValidationError::ProfileNameMismatch { detail } => {

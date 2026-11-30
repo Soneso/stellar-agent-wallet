@@ -2850,15 +2850,41 @@ async fn sign_only_consumes_the_approval_before_it_returns_the_signature() {
     let xdr = fx.tx(vec![payment(muxed(A, None), 11 * XLM)]);
     let nonce = nonce_of(&pending(&fx.sign(xdr.clone()).await));
     let proof = fx.attest(&nonce, &xdr);
+    let path = fx
+        .dir
+        .path()
+        .join("approvals")
+        .join(format!("{}.toml", fx.server.profile_name_for_approval()));
+    let snapshot = std::fs::read(&path).unwrap();
     signed(&fx.sign_with(xdr.clone(), proof.clone()).await);
     let ApprovalKind::Consumed { outcome, .. } = fx.entry(&nonce).kind else {
         panic!("the signature spends the approval");
     };
     assert_eq!(outcome, ConsumedOutcome::Unknown);
     assert_eq!(
+        refused(&fx.sign_with(xdr.clone(), proof.clone()).await).0,
+        "policy.approval_consumed"
+    );
+    let mut store = fx.store();
+    store.allow_collection_with(|entry| entry.approval_nonce == nonce);
+    assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 1);
+    drop(store);
+    assert_eq!(
+        refused(&fx.sign_with(xdr.clone(), proof.clone()).await).0,
+        "policy.approval_consumed"
+    );
+    std::fs::remove_file(&path).unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        refused(&fx.sign_with(xdr.clone(), proof.clone()).await).0,
+        "policy.approval_consumed"
+    );
+    std::fs::write(path, snapshot).unwrap();
+    assert_eq!(
         refused(&fx.sign_with(xdr, proof).await).0,
         "policy.approval_consumed"
     );
+    assert_eq!(fx.sends(), 0);
 }
 
 /// The spend refuses an approval that is no longer pending, so a second
@@ -2875,7 +2901,7 @@ async fn a_spent_approval_releases_no_second_signature() {
     let refusal = fx.server.sep43_spend_approval(&nonce, &xdr).unwrap_err();
     assert_eq!(
         assert_business_envelope(&refusal).0,
-        "submission.record_unavailable"
+        "policy.approval_consumed"
     );
     let missing = fx.server.sep43_spend_approval("absent", &xdr).unwrap_err();
     assert_eq!(
@@ -3370,7 +3396,7 @@ pub(crate) static SPEND_FAULT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// A failed spend withholds the signature and leaves the approval pending,
-/// so the signing retry signs; a rejected approval is never spent.
+/// but the durable marker refuses its retry; a rejected approval is never spent.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
@@ -3390,11 +3416,14 @@ async fn a_failed_spend_withholds_the_signature() {
         ),
         "the approval stays pending"
     );
-    signed(&fx.sign_with(xdr.clone(), proof).await);
-    assert!(matches!(
-        fx.entry(&nonce).kind,
-        ApprovalKind::Consumed { .. }
-    ));
+    assert_eq!(
+        refused(&fx.sign_with(xdr.clone(), proof).await).0,
+        "policy.approval_consumed"
+    );
+    assert!(
+        !matches!(fx.entry(&nonce).kind, ApprovalKind::Consumed { .. }),
+        "the durable marker refuses without rewriting the pending payload"
+    );
 
     let rejected = fx.tx(vec![payment(muxed(A, None), 12 * XLM)]);
     let nonce = nonce_of(&pending(&fx.sign(rejected.clone()).await));
@@ -3411,7 +3440,7 @@ async fn a_failed_spend_withholds_the_signature() {
         .unwrap_err();
     assert_eq!(
         assert_business_envelope(&refusal).0,
-        "submission.record_unavailable"
+        "policy.approval_rejected"
     );
 }
 

@@ -45,6 +45,7 @@ pub mod account;
 pub mod audit_acquisition;
 pub mod builder;
 pub mod client;
+pub mod clock;
 pub mod context;
 pub mod counterparty;
 pub mod cross_check;
@@ -122,12 +123,14 @@ pub use fees::{
 };
 pub use friendbot::{
     ALLOWED_FRIENDBOT_HOSTS, FriendbotResult, FriendbotUrlError, default_friendbot_url,
-    fund_with_friendbot, redact_url_userinfo, validate_friendbot_url,
+    fund_with_friendbot, fund_with_friendbot_unchecked_development, redact_url_userinfo,
+    validate_friendbot_url,
 };
 pub use idempotent_submit::{reconcile_receipt, submit_transaction_idempotent};
 pub use keyring::{
-    KeyringSignHandle, enrolled_keyring_signer, init_platform_keyring_store, read_rpc_credential,
-    rpc_credential_present, signer_from_keyring, write_rpc_credential,
+    KeyringSignHandle, enrolled_keyring_signer, enrolled_keyring_signer_sync,
+    init_platform_keyring_store, read_rpc_credential, rpc_credential_present, signer_from_keyring,
+    write_rpc_credential,
 };
 pub use retry::RetryPolicy;
 pub use rpc_endpoint::{is_credential_error, profile_rpc_client};

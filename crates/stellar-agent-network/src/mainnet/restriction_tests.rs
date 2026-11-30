@@ -72,6 +72,7 @@ struct Facts {
     destination: String,
     asset: String,
     amount_stroops: i64,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
 }
 
 struct Evidence {
@@ -96,6 +97,10 @@ impl ToolsetGrantEvidence for Evidence {
             amount_stroops: self.facts.amount_stroops,
         }
     }
+
+    fn requirements(&self) -> stellar_agent_core::profile::ProtectionRequirements {
+        self.facts.requirements
+    }
 }
 
 impl Drop for Evidence {
@@ -119,6 +124,7 @@ impl Facts {
             destination: destination.to_owned(),
             asset: "native".to_owned(),
             amount_stroops: 10,
+            requirements: f.profile.protection_requirements(),
         }
     }
 

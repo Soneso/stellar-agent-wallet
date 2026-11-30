@@ -268,6 +268,17 @@ It also covers configuration and the user documentation: `README.md`,
 A change under `skills/stellar-agent-wallet/` also rebuilds the skill archive
 `skills/stellar-agent-wallet.zip` with `bash .github/scripts/package-skill.sh`.
 `bash .github/scripts/package-skill.sh --check` confirms the rebuilt archive.
+The script refuses source files containing CR bytes.
+`.gitattributes` makes a checkout of the skill folder use LF line endings on
+every platform.
+For an existing CRLF checkout, commit or stash any changes in the skill folder
+first.
+Then run this command to rewrite only that folder with LF line endings:
+
+```bash
+git -c core.autocrlf=false archive HEAD skills/stellar-agent-wallet/ | tar -xf -
+```
+
 A change to tests, CI, `.github/`, maintainer documentation, or contributor
 guidance alone adds no fragment.
 A documentation change picks its category like a code change.

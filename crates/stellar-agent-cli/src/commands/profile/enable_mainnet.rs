@@ -91,6 +91,10 @@ use stellar_agent_core::{
                 AuthorityStatus, PRESET_FEE_PER_OPERATION_STROOPS, TotalBound, summarize,
                 total_bounds,
             },
+            schema::{
+                DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS, LEGACY_PROTECTIONS_TABLE,
+                contract_transfer_max_fee_stroops, protections_item, protections_table_key,
+            },
             verified::{OwnerKeySource, PolicyInspection, PolicyLoad, inspect_verified_policy},
         },
     },
@@ -125,7 +129,7 @@ pub struct EnableMainnetArgs {
     #[arg(long, conflicts_with_all = ["check", "rotate"])]
     state: bool,
     /// Replace the installation nonce and bind the policy to it. A policy
-    /// without a `[mainnet]` table is bound in full.
+    /// whose protections table lacks a binding key is bound in full.
     #[arg(long)]
     rotate: bool,
 }
@@ -260,8 +264,10 @@ fn check_mainnet_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
     if !profile.chain_id.is_mainnet() {
         return Err((NOT_MAINNET.0, NOT_MAINNET.1.into()));
     }
-    stellar_agent_network::mainnet::audit_readiness::refuse_headless_keyring_backend()
-        .map_err(|e| (e.code(), e.to_string()))
+    stellar_agent_network::mainnet::audit_readiness::require_platform_keyring(
+        profile.protection_requirements(),
+    )
+    .map_err(|e| (e.code(), e.to_string()))
 }
 
 /// Runs the ceremony or its read-only inspection and renders a JSON envelope.
@@ -576,13 +582,16 @@ pub(super) fn execute(
     let nonce = zeroize::Zeroizing::new(stellar_agent_core::hex::encode(random.as_ref()));
     let digest = stellar_agent_core::hex::encode(&sha2::Sha256::digest(nonce.as_bytes()));
     let rewritten = rewrite_policy(&body, name, &host, &oracle_host, &digest, args.rotate)?;
-    // The result names the hosts the written `[mainnet]` table carries: a
+    // The result names the hosts the written protections table carries: a
     // rotation of a bound table keeps its signed hosts, and an absent or
     // non-string field reads as `null`.
     let written = parse_policy_body(&rewritten)?;
+    let written_table = protections_item(&written)
+        .ok()
+        .flatten()
+        .and_then(toml_edit::Item::as_table_like);
     let written_host = |key: &str| {
-        written
-            .get("mainnet")
+        written_table
             .and_then(|table| table.get(key))
             .and_then(toml_edit::Item::as_str)
             .map(str::to_owned)
@@ -685,7 +694,10 @@ fn next_steps(
             outcome.requirement == requirement && outcome.status == RequirementStatus::Passed
         })
     };
-    let mainnet = body.get("mainnet").and_then(toml_edit::Item::as_table_like);
+    let mainnet = protections_item(body)
+        .ok()
+        .flatten()
+        .and_then(toml_edit::Item::as_table_like);
     let has_fee_cap = passed("fee_cap");
     let has_ttl = mainnet
         .and_then(|table| table.get("authorization_ttl_seconds"))
@@ -1112,14 +1124,29 @@ fn usage_rows(bounds: &[TotalBound], usage: &[TotalUsage]) -> Option<serde_json:
         .map(serde_json::Value::from)
 }
 
+/// Whether `table` carries all three installation-binding identity keys.
+///
+/// A key counts as present regardless of its value type, so a rotation of a
+/// bound table with a malformed host preserves it instead of overwriting it.
+fn is_bound_protections_table(table: &dyn toml_edit::TableLike) -> bool {
+    ["profile", "endpoint_host", "oracle_host"]
+        .iter()
+        .all(|key| table.contains_key(key))
+}
+
 /// Writes the installation binding into the policy body.
 ///
-/// A first ceremony, and a rotation of a body without a `[mainnet]` table,
-/// bind in full: version 2, the profile, the endpoint host, the oracle host,
-/// and the nonce digest. A full binding also writes the preset fee cap,
-/// `classic_max_fee_per_op_stroops = 10000`, when the body states none, and
-/// keeps an authored cap. Every rewrite inserts an absent contract total fee
-/// bound and preserves an explicit value, including zero.
+/// A first ceremony, and a rotation of a body whose protections table is
+/// absent or lacks any of `profile`, `endpoint_host`, and `oracle_host`, bind
+/// in full: version 2, the profile, the endpoint host, the oracle host, and
+/// the nonce digest. A rotation of a bound table keeps its signed hosts and
+/// writes only the nonce digest. The binding goes into the table the body
+/// already carries (`[protections]` or `[mainnet]`), or `[mainnet]` when the
+/// body carries none; a body holding both tables is refused. A full binding
+/// also writes the preset fee cap, `classic_max_fee_per_op_stroops = 10000`,
+/// when the body states none, and keeps an authored cap. Every rewrite inserts
+/// an absent contract total fee bound and preserves an explicit value,
+/// including zero.
 fn rewrite_policy(
     body: &toml_edit::DocumentMut,
     name: &str,
@@ -1135,9 +1162,6 @@ fn rewrite_policy(
     ) {
         return Err(precondition("body_version: policy version must be 1 or 2"));
     }
-    use stellar_agent_core::policy::v1::schema::{
-        DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS, contract_transfer_max_fee_stroops,
-    };
     if contract_transfer_max_fee_stroops(&body)
         .map_err(|_| {
             precondition("contract_transfer_max_fee_stroops: must be an integer in 0..=4294967295")
@@ -1147,17 +1171,23 @@ fn rewrite_policy(
         body["contract_transfer_max_fee_stroops"] =
             toml_edit::value(i64::from(DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS));
     }
+    let table_key = protections_table_key(&body)
+        .map_err(|error| match error {
+            PolicyError::PolicyFileParseFailed { detail } => precondition(detail),
+            other => precondition(other.to_string()),
+        })?
+        .unwrap_or(LEGACY_PROTECTIONS_TABLE);
     let bound = body
-        .get("mainnet")
+        .get(table_key)
         .and_then(toml_edit::Item::as_table_like)
-        .is_some();
+        .is_some_and(is_bound_protections_table);
     if !rotate || !bound {
         body["version"] = toml_edit::value(2);
-        if !body.contains_key("mainnet") {
-            body["mainnet"] = toml_edit::Item::Table(toml_edit::Table::new());
+        if !body.contains_key(table_key) {
+            body[table_key] = toml_edit::Item::Table(toml_edit::Table::new());
         }
         let table = body
-            .get_mut("mainnet")
+            .get_mut(table_key)
             .and_then(toml_edit::Item::as_table_like_mut)
             .ok_or_else(|| {
                 precondition("mainnet_table: the policy [mainnet] entry must be a TOML table")
@@ -1175,7 +1205,7 @@ fn rewrite_policy(
         }
     }
     let table = body
-        .get_mut("mainnet")
+        .get_mut(table_key)
         .and_then(toml_edit::Item::as_table_like_mut)
         .ok_or_else(|| {
             precondition("mainnet_table: the policy [mainnet] entry must be a TOML table")
@@ -1447,7 +1477,10 @@ mod tests {
             let raw = std::fs::read_to_string(self.path()).unwrap();
             let mut doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
             doc.remove("signature");
-            doc["mainnet"]["classic_max_fee_per_op_stroops"] = toml_edit::value(500);
+            let table_key = protections_table_key(&doc)
+                .unwrap()
+                .unwrap_or(LEGACY_PROTECTIONS_TABLE);
+            doc[table_key]["classic_max_fee_per_op_stroops"] = toml_edit::value(500);
             doc["sequence"] = toml_edit::value(sequence);
             let authenticator = stellar_agent_test_support::webauthn::fixture_authenticator();
             let mut list = toml_edit::Array::new();
@@ -1463,7 +1496,7 @@ mod tests {
                 );
                 list.push(credential);
             }
-            doc["mainnet"]["approval_credentials"] = toml_edit::value(list);
+            doc[table_key]["approval_credentials"] = toml_edit::value(list);
             doc.to_string()
         }
         /// Completes the rewritten policy with a fee cap, `sequence` and the
@@ -2855,11 +2888,11 @@ mod tests {
             .unwrap();
         assert_eq!(doc["mainnet"]["oracle_host"].as_str(), Some(ORACLE));
     }
-    /// A rotation of a bound table that names no oracle host string reports
-    /// none: the written table keeps its absent or non-string `oracle_host`.
+    /// A rotation of a table without `oracle_host` binds in full, while a
+    /// bound table with a non-string `oracle_host` keeps it and reports none.
     #[test]
     #[serial]
-    fn rotate_of_a_bound_table_without_an_oracle_host_reports_none() {
+    fn rotate_binds_absent_oracle_host_in_full_and_keeps_non_string_oracle_host() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2880,17 +2913,29 @@ mod tests {
             std::fs::write(fixture.path(), doc.to_string()).unwrap();
             fixture.args.rotate = true;
             let output = fixture.run().unwrap();
-            assert_eq!(output["oracle_host"], serde_json::Value::Null, "{output}");
+            if absent {
+                assert_eq!(output["oracle_host"], ORACLE, "{output}");
+            } else {
+                assert_eq!(output["oracle_host"], serde_json::Value::Null, "{output}");
+            }
             assert_eq!(output["endpoint_host"], "rpc.example.invalid", "{output}");
             let doc = std::fs::read_to_string(fixture.path())
                 .unwrap()
                 .parse::<toml_edit::DocumentMut>()
                 .unwrap();
-            assert_eq!(
-                doc["mainnet"].get("oracle_host").is_none(),
-                absent,
-                "absent={absent}"
-            );
+            if absent {
+                assert_eq!(
+                    doc["mainnet"]["oracle_host"].as_str(),
+                    Some(ORACLE),
+                    "absent={absent}"
+                );
+            } else {
+                assert_eq!(
+                    doc["mainnet"].get("oracle_host").is_none(),
+                    absent,
+                    "absent={absent}"
+                );
+            }
         }
     }
     #[test]
@@ -5418,6 +5463,399 @@ mod tests {
             !no_sig.iter().any(|h| h.contains("sign-policy")),
             "{no_sig:?}"
         );
+    }
+
+    fn alias_doc(raw: &str) -> toml_edit::DocumentMut {
+        let mut doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
+        let table = doc.remove("mainnet").expect("fixture must carry [mainnet]");
+        doc.insert("protections", table);
+        doc
+    }
+
+    #[test]
+    #[serial]
+    fn rewrite_policy_and_next_steps_support_protections_table_alias() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        use stellar_agent_core::policy::v1::canonical::canonical_bytes;
+
+        let digest = "a".repeat(64);
+        let bound_legacy: toml_edit::DocumentMut = FULL.parse().unwrap();
+        let bound_alias = alias_doc(FULL);
+        let rewritten_bound_legacy = rewrite_policy(
+            &bound_legacy,
+            "operator",
+            "other.example.invalid",
+            "other-oracle.example.invalid",
+            &digest,
+            true,
+        )
+        .unwrap();
+        let rewritten_bound_alias = rewrite_policy(
+            &bound_alias,
+            "operator",
+            "other.example.invalid",
+            "other-oracle.example.invalid",
+            &digest,
+            true,
+        )
+        .unwrap();
+        let bound_alias_doc: toml_edit::DocumentMut = rewritten_bound_alias.parse().unwrap();
+        assert!(bound_alias_doc.contains_key("protections"));
+        assert!(!bound_alias_doc.contains_key("mainnet"));
+        assert_eq!(
+            bound_alias_doc["protections"]["installation_nonce_sha256"].as_str(),
+            Some(digest.as_str())
+        );
+        assert_eq!(
+            canonical_bytes(&rewritten_bound_alias).unwrap(),
+            canonical_bytes(&rewritten_bound_legacy).unwrap()
+        );
+
+        let mut empty_legacy: toml_edit::DocumentMut = FULL.parse().unwrap();
+        empty_legacy["mainnet"] = toml_edit::Item::Table(toml_edit::Table::new());
+        let mut empty_alias: toml_edit::DocumentMut = FULL.parse().unwrap();
+        empty_alias.remove("mainnet");
+        empty_alias["protections"] = toml_edit::Item::Table(toml_edit::Table::new());
+        let rewritten_empty_legacy = rewrite_policy(
+            &empty_legacy,
+            "operator",
+            "rpc.example.invalid",
+            ORACLE,
+            &digest,
+            false,
+        )
+        .unwrap();
+        let rewritten_empty_alias = rewrite_policy(
+            &empty_alias,
+            "operator",
+            "rpc.example.invalid",
+            ORACLE,
+            &digest,
+            false,
+        )
+        .unwrap();
+        let empty_alias_doc: toml_edit::DocumentMut = rewritten_empty_alias.parse().unwrap();
+        assert!(empty_alias_doc.contains_key("protections"));
+        assert!(!empty_alias_doc.contains_key("mainnet"));
+        assert_eq!(
+            empty_alias_doc["protections"]["profile"].as_str(),
+            Some("operator")
+        );
+        assert_eq!(
+            empty_alias_doc["protections"]["endpoint_host"].as_str(),
+            Some("rpc.example.invalid")
+        );
+        assert_eq!(
+            empty_alias_doc["protections"]["oracle_host"].as_str(),
+            Some(ORACLE)
+        );
+        assert_eq!(
+            canonical_bytes(&rewritten_empty_alias).unwrap(),
+            canonical_bytes(&rewritten_empty_legacy).unwrap()
+        );
+
+        let mut both: toml_edit::DocumentMut = FULL.parse().unwrap();
+        let copy = both.get("mainnet").unwrap().clone();
+        both.insert("protections", copy);
+        assert_eq!(
+            rewrite_policy(
+                &both,
+                "operator",
+                "rpc.example.invalid",
+                ORACLE,
+                &digest,
+                false
+            )
+            .unwrap_err(),
+            (
+                "profile.enable_mainnet_precondition",
+                "the policy file holds both [protections] and [mainnet]; keep one table".to_owned()
+            )
+        );
+
+        let profile = Fixture::profile();
+        assert_eq!(
+            next_steps("operator", &profile, &bound_alias, true),
+            next_steps("operator", &profile, &bound_legacy, true)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn ceremony_reports_hosts_from_protections_table_alias() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let legacy_fixture = Fixture::new();
+        let mut legacy_doc: toml_edit::DocumentMut = FULL.parse().unwrap();
+        for key in [
+            "profile",
+            "endpoint_host",
+            "oracle_host",
+            "installation_nonce_sha256",
+        ] {
+            legacy_doc["mainnet"]
+                .as_table_like_mut()
+                .unwrap()
+                .remove(key);
+        }
+        legacy_fixture.sign(&legacy_doc.to_string());
+        let legacy_output = legacy_fixture.run().unwrap();
+
+        let alias_fixture = Fixture::new();
+        let alias = alias_doc(&legacy_doc.to_string());
+        alias_fixture.sign(&alias.to_string());
+        let alias_output = alias_fixture.run().unwrap();
+
+        let written_alias: toml_edit::DocumentMut = std::fs::read_to_string(alias_fixture.path())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(written_alias.contains_key("protections"));
+        assert!(!written_alias.contains_key("mainnet"));
+        let expected_endpoint = written_alias["protections"]["endpoint_host"]
+            .as_str()
+            .unwrap();
+        let expected_oracle = written_alias["protections"]["oracle_host"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            alias_output["endpoint_host"].as_str(),
+            Some(expected_endpoint)
+        );
+        assert_eq!(alias_output["oracle_host"].as_str(), Some(expected_oracle));
+        assert_eq!(
+            alias_output["endpoint_host"],
+            legacy_output["endpoint_host"]
+        );
+        assert_eq!(alias_output["oracle_host"], legacy_output["oracle_host"]);
+    }
+
+    #[test]
+    #[serial]
+    fn rotate_binds_in_full_a_table_without_its_binding() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        for (table_key, other_key) in [("mainnet", "protections"), ("protections", "mainnet")] {
+            let mut fixture = Fixture::new();
+            let mut body: toml_edit::DocumentMut = FULL.parse().unwrap();
+            for key in [
+                "profile",
+                "endpoint_host",
+                "oracle_host",
+                "installation_nonce_sha256",
+            ] {
+                body["mainnet"].as_table_like_mut().unwrap().remove(key);
+            }
+            body["sequence"] = toml_edit::value(7);
+            if table_key == "protections" {
+                let table = body.remove("mainnet").unwrap();
+                body.insert("protections", table);
+            }
+            fixture.sign(&body.to_string());
+            let before = std::fs::read(fixture.path()).unwrap();
+
+            // (1) First run fails on policy rewrite after storing the nonce.
+            let failed = fixture.run_with(
+                |entry| {
+                    fixture.append_audit(&entry);
+                    Ok(())
+                },
+                |_, _| Err(std::io::Error::other("injected")),
+            );
+            assert_eq!(
+                failed.unwrap_err(),
+                (
+                    "profile.enable_mainnet_precondition",
+                    "policy rewrite: injected".to_owned()
+                ),
+                "{table_key}"
+            );
+            let first_nonce = get(&fixture.nonce_ref()).expect("first nonce must be stored");
+            assert_eq!(
+                std::fs::read(fixture.path()).unwrap(),
+                before,
+                "{table_key}"
+            );
+
+            // (2) Run without --rotate refuses with nonce_exists.
+            assert_eq!(
+                fixture.run().unwrap_err().0,
+                "profile.enable_mainnet_nonce_exists",
+                "{table_key}"
+            );
+
+            // (3) Run with --rotate binds in full and reports written hosts.
+            fixture.args.rotate = true;
+            let output = fixture
+                .run_with(
+                    |entry| {
+                        fixture.append_audit(&entry);
+                        Ok(())
+                    },
+                    atomic_write_string,
+                )
+                .unwrap();
+            let rotated_nonce = get(&fixture.nonce_ref()).unwrap();
+            assert_ne!(rotated_nonce, first_nonce, "{table_key}");
+            let expected_digest =
+                stellar_agent_core::hex::encode(&sha2::Sha256::digest(rotated_nonce.as_bytes()));
+            let written: toml_edit::DocumentMut = std::fs::read_to_string(fixture.path())
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(written.contains_key(table_key), "{table_key}");
+            assert!(!written.contains_key(other_key), "{table_key}");
+            assert_eq!(
+                written[table_key]["profile"].as_str(),
+                Some("operator"),
+                "{table_key}"
+            );
+            assert_eq!(
+                written[table_key]["endpoint_host"].as_str(),
+                Some("rpc.example.invalid"),
+                "{table_key}"
+            );
+            assert_eq!(
+                written[table_key]["oracle_host"].as_str(),
+                Some(ORACLE),
+                "{table_key}"
+            );
+            assert_eq!(
+                written[table_key]["installation_nonce_sha256"].as_str(),
+                Some(expected_digest.as_str()),
+                "{table_key}"
+            );
+            assert_eq!(
+                output["endpoint_host"],
+                serde_json::json!("rpc.example.invalid"),
+                "{table_key}: {output}"
+            );
+            assert_eq!(
+                output["oracle_host"],
+                serde_json::json!(ORACLE),
+                "{table_key}: {output}"
+            );
+
+            // (4) Written body passes provisioning validation and signs/verifies at sequence 8.
+            stellar_agent_core::policy::v1::verified::validate_provisioning_body(
+                &written,
+                &fixture.profile,
+            )
+            .unwrap();
+            let verified = fixture.sign_rewritten_and_verify(8);
+            assert_eq!(verified.sequence(), 8, "{table_key}");
+            let final_doc: toml_edit::DocumentMut = std::fs::read_to_string(fixture.path())
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(final_doc.contains_key(table_key), "{table_key}");
+            assert!(!final_doc.contains_key(other_key), "{table_key}");
+        }
+    }
+
+    #[test]
+    fn rotate_binding_completeness_preserves_bound_and_binds_incomplete() {
+        let digest = "b".repeat(64);
+        for table_key in ["mainnet", "protections"] {
+            // Bound table (all three identity keys present) keeps its signed hosts.
+            let mut bound: toml_edit::DocumentMut = FULL.parse().unwrap();
+            if table_key == "protections" {
+                let table = bound.remove("mainnet").unwrap();
+                bound.insert("protections", table);
+            }
+            let preserved: toml_edit::DocumentMut = rewrite_policy(
+                &bound,
+                "new-profile",
+                "new-rpc.example.invalid",
+                "new-oracle.example.invalid",
+                &digest,
+                true,
+            )
+            .unwrap()
+            .parse()
+            .unwrap();
+            assert_eq!(
+                preserved[table_key]["profile"].as_str(),
+                Some("operator"),
+                "{table_key}"
+            );
+            assert_eq!(
+                preserved[table_key]["endpoint_host"].as_str(),
+                Some("rpc.example.invalid"),
+                "{table_key}"
+            );
+            assert_eq!(
+                preserved[table_key]["oracle_host"].as_str(),
+                Some(ORACLE),
+                "{table_key}"
+            );
+            assert_eq!(
+                preserved[table_key]["installation_nonce_sha256"].as_str(),
+                Some(digest.as_str()),
+                "{table_key}"
+            );
+
+            // Incomplete tables: profile alone, two hosts without profile,
+            // profile with only one host, and empty table.
+            for (label, keep_keys) in [
+                ("profile_only", &["profile"][..]),
+                (
+                    "hosts_without_profile",
+                    &["endpoint_host", "oracle_host"][..],
+                ),
+                (
+                    "profile_and_endpoint_only",
+                    &["profile", "endpoint_host"][..],
+                ),
+                ("profile_and_oracle_only", &["profile", "oracle_host"][..]),
+                ("empty", &[][..]),
+            ] {
+                let mut doc: toml_edit::DocumentMut = FULL.parse().unwrap();
+                doc.remove("mainnet");
+                let mut table = toml_edit::Table::new();
+                for key in keep_keys {
+                    table.insert(key, toml_edit::value("old.example.invalid"));
+                }
+                doc.insert(table_key, toml_edit::Item::Table(table));
+                let rebound: toml_edit::DocumentMut = rewrite_policy(
+                    &doc,
+                    "new-profile",
+                    "new-rpc.example.invalid",
+                    "new-oracle.example.invalid",
+                    &digest,
+                    true,
+                )
+                .unwrap()
+                .parse()
+                .unwrap();
+                assert_eq!(
+                    rebound[table_key]["profile"].as_str(),
+                    Some("new-profile"),
+                    "{table_key}/{label}"
+                );
+                assert_eq!(
+                    rebound[table_key]["endpoint_host"].as_str(),
+                    Some("new-rpc.example.invalid"),
+                    "{table_key}/{label}"
+                );
+                assert_eq!(
+                    rebound[table_key]["oracle_host"].as_str(),
+                    Some("new-oracle.example.invalid"),
+                    "{table_key}/{label}"
+                );
+                assert_eq!(
+                    rebound[table_key]["installation_nonce_sha256"].as_str(),
+                    Some(digest.as_str()),
+                    "{table_key}/{label}"
+                );
+            }
+        }
     }
 
     include!("enable_mainnet_authoring_tests.rs");

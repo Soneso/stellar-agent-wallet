@@ -1802,7 +1802,7 @@ mod tests {
             let store = PersistedWindowStore::for_profile(core.name());
             let opened = OperationRecorder::new(&store, core.profile(), &mut Rows, "open")
                 .open(&OpenRequest {
-                    business_id: BusinessId::parse("floor-header").unwrap(),
+                    business_id: Some(BusinessId::parse("floor-header").unwrap()),
                     tool: OperationTool::CliPay,
                     kind: OperationKind::Pay,
                     intent: IntentSlot::Canonical {

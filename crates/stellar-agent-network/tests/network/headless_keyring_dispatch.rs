@@ -92,17 +92,50 @@ fn init_platform_keyring_store_dispatches_to_headless_env_backend() {
 }
 
 /// The active backend follows `STELLAR_AGENT_KEYRING_BACKEND` when no headless
-/// store is registered, and mainnet readiness refuses every value but the
-/// platform keyring with `network.mainnet_keyring_backend_unsupported`.
+/// store is registered; `require_platform_keyring` refuses every value but the
+/// platform keyring with `network.mainnet_keyring_backend_unsupported` for
+/// protected profiles and accepts standard profiles.
 #[test]
 #[serial]
-fn the_requested_backend_is_the_active_backend_and_only_the_platform_serves_mainnet() {
+fn the_requested_backend_is_the_active_backend_and_only_the_platform_serves_protected_profiles() {
+    use stellar_agent_core::profile::{ProtectionSetting, schema::Profile};
     use stellar_agent_network::keyring::{KeyringBackend, active_keyring_backend};
-    use stellar_agent_network::mainnet::audit_readiness::refuse_headless_keyring_backend;
+    use stellar_agent_network::mainnet::audit_readiness::require_platform_keyring;
+
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+    let mainnet = Profile::builder_mainnet_named(
+        "backend-mainnet",
+        "https://rpc.example.invalid",
+        "s",
+        "a",
+        "n",
+        "a",
+    )
+    .build()
+    .protection_requirements();
+    let protected_testnet =
+        Profile::builder_testnet_named("backend-protected-testnet", "s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build()
+            .protection_requirements();
+    let standard_testnet =
+        Profile::builder_testnet_named("backend-standard-testnet", "s", "a", "n", "a")
+            .build()
+            .protection_requirements();
+    assert!(mainnet.is_protected());
+    assert!(protected_testnet.is_protected());
+    assert!(!standard_testnet.is_protected());
 
     stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
     assert_eq!(active_keyring_backend(), KeyringBackend::Platform);
-    refuse_headless_keyring_backend().expect("the platform keyring serves mainnet");
+    require_platform_keyring(mainnet).expect("the platform keyring serves mainnet");
+    require_platform_keyring(protected_testnet)
+        .expect("the platform keyring serves protected testnet");
+    require_platform_keyring(standard_testnet)
+        .expect("the platform keyring serves standard testnet");
 
     for (requested, expected) in [
         ("headless-env", KeyringBackend::HeadlessEnv),
@@ -111,13 +144,23 @@ fn the_requested_backend_is_the_active_backend_and_only_the_platform_serves_main
     ] {
         let _guard = EnvGuard::set(&[(stellar_agent_headless_keyring::BACKEND_ENV_VAR, requested)]);
         assert_eq!(active_keyring_backend(), expected, "{requested}");
-        let err = refuse_headless_keyring_backend().unwrap_err();
-        assert_eq!(
-            err.code(),
-            "network.mainnet_keyring_backend_unsupported",
-            "{requested}"
-        );
-        assert!(err.message().contains(expected.label()), "{err}");
+        for (label, requirements) in [
+            ("mainnet", mainnet),
+            ("protected-testnet", protected_testnet),
+        ] {
+            let err = require_platform_keyring(requirements).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "network.mainnet_keyring_backend_unsupported",
+                "{requested} ({label})"
+            );
+            assert!(
+                err.message().contains(expected.label()),
+                "{requested} ({label}): {err}"
+            );
+        }
+        require_platform_keyring(standard_testnet)
+            .expect("a headless backend serves standard testnet");
     }
     assert_eq!(active_keyring_backend(), KeyringBackend::Platform);
 }

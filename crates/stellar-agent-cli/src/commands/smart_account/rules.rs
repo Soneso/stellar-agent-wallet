@@ -78,14 +78,17 @@ use stellar_agent_core::profile::{Profile, ResolvedProfileName};
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_network::NetworkContext;
 use stellar_agent_smart_account::error::SaError;
-use stellar_agent_smart_account::managers::credentials::CredentialsManager;
+use stellar_agent_smart_account::managers::credentials::{
+    CredentialsManager, webauthn_signer_key_data,
+};
 use stellar_agent_smart_account::managers::rules::{
     ContextRuleDefinition, ContextRuleManager, ContextRuleManagerConfig, ContextRuleSignerInput,
     DELEGATED_SIGNER_ADDRESS_REASON, InstallRuleOutput, OZ_MAX_NAME_SIZE, OZ_MAX_POLICIES,
-    OZ_MAX_SIGNERS, PinStatus, RuleContext, SmartAccountAddress,
-    VerifyPinsResult as SaVerifyPinsResult, decode_context_type_from_scval,
-    decode_policy_count_from_scval, parse_c_strkey_to_smart_account,
-    parse_delegated_signer_address, parse_g_strkey_to_signer_address,
+    OZ_MAX_SIGNERS, PinStatus, RuleContext, RuleDefinitionError, SmartAccountAddress,
+    VerifyPinsResult as SaVerifyPinsResult, check_rule_signer_count,
+    decode_context_type_from_scval, decode_policy_count_from_scval,
+    parse_c_strkey_to_smart_account, parse_delegated_signer_address,
+    parse_g_strkey_to_signer_address,
 };
 use stellar_agent_smart_account::managers::signers::SPENDING_LIMIT_POSITIVE_REASON;
 use stellar_agent_smart_account::simple_threshold_policy::build_simple_threshold_install_param;
@@ -102,7 +105,8 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
-    CommonArgsView, CommonHandlerContext, ReadArgsView, ReadHandlerContext, SignerSourceFlags,
+    CommonArgsView, CommonHandlerContext, ED25519_VERIFIER_ADDRESS_INVALID, ReadArgsView,
+    ReadHandlerContext, SignerSourceFlags, VERIFIER_REGISTRY_ADDRESS_INVALID,
     construct_signers_manager_from_fields, impl_common_args_view, impl_read_args_view,
     load_command_profile, map_access_error, open_audit_writer_read_only, open_verifier_registry,
     validate_source_account,
@@ -123,23 +127,37 @@ use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
 const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Cap-enforcement helpers
+// Rule validation adapters and policy cap helper
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Returns `Err(ContextRuleCapsExceeded { kind: Signer, … })` when
-/// `signer_total > OZ_MAX_SIGNERS`.  The on-chain `TooManySigners = 3010`
-/// error is the authoritative last-line defence; this check gives the
-/// operator an actionable error before the simulate/submit cycle.
-fn enforce_signer_cap(signer_total: usize) -> Result<(), ValidationError> {
-    if signer_total > OZ_MAX_SIGNERS as usize {
-        let attempted = u32::try_from(signer_total).unwrap_or(u32::MAX);
-        return Err(ValidationError::ContextRuleCapsExceeded {
-            kind: CapKind::Signer,
-            attempted,
-            max: OZ_MAX_SIGNERS,
-        });
+/// Maps shared definition faults to the CLI's error codes and messages.
+fn rule_definition_error(error: RuleDefinitionError) -> ValidationError {
+    match error {
+        RuleDefinitionError::NoSigners => ValidationError::address_check(
+            "at least one of --signer-delegated, --signer-webauthn, or \
+                        --signer-ed25519 is required",
+        ),
+        RuleDefinitionError::TooManySigners { attempted } => {
+            ValidationError::ContextRuleCapsExceeded {
+                kind: CapKind::Signer,
+                attempted: u32::try_from(attempted).unwrap_or(u32::MAX),
+                max: OZ_MAX_SIGNERS,
+            }
+        }
+        RuleDefinitionError::NameEmpty => {
+            ValidationError::address_check("--name must not be empty")
+        }
+        RuleDefinitionError::NameTooLong { name_len } => ValidationError::RuleNameTooLong {
+            name_len,
+            max: OZ_MAX_NAME_SIZE,
+        },
+        RuleDefinitionError::NoDelegatedFallback {
+            external_signer_count,
+        } => ValidationError::PasskeyOnlyRuleNoDelegatedFallback {
+            credential_count: external_signer_count,
+        },
+        other => ValidationError::address_check(other.to_string()),
     }
-    Ok(())
 }
 
 /// Returns `Err(ContextRuleCapsExceeded { kind: Policy, … })` when adding one
@@ -528,7 +546,7 @@ pub struct CreateArgs {
     ///
     /// # Passkey-only fallback
     ///
-    /// When no `--signer-delegated` entries are present, pass
+    /// When no `--signer-delegated` entry is a G-strkey account, pass
     /// `--accept-no-delegated-fallback` to acknowledge the passkey-only risk.
     #[arg(long = "signer-webauthn", value_name = "CREDENTIAL_NAME",
           num_args = 1.., action = clap::ArgAction::Append)]
@@ -737,24 +755,16 @@ async fn create_run(args: &CreateArgs) -> i32 {
         );
     }
 
-    // Require at least one signer of any kind.
-    if args.signer_delegated.is_empty()
-        && args.signer_webauthn.is_empty()
-        && args.signer_ed25519.is_empty()
-    {
+    let signer_total =
+        args.signer_delegated.len() + args.signer_webauthn.len() + args.signer_ed25519.len();
+    if let Err(error) = check_rule_signer_count(signer_total) {
         return emit_error(
-            &WalletError::Validation(ValidationError::address_check(
-                "at least one of --signer-delegated, --signer-webauthn, or \
-                        --signer-ed25519 is required",
-            )),
+            &WalletError::Validation(rule_definition_error(error)),
             args.common.output,
             &request_id,
         );
     }
 
-    // The delegated signers are parsed before the fallback check, which
-    // counts the account delegates among them: an invalid strkey refuses
-    // first.
     let mut delegated_addresses: Vec<SmartAccountAddress> =
         Vec::with_capacity(args.signer_delegated.len());
     for s in &args.signer_delegated {
@@ -762,71 +772,6 @@ async fn create_run(args: &CreateArgs) -> i32 {
             Ok(address) => delegated_addresses.push(address),
             Err(e) => return emit_error(&e, args.common.output, &request_id),
         }
-    }
-
-    // Refuse an External-only rule without explicit acknowledgement. When
-    // the signers are WebAuthn or first-class Ed25519 with no account
-    // delegate as fallback, the operator must pass
-    // --accept-no-delegated-fallback: a lost authenticator device or rule
-    // seed leaves such a rule permanently inaccessible.
-    let external_signer_count = args.signer_webauthn.len() + args.signer_ed25519.len();
-    if let Some(refusal) = no_delegated_fallback_refusal(
-        &delegated_addresses,
-        external_signer_count,
-        args.accept_no_delegated_fallback,
-    ) {
-        // Print a stderr warning banner before the JSON refusal.
-        #[allow(
-            clippy::print_stderr,
-            reason = "passkey-only risk acknowledgement banner"
-        )]
-        {
-            eprintln!();
-            eprintln!(
-                "WARNING: External-only context rule — no delegated (ed25519 G-key) fallback \
-                 signer."
-            );
-            eprintln!(
-                "  If the authenticator device or rule seed is lost, this rule will be \
-                 permanently inaccessible."
-            );
-            eprintln!(
-                "  To acknowledge this risk and proceed, add: --accept-no-delegated-fallback"
-            );
-            eprintln!();
-        }
-        return emit_error(
-            &WalletError::Validation(refusal),
-            args.common.output,
-            &request_id,
-        );
-    }
-
-    // Pre-simulate signer-cap check: count the combined total of delegated +
-    // webauthn + ed25519 signers BEFORE any network call and refuse
-    // fail-CLOSED when the total exceeds OZ_MAX_SIGNERS. The on-chain
-    // enforcement (`TooManySigners = 3010`) is the authoritative last-line
-    // defence; this check gives the operator an actionable error with the
-    // rule-rotation alternative before the simulate/submit cycle is reached.
-    let signer_total =
-        args.signer_delegated.len() + args.signer_webauthn.len() + args.signer_ed25519.len();
-    if let Err(e) = enforce_signer_cap(signer_total) {
-        return emit_error(&WalletError::Validation(e), args.common.output, &request_id);
-    }
-
-    // Name-length pre-flight: OZ `MAX_NAME_SIZE = 20` bytes. The on-chain
-    // `NameTooLong = 3015` panic is the authoritative last-line defence; this
-    // check gives the operator an actionable `validation.rule_name_too_long`
-    // error before any RPC call.
-    if args.name.len() > OZ_MAX_NAME_SIZE {
-        return emit_error(
-            &WalletError::Validation(ValidationError::RuleNameTooLong {
-                name_len: args.name.len(),
-                max: OZ_MAX_NAME_SIZE,
-            }),
-            args.common.output,
-            &request_id,
-        );
     }
 
     // `smart-account rules create` does not currently support --policy flags; if/when
@@ -870,9 +815,18 @@ async fn create_run(args: &CreateArgs) -> i32 {
             }
         };
 
-        let verifier_sc_addr = match parse_c_strkey(&verifier_entry.address) {
+        let verifier_sc_addr = match parse_c_strkey_to_smart_account(&verifier_entry.address) {
             Ok(addr) => addr,
-            Err(e) => return emit_error(&e, args.common.output, &request_id),
+            Err(e) => {
+                return emit_error(
+                    &WalletError::SmartAccount {
+                        wire_code: e.wire_code(),
+                        message: VERIFIER_REGISTRY_ADDRESS_INVALID.to_owned(),
+                    },
+                    args.common.output,
+                    &request_id,
+                );
+            }
         };
 
         // Load the selected profile's passkeys registry read-only (no approval
@@ -915,65 +869,18 @@ async fn create_run(args: &CreateArgs) -> i32 {
                 }
             };
 
-            if metadata.public_key_sec1_b64.is_empty() {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(
-                        "--signer-webauthn: credential is missing public_key_sec1_b64 (delete and re-register)",
-                    )),
-                    args.common.output,
-                    &request_id,
-                );
-            }
-
-            // Decode public key (65-byte uncompressed SEC1 P-256 point).
-            let pubkey_bytes = match base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(&metadata.public_key_sec1_b64)
-            {
-                Ok(b) => b,
-                Err(_) => {
+            let pubkey_data = match webauthn_signer_key_data(&metadata) {
+                Ok(data) => data,
+                Err(error) => {
                     return emit_error(
-                        &WalletError::Validation(ValidationError::address_check(
-                            "--signer-webauthn: public_key_sec1_b64 is not valid base64url",
-                        )),
+                        &WalletError::Validation(ValidationError::address_check(format!(
+                            "--signer-webauthn: {error}"
+                        ))),
                         args.common.output,
                         &request_id,
                     );
                 }
             };
-            if pubkey_bytes.len() != 65 {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(format!(
-                        "--signer-webauthn: public_key_sec1_b64 decodes to {} bytes, expected 65",
-                        pubkey_bytes.len()
-                    ))),
-                    args.common.output,
-                    &request_id,
-                );
-            }
-
-            // Decode credential_id bytes.
-            let credential_id_bytes = match base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(&metadata.credential_id_b64url)
-            {
-                Ok(b) => b,
-                Err(_) => {
-                    return emit_error(
-                        &WalletError::Validation(ValidationError::address_check(
-                            "--signer-webauthn: credential_id_b64url is not valid base64url",
-                        )),
-                        args.common.output,
-                        &request_id,
-                    );
-                }
-            };
-
-            // pubkey_data = pubkey_65_bytes || credential_id_bytes.
-            // Per the OZ `canonicalize_key` WebAuthn verifier convention:
-            //   keyData = stored.publicKey + credIdBytes
-            // The exact concatenation is canonical and MUST NOT be reordered.
-            let mut pubkey_data = Vec::with_capacity(65 + credential_id_bytes.len());
-            pubkey_data.extend_from_slice(&pubkey_bytes);
-            pubkey_data.extend_from_slice(&credential_id_bytes);
 
             signers.push(ContextRuleSignerInput::External {
                 verifier: verifier_sc_addr.clone(),
@@ -1012,10 +919,20 @@ async fn create_run(args: &CreateArgs) -> i32 {
                 }
             }
         };
-        let ed25519_verifier_sc_addr = match parse_c_strkey(&ed25519_verifier_c_strkey) {
-            Ok(addr) => addr,
-            Err(e) => return emit_error(&e, args.common.output, &request_id),
-        };
+        let ed25519_verifier_sc_addr =
+            match parse_c_strkey_to_smart_account(&ed25519_verifier_c_strkey) {
+                Ok(addr) => addr,
+                Err(e) => {
+                    return emit_error(
+                        &WalletError::SmartAccount {
+                            wire_code: e.wire_code(),
+                            message: ED25519_VERIFIER_ADDRESS_INVALID.to_owned(),
+                        },
+                        args.common.output,
+                        &request_id,
+                    );
+                }
+            };
 
         for hex_pubkey in &args.signer_ed25519 {
             let key_data = match hex::decode(hex_pubkey) {
@@ -1060,6 +977,46 @@ async fn create_run(args: &CreateArgs) -> i32 {
         Err(e) => return emit_error(&e, args.common.output, &request_id),
     };
 
+    let definition = match ContextRuleDefinition::new_checked(
+        context_type,
+        args.name.clone(),
+        valid_until,
+        signers,
+        vec![],
+        args.accept_no_delegated_fallback,
+    ) {
+        Ok(definition) => definition,
+        Err(error) => {
+            if matches!(error, RuleDefinitionError::NoDelegatedFallback { .. }) {
+                // Print a stderr warning banner before the JSON refusal.
+                #[allow(
+                    clippy::print_stderr,
+                    reason = "passkey-only risk acknowledgement banner"
+                )]
+                {
+                    eprintln!();
+                    eprintln!(
+                        "WARNING: External-only context rule — no delegated (ed25519 G-key) fallback \
+                 signer."
+                    );
+                    eprintln!(
+                        "  If the authenticator device or rule seed is lost, this rule will be \
+                 permanently inaccessible."
+                    );
+                    eprintln!(
+                        "  To acknowledge this risk and proceed, add: --accept-no-delegated-fallback"
+                    );
+                    eprintln!();
+                }
+            }
+            return emit_error(
+                &WalletError::Validation(rule_definition_error(error)),
+                args.common.output,
+                &request_id,
+            );
+        }
+    };
+
     // `create_run` builds its own context/manager here rather than going through
     // `prepare_write_context` because it has substantial pre-validation above.
     // The explicit `context_rule_manager()` call is required to wire the
@@ -1081,14 +1038,6 @@ async fn create_run(args: &CreateArgs) -> i32 {
         Ok(m) => m,
         Err(e) => return emit_error(&e, args.common.output, &request_id),
     };
-
-    let definition = ContextRuleDefinition::new(
-        context_type,
-        args.name.clone(),
-        valid_until,
-        signers,
-        vec![],
-    );
 
     let signers_count = definition.signers_count();
     let auth_rule_ids: Vec<ContextRuleId> = args
@@ -3282,28 +3231,6 @@ fn parse_delegated_signer_for_rule(s: &str) -> Result<SmartAccountAddress, Walle
     })
 }
 
-/// The `validation.passkey_only_rule_no_delegated_fallback` refusal of a rule
-/// with `external_signer_count` External signers and no account among the
-/// `delegated` signers, unless `accept_no_delegated_fallback` acknowledges it.
-///
-/// Only an account delegate is a fallback signer: its key keeps the rule
-/// usable when the External signers are lost. A contract delegate is not a
-/// key the operator holds.
-fn no_delegated_fallback_refusal(
-    delegated: &[SmartAccountAddress],
-    external_signer_count: usize,
-    accept_no_delegated_fallback: bool,
-) -> Option<ValidationError> {
-    let account_delegates = delegated
-        .iter()
-        .filter(|address| matches!(address, SmartAccountAddress::Account(_)))
-        .count();
-    (account_delegates == 0 && external_signer_count > 0 && !accept_no_delegated_fallback)
-        .then_some(ValidationError::PasskeyOnlyRuleNoDelegatedFallback {
-            credential_count: external_signer_count,
-        })
-}
-
 /// Resolves a policy contract address for `add-policy`: an explicit
 /// `--policy` override, else the network's registered address for `kind`
 /// looked up via `getter`. Fail-closed with an actionable hint naming
@@ -3718,16 +3645,105 @@ mod tests {
         assert_eq!(back.pinned_verifier_executable_refs, vec![None, Some(pin)]);
     }
 
+    #[test]
+    fn create_rule_definition_error_mapping() {
+        use RuleDefinitionError as E;
+        use stellar_agent_smart_account::managers::rules::SignerInputFault;
+        for (error, code, message) in [
+            (
+                E::NoSigners,
+                "validation.address_invalid",
+                "at least one of --signer-delegated, --signer-webauthn, or --signer-ed25519 is required",
+            ),
+            (
+                E::TooManySigners { attempted: 16 },
+                "validation.context_rule_caps_exceeded",
+                "cannot add Signer #16",
+            ),
+            (
+                E::NameEmpty,
+                "validation.address_invalid",
+                "--name must not be empty",
+            ),
+            (
+                E::NameTooLong { name_len: 21 },
+                "validation.rule_name_too_long",
+                "21",
+            ),
+            (
+                E::NoDelegatedFallback {
+                    external_signer_count: 2,
+                },
+                "validation.passkey_only_rule_no_delegated_fallback",
+                "external-only rule refused: 2 ",
+            ),
+            (
+                E::DuplicateSigner {
+                    first: 0,
+                    second: 1,
+                },
+                "validation.address_invalid",
+                "signers[1] repeats signers[0]",
+            ),
+            (
+                E::Signer {
+                    index: 2,
+                    fault: SignerInputFault::KeyDataEmpty,
+                },
+                "validation.address_invalid",
+                "signers[2]: External signer pubkey is empty",
+            ),
+        ] {
+            let mapped = rule_definition_error(error);
+            assert_eq!(mapped.code(), code);
+            assert!(mapped.to_string().contains(message), "{mapped}");
+        }
+        assert!(matches!(
+            rule_definition_error(E::TooManySigners {
+                attempted: usize::MAX
+            }),
+            ValidationError::ContextRuleCapsExceeded {
+                kind: CapKind::Signer,
+                attempted: u32::MAX,
+                max: OZ_MAX_SIGNERS,
+            }
+        ));
+    }
+
+    #[test]
+    fn create_rule_requires_signers() {
+        assert_eq!(
+            check_rule_signer_count(0),
+            Err(RuleDefinitionError::NoSigners)
+        );
+        let error = ContextRuleDefinition::new_checked(
+            RuleContext::Default,
+            "rule".to_owned(),
+            None,
+            vec![],
+            vec![],
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error, RuleDefinitionError::NoSigners);
+        let mapped = rule_definition_error(error);
+        assert_eq!(mapped.code(), "validation.address_invalid");
+        assert_eq!(
+            mapped.to_string(),
+            "at least one of --signer-delegated, --signer-webauthn, or --signer-ed25519 is required"
+        );
+    }
+
     // ── Per-rule signer cap at `smart-account rules create` ─────────────────────────
     //
-    // These tests call the real `enforce_signer_cap` helper (also used by
+    // These tests call the shared `check_rule_signer_count` helper (also used by
     // `create_run`) to verify the guard boundary.  Any inversion or deletion
     // of the `>` predicate in the helper causes these tests to fail.
 
     /// 16 `--signer-delegated` args exceed OZ_MAX_SIGNERS.
     ///
     /// Parses args via the clap harness, then feeds the count to
-    /// `enforce_signer_cap`.  The helper must return
+    /// `check_rule_signer_count` through the CLI error mapping. The mapping returns
     /// `Err(ContextRuleCapsExceeded { kind: Signer, attempted: 16, max: 15 })`.
     #[test]
     fn create_16_delegated_signers_exceeds_cap() {
@@ -3754,7 +3770,8 @@ mod tests {
         assert_eq!(total, 16);
 
         // Call the real guard — NOT the predicate directly.
-        let err = enforce_signer_cap(total)
+        let err = check_rule_signer_count(total)
+            .map_err(rule_definition_error)
             .expect_err("enforce_signer_cap must return Err for 16 signers");
         let wallet_err = WalletError::Validation(err);
         assert_eq!(wallet_err.code(), "validation.context_rule_caps_exceeded");
@@ -3776,7 +3793,7 @@ mod tests {
     /// 16 `--signer-webauthn` args exceed OZ_MAX_SIGNERS.
     ///
     /// WebAuthn args are resolved via the passkeys registry at `create_run`
-    /// time; the cap check fires before that resolution.  `enforce_signer_cap`
+    /// time; the cap check fires before that resolution. `check_rule_signer_count`
     /// must return `Err` for 16 webauthn-only entries.
     #[test]
     fn create_16_webauthn_signers_exceeds_cap() {
@@ -3798,7 +3815,8 @@ mod tests {
         let parsed = CreateArgsHarness::parse_from(argv);
         let total = parsed.args.signer_delegated.len() + parsed.args.signer_webauthn.len();
         assert_eq!(total, 16);
-        enforce_signer_cap(total)
+        check_rule_signer_count(total)
+            .map_err(rule_definition_error)
             .expect_err("enforce_signer_cap must return Err for 16 webauthn signers");
     }
 
@@ -3850,7 +3868,8 @@ mod tests {
             + parsed.args.signer_webauthn.len()
             + parsed.args.signer_ed25519.len();
         assert_eq!(total, 16);
-        enforce_signer_cap(total)
+        check_rule_signer_count(total)
+            .map_err(rule_definition_error)
             .expect_err("enforce_signer_cap must return Err for 16 ed25519 signers");
     }
 
@@ -3877,14 +3896,15 @@ mod tests {
         let parsed = CreateArgsHarness::parse_from(argv);
         let total = parsed.args.signer_delegated.len() + parsed.args.signer_webauthn.len();
         assert_eq!(total, 16, "8 + 8 = 16 total signers");
-        enforce_signer_cap(total)
+        check_rule_signer_count(total)
+            .map_err(rule_definition_error)
             .expect_err("enforce_signer_cap must return Err for 16 total signers");
     }
 
     /// Exactly 15 `--signer-delegated` does NOT trigger cap.
     ///
     /// Boundary condition: `OZ_MAX_SIGNERS` exactly is allowed.
-    /// `enforce_signer_cap` must return `Ok(())` for 15 signers — if the
+    /// `check_rule_signer_count` must return `Ok(())` for 15 signers — if the
     /// predicate were `>=` instead of `>`, this assertion would fail.
     #[test]
     fn create_exactly_15_signers_does_not_exceed_cap() {
@@ -3905,7 +3925,8 @@ mod tests {
         let total = parsed.args.signer_delegated.len() + parsed.args.signer_webauthn.len();
         assert_eq!(total, 15, "exactly 15 signers at boundary");
         // Must be Ok — the guard allows exactly OZ_MAX_SIGNERS signers.
-        enforce_signer_cap(total)
+        check_rule_signer_count(total)
+            .map_err(rule_definition_error)
             .expect("enforce_signer_cap must return Ok(()) for exactly 15 signers");
     }
 
@@ -6335,10 +6356,33 @@ mod tests {
     /// it.
     #[test]
     fn only_an_account_delegate_is_the_passkey_fallback_signer() {
+        let check = |delegated: &[SmartAccountAddress], external_count: usize, accept| {
+            let mut signers: Vec<_> = delegated
+                .iter()
+                .cloned()
+                .map(|address| ContextRuleSignerInput::Delegated { address })
+                .collect();
+            signers.extend(
+                (0..external_count).map(|index| ContextRuleSignerInput::External {
+                    verifier: parse_c_strkey(&contract_strkey(0x23)).unwrap(),
+                    pubkey_data: vec![index as u8],
+                }),
+            );
+            ContextRuleDefinition::new_checked(
+                RuleContext::Default,
+                "rule".to_owned(),
+                None,
+                signers,
+                vec![],
+                accept,
+            )
+            .map_err(rule_definition_error)
+            .err()
+        };
         let contract = parse_delegated_signer_for_rule(&contract_strkey(0x22)).unwrap();
         let account = parse_delegated_signer_for_rule(SIMULATE_SENTINEL_G).unwrap();
 
-        let refusal = no_delegated_fallback_refusal(std::slice::from_ref(&contract), 1, false)
+        let refusal = check(std::slice::from_ref(&contract), 1, false)
             .expect("a contract delegate is not a fallback signer");
         assert_eq!(
             refusal.code(),
@@ -6352,15 +6396,15 @@ mod tests {
         ));
 
         assert!(
-            no_delegated_fallback_refusal(std::slice::from_ref(&contract), 1, true).is_none(),
+            check(std::slice::from_ref(&contract), 1, true).is_none(),
             "the acknowledgement admits a contract-delegate rule"
         );
         assert!(
-            no_delegated_fallback_refusal(&[account, contract], 1, false).is_none(),
+            check(&[account, contract.clone()], 1, false).is_none(),
             "an account delegate is the fallback signer"
         );
         assert!(
-            no_delegated_fallback_refusal(&[], 0, false).is_none(),
+            check(&[contract], 0, false).is_none(),
             "a rule without External signers needs no fallback"
         );
     }

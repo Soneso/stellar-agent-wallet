@@ -1625,7 +1625,7 @@ pub(crate) mod tests {
         let store = PersistedWindowStore::for_profile(context.profile_name());
         let opened = OperationRecorder::new(&store, context.profile(), &mut NoRows, "fixture")
             .open(&OpenRequest {
-                business_id: BusinessId::parse(business_id).unwrap(),
+                business_id: Some(BusinessId::parse(business_id).unwrap()),
                 tool: OperationTool::CliPay,
                 kind: OperationKind::Pay,
                 intent: envelope_slot(&[7; 32], envelope, envelope_max_time(envelope).unwrap()),

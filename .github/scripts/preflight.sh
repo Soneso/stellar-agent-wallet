@@ -99,7 +99,10 @@ usage() {
 # workflows. The line order is the order of --list, of the run, and of the
 # table.
 registry_records() {
-  local FEATURES_EXCEPT_MAINNET_WRITE
+  local FEATURES_EXCEPT_MAINNET_WRITE quoted_base
+  # The resolved base enters a command that execute_gate evals, so it is
+  # shell-quoted: a revision with spaces or braces stays one argument.
+  printf -v quoted_base '%q' "${BASE-}"
   FEATURES_EXCEPT_MAINNET_WRITE=$(python3 - <<'PYFEATURES'
 import glob
 import pathlib
@@ -132,6 +135,8 @@ self-test:test-check-feature-discipline.py	python3 .github/scripts/test-check-fe
 self-test:test-check-binary-marker.sh	bash .github/scripts/test-check-binary-marker.sh	-	ci.yml	feature-discipline	Self-test feature discipline and assertions
 self-test:test-release-checks.sh	bash .github/scripts/test-release-checks.sh	-	ci.yml	feature-discipline	Self-test feature discipline and assertions
 self-test:test-check-provenance.py	python3 .github/scripts/test-check-provenance.py --mutations	-	ci.yml	feature-discipline	Self-test feature discipline and assertions
+consolidation	python3 .github/scripts/check-consolidation.py base $quoted_base	-	ci.yml	feature-discipline	Check the consolidation inventory
+self-test:test-check-consolidation.py	python3 .github/scripts/test-check-consolidation.py --mutations	-	ci.yml	feature-discipline	Self-test feature discipline and assertions
 workflow-invariants	python3 .github/scripts/check-workflow-invariants.py	yaml	ci.yml	release-contracts	Check the workflow structure and the label sync
 self-test:test-check-coverage.py	python3 .github/scripts/test-check-coverage.py	-	ci.yml	release-contracts	Self-test the coverage floor gate
 self-test:test-check-crates-exist.sh	bash .github/scripts/test-check-crates-exist.sh	jq	ci.yml	release-contracts	Self-test the crates.io existence check
@@ -425,6 +430,8 @@ select_for_path() {
     Cargo.toml | */Cargo.toml | Cargo.lock | .github/workflows/* | .github/actions/* | .github/scripts/* | Cross.toml | .cargo/config* | */.cargo/config* | */build.rs | crates/*.rs | docs/maintainers/building.md)
       select_gate feature-discipline
       select_gate self-test:test-check-feature-discipline.py
+      select_gate consolidation
+      select_gate self-test:test-check-consolidation.py
       ;;
   esac
   case "$path" in

@@ -626,7 +626,7 @@ A revoked record refuses with `approval.revoked` before that reacquisition.
 A refusal keeps its wire code, such as `approval.evidence_capacity` or `audit.outbox_evidence_unusable`, and exposes no approval block.
 The payment producer binds its recovery entry after the reservation; a retained binding of the same payment refuses with `approval.entry_inconsistent`.
 A crash between the reservation and the inbox insert leaves a reserved record without an entry, and a retry refuses with `approval.not_found`.
-No route, MCP or CLI, rebuilds the entry: its absence is indistinguishable from an entry that was rejected and then collected, and a rejection lives only in the unauthenticated inbox.
+No route, MCP or CLI, rebuilds the entry: its absence is indistinguishable from an entry that was rejected and then deleted, and a rejection lives only in the unauthenticated inbox. Collection retains a rejected payload until its expiry.
 A lost entry of an outer toolset approval leaves the operation open when the payment's own rules allow it.
 A toolset preparation of that record refuses with `approval.not_found`, and so does a toolset commit whose nonce the running server still holds; after a restart that commit refuses with `nonce.expired`.
 A direct `stellar_pay_commit` still completes it under policy authority, because the allowing rule needs no approval.
@@ -773,10 +773,12 @@ A submission recorded through the pending row, the window-state reset, and an
 x402 payment require repair before and after their pre-action row.
 The pending row maps the refusal to `submission.record_unavailable`; the reset
 and x402 use `audit.chain_key_unavailable`. The detail names the sub-code.
-A pending-row refusal before the row writes no receipt and no row. After the
-row, the recorder attempts the release of the reservation, a
-`value_action_failed` row under `submission.record_unavailable` that closes
-the pending row, and the removal of the receipt, each best-effort and logged.
+For an unexposed submission, an anchor refusal before receipt claiming writes
+no receipt and no row. After the row, cleanup attempts reservation release,
+a `value_action_failed` row and receipt removal, each best-effort and logged.
+For an exposed intent, receipt claiming precedes the first anchor check.
+Refusal retains existing records and attempts reservation recording, the
+submitted mark and approval consumption. No send starts.
 On the authorized mainnet path, an anchor that still does not cover the
 pending row refuses with `network.mainnet_authorization_refused`, and the
 closing row carries that code.

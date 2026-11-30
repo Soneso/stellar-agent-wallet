@@ -1,0 +1,644 @@
+# The consolidation donor manifest. check-consolidation.py checks it; see its docstring.
+schema = 1
+baseline = "0ddf274f0b36d964e19a1ba7e3898157115caa8e"
+landed = ["consolidation-gates", "consolidation-donors", "protection-requirements"]
+
+# Changes in merge order.
+change = [
+  {key = "consolidation-gates", depends = [], change = "Add the monotonic feature-gate inventory and the minimal change manifest."},
+  {key = "consolidation-donors", depends = ["consolidation-gates"], change = "Add the checked donor manifest and the source-scanning suite inventory."},
+  {key = "consolidation-prefix-ci", depends = ["consolidation-gates"], change = "Add prefix CI over every stack commit in both feature states and its evidence check."},
+  {key = "protection-requirements", depends = [], change = "Add the versioned protections setting to the core profile schema and loader, derive effective requirements from the stored chain and setting before overlays, share profile defaults, extend CLI init, and latch protected-testnet runtime writes."},
+  {key = "signed-policy-chain-binding", depends = ["protection-requirements"], change = "Bind the actual chain into the signed policy schema, canonical encoding, presets and sign-policy, with the protections table spelling and its legacy alias, keeping existing mainnet bytes unchanged."},
+  {key = "feature-independent-policy-verification", depends = ["signed-policy-chain-binding"], change = "Verify the minimum policy and the enablement in both builds with actual-chain rule matching, and construct the MCP mainnet context only with the feature, actual mainnet and enablement, so an enabled mainnet profile starts read-only without the feature."},
+  {key = "admission-before-effects", depends = ["feature-independent-policy-verification"], change = "Order admission and profile access at startup so build, halt and freshness refusals precede every RPC, key and state effect."},
+  {key = "audit-acquisition-core", depends = [], change = "Share audit writer acquisition, delivery and their delegates across the CLI and MCP surfaces, keeping the synthesized-profile exception explicit."},
+  {key = "audit-readiness-requirements", depends = ["audit-acquisition-core", "protection-requirements"], change = "Select audit readiness from the effective requirements so protected provenance needs a keyed, anchored history."},
+  {key = "chain-aware-endpoint-probes", depends = ["admission-before-effects"], change = "Share one chain-aware endpoint and protocol probe with provider rules; a mainnet probe without the feature sends no request."},
+  {key = "enrollment-signer-ceremony", depends = ["feature-independent-policy-verification", "chain-aware-endpoint-probes"], change = "Check owner and signer identity in enrollment and the signer ceremony before any backend or device access."},
+  {key = "key-scope-signer-binding", depends = ["enrollment-signer-ceremony"], change = "Enforce key scope and bind-signer rules so incompatible authority cannot share keys."},
+  {key = "witness-readiness-fee-caps", depends = ["chain-aware-endpoint-probes"], change = "Share the witness, readiness and signed fee cap checks so required evidence cannot be skipped."},
+  {key = "checked-write-context", depends = ["protection-requirements", "admission-before-effects", "witness-readiness-fee-caps"], change = "Generalize the checked write context over a sealed chain marker, add the checked testnet constructor in both builds, and compare stored protection and secondary RPC with chain, primary RPC and oracle."},
+  {key = "operation-provenance-storage", depends = ["protection-requirements"], change = "Bind operation storage, projection and provenance to the actual chain, read old formats, and retain supplied business IDs with replay protection."},
+  {key = "integrity-notices-reset", depends = ["operation-provenance-storage"], change = "Run the protected integrity, notice, reset and open-count checks in both builds so a protection switch cannot erase obligations."},
+  {key = "exposure-accounting", depends = ["operation-provenance-storage"], change = "Share the exposure, accounting and budget transitions with chain equality and checked arithmetic."},
+  {key = "pre-send-recorder-core", depends = ["audit-acquisition-core", "exposure-accounting"], change = "Replace the duplicated pre-send persistence with one transactional recorder core; the trait wrappers delegate until their callers migrate."},
+  {key = "policy-views-floors", depends = ["feature-independent-policy-verification", "exposure-accounting"], change = "Share policy views and floors on the observed account and the core counterparty allowlist; standard excess denies and protected excess requires approval."},
+  {key = "approval-consumption-store", depends = ["operation-provenance-storage"], change = "Share approval witness, durable and store consumption so spent authority survives collection, restore and restart."},
+  {key = "approval-recovery-migration", depends = ["approval-consumption-store"], change = "Carry protection through approval recovery and version migration; wrong or ambiguous links refuse."},
+  {key = "approval-reuse-orphans", depends = ["approval-recovery-migration"], change = "Give approval reuse and orphan coordination one owner so concurrent reuse yields one authority."},
+  {key = "consent-publication", depends = ["audit-acquisition-core", "approval-reuse-orphans"], change = "Share the publication and consent transaction and the decision-time helper in both builds; a delivery failure blocks the signer."},
+  {key = "passkey-chain-verification", depends = ["feature-independent-policy-verification", "approval-recovery-migration", "consent-publication"], change = "Verify passkey assertions and attestations against the actual chain, origin and credential."},
+  {key = "local-consent-admission", depends = ["passkey-chain-verification"], change = "Apply protected admission to the core views, the approval UI listener and the approve commands; operator status stays exempt and non-consuming."},
+  {key = "remote-consent-origin", depends = ["passkey-chain-verification"], change = "Gate the remote approval authority and listener on the signed origin, pin and profile before binding."},
+  {key = "protection-provisioning-ceremonies", depends = ["audit-readiness-requirements", "key-scope-signer-binding", "witness-readiness-fee-caps", "exposure-accounting", "local-consent-admission", "remote-consent-origin"], change = "Complete init, enablement, credential and serve ceremonies so a protected profile can be provisioned while runtime writes stay latched."},
+  {key = "clock-helper-move", depends = [], change = "Move the existing clock helper and its imports to their shared owner without changing its body."},
+  {key = "refusal-classification-core", depends = ["clock-helper-move"], change = "Share the overlapping store-error refusal classification and generalize the `from_store` helpers, keeping contextual codes and unique vocabulary."},
+  {key = "requirement-selected-bounds", depends = ["clock-helper-move", "protection-requirements", "witness-readiness-fee-caps"], change = "Select transaction time bounds from the effective requirements in the builder and its eight classic build and prepare callers."},
+  {key = "commit-bounds-trustline-fee-gate", depends = ["requirement-selected-bounds"], change = "Apply the same bounds to the four MCP commits and make the trustline fee gate mandatory under protected requirements."},
+  {key = "generic-authorization-representation", depends = ["checked-write-context", "exposure-accounting", "approval-recovery-migration"], change = "Introduce one authorization representation and header over sealed chain and use markers; the mainnet aliases delegate."},
+  {key = "authorization-claim-consume-checks", depends = ["generic-authorization-representation", "consent-publication", "passkey-chain-verification"], change = "Share the authorization claim, consume and expiry checks and make `ConsumeExpect::new` available in both builds."},
+  {key = "resolver-requests", depends = ["authorization-claim-consume-checks", "commit-bounds-trustline-fee-gate"], change = "Generalize the resolver requests and operation contexts so they carry the checked chain identity."},
+  {key = "resolver-endpoint-policy-witness-checks", depends = ["resolver-requests", "key-scope-signer-binding", "policy-views-floors", "passkey-chain-verification"], change = "Share the resolver's endpoint, policy, witness and final checks, parameterize the descriptor chain, and make the approval-bound helper available in both builds."},
+  {key = "resolver-floor-reservation-restriction", depends = ["resolver-endpoint-policy-witness-checks", "exposure-accounting", "policy-views-floors"], change = "Share the resolver's floor, reservation, restriction and invalidation checks and generalize restriction binding."},
+  {key = "classic-authorization-mint", depends = ["resolver-floor-reservation-restriction", "consent-publication", "commit-bounds-trustline-fee-gate"], change = "Generalize canonical prepare and rebuild and the classic mint, with the witness anchor and retained-intent inspection."},
+  {key = "soroban-authorization-use", depends = ["classic-authorization-mint"], change = "Generalize the Soroban intent, use and submit checks and bind them to the actual network and invocation."},
+  {key = "message-authorization-receipts", depends = ["classic-authorization-mint"], change = "Generalize message authorization and its one-use receipts with an actual-chain message domain."},
+  {key = "typed-signing-payloads", depends = ["soroban-authorization-use", "message-authorization-receipts"], change = "Seal the typed transaction and Soroban signing payloads so raw domains cannot bypass authority."},
+  {key = "envelope-device-signing", depends = ["typed-signing-payloads"], change = "Share envelope, software and hardware signing so the claim precedes device access and verification agrees."},
+  {key = "keyring-payload-signing", depends = ["envelope-device-signing"], change = "Route keyring signing through the sealed payloads with the same bindings and intervals."},
+  {key = "sep43-checked-soroban-signing", depends = ["keyring-payload-signing"], change = "Make the SEP-43 authorized Soroban entry signing path available under checked authority in both builds."},
+  {key = "sep10-checked-sessions", depends = ["message-authorization-receipts", "keyring-payload-signing"], change = "Make SEP-10 preparation and completion use the checked message authorization; the test transport stays test-only."},
+  {key = "submission-engine-core", depends = ["pre-send-recorder-core", "keyring-payload-signing"], change = "Merge the authorized and unauthorized submit engines into one decode, pre-send, send and poll function with restriction detachment and lease lifetime in both builds."},
+  {key = "oracle-outcome-verification", depends = ["submission-engine-core", "chain-aware-endpoint-probes", "witness-readiness-fee-caps"], change = "Verify negative outcomes against the actual-chain oracle; a primary failure alone does not release protected exposure."},
+  {key = "status-receipt-selection", depends = ["chain-aware-endpoint-probes", "integrity-notices-reset", "oracle-outcome-verification"], change = "Share status, scheduling and receipt selection: the target is selected first and retained provenance decides."},
+  {key = "recovery-settlement-core", depends = ["exposure-accounting", "status-receipt-selection"], change = "Share recovery and settlement with paired evidence and one authorization-bound read deadline in both builds."},
+  {key = "recorder-execution-binding", depends = ["soroban-authorization-use", "message-authorization-receipts", "oracle-outcome-verification", "recovery-settlement-core"], change = "Share the recorder binding and execution delegates so audit and recovery observation timing agree, and retire the obsolete pre-send wrappers."},
+  {key = "execution-completion-core", depends = ["recorder-execution-binding"], change = "Share execution completion so sign refusal, late signature and post-send failure keep the same attempt and hold state."},
+  {key = "acceptance-provider-preflight", depends = ["chain-aware-endpoint-probes", "witness-readiness-fee-caps", "protection-provisioning-ceremonies"], change = "Add the acceptance preflight that checks independent testnet endpoints, operators and protocol."},
+  {key = "acceptance-platform-keyring", depends = ["acceptance-provider-preflight", "audit-readiness-requirements", "key-scope-signer-binding"], change = "Provision the platform keyring and a signed protected profile and enablement in the acceptance driver."},
+  {key = "acceptance-browser-origin", depends = ["acceptance-platform-keyring", "protection-provisioning-ceremonies"], change = "Wire browser and remote-origin acceptance for signed origin, enrollment and consent delivery."},
+  {key = "acceptance-live-classic-payment", depends = ["checked-write-context", "execution-completion-core", "acceptance-browser-origin"], change = "Add a thin live classic-payment driver in the CLI acceptance harness that calls the shared library steps through an acceptance-only unlock."},
+  {key = "acceptance-live-negative-replay", depends = ["acceptance-live-classic-payment", "recovery-settlement-core"], change = "Add live replay, expired-consent, unavailable-oracle and recovery cases to the CLI acceptance harness."},
+  {key = "policy-dispatch-snapshot", depends = ["policy-views-floors", "status-receipt-selection", "recovery-settlement-core"], change = "Share the policy dispatch and snapshot step so both surfaces give the same first denial and read-admission order."},
+  {key = "payment-observations", depends = ["policy-dispatch-snapshot"], change = "Share the payment observations: balances, liabilities, reserve, memo and sequence before approval."},
+  {key = "payment-validation-fees", depends = ["payment-observations"], change = "Share payment validation, intent normalization and fee precedence."},
+  {key = "create-account-observations-fees", depends = ["policy-dispatch-snapshot"], change = "Share the create-account observations, the unified reserve and affordability rule and fee resolution."},
+  {key = "claim-preparation-guards", depends = ["policy-dispatch-snapshot"], change = "Share claim preparation, guards and fees so policy precedes the claimant, predicate and trustline guards; MCP claim gains an optional fee."},
+  {key = "trustline-observations-fees", depends = ["policy-dispatch-snapshot"], change = "Share the trustline observations, build and fees: reserve delta, issuer flags and fee caps."},
+  {key = "clawback-consent-coordination", depends = ["consent-publication", "passkey-chain-verification", "trustline-observations-fees"], change = "Share clawback-consent coordination so consent stays authenticated and the issuer check fresh."},
+  {key = "mcp-checked-admission", depends = ["admission-before-effects", "checked-write-context", "protection-provisioning-ceremonies", "execution-completion-core", "policy-dispatch-snapshot"], change = "Construct the checked testnet context at MCP startup in both builds and generalize the MCP guard, admission, freshness and shared preparation helpers."},
+  {key = "x402-authority-hooks", depends = ["witness-readiness-fee-caps", "checked-write-context", "soroban-authorization-use", "sep43-checked-soroban-signing", "recovery-settlement-core"], change = "Generalize the x402 proofs, intent, operation hooks and release so they bind the actual chain in both builds."},
+  {key = "mcp-x402-business-entry", depends = ["mcp-checked-admission", "x402-authority-hooks", "operation-provenance-storage", "execution-completion-core"], change = "Generalize the MCP x402 business entry, pending approval and step implementation so retained authority works without the feature."},
+  {key = "mcp-x402-create-execution", depends = ["execution-completion-core", "policy-dispatch-snapshot", "x402-authority-hooks", "mcp-checked-admission", "mcp-x402-business-entry"], change = "Share the MCP x402 create-payment execution and payee probe and run the protected path without the feature."},
+  {key = "x402-identity-gate", depends = ["sep10-checked-sessions", "checked-write-context"], change = "Generalize the x402 identity gate, its inputs, session and exports over the checked SEP-10 message authorization."},
+  {key = "x402-required-identity-interface", depends = ["execution-completion-core", "policy-dispatch-snapshot", "mcp-x402-create-execution", "x402-identity-gate", "mcp-x402-business-entry"], change = "Define the required identity interface in x402, inject it from MCP and convert the MCP authenticated-payment donor; a failed gate gives no payment."},
+  {key = "vault-deposit-inspection", depends = ["policy-dispatch-snapshot"], change = "Share the vault deposit inspection of pins, roles, assets and strategies, with policy before the operation guard."},
+  {key = "vault-withdrawal-inspection", depends = ["vault-deposit-inspection"], change = "Share the vault withdrawal inspection and limits with the same trust and guard order."},
+  {key = "vault-execution-bounds", depends = ["execution-completion-core", "vault-withdrawal-inspection"], change = "Bound vault execution by the profile timeout and share its audit and sequence hooks."},
+  {key = "dex-execution-checks", depends = ["execution-completion-core", "policy-dispatch-snapshot"], change = "Share the DEX source, deadline and execution checks: early invalid-source refusal and a bounded timeout."},
+  {key = "mpp-prepare-policy", depends = ["policy-dispatch-snapshot"], change = "Evaluate MPP prepare policy with a commit lookahead before any preparation state opens."},
+  {key = "mpp-commit-authority", depends = ["mpp-prepare-policy"], change = "Recheck and spend the approval once at MPP commit; a failed commit releases no credential."},
+  {key = "mpp-clock-audit-callbacks", depends = ["refusal-classification-core", "mpp-commit-authority"], change = "Share the MPP clock and audit callbacks with a typed clock failure; the primary error wins."},
+  {key = "cli-build-refusal-routing", depends = ["checked-write-context", "execution-completion-core"], change = "Limit the CLI build refusal to actual mainnet and route context and backend selection so protected testnet works without the feature."},
+  {key = "cli-confirmation-business-entry", depends = ["cli-build-refusal-routing", "clawback-consent-coordination"], change = "Make CLI confirmation and business entry follow the effective requirements for summary, consent and IDs."},
+  {key = "mcp-classic-business-entry-routing", depends = ["mcp-checked-admission", "execution-completion-core", "policy-dispatch-snapshot", "clawback-consent-coordination"], change = "Route the classic MCP business entry and canonical commit by effective requirements and provenance."},
+  {key = "cli-classic-dispatch", depends = ["cli-confirmation-business-entry", "payment-validation-fees", "create-account-observations-fees", "claim-preparation-guards", "clawback-consent-coordination"], change = "Dispatch the four CLI classic commands by effective requirements, not by chain."},
+  {key = "mcp-classic-prepare-dispatch", depends = ["mcp-classic-business-entry-routing", "payment-validation-fees", "create-account-observations-fees", "claim-preparation-guards", "clawback-consent-coordination"], change = "Dispatch the four MCP classic prepares by effective requirements and refuse only actual mainnet without the feature."},
+  {key = "mcp-classic-commit-freshness", depends = ["mcp-classic-business-entry-routing", "mcp-classic-prepare-dispatch", "execution-completion-core"], change = "Route the four MCP classic commits by effective requirements and check pay freshness before asset and amount parsing."},
+  {key = "trace-parity-matrix", depends = ["cli-classic-dispatch", "mcp-classic-prepare-dispatch", "mcp-classic-commit-freshness"], change = "Add the test-only trace-parity matrix over modes, surfaces, feature states and requirements."},
+  {key = "smart-account-definition-validation", depends = [], change = "Share smart-account rule definition and signer validation so malformed inputs refuse the same way on both surfaces."},
+  {key = "rule-proposal-install", depends = ["smart-account-definition-validation"], change = "Share rule proposal and install coordination; the approval is spent before the install and the CLI operator authority stays explicit."},
+  {key = "rule-read-source", depends = ["protection-requirements", "smart-account-definition-validation"], change = "Share the rule reads with an explicit source input that protected enumeration requires."},
+  {key = "toolset-grant-evidence", depends = ["protection-requirements"], change = "Add the toolset grant facts and trait in core and the runtime's evidence implementation."},
+  {key = "toolset-restriction-lease", depends = ["classic-authorization-mint", "oracle-outcome-verification", "toolset-grant-evidence"], change = "Integrate the toolset restriction and lease into network execution so the grant stays live through outcome handling."},
+  {key = "toolset-policy-delegates", depends = ["execution-completion-core", "policy-dispatch-snapshot", "payment-validation-fees", "toolset-restriction-lease", "mcp-classic-commit-freshness", "trace-parity-matrix"], change = "Share the toolset policy and delegates: context first, outer policy before the nonce, one effect per replay."},
+  {key = "strict-funding-entries", depends = [], change = "Validate every Friendbot URL in the normal funding entry and add the explicit CLI development entry and the separate test funding entry."},
+  {key = "balance-fee-validation", depends = ["policy-dispatch-snapshot"], change = "Share balance and fee-statistics validation and the endpoint context: address normalization, asset cap and endpoint binding."},
+  {key = "sep43-supplied-envelope-workflow", depends = ["sep43-checked-soroban-signing", "sep10-checked-sessions", "execution-completion-core", "policy-dispatch-snapshot"], change = "Share the SEP-43 supplied-envelope workflow: effects bound and approval spent before the signature returns."},
+  {key = "lower-entry-staged-guards", depends = ["protection-requirements", "keyring-payload-signing", "oracle-outcome-verification"], change = "Guard the fee-bump, idempotent-submit and staged entries so no lower entry bypasses the refusal."},
+  {key = "remaining-protocol-gates", depends = ["mcp-x402-create-execution", "x402-required-identity-interface", "toolset-policy-delegates", "sep43-supplied-envelope-workflow", "lower-entry-staged-guards"], change = "Enforce the SEP-45, SEP-53, smart-account, pool and remaining gates at the lower APIs in both builds."},
+  {key = "protected-testnet-activation", depends = ["consolidation-gates", "protection-requirements", "signed-policy-chain-binding", "feature-independent-policy-verification", "admission-before-effects", "audit-acquisition-core", "audit-readiness-requirements", "chain-aware-endpoint-probes", "enrollment-signer-ceremony", "key-scope-signer-binding", "witness-readiness-fee-caps", "checked-write-context", "operation-provenance-storage", "integrity-notices-reset", "exposure-accounting", "pre-send-recorder-core", "policy-views-floors", "approval-consumption-store", "approval-recovery-migration", "approval-reuse-orphans", "consent-publication", "passkey-chain-verification", "local-consent-admission", "remote-consent-origin", "protection-provisioning-ceremonies", "clock-helper-move", "refusal-classification-core", "requirement-selected-bounds", "commit-bounds-trustline-fee-gate", "generic-authorization-representation", "authorization-claim-consume-checks", "resolver-requests", "resolver-endpoint-policy-witness-checks", "resolver-floor-reservation-restriction", "classic-authorization-mint", "soroban-authorization-use", "message-authorization-receipts", "typed-signing-payloads", "envelope-device-signing", "keyring-payload-signing", "sep43-checked-soroban-signing", "sep10-checked-sessions", "submission-engine-core", "oracle-outcome-verification", "status-receipt-selection", "recovery-settlement-core", "recorder-execution-binding", "execution-completion-core", "acceptance-provider-preflight", "acceptance-platform-keyring", "acceptance-browser-origin", "acceptance-live-classic-payment", "acceptance-live-negative-replay", "policy-dispatch-snapshot", "payment-observations", "payment-validation-fees", "create-account-observations-fees", "claim-preparation-guards", "trustline-observations-fees", "clawback-consent-coordination", "mcp-checked-admission", "x402-authority-hooks", "mcp-x402-business-entry", "mcp-x402-create-execution", "x402-identity-gate", "x402-required-identity-interface", "vault-deposit-inspection", "vault-withdrawal-inspection", "vault-execution-bounds", "dex-execution-checks", "mpp-prepare-policy", "mpp-commit-authority", "mpp-clock-audit-callbacks", "cli-build-refusal-routing", "cli-confirmation-business-entry", "mcp-classic-business-entry-routing", "cli-classic-dispatch", "mcp-classic-prepare-dispatch", "mcp-classic-commit-freshness", "trace-parity-matrix", "smart-account-definition-validation", "rule-proposal-install", "rule-read-source", "toolset-grant-evidence", "toolset-restriction-lease", "toolset-policy-delegates", "strict-funding-entries", "balance-fee-validation", "sep43-supplied-envelope-workflow", "lower-entry-staged-guards", "remaining-protocol-gates", "consolidation-donors", "consolidation-prefix-ci"], change = "Remove the runtime latch and the acceptance-only unlock and run the live acceptance through the public protected-testnet routes."},
+  {key = "classic-execution-core", depends = ["execution-completion-core", "payment-validation-fees", "trace-parity-matrix"], change = "Add the shared pay execution and compose the CLI full mode on it, retiring the matching CLI dual-pipeline body."},
+  {key = "pay-cli-staged-composition", depends = ["classic-execution-core", "sep43-supplied-envelope-workflow", "lower-entry-staged-guards"], change = "Compose the CLI staged pay modes on the shared pay execution."},
+  {key = "pay-mcp-prepare-composition", depends = ["pay-cli-staged-composition", "mcp-classic-prepare-dispatch"], change = "Compose the MCP pay prepare on the shared pay steps."},
+  {key = "pay-mcp-commit-adapter", depends = ["pay-mcp-prepare-composition", "mcp-classic-commit-freshness"], change = "Make the MCP pay commit an adapter so canonical and envelope commits converge on one execution function."},
+  {key = "receipt-status-projection", depends = ["status-receipt-selection"], change = "Share one receipt and status projection type across the CLI and MCP surfaces."},
+  {key = "create-account-cli-composition", depends = ["create-account-observations-fees", "pay-mcp-commit-adapter", "trace-parity-matrix"], change = "Compose CLI account creation on the shared execution, with account generation kept separate."},
+  {key = "create-account-mcp-composition", depends = ["create-account-cli-composition", "mcp-classic-commit-freshness"], change = "Compose the MCP create-account prepare and commit on the shared execution and migrate its canonical caller."},
+  {key = "claim-cli-full-composition", depends = ["claim-preparation-guards", "pay-mcp-commit-adapter", "trace-parity-matrix"], change = "Compose the CLI claim full mode on the shared execution."},
+  {key = "claim-cli-staged-composition", depends = ["claim-cli-full-composition", "sep43-supplied-envelope-workflow", "lower-entry-staged-guards"], change = "Compose the CLI staged claim modes on the shared execution."},
+  {key = "claim-mcp-composition", depends = ["claim-cli-staged-composition", "mcp-classic-commit-freshness"], change = "Compose the MCP claim prepare and commit on the shared execution and migrate its canonical caller."},
+  {key = "trustline-cli-composition", depends = ["clawback-consent-coordination", "pay-mcp-commit-adapter", "trace-parity-matrix"], change = "Compose the CLI trustline command on the shared execution."},
+  {key = "trustline-mcp-prepare-composition", depends = ["trustline-cli-composition", "mcp-classic-prepare-dispatch"], change = "Compose the MCP trustline prepare on the shared steps."},
+  {key = "trustline-mcp-commit-composition", depends = ["trustline-mcp-prepare-composition", "mcp-classic-commit-freshness"], change = "Compose the MCP trustline commit on the shared execution and migrate the last classic canonical caller."},
+  {key = "x402-authenticated-composition", depends = ["x402-required-identity-interface"], change = "Compose the remaining authenticated x402 flow on the shared payment execution with the required identity gate on every route."},
+  {key = "vault-deposit-composition", depends = ["vault-execution-bounds"], change = "Compose the vault deposit on the shared vault execution."},
+  {key = "vault-withdrawal-composition", depends = ["vault-deposit-composition"], change = "Compose the vault withdrawal on the shared vault execution."},
+  {key = "dex-trade-composition", depends = ["dex-execution-checks"], change = "Compose the DEX trade context and preview on the shared execution."},
+  {key = "mpp-composition", depends = ["mpp-clock-audit-callbacks"], change = "Compose the remaining MPP prepare and commit flow on one lifecycle."},
+  {key = "balance-fee-composition", depends = ["balance-fee-validation"], change = "Compose the balance and fee-statistics commands on the shared read steps."},
+  {key = "intent-status-read-adapters", depends = ["receipt-status-projection", "local-consent-admission", "status-receipt-selection", "policy-dispatch-snapshot", "rule-read-source"], change = "Turn the intent, status and read commands into adapters over the shared projection and read steps."},
+  {key = "canonical-commit-helper-removal", depends = ["pay-mcp-commit-adapter", "create-account-mcp-composition", "claim-mcp-composition", "trustline-mcp-commit-composition"], change = "Delete the classic canonical commit helper once its four callers have migrated."},
+  {key = "execution-approval-wrapper-removal", depends = ["x402-authenticated-composition", "vault-withdrawal-composition", "dex-trade-composition", "mpp-composition", "canonical-commit-helper-removal"], change = "Delete the execution and approval wrappers that have no caller left."},
+  {key = "adapter-removal-donor-closure", depends = ["classic-execution-core", "pay-cli-staged-composition", "pay-mcp-prepare-composition", "pay-mcp-commit-adapter", "receipt-status-projection", "create-account-cli-composition", "create-account-mcp-composition", "claim-cli-full-composition", "claim-cli-staged-composition", "claim-mcp-composition", "trustline-cli-composition", "trustline-mcp-prepare-composition", "trustline-mcp-commit-composition", "x402-authenticated-composition", "vault-deposit-composition", "vault-withdrawal-composition", "dex-trade-composition", "mpp-composition", "balance-fee-composition", "intent-status-read-adapters", "canonical-commit-helper-removal", "execution-approval-wrapper-removal"], change = "Remove the remaining unused adapters and close every donor row."},
+]
+
+# Suites that read Rust source through include_str! or path literals, with their allowlists.
+scanner = [
+  {suite = "crates/stellar-agent-anchor/src/sep24.rs", reads = ["sep24.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-anchor/src/sep6.rs", reads = ["sep6.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-anchor/tests/anchor_adversarial.rs", reads = ["../src/sep6.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-approval-remote/tests/signed_origin_listener.rs", reads = ["crates/stellar-agent-approval-remote/src/lib.rs", "crates/stellar-agent-approval-remote/src/tls.rs", "crates/stellar-agent-core/src/approval/presence.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/src/commands/policy_engine.rs", reads = ["../../../stellar-agent-mcp/src/tools/common.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/src/commands/pool/init.rs", reads = ["init.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/src/commands/profile/add_counterparty.rs", reads = ["add_counterparty.rs", "owner_seed.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/src/common/mainnet_authority_tests.rs", reads = ["../commands/accounts/create.rs", "../commands/claim.rs", "../commands/pay.rs", "../commands/policy_engine.rs", "../commands/trustline.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/tests/cli/advisory_no_network_deps.rs", reads = ["crates/stellar-agent-cli/src/advisory.rs", "crates/stellar-agent-core/src/audit_log/entry.rs", "crates/stellar-agent-core/src/audit_log/mod.rs", "crates/stellar-agent-core/src/audit_log/reader.rs", "crates/stellar-agent-core/src/audit_log/schema.rs", "crates/stellar-agent-core/src/audit_log/writer.rs", "crates/stellar-agent-core/src/hex.rs", "crates/stellar-agent-core/src/observability/mod.rs", "crates/stellar-agent-core/src/observability/redact.rs", "crates/stellar-agent-smart-account/src/verifier_allowlist.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/tests/cli/approval_attestation_binding.rs", reads = ["../../src/commands/approve/run.rs", "commands/approve/run.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/tests/cli/audit_path_discipline.rs", reads = ["commands/accounts/create.rs", "commands/claim.rs", "commands/pay.rs", "commands/pool/init.rs", "commands/smart_account/execute.rs", "commands/smart_account/multicall.rs", "commands/submission_record.rs", "commands/trustline.rs", "commands/tx/receipt.rs", "commands/tx/status.rs", "commands/value_audit.rs", "src/commands/accounts/deploy_c.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/tests/cli/consent_drain_source_order.rs", reads = ["../../src/commands/accounts/create.rs", "../../src/commands/claim.rs", "../../src/commands/mpp.rs", "../../src/commands/pay.rs", "../../src/commands/submission_record.rs", "../../src/commands/trustline.rs", "../../src/common/mainnet_confirm.rs", "../../src/common/mainnet_write.rs", "commands/accounts/create.rs", "commands/claim.rs", "commands/mpp.rs", "commands/pay.rs", "commands/submission_record.rs", "commands/trustline.rs", "common/mainnet_confirm.rs", "common/mainnet_write.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/tests/cli/friendbot_entry_discipline.rs", reads = ["stellar-agent-cli/src/broken.rs", "stellar-agent-cli/src/commands/accounts/create.rs", "stellar-agent-cli/src/commands/friendbot.rs", "stellar-agent-mcp/src/tools/friendbot.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/tests/cli/halt_check_discipline.rs", reads = ["commands/smart_account/common.rs", "commands/smart_account/rules.rs", "commands/smart_account/signers.rs", "common/signer_ceremony.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/tests/cli/keyring_classification_discipline.rs", reads = ["stellar-agent-core/src/keyring_errors.rs", "stellar-agent-network/src/counterparty/cache.rs", "stellar-agent-network/src/policy_state/store.rs", "stellar-agent-network/src/redact.rs"], allowlists = {ALLOW_SET = 4}},
+  {suite = "crates/stellar-agent-cli/tests/cli/profile_flag_discipline.rs", reads = ["commands/approve/credential.rs", "commands/audit/acknowledge_outbox_loss.rs", "commands/audit/bind_carriers.rs", "commands/audit/reanchor.rs", "commands/audit/verify.rs", "commands/fees/stats.rs", "commands/mpp.rs", "commands/profile/enable_mainnet.rs", "commands/profile/enroll_owner_key.rs", "commands/profile/enroll_signer.rs", "commands/profile/halt.rs", "commands/profile/reset_mpp_state.rs", "commands/profile/reset_window_state.rs", "commands/profile/rotate_attestation_key.rs", "commands/profile/rotate_audit_key.rs", "commands/profile/rotate_counterparty_key.rs", "commands/profile/rotate_nonce_key.rs", "commands/profile/rotate_policy_state_key.rs", "common/signer_ceremony.rs", "stellar-agent-cli/commands/mpp.rs", "stellar-agent-cli/commands/profile/enroll_signer.rs", "stellar-agent-cli/common/signer_ceremony.rs", "stellar-agent-mcp/tools/mpp.rs", "stellar-agent-mcp/tools/submission_record.rs", "stellar-agent-mcp/tools/x402_create_payment.rs"], allowlists = {ALLOW_SET = 0}},
+  {suite = "crates/stellar-agent-cli/tests/cli/profile_reconciliation_discipline.rs", reads = ["common/signer_ceremony.rs", "stellar-agent-cli/src/commands/profile/show.rs", "stellar-agent-cli/src/common/profile_access.rs"], allowlists = {ALLOW_SET = 3}},
+  {suite = "crates/stellar-agent-cli/tests/cli/proof_rows.rs", reads = ["crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-cli/src/commands/trustline.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/tests/cli/reconcile_pass_discipline.rs", reads = ["../../src/commands/accounts/create.rs", "../../src/commands/claim.rs", "../../src/commands/pay.rs", "../../src/commands/smart_account/execute.rs", "../../src/commands/smart_account/multicall.rs", "../../src/commands/smart_account/timelock/execute.rs", "../../src/commands/trade.rs", "../../src/commands/trustline.rs", "../../src/commands/vault.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/tests/cli/toolset_resolution_discipline.rs", reads = ["../../../stellar-agent-mcp/src/tools/toolsets.rs", "../../../stellar-agent-toolsets-runtime/src/lib.rs", "../../src/commands/toolsets/list.rs", "../../src/commands/toolsets/mod.rs", "../../src/commands/toolsets/run.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/tests/cli/unified_dispatch.rs", reads = ["../../../stellar-agent-mcp/src/entry.rs", "../../src/main.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-core/src/audit_log/writer.rs", reads = ["writer.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-core/src/observability/tests.rs", reads = ["src/my.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-core/src/profile/loader.rs", reads = ["loader.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-headless-keyring/src/lib.rs", reads = ["../../stellar-agent-core/src/profile/schema.rs", "lib.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-mcp/src/tools/x402_approval_review_tests.rs", reads = ["../../../stellar-agent-cli/src/commands/approve/list.rs", "../../../stellar-agent-network/src/keyring.rs", "../../../stellar-agent-x402/src/exact.rs", "common.rs", "x402_create_payment.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-mcp/src/tools/x402_create_payment.rs", reads = ["x402_authenticated_payment.rs", "x402_create_payment.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-mcp/tests/common/source_contracts.rs", reads = ["src/entry.rs", "tests/mcp/halt_integration.rs", "tests/mcp/integration.rs", "tests/mcp/profile_selection_integration.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-mcp/tests/mcp/approve_hint_source_scan.rs", reads = ["stellar-agent-mcp/src/tools/rule_create.rs", "stellar-agent-toolsets-runtime/src/error.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-mcp/tests/mcp/halt_integration.rs", reads = ["../../src/entry.rs", "../../src/transport.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-mcp/tests/mcp/registry_walk.rs", reads = ["../../src/tools/claim.rs", "../../src/tools/common.rs", "../../src/tools/create_account.rs", "../../src/tools/dex_trade.rs", "../../src/tools/mpp.rs", "../../src/tools/pay.rs", "../../src/tools/rule_create.rs", "../../src/tools/submission_record.rs", "../../src/tools/toolsets.rs", "../../src/tools/trustline.rs", "../../src/tools/vault.rs", "../../src/tools/x402_authenticated_payment.rs", "../../src/tools/x402_create_payment.rs", "tools/rules.rs", "tools/value_audit.rs"], allowlists = {ALLOWED_NUMERIC_FIELD_NAMES = 0, MOVES_VALUE_SIMULATE_PHASE_EXEMPT = 5}},
+  {suite = "crates/stellar-agent-network/src/friendbot.rs", reads = ["friendbot.rs"], allowlists = {ALLOWED_FRIENDBOT_HOSTS = 2}},
+  {suite = "crates/stellar-agent-network/src/policy_state/approvals.rs", reads = ["approvals/mint_tests.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-network/tests/network/audit_acquisition_discipline.rs", reads = ["crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-cli/src/commands/smart_account/common.rs", "crates/stellar-agent-cli/src/commands/submission_record.rs", "crates/stellar-agent-cli/src/commands/tx/receipt.rs", "crates/stellar-agent-cli/src/commands/value_audit.rs", "crates/stellar-agent-cli/src/main.rs", "crates/stellar-agent-mcp/src/tools/rule_create.rs", "crates/stellar-agent-mcp/src/tools/rules.rs", "crates/stellar-agent-mcp/src/tools/value_audit.rs", "crates/stellar-agent-mpp/src/store.rs", "crates/stellar-agent-network/src/policy_state/approvals.rs", "self-test/value_audit.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-network/tests/network/submission_recorder_discipline.rs", reads = ["crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-cli/src/commands/smart_account/execute.rs", "crates/stellar-agent-cli/src/commands/smart_account/timelock/execute.rs", "crates/stellar-agent-cli/src/commands/smart_account/timelock/schedule.rs", "crates/stellar-agent-cli/src/commands/trade.rs", "crates/stellar-agent-cli/src/commands/trustline.rs", "crates/stellar-agent-cli/src/commands/vault.rs", "crates/stellar-agent-defi/src/adapter.rs", "crates/stellar-agent-defindex/src/adapter.rs", "crates/stellar-agent-dex/src/adapter.rs", "crates/stellar-agent-mcp/src/tools/claim.rs", "crates/stellar-agent-mcp/src/tools/create_account.rs", "crates/stellar-agent-mcp/src/tools/dex_trade.rs", "crates/stellar-agent-mcp/src/tools/pay.rs", "crates/stellar-agent-mcp/src/tools/sep43_sign_and_submit_transaction.rs", "crates/stellar-agent-mcp/src/tools/submission_record.rs", "crates/stellar-agent-mcp/src/tools/trustline.rs", "crates/stellar-agent-mcp/src/tools/vault.rs", "crates/stellar-agent-pool/src/init.rs", "crates/stellar-agent-pool/src/submit.rs", "crates/stellar-agent-smart-account/src/deployment/deploy.rs", "crates/stellar-agent-smart-account/src/deployment/deploy_ed25519_verifier.rs", "crates/stellar-agent-smart-account/src/deployment/deploy_policy.rs", "crates/stellar-agent-smart-account/src/deployment/deploy_spending_limit_policy.rs", "crates/stellar-agent-smart-account/src/deployment/deploy_timelock_controller.rs", "crates/stellar-agent-smart-account/src/deployment/deploy_webauthn_verifier.rs", "crates/stellar-agent-smart-account/src/managers/rules.rs", "crates/stellar-agent-smart-account/src/managers/signers.rs", "crates/stellar-agent-smart-account/src/multicall.rs", "crates/stellar-agent-smart-account/src/submit.rs", "crates/stellar-agent-smart-account/src/timelock.rs", "crates/stellar-agent-smart-account/src/timelock_submit.rs"], allowlists = {ALLOWED_NONE = 10}},
+  {suite = "crates/stellar-agent-smart-account/tests/acceptance/mod.rs", reads = ["../smart_account_caps_testnet_acceptance.rs", "../smart_account_list_rules_testnet_acceptance.rs", "../smart_account_session_rule_horizon_testnet_acceptance.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-smart-account/tests/smart-account-fixtures/adversarial/cross_rpc_consumer_audit.rs", reads = ["crates/stellar-agent-smart-account/src/managers/signers.rs", "crates/stellar-agent-smart-account/src/managers/verifiers.rs", "crates/stellar-agent-smart-account/src/timelock.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-smart-account/tests/smart-account-fixtures/adversarial/timelock_salt_collision.rs", reads = ["crates/stellar-agent-smart-account/src/timelock.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-soroban-auth/tests/preimage_construction_sites.rs", reads = ["crates/stellar-agent-mpp/src/reconcile.rs", "crates/stellar-agent-mpp/src/sponsored.rs", "crates/stellar-agent-sep45/src/entries.rs", "crates/stellar-agent-sep45/src/ephemeral.rs", "crates/stellar-agent-smart-account/src/managers/auth_entry.rs", "crates/stellar-agent-smart-account/src/timelock_submit.rs", "crates/stellar-agent-x402/src/exact.rs"], allowlists = {ALLOWED_SITES = 7}},
+]
+
+# Module forms the checker does not resolve: an out-of-line mod inside an
+# inline module block. Each row names the file Rust loads and its class.
+module_form = [
+  {file = "crates/stellar-agent-cli/src/commands/approve/run.rs", line = 1719, target = "crates/stellar-agent-cli/src/commands/approve/run/tests/durable/publication.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1208, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1210, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
+  {file = "crates/stellar-agent-mpp/src/store.rs", line = 1801, target = "crates/stellar-agent-mpp/src/store/tests/generation.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6913, target = "crates/stellar-agent-network/src/policy_state/operations/tests/ephemeral.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6914, target = "crates/stellar-agent-network/src/policy_state/operations/tests/progress.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6915, target = "crates/stellar-agent-network/src/policy_state/operations/tests/projection.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6916, target = "crates/stellar-agent-network/src/policy_state/operations/tests/provenance.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6918, target = "crates/stellar-agent-network/src/policy_state/operations/tests/preparation_tests.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/submission_flow/recovery.rs", line = 285, target = "crates/stellar-agent-network/src/submission_flow/recovery/tests/progress.rs", class = "test"},
+]
+
+# Donor rows. Spans are at the baseline commit; deletes is the last deleting change in merge order.
+[[donor]]
+key = "refusal-mapping"
+summary = "The mainnet refusal vocabulary beside the operation and reservation store-error mappings."
+owner = "refusal-classification-core"
+deletes = "refusal-classification-core"
+kind = "retain"
+spans = ["crates/stellar-agent-network/src/mainnet/refusal.rs:17-581", "crates/stellar-agent-network/src/operation_entry.rs:1985-2004", "crates/stellar-agent-network/src/submission_record.rs:1332-1346"]
+symbols = ["from_store", "operation_refusal", "reservation_refusal"]
+scope = ["crates/stellar-agent-network/src/mainnet/refusal.rs", "crates/stellar-agent-network/src/operation_entry.rs", "crates/stellar-agent-network/src/submission_record.rs"]
+retain = ["fn from_store", "fn operation_refusal", "fn reservation_refusal"]
+delegates_to = "pending"
+reason = "Unique precondition and error vocabulary and contextual wire codes."
+pending_expansion = "The shared store classification body does not exist on the base tree; refusal-classification-core names it in delegates_to and single and fixes its sequences."
+
+[[donor]]
+key = "cli-mainnet-write-orchestration"
+summary = "CLI mainnet-write orchestration from MainnetWriteRequest through authorize_and_submit."
+owner = "recorder-execution-binding"
+deletes = "execution-approval-wrapper-removal"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/common/mainnet_write.rs:251-853"]
+symbols = ["MainnetWriteRequest", "authorize_and_submit"]
+scope = ["crates/stellar-agent-cli/src/common/mainnet_write.rs"]
+reason = "Terminal and signer-choice transport may delegate only."
+pending_expansion = "Unresolved: the direct signing and submission primitive sequences, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "mcp-authenticated-x402-flow"
+summary = "The MCP authenticated-x402 dual flow."
+owner = "x402-required-identity-interface"
+deletes = "execution-approval-wrapper-removal"
+kind = "remove"
+spans = ["crates/stellar-agent-mcp/src/tools/x402_authenticated_payment.rs:1038-1463"]
+symbols = ["mainnet_authenticated_payment"]
+scope = ["crates/stellar-agent-mcp/src/tools/x402_authenticated_payment.rs"]
+absent = ["mainnet_authenticated_payment", "create_payment_authorized"]
+pending_expansion = "Unresolved: the local SEP-10 payment sequencing, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "authorized-pre-send-persistence"
+summary = "The authorized pre-send persistence duplicate beside pre_send_inner."
+owner = "pre-send-recorder-core"
+deletes = "recorder-execution-binding"
+kind = "remove"
+spans = ["crates/stellar-agent-network/src/submission_record.rs:341-346", "crates/stellar-agent-network/src/submission_record.rs:1135-1143", "crates/stellar-agent-network/src/submission_record.rs:1636-1777", "crates/stellar-agent-network/src/submit.rs:650-656", "crates/stellar-agent-network/src/submission_flow.rs:213-220"]
+symbols = ["pre_send_authorized", "consume_for_submission"]
+scope = ["crates/stellar-agent-network/src/submission_record.rs", "crates/stellar-agent-network/src/submit.rs", "crates/stellar-agent-network/src/submission_flow.rs"]
+absent = ["pre_send_authorized", "consume_for_submission"]
+single = "pre_send_inner"
+
+[[donor]]
+key = "approval-attestation-persistence"
+summary = "The protected and standard persistence arms of approval attestation."
+owner = "consent-publication"
+deletes = "passkey-chain-verification"
+kind = "retain"
+spans = ["crates/stellar-agent-core/src/approval/attest.rs:652-1065", "crates/stellar-agent-core/src/approval/attest.rs:1219-1599", "crates/stellar-agent-core/src/approval/attest.rs:1646-1753"]
+symbols = ["attest_and_persist", "attest_and_persist_with_row", "attest_and_persist_impl", "attest_mainnet_confirmation", "attest_mainnet_presence", "attest_envelope_and_persist", "record_attestation_on_store", "emit_attested_audit"]
+scope = ["crates/stellar-agent-core/src/approval/attest.rs"]
+retain = ["fn attest_and_persist", "fn attest_mainnet_confirmation"]
+delegates_to = "pending"
+reason = "Distinct public contracts and the selected passkey check."
+pending_expansion = "Unresolved: the one validation, audit and HMAC persistence body that the persistence arms delegate to; consent-publication names it and its sequence."
+
+[[donor]]
+key = "mcp-canonical-commit-helper"
+summary = "The MCP canonical commit helper and its five callers."
+owner = "pay-mcp-commit-adapter"
+deletes = "canonical-commit-helper-removal"
+kind = "remove"
+spans = ["crates/stellar-agent-mcp/src/tools/canonical_commit.rs:1-407"]
+symbols = ["CanonicalCommit"]
+scope = ["crates/stellar-agent-mcp/src"]
+absent = ["canonical_commit::", "mod canonical_commit"]
+
+[[donor]]
+key = "submit-engines"
+summary = "The authorized and unauthorized submit engines."
+owner = "submission-engine-core"
+deletes = "oracle-outcome-verification"
+kind = "remove"
+spans = ["crates/stellar-agent-network/src/submit.rs:682-826", "crates/stellar-agent-network/src/submit.rs:952-976"]
+symbols = ["submit_unauthorized", "submit_authorized_transaction_and_wait"]
+scope = ["crates/stellar-agent-network/src/submit.rs"]
+absent = ["fn submit_unauthorized"]
+reason = "submit_authorized_transaction_and_wait stays only as a checked delegating wrapper when API compatibility needs it."
+
+[[donor]]
+key = "mcp-recorder-preparation"
+summary = "The MCP recorder preparation duplicate."
+owner = "recorder-execution-binding"
+deletes = "execution-approval-wrapper-removal"
+kind = "remove"
+spans = ["crates/stellar-agent-mcp/src/tools/submission_record.rs:237-263"]
+symbols = ["prepare_authorized_recorder"]
+scope = ["crates/stellar-agent-mcp/src/tools/submission_record.rs"]
+absent = ["fn prepare_authorized_recorder"]
+
+[[donor]]
+key = "cli-mainnet-pipelines"
+summary = "The four CLI run_mainnet_pipeline bodies."
+owner = "classic-execution-core"
+deletes = "trustline-cli-composition"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/pay.rs:2353-2690", "crates/stellar-agent-cli/src/commands/accounts/create.rs:1396-1733", "crates/stellar-agent-cli/src/commands/claim.rs:2025-2313", "crates/stellar-agent-cli/src/commands/trustline.rs:1257-1615"]
+symbols = ["run_mainnet_pipeline"]
+scope = ["crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-cli/src/commands/trustline.rs"]
+absent = ["run_mainnet_pipeline"]
+
+[[donor]]
+key = "submission-flow-recovery-glue"
+summary = "The submission-flow and recovery glue."
+owner = "status-receipt-selection"
+deletes = "recorder-execution-binding"
+kind = "retain"
+spans = ["crates/stellar-agent-network/src/submission_flow.rs:1-212", "crates/stellar-agent-network/src/submission_flow.rs:221-1373", "crates/stellar-agent-network/src/submission_flow/recovery.rs:1-236"]
+symbols = []
+scope = ["crates/stellar-agent-network/src/submission_flow.rs", "crates/stellar-agent-network/src/submission_flow/recovery.rs"]
+retain = []
+delegates_to = "pending"
+reason = "The public status and reconciliation facade."
+pending_expansion = "Unresolved: the duplicate transition and recovery bodies, with no symbol named; the owner names the facade adapters and their delegate."
+
+[[donor]]
+key = "mcp-x402-create-flow"
+summary = "The MCP x402-create dual flow."
+owner = "mcp-x402-create-execution"
+deletes = "execution-approval-wrapper-removal"
+kind = "remove"
+spans = ["crates/stellar-agent-mcp/src/tools/x402_create_payment.rs:662-998"]
+symbols = ["mainnet_x402_payment"]
+scope = ["crates/stellar-agent-mcp/src/tools/x402_create_payment.rs"]
+absent = ["mainnet_x402_payment"]
+
+[[donor]]
+key = "shared-helper-owners"
+summary = "The clock, error, fee and endpoint helpers."
+owner = "clock-helper-move"
+deletes = "oracle-outcome-verification"
+kind = "retain"
+spans = []
+symbols = []
+scope = []
+retain = []
+delegates_to = "pending"
+reason = "Contextual rendering and actual-network data."
+pending_expansion = "Unresolved: the clock, fee arithmetic and endpoint validation helpers, with no path or symbol named; the owner fixes their spans, symbols and sequences."
+
+[[donor]]
+key = "profile-builders"
+summary = "The duplicated field-initialization bodies of the two profile builders."
+owner = "protection-requirements"
+deletes = "protection-requirements"
+kind = "retain"
+spans = ["crates/stellar-agent-core/src/profile/schema.rs:1739-1781", "crates/stellar-agent-core/src/profile/schema.rs:1829-1869"]
+symbols = ["builder_testnet", "builder_mainnet"]
+scope = ["crates/stellar-agent-core/src/profile/schema.rs"]
+single = "for_chain"
+sequences = [["MINIMUM_FLOOR", "default_audit_key", "default_owner_key", "default_attestation_key", "default_counterparty_key", "default_policy_window_state_key", "PolicyConfig::default", "WalletConfig::default"]]
+retain = ["fn builder_mainnet", "fn builder_testnet"]
+delegates_to = "ProfileBuilder::for_chain"
+reason = "The convenience APIs builder_mainnet and builder_testnet."
+
+[[donor]]
+key = "cli-surface-glue"
+summary = "The CLI policy, recorder, status, business-entry and approve glue."
+owner = "policy-views-floors"
+deletes = "execution-approval-wrapper-removal"
+kind = "remove"
+spans = []
+symbols = []
+scope = []
+reason = "Operator transport and rendering are retained."
+pending_expansion = "Unresolved: the surface donors, with no path named; every candidate file but common/business_entry.rs carries spans in other rows. The owner fixes the spans and the local mint, claim, consume and recovery-transition sequences."
+
+[[donor]]
+key = "payment-orchestration"
+summary = "Payment orchestration on both surfaces."
+owner = "payment-observations"
+deletes = "pay-mcp-commit-adapter"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/pay.rs:1-2352", "crates/stellar-agent-cli/src/commands/pay.rs:2691-2695", "crates/stellar-agent-mcp/src/tools/pay.rs:1-2731"]
+symbols = ["ClassicOpBuilder"]
+scope = ["crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-mcp/src/tools/pay.rs"]
+absent = ["run_mainnet_pipeline", "ClassicOpBuilder"]
+pending_expansion = "Unresolved: the direct sign and send orchestration, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "account-creation"
+summary = "Account creation on both surfaces."
+owner = "create-account-observations-fees"
+deletes = "create-account-mcp-composition"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/accounts/create.rs:1-1395", "crates/stellar-agent-cli/src/commands/accounts/create.rs:1734-1738", "crates/stellar-agent-mcp/src/tools/create_account.rs:1-1595"]
+symbols = ["required_create_account_balance_stroops"]
+scope = ["crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-mcp/src/tools/create_account.rs"]
+absent = ["run_mainnet_pipeline", "ClassicOpBuilder", "required_create_account_balance_stroops"]
+reason = "Account generation and transport are retained."
+
+[[donor]]
+key = "trustline-orchestration"
+summary = "Trustline orchestration on both surfaces."
+owner = "trustline-observations-fees"
+deletes = "trustline-mcp-commit-composition"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/trustline.rs:1-1256", "crates/stellar-agent-mcp/src/tools/trustline.rs:1-1884"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/trustline.rs", "crates/stellar-agent-mcp/src/tools/trustline.rs"]
+absent = ["run_mainnet_pipeline"]
+pending_expansion = "Unresolved: the local issuer-read, consent-store and build sequences, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "claim-orchestration"
+summary = "Claim orchestration on both surfaces."
+owner = "claim-preparation-guards"
+deletes = "claim-mcp-composition"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/claim.rs:1-2024", "crates/stellar-agent-cli/src/commands/claim.rs:2314-2318", "crates/stellar-agent-mcp/src/tools/claim.rs:1-1475"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-mcp/src/tools/claim.rs"]
+absent = ["run_mainnet_pipeline"]
+pending_expansion = "Unresolved: the local claimant, predicate and trustline-guard sequences, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "vault-deposit-withdrawal"
+summary = "Vault deposit and withdrawal on both surfaces."
+owner = "vault-deposit-inspection"
+deletes = "vault-withdrawal-composition"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/vault.rs:1-1093", "crates/stellar-agent-mcp/src/tools/vault.rs:1-1245"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/vault.rs", "crates/stellar-agent-mcp/src/tools/vault.rs"]
+pending_expansion = "Unresolved: the local WASM, role and strategy inspection and the adapter-context construction, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "dex-trade"
+summary = "DEX trade on both surfaces."
+owner = "dex-execution-checks"
+deletes = "dex-trade-composition"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/trade.rs:1-490", "crates/stellar-agent-mcp/src/tools/dex_trade.rs:1-646"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/trade.rs", "crates/stellar-agent-mcp/src/tools/dex_trade.rs"]
+reason = "Argument and result conversion are retained."
+pending_expansion = "Unresolved: the local policy, audit, recorder and signer coordination, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "mpp-prepare-commit-audit"
+summary = "MPP prepare, commit and audit on both surfaces."
+owner = "mpp-prepare-policy"
+deletes = "mpp-composition"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/mpp.rs:1-1147", "crates/stellar-agent-mcp/src/tools/mpp.rs:1-835"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/mpp.rs", "crates/stellar-agent-mcp/src/tools/mpp.rs"]
+pending_expansion = "Unresolved: the local clock fallback and the locally defined authorization, receipt and reconciliation audit callbacks, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "smart-account-rule-creation"
+summary = "Smart-account rule creation on both surfaces."
+owner = "smart-account-definition-validation"
+deletes = "rule-proposal-install"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/smart_account/rules.rs:1-3590", "crates/stellar-agent-mcp/src/tools/rule_create.rs:1-1810"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/smart_account/rules.rs", "crates/stellar-agent-mcp/src/tools/rule_create.rs"]
+reason = "The explicit operator and proposal authority distinction is kept."
+pending_expansion = "Unresolved: the duplicate WebAuthn decode and definition construction, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "rule-reads"
+summary = "Rule list and get on both surfaces."
+owner = "rule-read-source"
+deletes = "intent-status-read-adapters"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/smart_account/list_rules.rs:1-547", "crates/stellar-agent-mcp/src/tools/rules.rs:1-779"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/smart_account/list_rules.rs", "crates/stellar-agent-mcp/src/tools/rules.rs"]
+reason = "The CLI existence and MCP enriched-detail projections are kept."
+pending_expansion = "Unresolved: the local manager, configuration and read orchestration, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "approval-status"
+summary = "Approval status on both surfaces."
+owner = "local-consent-admission"
+deletes = "intent-status-read-adapters"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/approve/status.rs:1-73", "crates/stellar-agent-mcp/src/tools/approval_status.rs:1-101"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/approve/status.rs", "crates/stellar-agent-mcp/src/tools/approval_status.rs"]
+reason = "The operator exemption is retained."
+pending_expansion = "Unresolved: the local clock and store-path orchestration, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "signed-intent-listing"
+summary = "Signed-intent listing; no second listing algorithm exists to delete."
+owner = "intent-status-read-adapters"
+deletes = "intent-status-read-adapters"
+kind = "retain"
+spans = ["crates/stellar-agent-network/src/policy_state/store.rs:2315-2372", "crates/stellar-agent-cli/src/commands/smart_account/list_intents.rs:1-77", "crates/stellar-agent-mcp/src/tools/signed_intents.rs:1-63"]
+symbols = ["signed_intents"]
+scope = ["crates/stellar-agent-network/src/policy_state/store.rs", "crates/stellar-agent-cli/src/commands/smart_account/list_intents.rs", "crates/stellar-agent-mcp/src/tools/signed_intents.rs"]
+retain = ["fn read_intents", "fn stellar_signed_intents_list"]
+delegates_to = "signed_intents"
+reason = "The existing store owner signed_intents and its transport adapters."
+
+[[donor]]
+key = "transaction-status-receipts"
+summary = "Transaction status and receipts on both surfaces."
+owner = "status-receipt-selection"
+deletes = "intent-status-read-adapters"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/tx/status.rs:1-528", "crates/stellar-agent-mcp/src/tools/transaction_status.rs:1-424"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/tx/status.rs", "crates/stellar-agent-mcp/src/tools/transaction_status.rs"]
+reason = "The operator clear remains distinct."
+pending_expansion = "Unresolved: the local settlement-selection and receipt-projection bodies, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "toolset-plumbing"
+summary = "Toolset list and run plumbing on both surfaces."
+owner = "toolset-grant-evidence"
+deletes = "toolset-policy-delegates"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/toolsets/list.rs:1-83", "crates/stellar-agent-cli/src/commands/toolsets/run.rs:1-150", "crates/stellar-agent-cli/src/commands/toolsets/mod.rs:1-103", "crates/stellar-agent-mcp/src/tools/toolsets.rs:1-1625"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/toolsets/list.rs", "crates/stellar-agent-cli/src/commands/toolsets/run.rs", "crates/stellar-agent-cli/src/commands/toolsets/mod.rs", "crates/stellar-agent-mcp/src/tools/toolsets.rs"]
+reason = "The CLI check and report and the MCP invocation transport are kept."
+pending_expansion = "Unresolved: the duplicate pin and root resolution, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "balances"
+summary = "Balances on both surfaces."
+owner = "balance-fee-validation"
+deletes = "balance-fee-composition"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/balances.rs:1-201", "crates/stellar-agent-mcp/src/tools/balances.rs:1-335"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/balances.rs", "crates/stellar-agent-mcp/src/tools/balances.rs"]
+reason = "The standalone selection stays an input."
+pending_expansion = "Unresolved: the local account-fetch and asset-list workflow, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "friendbot-defaults"
+summary = "Friendbot defaults and validation on both surfaces."
+owner = "strict-funding-entries"
+deletes = "strict-funding-entries"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/friendbot.rs:1-376", "crates/stellar-agent-mcp/src/tools/friendbot.rs:1-237"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/friendbot.rs", "crates/stellar-agent-mcp/src/tools/friendbot.rs"]
+reason = "The CLI-only choice of the explicit unchecked-development entry is kept."
+pending_expansion = "Unresolved: the duplicated default and validation bodies, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "fee-statistics"
+summary = "Fee statistics on both surfaces."
+owner = "balance-fee-validation"
+deletes = "balance-fee-composition"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/fees/stats.rs:1-148", "crates/stellar-agent-mcp/src/tools/fee_stats.rs:1-166"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/fees/stats.rs", "crates/stellar-agent-mcp/src/tools/fee_stats.rs"]
+pending_expansion = "Unresolved: the local endpoint and client construction, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "sep43-transaction-signing"
+summary = "SEP-43 transaction signing beside staged classic signing."
+owner = "sep43-supplied-envelope-workflow"
+deletes = "claim-cli-staged-composition"
+kind = "remove"
+spans = ["crates/stellar-agent-mcp/src/tools/sep43_sign_transaction.rs:1-384"]
+symbols = []
+scope = ["crates/stellar-agent-mcp/src/tools/sep43_sign_transaction.rs"]
+reason = "Supplied-envelope authority remains an explicit artifact kind."
+pending_expansion = "Unresolved: the local policy, audit and signer orchestration, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "sep43-sign-and-submit"
+summary = "SEP-43 sign-and-submit."
+owner = "sep43-supplied-envelope-workflow"
+deletes = "claim-cli-staged-composition"
+kind = "remove"
+spans = ["crates/stellar-agent-mcp/src/tools/sep43_sign_and_submit_transaction.rs:1-684"]
+symbols = []
+scope = ["crates/stellar-agent-mcp/src/tools/sep43_sign_and_submit_transaction.rs"]
+pending_expansion = "Unresolved: the local recorder, sign and send orchestration, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "audit-acquisition"
+summary = "Common audit acquisition on both surfaces."
+owner = "audit-acquisition-core"
+deletes = "audit-readiness-requirements"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/value_audit.rs:1-500", "crates/stellar-agent-mcp/src/tools/value_audit.rs:1-335"]
+symbols = ["get_or_open_keyed"]
+scope = ["crates/stellar-agent-cli/src/commands/value_audit.rs", "crates/stellar-agent-mcp/src/tools/value_audit.rs"]
+absent = ["get_or_open_keyed"]
+reason = "One acquisition owner with the explicit synthesized-profile exception."
+
+[[donor]]
+key = "recorder-recovery-adapters"
+summary = "Common recorder and recovery adapters on both surfaces."
+owner = "pre-send-recorder-core"
+deletes = "execution-approval-wrapper-removal"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/submission_record.rs:1-741", "crates/stellar-agent-mcp/src/tools/submission_record.rs:1-236", "crates/stellar-agent-mcp/src/tools/submission_record.rs:264-788"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/submission_record.rs", "crates/stellar-agent-mcp/src/tools/submission_record.rs"]
+pending_expansion = "Unresolved: the local window transition and recovery bodies, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "authorized-signing-lifecycle"
+summary = "The authorized signing lifecycle."
+owner = "recorder-execution-binding"
+deletes = "execution-approval-wrapper-removal"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-cli/src/common/mainnet_write.rs", "crates/stellar-agent-mcp/src/tools/submission_record.rs"]
+pending_expansion = "Its files carry spans in rows cli-mainnet-write-orchestration, mcp-recorder-preparation and recorder-recovery-adapters, so it keeps no span; the owner fixes the local claim/sign/send sequences, checked inside those files."
+
+[[donor]]
+key = "durable-approval-reuse"
+summary = "Durable approval opening and reuse."
+owner = "approval-reuse-orphans"
+deletes = "execution-approval-wrapper-removal"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/common/mainnet_confirm.rs:1-1198", "crates/stellar-agent-mcp/src/tools/business_entry.rs:1-1724"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/common/mainnet_confirm.rs", "crates/stellar-agent-mcp/src/tools/business_entry.rs"]
+reason = "Browser and MCP response handling are retained."
+pending_expansion = "Unresolved: the local orphan, reuse and store-transition bodies, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "policy-dispatch-adapters"
+summary = "Policy dispatch adapters on both surfaces."
+owner = "policy-views-floors"
+deletes = "execution-approval-wrapper-removal"
+kind = "remove"
+spans = ["crates/stellar-agent-cli/src/commands/policy_engine.rs:1-1310", "crates/stellar-agent-mcp/src/tools/common.rs:1-4615"]
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/policy_engine.rs", "crates/stellar-agent-mcp/src/tools/common.rs"]
+reason = "Contextual rendering is retained."
+pending_expansion = "Unresolved: the duplicate snapshot and evaluation sequencing, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "unpaired-protocol-operations"
+summary = "Unpaired x402, SEP-43 message and SEP-53 operations."
+owner = "x402-authority-hooks"
+deletes = "x402-authenticated-composition"
+kind = "retain"
+spans = ["crates/stellar-agent-mcp/src/tools/sep43_sign_message.rs:1-268", "crates/stellar-agent-mcp/src/tools/sep53_sign_message.rs:1-352", "crates/stellar-agent-mcp/src/tools/sep53_verify_message.rs:1-254", "crates/stellar-agent-mcp/src/tools/x402_parse_receipt.rs:1-241"]
+symbols = []
+scope = ["crates/stellar-agent-mcp/src/tools/sep43_sign_message.rs", "crates/stellar-agent-mcp/src/tools/sep53_sign_message.rs", "crates/stellar-agent-mcp/src/tools/sep53_verify_message.rs", "crates/stellar-agent-mcp/src/tools/x402_parse_receipt.rs"]
+retain = []
+delegates_to = "pending"
+reason = "Distinct business operations, not cross-surface duplicates."
+pending_expansion = "Unresolved: the retained adapters, with no symbol named; the owner names them and the network forks they delegate to."

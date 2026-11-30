@@ -62,7 +62,7 @@ A handful of commands need neither model directly. `profile`, `credentials`, `ap
 
 ## Key custody and the unlock window
 
-Keys are never stored in configuration. A profile is a per-environment TOML file (schema version 2) that binds a CAIP-2 chain id, an RPC endpoint, keyring entry references, thresholds, and the active policy engine. It holds no key material; each `*_key_id` field is a Keyring entry reference (a `service` + `account` pair) that names a platform-keyring secret. The signer seed, the nonce key, and every HMAC key live in the platform keyring (macOS Keychain, Linux Secret Service, Windows Credential Manager). An endpoint URL can embed a credential in its path or query on any network. Mainnet refuses only a username or password in the URL. The profile TOML is safe to back up only when no endpoint URL embeds a credential. The profile's `Debug` output additionally redacts `rpc_url`, `secondary_rpc_url`, and `oracle_provider_url`, since those may embed RPC credentials.
+Keys are never stored in configuration. A profile is a per-environment TOML file (schema version 2 for standard testnet and mainnet, or version 3 for protected testnet) that binds a CAIP-2 chain id, a protection level, an RPC endpoint, keyring entry references, thresholds, and the active policy engine. It holds no key material; each `*_key_id` field is a Keyring entry reference (a `service` + `account` pair) that names a platform-keyring secret. The signer seed, the nonce key, and every HMAC key live in the platform keyring (macOS Keychain, Linux Secret Service, Windows Credential Manager). An endpoint URL can embed a credential in its path or query on any network. Mainnet refuses only a username or password in the URL. The profile TOML is safe to back up only when no endpoint URL embeds a credential. The profile's `Debug` output additionally redacts `rpc_url`, `secondary_rpc_url`, and `oracle_provider_url`, since those may embed RPC credentials.
 
 When a CLI command signs with a seed read from a `--*-secret-env` variable, the 32-byte signing seed is loaded into a short Unlock window. Keyring signers, the Ledger, and the MCP server never enter it; a keyring signer loads its key for each signature into a zeroize-on-drop buffer without a memory lock. The window works as follows:
 
@@ -143,7 +143,7 @@ profile with `policy.engine_required`, and on mainnet it refuses earlier with
 
 The V1 engine evaluates a signed policy document against typed Criteria. The document carries an ed25519 owner signature over its canonical form, produced with `profile sign-policy` and verified against the owner public key enrolled with `profile enroll-owner-key`; an invalid signature, or a signature from a key that was re-enrolled after signing, is rejected. The online agent holds only the owner public key. The seed stays with the operator and is supplied to `sign-policy` at sign time.
 
-The signature covers every key the loader reads except the `[signature]` table itself. These are `version`, `scope`, and each rule's `match`, `criteria`, and `decision`, plus `reason`, `ttl_secs`, and `allow_opaque_signing` when the rule carries them. The signature also covers `contract_transfer_max_fee_stroops` and `[owner_rotation]` when the file carries them. A version 2 file adds `sequence`, and `engine` and `[mainnet]` when present. Each level of the file accepts a closed set of keys, and each criterion kind has its own set. The loader refuses any other key before it checks the signature. The refusal names the key's location and the keys accepted there, never the key itself.
+The signature covers every key the loader reads except the `[signature]` table itself. These are `version`, `scope`, and each rule's `match`, `criteria`, and `decision`, plus `reason`, `ttl_secs`, and `allow_opaque_signing` when the rule carries them. The signature also covers `contract_transfer_max_fee_stroops` and `[owner_rotation]` when the file carries them. A version 2 file adds `sequence`, and `engine` and `[protections]` or `[mainnet]` when present. Each level of the file accepts a closed set of keys, and each criterion kind has its own set. The loader refuses any other key before it checks the signature. The refusal names the key's location and the keys accepted there, never the key itself.
 CLI `pay`, `claim`, `accounts create`, `vault`, `trade`, and `smart-account multicall` report a policy that fails its initial load as `policy.engine_unavailable`.
 The message carries the loader's detail.
 On that load, `trustline` reports `trustline.policy_engine_unavailable`, and `mpp charge` reports `mpp.state_unavailable`.
@@ -438,7 +438,7 @@ A sent submission keeps counting after an endpoint report alone, including a fai
 Windowed value caps, unlisted budgets, and call limits account for submissions as follows:
 
 - Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
-- Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+- Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 - Checked mainnet non-inclusion releases the attempt's exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
 - Checked success retains the debit and call count as confirmed records, which age out of their recorded window.
 - An operator override leaves timed exposure charged through its horizon; accounting expiry and operator clears never release `total_budget` debits.
@@ -446,8 +446,8 @@ Windowed value caps, unlisted budgets, and call limits account for submissions a
 
 Unclaimed mainnet authorization holds reserve capacity until consumed, invalidated, or swept as expired; consumption records the debit.
 Signed smart-account intents remain exposed until checked ledger progress proves their execution bound has passed, with a terminal-state witness also required for timelock schedules.
-Closed intents' window charges last through the later of the expiry observation plus the queried window and their admitted accounting horizon; their total-budget charges remain.
-Intents without an authenticated purpose or with retained allowance authority remain open.
+Closed intents' window charges last through the later of the witnessed expiry observation plus the queried window and their admitted accounting horizon, also after an operator clear; their total-budget charges remain.
+Intents without an authenticated purpose or execution bound, or with retained allowance authority, never close and count indefinitely.
 Only cancellation with the original unexposed proof releases a signed intent's charge before exposure.
 The classic envelopes the wallet builds on testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
 Classic mainnet envelopes carry a deadline of at most 120 seconds, which bounds their horizon.
@@ -458,6 +458,10 @@ Every `rate_limit` and `bundle_rate_limit` criterion of the profile with the
 same window reads one shared count, whichever rule carries it.
 Each criterion compares that shared count against its own `max_calls`.
 A reservation that is still exposed also counts in the profile's other windows under the exposure rules above.
+An open unlinked untimed reservation counts there until checked inclusion or its receipt clear.
+A time-bounded one counts through the later of its own horizon and its accounting start plus that window's duration.
+Classified bound signed-intent window legs count through the later of their admitted horizon and witnessed expiry plus the queried window.
+A timelock schedule also needs its terminal witness, and an intent without an authenticated purpose or execution bound counts indefinitely.
 A confirmed call counts only in the window it was recorded under.
 `bundle_rate_limit` counts each inner call of a multicall bundle.
 
@@ -487,7 +491,7 @@ The store is a per-profile TOML file holding a flat list of pending entries:
 
 - A single exclusive advisory lock on a sidecar lock file is held for the store's lifetime. A second opener is rejected immediately.
 - Writes are atomic (write-to-temp then rename, with a parent-directory fsync) and the file is created with owner-only permissions.
-- Nonces are validated on load; malformed nonces are rejected. The store has a hard cap on the number of pending entries (expired entries are pruned first) and a default entry TTL of 24 hours.
+- Nonces are validated on load; malformed nonces are rejected. The cap counts 4,096 distinct nonces across all retained payloads and recovery bindings. Expired pending, attested and rejected payloads are pruned without evidence. Consumed tombstones require independent durable evidence even after expiry. The default entry TTL is 24 hours.
 
 Entries are kinded. The kinds are `PaymentSimulated`, `TrustlineSimulated`,
 `ClaimSimulated`, `SignWithPasskey`, `RegisterPasskey`, `ToolsetFirstInvokeGate`,
@@ -602,7 +606,7 @@ Files rotate at a size bound with a fixed number of rotated files retained.
 
 ### What is recorded
 
-Each entry carries a timestamp, the tool name, the chain id, the **argument key names** (`arg_keys`), the envelope hash, and the nonce id. It also carries the policy decision (`allow` / `deny:<reason>` / `require_approval`), an optional decision reason, a request id, the event kind, and the previous entry's hash. The event kind enumerates tool invocations alongside smart-account lifecycle events (rule changes, signer-set and threshold changes, passkey registration and assertion, multicall, timelock, channel-pool, rotation handoff, and others). Recorded submissions write `value_action_pending` with the gate-sized value legs before sending. No endpoint answer writes an outcome row: a reported success is recorded on the receipt, and the pending row stands. `value_action_failed` closes the pending row of a submission the wallet refused before the send. Key-writing profile commands record `keyring_key_written`. `x402_payment_authorized` is written before a signed x402 authorization leaves the wallet in the RPC re-simulation, and records the signature expiration ledger through which that authorization is valid on chain. `x402_authorization_withheld` is written when that payment then fails, paired with the authorized row by its request id. Approval rows (`approval_attested`, `approval_rejected`, and their remote twins) are written before the decision takes effect.
+Each entry carries a timestamp, the tool name, the chain id, the **argument key names** (`arg_keys`), the envelope hash, and the nonce id. It also carries the policy decision (`allow` / `deny:<reason>` / `require_approval`), an optional decision reason, a request id, the event kind, and the previous entry's hash. The event kind enumerates tool invocations alongside smart-account lifecycle events (rule changes, signer-set and threshold changes, passkey registration and assertion, multicall, timelock, channel-pool, rotation handoff, and others). Recorded submissions write `value_action_pending` with the gate-sized value legs before sending. No endpoint answer writes an outcome row: a reported success is recorded on the receipt, and the pending row stands. `value_action_failed` closes the pending row of a submission refused before exposure and before any send. After exposure, refusal retains any recorded pending row, receipt, reservation and spent approval, or an owed consumption. Key-writing profile commands record `keyring_key_written`. `x402_payment_authorized` is written before a signed x402 authorization leaves the wallet in the RPC re-simulation, and records the signature expiration ledger through which that authorization is valid on chain. `x402_authorization_withheld` is written when that payment then fails, paired with the authorized row by its request id. Approval rows (`approval_attested`, `approval_rejected`, and their remote twins) are written before the decision takes effect.
 
 Raw argument **values are never logged**: `arg_keys` holds only their key names. Typed event fields such as the value legs of `value_action_pending` retain each leg's amount, asset, and redacted destination. Strkeys appearing in a decision reason are redacted to first-five-last-five and transaction hashes to first-eight-last-eight; the envelope hash is left intact because it is a SHA-256 digest carrying no user data.
 
@@ -685,7 +689,9 @@ every tool that is not read-only:
 
 Both refuse with `profile.halted`, naming the halt time, the reason, and the
 resume command. A marker that exists but cannot be read refuses with
-`profile.halt_unreadable`: the stop fails closed.
+`profile.halt_unreadable`: the stop fails closed. On a protected testnet profile
+(`protections = "mainnet-equivalent"`), the same check sites refuse after the
+halt check with `profile.protected_writes_unavailable`.
 
 The halt stops new signatures, not the ones the wallet already handed out. A
 SEP-43 sign-only signature, an x402 payment payload, or an MPP credential
@@ -743,7 +749,7 @@ states. See [Agent payments with MPP](agent-payments.md).
 
 | Term | Meaning |
 |------|---------|
-| Profile | Per-environment TOML config (schema version 2) binding a CAIP-2 chain, RPC endpoint, keyring entry references, thresholds, and the active policy engine. Holds no keys; an endpoint URL can still embed a credential. |
+| Profile | Per-environment TOML config (schema version 2, or version 3 for a protected testnet profile) binding a CAIP-2 chain, protection level, RPC endpoint, keyring entry references, thresholds, and the active policy engine. Holds no keys; an endpoint URL can still embed a credential. |
 | CAIP-2 chain id | `stellar:testnet` or `stellar:mainnet`; drives passphrase resolution and the mainnet-write gate. |
 | Keyring entry reference | A `service` + `account` pair naming a platform-keyring secret; never the secret itself. |
 | Unlock window | The clock-checked period when a wallet permits seed access or transfer. Seed residency lasts until its wallet or signer drops. See [Key custody and the unlock window](#key-custody-and-the-unlock-window). |

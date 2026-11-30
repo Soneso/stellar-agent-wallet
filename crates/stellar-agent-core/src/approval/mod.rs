@@ -149,7 +149,7 @@ pub use rule_proposal::{
 pub use spent::InMemoryRuleApprovalSpentStore;
 pub use spent::{
     MAX_SPENT_RULE_APPROVALS, RuleApprovalSpentStore, SpentSet, SpentSetError,
-    rule_approval_spent_marker,
+    approval_nonce_spent_marker, rule_approval_spent_marker,
 };
 pub use store::{
     ApprovalKind, ConsumedOutcome, DEFAULT_TTL_MS, EXPECTED_NONCE_LEN,

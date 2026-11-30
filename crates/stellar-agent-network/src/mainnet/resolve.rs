@@ -7623,6 +7623,10 @@ mod tests {
         let mut auth = resolve_tx_sign(request(&f, &context, &client, &authority))
             .await
             .unwrap();
+        assert_eq!(
+            f.wire()["version"],
+            crate::policy_state::store::WIRE_VERSION_OPERATION_PROVENANCE
+        );
         auth.check_not_expired(f.now).unwrap();
         auth.0.header.expires_at_ms = f.now + 30_001;
         assert_eq!(
@@ -7673,7 +7677,7 @@ mod tests {
             let wire = f.wire();
             assert_eq!(
                 wire["version"],
-                crate::policy_state::store::WIRE_VERSION_NATIVE_COVERAGE
+                crate::policy_state::store::WIRE_VERSION_OPERATION_PROVENANCE
             );
             let record = wire["authorizations"]
                 .as_array()

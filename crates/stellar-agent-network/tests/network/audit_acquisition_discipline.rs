@@ -2,9 +2,12 @@
 //! thin surface delegates across every crate.
 //!
 //! After raw-prefix normalization and with parentheses removed, a path whose
-//! last segment is a tracked acquisition function appears only as the callee
-//! of a call or as the method of a method call; any other position fails the
-//! scan as an "acquisition function used as a value".
+//! last segment is a tracked acquisition function appears in expressions only
+//! as the callee of a call or as the method of a method call; any other
+//! expression position fails the scan as an "acquisition function used as a
+//! value". A plain, unrenamed `use` import of a tracked name is allowed, while
+//! a `use` that renames a tracked identifier or a tracked module and a glob
+//! import of a tracked module are refused.
 
 #![allow(clippy::expect_used, clippy::panic, reason = "source-scan assertions")]
 
@@ -532,7 +535,15 @@ impl<'ast> Visit<'ast> for ProductionCallVisitor {
             path: segments,
         });
         // A callee path, like a method name, is a permitted position of a
-        // tracked name, so only the arguments are visited as expressions.
+        // tracked name, so the path itself does not enter `visit_expr_path`.
+        // Expressions inside its `qself` type, its segments' generic
+        // arguments, and the call arguments are still visited.
+        if let Some(qself) = &expr_path.qself {
+            self.visit_type(&qself.ty);
+        }
+        for segment in &expr_path.path.segments {
+            self.visit_path_arguments(&segment.arguments);
+        }
         for arg in &node.args {
             self.visit_expr(arg);
         }
@@ -645,9 +656,11 @@ impl<'ast> Visit<'ast> for TestOnlyKeyedOpenFinder {
     }
 }
 
-/// A tracked acquisition function in any position but a callee or a method
-/// name fails the scan with file, line and "acquisition function used as a
-/// value"; a parenthesized callee stays a recorded call.
+/// A tracked acquisition function in any expression position but a callee or a
+/// method name fails the scan with file, line and "acquisition function used
+/// as a value"; a parenthesized callee stays a recorded call, while a plain,
+/// unrenamed `use` import is allowed and renames or tracked-module globs are
+/// refused by the `use` scan.
 #[test]
 fn the_scan_refuses_an_acquisition_function_used_as_a_value() {
     const FILE: &str = "crates/stellar-agent-mpp/src/store.rs";
@@ -686,6 +699,14 @@ fn the_scan_refuses_an_acquisition_function_used_as_a_value() {
         (
             "reference",
             "fn f() { let _ = &AuditWriterRegistry::get_or_open_keyed; }",
+        ),
+        (
+            "callee generic argument",
+            "fn f() { probe::<{ let _ = AuditWriterRegistry::get_or_open_unkeyed; 0 }>(); }",
+        ),
+        (
+            "callee qself type",
+            "fn f() { <[(); { let _ = keyed_audit_access; 0 }] as T>::f(); }",
         ),
     ];
     let mut failures = Vec::new();

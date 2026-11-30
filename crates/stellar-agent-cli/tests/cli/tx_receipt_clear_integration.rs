@@ -1972,6 +1972,375 @@ async fn a_testnet_untimed_success_is_cleared_only_with_both_acknowledgements() 
     assert_eq!(rpc.log.sends(), 0, "the verb never sends");
 }
 
+/// An untimed hold whose exposed rows are all receipt bookkeeping linked to a
+/// bound signed intent carries no charge of its own. The prompt promises no
+/// release, and the clear with both acknowledgements reports and audits
+/// `reservation_released: false`, while the intent keeps its charge.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_untimed_clear_of_bound_intent_bookkeeping_reports_no_release() {
+    use stellar_agent_headless_keyring::{crypto::ProtectionMode, store::HeadlessStore};
+    use stellar_agent_network::policy_state::{ChainScope, PersistedWindowStore, SubmissionHold};
+
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let rpc = FixedStatusRpc::new("SUCCESS");
+    let server = endpoint(&rpc).await;
+    write_profile(home.path(), &server.uri());
+    keyring_core::set_default_store(Arc::new(HeadlessStore::new(
+        home.path().join("headless-keyring/store.keyring"),
+        ProtectionMode::EnvKey(Arc::new(zeroize::Zeroizing::new(std::array::from_fn(
+            |i| i as u8,
+        )))),
+    )));
+    let profile = stellar_agent_core::profile::loader::load_from_path(
+        PROFILE,
+        &home.path().join(format!("profiles/{PROFILE}.toml")),
+        None,
+    )
+    .unwrap();
+    let window =
+        PersistedWindowStore::at_path(home.path().join(format!("policy/{PROFILE}.window")));
+
+    let (plan, envelope) =
+        stellar_agent_network::signed_intent::test_helpers::intent_fixture_plan(7, 75);
+    let exposure = window
+        .admit_signed_intent(&profile, &plan)
+        .unwrap()
+        .expose();
+    let intent_id = exposure.intent_id().unwrap().to_owned();
+    let facts = stellar_agent_network::BindFacts::from_envelope(
+        &envelope,
+        stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+    )
+    .unwrap();
+    window
+        .bind_signed_intent(&profile, &intent_id, &facts, plan.legs())
+        .unwrap();
+    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+    let encoded =
+        stellar_xdr::WriteXdr::to_xdr_base64(&envelope, stellar_xdr::Limits::none()).unwrap();
+    let hold = SubmissionHold {
+        destinations: Default::default(),
+        chain_scope: ChainScope::for_chain(profile.chain_id),
+        id: stellar_agent_network::envelope_hash_hex(&encoded),
+        tx_hash: stellar_agent_network::submit::compute_local_tx_hash_hex(
+            &envelope,
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+        )
+        .unwrap(),
+        source: stellar_strkey::ed25519::PublicKey([0; 32])
+            .to_string()
+            .as_str()
+            .to_owned(),
+        sequence: 7,
+        max_time: 0,
+        pending_since_ms: now - 400_000,
+        submission_ledger: 1000,
+        submission_anchor: None,
+        operator_required: false,
+    };
+    window
+        .record_pending_linked(&profile, plan.legs(), &hold, &intent_id)
+        .unwrap();
+    let receipts = ReceiptStore::open_at(&home.path().join("receipts"), PROFILE).unwrap();
+    receipts
+        .begin_submission(&hold.id, &hold.tx_hash, &hold.source, 7, 0, 1_000)
+        .unwrap();
+    receipts.mark_submitted(&hold.id).unwrap();
+    let intents_before = window.signed_intents(PROFILE, &profile).unwrap();
+    assert_eq!(intents_before.len(), 1);
+
+    let clear_args = |extra: &[&'static str]| {
+        let mut args = vec![
+            "tx",
+            "receipt",
+            "clear",
+            hold.id.as_str(),
+            "--profile",
+            PROFILE,
+        ];
+        args.extend_from_slice(extra);
+        args
+    };
+    let (code, envelope) = run_cli(home.path(), &clear_args(&[]));
+    assert_eq!(code, 1, "{envelope}");
+    assert_eq!(
+        envelope["error"]["code"],
+        "submission.acknowledgement_required"
+    );
+    let prompt = envelope["error"]["message"].as_str().unwrap();
+    assert!(
+        prompt.contains(", whose retained charges keep counting after the clear"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("releasing"), "{prompt}");
+    assert!(prompt.contains("--acknowledge-unbounded"), "{prompt}");
+
+    let (code, envelope) = run_cli(
+        home.path(),
+        &clear_args(&["--acknowledge", "--acknowledge-unbounded"]),
+    );
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(
+        envelope["data"]["reservation_released"], false,
+        "{envelope}"
+    );
+    let cleared = ReceiptStore::open_at(&home.path().join("receipts"), PROFILE)
+        .unwrap()
+        .get(&hold.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared.status, ReceiptStatus::ClearedByOperator);
+    let rows = rows_of_kind(home.path(), "submission_receipt_cleared");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["envelope_hash"], hold.id.as_str());
+    assert_eq!(rows[0]["reservation_released"], false, "{}", rows[0]);
+    assert_eq!(rows[0]["unbounded_exposure"], true, "{}", rows[0]);
+    let intents_after = window.signed_intents(PROFILE, &profile).unwrap();
+    assert_eq!(intents_after.len(), 1);
+    assert_eq!(intents_after[0].intent_id, intents_before[0].intent_id);
+    assert_eq!(intents_after[0].status, intents_before[0].status);
+    assert_eq!(intents_after[0].expiry_observed_at_ms, None);
+    assert_eq!(rpc.log.sends(), 0, "the verb never sends");
+}
+
+/// Opens the profile's authenticated window through the subprocesses'
+/// encrypted keyring.
+fn open_window(
+    home: &Path,
+) -> (
+    stellar_agent_network::policy_state::PersistedWindowStore,
+    stellar_agent_core::profile::schema::Profile,
+) {
+    use stellar_agent_headless_keyring::{crypto::ProtectionMode, store::HeadlessStore};
+    keyring_core::set_default_store(Arc::new(HeadlessStore::new(
+        home.join("headless-keyring/store.keyring"),
+        ProtectionMode::EnvKey(Arc::new(zeroize::Zeroizing::new(std::array::from_fn(
+            |i| i as u8,
+        )))),
+    )));
+    let profile = stellar_agent_core::profile::loader::load_from_path(
+        PROFILE,
+        &home.join(format!("profiles/{PROFILE}.toml")),
+        None,
+    )
+    .unwrap();
+    let window = stellar_agent_network::policy_state::PersistedWindowStore::at_path(
+        home.join(format!("policy/{PROFILE}.window")),
+    );
+    (window, profile)
+}
+
+/// A bounded hold that accounting expiry ends during the clear's
+/// reconciliation was not released by the clear: for an unlinked hold and
+/// for one of bound signed-intent bookkeeping alone, the output and the clear
+/// row carry `reservation_released: false`, and the intent keeps its charge.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_hold_accounting_expiry_ends_during_the_clear_reports_no_release() {
+    use stellar_agent_network::policy_state::{ChainScope, SubmissionHold};
+
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    // Past the signed bound and every admitted window, so the horizon passed.
+    let bound = now_secs() - 3 * 86_400;
+
+    // An unlinked bounded hold.
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let rpc = FixedStatusRpc::new("NOT_FOUND");
+    let server = endpoint(&rpc).await;
+    fixture_with(home.path(), &server.uri(), 7, bound);
+    let (window, profile) = seed_window(home.path(), ENVELOPE_HASH, 7, bound);
+    assert_eq!(window.pending_reservations(&profile).unwrap().len(), 1);
+    let (code, envelope) = clear(home.path(), true);
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(
+        envelope["data"]["reservation_released"], false,
+        "{envelope}"
+    );
+    let rows = rows_of_kind(home.path(), "submission_receipt_cleared");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["reservation_released"], false, "{}", rows[0]);
+    assert!(window.pending_reservations(&profile).unwrap().is_empty());
+
+    // A bounded hold of bound signed-intent bookkeeping alone.
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let rpc = FixedStatusRpc::new("NOT_FOUND");
+    let server = endpoint(&rpc).await;
+    write_profile(home.path(), &server.uri());
+    let (window, profile) = open_window(home.path());
+    let (plan, envelope) =
+        stellar_agent_network::signed_intent::test_helpers::intent_fixture_plan(7, 75);
+    let exposure = window
+        .admit_signed_intent(&profile, &plan)
+        .unwrap()
+        .expose();
+    let intent_id = exposure.intent_id().unwrap().to_owned();
+    let facts = stellar_agent_network::BindFacts::from_envelope(
+        &envelope,
+        stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+    )
+    .unwrap();
+    window
+        .bind_signed_intent(&profile, &intent_id, &facts, plan.legs())
+        .unwrap();
+    let encoded =
+        stellar_xdr::WriteXdr::to_xdr_base64(&envelope, stellar_xdr::Limits::none()).unwrap();
+    let hold = SubmissionHold {
+        destinations: Default::default(),
+        chain_scope: ChainScope::for_chain(profile.chain_id),
+        id: stellar_agent_network::envelope_hash_hex(&encoded),
+        tx_hash: stellar_agent_network::submit::compute_local_tx_hash_hex(
+            &envelope,
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+        )
+        .unwrap(),
+        source: stellar_strkey::ed25519::PublicKey([0; 32])
+            .to_string()
+            .as_str()
+            .to_owned(),
+        sequence: 7,
+        max_time: bound,
+        pending_since_ms: (bound - 60) * 1_000,
+        submission_ledger: 1000,
+        submission_anchor: None,
+        operator_required: false,
+    };
+    window
+        .record_pending_linked(&profile, plan.legs(), &hold, &intent_id)
+        .unwrap();
+    let receipts = ReceiptStore::open_at(&home.path().join("receipts"), PROFILE).unwrap();
+    receipts
+        .begin_submission(&hold.id, &hold.tx_hash, &hold.source, 7, bound, 1_000)
+        .unwrap();
+    receipts.mark_submitted(&hold.id).unwrap();
+    let intents_before = window.signed_intents(PROFILE, &profile).unwrap();
+    let (code, envelope) = run_cli(
+        home.path(),
+        &[
+            "tx",
+            "receipt",
+            "clear",
+            hold.id.as_str(),
+            "--acknowledge",
+            "--profile",
+            PROFILE,
+        ],
+    );
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(
+        envelope["data"]["reservation_released"], false,
+        "{envelope}"
+    );
+    let rows = rows_of_kind(home.path(), "submission_receipt_cleared");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["reservation_released"], false, "{}", rows[0]);
+    let intents_after = window.signed_intents(PROFILE, &profile).unwrap();
+    assert_eq!(intents_after.len(), intents_before.len());
+    assert_eq!(intents_after[0].intent_id, intents_before[0].intent_id);
+    assert_eq!(intents_after[0].status, intents_before[0].status);
+    assert_eq!(rpc.log.sends(), 0, "the verb never sends");
+}
+
+/// An untimed hold of total-budget rows alone keeps its charge through the
+/// clear: the prompt says the retained charges keep counting and names no
+/// release or charge kind, and the clear with both acknowledgements reports
+/// and audits `reservation_released: false` with the total use unchanged.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_untimed_total_budget_hold_reports_no_release() {
+    use stellar_agent_core::policy::v1::criteria::state_store::{
+        StateKey, WindowEntry, WindowLimit,
+    };
+    use stellar_agent_network::policy_state::{ChainScope, SubmissionHold};
+
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let rpc = FixedStatusRpc::new("NOT_FOUND");
+    let server = endpoint(&rpc).await;
+    fixture_with(home.path(), &server.uri(), 7, 0);
+    let (window, profile) = open_window(home.path());
+    let digest = [0x7d; 32];
+    {
+        use stellar_agent_core::policy::pin::{self, Pin, PinScope};
+        std::fs::create_dir_all(window.path().parent().unwrap()).unwrap();
+        let lock = stellar_agent_core::policy::state_lock::WindowStoreLock::acquire_for(
+            window.path(),
+            &profile.policy_window_state_key_id,
+        )
+        .unwrap();
+        pin::write_for_test(
+            &lock,
+            &PinScope::for_profile(window.path(), &profile),
+            &Pin::new(1, digest, [9; 32]).unwrap(),
+        )
+        .unwrap();
+    }
+    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+    window
+        .record_pending(
+            &profile,
+            &[WindowEntry::new(
+                StateKey::new(PROFILE, 1, "total:native", 0),
+                now,
+                6,
+                WindowLimit::Total {
+                    asset: "native".to_owned(),
+                    max_stroops: 1_000,
+                },
+            )
+            .with_epoch(Some(digest))],
+            &SubmissionHold {
+                destinations: Default::default(),
+                chain_scope: ChainScope::for_chain(profile.chain_id),
+                id: ENVELOPE_HASH.to_owned(),
+                tx_hash: TX_HASH.to_owned(),
+                source: SOURCE.to_owned(),
+                sequence: 7,
+                max_time: 0,
+                pending_since_ms: now - 400_000,
+                submission_ledger: 1000,
+                submission_anchor: None,
+                operator_required: false,
+            },
+        )
+        .unwrap();
+    let usage_before = window.total_usage(&profile, digest).unwrap();
+
+    let (code, envelope) = clear(home.path(), false);
+    assert_eq!(code, 1, "{envelope}");
+    assert_eq!(
+        envelope["error"]["code"],
+        "submission.acknowledgement_required"
+    );
+    let prompt = envelope["error"]["message"].as_str().unwrap();
+    assert!(
+        prompt.contains(", whose retained charges keep counting after the clear"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("releasing"), "{prompt}");
+    assert!(!prompt.contains("signed-intent"), "{prompt}");
+
+    let (code, envelope) = clear_unbounded(home.path());
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(
+        envelope["data"]["reservation_released"], false,
+        "{envelope}"
+    );
+    let rows = rows_of_kind(home.path(), "submission_receipt_cleared");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["reservation_released"], false, "{}", rows[0]);
+    assert_eq!(rows[0]["unbounded_exposure"], true, "{}", rows[0]);
+    assert_eq!(window.total_usage(&profile, digest).unwrap(), usage_before);
+    assert_eq!(rpc.log.sends(), 0, "the verb never sends");
+}
+
 /// Fails only the post-send receipt write while the real recorder confirms spend.
 struct ReceiptWriteFailure<'a> {
     recorder: stellar_agent_network::WalletSubmissionRecorder<'a>,

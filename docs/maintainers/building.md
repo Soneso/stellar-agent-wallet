@@ -458,7 +458,9 @@ gate except `shellcheck-changed`, which needs a changed shell script.
    `Cross.toml`, a cargo config path, a build script, a Rust source under
    `crates/`, or this guide. Preflight runs the checker alone, using cached
    locked dependencies to check the topology, workflow commands, and resolved
-   features offline. CI keeps its separate fetch step.
+   features offline. CI keeps its separate fetch step. The same changes
+   select `consolidation`, which runs `check-consolidation.py base` with the
+   preflight base, and its self-test `test-check-consolidation.py --mutations`.
 4. Three self-tests, each on a change to itself or to a file in its list:
    - `test-check-binary-marker.sh`: `check-binary-marker.sh`
    - `test-release-checks.sh`: `check-binary-marker.sh`,
@@ -865,7 +867,12 @@ declared on individual crates (and on `stellar-agent-test-support`), are:
 - `test-hooks`: test-only observation and fault-injection hooks in
   `stellar-agent-network`, `stellar-agent-nonce`, `stellar-agent-pool`, and
   `stellar-agent-smart-account`.
-- `test-loopback`: loopback-listener test surface in `stellar-agent-network`.
+- `test-loopback`: loopback test surface in `stellar-agent-network`
+  (`friendbot::fund_with_friendbot_allowing_loopback`,
+  `validate_rpc_url_allowing_loopback`, and loopback addresses in the
+  counterparty fetch address check) and the
+  `accounts create --fund-with-friendbot` hook in `stellar-agent-cli` (active
+  only with `STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK=1`).
 - `testnet-helpers`: keypair generation, Friendbot HTTP, and live-network client
   helpers in `stellar-agent-test-support`. Pulled in transitively by the
   `testnet-acceptance` feature of the crates that submit on-chain.
@@ -1569,10 +1576,9 @@ See [../../CONTRIBUTING.md](../../CONTRIBUTING.md) for the contribution workflow
 exception allows `LGPL-3.0-or-later` for `nacl`, a wasm32-only transitive of
 `stellar-baselib` that is never compiled into the native binaries this project
 builds. The advisories section denies yanked crates and active security
-advisories. `deny.toml` ignores five advisories, each with its rationale:
+advisories. `deny.toml` ignores four advisories, each with its rationale:
 RUSTSEC-2024-0436 on `paste`, RUSTSEC-2026-0387 on `crypto-bigint`,
-RUSTSEC-2026-0462 on `rmcp`, RUSTSEC-2026-0543 on `chrono`, and
-RUSTSEC-2026-0620 on `curve25519-dalek`. The lockfile
+RUSTSEC-2026-0462 on `rmcp`, and RUSTSEC-2026-0543 on `chrono`. The lockfile
 resolves `zip` 9.5.1, and `deny.toml` accepts no advisory on `zip`. Unknown
 registries and unknown git sources are denied.
 
@@ -1787,3 +1793,117 @@ outputs. Dispatch acceptance defaults to `mainnet_write=true`; the local driver
 defaults to off, and schedules alternate at Monday 00:00 UTC.
 The driver passes `--no-default-features` to every suite. `MAINNET_WRITE=on` adds the
 feature to each suite whose crate declares it.
+
+#### Consolidation inventory
+
+`check-consolidation.py` keeps the `mainnet-write` gates of the workspace
+from growing. `feature-gates.toml` records the measured gate count of every
+member per class: `positive`, `negative`, `mixed`, `cfg_attr`, `cfg_macro`,
+`required_features`, and `doctest`. Its `unassigned` count holds the
+production sites that no owner row or retained row covers.
+`consolidation-donors.toml` records the baseline commit, the change keys
+with their dependencies, the landed keys, the donor rows, and the
+source-scanning suites.
+
+```bash
+python3 .github/scripts/check-consolidation.py tree
+python3 .github/scripts/check-consolidation.py base origin/next
+python3 .github/scripts/test-check-consolidation.py --mutations
+```
+
+`tree` checks the working tree: recorded counts equal measured counts, each
+owner span lies in its baseline file and covers a gate site there, and no
+unrecognized use of the feature exists. Once `adapter-removal-donor-closure`
+lands, every `unassigned` count must be 0. `base` also checks every
+first-parent pair from the merge base to `HEAD`, then `HEAD` against a dirty
+tree. In a pair, no count except `doctest` rises. The pair rules cover the
+members of both trees, so a member that leaves the workspace or is renamed
+falls to zero in every class and keeps an all-zero row. A named identity that
+loses its last gate needs an `ungated` row or a `moved` row from it. A
+non-doctest gate on an ungated identity, or inside one, fails. A newly gated
+identity needs a
+`retained` row, added in that commit, of the change that the commit lands,
+unless a `moved` row names it as its target. A member's `doctest` count
+may fall only in a commit that lands a change whose row declares
+`doctests_removed = { "<member>" = N }` with N equal to the number removed.
+A fall without that declaration, a different N, and a declaration for a
+member whose count did not fall each fail, naming the member, both counts,
+and the commit. N must be a positive integer for a member that
+`feature-gates.toml` lists.
+
+A gate site is test-only when a route reaches its file and every route from a
+production target (lib, main, bin, `build.rs`) passes a test-gated declaration.
+The check resolves file-level `mod` lines by Rust's default path, file-level
+`#[path]` modules, and `include!` with a string literal. Any other form, such
+as a `cfg_attr` carrying `path`, a non-literal `include!`, or a `mod` line
+inside an inline module, fails as an "unresolved module form". The check finds
+candidates in every member file, reached or not: each out-of-line `mod` item,
+each `path` or `cfg_attr` attribute, and each `include` macro, whatever the
+spacing or delimiter. A `use` item that imports `include`, `include_str`, or
+`include_bytes`, renamed or not, is an unresolved form too. A `cfg_attr`
+carrying `path` makes its `mod` item
+unresolved in any attribute order. A file that a production target names
+stays production when a test target names it too. A `module_form` row in
+`consolidation-donors.toml` declares an unresolved form by file and line, with
+its target file and its class, `test` or `production`. Each row is checked
+before any row classifies a file, and a second row for the same file and line
+fails. An attribute name written as a raw identifier, such as `r#path`,
+counts as its plain spelling.
+
+The
+`feature-discipline` CI job runs `check-consolidation.py event` on a
+full-history checkout. A pull request into `next` checks its merge result
+against its base, and every commit when it lands change keys. An unforced
+push into `next` checks every commit it adds. Every other event checks the
+checked-out tree alone.
+
+#### Donor manifest
+
+Each `[[donor]]` row of `consolidation-donors.toml` names a duplicated body
+at the baseline commit: its `spans`, the `symbols` it reserves, its `owner`
+change, the change that `deletes` it, and its `kind`, `remove` or `retain`.
+A `retain` row also names its `retain` adapters, the body they
+`delegates_to`, and a `reason`. `check-consolidation.py tree` refuses
+unknown or duplicate keys, an unknown owner or deleting change, a span
+outside its baseline file or overlapping another row's span, a symbol in two
+rows, and a `pending_expansion` after its owner lands.
+
+Production code is every file that a production route reaches, including a
+`#[path]` target outside `src/`. Comments, strings, test items, and test
+files do not count. The checks match tokens, so whitespace and line breaks
+do not matter: `fn` and its name on two lines, or `canonical_commit :: x`,
+still match. A pattern that holds a comment or a numeric literal is refused,
+naming its row. The source lexer reads the pattern, so `//` inside a string
+literal is no comment. Once the deleting change of a `remove`
+row lands, no `absent` pattern stays in the production code of its `scope`.
+Once its owner lands, `single` has exactly one definition in that code,
+counting `fn`, `const`, `static`, `static mut`, `struct`, `enum`, `union`,
+`type`, `trait`, `mod`, and `macro_rules!` items. No other production
+function body of the scope holds a `sequences` entry in order. Each
+retained adapter exists, and its body names `delegates_to`. A function body
+is the first `{` group after its name at depth zero of parentheses,
+brackets, and angle brackets, where the `>` of `->` closes nothing.
+Parenthesized and bracketed groups, and brace groups inside angle brackets,
+are skipped whole, so `[u8; {1}]` in a signature is never the body. The body
+excludes the `fn` items nested in it. The same span decides the function
+that keys a scanner allowlist. A function whose signature holds a macro
+invocation, such as `-> ty!{()}`, is refused as a "macro in a function
+signature", naming the file and the function.
+
+In a pair, a donor row is never removed. A row changes, or is added, only in
+a commit that lands its owner or deleting change, and never after its
+deleting change landed. The commit that adds the first donor rows adds them
+freely.
+
+Each `[[scanner]]` row names a member `src/` or `tests/` file that reads Rust
+source, and no two rows name the same suite. A row lists the files the suite
+reads and its allowlist constants with their element counts. A constant
+inside a function is keyed `function::NAME`, by its innermost enclosing
+function. When two functions of one name in a suite declare the same
+constant, the suite fails as ambiguous, naming both lines. A read is an
+`include_str!` of one string literal naming a `.rs`
+file, with any spacing around the `!`, or a string literal naming a `.rs`
+path with a slash outside a `path` attribute. An `include_str!` of any other
+argument fails as an "unresolved source read". The rows must equal the
+measured suites, and no allowlist count rises in a pair. A suite that the
+parent commit lacks, such as a renamed one, counts from an empty allowlist.

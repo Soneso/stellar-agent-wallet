@@ -19,31 +19,35 @@
 //! keeps counting through its accounting horizon. A reported failure, a
 //! refused send, a transport failure and a poll timeout leave the receipt, the
 //! pending row and the reservation standing. Every sent outcome consumes the
-//! approval nonce. A reservation ends at its accounting horizon or, without an
-//! execution bound, at an operator clear.
+//! approval nonce, with canonical-operation consumption deferred for a live retry.
+//! Unlinked window entries end through checked recovery, their accounting horizon,
+//! or an acknowledged untimed clear. Classified bound signed-intent window legs keep
+//! their ledger-witness horizon after clear; intents without an authenticated
+//! purpose or execution bound count indefinitely. Total-budget debits need their
+//! own release proof.
 //!
 //! # The audit tip anchor
 //!
 //! Where the wallet's recorder writes through a keyed audit writer, a
 //! submission is sent only while the audit log's tip anchor covers its pending
-//! row. The recorder checks the anchor twice. The first check runs before the
-//! receipt, the pending row, or the reservation exists, so a refusal there has
-//! nothing to undo. The second runs right after the pending row is appended,
-//! under the writer guard that appended it, so it covers the row itself and
-//! any outbox row the append drained ahead of it. A refusal at the second check
-//! comes after the pending row: the recorder attempts the release of the
-//! reservation, the `value_action_failed` row that closes the pending row, and
-//! the removal of the receipt, each best-effort and logged. Nothing is sent.
+//! row. The recorder checks the anchor before and after appending the row.
+//! For an unexposed submission, the first check precedes the receipt and
+//! reservation. A later refusal attempts reservation release, a
+//! `value_action_failed` row and receipt removal, each best-effort and logged.
+//! For an exposed intent, receipt claiming precedes the first anchor check.
+//! A refusal retains recorded state and attempts approval consumption.
+//! The second check holds the writer guard that appends the pending row,
+//! covering that row and any outbox rows drained ahead of it.
 //!
 //! A failed row settles every pending row that carries the same envelope hash.
-//! After an anchor refusal, the recorder attempts to close the row once its
+//! After an unexposed anchor refusal, the recorder attempts to close the row once its
 //! checks pass. With window entries, the reservation's duplicate check under
 //! the window lock must find no pending or confirmed record for the hash.
 //! Without window entries, the receipt gate must record a new receipt, so no
 //! other receipt carries the hash. A resend that the duplicate check refuses
 //! keeps its row open, and the original submission's settlement closes both.
-//! For a `record_pending` error other than the duplicate refusal, the recorder
-//! also attempts to close the row. The duplicate check may not run before that
+//! For an unexposed reservation error other than a duplicate refusal, the
+//! recorder also attempts to close the row. The duplicate check may not run before that
 //! error, so ownership can remain unproven.
 //!
 //! On the unauthorized path, after receipt loss a closing row can also settle
@@ -67,8 +71,10 @@
 //! consumption compares are read under the guard that appended the pending
 //! row, and a tip the anchor does not cover refuses before the consumption. A
 //! refusal of the consumption unwinds as a reservation refusal does, and a
-//! failure after it releases the converted records and leaves the
-//! authorization used. The proof it returns is what the send depends on.
+//! submission-mark failure after it attempts release of the converted records.
+//! Its local unsent proof also releases total-budget debits when present.
+//! The authorization stays used.
+//! The proof it returns is what the send depends on.
 //!
 //! # Identity
 //!
@@ -81,7 +87,7 @@
 //!   most one transaction per pair can ever apply. A rebuilt envelope for the
 //!   same intent picks a fresh fee from live fee stats and hashes differently,
 //!   so the pair, not the hash, is what makes a duplicate submission
-//!   recognisable.
+//!   recognizable.
 //!
 //! The transaction hash, `SHA-256(network_id ‖ tagged transaction)`, is
 //! computed locally from the decoded envelope before the send and is what the
@@ -151,8 +157,8 @@ pub fn observe_pending_writer_for_test(hook: PendingWriterHook) -> PendingWriter
 ///
 /// Every field is derived from the decoded envelope and the reads that precede
 /// the send, so the submit layer can build it without knowing anything about
-/// the verb that produced the envelope. What the verb knows — which tool, which
-/// chain, which value legs — belongs to the recorder implementation the verb
+/// the verb that produced the envelope. What the verb knows, which tool, which
+/// chain, which value legs, belongs to the recorder implementation the verb
 /// constructs.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,10 +296,11 @@ pub enum SubmissionOutcome {
     },
 
     /// No `sendTransaction` attempt started: the send-by instant passed after
-    /// the pre-send record and before the first attempt. The bytes never left
-    /// the wallet, so the transaction cannot apply.
+    /// the pre-send record and before the first attempt.
     ///
-    /// Reported only for a submission without a bound signed intent.
+    /// This says nothing about signatures usable outside this send. The submit
+    /// wrapper converts this to `Rejected` for any `ExposedIntent`. The wallet
+    /// recorder also retains a direct report when it marks the envelope exposed.
     NotSent {
         /// Stable wire code of the refusal the caller receives.
         code: String,
@@ -383,10 +390,11 @@ pub trait SubmissionRecorder: Send + Sync {
 
     /// Settles the record against what the network said.
     ///
-    /// Runs at every exit after the pre-send record: after the send, and with
-    /// [`SubmissionOutcome::NotSent`] when no send attempt started. It cannot
-    /// fail the caller: a sent transaction is already beyond recall, so a
-    /// failure here is logged and the record stands.
+    /// Reports send outcomes and refusals after recording. Send expiry before
+    /// the first send reports [`SubmissionOutcome::NotSent`], converted to
+    /// [`SubmissionOutcome::Rejected`] by the exposed-intent wrapper.
+    /// An authorized consumption-proof mismatch also reports `Rejected`.
+    /// It cannot fail the caller. Recording failures are logged.
     async fn outcome(&self, intent: &SubmissionIntent, outcome: &SubmissionOutcome);
 }
 
@@ -556,6 +564,8 @@ pub struct WalletSubmissionRecorder<'a> {
     /// [`Self::take_committed`] moves them out. The submit layer's callbacks
     /// take `&self`, so a mutex holds them.
     committed: std::sync::Mutex<CommittedBatch>,
+    exposed: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    failed_exposed_approval: std::sync::Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for WalletSubmissionRecorder<'_> {
@@ -658,6 +668,8 @@ impl<'a> WalletSubmissionRecorder<'a> {
             pre_exposure_ledger: None,
             observation: None,
             committed: std::sync::Mutex::default(),
+            exposed: std::sync::Mutex::default(),
+            failed_exposed_approval: std::sync::Mutex::default(),
         }
     }
 
@@ -752,13 +764,26 @@ impl<'a> WalletSubmissionRecorder<'a> {
 
     /// Completes the approval consumption a deferred outcome left owed.
     ///
-    /// A failure leaves the obligation in the receipt for the status repair.
+    /// A failure keeps the receipt obligation and any in-process exposure
+    /// retry. Status repair requires a submitted mark or durable exposure.
     pub fn complete_owed_approval(&self) {
-        let owed = self
-            .owed_approval
-            .as_ref()
-            .and_then(|owed| owed.lock().ok()?.take());
-        if let Some(envelope_hash) = owed {
+        let mut owed = Vec::new();
+        if let Some(slot) = &self.owed_approval
+            && let Ok(mut guard) = slot.lock()
+            && let Some(envelope_hash) = guard.take()
+        {
+            owed.push(envelope_hash);
+        }
+        if let Ok(mut guard) = self.failed_exposed_approval.lock()
+            && let Some(envelope_hash) = guard.take()
+            && !owed.contains(&envelope_hash)
+        {
+            owed.push(envelope_hash);
+        }
+        for envelope_hash in owed {
+            if self.is_exposed(&envelope_hash) {
+                let _ = self.mark_submitted(&envelope_hash);
+            }
             self.repair_owed_approval(&envelope_hash);
         }
     }
@@ -766,8 +791,9 @@ impl<'a> WalletSubmissionRecorder<'a> {
     /// Attaches the operation attempt this submission sends.
     ///
     /// The consumption of the grant then commits the attempt's exposure in its
-    /// own commit. Every end of the submission ends the attempt: `NotSent`
-    /// where no send started, `SentOutcomeUnknown` after the send.
+    /// own commit. A refusal before any send and without an exposed intent
+    /// ends as `NotSent`. A send or an envelope marked exposed ends as
+    /// `SentOutcomeUnknown`, including a refusal before its first send.
     #[must_use]
     pub fn with_operation(mut self, operation: Option<OperationAttempt>) -> Self {
         self.operation = operation;
@@ -1028,13 +1054,23 @@ impl<'a> WalletSubmissionRecorder<'a> {
         let Some(approval) = self.approval.as_ref() else {
             return;
         };
-        if let Err(error) = repair_approval_consumption(
+        let exposed_tx = self.exposed_tx_hash(envelope_hash);
+        let exposed = exposed_tx
+            .as_deref()
+            .map(|tx_hash| (approval.approval_nonce.as_str(), tx_hash));
+        if let Err(error) = repair_approval_consumption_inner(
             &self.receipts,
             envelope_hash,
             &approval.store_dir,
             &approval.profile_name,
             Some((&self.window, self.profile)),
+            exposed,
         ) {
+            if exposed_tx.is_some()
+                && let Ok(mut failed) = self.failed_exposed_approval.lock()
+            {
+                *failed = Some(envelope_hash.to_owned());
+            }
             tracing::warn!(
                 profile = %self.profile_name,
                 tool = %self.tool,
@@ -1045,8 +1081,14 @@ impl<'a> WalletSubmissionRecorder<'a> {
     }
 }
 
-/// Completes a sent receipt's approval tombstone and acknowledges it durably,
-/// with every other sent receipt that holds the same nonce.
+/// Completes an eligible receipt's approval tombstone and acknowledgement.
+///
+/// A submitted mark or durable exposure permits repair. A bound signed intent
+/// or matching attempt outcome other than `NotSent` supplies durable exposure.
+/// A reservation alone supplies none. Matching attempts all ending `NotSent`,
+/// without a bound intent, prevent consumption and acknowledgement even for
+/// a submitted receipt. Ambiguous matching attempts preserve the submitted
+/// mark's eligibility. The same exclusion applies to sibling receipts.
 ///
 /// The receipt holds the nonce durably, and every sent outcome consumes it,
 /// a refused send included. A receipt of a canonical operation's attempt
@@ -1070,18 +1112,82 @@ pub fn repair_approval_consumption(
     profile_name: &str,
     window: Option<(&PersistedWindowStore, &Profile)>,
 ) -> Result<(), WalletError> {
+    repair_approval_consumption_inner(
+        receipts,
+        envelope_hash,
+        approval_dir,
+        profile_name,
+        window,
+        None,
+    )
+}
+
+/// Repairs consumption from receipt and window evidence, with an optional exposed-envelope fallback.
+fn repair_approval_consumption_inner(
+    receipts: &ReceiptStore,
+    envelope_hash: &str,
+    approval_dir: &std::path::Path,
+    profile_name: &str,
+    window: Option<(&PersistedWindowStore, &Profile)>,
+    exposed: Option<(&str, &str)>,
+) -> Result<(), WalletError> {
     use stellar_agent_core::approval::{ApprovalKind, ConsumedOutcome};
-    let receipt = receipts
-        .get(envelope_hash)
-        .map_err(|e| receipt_store_refusal(&e))?;
+    let receipt = match receipts.get(envelope_hash) {
+        Ok(receipt) => receipt,
+        Err(_) if exposed.is_some() => None,
+        Err(e) => return Err(receipt_store_refusal(&e)),
+    };
     let Some(receipt) = receipt else {
+        let Some((nonce, tx_hash)) = exposed else {
+            return Ok(());
+        };
+        let mut store = stellar_agent_core::approval::retry::open_with_retry(
+            &approval_dir.join(format!("{profile_name}.toml")),
+            stellar_agent_core::approval::retry::DEFAULT_RETRY_ATTEMPTS,
+            stellar_agent_core::approval::retry::DEFAULT_RETRY_BACKOFF,
+        )
+        .map_err(|e| record_unavailable(format!("approval consumption store unavailable: {e}")))?;
+        if let Some(entry) = store.get(nonce)
+            && let ApprovalKind::Consumed {
+                tx_hash: existing, ..
+            } = &entry.kind
+        {
+            if existing != tx_hash {
+                return Err(record_unavailable(
+                    "approval consumption names a different transaction",
+                ));
+            }
+        } else {
+            store
+                .record_sent_consumption(nonce, tx_hash, ConsumedOutcome::Unknown)
+                .map_err(|e| {
+                    record_unavailable(format!("approval consumption could not be written: {e}"))
+                })?;
+        }
         return Ok(());
     };
     let Some(nonce) = receipt.approval_nonce.as_deref() else {
         return Ok(());
     };
-    if !receipt.submitted {
+    let window_exposure = if exposed.is_some() {
+        crate::policy_state::EnvelopeExposure::Unknown
+    } else if let Some((window, profile)) = window {
+        window
+            .envelope_exposure(profile, envelope_hash)
+            .map_err(|e| record_unavailable(format!("exposure check unreadable: {e}")))?
+    } else {
+        crate::policy_state::EnvelopeExposure::Unknown
+    };
+    if window_exposure == crate::policy_state::EnvelopeExposure::NotSent {
         return Ok(());
+    }
+    let window_exposed = window_exposure == crate::policy_state::EnvelopeExposure::Exposed;
+    let allow_unmarked = exposed.is_some() || window_exposed;
+    if !receipt.submitted && !allow_unmarked {
+        return Ok(());
+    }
+    if !receipt.submitted && window_exposed {
+        let _ = receipts.mark_submitted(envelope_hash);
     }
     let holders: Vec<_> = receipts
         .all()
@@ -1089,10 +1195,25 @@ pub fn repair_approval_consumption(
         .into_iter()
         .filter(|holder| holder.approval_nonce.as_deref() == Some(nonce))
         .collect();
-    if !holders
-        .iter()
-        .any(|holder| holder.submitted && !holder.approval_consumed)
-    {
+    let mut due_hashes = Vec::new();
+    for holder in &holders {
+        if holder.approval_consumed
+            || !(holder.submitted || (allow_unmarked && holder.envelope_hash == envelope_hash))
+        {
+            continue;
+        }
+        if holder.envelope_hash != envelope_hash
+            && let Some((window, profile)) = window
+            && window
+                .envelope_exposure(profile, &holder.envelope_hash)
+                .map_err(|e| record_unavailable(format!("exposure check unreadable: {e}")))?
+                == crate::policy_state::EnvelopeExposure::NotSent
+        {
+            continue;
+        }
+        due_hashes.push(holder.envelope_hash.as_str());
+    }
+    if due_hashes.is_empty() {
         return Ok(());
     }
     if let Some((window, profile)) = window
@@ -1129,12 +1250,9 @@ pub fn repair_approval_consumption(
                 record_unavailable(format!("approval consumption could not be written: {e}"))
             })?;
     }
-    for holder in holders
-        .iter()
-        .filter(|holder| holder.submitted && !holder.approval_consumed)
-    {
+    for hash in due_hashes {
         receipts
-            .mark_approval_consumed(&holder.envelope_hash)
+            .mark_approval_consumed(hash)
             .map_err(|e| receipt_store_refusal(&e))?;
     }
     Ok(())
@@ -1172,12 +1290,8 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
             .sac_intent(intent)
             .inspect_err(|error| self.end_unsent_attempt(error.code()))?;
         let intent = projected.as_ref();
-        let Some(id) = binding.exposure.intent_id() else {
-            return self.pre_send_inner(intent, None);
-        };
         self.require_submission_scope(intent)
             .map_err(crate::signed_intent::store_refusal)?;
-        self.require_anchor_before_row()?;
         let facts = crate::BindFacts::from_envelope(
             binding.envelope,
             intent.chain_scope.chain().network_passphrase(),
@@ -1186,17 +1300,24 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
         if facts.envelope_hash != intent.envelope_hash || facts.tx_hash != intent.tx_hash {
             return Err(crate::signed_intent::mismatch("envelope"));
         }
-        self.window
-            .bind_signed_intent(self.profile, id, &facts, &self.window_entries)
-            .map_err(crate::signed_intent::store_refusal)?;
-        self.pre_send_inner(intent, Some(id))
+        let linked = if let Some(id) = binding.exposure.intent_id() {
+            self.window
+                .bind_signed_intent(self.profile, id, &facts, &self.window_entries)
+                .map_err(crate::signed_intent::store_refusal)?;
+            Some(id)
+        } else {
+            binding.exposure.compare_bound(&facts)?;
+            None
+        };
+        self.mark_exposed(&intent.envelope_hash, &intent.tx_hash);
+        self.pre_send_inner(intent, linked, true)
     }
 
     async fn pre_send(&self, intent: &SubmissionIntent) -> Result<(), WalletError> {
         let projected = self
             .sac_intent(intent)
             .inspect_err(|error| self.end_unsent_attempt(error.code()))?;
-        self.pre_send_inner(projected.as_ref(), None)
+        self.pre_send_inner(projected.as_ref(), None, false)
     }
 
     async fn pre_send_authorized(
@@ -1237,23 +1358,25 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
             | SubmissionOutcome::Rejected { .. }
             | SubmissionOutcome::Timeout { .. }
             | SubmissionOutcome::TransportAfterSend { .. } => {
-                // The transaction may still apply. The receipt, the pending
-                // audit row and the reservation all stand. The reservation
-                // ends at its accounting horizon or, without an execution
-                // bound, at an operator clear.
+                // The transaction may still apply. Existing receipts, pending
+                // audit rows and reservations stand. Unlinked window entries
+                // end at their horizon, checked recovery, or an untimed clear.
+                // Classified bound signed-intent window legs keep their
+                // ledger-witness horizon; an intent without an authenticated
+                // purpose or execution bound counts indefinitely.
+                // Total debits require their own checked release proof.
                 self.end_sent_attempt(intent);
                 self.record_floor(intent).await;
                 self.tombstone_approval(intent);
             }
             SubmissionOutcome::NotSent { code, .. } => {
-                // No attempt carried the bytes, so nothing can apply: the
-                // sequence is not consumed and no floor is recorded, and the
-                // approval stays unspent. The window records are released,
-                // converted mainnet holds included, the pending row is closed
-                // with `code`, and the receipt that holds the sequence is
-                // removed. A used mainnet authorization stays used. This
-                // report holds no pre-send proof, so total-budget debits stay.
-                self.report_not_sent(intent, code);
+                if self.is_exposed(&intent.envelope_hash) {
+                    self.end_sent_attempt(intent);
+                    self.record_floor(intent).await;
+                    self.tombstone_approval(intent);
+                } else {
+                    self.report_not_sent(intent, code);
+                }
             }
         }
     }
@@ -1270,7 +1393,7 @@ impl WalletSubmissionRecorder<'_> {
 }
 
 impl WalletSubmissionRecorder<'_> {
-    /// Ends the operation attempt of a sent submission as
+    /// Ends a sent or exposed submission's attached operation attempt as
     /// `SentOutcomeUnknown` with its transaction hash: only the recovery
     /// passes settle what the network did with the bytes.
     fn end_sent_attempt(&self, intent: &SubmissionIntent) {
@@ -1281,29 +1404,149 @@ impl WalletSubmissionRecorder<'_> {
 }
 
 impl WalletSubmissionRecorder<'_> {
+    /// Records local exposure and its transaction hash for later refusal handling.
+    fn mark_exposed(&self, envelope_hash: &str, tx_hash: &str) {
+        self.exposed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(envelope_hash.to_owned(), tx_hash.to_owned());
+    }
+
+    /// Reports whether this recorder has marked the envelope exposed.
+    fn is_exposed(&self, envelope_hash: &str) -> bool {
+        self.exposed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(envelope_hash)
+    }
+
+    /// Returns the transaction hash recorded for a locally exposed envelope.
+    fn exposed_tx_hash(&self, envelope_hash: &str) -> Option<String> {
+        self.exposed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(envelope_hash)
+            .cloned()
+    }
+
+    /// Attempts reservation recording for an exposed intent and logs nonduplicate failures.
+    fn record_exposed_reservation(&self, intent: &SubmissionIntent, linked: Option<&str>) {
+        if self.window_entries.is_empty() {
+            return;
+        }
+        let recorded = match linked {
+            Some(id) => self.window.record_pending_linked(
+                self.profile,
+                &self.window_entries,
+                &self.reservation(intent),
+                id,
+            ),
+            None => self.window.record_pending(
+                self.profile,
+                &self.window_entries,
+                &self.reservation(intent),
+            ),
+        };
+        if let Err(error) = recorded
+            && !matches!(error, WindowStoreError::DuplicateReservation)
+        {
+            tracing::warn!(
+                profile = %self.profile_name,
+                tool = %self.tool,
+                ?error,
+                "submission record: exposed reservation could not be written"
+            );
+        }
+    }
+
+    /// Attempts the submitted mark, unknown operation outcome and approval consumption after exposure.
+    fn retain_exposed_refusal(&self, intent: &SubmissionIntent) {
+        if let Err(error) = self.mark_submitted(&intent.envelope_hash) {
+            tracing::warn!(
+                profile = %self.profile_name,
+                tool = %self.tool,
+                error = %error,
+                "submission record: exposed receipt could not be marked submitted"
+            );
+        }
+        self.end_sent_attempt(intent);
+        self.tombstone_approval(intent);
+    }
+
+    /// Retains an exposed refusal or unwinds the records reached before exposure.
+    fn settle_pre_send_refusal(
+        &self,
+        intent: &SubmissionIntent,
+        reached: UnwoundAfter,
+        code: &str,
+        unsent: Option<crate::policy_state::UnsentReservation>,
+        exposed: bool,
+    ) {
+        if exposed {
+            drop(unsent);
+            self.retain_exposed_refusal(intent);
+        } else {
+            self.unwind_releasing(intent, reached, code, unsent);
+        }
+    }
+
+    /// Records the receipt, pending row and reservation with cleanup determined by exposure.
     fn pre_send_inner(
         &self,
         intent: &SubmissionIntent,
         linked: Option<&str>,
+        exposed: bool,
     ) -> Result<(), WalletError> {
         self.require_submission_scope(intent)
             .map_err(|error| reservation_refusal(error, intent))?;
-        // The audit tip anchor precedes the receipt, row, and reservation.
-        // A refusal here has nothing to undo.
-        self.require_anchor_before_row()?;
+        if exposed {
+            self.mark_exposed(&intent.envelope_hash, &intent.tx_hash);
+        } else {
+            // The audit tip anchor precedes the receipt, row, and reservation.
+            // A refusal here has nothing to undo.
+            self.require_anchor_before_row()?;
+        }
 
-        self.claim_receipt(intent)?;
+        if let Err(e) = self.claim_receipt(intent) {
+            if exposed {
+                self.record_exposed_reservation(intent, linked);
+                if !matches!(
+                    e,
+                    WalletError::Submission(SubmissionError::TxAlreadySubmitted { .. })
+                ) && self.require_anchor_before_row().is_ok()
+                {
+                    let _ = self.write_pending_row(intent);
+                }
+                self.end_sent_attempt(intent);
+                self.tombstone_approval(intent);
+            }
+            return Err(e);
+        }
         #[cfg(test)]
         destination_record_cut(1)?;
         // The unauthorized path checks reservations only when it sizes entries.
         if !self.window_entries.is_empty() {
-            self.window_precheck(intent, linked.is_some())?;
+            self.window_precheck(intent, linked.is_some(), exposed)?;
+        }
+        if exposed && let Err(refusal) = self.require_anchor_before_row() {
+            self.record_exposed_reservation(intent, linked);
+            self.retain_exposed_refusal(intent);
+            return Err(refusal);
         }
 
         let anchor = match self.write_pending_row(intent) {
             Ok(anchor) => anchor,
             Err(e) => {
-                self.unwind(intent, UnwoundAfter::Receipt, e.code());
+                if exposed {
+                    self.record_exposed_reservation(intent, linked);
+                }
+                self.settle_pre_send_refusal(
+                    intent,
+                    UnwoundAfter::Receipt,
+                    e.code(),
+                    None,
+                    exposed,
+                );
                 return Err(e);
             }
         };
@@ -1314,9 +1557,15 @@ impl WalletSubmissionRecorder<'_> {
         if self.window_entries.is_empty() {
             // The receipt gate recorded a new receipt, so no other receipt
             // carries this hash. An older stateful policy can still have a
-            // reservation for it. Cleanup attempts to close an uncovered row here.
+            // reservation for it. Unexposed cleanup attempts to close the row.
             if let AnchorAfterRow::Behind(refusal) = anchor {
-                self.unwind(intent, UnwoundAfter::PendingRow, refusal.code());
+                self.settle_pre_send_refusal(
+                    intent,
+                    UnwoundAfter::PendingRow,
+                    refusal.code(),
+                    None,
+                    exposed,
+                );
                 return Err(refusal);
             }
         } else {
@@ -1326,6 +1575,11 @@ impl WalletSubmissionRecorder<'_> {
                     &self.window_entries,
                     &self.reservation(intent),
                     id,
+                ),
+                None if exposed => self.window.record_pending(
+                    self.profile,
+                    &self.window_entries,
+                    &self.reservation(intent),
                 ),
                 None => self
                     .window
@@ -1343,36 +1597,46 @@ impl WalletSubmissionRecorder<'_> {
                 // A duplicate found under the lock is a resend of bytes another
                 // process reserved between the check above and this write. The
                 // pending row just written names the same envelope hash as that
-                // submission's and stays open with it. Every other refusal
-                // attempts to close the row, even if the duplicate check did
-                // not run, whatever the anchor check found.
+                // submission's and stays open with it. Other unexposed refusals
+                // attempt to close the row even when the duplicate check has
+                // not run. Exposed refusals retain the row.
                 let reached = match e {
                     WindowStoreError::DuplicateReservation => UnwoundAfter::Receipt,
                     _ => UnwoundAfter::PendingRow,
                 };
                 let refusal = signing_reservation_refusal(e, intent, linked.is_some());
-                self.unwind(intent, reached, refusal.code());
+                self.settle_pre_send_refusal(intent, reached, refusal.code(), None, exposed);
                 return Err(refusal);
             }
             // The reservation's duplicate check under the window lock found
             // no record carrying this hash, so the reservation and the row are
-            // this submission's, and a pending row the anchor does not cover is
-            // closed out with them.
+            // this submission's. An unexposed refusal attempts their cleanup;
+            // an exposed refusal retains them.
             if let AnchorAfterRow::Behind(refusal) = anchor {
-                self.unwind_releasing(intent, UnwoundAfter::Reservation, refusal.code(), unsent);
+                self.settle_pre_send_refusal(
+                    intent,
+                    UnwoundAfter::Reservation,
+                    refusal.code(),
+                    unsent,
+                    exposed,
+                );
                 return Err(refusal);
             }
         }
 
         #[cfg(test)]
         destination_record_cut(2)?;
-        // Last, and immediately before the send: `submitted` is what says the
-        // bytes left, and it is the flag that makes the receipt un-abandonable.
-        // Setting it earlier would strand a receipt for a submission a later
-        // failure stopped.
+        // Mark the receipt before the send can start. This mark alone does
+        // not prove transmission; durable NotSent evidence can exclude it
+        // from approval repair. Exposed failures retain recorded state.
         if let Err(e) = self.mark_submitted(&intent.envelope_hash) {
             let refusal = receipt_store_refusal(&e);
-            self.unwind_releasing(intent, UnwoundAfter::Reservation, refusal.code(), unsent);
+            if exposed {
+                self.end_sent_attempt(intent);
+                self.tombstone_approval(intent);
+            } else {
+                self.unwind_releasing(intent, UnwoundAfter::Reservation, refusal.code(), unsent);
+            }
             return Err(refusal);
         }
         // The bytes may leave from here on, so the proof ends here.
@@ -1510,11 +1774,11 @@ enum AnchorAfterRow {
     /// The anchor covers the pending row, or there is no audit writer.
     Current,
     /// The anchor does not cover the pending row. The refusal is returned
-    /// once the reservation step has decided how the row is closed.
+    /// once the reservation step determines cleanup or exposed retention.
     Behind(WalletError),
 }
 
-/// How far `pre_send` got before it failed, which says what has to be undone.
+/// The stage reached before refusal, used for cleanup only without exposure.
 ///
 /// A refusal at the tip-anchor check before the receipt gate, or at the
 /// receipt gate itself, has nothing of this attempt to undo and uses none of
@@ -1553,7 +1817,7 @@ impl WalletSubmissionRecorder<'_> {
     ///
     /// `submission.tx_already_submitted` for a pair, an approval, or bytes
     /// another receipt holds, and `submission.record_unavailable` when the
-    /// receipt store fails. Nothing of this attempt exists then.
+    /// receipt store fails. Exposure and its admitted charge can already exist.
     fn claim_receipt(&self, intent: &SubmissionIntent) -> Result<(), WalletError> {
         // The destination is decoded from the envelope about to be sent, so
         // the receipt carries it whatever value legs the policy produced.
@@ -1628,8 +1892,8 @@ impl WalletSubmissionRecorder<'_> {
     }
 
     /// Asks the window whether it already holds these signed bytes, after the
-    /// receipt claim and before the pending row. A refusal undoes the receipt
-    /// without writing a closing row for the original submission.
+    /// receipt claim and before the pending row. An unexposed refusal undoes
+    /// the receipt; an exposed refusal retains it. Neither closes the old row.
     ///
     /// The authorized path always checks, even when the recorder sizes no
     /// entries: an earlier submission can hold a reservation for these bytes.
@@ -1643,6 +1907,7 @@ impl WalletSubmissionRecorder<'_> {
         &self,
         intent: &SubmissionIntent,
         signed_intent: bool,
+        exposed: bool,
     ) -> Result<(), WalletError> {
         if !window_precheck_enabled() {
             return Ok(());
@@ -1655,7 +1920,7 @@ impl WalletSubmissionRecorder<'_> {
             Ok(true) => already_submitted(intent),
             Err(e) => signing_reservation_refusal(e, intent, signed_intent),
         };
-        self.unwind(intent, UnwoundAfter::Receipt, refusal.code());
+        self.settle_pre_send_refusal(intent, UnwoundAfter::Receipt, refusal.code(), None, exposed);
         Err(refusal)
     }
 
@@ -1728,7 +1993,7 @@ impl WalletSubmissionRecorder<'_> {
             .map_err(|error| reservation_refusal(error, intent))?;
         self.require_anchor_before_row()?;
         self.claim_receipt(intent)?;
-        self.window_precheck(intent, false)?;
+        self.window_precheck(intent, false, false)?;
 
         let audit = match self.write_pending_row_with_facts(writer, intent) {
             Ok(Some(audit)) => audit,
@@ -1921,6 +2186,10 @@ impl WalletSubmissionRecorder<'_> {
     fn mark_submitted(&self, envelope_hash: &str) -> Result<(), ReceiptStoreError> {
         #[cfg(feature = "test-hooks")]
         if FAIL_MARK_SUBMITTED.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(ReceiptStoreError::WriterLocked);
+        }
+        #[cfg(test)]
+        if TEST_FAIL_MARK_SUBMITTED.get() {
             return Err(ReceiptStoreError::WriterLocked);
         }
         self.receipts.mark_submitted(envelope_hash)
@@ -2204,6 +2473,7 @@ fn receipt_store_refusal(e: &ReceiptStoreError) -> WalletError {
 #[cfg(test)]
 thread_local! {
     static DESTINATION_RECORD_CUT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEST_FAIL_MARK_SUBMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -2232,13 +2502,51 @@ mod tests {
     /// leaves the repair successful and idempotent: no inbox row reappears,
     /// and the receipt keeps holding the spent nonce.
     #[test]
+    #[serial_test::serial]
     fn repair_after_gc_acknowledges_without_recreating_the_entry() {
         use stellar_agent_core::approval::{
-            ConsumedOutcome, PendingApproval, PendingApprovalStore,
+            ApprovalKind, ConsumedOutcome, PendingApproval, PendingApprovalStore,
+            RuleApprovalSpentStore, SpentSet, approval_nonce_spent_marker,
         };
-        use stellar_agent_core::profile::receipt::BeginSubmissionOutcome;
+        use stellar_agent_core::profile::receipt::{
+            AttemptRef, BeginSubmissionOutcome, SequenceReleases,
+        };
+        use stellar_agent_core::profile::schema::KeyringEntryRef;
+        use stellar_agent_headless_keyring::crypto::ProtectionMode;
+        use stellar_agent_headless_keyring::store::HeadlessStore;
+        use zeroize::Zeroizing;
+
+        struct RestoreKeyringStore(Option<std::sync::Arc<keyring_core::CredentialStore>>);
+        impl RestoreKeyringStore {
+            fn new() -> Self {
+                Self(keyring_core::unset_default_store())
+            }
+        }
+        impl Drop for RestoreKeyringStore {
+            fn drop(&mut self) {
+                keyring_core::unset_default_store();
+                if let Some(store) = self.0.take() {
+                    keyring_core::set_default_store(store);
+                }
+            }
+        }
+
+        struct PriorCarriesApproval([u8; 32]);
+        impl SequenceReleases for PriorCarriesApproval {
+            fn sequence_released(&self, _attempt: &AttemptRef) -> bool {
+                false
+            }
+            fn carries_approval(&self, holder: &AttemptRef) -> bool {
+                *holder == AttemptRef::EnvelopeHash(self.0)
+            }
+        }
+
+        // 1. Receipt-store precondition (`store.rs:6703`): a sibling submitted
+        //    receipt for the same nonce already acknowledged consumption, so
+        //    collection succeeds from the receipt store without any callback
+        //    while `"envelope"` still owes acknowledgement.
         let dir = tempfile::tempdir().unwrap();
-        let receipts = ReceiptStore::open_at(dir.path(), "repair").unwrap();
+        let receipts = ReceiptStore::open_at(&dir.path().join("receipts"), "repair").unwrap();
         let approvals = dir.path().join("approvals");
         let entry = PendingApproval::new_payment_pending(
             "b64xdr".to_owned(),
@@ -2257,6 +2565,121 @@ mod tests {
         .unwrap();
         let nonce = entry.approval_nonce.clone();
         let tx_hash = "a".repeat(64);
+        let prior_bytes = [0x11; 32];
+        let prior_envelope = stellar_agent_core::hex::encode(&prior_bytes);
+        assert!(matches!(
+            receipts
+                .begin_submission_with_approval(
+                    &prior_envelope,
+                    &"c".repeat(64),
+                    "source",
+                    0,
+                    0,
+                    99,
+                    Some(&nonce)
+                )
+                .unwrap(),
+            BeginSubmissionOutcome::Recorded
+        ));
+        receipts.mark_submitted(&prior_envelope).unwrap();
+        assert!(matches!(
+            receipts
+                .begin_submission_releasing(
+                    "envelope",
+                    &tx_hash,
+                    "source",
+                    1,
+                    0,
+                    100,
+                    Some(&nonce),
+                    &PriorCarriesApproval(prior_bytes),
+                )
+                .unwrap(),
+            BeginSubmissionOutcome::Recorded
+        ));
+        receipts.mark_submitted("envelope").unwrap();
+        {
+            let mut inbox = PendingApprovalStore::open(approvals.join("repair.toml")).unwrap();
+            let now = entry.created_at_unix_ms;
+            inbox.insert(entry, now).unwrap();
+            assert!(
+                inbox
+                    .consume(&nonce, &tx_hash, ConsumedOutcome::Unknown)
+                    .unwrap()
+            );
+            assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 0);
+            assert!(matches!(
+                inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed { .. }
+            ));
+            receipts.mark_approval_consumed(&prior_envelope).unwrap();
+            assert!(!receipts.get("envelope").unwrap().unwrap().approval_consumed);
+            assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 1);
+        }
+        for attempt in 0..2 {
+            repair_approval_consumption(&receipts, "envelope", &approvals, "repair", None).unwrap();
+            let inbox = PendingApprovalStore::open(approvals.join("repair.toml")).unwrap();
+            assert!(
+                inbox.get(&nonce).is_none(),
+                "attempt {attempt}: no entry reappears"
+            );
+            assert_eq!(inbox.len(), 0, "attempt {attempt}");
+            let receipt = receipts.get("envelope").unwrap().unwrap();
+            assert!(receipt.approval_consumed, "attempt {attempt}");
+            assert_eq!(receipt.approval_nonce.as_deref(), Some(nonce.as_str()));
+        }
+        assert!(receipts.find_by_approval_nonce(&nonce).unwrap().is_some());
+        assert!(matches!(
+            receipts
+                .begin_submission_with_approval(
+                    "again",
+                    &"b".repeat(64),
+                    "source",
+                    2,
+                    0,
+                    100,
+                    Some(&nonce)
+                )
+                .unwrap(),
+            BeginSubmissionOutcome::DuplicateApproval(_)
+        ));
+
+        // 2. Protected spent-record evidence: a lone unacknowledged receipt
+        //    cannot authorize collection on its own, and collection succeeds
+        //    only once the production `KeyringRuleApprovalSpentStore` writer
+        //    persists the profile/chain/nonce marker into the protected
+        //    on-disk keyring store; the collection callback reads that
+        //    persisted store, and repair still acknowledges `"envelope"`
+        //    idempotently.
+        let dir = tempfile::tempdir().unwrap();
+        let _restore_keyring = RestoreKeyringStore::new();
+        let keyring_path = dir.path().join("spent.keyring");
+        keyring_core::set_default_store(std::sync::Arc::new(HeadlessStore::new(
+            keyring_path.clone(),
+            ProtectionMode::EnvKey(std::sync::Arc::new(Zeroizing::new([0x42; 32]))),
+        )));
+        let attestation_key =
+            KeyringEntryRef::new("stellar-agent-attestation-repair-test", "repair");
+        let spent_store = crate::keyring::KeyringRuleApprovalSpentStore::new(&attestation_key);
+        let receipts = ReceiptStore::open_at(&dir.path().join("receipts"), "repair").unwrap();
+        let approvals = dir.path().join("approvals");
+        let entry = PendingApproval::new_payment_pending(
+            "b64xdr".to_owned(),
+            b"repair-envelope",
+            stellar_strkey::ed25519::PublicKey([0x21; 32])
+                .to_string()
+                .to_string(),
+            1_000_000,
+            "XLM".to_owned(),
+            None,
+            100,
+            7,
+            "1000".to_owned(),
+            600_000,
+        )
+        .unwrap();
+        let nonce = entry.approval_nonce.clone();
+        let expiry = entry.expires_at_unix_ms;
         assert!(matches!(
             receipts
                 .begin_submission_with_approval(
@@ -2281,7 +2704,38 @@ mod tests {
                     .consume(&nonce, &tx_hash, ConsumedOutcome::Unknown)
                     .unwrap()
             );
+            let read_persisted_evidence = |entry: &PendingApproval| {
+                let raw = crate::keyring::KeyringRuleApprovalSpentStore::new(&attestation_key)
+                    .load()
+                    .unwrap();
+                let persisted = SpentSet::parse(raw.as_deref()).unwrap();
+                persisted.contains(&approval_nonce_spent_marker(
+                    "repair",
+                    "stellar:testnet",
+                    &entry.approval_nonce,
+                ))
+            };
+            inbox.allow_collection_with(read_persisted_evidence);
+            assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 0);
+            assert!(matches!(
+                inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed { .. }
+            ));
+            let mut spent = SpentSet::parse(spent_store.load().unwrap().as_deref()).unwrap();
+            spent
+                .insert(
+                    approval_nonce_spent_marker("repair", "stellar:testnet", &nonce),
+                    expiry,
+                    now,
+                )
+                .unwrap();
+            spent_store.store(&spent.encode()).unwrap();
+            inbox.allow_collection_with(read_persisted_evidence);
             assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 1);
+            assert!(
+                keyring_path.is_file(),
+                "protected keyring store must persist the spent record on disk"
+            );
         }
         for attempt in 0..2 {
             repair_approval_consumption(&receipts, "envelope", &approvals, "repair", None).unwrap();
@@ -3626,8 +4080,8 @@ mod tests {
         }
     }
 
-    /// An unsent outcome unwinds the record of a submission whose send never
-    /// started: the reservation is released, the pending row is settled by
+    /// An unexposed unsent outcome unwinds before the first send:
+    /// the reservation is released, the pending row is settled by
     /// its closing row, no receipt remains, and a new record at the same
     /// source and sequence passes.
     #[tokio::test]
@@ -3796,6 +4250,24 @@ mod tests {
             "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ".into(),
         );
         assert_eq!(intent.destinations, expected);
+        let stellar_xdr::OperationBody::InvokeHostFunction(op) =
+            &payment.transaction().operations[0].body
+        else {
+            unreachable!("SAC invocation");
+        };
+        let plan = crate::SignedIntentPlan::new(
+            Caip2::Testnet.network_passphrase(),
+            &original.source,
+            &original.source,
+            original.sequence,
+            crate::intent_xdr_hash(&op.host_function).unwrap(),
+            op.auth
+                .iter()
+                .map(|entry| crate::IntentSubject::of_entry(entry, &original.source).unwrap())
+                .collect(),
+            None,
+        )
+        .unwrap();
         for defect in 0..4 {
             let mut changed = original.clone();
             match defect {
@@ -3869,22 +4341,19 @@ mod tests {
             };
             let recorder = make();
             let mut sends = 0;
-            let (plan, _) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
             let exposure = crate::IntentProof::new(None, plan.clone()).expose();
             recorder
                 .pre_send_bound(&original, &crate::IntentBinding::new(&exposure, &envelope))
                 .await
                 .unwrap();
-            if !matches!(outcome, SubmissionOutcome::NotSent { .. }) {
-                sends += 1;
-            }
+            sends += 1;
             let mut wrong = original.clone();
             wrong.tx_hash = "00".repeat(32);
             assert_eq!(
                 recorder.pre_send(&wrong).await.unwrap_err().code(),
                 "validation.contract_payment_invalid"
             );
-            let linked = crate::IntentProof::new(Some("unrelated".into()), plan).expose();
+            let linked = crate::IntentProof::new(Some("unrelated".into()), plan.clone()).expose();
             assert_eq!(
                 recorder
                     .pre_send_bound(&wrong, &crate::IntentBinding::new(&linked, &envelope))
@@ -3921,10 +4390,7 @@ mod tests {
                     "a missing receipt is rebuilt with the verified destination"
                 );
             }
-            if !matches!(
-                outcome,
-                SubmissionOutcome::Success { .. } | SubmissionOutcome::NotSent { .. }
-            ) {
+            if !matches!(outcome, SubmissionOutcome::Success { .. }) {
                 assert!(
                     window
                         .holds_reservation(&profile, &intent.envelope_hash)
@@ -3932,23 +4398,18 @@ mod tests {
                     "uncertain C send retains its hold"
                 );
             }
+            if matches!(outcome, SubmissionOutcome::NotSent { .. }) {
+                let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
+                assert_eq!(receipt.status, ReceiptStatus::Pending);
+                assert!(receipt.submitted, "an exposed refusal keeps its receipt");
+                assert!(matches!(
+                    try_value_action_settlement(&audit.lock().unwrap(), &intent.envelope_hash)
+                        .unwrap(),
+                    ValueActionSettlement::Owed(_)
+                ));
+            }
             drop(recorder);
             let reopened = make();
-            if matches!(outcome, SubmissionOutcome::NotSent { .. }) {
-                assert_eq!(sends, 0);
-                assert!(receipts.get(&intent.envelope_hash).unwrap().is_none());
-                assert!(window.pending_reservations(&profile).unwrap().is_empty());
-                reopened.pre_send(&original).await.unwrap();
-                sends += 1;
-                reopened
-                    .outcome(
-                        &original,
-                        &SubmissionOutcome::Timeout {
-                            tx_hash: intent.tx_hash.clone(),
-                        },
-                    )
-                    .await;
-            }
             match reopened.pre_send(&original).await {
                 Ok(()) => sends += 1,
                 Err(error) => assert_eq!(error.code(), "submission.tx_already_submitted"),
@@ -3980,14 +4441,10 @@ mod tests {
                 assert_eq!(held[0].destinations, expected);
             }
             let rows = std::fs::read_to_string(&profile.audit_log_path).unwrap();
-            assert_eq!(
-                rows.matches("value_action_pending").count(),
-                if matches!(outcome, SubmissionOutcome::NotSent { .. }) {
-                    2
-                } else {
-                    1
-                }
-            );
+            assert_eq!(rows.matches("value_action_pending").count(), 1);
+            if matches!(outcome, SubmissionOutcome::NotSent { .. }) {
+                assert!(!rows.contains("value_action_failed"), "{rows}");
+            }
             assert!(
                 rows.contains("141bc40836f98ac606b04502c74283d06d6b427ed329bac4686a38b6d5c108d8")
             );
@@ -4105,6 +4562,2185 @@ mod tests {
                 .destinations,
             PaymentDestinations::from_sac_payment(&payment)
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn identityless_exposure_checks_plan_and_retains_on_not_sent() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        use stellar_agent_core::approval::{
+            ApprovalKind, ConsumedOutcome, PendingApproval, PendingApprovalStore,
+        };
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::caip2::Caip2;
+        use stellar_xdr::TransactionEnvelope;
+
+        struct RecordingFloor(Mutex<Option<(String, i64)>>);
+
+        #[async_trait::async_trait]
+        impl SequenceFloorHook for RecordingFloor {
+            async fn floor(&self, _account_id: &str) -> Option<i64> {
+                None
+            }
+
+            async fn record_confirmed(&self, account_id: &str, consumed_sequence: i64) {
+                *self.0.lock().unwrap() = Some((account_id.to_owned(), consumed_sequence));
+            }
+        }
+
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::builder_testnet("exposed-no-id", "s", "n", "a").build();
+        profile.audit_log_path = dir.path().join("audit.jsonl");
+        let audit = Arc::new(Mutex::new(
+            AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+        ));
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let receipts = ReceiptStore::open_at(dir.path(), "exposed-no-id").unwrap();
+        let window = PersistedWindowStore::at_path(dir.path().join("exposed-no-id.window"));
+        let approvals_dir = dir.path().join("approvals");
+        let approval_path = approvals_dir.join("exposed-no-id.toml");
+        let approval_entry = PendingApproval::new_payment_pending(
+            "b64xdr".to_owned(),
+            b"exposed-no-id-envelope",
+            stellar_strkey::ed25519::PublicKey([0x21; 32])
+                .to_string()
+                .to_string(),
+            1_000_000,
+            "XLM".to_owned(),
+            None,
+            100,
+            1,
+            "1000".to_owned(),
+            600_000,
+        )
+        .unwrap();
+        let nonce = approval_entry.approval_nonce.clone();
+        {
+            let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+            let created = approval_entry.created_at_unix_ms;
+            inbox.insert(approval_entry, created).unwrap();
+        }
+        let floor = RecordingFloor(Mutex::new(None));
+        let recorder = WalletSubmissionRecorder::new(
+            &profile,
+            "exposed-no-id",
+            "stellar_pay_commit",
+            Some("stellar:testnet".to_owned()),
+            PolicyDecision::RequireApproval,
+            vec![],
+            vec![WindowEntry::new(
+                StateKey::new("exposed-no-id", 1, "native", 86_400),
+                now,
+                10,
+                WindowLimit::Amount {
+                    asset: "native".to_owned(),
+                    window: "1d".to_owned(),
+                    max_stroops: 1_000,
+                },
+            )],
+            receipts.clone(),
+            window.clone(),
+            Some(audit.clone()),
+            None,
+            "request",
+            now,
+        )
+        .with_sequence_floor(Some(&floor))
+        .with_approval(Some(ApprovalTombstone {
+            store_dir: approvals_dir,
+            profile_name: "exposed-no-id".to_owned(),
+            approval_nonce: nonce.clone(),
+        }));
+
+        let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+        let exposure = crate::IntentProof::new(None, plan).expose();
+        assert!(exposure.intent_id().is_none());
+
+        let make_intent = |env: &TransactionEnvelope| {
+            let facts =
+                crate::BindFacts::from_envelope(env, Caip2::Testnet.network_passphrase()).unwrap();
+            let (source, sequence) = crate::submit::replay_identity(env).unwrap();
+            SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source,
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: Some(now + 1_000),
+                destinations: PaymentDestinations::None,
+            }
+        };
+
+        let mut wrong = envelope.clone();
+        if let TransactionEnvelope::Tx(tx) = &mut wrong {
+            tx.tx.seq_num.0 += 1;
+        }
+        let wrong_intent = make_intent(&wrong);
+        let mismatch_err = recorder
+            .pre_send_bound(&wrong_intent, &crate::IntentBinding::new(&exposure, &wrong))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            mismatch_err,
+            WalletError::Submission(SubmissionError::IntentBindingMismatch {
+                field: "envelope_sequence"
+            })
+        ));
+        assert!(receipts.get(&wrong_intent.envelope_hash).unwrap().is_none());
+
+        let intent = make_intent(&envelope);
+        recorder
+            .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+            .await
+            .unwrap();
+        recorder
+            .outcome(
+                &intent,
+                &SubmissionOutcome::NotSent {
+                    code: "network.rpc_timeout".to_owned(),
+                    error: "past send-by".to_owned(),
+                },
+            )
+            .await;
+
+        let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Pending);
+        assert!(receipt.submitted);
+        assert!(receipt.approval_consumed);
+        assert_eq!(window.pending_reservations(&profile).unwrap().len(), 1);
+        assert!(matches!(
+            try_value_action_settlement(&audit.lock().unwrap(), &intent.envelope_hash).unwrap(),
+            ValueActionSettlement::Owed(_)
+        ));
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&profile.audit_log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["kind"], "value_action_pending");
+        let inbox = PendingApprovalStore::open(approval_path).unwrap();
+        assert!(matches!(
+            &inbox.get(&nonce).unwrap().kind,
+            ApprovalKind::Consumed {
+                tx_hash,
+                outcome: ConsumedOutcome::Unknown,
+                ..
+            } if tx_hash == &intent.tx_hash
+        ));
+        assert_eq!(
+            *floor.0.lock().unwrap(),
+            Some((intent.source.clone(), intent.sequence))
+        );
+    }
+
+    #[cfg(feature = "test-helpers")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn exposed_pre_send_refusal_retains_written_records() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        use stellar_agent_core::approval::{
+            ApprovalKind, ConsumedOutcome, PendingApproval, PendingApprovalStore,
+        };
+        use stellar_agent_core::audit_log::tip_anchor::{
+            InMemoryTipAnchorStore, KeyedAuditAccess, TipAnchorStore,
+        };
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::caip2::Caip2;
+
+        for with_entries in [false, true] {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let name = if with_entries {
+                "exposed-anchor-entries"
+            } else {
+                "exposed-anchor-empty"
+            };
+            let mut profile = Profile::builder_testnet(name, "s", "n", "a").build();
+            profile.audit_log_path = dir.path().join("audit.jsonl");
+            let anchor_store = Arc::new(InMemoryTipAnchorStore::new());
+            let access = KeyedAuditAccess::new(
+                zeroize::Zeroizing::new([0x5c; 32]),
+                Arc::clone(&anchor_store) as Arc<dyn TipAnchorStore>,
+            );
+            let audit = Arc::new(Mutex::new(
+                AuditWriter::open(profile.audit_log_path.clone(), Some(access)).unwrap(),
+            ));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = ReceiptStore::open_at(dir.path(), name).unwrap();
+            let window = PersistedWindowStore::at_path(dir.path().join(format!("{name}.window")));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join(format!("{name}.toml"));
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"exposed-anchor-envelope",
+                stellar_strkey::ed25519::PublicKey([0x22; 32])
+                    .to_string()
+                    .to_string(),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let entries = if with_entries {
+                vec![WindowEntry::new(
+                    StateKey::new(name, 1, "native", 86_400),
+                    now,
+                    10,
+                    WindowLimit::Amount {
+                        asset: "native".to_owned(),
+                        window: "1d".to_owned(),
+                        max_stroops: 1_000,
+                    },
+                )]
+            } else {
+                vec![]
+            };
+            let recorder = WalletSubmissionRecorder::new(
+                &profile,
+                name,
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                entries,
+                receipts.clone(),
+                window.clone(),
+                Some(audit.clone()),
+                None,
+                "request",
+                now,
+            )
+            .with_approval(Some(ApprovalTombstone {
+                store_dir: approvals_dir,
+                profile_name: name.to_owned(),
+                approval_nonce: nonce.clone(),
+            }));
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let exposure = crate::IntentProof::new(None, plan).expose();
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source,
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+
+            anchor_store.fail_next_writes(10);
+            let err = recorder
+                .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "submission.record_unavailable");
+            let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::Pending);
+            assert!(receipt.submitted);
+            assert!(receipt.approval_consumed);
+            assert_eq!(
+                window.pending_reservations(&profile).unwrap().len(),
+                usize::from(with_entries)
+            );
+            assert!(matches!(
+                try_value_action_settlement(&audit.lock().unwrap(), &intent.envelope_hash).unwrap(),
+                ValueActionSettlement::Owed(_)
+            ));
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(matches!(
+                &inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed {
+                    tx_hash,
+                    outcome: ConsumedOutcome::Unknown,
+                    ..
+                } if tx_hash == &intent.tx_hash
+            ));
+        }
+
+        // Sub-case: window_precheck refusal (duplicate reservation) retains receipt and approval.
+        {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut profile =
+                Profile::builder_testnet("exposed-precheck-dup", "s", "n", "a").build();
+            profile.audit_log_path = dir.path().join("audit.jsonl");
+            let audit = Arc::new(Mutex::new(
+                AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+            ));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = ReceiptStore::open_at(dir.path(), "exposed-precheck-dup").unwrap();
+            let window =
+                PersistedWindowStore::at_path(dir.path().join("exposed-precheck-dup.window"));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join("exposed-precheck-dup.toml");
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"exposed-precheck-envelope",
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x23; 32])),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let entries = vec![WindowEntry::new(
+                StateKey::new("exposed-precheck-dup", 1, "native", 86_400),
+                now,
+                10,
+                WindowLimit::Amount {
+                    asset: "native".to_owned(),
+                    window: "1d".to_owned(),
+                    max_stroops: 1_000,
+                },
+            )];
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let exposure = crate::IntentProof::new(None, plan).expose();
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source,
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+            let recorder = WalletSubmissionRecorder::new(
+                &profile,
+                "exposed-precheck-dup",
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                entries.clone(),
+                receipts.clone(),
+                window.clone(),
+                Some(audit.clone()),
+                None,
+                "request",
+                now,
+            )
+            .with_approval(Some(ApprovalTombstone {
+                store_dir: approvals_dir,
+                profile_name: "exposed-precheck-dup".to_owned(),
+                approval_nonce: nonce.clone(),
+            }));
+            window
+                .record_pending(&profile, &entries, &recorder.reservation(&intent))
+                .unwrap();
+
+            let err = recorder
+                .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "submission.tx_already_submitted");
+            let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::Pending);
+            assert!(receipt.submitted);
+            assert!(receipt.approval_consumed);
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(matches!(
+                &inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed {
+                    tx_hash,
+                    outcome: ConsumedOutcome::Unknown,
+                    ..
+                } if tx_hash == &intent.tx_hash
+            ));
+        }
+
+        // Sub-case: record_pending PolicyDenied retains receipt, pending row, and approval.
+        {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut profile = Profile::builder_testnet("exposed-cap-denied", "s", "n", "a").build();
+            profile.audit_log_path = dir.path().join("audit.jsonl");
+            let audit = Arc::new(Mutex::new(
+                AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+            ));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = ReceiptStore::open_at(dir.path(), "exposed-cap-denied").unwrap();
+            let window =
+                PersistedWindowStore::at_path(dir.path().join("exposed-cap-denied.window"));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join("exposed-cap-denied.toml");
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"exposed-cap-envelope",
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x24; 32])),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let recorder = WalletSubmissionRecorder::new(
+                &profile,
+                "exposed-cap-denied",
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                vec![WindowEntry::new(
+                    StateKey::new("exposed-cap-denied", 1, "native", 86_400),
+                    now,
+                    10,
+                    WindowLimit::Amount {
+                        asset: "native".to_owned(),
+                        window: "1d".to_owned(),
+                        max_stroops: 5,
+                    },
+                )],
+                receipts.clone(),
+                window.clone(),
+                Some(audit.clone()),
+                None,
+                "request",
+                now,
+            )
+            .with_approval(Some(ApprovalTombstone {
+                store_dir: approvals_dir,
+                profile_name: "exposed-cap-denied".to_owned(),
+                approval_nonce: nonce.clone(),
+            }));
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let exposure = crate::IntentProof::new(None, plan).expose();
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source,
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+
+            let err = recorder
+                .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, WalletError::PolicyDenied { .. }), "{err:?}");
+            let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::Pending);
+            assert!(receipt.submitted);
+            assert!(receipt.approval_consumed);
+            assert!(matches!(
+                try_value_action_settlement(&audit.lock().unwrap(), &intent.envelope_hash).unwrap(),
+                ValueActionSettlement::Owed(_)
+            ));
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(matches!(
+                &inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed {
+                    tx_hash,
+                    outcome: ConsumedOutcome::Unknown,
+                    ..
+                } if tx_hash == &intent.tx_hash
+            ));
+        }
+
+        // Sub-case: write_pending_row failure retains receipt and approval.
+        #[cfg(feature = "test-hooks")]
+        {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut profile =
+                Profile::builder_testnet("exposed-pending-row-fail", "s", "n", "a").build();
+            profile.audit_log_path = dir.path().join("audit.jsonl");
+            let audit = Arc::new(Mutex::new(
+                AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+            ));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = ReceiptStore::open_at(dir.path(), "exposed-pending-row-fail").unwrap();
+            let window =
+                PersistedWindowStore::at_path(dir.path().join("exposed-pending-row-fail.window"));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join("exposed-pending-row-fail.toml");
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"exposed-pending-row-envelope",
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x25; 32])),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let recorder = WalletSubmissionRecorder::new(
+                &profile,
+                "exposed-pending-row-fail",
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                vec![],
+                receipts.clone(),
+                window.clone(),
+                Some(audit.clone()),
+                None,
+                "request",
+                now,
+            )
+            .with_approval(Some(ApprovalTombstone {
+                store_dir: approvals_dir,
+                profile_name: "exposed-pending-row-fail".to_owned(),
+                approval_nonce: nonce.clone(),
+            }));
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let exposure = crate::IntentProof::new(None, plan).expose();
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source,
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+            let audit_to_poison = Arc::clone(&audit);
+            let _hook = observe_pending_writer_for_test(Arc::new(move |_, _| {
+                let target = Arc::clone(&audit_to_poison);
+                let _ = std::thread::spawn(move || {
+                    let _guard = target.lock().unwrap();
+                    unreachable!("poison audit mutex");
+                })
+                .join();
+            }));
+            let err = recorder
+                .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "submission.record_unavailable");
+            let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::Pending);
+            assert!(receipt.submitted);
+            assert!(receipt.approval_consumed);
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(matches!(
+                &inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed {
+                    tx_hash,
+                    outcome: ConsumedOutcome::Unknown,
+                    ..
+                } if tx_hash == &intent.tx_hash
+            ));
+        }
+
+        #[cfg(feature = "test-hooks")]
+        {
+            struct ResetMark;
+            impl Drop for ResetMark {
+                fn drop(&mut self) {
+                    FAIL_MARK_SUBMITTED.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut profile = Profile::builder_testnet("exposed-mark-fail", "s", "n", "a").build();
+            profile.audit_log_path = dir.path().join("audit.jsonl");
+            let audit = Arc::new(Mutex::new(
+                AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+            ));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = ReceiptStore::open_at(dir.path(), "exposed-mark-fail").unwrap();
+            let window = PersistedWindowStore::at_path(dir.path().join("exposed-mark-fail.window"));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join("exposed-mark-fail.toml");
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"exposed-mark-envelope",
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x26; 32])),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let recorder = WalletSubmissionRecorder::new(
+                &profile,
+                "exposed-mark-fail",
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                vec![WindowEntry::new(
+                    StateKey::new("exposed-mark-fail", 1, "native", 86_400),
+                    now,
+                    10,
+                    WindowLimit::Amount {
+                        asset: "native".to_owned(),
+                        window: "1d".to_owned(),
+                        max_stroops: 1_000,
+                    },
+                )],
+                receipts.clone(),
+                window.clone(),
+                Some(audit.clone()),
+                None,
+                "request",
+                now,
+            )
+            .with_approval(Some(ApprovalTombstone {
+                store_dir: approvals_dir,
+                profile_name: "exposed-mark-fail".to_owned(),
+                approval_nonce: nonce.clone(),
+            }));
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let exposure = crate::IntentProof::new(None, plan).expose();
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source,
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+            let _reset = ResetMark;
+            FAIL_MARK_SUBMITTED.store(true, std::sync::atomic::Ordering::Release);
+            let err = recorder
+                .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "submission.record_unavailable");
+            assert!(receipts.get(&intent.envelope_hash).unwrap().is_some());
+            assert_eq!(window.pending_reservations(&profile).unwrap().len(), 1);
+            assert!(matches!(
+                try_value_action_settlement(&audit.lock().unwrap(), &intent.envelope_hash).unwrap(),
+                ValueActionSettlement::Owed(_)
+            ));
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(matches!(
+                &inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed {
+                    tx_hash,
+                    outcome: ConsumedOutcome::Unknown,
+                    ..
+                } if tx_hash == &intent.tx_hash
+            ));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn exposed_mark_failure_branches_consume_or_defer_approval() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        use stellar_agent_core::approval::{
+            ApprovalKind, ConsumedOutcome, PendingApproval, PendingApprovalStore,
+        };
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::caip2::Caip2;
+
+        struct ResetMark;
+        impl Drop for ResetMark {
+            fn drop(&mut self) {
+                TEST_FAIL_MARK_SUBMITTED.set(false);
+            }
+        }
+
+        // 1. retain_exposed_refusal still consumes approval when mark_submitted fails.
+        {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut profile =
+                Profile::builder_testnet("exposed-retain-mark-fail", "s", "n", "a").build();
+            profile.audit_log_path = dir.path().join("audit.jsonl");
+            let audit = Arc::new(Mutex::new(
+                AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+            ));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = ReceiptStore::open_at(dir.path(), "exposed-retain-mark-fail").unwrap();
+            let window =
+                PersistedWindowStore::at_path(dir.path().join("exposed-retain-mark-fail.window"));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join("exposed-retain-mark-fail.toml");
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"exposed-retain-mark-envelope",
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x27; 32])),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let recorder = WalletSubmissionRecorder::new(
+                &profile,
+                "exposed-retain-mark-fail",
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                vec![WindowEntry::new(
+                    StateKey::new("exposed-retain-mark-fail", 1, "native", 86_400),
+                    now,
+                    10,
+                    WindowLimit::Amount {
+                        asset: "native".to_owned(),
+                        window: "1d".to_owned(),
+                        max_stroops: 5,
+                    },
+                )],
+                receipts.clone(),
+                window.clone(),
+                Some(audit.clone()),
+                None,
+                "request",
+                now,
+            )
+            .with_approval(Some(ApprovalTombstone {
+                store_dir: approvals_dir,
+                profile_name: "exposed-retain-mark-fail".to_owned(),
+                approval_nonce: nonce.clone(),
+            }));
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let exposure = crate::IntentProof::new(None, plan).expose();
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source,
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+            let _reset = ResetMark;
+            TEST_FAIL_MARK_SUBMITTED.set(true);
+            let err = recorder
+                .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, WalletError::PolicyDenied { .. }), "{err:?}");
+            let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::Pending);
+            assert!(!receipt.submitted);
+            assert!(receipt.approval_consumed);
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(matches!(
+                &inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed {
+                    tx_hash,
+                    outcome: ConsumedOutcome::Unknown,
+                    ..
+                } if tx_hash == &intent.tx_hash
+            ));
+        }
+
+        // 2. Deferred exposure after mark_submitted failure completes on complete_owed_approval,
+        // both when mark_submitted stays failed and when it recovers.
+        for still_failing in [true, false] {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let name = if still_failing {
+                "exposed-deferred-mark-still-fail"
+            } else {
+                "exposed-deferred-mark-recover"
+            };
+            let mut profile = Profile::builder_testnet(name, "s", "n", "a").build();
+            profile.audit_log_path = dir.path().join("audit.jsonl");
+            let audit = Arc::new(Mutex::new(
+                AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+            ));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = ReceiptStore::open_at(dir.path(), name).unwrap();
+            let window = PersistedWindowStore::at_path(dir.path().join(format!("{name}.window")));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join(format!("{name}.toml"));
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"exposed-deferred-envelope",
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x28; 32])),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let recorder = WalletSubmissionRecorder::new(
+                &profile,
+                name,
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                vec![],
+                receipts.clone(),
+                window,
+                Some(audit),
+                None,
+                "request",
+                now,
+            )
+            .with_approval(Some(ApprovalTombstone {
+                store_dir: approvals_dir,
+                profile_name: name.to_owned(),
+                approval_nonce: nonce.clone(),
+            }))
+            .with_deferred_approval(true);
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let exposure = crate::IntentProof::new(None, plan).expose();
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source,
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+            let reset = ResetMark;
+            TEST_FAIL_MARK_SUBMITTED.set(true);
+            let err = recorder
+                .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "submission.record_unavailable");
+            assert_eq!(
+                recorder
+                    .owed_approval
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .as_deref(),
+                Some(intent.envelope_hash.as_str())
+            );
+            {
+                let inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                assert!(matches!(
+                    inbox.get(&nonce).unwrap().kind,
+                    ApprovalKind::PaymentSimulated { .. }
+                ));
+            }
+            if !still_failing {
+                drop(reset);
+            }
+            recorder.complete_owed_approval();
+            let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
+            assert_eq!(receipt.submitted, !still_failing);
+            assert!(receipt.approval_consumed);
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(matches!(
+                &inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed {
+                    tx_hash,
+                    outcome: ConsumedOutcome::Unknown,
+                    ..
+                } if tx_hash == &intent.tx_hash
+            ));
+        }
+
+        // 3. Approval-store open failure and write failure leave a repairable obligation
+        // that both in-process complete_owed_approval and fresh-process repair_approval_consumption complete.
+        for (label, cross_process, write_failure) in [
+            ("open-fail-in-process", false, false),
+            ("open-fail-cross-process", true, false),
+            ("write-fail-in-process", false, true),
+            ("write-fail-cross-process", true, true),
+        ] {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let profile_name = if cross_process { "intent" } else { label };
+            let mut profile = if cross_process {
+                Profile::builder_testnet_named(
+                    "intent", "si-owner", "account", "si-nonce", "account",
+                )
+                .build()
+            } else {
+                Profile::builder_testnet(label, "s", "n", "a").build()
+            };
+            profile.audit_log_path = dir.path().join("audit.jsonl");
+            let audit = Arc::new(Mutex::new(
+                AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+            ));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = ReceiptStore::open_at(dir.path(), profile_name).unwrap();
+            let window = PersistedWindowStore::at_path(dir.path().join(format!("{label}.window")));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join(format!("{profile_name}.toml"));
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"exposed-store-fail-envelope",
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x29; 32])),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let entries = if cross_process {
+                plan.legs().to_vec()
+            } else {
+                vec![WindowEntry::new(
+                    StateKey::new(label, 1, "native", 86_400),
+                    now,
+                    10,
+                    WindowLimit::Amount {
+                        asset: "native".to_owned(),
+                        window: "1d".to_owned(),
+                        max_stroops: 1_000,
+                    },
+                )]
+            };
+            let mut recorder = WalletSubmissionRecorder::new(
+                &profile,
+                profile_name,
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                entries.clone(),
+                receipts.clone(),
+                window.clone(),
+                Some(audit),
+                None,
+                "request",
+                now,
+            )
+            .with_approval(Some(ApprovalTombstone {
+                store_dir: approvals_dir.clone(),
+                profile_name: profile_name.to_owned(),
+                approval_nonce: nonce.clone(),
+            }));
+            if cross_process {
+                let sizing = stellar_agent_core::policy::v1::CheckedSizing::for_test(
+                    stellar_agent_core::policy::v1::SizingBasis::MeasuredValue,
+                    entries,
+                )
+                .unwrap();
+                recorder = recorder.with_signing_sizing(sizing);
+            }
+            let exposure = if cross_process {
+                recorder.admit_signed_intent(&plan).await.unwrap().expose()
+            } else {
+                crate::IntentProof::new(None, plan).expose()
+            };
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source,
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+            let _reset = ResetMark;
+            TEST_FAIL_MARK_SUBMITTED.set(true);
+            let held_approval_lock = if write_failure {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(
+                        &approvals_dir,
+                        std::fs::Permissions::from_mode(0o500),
+                    )
+                    .unwrap();
+                }
+                None
+            } else {
+                Some(PendingApprovalStore::open(approval_path.clone()).unwrap())
+            };
+            let err = recorder
+                .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "submission.record_unavailable", "{label}");
+            drop(held_approval_lock);
+            #[cfg(unix)]
+            if write_failure {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&approvals_dir, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            drop(_reset);
+            {
+                let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
+                assert!(!receipt.submitted, "{label}");
+                assert!(!receipt.approval_consumed, "{label}");
+                let inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                assert!(
+                    matches!(
+                        inbox.get(&nonce).unwrap().kind,
+                        ApprovalKind::PaymentSimulated { .. }
+                    ),
+                    "{label}"
+                );
+            }
+            if cross_process {
+                repair_approval_consumption(
+                    &receipts,
+                    &intent.envelope_hash,
+                    &approvals_dir,
+                    profile_name,
+                    Some((&window, &profile)),
+                )
+                .unwrap();
+            } else {
+                recorder.complete_owed_approval();
+            }
+            let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
+            assert!(receipt.submitted, "{label}");
+            assert!(receipt.approval_consumed, "{label}");
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(
+                matches!(
+                    &inbox.get(&nonce).unwrap().kind,
+                    ApprovalKind::Consumed {
+                        tx_hash,
+                        outcome: ConsumedOutcome::Unknown,
+                        ..
+                    } if tx_hash == &intent.tx_hash
+                ),
+                "{label}"
+            );
+        }
+
+        // Unexposed submitted=false receipt without window exposure still returns early on repair.
+        {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let profile = Profile::builder_testnet("unexposed-unmarked", "s", "n", "a").build();
+            let receipts = ReceiptStore::open_at(dir.path(), "unexposed-unmarked").unwrap();
+            let window =
+                PersistedWindowStore::at_path(dir.path().join("unexposed-unmarked.window"));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join("unexposed-unmarked.toml");
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"unexposed-unmarked-envelope",
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x2a; 32])),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let tx_hash = "c".repeat(64);
+            receipts
+                .begin_submission_with_approval(
+                    &"d".repeat(64),
+                    &tx_hash,
+                    &format!("{}", stellar_strkey::ed25519::PublicKey([0x2a; 32])),
+                    1,
+                    0,
+                    123,
+                    Some(&nonce),
+                )
+                .unwrap();
+            repair_approval_consumption(
+                &receipts,
+                &"d".repeat(64),
+                &approvals_dir,
+                "unexposed-unmarked",
+                Some((&window, &profile)),
+            )
+            .unwrap();
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(matches!(
+                inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::PaymentSimulated { .. }
+            ));
+        }
+
+        // Cross-process repair recognizes a bound signed intent even when no
+        // window reservation exists for the envelope.
+        {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut profile = Profile::builder_testnet_named(
+                "intent", "si-owner", "account", "si-nonce", "account",
+            )
+            .build();
+            profile.audit_log_path = dir.path().join("audit.jsonl");
+            let audit = Arc::new(Mutex::new(
+                AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+            ));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = ReceiptStore::open_at(dir.path(), "intent").unwrap();
+            let window = PersistedWindowStore::at_path(dir.path().join("intent.window"));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join("intent.toml");
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"bound-only-envelope",
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x2b; 32])),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let entries = plan.legs().to_vec();
+            let sizing = stellar_agent_core::policy::v1::CheckedSizing::for_test(
+                stellar_agent_core::policy::v1::SizingBasis::MeasuredValue,
+                entries.clone(),
+            )
+            .unwrap();
+            let recorder = WalletSubmissionRecorder::new(
+                &profile,
+                "intent",
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                entries.clone(),
+                receipts.clone(),
+                window.clone(),
+                Some(audit),
+                None,
+                "request",
+                now,
+            )
+            .with_signing_sizing(sizing);
+            let exposure = recorder.admit_signed_intent(&plan).await.unwrap().expose();
+            let intent_id = exposure.intent_id().unwrap();
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            window
+                .bind_signed_intent(&profile, intent_id, &facts, &entries)
+                .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            receipts
+                .begin_submission_with_approval(
+                    &facts.envelope_hash,
+                    &facts.tx_hash,
+                    &source,
+                    sequence,
+                    0,
+                    123,
+                    Some(&nonce),
+                )
+                .unwrap();
+            assert!(
+                !window
+                    .holds_reservation(&profile, &facts.envelope_hash)
+                    .unwrap()
+            );
+            assert!(
+                !receipts
+                    .get(&facts.envelope_hash)
+                    .unwrap()
+                    .unwrap()
+                    .submitted
+            );
+            repair_approval_consumption(
+                &receipts,
+                &facts.envelope_hash,
+                &approvals_dir,
+                "intent",
+                Some((&window, &profile)),
+            )
+            .unwrap();
+            let receipt = receipts.get(&facts.envelope_hash).unwrap().unwrap();
+            assert!(receipt.submitted);
+            assert!(receipt.approval_consumed);
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(matches!(
+                &inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed {
+                    tx_hash,
+                    outcome: ConsumedOutcome::Unknown,
+                    ..
+                } if tx_hash == &facts.tx_hash
+            ));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn unexposed_pending_reservation_repair_leaves_receipt_abandonable() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        use stellar_agent_core::approval::{ApprovalKind, PendingApproval, PendingApprovalStore};
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::caip2::Caip2;
+
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let profile_name = "unexposed-reserved";
+        let profile = Profile::builder_testnet(profile_name, "s", "n", "a").build();
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let receipts = ReceiptStore::open_at(dir.path(), profile_name).unwrap();
+        let window =
+            PersistedWindowStore::at_path(dir.path().join(format!("{profile_name}.window")));
+        let approvals_dir = dir.path().join("approvals");
+        let approval_path = approvals_dir.join(format!("{profile_name}.toml"));
+        let source = format!("{}", stellar_strkey::ed25519::PublicKey([0x2d; 32]));
+        let approval_entry = PendingApproval::new_payment_pending(
+            "b64xdr".to_owned(),
+            b"unexposed-reserved-envelope",
+            source.clone(),
+            1_000_000,
+            "XLM".to_owned(),
+            None,
+            100,
+            1,
+            "1000".to_owned(),
+            600_000,
+        )
+        .unwrap();
+        let nonce = approval_entry.approval_nonce.clone();
+        {
+            let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+            let created = approval_entry.created_at_unix_ms;
+            inbox.insert(approval_entry, created).unwrap();
+        }
+        let envelope_hash = "e".repeat(64);
+        let tx_hash = "f".repeat(64);
+        receipts
+            .begin_submission_with_approval(
+                &envelope_hash,
+                &tx_hash,
+                &source,
+                1,
+                0,
+                123,
+                Some(&nonce),
+            )
+            .unwrap();
+        let entries = vec![WindowEntry::new(
+            StateKey::new(profile_name, 1, "native", 86_400),
+            now,
+            10,
+            WindowLimit::Amount {
+                asset: "native".to_owned(),
+                window: "1d".to_owned(),
+                max_stroops: 1_000,
+            },
+        )];
+        let hold = crate::policy_state::SubmissionHold {
+            chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+            destinations: PaymentDestinations::None,
+            id: envelope_hash.clone(),
+            tx_hash,
+            source,
+            sequence: 1,
+            max_time: 0,
+            pending_since_ms: now,
+            submission_ledger: 123,
+            submission_anchor: None,
+            operator_required: false,
+        };
+        let _unsent = window
+            .record_pending_unsent(&profile, &entries, &hold)
+            .unwrap();
+        assert!(window.holds_reservation(&profile, &envelope_hash).unwrap());
+        assert!(!receipts.get(&envelope_hash).unwrap().unwrap().submitted);
+
+        repair_approval_consumption(
+            &receipts,
+            &envelope_hash,
+            &approvals_dir,
+            profile_name,
+            Some((&window, &profile)),
+        )
+        .unwrap();
+
+        let receipt = receipts.get(&envelope_hash).unwrap().unwrap();
+        assert!(!receipt.submitted);
+        assert!(!receipt.approval_consumed);
+        let inbox = PendingApprovalStore::open(approval_path).unwrap();
+        assert!(matches!(
+            inbox.get(&nonce).unwrap().kind,
+            ApprovalKind::PaymentSimulated { .. }
+        ));
+
+        receipts.abandon_pre_submit(&envelope_hash).unwrap();
+        assert!(receipts.get(&envelope_hash).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn identityless_unmarked_receipt_guard_refuses_second_commit_after_repair() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        use stellar_agent_core::approval::{ApprovalKind, PendingApproval, PendingApprovalStore};
+        use stellar_agent_core::profile::caip2::Caip2;
+
+        struct ResetMark;
+        impl Drop for ResetMark {
+            fn drop(&mut self) {
+                TEST_FAIL_MARK_SUBMITTED.set(false);
+            }
+        }
+
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let profile_name = "identityless-guard";
+        let mut profile = Profile::builder_testnet(profile_name, "s", "n", "a").build();
+        profile.audit_log_path = dir.path().join("audit.jsonl");
+        let audit = Arc::new(Mutex::new(
+            AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+        ));
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let receipts = ReceiptStore::open_at(dir.path(), profile_name).unwrap();
+        let window =
+            PersistedWindowStore::at_path(dir.path().join(format!("{profile_name}.window")));
+        let approvals_dir = dir.path().join("approvals");
+        let approval_path = approvals_dir.join(format!("{profile_name}.toml"));
+        let approval_entry = PendingApproval::new_payment_pending(
+            "b64xdr".to_owned(),
+            b"identityless-guard-envelope",
+            format!("{}", stellar_strkey::ed25519::PublicKey([0x2e; 32])),
+            1_000_000,
+            "XLM".to_owned(),
+            None,
+            100,
+            1,
+            "1000".to_owned(),
+            600_000,
+        )
+        .unwrap();
+        let nonce = approval_entry.approval_nonce.clone();
+        {
+            let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+            let created = approval_entry.created_at_unix_ms;
+            inbox.insert(approval_entry, created).unwrap();
+        }
+        let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+        let exposure = crate::IntentProof::new(None, plan).expose();
+        assert!(exposure.intent_id().is_none());
+        let facts = crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+            .unwrap();
+        let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+        let first_intent = SubmissionIntent {
+            chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+            envelope_hash: facts.envelope_hash,
+            tx_hash: facts.tx_hash,
+            source,
+            sequence,
+            max_time: 0,
+            submission_ledger: 123,
+            submission_anchor: None,
+            send_by_ms: None,
+            destinations: PaymentDestinations::None,
+        };
+        {
+            let first_recorder = WalletSubmissionRecorder::new(
+                &profile,
+                profile_name,
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                vec![],
+                receipts.clone(),
+                window.clone(),
+                Some(Arc::clone(&audit)),
+                None,
+                "request-1",
+                now,
+            )
+            .with_approval(Some(ApprovalTombstone {
+                store_dir: approvals_dir.clone(),
+                profile_name: profile_name.to_owned(),
+                approval_nonce: nonce.clone(),
+            }));
+            let _reset = ResetMark;
+            TEST_FAIL_MARK_SUBMITTED.set(true);
+            let held_approval_lock = PendingApprovalStore::open(approval_path.clone()).unwrap();
+            let err = first_recorder
+                .pre_send_bound(
+                    &first_intent,
+                    &crate::IntentBinding::new(&exposure, &envelope),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "submission.record_unavailable");
+            drop(held_approval_lock);
+        }
+        assert!(
+            !window
+                .holds_reservation(&profile, &first_intent.envelope_hash)
+                .unwrap()
+        );
+        repair_approval_consumption(
+            &receipts,
+            &first_intent.envelope_hash,
+            &approvals_dir,
+            profile_name,
+            Some((&window, &profile)),
+        )
+        .unwrap();
+
+        let retained = receipts.get(&first_intent.envelope_hash).unwrap().unwrap();
+        assert!(!retained.submitted);
+        assert!(!retained.approval_consumed);
+        assert_eq!(retained.approval_nonce.as_deref(), Some(nonce.as_str()));
+        {
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(matches!(
+                inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::PaymentSimulated { .. }
+            ));
+        }
+
+        // The receipt guard still blocks a second commit of the same approval.
+        let lineage = crate::policy_state::ApprovalLineage::new(&window, &profile, None);
+        let holder = receipts
+            .find_approval_holder(&nonce, &lineage)
+            .unwrap()
+            .unwrap();
+        assert_eq!(holder.envelope_hash, first_intent.envelope_hash);
+
+        let (second_plan, second_envelope) =
+            crate::signed_intent::test_helpers::intent_fixture_plan(2, 60);
+        let second_exposure = crate::IntentProof::new(None, second_plan).expose();
+        let second_facts =
+            crate::BindFacts::from_envelope(&second_envelope, Caip2::Testnet.network_passphrase())
+                .unwrap();
+        let (second_source, second_sequence) =
+            crate::submit::replay_identity(&second_envelope).unwrap();
+        assert_ne!(second_facts.envelope_hash, first_intent.envelope_hash);
+        assert_ne!(second_sequence, first_intent.sequence);
+        let second_intent = SubmissionIntent {
+            chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+            envelope_hash: second_facts.envelope_hash,
+            tx_hash: second_facts.tx_hash,
+            source: second_source,
+            sequence: second_sequence,
+            max_time: 0,
+            submission_ledger: 124,
+            submission_anchor: None,
+            send_by_ms: None,
+            destinations: PaymentDestinations::None,
+        };
+        let second_recorder = WalletSubmissionRecorder::new(
+            &profile,
+            profile_name,
+            "stellar_pay_commit",
+            Some("stellar:testnet".to_owned()),
+            PolicyDecision::RequireApproval,
+            vec![],
+            vec![],
+            receipts.clone(),
+            window,
+            Some(audit),
+            None,
+            "request-2",
+            now,
+        )
+        .with_approval(Some(ApprovalTombstone {
+            store_dir: approvals_dir,
+            profile_name: profile_name.to_owned(),
+            approval_nonce: nonce,
+        }));
+        let err = second_recorder.pre_send(&second_intent).await.unwrap_err();
+        assert_eq!(err.code(), "submission.tx_already_submitted");
+        assert!(
+            matches!(
+                err,
+                WalletError::Submission(SubmissionError::TxAlreadySubmitted { ref hash })
+                    if hash == &first_intent.tx_hash
+            ),
+            "{err:?}"
+        );
+        let err_bound = second_recorder
+            .pre_send_bound(
+                &second_intent,
+                &crate::IntentBinding::new(&second_exposure, &second_envelope),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_bound.code(), "submission.tx_already_submitted");
+        assert!(
+            receipts
+                .get(&second_intent.envelope_hash)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn exposed_anchor_and_receipt_claim_failures_retain_records_and_spend_approval() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        use stellar_agent_core::approval::{
+            ApprovalKind, ConsumedOutcome, PendingApproval, PendingApprovalStore,
+        };
+        use stellar_agent_core::audit_log::tip_anchor::{
+            InMemoryTipAnchorStore, KeyedAuditAccess, TipAnchorStore,
+        };
+        use stellar_agent_core::audit_log::{
+            AuditEntry, NewToolInvocation,
+            reader::{ValueActionSettlement, try_value_action_settlement},
+        };
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::policy::v1::{CheckedSizing, SizingBasis};
+        use stellar_agent_core::profile::caip2::Caip2;
+
+        // 1. Anchor check failure at pre_send_bound (truncated log and behind anchor)
+        // retains receipt, reservation, bound intent, and consumes approval, with and without durable intent_id.
+        for (bound, behind) in [(true, false), (false, false), (false, true)] {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut profile = Profile::builder_testnet_named(
+                "intent",
+                "anchor-owner",
+                "account",
+                "anchor-nonce",
+                "account",
+            )
+            .build();
+            let audit_path = dir.path().join("audit.jsonl");
+            profile.audit_log_path = audit_path.clone();
+            let anchors = Arc::new(InMemoryTipAnchorStore::new());
+            let mut writer = AuditWriter::open(
+                audit_path.clone(),
+                Some(KeyedAuditAccess::new(
+                    zeroize::Zeroizing::new([0x71; 32]),
+                    Arc::clone(&anchors) as Arc<dyn TipAnchorStore>,
+                )),
+            )
+            .unwrap();
+            if behind {
+                anchors.fail_next_writes(3);
+            }
+            writer
+                .write_entry(AuditEntry::new_tool_invocation(NewToolInvocation::new(
+                    "stellar_pay_commit",
+                    "stellar:testnet",
+                    vec![],
+                    PolicyDecision::RequireApproval,
+                    "seed",
+                )))
+                .unwrap();
+            if !behind {
+                std::fs::write(&audit_path, b"").unwrap();
+            }
+            let expected_log_bytes = std::fs::read(&audit_path).unwrap();
+            let audit = Arc::new(Mutex::new(writer));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = ReceiptStore::open_at(dir.path(), "intent").unwrap();
+            let window = PersistedWindowStore::at_path(dir.path().join("intent.window"));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join("intent.toml");
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"exposed-anchor-envelope",
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x41; 32])),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let entries = if bound {
+                plan.legs().to_vec()
+            } else {
+                vec![WindowEntry::new(
+                    StateKey::new("intent", 1, "native", 86_400),
+                    now,
+                    10,
+                    WindowLimit::Amount {
+                        asset: "native".to_owned(),
+                        window: "1d".to_owned(),
+                        max_stroops: 1_000,
+                    },
+                )]
+            };
+            let sizing =
+                CheckedSizing::for_test(SizingBasis::MeasuredValue, entries.clone()).unwrap();
+            let recorder = WalletSubmissionRecorder::new(
+                &profile,
+                "intent",
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                entries,
+                receipts.clone(),
+                window.clone(),
+                Some(audit),
+                None,
+                "request",
+                now,
+            )
+            .with_signing_sizing(sizing)
+            .with_approval(Some(ApprovalTombstone {
+                store_dir: approvals_dir,
+                profile_name: "intent".to_owned(),
+                approval_nonce: nonce.clone(),
+            }));
+            let exposure = if bound {
+                recorder.admit_signed_intent(&plan).await.unwrap().expose()
+            } else {
+                crate::IntentProof::new(None, plan).expose()
+            };
+            assert_eq!(exposure.intent_id().is_some(), bound);
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source,
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+            let err = recorder
+                .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+                .unwrap_err();
+            if behind {
+                assert_eq!(err.code(), "submission.record_unavailable", "bound={bound}");
+                assert!(
+                    err.message().contains(BEFORE_ROW_CONTEXT),
+                    "behind anchor refuses before row: {err:?}"
+                );
+            } else {
+                assert_eq!(err.code(), "audit.tip_anchor_mismatch", "bound={bound}");
+            }
+            let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::Pending);
+            assert!(receipt.submitted, "bound={bound}");
+            assert!(receipt.approval_consumed, "bound={bound}");
+            assert!(
+                window
+                    .pending_reservations(&profile)
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.id == intent.envelope_hash),
+                "bound={bound}"
+            );
+            if bound {
+                let intents = window.signed_intents("intent", &profile).unwrap();
+                assert_eq!(intents.len(), 1);
+                assert_eq!(intents[0].status, "authorization exposed, submission bound");
+            }
+            assert_eq!(std::fs::read(&audit_path).unwrap(), expected_log_bytes);
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(
+                matches!(
+                    &inbox.get(&nonce).unwrap().kind,
+                    ApprovalKind::Consumed {
+                        tx_hash,
+                        outcome: ConsumedOutcome::Unknown,
+                        ..
+                    } if tx_hash == &intent.tx_hash
+                ),
+                "bound={bound}"
+            );
+        }
+
+        // 2. Receipt claim failure (WriterLocked, corrupt receipt file, and DuplicateSequence) retains
+        // reservation, writes pending row when not duplicate, and consumes/completes approval, with and without intent_id.
+        for (bound, duplicate, deferred, corrupt) in [
+            (true, false, false, false),
+            (false, false, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+            (true, true, false, false),
+            (false, true, false, false),
+        ] {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut profile = Profile::builder_testnet_named(
+                "intent",
+                "claim-owner",
+                "account",
+                "claim-nonce",
+                "account",
+            )
+            .build();
+            profile.audit_log_path = dir.path().join("audit.jsonl");
+            let audit = Arc::new(Mutex::new(
+                AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+            ));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = ReceiptStore::open_at(dir.path(), "intent").unwrap();
+            let window = PersistedWindowStore::at_path(dir.path().join("intent.window"));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join("intent.toml");
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"exposed-claim-envelope",
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x42; 32])),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let entries = if bound {
+                plan.legs().to_vec()
+            } else {
+                vec![WindowEntry::new(
+                    StateKey::new("intent", 1, "native", 86_400),
+                    now,
+                    10,
+                    WindowLimit::Amount {
+                        asset: "native".to_owned(),
+                        window: "1d".to_owned(),
+                        max_stroops: 1_000,
+                    },
+                )]
+            };
+            let sizing =
+                CheckedSizing::for_test(SizingBasis::MeasuredValue, entries.clone()).unwrap();
+            let recorder = WalletSubmissionRecorder::new(
+                &profile,
+                "intent",
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                entries,
+                receipts.clone(),
+                window.clone(),
+                Some(Arc::clone(&audit)),
+                None,
+                "request",
+                now,
+            )
+            .with_signing_sizing(sizing)
+            .with_approval(Some(ApprovalTombstone {
+                store_dir: approvals_dir,
+                profile_name: "intent".to_owned(),
+                approval_nonce: nonce.clone(),
+            }))
+            .with_deferred_approval(deferred);
+            let exposure = if bound {
+                recorder.admit_signed_intent(&plan).await.unwrap().expose()
+            } else {
+                crate::IntentProof::new(None, plan).expose()
+            };
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source: source.clone(),
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+            let held_receipt_lock = if duplicate {
+                receipts
+                    .begin_submission_with_approval(
+                        &"e".repeat(64),
+                        &"f".repeat(64),
+                        &source,
+                        sequence,
+                        0,
+                        120,
+                        None,
+                    )
+                    .unwrap();
+                None
+            } else if corrupt {
+                std::fs::write(receipts.file_path().unwrap(), b"not valid toml = [").unwrap();
+                None
+            } else {
+                let held = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(receipts.lock_file_path().unwrap())
+                    .unwrap();
+                held.try_lock().unwrap();
+                Some(held)
+            };
+            let err = recorder
+                .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+                .unwrap_err();
+            drop(held_receipt_lock);
+            let expected_code = if duplicate {
+                "submission.tx_already_submitted"
+            } else {
+                "submission.record_unavailable"
+            };
+            assert_eq!(
+                err.code(),
+                expected_code,
+                "bound={bound}, duplicate={duplicate}"
+            );
+            assert!(
+                window
+                    .pending_reservations(&profile)
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.id == intent.envelope_hash),
+                "bound={bound}, duplicate={duplicate}"
+            );
+            if bound {
+                let intents = window.signed_intents("intent", &profile).unwrap();
+                assert_eq!(intents.len(), 1);
+                assert_eq!(intents[0].status, "authorization exposed, submission bound");
+            }
+            let settlement =
+                try_value_action_settlement(&audit.lock().unwrap(), &intent.envelope_hash).unwrap();
+            if duplicate {
+                assert!(matches!(settlement, ValueActionSettlement::OwedWithoutLegs));
+            } else {
+                assert!(matches!(settlement, ValueActionSettlement::Owed(_)));
+            }
+            if deferred {
+                recorder.complete_owed_approval();
+            }
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(
+                matches!(
+                    &inbox.get(&nonce).unwrap().kind,
+                    ApprovalKind::Consumed {
+                        tx_hash,
+                        outcome: ConsumedOutcome::Unknown,
+                        ..
+                    } if tx_hash == &intent.tx_hash
+                ),
+                "bound={bound}, duplicate={duplicate}, deferred={deferred}"
+            );
+        }
+
+        // 3. Pending-row append failure after the anchor check retains receipt,
+        // reservation (linked when bound), and consumes approval.
+        for bound in [true, false] {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut profile = Profile::builder_testnet_named(
+                "intent",
+                "append-owner",
+                "account",
+                "append-nonce",
+                "account",
+            )
+            .build();
+            let audit_path = dir.path().join("audit.jsonl");
+            profile.audit_log_path = audit_path.clone();
+            let anchors = Arc::new(InMemoryTipAnchorStore::new());
+            let writer = AuditWriter::open(
+                audit_path.clone(),
+                Some(KeyedAuditAccess::new(
+                    zeroize::Zeroizing::new([0x72; 32]),
+                    Arc::clone(&anchors) as Arc<dyn TipAnchorStore>,
+                )),
+            )
+            .unwrap();
+            let outbox = stellar_agent_core::audit_log::outbox::AuditOutbox::for_log(
+                &audit_path,
+                Arc::clone(&anchors) as Arc<dyn TipAnchorStore>,
+            );
+            std::fs::write(outbox.path(), b"not an audit entry\n").unwrap();
+            let audit = Arc::new(Mutex::new(writer));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = ReceiptStore::open_at(dir.path(), "intent").unwrap();
+            let window = PersistedWindowStore::at_path(dir.path().join("intent.window"));
+            let approvals_dir = dir.path().join("approvals");
+            let approval_path = approvals_dir.join("intent.toml");
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                b"exposed-append-envelope",
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x43; 32])),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let entries = if bound {
+                plan.legs().to_vec()
+            } else {
+                vec![WindowEntry::new(
+                    StateKey::new("intent", 1, "native", 86_400),
+                    now,
+                    10,
+                    WindowLimit::Amount {
+                        asset: "native".to_owned(),
+                        window: "1d".to_owned(),
+                        max_stroops: 1_000,
+                    },
+                )]
+            };
+            let sizing =
+                CheckedSizing::for_test(SizingBasis::MeasuredValue, entries.clone()).unwrap();
+            let recorder = WalletSubmissionRecorder::new(
+                &profile,
+                "intent",
+                "stellar_pay_commit",
+                Some("stellar:testnet".to_owned()),
+                PolicyDecision::RequireApproval,
+                vec![],
+                entries,
+                receipts.clone(),
+                window.clone(),
+                Some(audit),
+                None,
+                "request",
+                now,
+            )
+            .with_signing_sizing(sizing)
+            .with_approval(Some(ApprovalTombstone {
+                store_dir: approvals_dir,
+                profile_name: "intent".to_owned(),
+                approval_nonce: nonce.clone(),
+            }));
+            let exposure = if bound {
+                recorder.admit_signed_intent(&plan).await.unwrap().expose()
+            } else {
+                crate::IntentProof::new(None, plan).expose()
+            };
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source,
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+            let err = recorder
+                .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "submission.record_unavailable", "bound={bound}");
+            let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::Pending);
+            assert!(receipt.submitted, "bound={bound}");
+            assert!(receipt.approval_consumed, "bound={bound}");
+            assert!(
+                window
+                    .pending_reservations(&profile)
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.id == intent.envelope_hash),
+                "bound={bound}"
+            );
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(
+                matches!(
+                    &inbox.get(&nonce).unwrap().kind,
+                    ApprovalKind::Consumed {
+                        tx_hash,
+                        outcome: ConsumedOutcome::Unknown,
+                        ..
+                    } if tx_hash == &intent.tx_hash
+                ),
+                "bound={bound}"
+            );
+        }
     }
 
     /// Runs the in-lock duplicate backstop: a first submission reserves the
@@ -6441,6 +9077,1072 @@ mod tests {
                 MainnetPrecondition::AuditSegment
             );
             assert!(fx.is_open(id));
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn exposed_outcome_and_refusal_end_operation_as_sent_outcome_unknown() {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+            // 1. NotSent outcome on an exposed envelope ends operation as sent_outcome_unknown.
+            {
+                let fx = LedgerFixture::new("exposed-op-not-sent", NOW);
+                let sub = submission();
+                let entries = holds(&fx, 100);
+                let (attempt, authorization) =
+                    fx.linked_attempt(sub.binding.clone(), &entries, "op-exposed-not-sent");
+                let recorder = fx
+                    .recorder(entries, Some(Arc::clone(&fx.writer)))
+                    .with_operation(Some(attempt));
+                recorder
+                    .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                    .unwrap();
+                recorder.mark_exposed(&sub.intent.envelope_hash, &sub.intent.tx_hash);
+                recorder
+                    .outcome(
+                        &sub.intent,
+                        &SubmissionOutcome::NotSent {
+                            code: "network.rpc_timeout".to_owned(),
+                            error: "past send-by".to_owned(),
+                        },
+                    )
+                    .await;
+                assert_eq!(
+                    fx.operation_record(attempt)["state"],
+                    "sent_outcome_unknown"
+                );
+            }
+
+            // 2. retain_exposed_refusal ends operation as sent_outcome_unknown.
+            {
+                let fx = LedgerFixture::new("exposed-op-retain", NOW);
+                let sub = submission();
+                let entries = holds(&fx, 100);
+                let (attempt, authorization) =
+                    fx.linked_attempt(sub.binding.clone(), &entries, "op-exposed-retain");
+                let recorder = fx
+                    .recorder(entries, Some(Arc::clone(&fx.writer)))
+                    .with_operation(Some(attempt));
+                recorder
+                    .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                    .unwrap();
+                recorder.retain_exposed_refusal(&sub.intent);
+                assert_eq!(
+                    fx.operation_record(attempt)["state"],
+                    "sent_outcome_unknown"
+                );
+            }
+
+            // 3. mark_submitted error when exposed ends operation as sent_outcome_unknown.
+            {
+                struct ResetMark;
+                impl Drop for ResetMark {
+                    fn drop(&mut self) {
+                        TEST_FAIL_MARK_SUBMITTED.set(false);
+                    }
+                }
+                let fx = LedgerFixture::new("exposed-op-mark-fail", NOW);
+                let sub = submission();
+                let (attempt, authorization) =
+                    fx.linked_attempt(sub.binding.clone(), &[], "op-exposed-mark-fail");
+                let first = fx
+                    .recorder(vec![], Some(Arc::clone(&fx.writer)))
+                    .with_operation(Some(attempt));
+                first
+                    .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                    .unwrap();
+                let fresh_receipts =
+                    ReceiptStore::open_at(&fx.dir.path().join("r2"), &fx.name).unwrap();
+                let approvals_dir = fx.dir.path().join("approvals");
+                let approval_path = approvals_dir.join(format!("{}.toml", fx.name));
+                let approval_entry =
+                    stellar_agent_core::approval::PendingApproval::new_payment_pending(
+                        "b64xdr".to_owned(),
+                        b"exposed-op-mark-envelope",
+                        format!("{}", stellar_strkey::ed25519::PublicKey([0x2c; 32])),
+                        1_000_000,
+                        "XLM".to_owned(),
+                        None,
+                        100,
+                        1,
+                        "1000".to_owned(),
+                        600_000,
+                    )
+                    .unwrap();
+                let nonce = approval_entry.approval_nonce.clone();
+                {
+                    let mut inbox = stellar_agent_core::approval::PendingApprovalStore::open(
+                        approval_path.clone(),
+                    )
+                    .unwrap();
+                    let created = approval_entry.created_at_unix_ms;
+                    inbox.insert(approval_entry, created).unwrap();
+                }
+                let second = WalletSubmissionRecorder::new(
+                    &fx.profile,
+                    fx.name.clone(),
+                    "stellar_pay_commit",
+                    Some("stellar:mainnet".to_owned()),
+                    PolicyDecision::Allow,
+                    vec![],
+                    vec![],
+                    fresh_receipts.clone(),
+                    fx.window.clone(),
+                    Some(Arc::clone(&fx.writer)),
+                    None,
+                    "request",
+                    NOW,
+                )
+                .with_operation(Some(attempt))
+                .with_approval(Some(ApprovalTombstone {
+                    store_dir: approvals_dir.clone(),
+                    profile_name: fx.name.clone(),
+                    approval_nonce: nonce.clone(),
+                }))
+                .with_deferred_approval(true);
+                {
+                    let _reset = ResetMark;
+                    TEST_FAIL_MARK_SUBMITTED.set(true);
+                    let err = second.pre_send_inner(&sub.intent, None, true).unwrap_err();
+                    assert_eq!(err.code(), "submission.record_unavailable");
+                }
+                assert_eq!(
+                    fx.operation_record(attempt)["state"],
+                    "sent_outcome_unknown"
+                );
+                // Cross-process repair recognizes operation exposure when no
+                // reservation or signed intent holds the envelope.
+                assert!(
+                    !fx.window
+                        .holds_reservation(&fx.profile, &sub.intent.envelope_hash)
+                        .unwrap()
+                );
+                assert!(
+                    !fresh_receipts
+                        .get(&sub.intent.envelope_hash)
+                        .unwrap()
+                        .unwrap()
+                        .submitted
+                );
+                repair_approval_consumption(
+                    &fresh_receipts,
+                    &sub.intent.envelope_hash,
+                    &approvals_dir,
+                    &fx.name,
+                    Some((&fx.window, &fx.profile)),
+                )
+                .unwrap();
+                let receipt = fresh_receipts
+                    .get(&sub.intent.envelope_hash)
+                    .unwrap()
+                    .unwrap();
+                assert!(receipt.submitted);
+                assert!(receipt.approval_consumed);
+                let inbox = stellar_agent_core::approval::PendingApprovalStore::open(approval_path)
+                    .unwrap();
+                assert!(matches!(
+                    &inbox.get(&nonce).unwrap().kind,
+                    stellar_agent_core::approval::ApprovalKind::Consumed {
+                        tx_hash,
+                        outcome: stellar_agent_core::approval::ConsumedOutcome::Unknown,
+                        ..
+                    } if tx_hash == &sub.intent.tx_hash
+                ));
+            }
+
+            // 4. claim_receipt error when exposed ends operation as sent_outcome_unknown.
+            {
+                let fx = LedgerFixture::new("exposed-op-claim-fail", NOW);
+                let sub = submission();
+                let (attempt, authorization) =
+                    fx.linked_attempt(sub.binding.clone(), &[], "op-exposed-claim-fail");
+                let first = fx
+                    .recorder(vec![], Some(Arc::clone(&fx.writer)))
+                    .with_operation(Some(attempt));
+                first
+                    .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                    .unwrap();
+                let second = WalletSubmissionRecorder::new(
+                    &fx.profile,
+                    fx.name.clone(),
+                    "stellar_pay_commit",
+                    Some("stellar:mainnet".to_owned()),
+                    PolicyDecision::Allow,
+                    vec![],
+                    vec![],
+                    fx.receipts.clone(),
+                    fx.window.clone(),
+                    Some(Arc::clone(&fx.writer)),
+                    None,
+                    "request",
+                    NOW,
+                )
+                .with_operation(Some(attempt));
+                let err = second.pre_send_inner(&sub.intent, None, true).unwrap_err();
+                assert_eq!(err.code(), "submission.tx_already_submitted");
+                assert_eq!(
+                    fx.operation_record(attempt)["state"],
+                    "sent_outcome_unknown"
+                );
+            }
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn unexposed_operation_attempt_repair_leaves_receipt_abandonable() {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            use stellar_agent_core::approval::{
+                ApprovalKind, PendingApproval, PendingApprovalStore,
+            };
+
+            for (label, end_not_sent) in [("sending-attempt", false), ("not-sent-attempt", true)] {
+                let fx = LedgerFixture::new(label, NOW);
+                let sub = submission();
+                let (attempt, authorization) =
+                    fx.linked_attempt(sub.binding.clone(), &[], &format!("op-{label}"));
+                let first = fx
+                    .recorder(vec![], Some(Arc::clone(&fx.writer)))
+                    .with_operation(Some(attempt));
+                first
+                    .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                    .unwrap();
+                if end_not_sent {
+                    first.end_unsent_attempt("network.rpc_timeout");
+                    assert_eq!(fx.operation_record(attempt)["state"], "not_sent", "{label}");
+                } else {
+                    assert_eq!(fx.operation_record(attempt)["state"], "sending", "{label}");
+                }
+                let fresh_receipts =
+                    ReceiptStore::open_at(&fx.dir.path().join("r2"), &fx.name).unwrap();
+                let approvals_dir = fx.dir.path().join("approvals");
+                let approval_path = approvals_dir.join(format!("{}.toml", fx.name));
+                let approval_entry = PendingApproval::new_payment_pending(
+                    "b64xdr".to_owned(),
+                    b"unexposed-op-envelope",
+                    sub.intent.source.clone(),
+                    1_000_000,
+                    "XLM".to_owned(),
+                    None,
+                    100,
+                    1,
+                    "1000".to_owned(),
+                    600_000,
+                )
+                .unwrap();
+                let nonce = approval_entry.approval_nonce.clone();
+                {
+                    let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                    let created = approval_entry.created_at_unix_ms;
+                    inbox.insert(approval_entry, created).unwrap();
+                }
+                fresh_receipts
+                    .begin_submission_with_approval(
+                        &sub.intent.envelope_hash,
+                        &sub.intent.tx_hash,
+                        &sub.intent.source,
+                        sub.intent.sequence,
+                        sub.intent.max_time,
+                        sub.intent.submission_ledger,
+                        Some(&nonce),
+                    )
+                    .unwrap();
+
+                repair_approval_consumption(
+                    &fresh_receipts,
+                    &sub.intent.envelope_hash,
+                    &approvals_dir,
+                    &fx.name,
+                    Some((&fx.window, &fx.profile)),
+                )
+                .unwrap();
+
+                let receipt = fresh_receipts
+                    .get(&sub.intent.envelope_hash)
+                    .unwrap()
+                    .unwrap();
+                assert!(!receipt.submitted, "{label}");
+                assert!(!receipt.approval_consumed, "{label}");
+                let inbox = PendingApprovalStore::open(approval_path).unwrap();
+                assert!(
+                    matches!(
+                        inbox.get(&nonce).unwrap().kind,
+                        ApprovalKind::PaymentSimulated { .. }
+                    ),
+                    "{label}"
+                );
+                fresh_receipts
+                    .abandon_pre_submit(&sub.intent.envelope_hash)
+                    .unwrap();
+                assert!(
+                    fresh_receipts
+                        .get(&sub.intent.envelope_hash)
+                        .unwrap()
+                        .is_none(),
+                    "{label}"
+                );
+            }
+        }
+
+        fn insert_pending_approval(
+            dir: &std::path::Path,
+            profile_name: &str,
+            source: &str,
+            envelope_bytes: &[u8],
+        ) -> (std::path::PathBuf, std::path::PathBuf, String) {
+            use stellar_agent_core::approval::{PendingApproval, PendingApprovalStore};
+            let approvals_dir = dir.join("approvals");
+            let approval_path = approvals_dir.join(format!("{profile_name}.toml"));
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                envelope_bytes,
+                source.to_owned(),
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+            (approvals_dir, approval_path, nonce)
+        }
+
+        async fn interrupt_not_sent_before_receipt_removal(
+            fx: &LedgerFixture,
+            recorder: &WalletSubmissionRecorder<'_>,
+            intent: &SubmissionIntent,
+        ) {
+            let held_lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(fx.receipts.lock_file_path().unwrap())
+                .unwrap();
+            held_lock.try_lock().unwrap();
+            recorder
+                .outcome(
+                    intent,
+                    &SubmissionOutcome::NotSent {
+                        code: "network.rpc_timeout".to_owned(),
+                        error: "send-by deadline passed before sendTransaction".to_owned(),
+                    },
+                )
+                .await;
+            drop(held_lock);
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn submitted_not_sent_attempt_repair_leaves_approval_unconsumed_and_abandonable() {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            use stellar_agent_core::approval::{ApprovalKind, PendingApprovalStore};
+
+            let fx = LedgerFixture::new("submitted-not-sent-repair", NOW);
+            let sub = submission();
+            let (approvals_dir, approval_path, nonce) = insert_pending_approval(
+                fx.dir.path(),
+                &fx.name,
+                &sub.intent.source,
+                b"submitted-not-sent-envelope",
+            );
+            let entries = holds(&fx, 100);
+            let (attempt, authorization) =
+                fx.linked_attempt(sub.binding.clone(), &entries, "op-submitted-not-sent");
+            let recorder = fx
+                .recorder(entries, Some(Arc::clone(&fx.writer)))
+                .with_operation(Some(attempt))
+                .with_approval(Some(ApprovalTombstone {
+                    store_dir: approvals_dir.clone(),
+                    profile_name: fx.name.clone(),
+                    approval_nonce: nonce.clone(),
+                }));
+            recorder
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .await
+                .unwrap();
+
+            interrupt_not_sent_before_receipt_removal(&fx, &recorder, &sub.intent).await;
+
+            assert_eq!(fx.operation_record(attempt)["state"], "not_sent");
+            assert_eq!(
+                fx.operation_record(attempt)["attempts"][0]["outcome"],
+                "not_sent"
+            );
+            let before = fx.receipts.get(&sub.intent.envelope_hash).unwrap().unwrap();
+            assert!(before.submitted);
+            assert!(!before.approval_consumed);
+
+            repair_approval_consumption(
+                &fx.receipts,
+                &sub.intent.envelope_hash,
+                &approvals_dir,
+                &fx.name,
+                Some((&fx.window, &fx.profile)),
+            )
+            .unwrap();
+
+            let after = fx.receipts.get(&sub.intent.envelope_hash).unwrap().unwrap();
+            assert!(after.submitted);
+            assert!(!after.approval_consumed);
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(matches!(
+                inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::PaymentSimulated { .. }
+            ));
+
+            fx.receipts
+                .abandon_unsent(&sub.intent.envelope_hash)
+                .unwrap();
+            assert!(
+                fx.receipts
+                    .get(&sub.intent.envelope_hash)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        struct SubmittedRepairFixture {
+            fx: LedgerFixture,
+            approvals_dir: std::path::PathBuf,
+            approval_path: std::path::PathBuf,
+            nonce: String,
+            _storage_home: stellar_agent_test_support::StellarAgentHomeGuard,
+            _storage_sandbox: stellar_agent_test_support::sandbox::StateSandbox,
+        }
+
+        impl SubmittedRepairFixture {
+            fn new(label: &str, envelope_bytes: &[u8]) -> Self {
+                let storage_sandbox =
+                    stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let storage_home =
+                    stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+                let fx = LedgerFixture::new(label, NOW);
+                let source = fixtures::account(fixtures::SIGNER_SEED);
+                let (approvals_dir, approval_path, nonce) =
+                    insert_pending_approval(fx.dir.path(), &fx.name, &source, envelope_bytes);
+                Self {
+                    fx,
+                    approvals_dir,
+                    approval_path,
+                    nonce,
+                    _storage_home: storage_home,
+                    _storage_sandbox: storage_sandbox,
+                }
+            }
+
+            fn recorder(&self, attempt: Option<OperationAttempt>) -> WalletSubmissionRecorder<'_> {
+                self.fx
+                    .recorder(vec![], Some(Arc::clone(&self.fx.writer)))
+                    .with_operation(attempt)
+                    .with_approval(Some(ApprovalTombstone {
+                        store_dir: self.approvals_dir.clone(),
+                        profile_name: self.fx.name.clone(),
+                        approval_nonce: self.nonce.clone(),
+                    }))
+            }
+
+            fn repair(&self, envelope_hash: &str) {
+                repair_approval_consumption(
+                    &self.fx.receipts,
+                    envelope_hash,
+                    &self.approvals_dir,
+                    &self.fx.name,
+                    Some((&self.fx.window, &self.fx.profile)),
+                )
+                .unwrap();
+            }
+
+            fn assert_approval_consumed_unknown(&self, expected_tx_hash: &str) {
+                use stellar_agent_core::approval::{
+                    ApprovalKind, ConsumedOutcome, PendingApprovalStore,
+                };
+                let inbox = PendingApprovalStore::open(self.approval_path.clone()).unwrap();
+                assert!(matches!(
+                    &inbox.get(&self.nonce).unwrap().kind,
+                    ApprovalKind::Consumed {
+                        tx_hash,
+                        outcome: ConsumedOutcome::Unknown,
+                        ..
+                    } if tx_hash == expected_tx_hash
+                ));
+            }
+
+            async fn setup_sibling(
+                &self,
+                primary: &Submission,
+                sibling: &Submission,
+                sibling_not_sent: bool,
+            ) {
+                use stellar_agent_core::profile::receipt::{AttemptRef, SequenceReleases};
+                struct AllowCarry;
+                impl SequenceReleases for AllowCarry {
+                    fn sequence_released(&self, _: &AttemptRef) -> bool {
+                        true
+                    }
+                    fn carries_approval(&self, _: &AttemptRef) -> bool {
+                        true
+                    }
+                }
+                let (primary_attempt, primary_auth) =
+                    self.fx
+                        .linked_attempt(primary.binding.clone(), &[], "op-primary-sent");
+                let primary_rec = self
+                    .recorder(Some(primary_attempt))
+                    .with_deferred_approval(true);
+                primary_rec
+                    .pre_send_authorized(&primary.intent, MainnetSubmitGrant::Tx(primary_auth))
+                    .await
+                    .unwrap();
+                primary_rec
+                    .outcome(
+                        &primary.intent,
+                        &SubmissionOutcome::TransportAfterSend {
+                            error: "lost reply".to_owned(),
+                        },
+                    )
+                    .await;
+
+                self.fx
+                    .receipts
+                    .begin_submission_releasing(
+                        &sibling.intent.envelope_hash,
+                        &sibling.intent.tx_hash,
+                        &sibling.intent.source,
+                        sibling.intent.sequence,
+                        sibling.intent.max_time,
+                        sibling.intent.submission_ledger,
+                        Some(&self.nonce),
+                        &AllowCarry,
+                    )
+                    .unwrap();
+                self.fx
+                    .receipts
+                    .mark_submitted(&sibling.intent.envelope_hash)
+                    .unwrap();
+                let (sibling_attempt, sibling_auth) =
+                    self.fx
+                        .linked_attempt(primary.binding.clone(), &[], "op-sibling-attempt");
+                sibling_auth.0.header.claim().unwrap();
+                let mut guard = self.fx.writer.lock().unwrap();
+                let mut ops = crate::policy_state::OperationRecorder::new(
+                    &self.fx.window,
+                    &self.fx.profile,
+                    &mut *guard,
+                    "request",
+                );
+                ops.expose(
+                    sibling_attempt.operation_id,
+                    sibling_attempt.attempt_index,
+                    &ExposureIdentity::Classic {
+                        envelope_sha256: decode_intent_hash(&sibling.intent.envelope_hash).unwrap(),
+                        tx_hash: decode_intent_hash(&sibling.intent.tx_hash).unwrap(),
+                        sequence: sibling.intent.sequence,
+                        max_time: sibling.intent.max_time,
+                        receipt: sibling.intent.envelope_hash.clone(),
+                    },
+                    None,
+                )
+                .unwrap();
+                if sibling_not_sent {
+                    ops.transition(
+                        sibling_attempt.operation_id,
+                        Some(sibling_attempt.attempt_index),
+                        OperationState::NotSent,
+                        &crate::policy_state::TransitionEvidence {
+                            result: Some(crate::policy_state::OperationResult {
+                                error_code: Some("network.rpc_timeout".to_owned()),
+                                ..crate::policy_state::OperationResult::default()
+                            }),
+                            send_never_started: true,
+                            ..crate::policy_state::TransitionEvidence::default()
+                        },
+                    )
+                    .unwrap();
+                } else {
+                    ops.transition(
+                        sibling_attempt.operation_id,
+                        Some(sibling_attempt.attempt_index),
+                        OperationState::SentOutcomeUnknown,
+                        &crate::policy_state::TransitionEvidence {
+                            result: Some(crate::policy_state::OperationResult {
+                                tx_hash: Some(decode_intent_hash(&sibling.intent.tx_hash).unwrap()),
+                                ..crate::policy_state::OperationResult::default()
+                            }),
+                            ..crate::policy_state::TransitionEvidence::default()
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn submitted_repair_retains_ambiguous_sending_outcome() {
+            let setup = SubmittedRepairFixture::new(
+                "submitted-ambiguous-sending",
+                b"submitted-sending-envelope",
+            );
+            let sub = submission();
+            let (attempt, authorization) =
+                setup
+                    .fx
+                    .linked_attempt(sub.binding.clone(), &[], "op-submitted-sending");
+            setup
+                .recorder(Some(attempt))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .await
+                .unwrap();
+            assert_eq!(setup.fx.operation_record(attempt)["state"], "sending");
+
+            setup.repair(&sub.intent.envelope_hash);
+
+            let after = setup
+                .fx
+                .receipts
+                .get(&sub.intent.envelope_hash)
+                .unwrap()
+                .unwrap();
+            assert!(after.submitted);
+            assert!(after.approval_consumed);
+            setup.assert_approval_consumed_unknown(&sub.intent.tx_hash);
+            setup
+                .fx
+                .receipts
+                .abandon_unsent(&sub.intent.envelope_hash)
+                .unwrap();
+            assert!(
+                setup
+                    .fx
+                    .receipts
+                    .get(&sub.intent.envelope_hash)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn submitted_repair_retains_mixed_not_sent_and_sending_outcomes() {
+            let setup = SubmittedRepairFixture::new(
+                "submitted-mixed-not-sent-sending",
+                b"submitted-mixed-envelope",
+            );
+            let sub = submission();
+            let (first_attempt, first_auth) =
+                setup
+                    .fx
+                    .linked_attempt(sub.binding.clone(), &[], "op-mixed-not-sent");
+            let recorder = setup.recorder(Some(first_attempt));
+            recorder
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(first_auth))
+                .await
+                .unwrap();
+            interrupt_not_sent_before_receipt_removal(&setup.fx, &recorder, &sub.intent).await;
+
+            let (second_attempt, second_auth) =
+                setup
+                    .fx
+                    .linked_attempt(sub.binding.clone(), &[], "op-mixed-sending");
+            second_auth.0.header.claim().unwrap();
+            {
+                let mut guard = setup.fx.writer.lock().unwrap();
+                crate::policy_state::OperationRecorder::new(
+                    &setup.fx.window,
+                    &setup.fx.profile,
+                    &mut *guard,
+                    "request",
+                )
+                .expose(
+                    second_attempt.operation_id,
+                    second_attempt.attempt_index,
+                    &ExposureIdentity::Classic {
+                        envelope_sha256: decode_intent_hash(&sub.intent.envelope_hash).unwrap(),
+                        tx_hash: decode_intent_hash(&sub.intent.tx_hash).unwrap(),
+                        sequence: sub.intent.sequence,
+                        max_time: sub.intent.max_time,
+                        receipt: sub.intent.envelope_hash.clone(),
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+
+            setup.repair(&sub.intent.envelope_hash);
+
+            let after = setup
+                .fx
+                .receipts
+                .get(&sub.intent.envelope_hash)
+                .unwrap()
+                .unwrap();
+            assert!(after.approval_consumed);
+            setup.assert_approval_consumed_unknown(&sub.intent.tx_hash);
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn submitted_repair_retains_bound_signed_intent_over_not_sent() {
+            use stellar_agent_core::policy::v1::criteria::state_store::{
+                StateKey, WindowEntry, WindowLimit,
+            };
+            use stellar_agent_core::policy::v1::{CheckedSizing, SizingBasis};
+            use stellar_agent_core::profile::caip2::Caip2;
+            use stellar_xdr::{
+                ContractId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Limits,
+                Memo, MuxedAccount, Operation, OperationBody, Preconditions, ScAddress, ScSymbol,
+                SequenceNumber, Transaction, TransactionEnvelope, TransactionExt,
+                TransactionV1Envelope, Uint256, WriteXdr as _,
+            };
+
+            let host = HostFunction::InvokeContract(InvokeContractArgs {
+                contract_address: ScAddress::Contract(ContractId(Hash([2; 32]))),
+                function_name: ScSymbol::try_from("call").unwrap(),
+                args: Default::default(),
+            });
+            let source = fixtures::account(fixtures::SIGNER_SEED);
+            let invoke_envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx: Transaction {
+                    source_account: MuxedAccount::Ed25519(Uint256(fixtures::public_key(
+                        fixtures::SIGNER_SEED,
+                    ))),
+                    fee: 100,
+                    seq_num: SequenceNumber(fixtures::SEQUENCE),
+                    cond: Preconditions::None,
+                    memo: Memo::None,
+                    operations: vec![Operation {
+                        source_account: None,
+                        body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                            host_function: host.clone(),
+                            auth: Default::default(),
+                        }),
+                    }]
+                    .try_into()
+                    .unwrap(),
+                    ext: TransactionExt::V0,
+                },
+                signatures: Default::default(),
+            });
+            let invoke_xdr = invoke_envelope.to_xdr_base64(Limits::none()).unwrap();
+            let facts = crate::BindFacts::from_envelope(
+                &invoke_envelope,
+                Caip2::Mainnet.network_passphrase(),
+            )
+            .unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Mainnet),
+                envelope_hash: facts.envelope_hash.clone(),
+                tx_hash: facts.tx_hash.clone(),
+                source: source.clone(),
+                sequence: fixtures::SEQUENCE,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+            let setup = SubmittedRepairFixture::new(
+                "submitted-not-sent-bound-intent",
+                b"submitted-bound-intent-envelope",
+            );
+            let handle = {
+                let mut guard = setup.fx.writer.lock().unwrap();
+                let opened = crate::policy_state::OperationRecorder::new(
+                    &setup.fx.window,
+                    &setup.fx.profile,
+                    &mut *guard,
+                    "request",
+                )
+                .open(&crate::policy_state::OpenRequest {
+                    business_id: Some(
+                        crate::policy_state::BusinessId::parse("op-not-sent-bound-intent").unwrap(),
+                    ),
+                    tool: crate::policy_state::OperationTool::CliPay,
+                    kind: crate::policy_state::OperationKind::Pay,
+                    intent: crate::policy_state::IntentSlot::Envelope {
+                        unsigned_envelope_sha256: crate::operation_entry::unsigned_envelope_sha256(
+                            &invoke_xdr,
+                        ),
+                        intent_digest: [9; 32],
+                        max_time: 0,
+                    },
+                    envelope_xdr: Some(invoke_xdr.clone()),
+                    prepared_decision: None,
+                    rule_ttl_ms: None,
+                })
+                .unwrap();
+                let crate::policy_state::OpenOutcome::New(handle) = opened else {
+                    unreachable!()
+                };
+                handle
+            };
+            let binding = fixtures::tx_binding(&invoke_xdr, &facts.tx_hash);
+            let link = crate::operation_entry::next_attempt_link(&handle);
+            let authorization = setup.fx.mint_linked(binding, &[], link);
+            let attempt = crate::operation_entry::begin_classic_attempt(
+                &setup.fx.window,
+                &setup.fx.profile,
+                &setup.fx.writer,
+                "request",
+                &handle,
+                &invoke_xdr,
+            )
+            .unwrap();
+            let plan_entries = vec![WindowEntry::new(
+                StateKey::new(&setup.fx.name, 1, "native", 60),
+                NOW,
+                60,
+                WindowLimit::Amount {
+                    asset: "native".into(),
+                    window: "1m".into(),
+                    max_stroops: 1_000,
+                },
+            )];
+            let plan = crate::SignedIntentPlan::new(
+                Caip2::Mainnet.network_passphrase(),
+                &source,
+                &source,
+                fixtures::SEQUENCE,
+                crate::intent_xdr_hash(&host).unwrap(),
+                Vec::new(),
+                None,
+            )
+            .unwrap()
+            .with_legs(&plan_entries);
+            let recorder = setup.recorder(Some(attempt));
+            recorder
+                .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization))
+                .await
+                .unwrap();
+            interrupt_not_sent_before_receipt_removal(&setup.fx, &recorder, &intent).await;
+            assert_eq!(
+                setup.fx.operation_record(attempt)["attempts"][0]["outcome"],
+                "not_sent"
+            );
+
+            let sizing =
+                CheckedSizing::for_test(SizingBasis::MeasuredValue, plan_entries.clone()).unwrap();
+            let proof = crate::signed_intent::admit_checked(
+                &setup.fx.profile,
+                &setup.fx.window,
+                &sizing,
+                &plan,
+            )
+            .unwrap();
+            let exposure = proof.expose();
+            setup
+                .fx
+                .window
+                .bind_signed_intent(
+                    &setup.fx.profile,
+                    exposure.intent_id().unwrap(),
+                    &facts,
+                    &plan_entries,
+                )
+                .unwrap();
+
+            setup.repair(&intent.envelope_hash);
+
+            let after = setup
+                .fx
+                .receipts
+                .get(&intent.envelope_hash)
+                .unwrap()
+                .unwrap();
+            assert!(after.submitted);
+            assert!(after.approval_consumed);
+            setup.assert_approval_consumed_unknown(&intent.tx_hash);
+            setup
+                .fx
+                .receipts
+                .abandon_unsent(&intent.envelope_hash)
+                .unwrap();
+            assert!(
+                setup
+                    .fx
+                    .receipts
+                    .get(&intent.envelope_hash)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn submitted_repair_leaves_not_sent_sibling_unacknowledged_and_abandonable() {
+            let setup = SubmittedRepairFixture::new("sibling-not-sent", b"sibling-holder-envelope");
+            let primary = submission();
+            let sibling = rebuilt_submission();
+            setup.setup_sibling(&primary, &sibling, true).await;
+
+            setup.repair(&primary.intent.envelope_hash);
+
+            assert!(
+                setup
+                    .fx
+                    .receipts
+                    .get(&primary.intent.envelope_hash)
+                    .unwrap()
+                    .unwrap()
+                    .approval_consumed
+            );
+            let sibling_after = setup
+                .fx
+                .receipts
+                .get(&sibling.intent.envelope_hash)
+                .unwrap()
+                .unwrap();
+            assert!(!sibling_after.approval_consumed);
+            setup.assert_approval_consumed_unknown(&primary.intent.tx_hash);
+            setup
+                .fx
+                .receipts
+                .abandon_unsent(&sibling.intent.envelope_hash)
+                .unwrap();
+            assert!(
+                setup
+                    .fx
+                    .receipts
+                    .get(&sibling.intent.envelope_hash)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn submitted_repair_acknowledges_sent_sibling_and_retains_it() {
+            let setup = SubmittedRepairFixture::new("sibling-sent", b"sibling-holder-envelope");
+            let primary = submission();
+            let sibling = rebuilt_submission();
+            setup.setup_sibling(&primary, &sibling, false).await;
+
+            setup.repair(&primary.intent.envelope_hash);
+
+            assert!(
+                setup
+                    .fx
+                    .receipts
+                    .get(&primary.intent.envelope_hash)
+                    .unwrap()
+                    .unwrap()
+                    .approval_consumed
+            );
+            let sibling_after = setup
+                .fx
+                .receipts
+                .get(&sibling.intent.envelope_hash)
+                .unwrap()
+                .unwrap();
+            assert!(sibling_after.approval_consumed);
+            setup.assert_approval_consumed_unknown(&primary.intent.tx_hash);
+            setup
+                .fx
+                .receipts
+                .abandon_unsent(&sibling.intent.envelope_hash)
+                .unwrap();
+            assert!(
+                setup
+                    .fx
+                    .receipts
+                    .get(&sibling.intent.envelope_hash)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn submitted_repair_retains_when_window_file_is_absent() {
+            let setup = SubmittedRepairFixture::new(
+                "submitted-no-window-file",
+                b"submitted-unknown-envelope",
+            );
+            let sub = submission();
+            setup
+                .fx
+                .receipts
+                .begin_submission_with_approval(
+                    &sub.intent.envelope_hash,
+                    &sub.intent.tx_hash,
+                    &sub.intent.source,
+                    sub.intent.sequence,
+                    sub.intent.max_time,
+                    sub.intent.submission_ledger,
+                    Some(&setup.nonce),
+                )
+                .unwrap();
+            setup
+                .fx
+                .receipts
+                .mark_submitted(&sub.intent.envelope_hash)
+                .unwrap();
+            assert!(!setup.fx.window.path().exists());
+
+            setup.repair(&sub.intent.envelope_hash);
+
+            assert!(
+                setup
+                    .fx
+                    .receipts
+                    .get(&sub.intent.envelope_hash)
+                    .unwrap()
+                    .unwrap()
+                    .approval_consumed
+            );
+            setup.assert_approval_consumed_unknown(&sub.intent.tx_hash);
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn submitted_repair_retains_when_window_has_no_matching_operation() {
+            let setup = SubmittedRepairFixture::new(
+                "submitted-no-op-window",
+                b"submitted-unknown-envelope",
+            );
+            let sub = submission();
+            let (_, authorization) = grant(&setup.fx, &sub, &[], "approval-no-op");
+            setup
+                .recorder(None)
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .await
+                .unwrap();
+
+            setup.repair(&sub.intent.envelope_hash);
+
+            assert!(
+                setup
+                    .fx
+                    .receipts
+                    .get(&sub.intent.envelope_hash)
+                    .unwrap()
+                    .unwrap()
+                    .approval_consumed
+            );
+            setup.assert_approval_consumed_unknown(&sub.intent.tx_hash);
         }
     }
 }

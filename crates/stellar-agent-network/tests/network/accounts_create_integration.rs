@@ -34,6 +34,7 @@ use serde_json::json;
 use stellar_agent_core::StellarAmount;
 use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_network::builder::ClassicOpBuilder;
+use stellar_agent_network::friendbot::fund_with_friendbot_allowing_loopback;
 use stellar_agent_network::signing::envelope_signing::attach_signature;
 use stellar_agent_network::signing::software::SoftwareSigningKey;
 use stellar_agent_network::{StellarRpcClient, fund_with_friendbot, submit_transaction_and_wait};
@@ -147,14 +148,14 @@ async fn friendbot_mode_happy_path() {
         .await;
     mount_account_present(&mock_server, NEW_ACCOUNT).await;
 
-    let result = fund_with_friendbot(
+    let result = fund_with_friendbot_allowing_loopback(
         &mock_server.uri(),
         NEW_ACCOUNT,
         TESTNET_PASSPHRASE,
         &mock_server.uri(),
     )
     .await
-    .expect("fund_with_friendbot must succeed for a mocked 200 response");
+    .expect("fund_with_friendbot_allowing_loopback must succeed for a mocked 200 response");
 
     assert_eq!(
         result.tx_hash, expected_hash,

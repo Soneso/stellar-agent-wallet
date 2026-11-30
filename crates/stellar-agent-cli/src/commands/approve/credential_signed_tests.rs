@@ -1284,3 +1284,30 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         registrar: SoftwareRegistrar::new([0x21; 32], vec![0x5a; 20]),
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn signed_origin_from_accepts_protections_table_alias() {
+    let setup = SignedSetup::new(SIGNED_NONDEFAULT);
+    let legacy_body = setup.body();
+    let legacy_path = setup.write_body(&legacy_body);
+    let legacy = signed_origin_from(
+        &legacy_path,
+        "main",
+        &setup.fixture.profile().network_passphrase,
+    )
+    .unwrap();
+
+    let mut alias_doc = legacy_body.parse::<toml_edit::DocumentMut>().unwrap();
+    let table = alias_doc.remove("mainnet").unwrap();
+    alias_doc.insert("protections", table);
+    let alias_path = setup.write_body(&alias_doc.to_string());
+    let alias = signed_origin_from(
+        &alias_path,
+        "main",
+        &setup.fixture.profile().network_passphrase,
+    )
+    .unwrap();
+
+    assert_eq!(alias, legacy);
+}

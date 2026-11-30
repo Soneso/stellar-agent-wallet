@@ -502,7 +502,8 @@ fn payment_recovery_terminal_writers_and_backward_clock_refuse() {
                         ConsumedOutcome::Unknown,
                     )
                     .unwrap();
-                store.gc_expired_and_consumed(START + 1).unwrap();
+                store.allow_collection_with(|_| true);
+                assert_eq!(store.gc_expired_and_consumed(START + 1).unwrap(), 1);
             }
             "collected" => {
                 store.remove(&first.approval_nonce).unwrap();
@@ -875,6 +876,40 @@ fn payment_recovery_off_mainnet_retry_after_retention_gets_fresh_consent() {
     assert_eq!(store.len(), 1);
     assert_eq!(store.payment_recovery.len(), 1);
     assert_eq!(store.payment_recovery[0].nonce, fresh.approval_nonce);
+}
+
+#[test]
+#[serial_test::serial]
+fn recovery_capacity_prunes_expired_payloads_without_evidence() {
+    let fixture = MainnetConsentFixture::new("recovery");
+    let policy = fixture.current_policy();
+    let path = fixture.store_path();
+    let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+    let first = queue_with(
+        &mut store,
+        &policy,
+        Caip2::Testnet,
+        None,
+        (START, END, START),
+    )
+    .unwrap();
+    while store.entries.len() < super::super::MAX_PENDING_APPROVALS {
+        let mut entry = first.clone();
+        entry.approval_nonce = format!("capacity{:014}", store.entries.len());
+        store.entries.push(entry);
+    }
+    store.persist().unwrap();
+    queue_with(
+        &mut store,
+        &policy,
+        Caip2::Testnet,
+        None,
+        (END, END + 1000, END),
+    )
+    .unwrap();
+    assert_eq!(store.retained_count(), 1);
+    drop(store);
+    assert_eq!(PendingApprovalStore::open(path).unwrap().len(), 1);
 }
 
 /// A rejected off-mainnet binding whose tombstone outlives its retention meets

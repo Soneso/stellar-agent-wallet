@@ -51,6 +51,15 @@ const DEST_G: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const AMOUNT: i64 = 10_000_000;
 const KEY: [u8; 32] = [0x42; 32];
 
+/// The requirements of the standard testnet profile every grant here binds.
+fn testnet_requirements() -> stellar_agent_core::profile::ProtectionRequirements {
+    stellar_agent_core::profile::ProtectionRequirements::derive(
+        stellar_agent_core::profile::caip2::Caip2::Testnet,
+        None,
+    )
+    .unwrap()
+}
+
 /// Answers each tool with its configured decision, `Allow` otherwise, and
 /// records every evaluated tool name and its arguments.
 #[derive(Clone, Default)]
@@ -372,6 +381,7 @@ fn lock_child(role: &str) {
                 profile_name: &name,
                 attestation_key: &KEY,
                 attestation_binding: &binding,
+                requirements: testnet_requirements(),
                 authoritative_destination: DEST_G,
                 authoritative_asset: "XLM",
                 authoritative_amount_stroops: AMOUNT,
@@ -394,6 +404,7 @@ fn lock_child(role: &str) {
                 profile_name: &name,
                 attestation_key: &KEY,
                 attestation_binding: &binding,
+                requirements: testnet_requirements(),
                 authoritative_destination: DEST_G,
                 authoritative_asset: "XLM",
                 authoritative_amount_stroops: AMOUNT,
@@ -663,6 +674,7 @@ impl Harness {
             profile_name: &self.name,
             attestation_key: &KEY,
             attestation_binding: &AttestationBinding::new(&self.name, "stellar:testnet"),
+            requirements: self.profile.protection_requirements(),
             authoritative_destination: destination,
             authoritative_asset: "XLM",
             authoritative_amount_stroops: amount,

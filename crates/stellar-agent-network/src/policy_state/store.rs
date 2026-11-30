@@ -268,7 +268,7 @@ pub(super) const WIRE_VERSION_LEDGER: u32 = 4;
 /// A file written by a newer build carries records this one cannot account
 /// for, so it is refused rather than read with the fields it happens to
 /// recognise.
-pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_CONTRACT_DESTINATION;
+pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_OPERATION_PROVENANCE;
 
 /// Wire version binding the accounting network on every snapshot.
 #[cfg_attr(
@@ -332,6 +332,9 @@ pub(crate) const WIRE_VERSION_NATIVE_COVERAGE: u32 = 18;
 /// Wire version retaining canonical C payment destination provenance.
 pub(crate) const WIRE_VERSION_CONTRACT_DESTINATION: u32 = 19;
 
+/// Wire version carrying explicit operation protection provenance.
+pub(crate) const WIRE_VERSION_OPERATION_PROVENANCE: u32 = 20;
+
 fn has_contract_destination(wire: &WireFile) -> bool {
     wire.entries
         .iter()
@@ -359,10 +362,15 @@ fn has_contract_destination(wire: &WireFile) -> bool {
 /// Selects the format required by stored fields and retains each committed floor.
 ///
 /// Every committed write carries the native coverage marker, so it selects
-/// at least version 18. Canonical C provenance requires version 19.
+/// at least version 18. Canonical C provenance requires version 19. Explicit
+/// operation provenance requires version 20.
 /// The lower branches serve only an unmarked image.
 pub(in crate::policy_state) fn select_wire_version(wire: &WireFile, committed: Option<u32>) -> u32 {
-    if committed.is_some_and(|version| version >= WIRE_VERSION_CONTRACT_DESTINATION)
+    if committed.is_some_and(|version| version >= WIRE_VERSION_OPERATION_PROVENANCE)
+        || operations::has_explicit_provenance(wire)
+    {
+        WIRE_VERSION_OPERATION_PROVENANCE
+    } else if committed.is_some_and(|version| version >= WIRE_VERSION_CONTRACT_DESTINATION)
         || has_contract_destination(wire)
     {
         WIRE_VERSION_CONTRACT_DESTINATION
@@ -467,7 +475,7 @@ pub(super) enum RecordStatus {
     Exposure,
     /// All affected accounting horizons elapsed; the chain outcome stays unknown.
     AccountingExpired,
-    /// An operator records and accepts indefinite execution and uncounted spend.
+    /// An operator accepts execution after unlinked untimed window entries stop counting.
     OperatorCleared,
     /// A checked proof shows the payment debit unused; a fee the transaction
     /// paid stays in its own row.
@@ -516,11 +524,22 @@ impl ChainScope {
         self.chain
     }
 
-    fn validate(self) -> Result<(), WindowStoreError> {
+    pub(super) fn validate(self) -> Result<(), WindowStoreError> {
         if self != Self::for_chain(self.chain) {
             return Err(WindowStoreError::ChainUnverifiable);
         }
         Ok(())
+    }
+
+    /// Derives `profile`'s canonical scope and verifies its network passphrase.
+    pub(super) fn for_profile(profile: &Profile) -> Result<Self, WindowStoreError> {
+        let expected = Self::for_chain(profile.protection_requirements().chain());
+        let passphrase = Self::from_passphrase(&profile.network_passphrase)
+            .map_err(|_| WindowStoreError::ChainUnverifiable)?;
+        if passphrase != expected {
+            return Err(WindowStoreError::ChainMismatch);
+        }
+        Ok(expected)
     }
 
     /// Requires this scope to name the profile's network, from the two values
@@ -686,6 +705,25 @@ pub struct AccountingDecision {
     id: String,
     generation: u64,
     evidence: AccountingEvidence,
+    releases_capacity: bool,
+}
+
+impl AccountingDecision {
+    /// Whether applying this operator clear marks at least one counted
+    /// window entry `OperatorCleared`.
+    ///
+    /// Receipt bookkeeping linked to a bound signed intent never counts, and
+    /// a total-budget row stays charged, so a clear of such rows alone
+    /// releases nothing. Classified bound signed-intent window legs count
+    /// through witnessed ledger expiry plus their admitted window, extended by
+    /// longer queried windows and, for a timelock schedule, by its terminal
+    /// witness; unclassified or unbounded intents count indefinitely, and
+    /// total-budget legs stay charged. `false` for every decision other than
+    /// an operator clear.
+    #[must_use]
+    pub fn releases_capacity(&self) -> bool {
+        self.releases_capacity
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -726,8 +764,9 @@ pub(super) enum ChainTransition {
 pub(super) enum ChainDisposition {
     /// The record becomes confirmed spend with its amount.
     Debit,
-    /// The record stays counted. A native record's amount becomes the
-    /// charged fee at the agreed close time; any other record's becomes zero.
+    /// Non-total exposure records become confirmed. Only the `native` bucket keeps
+    /// the charged fee. Other amounts, including `unlisted:native`, become zero.
+    /// Confirmed rate-limit records keep their call count at the agreed close time.
     FeeOnly {
         /// The fee the chain charged, in stroops.
         fee_charged: i64,
@@ -1229,6 +1268,8 @@ pub(super) struct WireTotalSum {
 /// attempt predecessors at version 17, and [`WIRE_VERSION_NATIVE_COVERAGE`]
 /// the native coverage marker at version 18.
 /// [`WIRE_VERSION_CONTRACT_DESTINATION`] carries C provenance at version 19.
+/// [`WIRE_VERSION_OPERATION_PROVENANCE`] carries explicit operation provenance
+/// at version 20.
 /// Optional fields
 /// preserve the serialized shape of legacy snapshots for integrity checks;
 /// missing network provenance refuses at the authenticated read boundary.
@@ -1350,6 +1391,17 @@ fn establish_native_coverage(wire: &mut WireFile, now_ms: u64) -> Result<(), Win
         since_ms: now_ms,
     });
     Ok(())
+}
+
+/// Exposure evidence derived from bound intents and matching classic attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnvelopeExposure {
+    /// A bound intent or a matching outcome other than `NotSent` establishes exposure.
+    Exposed,
+    /// Every matching attempt is `NotSent`, with no bound intent establishing exposure.
+    NotSent,
+    /// The available records establish neither exposure nor non-send.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1956,6 +2008,10 @@ impl PersistedWindowStore {
         if scope != ChainScope::for_chain(profile.chain_id) {
             return Err(WindowStoreError::ChainMismatch);
         }
+        operations::check_records_profile(&wire, profile)?;
+        if let Some(prepared) = &wire.prepared {
+            operations::check_records_profile(prepared, profile)?;
+        }
         select_generation(wire, counter)
     }
 
@@ -2097,6 +2153,14 @@ impl PersistedWindowStore {
         wire.version = WIRE_VERSION_OPERATIONS;
         wire.retired_total_epoch = None;
         strip_native_coverage_for_test(&mut wire);
+        if let Some(section) = wire.operations.as_mut() {
+            for record in &mut section.records {
+                record.provenance = None;
+            }
+            for tombstone in &mut section.tombstones {
+                tombstone.provenance = None;
+            }
+        }
         self.write_atomic(&key, &wire)?;
         write_generation(&generation, &wire)
     }
@@ -3091,6 +3155,8 @@ impl PersistedWindowStore {
             id: id.to_owned(),
             generation: wire.generation,
             evidence,
+            releases_capacity: matches!(evidence, AccountingEvidence::OperatorOverride { .. })
+                && clear_releases_counted(&wire, id),
         })
     }
 
@@ -3172,13 +3238,36 @@ impl PersistedWindowStore {
         self.commit_generation(&key, &gen_entry, original, wire)
     }
 
+    /// Whether an operator clear of reservation `id` would mark at least one
+    /// counted window entry `OperatorCleared`, as
+    /// [`AccountingDecision::releases_capacity`] reports for the decision.
+    ///
+    /// # Errors
+    /// See [`WindowStoreError`].
+    pub fn operator_clear_releases(
+        &self,
+        profile: &Profile,
+        id: &str,
+    ) -> Result<bool, WindowStoreError> {
+        Ok(self
+            .read_for_inspection(profile)?
+            .is_some_and(|wire| clear_releases_counted(&wire, id)))
+    }
+
     /// Checks an explicit operator acknowledgement against authenticated exposure.
     ///
-    /// Bounded window spending stays charged until its horizon. Untimed exposure, on
-    /// every network and whatever an endpoint reported about it, requires
-    /// `acknowledge_unbounded`: the operator accepts indefinite possible
-    /// execution and uncounted spend. The decision records that acceptance
-    /// with the transition that releases window capacity; total-budget debits stay charged.
+    /// Bounded window spending stays charged until its horizon. Untimed holds
+    /// require `acknowledge_unbounded` on every network, whatever an endpoint
+    /// reports. The operator accepts possible execution after unlinked untimed
+    /// window entries stop counting. The decision records that acceptance with
+    /// its accounting transition, which releases window capacity only when an
+    /// unlinked untimed window entry stops counting. Receipt bookkeeping linked
+    /// to a bound signed intent carries no charge. Classified bound
+    /// signed-intent window legs count through witnessed ledger expiry plus
+    /// their admitted window, extended by longer queried windows and, for a
+    /// timelock schedule, by its terminal witness; unclassified or unbounded
+    /// intents count indefinitely, and total-budget legs stay charged.
+    /// Total-budget debits remain charged under either clear form.
     ///
     /// # Errors
     /// Refuses a missing acknowledgement, an unelapsed execution bound, or
@@ -3299,6 +3388,56 @@ impl PersistedWindowStore {
         Ok(self
             .read_for_inspection(profile)?
             .is_some_and(|wire| file_holds_id(&wire, id)))
+    }
+
+    /// Reads authenticated bound-intent and classic-attempt evidence for an envelope's exposure.
+    pub(crate) fn envelope_exposure(
+        &self,
+        profile: &Profile,
+        envelope_hash: &str,
+    ) -> Result<EnvelopeExposure, WindowStoreError> {
+        let Some(wire) = self.read_for_inspection(profile)? else {
+            return Ok(EnvelopeExposure::Unknown);
+        };
+        if wire.signed_intents.iter().any(|intent| {
+            intent.status == SignedIntentStatus::Bound
+                && intent.bound_envelope_hash.as_deref() == Some(envelope_hash)
+        }) {
+            return Ok(EnvelopeExposure::Exposed);
+        }
+        let mut saw_not_sent = false;
+        let mut saw_ambiguous = false;
+        if let Some(section) = &wire.operations {
+            for record in &section.records {
+                for attempt in &record.attempts {
+                    let matches_envelope = attempt.exposure.as_ref().is_some_and(|exposure| {
+                        matches!(
+                            &exposure.identity,
+                            super::operations::ExposureIdentity::Classic {
+                                envelope_sha256,
+                                receipt,
+                                ..
+                            } if receipt == envelope_hash
+                                || stellar_agent_core::hex::encode(envelope_sha256)
+                                    == envelope_hash
+                        )
+                    });
+                    if !matches_envelope {
+                        continue;
+                    }
+                    match attempt.outcome {
+                        Some(super::operations::OperationState::NotSent) => saw_not_sent = true,
+                        Some(_) => return Ok(EnvelopeExposure::Exposed),
+                        None => saw_ambiguous = true,
+                    }
+                }
+            }
+        }
+        if saw_not_sent && !saw_ambiguous {
+            Ok(EnvelopeExposure::NotSent)
+        } else {
+            Ok(EnvelopeExposure::Unknown)
+        }
     }
 
     /// Returns every reservation the file currently holds pending, oldest
@@ -4533,6 +4672,14 @@ impl PersistedWindowStore {
         wire.version = WIRE_VERSION_OPERATIONS;
         wire.retired_total_epoch = None;
         strip_native_coverage_for_test(&mut wire);
+        if let Some(section) = wire.operations.as_mut() {
+            for record in &mut section.records {
+                record.provenance = None;
+            }
+            for tombstone in &mut section.tombstones {
+                tombstone.provenance = None;
+            }
+        }
         if let Some(amount) = total {
             wire.entries.push(WireBucket {
                 scope_specificity: 1,
@@ -5260,6 +5407,7 @@ fn authenticated_scope(wire: &WireFile) -> Result<ChainScope, WindowStoreError> 
     {
         return Err(WindowStoreError::ChainUnverifiable);
     }
+    operations::check_scope(wire, scope)?;
     if let Some(prepared) = &wire.prepared
         && authenticated_scope(prepared)? != scope
     {
@@ -5290,12 +5438,19 @@ fn authenticated_scope(wire: &WireFile) -> Result<ChainScope, WindowStoreError> 
 /// Total-budget intent legs require version 16, which readers capped at 15 refuse.
 /// Canonical lineage requires version 17 and the native coverage marker 18.
 /// Canonical C destination provenance requires version 19.
+/// Explicit operation protection provenance requires version 20.
 fn check_snapshot(wire: &WireFile) -> Result<(), WindowStoreError> {
     let max_version = WIRE_VERSION_MAX;
     #[cfg(test)]
     let max_version = READER_VERSION_CAP.get().unwrap_or(max_version);
     if wire.version > max_version {
         return Err(WindowStoreError::UnsupportedVersion);
+    }
+    if wire.version < WIRE_VERSION_OPERATION_PROVENANCE && operations::has_explicit_provenance(wire)
+    {
+        return Err(WindowStoreError::Invalid {
+            detail: "operation provenance requires wire version 20".to_owned(),
+        });
     }
     if wire.version < WIRE_VERSION_CONTRACT_DESTINATION && has_contract_destination(wire) {
         return Err(WindowStoreError::Invalid {
@@ -7037,6 +7192,22 @@ fn execution_bound(record: &WireRecord) -> Option<u64> {
         .or_else(|| (record.max_time > 0).then(|| record.max_time.saturating_mul(1000)))
 }
 
+/// Whether an operator clear of reservation `id` marks at least one counted
+/// window entry `OperatorCleared`: an exposed untimed entry outside the total
+/// budget that no bound signed intent carries.
+fn clear_releases_counted(wire: &WireFile, id: &str) -> bool {
+    wire.entries
+        .iter()
+        .filter(|bucket| !is_total_budget_bucket(bucket))
+        .flat_map(|bucket| &bucket.records)
+        .any(|record| {
+            record.id == id
+                && is_exposure(record)
+                && record.signed_intent.is_none()
+                && execution_bound(record).is_none()
+        })
+}
+
 fn exposure_horizon(record: &WireRecord, window_secs: u64) -> Option<u64> {
     let bound = execution_bound(record)?;
     let accounting_at_ms = bound.max(record.observed_at_ms.unwrap_or(0));
@@ -7254,6 +7425,7 @@ pub(super) fn apply_chain_accounting(
             transition,
             decision_id,
         },
+        releases_capacity: false,
     };
     apply_decision_in(wire, &decision).map(|_| ())
 }
@@ -8107,6 +8279,11 @@ mod tests {
         let mut current = fx.wire();
         current.version = WIRE_VERSION_TOTAL_EPOCH;
         strip_native_coverage_for_test(&mut current);
+        if let Some(section) = current.operations.as_mut() {
+            for record in &mut section.records {
+                record.provenance = None;
+            }
+        }
         let (key, _) = fx.store.load_or_mint_key(&fx.profile).unwrap();
         let verify = |body: &[u8]| {
             let mut bytes = compute_tag(&key[..], body).unwrap().to_vec();
@@ -14315,7 +14492,7 @@ mod tests {
                 .unwrap();
             let after = store.read_for_inspection(&profile).unwrap().unwrap();
             assert_eq!(after.generation, before.generation + 1);
-            assert_eq!(after.version, WIRE_VERSION_NATIVE_COVERAGE);
+            assert_eq!(after.version, WIRE_VERSION_OPERATION_PROVENANCE);
             assert_eq!(
                 serde_json::to_vec(&after.operations).unwrap(),
                 serde_json::to_vec(&before.operations).unwrap()
@@ -14325,7 +14502,12 @@ mod tests {
             let mut kept: Vec<_> = section
                 .records
                 .iter()
-                .map(|record| (record.business_id.as_str().to_owned(), record.state))
+                .map(|record| {
+                    (
+                        record.business_id.as_ref().unwrap().as_str().to_owned(),
+                        record.state,
+                    )
+                })
                 .collect();
             kept.sort_by(|a, b| a.0.cmp(&b.0));
             assert_eq!(
@@ -14394,7 +14576,7 @@ mod tests {
                 let mut extra = template.clone();
                 extra.id = operations::OperationId::random();
                 extra.business_id =
-                    operations::BusinessId::parse(&format!("capacity-{n}")).unwrap();
+                    Some(operations::BusinessId::parse(&format!("capacity-{n}")).unwrap());
                 section.records.push(extra);
             }
             operations::Operations::prune(&mut unreleased, now);
@@ -17995,6 +18177,118 @@ mod tests {
         assert!(store.pending_reservations(&profile).unwrap().is_empty());
     }
 
+    /// An operator clear releases capacity only when it marks a counted window
+    /// entry cleared: an unlinked untimed hold does, while a bounded hold and
+    /// an untimed hold of bound signed-intent bookkeeping do not. The linked
+    /// clear leaves the intent's charge in place.
+    #[test]
+    #[serial]
+    fn an_operator_clear_releases_capacity_only_for_counted_untimed_entries() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let profile = test_profile(dir.path(), "intent");
+        let store = PersistedWindowStore::at_path(dir.path().join("releases.window"));
+        let now = now_ms().unwrap();
+        assert!(
+            !store
+                .operator_clear_releases(&profile, &"96".repeat(32))
+                .unwrap()
+        );
+
+        let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(3, 60);
+        let exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
+        let intent_id = exposure.intent_id().unwrap();
+        let facts = crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+            .unwrap();
+        store
+            .bind_signed_intent(&profile, intent_id, &facts, plan.legs())
+            .unwrap();
+        let unlinked = reservation(&"96".repeat(32), "GSOURCE", 1, now);
+        store
+            .record_pending(
+                &profile,
+                &[entry(key("intent", "native", 600), now, 9)],
+                &unlinked,
+            )
+            .unwrap();
+        let mut bounded = reservation(&"97".repeat(32), "GSOURCE", 2, now);
+        bounded.max_time = now / 1_000 - 10;
+        store
+            .record_pending(
+                &profile,
+                &[entry(key("intent", "native", 600), now, 9)],
+                &bounded,
+            )
+            .unwrap();
+        let linked = SubmissionHold {
+            id: facts.envelope_hash.clone(),
+            tx_hash: facts.tx_hash.clone(),
+            source: plan.facts.envelope_source.clone(),
+            sequence: 3,
+            chain_scope: plan.chain_scope(),
+            ..unlinked.clone()
+        };
+        store
+            .record_pending_linked(&profile, plan.legs(), &linked, intent_id)
+            .unwrap();
+        assert!(
+            !store
+                .pre_exposure_cancellation(&profile, &unlinked.id)
+                .unwrap()
+                .releases_capacity(),
+            "only an operator clear reports a release"
+        );
+        let holds = [(&unlinked, true), (&bounded, false), (&linked, false)];
+        for (hold, releases) in holds {
+            assert_eq!(
+                store.operator_clear_releases(&profile, &hold.id).unwrap(),
+                releases,
+                "before any clear: {}",
+                hold.id
+            );
+        }
+
+        for (hold, releases) in holds {
+            assert_eq!(
+                store.operator_clear_releases(&profile, &hold.id).unwrap(),
+                releases,
+                "{}",
+                hold.id
+            );
+            let decision = store
+                .operator_clear_decision(&profile, &hold.id, true, true)
+                .unwrap();
+            assert_eq!(decision.releases_capacity(), releases, "{}", hold.id);
+            store.apply_accounting_decision(&profile, decision).unwrap();
+            let cleared = store
+                .read_for_inspection(&profile)
+                .unwrap()
+                .unwrap()
+                .entries
+                .iter()
+                .flat_map(|bucket| &bucket.records)
+                .any(|record| {
+                    record.id == hold.id && record.status == RecordStatus::OperatorCleared
+                });
+            assert_eq!(cleared, hold.max_time == 0, "{}", hold.id);
+            assert!(
+                !store.operator_clear_releases(&profile, &hold.id).unwrap(),
+                "a cleared entry is no longer exposed: {}",
+                hold.id
+            );
+        }
+        let pending = store.pending_reservations(&profile).unwrap();
+        assert_eq!(pending.len(), 1, "only the bounded hold stays pending");
+        assert_eq!(pending[0].id, bounded.id);
+        let wire = store.read_for_inspection(&profile).unwrap().unwrap();
+        assert_eq!(wire.signed_intents.len(), 1);
+        assert_eq!(wire.signed_intents[0].status, SignedIntentStatus::Bound);
+        assert_eq!(wire.signed_intents[0].expiry_observed_at_ms, None);
+    }
+
     #[test]
     #[cfg(feature = "mainnet-write")]
     fn submission_anchor_requires_the_checked_subject() {
@@ -18638,7 +18932,7 @@ mod tests {
             .unwrap();
         let bytes = fs::read(store.path()).unwrap();
         let loaded = store.read_for_inspection(&profile).unwrap().unwrap();
-        assert_eq!(loaded.version, WIRE_VERSION_NATIVE_COVERAGE);
+        assert_eq!(loaded.version, WIRE_VERSION_OPERATION_PROVENANCE);
         assert_eq!(body_digest(&loaded).unwrap(), committed_digest(&profile));
         assert_reserializes_byte_identically(&store, &profile);
         assert_eq!(fs::read(store.path()).unwrap(), bytes);
@@ -18896,7 +19190,7 @@ mod tests {
     /// A pay operation over a canonical intent with digest `[n; 32]`.
     fn operation_request(business_id: &str, n: u8) -> operations::OpenRequest {
         operations::OpenRequest {
-            business_id: operations::BusinessId::parse(business_id).unwrap(),
+            business_id: Some(operations::BusinessId::parse(business_id).unwrap()),
             tool: operations::OperationTool::CliPay,
             kind: operations::OperationKind::Pay,
             intent: operations::IntentSlot::Canonical {
@@ -19153,13 +19447,18 @@ mod tests {
             .unwrap();
         let after = store.read_for_inspection(&profile).unwrap().unwrap();
         assert_eq!(after.generation, before.generation + 1);
-        assert_eq!(after.version, WIRE_VERSION_NATIVE_COVERAGE);
+        assert_eq!(after.version, WIRE_VERSION_OPERATION_PROVENANCE);
         assert_eq!(after.operations, before.operations);
         let section = after.operations.as_ref().unwrap();
         let mut kept: Vec<_> = section
             .records
             .iter()
-            .map(|record| (record.business_id.as_str().to_owned(), record.state))
+            .map(|record| {
+                (
+                    record.business_id.as_ref().unwrap().as_str().to_owned(),
+                    record.state,
+                )
+            })
             .collect();
         kept.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
@@ -19227,7 +19526,8 @@ mod tests {
         for n in section.records.len()..=operations::TERMINAL_RECORDS_MAX + 1 {
             let mut extra = template.clone();
             extra.id = operations::OperationId::random();
-            extra.business_id = operations::BusinessId::parse(&format!("capacity-{n}")).unwrap();
+            extra.business_id =
+                Some(operations::BusinessId::parse(&format!("capacity-{n}")).unwrap());
             section.records.push(extra);
         }
         operations::Operations::prune(&mut unreleased, now);
@@ -19487,7 +19787,7 @@ mod tests {
         let mut audit = OperationRows::default();
         open_operation(&store, &profile, &mut audit, "order-1", 1);
         let eleven = store.read_for_inspection(&profile).unwrap().unwrap();
-        assert_eq!(eleven.version, WIRE_VERSION_NATIVE_COVERAGE);
+        assert_eq!(eleven.version, WIRE_VERSION_OPERATION_PROVENANCE);
         assert_eq!(
             eleven.authorizations[0].native_reservation,
             held.native_reservation
@@ -19530,7 +19830,7 @@ mod tests {
         let mut audit = OperationRows::default();
         open_operation(&store, &profile, &mut audit, "order-1", 1);
         let after = store.read_for_inspection(&profile).unwrap().unwrap();
-        assert_eq!(after.version, WIRE_VERSION_NATIVE_COVERAGE);
+        assert_eq!(after.version, WIRE_VERSION_OPERATION_PROVENANCE);
         assert_eq!(after.generation, before.generation + 1);
         assert_eq!(after.chain_scope, before.chain_scope);
         for (stored, kept) in [
@@ -21117,6 +21417,10 @@ mod tests {
                         unbounded,
                     )
                     .unwrap();
+                assert!(
+                    !decision.releases_capacity(),
+                    "a total-budget row stays charged, so its clear releases no capacity"
+                );
                 f.store
                     .apply_accounting_decision(&f.profile, decision)
                     .unwrap();
@@ -22720,7 +23024,7 @@ mod tests {
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             assert_eq!(WIRE_VERSION_TOTAL_EPOCH, 12);
             assert_eq!(WIRE_VERSION_TOTAL_SUMS, WIRE_VERSION_DESTINATION + 1);
-            assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_CONTRACT_DESTINATION);
+            assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_OPERATION_PROVENANCE);
             let f = fx("total-sums-version");
             let mut marked = version_twelve();
             f.push_final(&mut marked, 1, "total:native", 1, D1);

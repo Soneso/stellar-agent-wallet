@@ -8,8 +8,9 @@ use serde::Serialize;
 use stellar_agent_core::error::{ValidationError, WalletError};
 
 use super::{
-    BusinessId, ExposureIdentity, OperationId, OperationResult, OperationState, OperationStatus,
-    WireAttempt, WireOperation, now_ms, records, tombstones,
+    BusinessId, ExposureIdentity, OperationId, OperationProvenance, OperationResult,
+    OperationState, OperationStatus, WireAttempt, WireOperation, now_ms, provenance, records,
+    tombstones,
 };
 use crate::policy_state::WindowStoreError;
 use crate::policy_state::approvals::ApprovalState;
@@ -47,7 +48,7 @@ impl StatusSelectors {
     }
 }
 
-/// The operation a mainnet status call names and the hash its status targets.
+/// The operation a status call names and the hash its status targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusTarget {
     /// The named operation; `None` for a hash that no retained operation exposed.
@@ -55,6 +56,9 @@ pub struct StatusTarget {
     /// The classic transaction hash that recovery and the chain read target;
     /// `None` when the operation retains no exposed classic attempt.
     pub tx_hash: Option<String>,
+    /// Normalized stored provenance of the selected operation; `None` only when
+    /// no retained operation was selected.
+    pub provenance: Option<OperationProvenance>,
 }
 
 /// One attempt's stored state and exposed identity. Identity fields are
@@ -109,8 +113,12 @@ pub struct ApprovalLink {
 /// The stored status of one operation, from one authenticated image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OperationProjection {
-    /// The business id.
-    pub business_id: BusinessId,
+    /// The business id, or `None` for an ephemeral operation.
+    pub business_id: Option<BusinessId>,
+    /// Normalized stored provenance under which the operation opened. It is
+    /// for in-process callers and is not part of the serialized status.
+    #[serde(skip)]
+    pub provenance: OperationProvenance,
     /// The operation's state.
     pub state: OperationState,
     /// Whether the record was compacted to a tombstone.
@@ -202,6 +210,7 @@ fn approval(wire: &WireFile, record: &WireOperation, now: u64) -> Option<Approva
 fn project(wire: &WireFile, record: &WireOperation, now: u64) -> OperationProjection {
     OperationProjection {
         business_id: record.business_id.clone(),
+        provenance: provenance::normalized(record.provenance),
         state: record.state,
         compacted: false,
         attempts: record.attempts.iter().map(attempt).collect(),
@@ -245,11 +254,15 @@ impl OperationStatus<'_> {
         let tombstones = wire.as_ref().map_or(&[][..], tombstones);
         let (operation_id, exposed) = match &selectors.business_id {
             Some(business_id) => {
-                if let Some(record) = records.iter().find(|r| &r.business_id == business_id) {
+                if let Some(record) = records
+                    .iter()
+                    .find(|r| r.business_id.as_ref() == Some(business_id))
+                {
                     let hashes: Vec<_> = record.attempts.iter().filter_map(classic_hash).collect();
                     (record.id, hashes)
-                } else if let Some(tombstone) =
-                    tombstones.iter().find(|t| &t.business_id == business_id)
+                } else if let Some(tombstone) = tombstones
+                    .iter()
+                    .find(|t| t.business_id.as_ref() == Some(business_id))
                 {
                     let hash = tombstone.result.as_ref().and_then(|result| result.tx_hash);
                     (tombstone.id, hash.into_iter().collect())
@@ -277,6 +290,7 @@ impl OperationStatus<'_> {
                 return Ok(Ok(StatusTarget {
                     operation_id,
                     tx_hash: selectors.tx_hash.clone(),
+                    provenance: operation_id.and_then(|id| provenance::for_id(wire.as_ref(), id)),
                 }));
             }
         };
@@ -296,6 +310,7 @@ impl OperationStatus<'_> {
         Ok(Ok(StatusTarget {
             operation_id: Some(operation_id),
             tx_hash,
+            provenance: provenance::for_id(wire.as_ref(), operation_id),
         }))
     }
 
@@ -321,6 +336,7 @@ impl OperationStatus<'_> {
             .find(|tombstone| &tombstone.id == id)
             .map(|tombstone| OperationProjection {
                 business_id: tombstone.business_id.clone(),
+                provenance: provenance::normalized(tombstone.provenance),
                 state: tombstone.state,
                 compacted: true,
                 attempts: Vec::new(),

@@ -196,7 +196,9 @@ where
     Fut: Future<Output = TestnetHelperResult<DeploySmartAccountOutcome>>,
 {
     eprintln!("{log_prefix} Step 1: generating fresh ed25519 signer");
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let mut signer_key_seed = Zeroizing::new([0u8; 32]);
+    rand_core::RngCore::fill_bytes(&mut OsRng, &mut *signer_key_seed);
+    let signing_key = SigningKey::from_bytes(&signer_key_seed);
     let verifying_key = signing_key.verifying_key();
     let signer_g_strkey = format!(
         "{}",
@@ -216,7 +218,9 @@ where
     );
 
     eprintln!("{log_prefix} Step 2: deploying fresh smart-account");
-    let deployer_sk = SigningKey::generate(&mut OsRng);
+    let mut deployer_key_seed = Zeroizing::new([0u8; 32]);
+    rand_core::RngCore::fill_bytes(&mut OsRng, &mut *deployer_key_seed);
+    let deployer_sk = SigningKey::from_bytes(&deployer_key_seed);
     let deployer_vk = deployer_sk.verifying_key();
     let deployer_g_strkey = format!(
         "{}",
@@ -304,7 +308,9 @@ where
 {
     eprintln!("{log_prefix} funding smart-account with SAC balance");
 
-    let funder_sk = SigningKey::generate(&mut OsRng);
+    let mut funder_key_seed = Zeroizing::new([0u8; 32]);
+    rand_core::RngCore::fill_bytes(&mut OsRng, &mut *funder_key_seed);
+    let funder_sk = SigningKey::from_bytes(&funder_key_seed);
     let funder_vk = funder_sk.verifying_key();
     let funder_g = format!(
         "{}",
@@ -2186,5 +2192,210 @@ mod tests {
              HTTP status 400 Bad Request; body \"the address is not a valid key\""
         );
         assert_eq!(friendbot.requests(), [0], "one request");
+    }
+
+    // ── Fresh key generation of the deploy and funding helpers ───────────────
+
+    /// A loopback stub for Friendbot and Soroban RPC. A `GET` (Friendbot) gets
+    /// `200 OK`. A `POST` (JSON-RPC `getLedgerEntries`) gets one account
+    /// entry under the request's own `id`, so every account is visible.
+    struct FundingStub {
+        friendbot_url: String,
+        rpc_url: String,
+        server: JoinHandle<()>,
+    }
+
+    impl Drop for FundingStub {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn funding_stub() -> FundingStub {
+        use stellar_baselib::xdr::{
+            AccountEntry, AccountEntryExt, LedgerEntryData, String32, Thresholds,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("address");
+        let entry_xdr = LedgerEntryData::Account(AccountEntry {
+            account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([0; 32]))),
+            balance: 100_000_000_000,
+            seq_num: SequenceNumber(1),
+            num_sub_entries: 0,
+            inflation_dest: None,
+            flags: 0,
+            home_domain: String32::default(),
+            thresholds: Thresholds([1, 0, 0, 0]),
+            signers: VecM::default(),
+            ext: AccountEntryExt::V0,
+        })
+        .to_xdr_base64(Limits::none())
+        .expect("account entry XDR");
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.expect("accept request");
+                tokio::spawn(answer_funding_connection(socket, entry_xdr.clone()));
+            }
+        });
+        FundingStub {
+            friendbot_url: format!("http://{address}/friendbot"),
+            rpc_url: format!("http://{address}/rpc"),
+            server,
+        }
+    }
+
+    async fn answer_funding_connection(mut socket: TcpStream, entry_xdr: String) {
+        let mut pending = Vec::new();
+        loop {
+            let end = loop {
+                if let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break end + 4;
+                }
+                let mut chunk = [0; 4096];
+                let count = socket.read(&mut chunk).await.unwrap_or(0);
+                if count == 0 {
+                    return;
+                }
+                pending.extend_from_slice(&chunk[..count]);
+            };
+            let head = String::from_utf8_lossy(&pending[..end]).to_ascii_lowercase();
+            let body_len = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |value| {
+                    value.trim().parse::<usize>().expect("content length")
+                });
+            while pending.len() < end + body_len {
+                let mut chunk = [0; 4096];
+                let count = socket.read(&mut chunk).await.unwrap_or(0);
+                if count == 0 {
+                    return;
+                }
+                pending.extend_from_slice(&chunk[..count]);
+            }
+            let request: Vec<u8> = pending.drain(..end + body_len).collect();
+            let response = if head.starts_with("get ") {
+                OK.to_vec()
+            } else {
+                let body = String::from_utf8_lossy(&request[end..]);
+                let id_start = body.find("\"id\":").expect("JSON-RPC id") + 5;
+                let id_len = body[id_start..]
+                    .find([',', '}'])
+                    .expect("end of JSON-RPC id");
+                let id = &body[id_start..id_start + id_len];
+                let json = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"entries\":[{{\"key\":\"\",\
+                     \"xdr\":\"{entry_xdr}\",\"lastModifiedLedgerSeq\":1}}],\"latestLedger\":1}}}}"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                    json.len()
+                )
+                .into_bytes()
+            };
+            socket.write_all(&response).await.expect("write response");
+        }
+    }
+
+    fn stop_here<T>() -> TestnetHelperResult<T> {
+        Err(Box::new(TestnetHelperError::new("the test stops here")))
+    }
+
+    /// None of the four signer and deployer seeds of two deploys is the
+    /// all-zero seed, and no two are equal. This detects an omitted RNG fill.
+    /// Each seed stays in its `Zeroizing` wrapper and is compared by borrow.
+    #[tokio::test]
+    async fn deploy_funded_smart_account_draws_fresh_signer_and_deployer_seeds() {
+        let stub = funding_stub().await;
+        let seeds: Arc<Mutex<Vec<Zeroizing<[u8; 32]>>>> = Arc::default();
+        for _ in 0..2 {
+            let captured = Arc::clone(&seeds);
+            let outcome = deploy_funded_smart_account(
+                "[seed test]",
+                "UNUSED_KEYPAIR_VAR",
+                &stub.rpc_url,
+                "Test SDF Network ; September 2015",
+                &stub.friendbot_url,
+                move |seed: Zeroizing<[u8; 32]>| captured.lock().expect("seeds").push(seed),
+                |_request: DeploySmartAccountRequest<()>| async { stop_here() },
+            )
+            .await;
+            assert!(outcome.is_err(), "the deploy closure stops the helper");
+        }
+        let seeds = seeds.lock().expect("seeds");
+        assert_eq!(seeds.len(), 4, "a signer and a deployer seed per deploy");
+        let names = [
+            "first signer",
+            "first deployer",
+            "second signer",
+            "second deployer",
+        ];
+        for (seed, name) in seeds.iter().zip(names) {
+            assert!(
+                seed.as_slice() != [0u8; 32].as_slice(),
+                "{name} seed must not be the zero seed"
+            );
+        }
+        for (i, seed) in seeds.iter().enumerate() {
+            for (j, other) in seeds.iter().enumerate().skip(i + 1) {
+                assert!(
+                    seed.as_slice() != other.as_slice(),
+                    "{} and {} seeds must differ",
+                    names[i],
+                    names[j]
+                );
+            }
+        }
+    }
+
+    /// The funder account of two funding runs is fresh: neither is the
+    /// account of the all-zero seed and the two differ.
+    #[tokio::test]
+    async fn fund_sac_balance_draws_a_fresh_funder_seed() {
+        let stub = funding_stub().await;
+        let zero_seed_g = format!(
+            "{}",
+            stellar_strkey::ed25519::PublicKey(
+                SigningKey::from_bytes(&[0u8; 32])
+                    .verifying_key()
+                    .to_bytes()
+            )
+        );
+        let mut funders = Vec::new();
+        for _ in 0..2 {
+            let mut funder = None;
+            let outcome = fund_sac_balance(
+                "[seed test]",
+                &stub.rpc_url,
+                "Test SDF Network ; September 2015",
+                &stub.friendbot_url,
+                "UNUSED_SAC",
+                "UNUSED_TO",
+                1,
+                |_sac: &str, funder_g: &str, _to: &str, _amount: i128| {
+                    funder = Some(funder_g.to_owned());
+                    Err::<InvokeContractArgs, _>(TestnetHelperError::new("the test stops here"))
+                },
+                |_account: &str| async { stop_here::<i64>() },
+                |_xdr: String, _seed: Zeroizing<[u8; 32]>, _passphrase: &str| async {
+                    stop_here::<String>()
+                },
+                |_signed: String| async { stop_here::<()>() },
+            )
+            .await;
+            assert!(outcome.is_err(), "the invoke builder stops the helper");
+            funders.push(funder.expect("the invoke builder saw the funder"));
+        }
+        assert_ne!(
+            funders[0], zero_seed_g,
+            "first funder must not use the zero seed"
+        );
+        assert_ne!(
+            funders[1], zero_seed_g,
+            "second funder must not use the zero seed"
+        );
+        assert_ne!(funders[0], funders[1], "the two funders must differ");
     }
 }

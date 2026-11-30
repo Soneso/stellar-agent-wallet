@@ -165,9 +165,11 @@ pub enum ToolsetRuntimeError {
         capability: String,
     },
 
-    /// The binding and the call must name the same profile before any store opens.
+    /// The binding and the call must name the same profile, and the binding's
+    /// chain must be the chain of the call's protection requirements, before
+    /// any lock, store, or clock is read.
     #[error(
-        "toolset.binding_mismatch: the attestation binding and the toolset call name different profiles; the call was refused"
+        "toolset.binding_mismatch: the attestation binding and the toolset call name different profiles or chains; the call was refused"
     )]
     BindingMismatch,
 
@@ -350,6 +352,12 @@ mod tests {
         assert!(
             !e.to_string().contains("-1"),
             "rejected amount must not appear in error message"
+        );
+
+        assert_eq!(
+            ToolsetRuntimeError::BindingMismatch.to_string(),
+            "toolset.binding_mismatch: the attestation binding and the toolset call name \
+             different profiles or chains; the call was refused"
         );
 
         for (e, code) in [

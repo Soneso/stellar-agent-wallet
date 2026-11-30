@@ -606,6 +606,22 @@ impl LedgerFixture {
         self.mint_for(binding, holds, endpoint, facts, None)
     }
 
+    #[cfg(test)]
+    pub(crate) fn mint_linked(
+        &self,
+        binding: DomainBinding,
+        holds: &[WindowEntry],
+        operation: OperationLink,
+    ) -> MainnetTxSignAuthorization {
+        self.mint_for(
+            binding,
+            holds,
+            None,
+            tip_facts(&self.writer),
+            Some(operation),
+        )
+    }
+
     /// An operation record binding the fixture's unsigned envelope under
     /// `business_id`, as a mainnet verb sets it up before its signature. A
     /// transaction authorization over `binding` holding `holds` links to the
@@ -644,7 +660,7 @@ impl LedgerFixture {
             let opened =
                 OperationRecorder::new(&self.window, &self.profile, &mut *guard, "request")
                     .open(&OpenRequest {
-                        business_id: BusinessId::parse(business_id).unwrap(),
+                        business_id: Some(BusinessId::parse(business_id).unwrap()),
                         tool: OperationTool::CliPay,
                         kind: OperationKind::Pay,
                         intent: IntentSlot::Envelope {
@@ -1281,7 +1297,7 @@ impl ResolverFixture {
         let rule_ttl_ms = witness.expires_at_ms() - witness.created_at_ms();
         let opened = OperationRecorder::new(&self.window, &self.profile, &mut FixtureRows, "open")
             .open(&OpenRequest {
-                business_id: BusinessId::parse(witness.nonce()).unwrap(),
+                business_id: Some(BusinessId::parse(witness.nonce()).unwrap()),
                 tool: OperationTool::CliPay,
                 kind: OperationKind::Pay,
                 // A placeholder canonical intent matches no envelope, and an

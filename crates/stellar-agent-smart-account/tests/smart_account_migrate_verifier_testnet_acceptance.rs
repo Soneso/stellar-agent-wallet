@@ -182,7 +182,11 @@ fn view_threshold(view: &SignerSetView) -> Option<u32> {
 /// A shared well-known deployer is NOT used here because Friendbot
 /// returns HTTP 400 for already-funded accounts.
 fn fresh_deployer() -> (String, DeployerKeypair) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = format!(
         "{}",
@@ -202,7 +206,11 @@ fn fresh_deployer() -> (String, DeployerKeypair) {
 
 /// Generates a fresh ed25519 keypair and returns `(g_strkey, boxed_signer)`.
 fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = format!(
         "{}",
@@ -862,7 +870,11 @@ async fn d1_migrate_verifier_dry_run_constructs_plan_without_submitting() {
 
     // Generate ephemeral signer + deployer keypairs.  Both are funded via
     // Friendbot (fresh addresses guaranteed by OsRng, so Friendbot returns 200).
-    let signer_signing_key = SigningKey::generate(&mut OsRng);
+    let signer_signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let signer_pk_bytes: [u8; 32] = signer_signing_key.verifying_key().to_bytes();
     let signer_g = format!("{}", stellar_strkey::ed25519::PublicKey(signer_pk_bytes));
     fund_via_friendbot(&signer_g).await;
@@ -1487,7 +1499,11 @@ async fn d3_migrate_verifier_on_chain_submit() {
 
     // ── 3. Deploy verifier-B from the v0.7.1 WebAuthn Wasm ──────────────────
 
-    let vb_signing_key = SigningKey::generate(&mut OsRng);
+    let vb_signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let vb_seed = Zeroizing::new(vb_signing_key.to_bytes());
     let vb_deployer_g = format!(
         "{}",

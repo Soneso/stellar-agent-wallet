@@ -35,11 +35,24 @@ if find "$SOURCE" -type l -o -name '.DS_Store' -o -name 'Thumbs.db' -o -name '__
 fi
 
 python3 - "$SOURCE" <<'PY'
+import os
 import pathlib
 import re
 import sys
 
 root = pathlib.Path(sys.argv[1]).resolve()
+cr_files = sorted(
+    [path.relative_to(root).as_posix() for path in root.rglob("*")
+     if path.is_file() and b"\r" in path.read_bytes()],
+    key=os.fsencode,
+)
+if cr_files:
+    for path in cr_files:
+        print(f"skill source contains a CR byte: {path}", file=sys.stderr)
+    print("The repository stores LF; check out the skill folder with LF line endings before rebuilding.",
+          file=sys.stderr)
+    raise SystemExit(1)
+
 missing = []
 for document in root.rglob("*.md"):
     text = document.read_text(encoding="utf-8")

@@ -146,7 +146,11 @@ const HOST_SIDE_SECONDARY_RPC_URL: &str = "https://host-side-secondary-never-dia
 /// Returns `(g_strkey, signer_box)`: the Stellar public-key strkey (`G...`)
 /// and the in-process signer implementation.
 fn fresh_signer() -> (String, Box<dyn stellar_agent_network::Signer + Send + Sync>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let g_strkey = format!(
         "{}",
         stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
@@ -226,7 +230,11 @@ async fn multicall_router() -> String {
         );
         return address;
     }
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let deployer_g = format!(
         "{}",
         stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
