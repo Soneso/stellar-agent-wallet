@@ -1548,7 +1548,11 @@ mod tests {
     async fn seed_ceremony_derives_matching_pubkey() {
         use ed25519_dalek::SigningKey;
 
-        let signing_key = SigningKey::generate(&mut rand_core::OsRng);
+        let signing_key = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+            bytes
+        });
         let seed_bytes = signing_key.to_bytes();
         let s_strkey = stellar_strkey::ed25519::PrivateKey::from_payload(&seed_bytes)
             .unwrap()
