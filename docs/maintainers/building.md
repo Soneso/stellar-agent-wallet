@@ -1423,11 +1423,11 @@ global or system configuration and a placeholder identity, and sets
 `CARGO_HOME` to an empty scratch directory, so the host's settings never reach
 its cases.
 
-The self-test also runs 26 mutation controls in one scratch repository per
-control. Each control runs the unmodified script with one fixture, then a
-mutated copy with the same fixture and arguments. The mutant changes one
-search string in the checker, and that change must alter the declared exit
-code or remove the declared diagnostic. Run all controls with
+The self-test also runs 26 mutation controls. Each control gives the original
+checker and a one-string mutant the same fixture in separate scratch
+repositories. The replacement must match exactly once. Each control declares
+the exit code and literal output expected on each side, so a mutant passes
+only when it breaks the declared behavior. Run all controls with
 `bash .github/scripts/test-rebuild-vendored-wasm.sh --mutations`, or one with
 `--mutations <control>`. An unknown name prints the list and exits 2. The full
 mode runs each control in its own process and, on failure, names every failed

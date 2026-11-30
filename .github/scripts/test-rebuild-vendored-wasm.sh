@@ -1279,15 +1279,16 @@ setup_rn_control() {
 }
 
 rn_control() {
-  local name=$1 event=$2 mutant=$3 expected=$4
+  local name=$1 event=$2 mutant=$3 expected_original=$4 expected_mutant=$5
   OUT="$TMP/rn-control.out"
   STUBS="$NO_STUBS" CASE="$TMP" run_script -- \
     --rebuild-needed --repo-root "$RN" --event "$event" --base "$RN_BASE" --head "$RN_HEAD"
   expect_rc 0 "control $name original"
-  [ "$(cat "$OUT")" = "$expected" ] || fail "control $name original: printed '$(cat "$OUT")', expected '$expected'"
+  [ "$(cat "$OUT")" = "$expected_original" ] || fail "control $name original: printed '$(cat "$OUT")', expected '$expected_original'"
   STUBS="$NO_STUBS" CASE="$TMP" run_script "SCRIPT=$mutant" -- \
     --rebuild-needed --repo-root "$RN" --event "$event" --base "$RN_BASE" --head "$RN_HEAD"
   expect_rc 0 "control $name mutant"
+  [ "$(cat "$OUT")" = "$expected_mutant" ] || fail "control $name mutant: printed '$(cat "$OUT")', expected '$expected_mutant'"
 }
 
 corpus_control() {
@@ -1295,7 +1296,7 @@ corpus_control() {
   new_case "mut-$name"
   rm -rf "$REPO/$CRATE/src" "$REPO/crates/stellar-agent-core"
   cp -R "$BASE/$CRATE/src" "$REPO/$CRATE/src"
-  spelling=$spelling diagnostic=$diagnostic file="$REPO/$CRATE/src/bindings.rs"
+  file="$REPO/$CRATE/src/bindings.rs"
   build_corpus_spelling
   stage
   run_check_tree
@@ -1317,7 +1318,8 @@ refused_control() {
   expect_rc 2 "control $name original"
   expect_out "refused: the variable $variable is set" "control $name original"
   expect_builds 0 "control $name original"
-  new_case "mut-$name"
+  new_case "mut-$name-mutant"
+  full_args
   run_full_mutant
   expect_rc 0 "control $name mutant"
   expect_out "rebuild-vendored-wasm: PASS" "control $name mutant"
@@ -1328,6 +1330,7 @@ control_row_output_deletion() {
   set_action "$V071_WEBAUTHN" fail
   set_action "$V072_MULTISIG" "also:release/timelock_controller_example.wasm=$BYTES/4.wasm"
   set_action "$V072_TIMELOCK" nothing
+  # shellcheck disable=SC2016 # The literal $out belongs to the checker copy.
   MUTANT=$(mutant_copy row_output_deletion '    rm -f "$out"' '    : "removed"')
   full_args
   MUT_ENV=()
@@ -1335,10 +1338,11 @@ control_row_output_deletion() {
   expect_rc 1 "control row_output_deletion original"
   expect_column "$V072_TIMELOCK" 7 missing-output "control row_output_deletion original"
   expect_column "$V072_MULTISIG" 7 match "control row_output_deletion original"
-  new_case mut-row-output
+  new_case mut-row-output-mutant
   set_action "$V071_WEBAUTHN" fail
   set_action "$V072_MULTISIG" "also:release/timelock_controller_example.wasm=$BYTES/4.wasm"
   set_action "$V072_TIMELOCK" nothing
+  full_args
   run_full_mutant
   expect_rc 1 "control row_output_deletion mutant"
   expect_column "$V072_TIMELOCK" 7 match "control row_output_deletion mutant"
@@ -1355,7 +1359,9 @@ control_rustup_auto_install() {
   rm -f "$CASE/env"
   run_script "SCRIPT=$MUTANT" -- --exec --dir "$CASE/build" -- /bin/sh -c "env >'$CASE/env'"
   expect_rc 0 "control rustup_auto_install mutant"
-  expect_absent 'RUSTUP_AUTO_INSTALL=0' "control rustup_auto_install mutant"
+  if grep -qx 'RUSTUP_AUTO_INSTALL=0' "$CASE/env"; then
+    fail "control rustup_auto_install mutant: the command still saw RUSTUP_AUTO_INSTALL=0"
+  fi
 }
 
 control_refused_rustflags() {
@@ -1392,6 +1398,7 @@ control_refused_cargo_profile() {
 control_vendored_digest() {
   new_case mut-vendored-digest
   printf '%s\n' "$REPO/$CRATE/$V071_THRESHOLD" >"$DATA/rewrite"
+  # shellcheck disable=SC2016 # The literal $repo and $TMP belong to the checker copy.
   MUTANT=$(mutant_copy vendored_digest '  vendored_digests "$repo" "$TMP/digests-after"
   if ! cmp -s "$TMP/digests-before" "$TMP/digests-after"; then
     echo "end-check: a vendored file changed during the run" >>"$TMP/end-failures"
@@ -1402,14 +1409,18 @@ control_vendored_digest() {
   run_full
   expect_rc 1 "control vendored_digest original"
   expect_out 'end-check: a vendored file changed during the run' "control vendored_digest original"
-  new_case mut-vendored-digest
+  expect_out 'rebuild-vendored-wasm: FAIL: 1 failing rows, 0 tree check failures, 2 end-of-run check failures' "control vendored_digest original"
+  new_case mut-vendored-digest-mutant
   printf '%s\n' "$REPO/$CRATE/$V071_THRESHOLD" >"$DATA/rewrite"
+  full_args
   run_full_mutant
   expect_rc 1 "control vendored_digest mutant"
   expect_absent 'end-check: a vendored file changed during the run' "control vendored_digest mutant"
+  expect_out 'rebuild-vendored-wasm: FAIL: 1 failing rows, 0 tree check failures, 1 end-of-run check failures' "control vendored_digest mutant"
 }
 
 control_gate_cli25_success() {
+  # shellcheck disable=SC2016 # The literal $cli25 belongs to the checker copy.
   MUTANT=$(mutant_copy gate_cli25_success '[ "$cli25" = success ] && ' '')
   gate success true failure success success branch
   expect_rc 1 "control gate_cli25_success original"
@@ -1420,6 +1431,7 @@ control_gate_cli25_success() {
 }
 
 control_gate_unknown_ref_type() {
+  # shellcheck disable=SC2016 # The literal $NAME and $ref_type belong to the checker copy.
   MUTANT=$(mutant_copy gate_unknown_ref_type '    *)
       echo "$NAME: gate FAIL: the ref type is '"'"'$ref_type'"'"', not branch, tag, or empty"
       return 1
@@ -1434,6 +1446,7 @@ control_gate_unknown_ref_type() {
 }
 
 control_gate_tag_rebuild() {
+  # shellcheck disable=SC2016 # The literal $ref_type belongs to the checker copy.
   MUTANT=$(mutant_copy gate_tag_rebuild '      if [ "$ref_type" = tag ]; then
         echo "$NAME: gate FAIL: a $ref_type run must rebuild the vendored Wasm files"
         return 1
@@ -1453,6 +1466,7 @@ control_rebuild_needed_event() {
   "$REAL_GIT" -C "$RN" add -A
   "$REAL_GIT" -C "$RN" commit -q -m docs
   RN_HEAD=$("$REAL_GIT" -C "$RN" rev-parse HEAD)
+  # shellcheck disable=SC2016 # The literal $event belongs to the checker copy.
   MUTANT=$(mutant_copy rebuild_needed_event '  case "$event" in
     pull_request | push) ;;
     *)
@@ -1461,11 +1475,7 @@ control_rebuild_needed_event() {
       ;;
   esac
 ' '')
-  rn_control rebuild_needed_event schedule "$MUTANT" true
-  OUT="$TMP/rn-control.out"
-  STUBS="$NO_STUBS" CASE="$TMP" run_script "SCRIPT=$MUTANT" -- \
-    --rebuild-needed --repo-root "$RN" --event schedule --base "$RN_BASE" --head "$RN_HEAD"
-  [ "$(cat "$OUT")" = false ] || fail "control rebuild_needed_event mutant: printed '$(cat "$OUT")', expected false"
+  rn_control rebuild_needed_event schedule "$MUTANT" true false
 }
 
 control_rebuild_needed_no_renames() {
@@ -1474,11 +1484,7 @@ control_rebuild_needed_no_renames() {
   "$REAL_GIT" -C "$RN" commit -q -m rename
   RN_HEAD=$("$REAL_GIT" -C "$RN" rev-parse HEAD)
   MUTANT=$(mutant_copy rebuild_needed_no_renames ' --no-renames' '')
-  rn_control rebuild_needed_no_renames push "$MUTANT" true
-  OUT="$TMP/rn-control.out"
-  STUBS="$NO_STUBS" CASE="$TMP" run_script "SCRIPT=$MUTANT" -- \
-    --rebuild-needed --repo-root "$RN" --event push --base "$RN_BASE" --head "$RN_HEAD"
-  [ "$(cat "$OUT")" = false ] || fail "control rebuild_needed_no_renames mutant: printed '$(cat "$OUT")', expected false"
+  rn_control rebuild_needed_no_renames push "$MUTANT" true false
 }
 
 control_non_literal_includes() {
@@ -1489,6 +1495,7 @@ control_non_literal_includes() {
 
 control_initializer_direct_value() {
   local mutant
+  # shellcheck disable=SC2016 # The literal $ anchor belongs to the checker copy.
   mutant=$(mutant_copy initializer_direct_value ' else if (t !~ /^include_bytes![(]"[^"\\]*"[)]$/ && !(substr(t, 1, 1) == "&" && byte_array(substr(t, 2), 0))) bad_value(file, pos, name)' '')
   corpus_control initializer_direct_value initializer_identifier 'WASM must use a direct' "$mutant"
 }
@@ -2456,12 +2463,8 @@ pass "27 full mode replaces the source and target directories left by an earlier
 # All rows run in one scratch repository, restored from BASE between rows.
 new_case c28
 
-
-
-
 CORPUS_PASSED=0
 CONTROLS_PASSED=0
-
 
 while IFS='|' read -r spelling verdict diagnostic; do
   rm -rf "$REPO/$CRATE/src" "$REPO/crates/stellar-agent-core"

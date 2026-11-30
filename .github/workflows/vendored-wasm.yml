@@ -47,7 +47,7 @@ jobs:
   check:
     name: tree check
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
     outputs:
       rebuild: ${{ steps.decide.outputs.rebuild }}
     steps:
