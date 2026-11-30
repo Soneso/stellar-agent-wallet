@@ -3316,7 +3316,7 @@ pub struct ContextRuleDefinition {
 /// - `Delegated { address }` → `ScVal::Vec([Symbol("Delegated"), Address(address)])`
 /// - `External { verifier, pubkey_data }` →
 ///   `ScVal::Vec([Symbol("External"), Address(verifier), Bytes(pubkey_data)])`
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ContextRuleSignerInput {
     /// A delegated signer: the OZ contract requires the authorization of
@@ -3339,6 +3339,123 @@ pub enum ContextRuleSignerInput {
         /// on-chain verifier as `Bytes`).
         pubkey_data: Vec<u8>,
     },
+}
+
+/// A signer whose address or key data cannot be encoded for a rule.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SignerInputFault {
+    /// Delegates must be accounts or contracts; verifiers must be contracts.
+    #[error(
+        "signer address has the wrong kind: delegates must be accounts or contracts and verifiers must be contracts"
+    )]
+    AddressKind,
+    /// An External signer needs non-empty key data.
+    #[error("External signer pubkey is empty")]
+    KeyDataEmpty,
+    /// The External key data exceeds the contract's byte limit.
+    #[error(
+        "External signer pubkey exceeds OZ MAX_EXTERNAL_KEY_SIZE (got {got} bytes, limit {OZ_MAX_EXTERNAL_KEY_SIZE})"
+    )]
+    KeyDataTooLong {
+        /// Number of supplied bytes.
+        got: usize,
+    },
+}
+
+impl ContextRuleSignerInput {
+    /// Checks the address kind and External key-data bounds.
+    ///
+    /// # Errors
+    /// Returns the first address-kind, empty-key, or oversized-key fault.
+    pub fn check(&self) -> Result<(), SignerInputFault> {
+        match self {
+            Self::Delegated { address } => {
+                if !matches!(address, ScAddress::Account(_) | ScAddress::Contract(_)) {
+                    return Err(SignerInputFault::AddressKind);
+                }
+            }
+            Self::External {
+                verifier,
+                pubkey_data,
+            } => {
+                if !matches!(verifier, ScAddress::Contract(_)) {
+                    return Err(SignerInputFault::AddressKind);
+                }
+                if pubkey_data.is_empty() {
+                    return Err(SignerInputFault::KeyDataEmpty);
+                }
+                if pubkey_data.len() > OZ_MAX_EXTERNAL_KEY_SIZE {
+                    return Err(SignerInputFault::KeyDataTooLong {
+                        got: pubkey_data.len(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A definition refused by the rule-creation surfaces.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RuleDefinitionError {
+    /// A creation must name at least one signer.
+    #[error("at least one signer is required")]
+    NoSigners,
+    /// The signer count exceeds the contract's limit.
+    #[error("too many signers: {attempted}, max is {OZ_MAX_SIGNERS}")]
+    TooManySigners {
+        /// Number of supplied signers.
+        attempted: usize,
+    },
+    /// A creation must have a non-empty name.
+    #[error("rule name must not be empty")]
+    NameEmpty,
+    /// Names are bounded in bytes.
+    #[error("rule name is {name_len} bytes, max is {OZ_MAX_NAME_SIZE}")]
+    NameTooLong {
+        /// UTF-8 byte length of the name.
+        name_len: usize,
+    },
+    /// A signer's shape is invalid.
+    #[error("signers[{index}]: {fault}")]
+    Signer {
+        /// Zero-based signer position.
+        index: usize,
+        /// The signer's shape fault.
+        fault: SignerInputFault,
+    },
+    /// Two entries describe the same decoded signer.
+    #[error("signers[{second}] repeats signers[{first}]")]
+    DuplicateSigner {
+        /// Earliest matching position.
+        first: usize,
+        /// First repeated position in input order.
+        second: usize,
+    },
+    /// External signers without an account delegate need acknowledgement.
+    #[error(
+        "External signers require an account delegate or acknowledgement of no delegated fallback"
+    )]
+    NoDelegatedFallback {
+        /// Number of External signers in the rule.
+        external_signer_count: usize,
+    },
+}
+
+/// Checks a creation's signer count before any signer lookup.
+///
+/// # Errors
+/// Returns [`RuleDefinitionError::NoSigners`] or [`RuleDefinitionError::TooManySigners`].
+pub fn check_rule_signer_count(count: usize) -> Result<(), RuleDefinitionError> {
+    if count == 0 {
+        return Err(RuleDefinitionError::NoSigners);
+    }
+    if count > OZ_MAX_SIGNERS as usize {
+        return Err(RuleDefinitionError::TooManySigners { attempted: count });
+    }
+    Ok(())
 }
 
 /// Policy descriptor for use with `add_policy` / `remove_policy`.
@@ -3369,6 +3486,73 @@ impl ContextRulePolicy {
 }
 
 impl ContextRuleDefinition {
+    /// Checks signer count, name bytes, signer shapes, then duplicates in input order.
+    /// Policy validation remains in the policy resolution and install paths.
+    ///
+    /// # Errors
+    /// Returns the first [`RuleDefinitionError`], without applying fallback acknowledgement.
+    pub fn validate(&self) -> Result<(), RuleDefinitionError> {
+        check_rule_signer_count(self.signers.len())?;
+        if self.name.is_empty() {
+            return Err(RuleDefinitionError::NameEmpty);
+        }
+        if self.name.len() > OZ_MAX_NAME_SIZE {
+            return Err(RuleDefinitionError::NameTooLong {
+                name_len: self.name.len(),
+            });
+        }
+        for (index, signer) in self.signers.iter().enumerate() {
+            signer
+                .check()
+                .map_err(|fault| RuleDefinitionError::Signer { index, fault })?;
+        }
+        for (second, signer) in self.signers.iter().enumerate() {
+            if let Some(first) = self.signers[..second]
+                .iter()
+                .position(|earlier| earlier == signer)
+            {
+                return Err(RuleDefinitionError::DuplicateSigner { first, second });
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds a validated creation, requiring acknowledgement of External signers
+    /// without an account delegate. Contract-only delegates need no acknowledgement.
+    ///
+    /// # Errors
+    /// Returns a validation error or [`RuleDefinitionError::NoDelegatedFallback`].
+    pub fn new_checked(
+        context_type: RuleContext,
+        name: String,
+        valid_until: Option<u32>,
+        signers: Vec<ContextRuleSignerInput>,
+        policies: Vec<ContextRulePolicy>,
+        accept_no_delegated_fallback: bool,
+    ) -> Result<Self, RuleDefinitionError> {
+        let definition = Self::new(context_type, name, valid_until, signers, policies);
+        definition.validate()?;
+        let external_signer_count = definition
+            .signers
+            .iter()
+            .filter(|signer| matches!(signer, ContextRuleSignerInput::External { .. }))
+            .count();
+        let has_account = definition.signers.iter().any(|signer| {
+            matches!(
+                signer,
+                ContextRuleSignerInput::Delegated {
+                    address: ScAddress::Account(_)
+                }
+            )
+        });
+        if external_signer_count > 0 && !has_account && !accept_no_delegated_fallback {
+            return Err(RuleDefinitionError::NoDelegatedFallback {
+                external_signer_count,
+            });
+        }
+        Ok(definition)
+    }
+
     /// Public constructor (the struct is `#[non_exhaustive]` so external
     /// crates cannot use struct-expression syntax).
     #[must_use]
@@ -4083,12 +4267,14 @@ fn validate_install_definition_local(
 ///
 /// # Errors
 ///
-/// - [`SaError::AuthEntryConstructionFailed`]: a signer does not encode,
-///   including an `External` signer with empty or oversized key data.
+/// - [`SaError::AuthEntryConstructionFailed`] (`stage = "auth_payload"`):
+///   a signer address has the wrong kind ([`SignerInputFault::AddressKind`]),
+///   an `External` signer has empty or oversized key data, or signer `Symbol`,
+///   `BytesM`, or `ScVec` construction fails.
 /// - [`SaError::DeploymentFailed`] (`phase = "build"`): an encoded signer
 ///   does not decode, the definition names a policy address twice, more
 ///   than one policy is the simple-threshold policy, or the simple-threshold
-///   policy's address is not a contract address.
+///   policy's address is not a contract address or is absent from the definition.
 /// - [`SaError::SimpleThresholdInstallRefused`]: the simple-threshold
 ///   policy's install parameter is not the threshold map with a non-zero
 ///   threshold.
@@ -4162,10 +4348,11 @@ pub(crate) fn expected_install_state(
 /// # Errors
 ///
 /// [`SaError::AuthEntryConstructionFailed`] (`stage = "rule_definition_snapshot"`)
-/// on any malformed strkey, hex, or base64 field. This should not occur for a
-/// snapshot that already passed `validate_context_rule_proposal_snapshot` at
-/// deserialise time (the pending-approval store validates on load), but this
-/// function does not assume that validation ran.
+/// for missing signer fields, malformed strkey, hex, base64, or XDR fields,
+/// an unrecognized context variant, or a refused definition check.
+/// The pending-approval store validates snapshots when it deserializes them.
+/// A store-valid snapshot can still fail the definition check for a signer
+/// listed twice or empty external key data.
 pub fn context_rule_definition_from_snapshot(
     snapshot: &stellar_agent_core::approval::ContextRuleProposalSnapshot,
 ) -> Result<ContextRuleDefinition, SaError> {
@@ -4264,13 +4451,17 @@ pub fn context_rule_definition_from_snapshot(
         policies.push(ContextRulePolicy::new(policy_address, params));
     }
 
-    Ok(ContextRuleDefinition::new(
+    let definition = ContextRuleDefinition::new(
         context_type,
         snapshot.name.clone(),
         snapshot.valid_until,
         signers,
         policies,
-    ))
+    );
+    definition
+        .validate()
+        .map_err(|error| err(error.to_string()))?;
+    Ok(definition)
 }
 
 /// Encodes a soroban-sdk `Option<u32>` value as the canonical Val ABI
@@ -4537,8 +4728,9 @@ pub fn decode_context_type_from_scval(rule_scval: &ScVal) -> Result<RuleContext,
 ///
 /// # Errors
 ///
-/// - [`SaError::AuthEntryConstructionFailed`] with `stage: "auth_payload"`
-///   for an `External` signer whose key data is empty (a rule holding one is
+/// - [`SaError::AuthEntryConstructionFailed`] (`stage = "auth_payload"`)
+///   for a signer address of the wrong kind ([`SignerInputFault::AddressKind`])
+///   or an `External` signer whose key data is empty (a rule holding one is
 ///   unreadable) or longer than OZ `MAX_EXTERNAL_KEY_SIZE`.
 /// - The same error if `Symbol`, `BytesM`, or `ScVec` construction fails
 ///   (unreachable on well-formed inputs).
@@ -4547,6 +4739,8 @@ pub(crate) fn encode_signer(s: &ContextRuleSignerInput) -> Result<ScVal, SaError
         stage: "auth_payload",
         redacted_reason: reason,
     };
+    s.check()
+        .map_err(|fault| auth_payload_err(fault.to_string()))?;
     let scvec: VecM<ScVal> = match s {
         ContextRuleSignerInput::Delegated { address } => {
             let tag = ScSymbol::try_from("Delegated")
@@ -4559,29 +4753,6 @@ pub(crate) fn encode_signer(s: &ContextRuleSignerInput) -> Result<ScVal, SaError
             verifier,
             pubkey_data,
         } => {
-            // A rule holding an External signer with empty key data cannot
-            // be read back (`SignerDecodeError::ExternalKeyDataEmpty`), so it
-            // is never submitted.
-            if pubkey_data.is_empty() {
-                return Err(SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    redacted_reason: "External signer pubkey is empty".to_owned(),
-                });
-            }
-            // Pre-flight cap check before the RPC round-trip.
-            // OZ `MAX_EXTERNAL_KEY_SIZE = 256` enforced on-chain at
-            // `packages/accounts/src/smart_account/mod.rs:530`, SHA `a9c4216`.
-            if pubkey_data.len() > OZ_MAX_EXTERNAL_KEY_SIZE {
-                return Err(SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    redacted_reason: format!(
-                        "External signer pubkey exceeds OZ MAX_EXTERNAL_KEY_SIZE \
-                         (got {} bytes, limit {})",
-                        pubkey_data.len(),
-                        OZ_MAX_EXTERNAL_KEY_SIZE,
-                    ),
-                });
-            }
             let tag = ScSymbol::try_from("External")
                 .map_err(|e| auth_payload_err(format!("encode External symbol: {e:?}")))?;
             let bytes: BytesM = pubkey_data
@@ -6325,6 +6496,234 @@ mod tests {
     use crate::managers::signers::tests::testnet_target;
     use stellar_agent_core::constants::SIMULATE_SENTINEL_G;
     use stellar_xdr::{AccountId, ContractId, PublicKey, Uint256};
+
+    fn checked_delegate(byte: u8) -> ContextRuleSignerInput {
+        ContextRuleSignerInput::Delegated {
+            address: ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                [byte; 32],
+            )))),
+        }
+    }
+
+    fn checked_external(verifier: u8, length: usize) -> ContextRuleSignerInput {
+        ContextRuleSignerInput::External {
+            verifier: ScAddress::Contract(ContractId(Hash([verifier; 32]))),
+            pubkey_data: vec![7; length],
+        }
+    }
+
+    #[test]
+    fn rule_definition_validation_boundaries_and_order() {
+        use RuleDefinitionError as E;
+        let g = checked_delegate(1);
+        let c = ContextRuleSignerInput::Delegated {
+            address: ScAddress::Contract(ContractId(Hash([2; 32]))),
+        };
+        let valid = definition_with(vec![g.clone(), c, checked_external(3, 66)], vec![]);
+        let mut boundary = valid.clone();
+        boundary.name = "a".repeat(20);
+        assert_eq!(boundary.validate(), Ok(()));
+        let mut cases = vec![
+            ("".to_owned(), vec![g.clone()], E::NameEmpty),
+            (
+                "é".repeat(10) + "a",
+                vec![g.clone(), g.clone()],
+                E::NameTooLong { name_len: 21 },
+            ),
+            ("".to_owned(), vec![], E::NoSigners),
+            (
+                "rule".to_owned(),
+                (0..16).map(checked_delegate).collect(),
+                E::TooManySigners { attempted: 16 },
+            ),
+            (
+                "rule".to_owned(),
+                vec![g.clone(), checked_external(3, 0)],
+                E::Signer {
+                    index: 1,
+                    fault: SignerInputFault::KeyDataEmpty,
+                },
+            ),
+            (
+                "rule".to_owned(),
+                vec![checked_external(3, 257)],
+                E::Signer {
+                    index: 0,
+                    fault: SignerInputFault::KeyDataTooLong { got: 257 },
+                },
+            ),
+            (
+                "rule".to_owned(),
+                vec![checked_external(3, 0), g.clone(), g.clone()],
+                E::Signer {
+                    index: 0,
+                    fault: SignerInputFault::KeyDataEmpty,
+                },
+            ),
+            (
+                "rule".to_owned(),
+                vec![g.clone(), checked_delegate(2), g.clone()],
+                E::DuplicateSigner {
+                    first: 0,
+                    second: 2,
+                },
+            ),
+            (
+                "rule".to_owned(),
+                vec![checked_external(3, 66), checked_external(3, 66)],
+                E::DuplicateSigner {
+                    first: 0,
+                    second: 1,
+                },
+            ),
+        ];
+        cases.push((
+            "rule".to_owned(),
+            vec![ContextRuleSignerInput::External {
+                verifier: parse_delegated_signer_address(SIMULATE_SENTINEL_G).unwrap(),
+                pubkey_data: vec![7],
+            }],
+            E::Signer {
+                index: 0,
+                fault: SignerInputFault::AddressKind,
+            },
+        ));
+        for (name, signers, error) in cases {
+            let mut definition = definition_with(signers, vec![]);
+            definition.name = name;
+            assert_eq!(definition.validate(), Err(error));
+        }
+        for signers in [
+            (0..15).map(checked_delegate).collect(),
+            vec![checked_external(3, 256)],
+            vec![checked_external(3, 66), checked_external(4, 66)],
+        ] {
+            assert_eq!(definition_with(signers, vec![]).validate(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn rule_definition_duplicate_pair_order() {
+        use RuleDefinitionError::DuplicateSigner;
+        for (bytes, first, second) in [
+            (vec![1, 2, 2, 1], 1, 2),
+            (vec![1, 2, 1, 2], 0, 2),
+            (vec![1, 1, 1], 0, 1),
+            (vec![1, 2, 1, 1], 0, 2),
+        ] {
+            let definition =
+                definition_with(bytes.into_iter().map(checked_delegate).collect(), vec![]);
+            let error = definition.validate().unwrap_err();
+            assert_eq!(error, DuplicateSigner { first, second });
+            assert_eq!(
+                error.to_string(),
+                format!("signers[{second}] repeats signers[{first}]")
+            );
+        }
+    }
+
+    #[test]
+    fn rule_definition_checked_fallback() {
+        use RuleDefinitionError as E;
+        let g = checked_delegate(1);
+        let c = ContextRuleSignerInput::Delegated {
+            address: ScAddress::Contract(ContractId(Hash([2; 32]))),
+        };
+        let e = checked_external(3, 66);
+        let build = |signers, accept| {
+            ContextRuleDefinition::new_checked(
+                RuleContext::Default,
+                "rule".to_owned(),
+                Some(100),
+                signers,
+                vec![],
+                accept,
+            )
+        };
+        assert_eq!(
+            build(vec![c.clone(), e.clone()], false).unwrap_err(),
+            E::NoDelegatedFallback {
+                external_signer_count: 1
+            }
+        );
+        assert!(build(vec![c.clone(), e.clone()], true).is_ok());
+        assert!(build(vec![g, e.clone()], false).is_ok());
+        assert!(build(vec![c], false).is_ok());
+        assert_eq!(
+            build(vec![e.clone(), checked_external(4, 66)], false).unwrap_err(),
+            E::NoDelegatedFallback {
+                external_signer_count: 2
+            }
+        );
+        assert_eq!(
+            build(vec![e.clone(), e], false).unwrap_err(),
+            E::DuplicateSigner {
+                first: 0,
+                second: 1
+            }
+        );
+        assert_eq!(build(vec![], false).unwrap_err(), E::NoSigners);
+    }
+
+    #[test]
+    fn snapshot_checks_shapes_and_duplicates_without_fallback() {
+        use stellar_agent_core::approval::RuleProposalSigner;
+        let verifier = stellar_strkey::Contract([3; 32]).to_string().to_string();
+        let duplicate = snapshot_with_delegates(&[SIMULATE_SENTINEL_G, SIMULATE_SENTINEL_G]);
+        let mut empty = snapshot_with_delegates(&[SIMULATE_SENTINEL_G]);
+        empty.signers = vec![RuleProposalSigner::external(
+            verifier.clone(),
+            vec![],
+            false,
+        )];
+        for (snapshot, expected_reason) in [
+            (duplicate, "signers[1] repeats signers[0]"),
+            (empty, "signers[0]: External signer pubkey is empty"),
+        ] {
+            match context_rule_definition_from_snapshot(&snapshot).unwrap_err() {
+                SaError::AuthEntryConstructionFailed {
+                    stage,
+                    redacted_reason,
+                } => {
+                    assert_eq!(stage, "rule_definition_snapshot");
+                    assert_eq!(redacted_reason, expected_reason);
+                }
+                error => panic!("unexpected error: {error:?}"),
+            }
+        }
+        let mut accepted = snapshot_with_delegates(&[&verifier]);
+        accepted
+            .signers
+            .push(RuleProposalSigner::external(verifier, vec![7; 66], false));
+        assert_eq!(
+            context_rule_definition_from_snapshot(&accepted)
+                .unwrap()
+                .signers
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn encode_signer_refuses_wrong_delegated_address_kind() {
+        let signer = ContextRuleSignerInput::Delegated {
+            address: ScAddress::MuxedAccount(stellar_xdr::MuxedEd25519Account {
+                id: 7,
+                ed25519: Uint256([1; 32]),
+            }),
+        };
+        assert_eq!(signer.check(), Err(SignerInputFault::AddressKind));
+        match encode_signer(&signer).unwrap_err() {
+            SaError::AuthEntryConstructionFailed {
+                stage,
+                redacted_reason,
+            } => {
+                assert_eq!(stage, "auth_payload");
+                assert_eq!(redacted_reason, SignerInputFault::AddressKind.to_string());
+            }
+            error => panic!("unexpected error: {error:?}"),
+        }
+    }
 
     fn snapshot_with_delegates(
         addresses: &[&str],
@@ -11363,10 +11762,10 @@ mod tests {
         assert!(fx.server.received_requests().await.unwrap().is_empty());
     }
 
-    /// H3 (`R:4040-4042`): `validate_install_definition_local` refuses an
-    /// encoded signer that `decode_signer_scval_full` rejects (a Delegated
-    /// signer with a non-Account/non-Contract address, or an External signer
-    /// whose verifier is not a contract address).
+    /// `validate_install_definition_local` refuses a Delegated signer with a
+    /// non-Account/non-Contract address or an External signer whose verifier
+    /// is not a contract address during encoding, with
+    /// `AuthEntryConstructionFailed` at stage `auth_payload`.
     #[tokio::test]
     #[serial_test::serial]
     async fn validate_install_definition_local_refuses_undecodable_encoded_signer() {
@@ -11391,13 +11790,10 @@ mod tests {
         );
         for def in [&muxed_delegated, &account_verifier] {
             match validate_install_definition_local(def) {
-                Err(SaError::DeploymentFailed {
-                    phase: "build",
+                Err(SaError::AuthEntryConstructionFailed {
+                    stage: "auth_payload",
                     redacted_reason,
-                }) => assert!(
-                    redacted_reason.starts_with("install: signers[0] does not decode: "),
-                    "{redacted_reason}"
-                ),
+                }) => assert_eq!(redacted_reason, SignerInputFault::AddressKind.to_string()),
                 other => panic!("expected build decode refusal, got {other:?}"),
             }
             assert!(matches!(
@@ -11407,7 +11803,10 @@ mod tests {
                     &[ContextRuleId::new(0)],
                     "req-bad-decoded-signer",
                 ),
-                Err(SaError::DeploymentFailed { phase: "build", .. })
+                Err(SaError::AuthEntryConstructionFailed {
+                    stage: "auth_payload",
+                    ..
+                })
             ));
         }
         assert!(fx.server.received_requests().await.unwrap().is_empty());

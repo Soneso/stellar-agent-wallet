@@ -65,7 +65,8 @@ use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
 use stellar_agent_core::approval::rule_proposal::{
-    ContextRuleProposalSnapshot, RuleProposalContextType, RuleProposalPolicy, RuleProposalSigner,
+    ContextRuleProposalSnapshot, RULE_PROPOSAL_MAX_AUTH_RULE_IDS, RuleProposalContextType,
+    RuleProposalPolicy, RuleProposalSigner,
 };
 use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
@@ -77,12 +78,15 @@ use stellar_agent_core::audit_log::{ExecutableRefPin, WasmHashPin};
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::keyring::enrolled_keyring_signer_sync as enrolled_keyring_signer;
 use stellar_agent_smart_account::error::SaError;
-use stellar_agent_smart_account::managers::credentials::CredentialsManager;
+use stellar_agent_smart_account::managers::credentials::{
+    CredentialsManager, webauthn_signer_key_data,
+};
 use stellar_agent_smart_account::managers::rules::{
     ContextRuleDefinition, ContextRuleManager, ContextRulePolicy, ContextRuleSignerInput,
     DELEGATED_SIGNER_ADDRESS_REASON, OZ_MAX_EXTERNAL_KEY_SIZE, OZ_MAX_NAME_SIZE, OZ_MAX_POLICIES,
-    OZ_MAX_SIGNERS, RuleContext, context_rule_definition_from_snapshot,
-    parse_c_strkey_to_smart_account, parse_delegated_signer_address,
+    OZ_MAX_SIGNERS, RuleContext, RuleDefinitionError, SignerInputFault, check_rule_signer_count,
+    context_rule_definition_from_snapshot, parse_c_strkey_to_smart_account,
+    parse_delegated_signer_address,
 };
 use stellar_agent_smart_account::managers::signers::SignersManager;
 use stellar_agent_smart_account::spending_limit_policy::{
@@ -217,7 +221,7 @@ pub struct StellarRuleCreateArgs {
     #[serde(default)]
     pub policies: Vec<RuleCreatePolicyArg>,
 
-    /// Auth rule-id(s) whose signers authorize this install. Defaults to
+    /// One to eight auth rule ids whose signers authorize this install. Defaults to
     /// `[0]` (the bootstrap rule).
     #[serde(default = "default_auth_rule_ids")]
     pub auth_rule_ids: Vec<u32>,
@@ -242,7 +246,8 @@ pub struct StellarRuleCreateArgs {
     pub accept_unknown_verifier: bool,
 
     /// Acknowledge that this rule has no delegated (ed25519) fallback
-    /// signer: required when the signers include no `delegated` account
+    /// signer: required when the signers include an `external` or `webauthn`
+    /// entry and no `delegated` account
     /// (G-strkey); a contract delegate is not a fallback signer. Mirrors the
     /// CLI's `--accept-no-delegated-fallback` external-only refusal.
     #[serde(default)]
@@ -359,30 +364,94 @@ fn context_type_to_snapshot(context: &RuleContext) -> Result<RuleProposalContext
 struct ResolvedSigners {
     typed: Vec<ContextRuleSignerInput>,
     snapshot: Vec<RuleProposalSigner>,
-    /// `true` if at least one `delegated` entry is an account (G-strkey),
-    /// the ed25519 fallback signer the external-only check requires. A
-    /// contract delegate is not one: it is not a key the operator holds.
-    has_delegated: bool,
 }
 
-/// Refuses a rule whose resolved signers include no account delegate, the
-/// ed25519 fallback signer, unless `accept_no_delegated_fallback`
-/// acknowledges it. A contract delegate is not a fallback signer: it is not a
-/// key the operator holds.
-fn no_delegated_fallback_refusal(
-    resolved: &ResolvedSigners,
-    accept_no_delegated_fallback: bool,
-) -> Result<(), rmcp::ErrorData> {
-    if resolved.has_delegated || accept_no_delegated_fallback {
-        return Ok(());
-    }
-    Err(rmcp::ErrorData::invalid_params(
-        "validation.passkey_only_rule_no_delegated_fallback: this rule has no \
+/// Maps shared definition faults to the tool's stable invalid-parameter messages.
+fn rule_definition_error(error: RuleDefinitionError) -> rmcp::ErrorData {
+    let message = match error {
+        RuleDefinitionError::NoSigners => {
+            "signers must be non-empty (at least one signer required)".to_owned()
+        }
+        RuleDefinitionError::TooManySigners { attempted } => format!(
+            "signers must have at most {OZ_MAX_SIGNERS} entries (OZ MAX_SIGNERS), got {attempted}"
+        ),
+        RuleDefinitionError::NameEmpty => {
+            format!("name must be 1-{OZ_MAX_NAME_SIZE} bytes, got 0 bytes")
+        }
+        RuleDefinitionError::NameTooLong { name_len } => {
+            format!("name must be 1-{OZ_MAX_NAME_SIZE} bytes, got {name_len} bytes")
+        }
+        RuleDefinitionError::Signer {
+            index,
+            fault: SignerInputFault::KeyDataEmpty,
+        } => format!("signers[{index}].pubkey_data_hex: decodes to empty key data"),
+        RuleDefinitionError::Signer {
+            index,
+            fault: SignerInputFault::KeyDataTooLong { got },
+        } => format!(
+            "signers[{index}].pubkey_data_hex: decodes to {got} bytes, max is {OZ_MAX_EXTERNAL_KEY_SIZE} (OZ MAX_EXTERNAL_KEY_SIZE)"
+        ),
+        RuleDefinitionError::NoDelegatedFallback { .. } => {
+            "validation.passkey_only_rule_no_delegated_fallback: this rule has no \
          delegated (ed25519) fallback signer; if the authenticator device is lost \
          the rule becomes permanently inaccessible. A contract delegate is not a \
-         fallback signer. Pass accept_no_delegated_fallback=true to acknowledge.",
-        None,
-    ))
+         fallback signer. Pass accept_no_delegated_fallback=true to acknowledge."
+                .to_owned()
+        }
+        other => other.to_string(),
+    };
+    rmcp::ErrorData::invalid_params(message, None)
+}
+
+/// Builds both install and snapshot representations before audit or dispatch.
+fn build_rule_definition(
+    args: &StellarRuleCreateArgs,
+    context: RuleContext,
+    server: &WalletServer,
+) -> Result<
+    (
+        ContextRuleDefinition,
+        Vec<RuleProposalSigner>,
+        Vec<RuleProposalPolicy>,
+    ),
+    rmcp::ErrorData,
+> {
+    let signers = resolve_signers(&args.signers, server)?;
+    let (policies, snapshot) = resolve_policies(
+        &args.policies,
+        &context,
+        server.context.network_passphrase(),
+    )?;
+    let definition = ContextRuleDefinition::new_checked(
+        context,
+        args.name.clone(),
+        args.valid_until,
+        signers.typed,
+        policies,
+        args.accept_no_delegated_fallback,
+    )
+    .map_err(rule_definition_error)?;
+    Ok((definition, signers.snapshot, snapshot))
+}
+
+/// Bounds the authorization ids before audit, dispatch, and simulation.
+fn check_auth_rule_ids(ids: &[u32]) -> Result<(), rmcp::ErrorData> {
+    if ids.is_empty() {
+        return Err(rmcp::ErrorData::invalid_params(
+            "auth_rule_ids must be non-empty",
+            None,
+        ));
+    }
+    if ids.len() > RULE_PROPOSAL_MAX_AUTH_RULE_IDS {
+        return Err(rmcp::ErrorData::invalid_params(
+            format!(
+                "auth_rule_ids must have at most {RULE_PROPOSAL_MAX_AUTH_RULE_IDS} entries, got {}",
+                ids.len()
+            ),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 /// Resolves `signers` into both representations, tagging `is_proposer` on
@@ -402,26 +471,11 @@ fn resolve_signers(
     signers: &[RuleCreateSignerArg],
     server: &WalletServer,
 ) -> Result<ResolvedSigners, rmcp::ErrorData> {
-    if signers.is_empty() {
-        return Err(rmcp::ErrorData::invalid_params(
-            "signers must be non-empty (at least one signer required)",
-            None,
-        ));
-    }
-    if signers.len() > OZ_MAX_SIGNERS as usize {
-        return Err(rmcp::ErrorData::invalid_params(
-            format!(
-                "signers must have at most {OZ_MAX_SIGNERS} entries (OZ MAX_SIGNERS), got {}",
-                signers.len()
-            ),
-            None,
-        ));
-    }
+    check_rule_signer_count(signers.len()).map_err(rule_definition_error)?;
 
     let agent_g = server.profile.mcp_signer_default.account.clone();
     let mut typed = Vec::with_capacity(signers.len());
     let mut snapshot = Vec::with_capacity(signers.len());
-    let mut has_delegated = false;
 
     for (idx, s) in signers.iter().enumerate() {
         match s {
@@ -435,9 +489,6 @@ fn resolve_signers(
                         None,
                     )
                 })?;
-                if matches!(sc_addr, stellar_xdr::ScAddress::Account(_)) {
-                    has_delegated = true;
-                }
                 typed.push(ContextRuleSignerInput::Delegated { address: sc_addr });
                 snapshot.push(RuleProposalSigner::delegated(address.clone(), is_proposer));
             }
@@ -462,20 +513,14 @@ fn resolve_signers(
                         None,
                     )
                 })?;
-                if pubkey_data.len() > OZ_MAX_EXTERNAL_KEY_SIZE {
-                    return Err(rmcp::ErrorData::invalid_params(
-                        format!(
-                            "signers[{idx}].pubkey_data_hex: decodes to {} bytes, max is \
-                             {OZ_MAX_EXTERNAL_KEY_SIZE} (OZ MAX_EXTERNAL_KEY_SIZE)",
-                            pubkey_data.len()
-                        ),
-                        None,
-                    ));
-                }
-                typed.push(ContextRuleSignerInput::External {
+                let signer = ContextRuleSignerInput::External {
                     verifier: verifier_addr,
                     pubkey_data: pubkey_data.clone(),
-                });
+                };
+                signer.check().map_err(|fault| {
+                    rule_definition_error(RuleDefinitionError::Signer { index: idx, fault })
+                })?;
+                typed.push(signer);
                 snapshot.push(RuleProposalSigner::external(
                     verifier.clone(),
                     pubkey_data,
@@ -498,11 +543,7 @@ fn resolve_signers(
         }
     }
 
-    Ok(ResolvedSigners {
-        typed,
-        snapshot,
-        has_delegated,
-    })
+    Ok(ResolvedSigners { typed, snapshot })
 }
 
 /// Resolves a `webauthn` signer entry: looks up `credential_name` in the
@@ -545,38 +586,8 @@ fn resolve_webauthn_signer(
         .show(credential_name)
         .map_err(|e| bad(format!("{e}")))?;
 
-    if metadata.public_key_sec1_b64.is_empty() {
-        return Err(bad(
-            "credential is missing public_key_sec1_b64 (delete and re-register)".to_owned(),
-        ));
-    }
-    let pubkey_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&metadata.public_key_sec1_b64)
-        .map_err(|_| bad("public_key_sec1_b64 is not valid base64url".to_owned()))?;
-    if pubkey_bytes.len() != 65 {
-        return Err(bad(format!(
-            "public_key_sec1_b64 decodes to {} bytes, expected 65",
-            pubkey_bytes.len()
-        )));
-    }
-    let credential_id_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&metadata.credential_id_b64url)
-        .map_err(|_| bad("credential_id_b64url is not valid base64url".to_owned()))?;
-
-    // pubkey_data = pubkey_65_bytes || credential_id_bytes. Canonical
-    // concatenation; MUST NOT be reordered (OZ `canonicalize_key`
-    // convention, verifiers/webauthn.rs:373-377).
-    let mut pubkey_data = Vec::with_capacity(65 + credential_id_bytes.len());
-    pubkey_data.extend_from_slice(&pubkey_bytes);
-    pubkey_data.extend_from_slice(&credential_id_bytes);
-
-    if pubkey_data.len() > OZ_MAX_EXTERNAL_KEY_SIZE {
-        return Err(bad(format!(
-            "resolved pubkey_data is {} bytes, max is {OZ_MAX_EXTERNAL_KEY_SIZE} \
-             (OZ MAX_EXTERNAL_KEY_SIZE)",
-            pubkey_data.len()
-        )));
-    }
+    let pubkey_data =
+        webauthn_signer_key_data(&metadata).map_err(|error| bad(error.to_string()))?;
 
     Ok((verifier_strkey, verifier_addr, pubkey_data))
 }
@@ -881,8 +892,8 @@ impl WalletServer {
                        XDR) or spending_limit (typed). Install and simulation refuse an invalid \
                        simple-threshold parameter with sa.simple_threshold_install_refused. A duplicate policy \
                        address or two simple-threshold policies refuse with sa.deployment_failed at phase \
-                       build. An external entry whose pubkey_data_hex decodes to empty key data refuses with \
-                       sa.auth_entry_construction_failed. Returns {approval_nonce, expires_at_unix_ms, \
+                       build. Empty external key data, duplicate signers, and malformed passkey metadata \
+                       refuse as invalid parameters before the policy gate. Returns {approval_nonce, expires_at_unix_ms, \
                        summary}. The result also carries requires_operator_approval, \
                        proposal_sha256_hex, latest_ledger, and the pin fields mutable_override and \
                        unknown_override. The commit requires the attestation even when \
@@ -919,39 +930,9 @@ impl WalletServer {
         let context_snapshot = context_type_to_snapshot(&context)
             .map_err(|e| rmcp::ErrorData::internal_error(e, None))?;
 
-        // ── Name-length pre-flight ─────────────────────────────────────────────
-        if args.name.is_empty() || args.name.len() > OZ_MAX_NAME_SIZE {
-            return Err(rmcp::ErrorData::invalid_params(
-                format!(
-                    "name must be 1-{OZ_MAX_NAME_SIZE} bytes, got {} bytes",
-                    args.name.len()
-                ),
-                None,
-            ));
-        }
-
-        // ── Resolve signers (typed + snapshot, together) ──────────────────────
-        let resolved_signers = resolve_signers(&args.signers, self)?;
-        no_delegated_fallback_refusal(&resolved_signers, args.accept_no_delegated_fallback)?;
-
-        // ── Resolve policies (typed + snapshot, together) ─────────────────────
-        let (policies_typed, policies_snapshot) =
-            resolve_policies(&args.policies, &context, self.context.network_passphrase())?;
-
-        if args.auth_rule_ids.is_empty() {
-            return Err(rmcp::ErrorData::invalid_params(
-                "auth_rule_ids must be non-empty",
-                None,
-            ));
-        }
-
-        let rule_definition = ContextRuleDefinition::new(
-            context,
-            args.name.clone(),
-            args.valid_until,
-            resolved_signers.typed,
-            policies_typed,
-        );
+        let (rule_definition, signers_snapshot, policies_snapshot) =
+            build_rule_definition(&args, context, self)?;
+        check_auth_rule_ids(&args.auth_rule_ids)?;
 
         // ── Dispatch gate ──────────────────────────────────────────────────────
         let args_value = json!({
@@ -1022,7 +1003,7 @@ impl WalletServer {
             context_snapshot,
             args.name.clone(),
             args.valid_until,
-            resolved_signers.snapshot,
+            signers_snapshot,
             policies_snapshot,
             args.auth_rule_ids.clone(),
             args.accept_mutable_verifier,
@@ -1160,8 +1141,7 @@ impl WalletServer {
                        and simulation refuse an invalid simple-threshold parameter with \
                        sa.simple_threshold_install_refused. A \
                        duplicate policy address or two simple-threshold policies refuse with \
-                       sa.deployment_failed at phase build. An external entry whose pubkey_data_hex \
-                       decodes to empty key data refuses with sa.auth_entry_construction_failed. Every \
+                       sa.deployment_failed at phase build. Every \
                        non-zero auth_rule_ids entry first passes the pre-submission checks, and a refusal \
                        signs nothing. Baseline and comparison refusals are \
                        sa.signer_set_missing_baseline, sa.signer_set_diverged, sa.audit_log, and \
@@ -1992,6 +1972,524 @@ mod tests {
     const TEST_C: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
     const TEST_SMART_ACCOUNT: &str = "CC53XO53XO53XO53XO53XO53XO53XO53XO53XO53XO53XO53XO53WQD5";
 
+    async fn rule_create_spy_server(
+        dir: &std::path::Path,
+    ) -> (
+        WalletServer,
+        wiremock::MockServer,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use stellar_agent_test_support::keyring_mock::{ReadHook, install_with_read_hooks};
+        let rpc = wiremock::MockServer::start().await;
+        let mut profile = test_profile(dir);
+        profile.rpc_url = rpc.uri();
+        profile.secondary_rpc_url =
+            Some(stellar_agent_test_support::second_loopback_host(&rpc.uri()));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let hook: Arc<dyn Fn() + Send + Sync> = {
+            let reads = Arc::clone(&reads);
+            Arc::new(move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        install_with_read_hooks(vec![
+            ReadHook::new(
+                &profile.audit_log_hash_chain_key_id.service,
+                &profile.audit_log_hash_chain_key_id.account,
+                Arc::clone(&hook),
+            ),
+            ReadHook::new(
+                &profile.mcp_signer_default.service,
+                &profile.mcp_signer_default.account,
+                hook,
+            ),
+        ])
+        .unwrap();
+        keyring_core::Entry::new(
+            &profile.audit_log_hash_chain_key_id.service,
+            &profile.audit_log_hash_chain_key_id.account,
+        )
+        .unwrap()
+        .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x37; 32]))
+        .unwrap();
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_approval_dir_for_test(dir.join("approvals"));
+        reads.store(0, Ordering::SeqCst);
+        (server, rpc, reads)
+    }
+
+    fn save_rule_create_passkey(
+        home: &std::path::Path,
+        profile: &str,
+        marker: u8,
+        id_length: usize,
+    ) -> Vec<u8> {
+        let mut key = [7; 65];
+        key[0] = marker;
+        let id = vec![8; id_length];
+        let encoder = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        std::fs::create_dir_all(home.join("passkeys")).unwrap();
+        std::fs::write(home.join("passkeys").join(format!("{profile}.toml")), format!(
+            "[[credentials]]\ncredential_name = \"laptop\"\ncredential_id_b64url = \"{}\"\nrp_id = \"localhost\"\ntransports = \"\"\nregistered_at_unix_ms = 0\npublic_key_sec1_b64 = \"{}\"\n",
+            encoder.encode(&id), encoder.encode(key),
+        )).unwrap();
+        [key.to_vec(), id].concat()
+    }
+
+    fn seed_rule_create_verifier(home: &std::path::Path) {
+        let mut registry = VerifierRegistry::open_at(home.join("networks.toml")).unwrap();
+        registry
+            .record_webauthn_verifier(
+                NETWORK_PASSPHRASE,
+                TEST_C.to_owned(),
+                stellar_agent_smart_account::webauthn_verifier::WEBAUTHN_VERIFIER_WASM_SHA256
+                    .to_owned(),
+            )
+            .unwrap();
+        registry.persist().unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn rule_create_refusal_parity() {
+        use std::sync::atomic::Ordering;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (server, rpc, reads) = rule_create_spy_server(sandbox.path()).await;
+        seed_rule_create_verifier(sandbox.path());
+        for row in [
+            "empty_name",
+            "repeated_signer",
+            "empty_key_data",
+            "too_many_signers",
+            "key_marker",
+            "empty_credential_id",
+        ] {
+            let delegate = RuleCreateSignerArg::Delegated {
+                address: TEST_G.to_owned(),
+            };
+            let mut args = rule_create_test_args(vec![delegate.clone()]);
+            let message = match row {
+                "empty_name" => {
+                    args.name.clear();
+                    "name must be 1-20 bytes, got 0 bytes"
+                }
+                "repeated_signer" => {
+                    args.signers.push(delegate);
+                    "signers[1] repeats signers[0]"
+                }
+                "empty_key_data" => {
+                    args.signers = vec![RuleCreateSignerArg::External {
+                        verifier: TEST_C.to_owned(),
+                        pubkey_data_hex: "".to_owned(),
+                    }];
+                    "signers[0].pubkey_data_hex: decodes to empty key data"
+                }
+                "too_many_signers" => {
+                    args.signers = vec![delegate; 16];
+                    "signers must have at most 15 entries (OZ MAX_SIGNERS), got 16"
+                }
+                "key_marker" => {
+                    save_rule_create_passkey(
+                        sandbox.path(),
+                        &server.profile_name_for_approval(),
+                        2,
+                        16,
+                    );
+                    args.signers = vec![RuleCreateSignerArg::Webauthn {
+                        credential_name: "laptop".to_owned(),
+                    }];
+                    "signers[0].credential_name: public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)"
+                }
+                "empty_credential_id" => {
+                    save_rule_create_passkey(
+                        sandbox.path(),
+                        &server.profile_name_for_approval(),
+                        4,
+                        0,
+                    );
+                    args.signers = vec![RuleCreateSignerArg::Webauthn {
+                        credential_name: "laptop".to_owned(),
+                    }];
+                    "signers[0].credential_name: credential_id_b64url is empty (corrupted credential store entry; delete and re-register)"
+                }
+                _ => unreachable!(),
+            };
+            let builder_error =
+                build_rule_definition(&args, RuleContext::Default, &server).unwrap_err();
+            reads.store(0, Ordering::SeqCst);
+            let tool_error = server.call_stellar_rule_create(args).await.unwrap_err();
+            for error in [builder_error, tool_error] {
+                assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{row}");
+                assert_eq!(error.message, message, "{row}");
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), 0, "{row}");
+            assert!(rpc.received_requests().await.unwrap().is_empty(), "{row}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn rule_create_builder_encoding_and_refusals() {
+        use stellar_agent_smart_account::managers::rules::build_add_context_rule_args_for_test;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (server, _dir) = test_server();
+        seed_rule_create_verifier(sandbox.path());
+        let bytes =
+            save_rule_create_passkey(sandbox.path(), &server.profile_name_for_approval(), 4, 16);
+        let webauthn = RuleCreateSignerArg::Webauthn {
+            credential_name: "laptop".to_owned(),
+        };
+        let resolved = resolve_signers(std::slice::from_ref(&webauthn), &server).unwrap();
+        assert!(
+            matches!(&resolved.typed[0], ContextRuleSignerInput::External { pubkey_data, .. } if *pubkey_data == bytes)
+        );
+        assert_eq!(resolved.snapshot[0].pubkey_data.as_ref(), Some(&bytes));
+        let mut args = rule_create_test_args(vec![
+            RuleCreateSignerArg::Delegated {
+                address: TEST_G.to_owned(),
+            },
+            RuleCreateSignerArg::Delegated {
+                address: TEST_SMART_ACCOUNT.to_owned(),
+            },
+            webauthn,
+            RuleCreateSignerArg::External {
+                verifier: TEST_C.to_owned(),
+                pubkey_data_hex: "ab".repeat(32),
+            },
+        ]);
+        args.name = "a".repeat(20);
+        args.valid_until = Some(100);
+        args.context = format!("call-contract:{TEST_C}");
+        let context = parse_rule_context_arg(&args.context).unwrap();
+        let expected = ContextRuleDefinition::new(
+            context.clone(),
+            args.name.clone(),
+            Some(100),
+            vec![
+                ContextRuleSignerInput::Delegated {
+                    address: parse_delegated_signer_address(TEST_G).unwrap(),
+                },
+                ContextRuleSignerInput::Delegated {
+                    address: parse_delegated_signer_address(TEST_SMART_ACCOUNT).unwrap(),
+                },
+                ContextRuleSignerInput::External {
+                    verifier: parse_c_strkey_to_smart_account(TEST_C).unwrap(),
+                    pubkey_data: bytes,
+                },
+                ContextRuleSignerInput::External {
+                    verifier: parse_c_strkey_to_smart_account(TEST_C).unwrap(),
+                    pubkey_data: vec![0xab; 32],
+                },
+            ],
+            vec![],
+        );
+        for hex in ["ab".repeat(32), "AB".repeat(32)] {
+            args.signers[3] = RuleCreateSignerArg::External {
+                verifier: TEST_C.to_owned(),
+                pubkey_data_hex: hex,
+            };
+            let (definition, _, _) =
+                build_rule_definition(&args, context.clone(), &server).unwrap();
+            assert_eq!(
+                build_add_context_rule_args_for_test(&definition).unwrap(),
+                build_add_context_rule_args_for_test(&expected).unwrap()
+            );
+        }
+        for (name, expected) in [
+            ("", "name must be 1-20 bytes, got 0 bytes"),
+            (
+                "abcdefghijklmnopqrstu",
+                "name must be 1-20 bytes, got 21 bytes",
+            ),
+        ] {
+            args.name = name.to_owned();
+            let error = build_rule_definition(&args, context.clone(), &server).unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(error.message, expected);
+        }
+        args.name = "rule".to_owned();
+        args.signers = ["ab", "AB"]
+            .map(|hex| RuleCreateSignerArg::External {
+                verifier: TEST_C.to_owned(),
+                pubkey_data_hex: hex.repeat(32),
+            })
+            .to_vec();
+        let error = build_rule_definition(&args, context, &server).unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(error.message, "signers[1] repeats signers[0]");
+        let error = resolve_signers(
+            &[RuleCreateSignerArg::External {
+                verifier: TEST_C.to_owned(),
+                pubkey_data_hex: "".to_owned(),
+            }],
+            &server,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(
+            error.message,
+            "signers[0].pubkey_data_hex: decodes to empty key data"
+        );
+    }
+
+    #[test]
+    fn rule_create_auth_rule_id_boundaries() {
+        for (ids, message) in [
+            (vec![], "auth_rule_ids must be non-empty"),
+            (
+                (0..9).collect(),
+                "auth_rule_ids must have at most 8 entries, got 9",
+            ),
+        ] {
+            let error = check_auth_rule_ids(&ids).unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(error.message, message);
+        }
+        assert!(check_auth_rule_ids(&(0..8).collect::<Vec<_>>()).is_ok());
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn rule_create_builder_preserves_snapshot_and_policy_data() {
+        use stellar_agent_smart_account::managers::rules::build_add_context_rule_args_for_test;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (server, _dir) = test_server();
+        let mut args = rule_create_test_args(vec![
+            RuleCreateSignerArg::Delegated {
+                address: TEST_G.to_owned(),
+            },
+            RuleCreateSignerArg::External {
+                verifier: TEST_C.to_owned(),
+                pubkey_data_hex: "a1b2".to_owned(),
+            },
+        ]);
+        let parameter = ScVal::U32(7);
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(parameter.to_xdr(Limits::none()).unwrap());
+        args.policies.push(RuleCreatePolicyArg::Raw {
+            policy_address: TEST_C.to_owned(),
+            install_param_xdr_b64: encoded.clone(),
+        });
+        let (definition, signers, policies) =
+            build_rule_definition(&args, RuleContext::Default, &server).unwrap();
+        assert_eq!(
+            signers,
+            vec![
+                RuleProposalSigner::delegated(TEST_G.to_owned(), true),
+                RuleProposalSigner::external(TEST_C.to_owned(), vec![0xa1, 0xb2], false),
+            ]
+        );
+        assert_eq!(
+            policies,
+            vec![RuleProposalPolicy::new(TEST_C.to_owned(), encoded)]
+        );
+        let expected = ContextRuleDefinition::new(
+            RuleContext::Default,
+            "rule".to_owned(),
+            None,
+            vec![
+                ContextRuleSignerInput::Delegated {
+                    address: parse_delegated_signer_address(TEST_G).unwrap(),
+                },
+                ContextRuleSignerInput::External {
+                    verifier: parse_c_strkey_to_smart_account(TEST_C).unwrap(),
+                    pubkey_data: vec![0xa1, 0xb2],
+                },
+            ],
+            vec![ContextRulePolicy::new(
+                parse_c_strkey_to_smart_account(TEST_C).unwrap(),
+                parameter,
+            )],
+        );
+        assert_eq!(
+            build_add_context_rule_args_for_test(&definition).unwrap(),
+            build_add_context_rule_args_for_test(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn rule_create_webauthn_refusal_messages() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (server, _dir) = test_server();
+        seed_rule_create_verifier(sandbox.path());
+        for (marker, id_length, message) in [
+            (
+                2,
+                16,
+                "signers[1].credential_name: public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)",
+            ),
+            (
+                4,
+                0,
+                "signers[1].credential_name: credential_id_b64url is empty (corrupted credential store entry; delete and re-register)",
+            ),
+            (
+                4,
+                192,
+                "signers[1].credential_name: resolved pubkey_data is 257 bytes, max is 256 (OZ MAX_EXTERNAL_KEY_SIZE)",
+            ),
+        ] {
+            save_rule_create_passkey(
+                sandbox.path(),
+                &server.profile_name_for_approval(),
+                marker,
+                id_length,
+            );
+            let error = resolve_signers(
+                &[
+                    RuleCreateSignerArg::Delegated {
+                        address: TEST_G.to_owned(),
+                    },
+                    RuleCreateSignerArg::Webauthn {
+                        credential_name: "laptop".to_owned(),
+                    },
+                ],
+                &server,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(error.message, message);
+        }
+    }
+
+    #[test]
+    fn rule_create_signer_fault_messages() {
+        for (fault, message) in [
+            (SignerInputFault::KeyDataEmpty, "signers[3].pubkey_data_hex: decodes to empty key data".to_owned()),
+            (SignerInputFault::KeyDataTooLong { got: 257 }, "signers[3].pubkey_data_hex: decodes to 257 bytes, max is 256 (OZ MAX_EXTERNAL_KEY_SIZE)".to_owned()),
+            (SignerInputFault::AddressKind, format!("signers[3]: {}", SignerInputFault::AddressKind)),
+        ] {
+            let error = rule_definition_error(RuleDefinitionError::Signer { index: 3, fault });
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(error.message, message);
+        }
+    }
+
+    async fn rule_create_auth_ids_refusal(ids: Vec<u32>, message: &str) {
+        use std::sync::atomic::Ordering;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (server, rpc, reads) = rule_create_spy_server(sandbox.path()).await;
+        let mut args = rule_create_test_args(vec![RuleCreateSignerArg::Delegated {
+            address: TEST_G.to_owned(),
+        }]);
+        args.auth_rule_ids = ids;
+        let error = server
+            .call_stellar_rule_create(args.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(error.message, message);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(rpc.received_requests().await.unwrap().is_empty());
+        let store_path = server
+            .resolve_approval_dir()
+            .unwrap()
+            .join(format!("{}.toml", server.profile_name_for_approval()));
+        assert!(PendingApprovalStore::open(store_path).unwrap().is_empty());
+        args.auth_rule_ids = (0..8).collect();
+        assert!(check_auth_rule_ids(&args.auth_rule_ids).is_ok());
+        if let Err(error) = server.call_stellar_rule_create(args).await {
+            assert!(!error.message.contains("auth_rule_ids"));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn rule_create_rejects_too_many_auth_rule_ids_before_effects() {
+        rule_create_auth_ids_refusal(
+            (0..9).collect(),
+            "auth_rule_ids must have at most 8 entries, got 9",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn rule_create_rejects_empty_auth_rule_ids_before_effects() {
+        rule_create_auth_ids_refusal(vec![], "auth_rule_ids must be non-empty").await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn rule_create_signer_count_precedes_credential_lookup() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (server, _dir) = test_server();
+        let args = rule_create_test_args(vec![
+            RuleCreateSignerArg::Webauthn {
+                credential_name: "missing".to_owned()
+            };
+            16
+        ]);
+        let error = server.call_stellar_rule_create(args).await.unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(
+            error.message,
+            "signers must have at most 15 entries (OZ MAX_SIGNERS), got 16"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn duplicate_snapshot_commit_leaves_approval_unspent() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let rpc = wiremock::MockServer::start().await;
+        let mut snapshot = valid_rule_definition_snapshot();
+        snapshot.signers.push(snapshot.signers[0].clone());
+        let (server, args, path, record) =
+            attested_commit_with_snapshot_and_memory_record(sandbox.path(), rpc.uri(), snapshot)
+                .await;
+        let nonce = args.approval_nonce.clone();
+        let error = server
+            .call_stellar_rule_create_commit(args)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            error
+                .message
+                .starts_with("simulation.divergence: snapshot reconstruction failed")
+        );
+        assert_eq!(
+            stored_kind(&path, &nonce).kind_name(),
+            "RuleProposalSimulated"
+        );
+        assert_eq!(record.load().unwrap(), None);
+        assert!(rpc.received_requests().await.unwrap().is_empty());
+    }
+
+    fn rule_create_test_args(signers: Vec<RuleCreateSignerArg>) -> StellarRuleCreateArgs {
+        StellarRuleCreateArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            smart_account: TEST_SMART_ACCOUNT.to_owned(),
+            context: "default".to_owned(),
+            name: "rule".to_owned(),
+            valid_until: None,
+            signers,
+            policies: vec![],
+            auth_rule_ids: vec![0],
+            accept_mutable_verifier: false,
+            accept_unknown_verifier: false,
+            accept_no_delegated_fallback: true,
+        }
+    }
+
     /// A testnet profile with a `Noop` policy engine (so no signed policy file
     /// is required), a profile name of its own, and its audit log under `dir`.
     ///
@@ -2022,8 +2520,8 @@ mod tests {
     fn test_server() -> (WalletServer, tempfile::TempDir) {
         // The audit pre-flight in both tools requires a loadable chain key,
         // so the fixture installs the mock store and seeds a key at the
-        // profile's derived coordinate. Callers that install their own mock
-        // store BEFORE this fixture get the seed on that store; every test
+        // profile's derived coordinate. The install replaces any earlier mock
+        // store, so the seed lands on the fresh store; every test
         // using this fixture is `#[serial(keyring)]`.
         stellar_agent_test_support::keyring_mock::install().ok();
         let dir = tempfile::tempdir().expect("tempdir for the test server");
@@ -2118,7 +2616,10 @@ mod tests {
             address: TEST_G.to_owned(),
         }];
         let resolved = resolve_signers(&signers, &server).unwrap();
-        assert!(resolved.has_delegated);
+        assert!(
+            matches!(&resolved.typed[0], ContextRuleSignerInput::Delegated { address }
+            if *address == parse_delegated_signer_address(TEST_G).unwrap())
+        );
         assert_eq!(resolved.snapshot.len(), 1);
         assert!(
             resolved.snapshot[0].is_proposer,
@@ -2248,10 +2749,12 @@ mod tests {
             address: TEST_G_2.to_owned(),
         };
 
-        let contract_rule =
-            resolve_signers(&[contract_delegate, external.clone()], &server).unwrap();
-        assert!(!contract_rule.has_delegated);
-        let err = no_delegated_fallback_refusal(&contract_rule, false).unwrap_err();
+        let build = |signers, accept| {
+            let mut args = rule_create_test_args(signers);
+            args.accept_no_delegated_fallback = accept;
+            build_rule_definition(&args, RuleContext::Default, &server)
+        };
+        let err = build(vec![contract_delegate.clone(), external.clone()], false).unwrap_err();
         assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
         assert!(
             err.message
@@ -2259,11 +2762,9 @@ mod tests {
             "{}",
             err.message
         );
-        assert!(no_delegated_fallback_refusal(&contract_rule, true).is_ok());
-
-        let account_rule = resolve_signers(&[account_delegate, external], &server).unwrap();
-        assert!(account_rule.has_delegated);
-        assert!(no_delegated_fallback_refusal(&account_rule, false).is_ok());
+        assert!(build(vec![contract_delegate.clone(), external.clone()], true).is_ok());
+        assert!(build(vec![account_delegate, external], false).is_ok());
+        assert!(build(vec![contract_delegate], false).is_ok());
     }
 
     #[test]
@@ -2279,7 +2780,10 @@ mod tests {
             pubkey_data_hex: "ab".repeat(65),
         }];
         let resolved = resolve_signers(&signers, &server).unwrap();
-        assert!(!resolved.has_delegated);
+        assert!(
+            matches!(&resolved.typed[0], ContextRuleSignerInput::External { pubkey_data, .. }
+            if pubkey_data.len() == 65)
+        );
         assert!(!resolved.snapshot[0].is_proposer);
         assert_eq!(
             resolved.snapshot[0].pubkey_data.as_ref().map(Vec::len),
@@ -3805,9 +4309,16 @@ mod tests {
         let (server, args, store_path, record) =
             attested_commit_with_snapshot_and_memory_record(dir.path(), rpc.uri(), empty_ext).await;
         let nonce = args.approval_nonce.clone();
-        let result = server.call_stellar_rule_create_commit(args).await.unwrap();
-        let (code, _, _) = crate::tools::common::assert_business_envelope(&result);
-        assert_eq!(code, "sa.auth_entry_construction_failed");
+        let error = server
+            .call_stellar_rule_create_commit(args)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            error
+                .message
+                .starts_with("simulation.divergence: snapshot reconstruction failed")
+        );
         assert_eq!(rpc.accepted(), 0);
         assert_eq!(
             stored_kind(&store_path, &nonce).kind_name(),
