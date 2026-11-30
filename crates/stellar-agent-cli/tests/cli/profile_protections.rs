@@ -1,0 +1,469 @@
+//! Subprocess integration tests for profile protections: `profile init`,
+//! `profile show`, explicit selection, and the CLI runtime write latch.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test assertions"
+)]
+
+use std::path::Path;
+use std::process::Command;
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::Value;
+use stellar_agent_core::profile::loader::save_new_to_dir;
+use stellar_agent_core::profile::protections::{
+    PROTECTED_WRITES_UNAVAILABLE_CODE, ProtectionSetting,
+};
+use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_test_support::ConnectionCounter;
+
+const HEADLESS_KEY: [u8; 32] = [0x6c; 32];
+const ACCOUNT_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+const UNSET_SECRET_ENV: &str = "STELLAR_AGENT_PROTECTIONS_TEST_UNSET_SECRET";
+
+struct Run {
+    code: i32,
+    envelope: Value,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn error_code(&self) -> Option<&str> {
+        self.envelope["error"]["code"].as_str()
+    }
+}
+
+fn command_in(home: &Path, args: &[&str]) -> Command {
+    let mut command = stellar_agent_test_support::cli_child::cli_command(
+        env!("CARGO_BIN_EXE_stellar-agent"),
+        home,
+    )
+    .expect("isolated CLI child");
+    command
+        .args(args)
+        .env("STELLAR_AGENT_HOME", home)
+        .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
+        .env(
+            "STELLAR_AGENT_HEADLESS_KEYRING_KEY",
+            URL_SAFE_NO_PAD.encode(HEADLESS_KEY),
+        )
+        .env_remove(UNSET_SECRET_ENV)
+        .env_remove("STELLAR_AGENT_PROFILE")
+        .env_remove("STELLAR_AGENT_CHAIN_ID")
+        .env_remove("STELLAR_AGENT_PROTECTIONS")
+        .env_remove("STELLAR_AGENT_RPC_URL")
+        .env_remove("STELLAR_AGENT_SECONDARY_RPC_URL")
+        .env_remove("STELLAR_AGENT_ORACLE_PROVIDER_URL")
+        .env_remove("STELLAR_AGENT_MCP_SIGNER_DEFAULT");
+    command
+}
+
+fn run_command(mut command: Command) -> Run {
+    let output = command.output().expect("stellar-agent binary must run");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let envelope = stdout
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with('{'))
+        .map(|line| serde_json::from_str(line).expect("the envelope line is JSON"))
+        .unwrap_or(Value::Null);
+    Run {
+        code: output.status.code().expect("process must exit with a code"),
+        envelope,
+        stdout,
+        stderr,
+    }
+}
+
+fn run_in(home: &Path, args: &[&str]) -> Run {
+    run_command(command_in(home, args))
+}
+
+#[test]
+fn init_authors_a_protected_testnet_profile() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let init = run_in(
+        home.path(),
+        &[
+            "profile",
+            "init",
+            "--profile",
+            "p",
+            "--network",
+            "testnet",
+            "--protections",
+            "mainnet-equivalent",
+        ],
+    );
+    assert_eq!(
+        init.code, 0,
+        "stdout={} stderr={}",
+        init.stdout, init.stderr
+    );
+    assert_eq!(init.envelope["data"]["protections"], "mainnet-equivalent");
+    assert!(
+        init.envelope["data"]["next_steps"][0]
+            .as_str()
+            .unwrap()
+            .contains(PROTECTED_WRITES_UNAVAILABLE_CODE),
+        "{}",
+        init.envelope
+    );
+    assert!(
+        !home.path().join("policies/p.toml").exists(),
+        "protected testnet init must not generate a policy file"
+    );
+
+    let raw = std::fs::read_to_string(home.path().join("profiles/p.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&raw).unwrap();
+    assert_eq!(doc["version"].as_integer(), Some(3));
+    assert_eq!(doc["protections"].as_str(), Some("mainnet-equivalent"));
+
+    let show = run_in(home.path(), &["profile", "show", "--profile", "p"]);
+    assert_eq!(
+        show.code, 0,
+        "stdout={} stderr={}",
+        show.stdout, show.stderr
+    );
+    assert_eq!(show.envelope["data"]["version"], 3);
+    assert_eq!(show.envelope["data"]["protections"], "mainnet-equivalent");
+}
+
+#[test]
+fn init_refuses_mainnet_with_standard_and_writes_nothing() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let init = run_in(
+        home.path(),
+        &[
+            "profile",
+            "init",
+            "--profile",
+            "p",
+            "--network",
+            "mainnet",
+            "--rpc-url",
+            "https://rpc.example",
+            "--protections",
+            "standard",
+        ],
+    );
+    assert_eq!(
+        init.code, 1,
+        "stdout={} stderr={}",
+        init.stdout, init.stderr
+    );
+    assert_eq!(init.error_code(), Some("validation.config_invalid"));
+    assert!(!home.path().join("profiles/p.toml").exists());
+    assert!(!home.path().join("policies/p.toml").exists());
+}
+
+#[test]
+fn init_without_the_flag_writes_no_key() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+
+    let testnet = run_in(
+        home.path(),
+        &[
+            "profile",
+            "init",
+            "--profile",
+            "t",
+            "--network",
+            "testnet",
+            "--engine",
+            "noop",
+        ],
+    );
+    assert_eq!(testnet.code, 0, "{}", testnet.stdout);
+    assert_eq!(testnet.envelope["data"]["protections"], "standard");
+    let t_doc: toml::Table =
+        toml::from_str(&std::fs::read_to_string(home.path().join("profiles/t.toml")).unwrap())
+            .unwrap();
+    assert_eq!(t_doc["version"].as_integer(), Some(2));
+    assert!(!t_doc.contains_key("protections"));
+
+    let mainnet = run_in(
+        home.path(),
+        &[
+            "profile",
+            "init",
+            "--profile",
+            "m",
+            "--network",
+            "mainnet",
+            "--rpc-url",
+            "https://rpc.example",
+            "--engine",
+            "noop",
+        ],
+    );
+    assert_eq!(mainnet.code, 0, "{}", mainnet.stdout);
+    assert_eq!(
+        mainnet.envelope["data"]["protections"],
+        "mainnet-equivalent"
+    );
+    let m_doc: toml::Table =
+        toml::from_str(&std::fs::read_to_string(home.path().join("profiles/m.toml")).unwrap())
+            .unwrap();
+    assert_eq!(m_doc["version"].as_integer(), Some(2));
+    assert!(!m_doc.contains_key("protections"));
+}
+
+#[test]
+fn the_environment_never_selects_a_protected_testnet_profile() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let init = run_in(
+        home.path(),
+        &[
+            "profile",
+            "init",
+            "--profile",
+            "p",
+            "--network",
+            "testnet",
+            "--protections",
+            "mainnet-equivalent",
+            "--engine",
+            "noop",
+        ],
+    );
+    assert_eq!(init.code, 0, "{}", init.stdout);
+
+    let mut env_cmd = command_in(home.path(), &["counterparty", "list"]);
+    env_cmd.env("STELLAR_AGENT_PROFILE", "p");
+    let env_run = run_command(env_cmd);
+    assert_eq!(env_run.code, 1, "{}", env_run.stdout);
+    assert_eq!(
+        env_run.error_code(),
+        Some("profile.mainnet_requires_explicit_profile")
+    );
+
+    let flag_run = run_in(home.path(), &["counterparty", "list", "--profile", "p"]);
+    assert_eq!(
+        flag_run.code, 0,
+        "stdout={} stderr={}",
+        flag_run.stdout, flag_run.stderr
+    );
+}
+
+#[test]
+fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let counter = ConnectionCounter::start().unwrap();
+    let rpc_url = counter.https_uri().replacen("https://", "http://", 1);
+
+    let protected = Profile::builder_testnet_named("prot", "s", "a", "n", "a")
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .rpc_url(&rpc_url)
+        .audit_log_path(home.path().join("audit/prot.jsonl"))
+        .with_noop_engine()
+        .build();
+    save_new_to_dir("prot", &protected, &home.path().join("profiles")).unwrap();
+
+    let pay_args = |profile: &'static str| -> [&'static str; 9] {
+        [
+            "pay",
+            ACCOUNT_G,
+            "1 XLM",
+            "--profile",
+            profile,
+            "--source",
+            ACCOUNT_G,
+            "--secret-env",
+            UNSET_SECRET_ENV,
+        ]
+    };
+    let asset = format!("USDC:{ACCOUNT_G}");
+    let trustline_args = |profile: &'static str| {
+        [
+            "trustline",
+            "--profile",
+            profile,
+            "--from",
+            ACCOUNT_G,
+            "--asset",
+            asset.as_str(),
+        ]
+    };
+
+    for args in [
+        pay_args("prot").as_slice(),
+        trustline_args("prot").as_slice(),
+    ] {
+        let run = run_in(home.path(), args);
+        assert_eq!(run.code, 1, "stdout={} stderr={}", run.stdout, run.stderr);
+        assert_eq!(
+            run.error_code(),
+            Some(PROTECTED_WRITES_UNAVAILABLE_CODE),
+            "stdout={} stderr={}",
+            run.stdout,
+            run.stderr
+        );
+    }
+    assert_eq!(
+        counter.accepted().unwrap(),
+        0,
+        "a latched write verb must send zero RPC requests"
+    );
+
+    let standard = Profile::builder_testnet_named("std", "s", "a", "n", "a")
+        .protections(ProtectionSetting::Standard)
+        .rpc_url(&rpc_url)
+        .audit_log_path(home.path().join("audit/std.jsonl"))
+        .with_noop_engine()
+        .build();
+    assert_eq!(standard.version, 2);
+    save_new_to_dir("std", &standard, &home.path().join("profiles")).unwrap();
+
+    let std_pay = run_in(home.path(), &pay_args("std"));
+    assert_eq!(std_pay.code, 1, "{}", std_pay.stdout);
+    assert_eq!(
+        std_pay.error_code(),
+        Some("network.endpoint_identity_unavailable"),
+        "expected the standard profile to pass the latch and reach the endpoint check: {}",
+        std_pay.stdout
+    );
+
+    let std_trustline = run_in(home.path(), &trustline_args("std"));
+    assert_eq!(std_trustline.code, 1, "{}", std_trustline.stdout);
+    assert_eq!(
+        std_trustline.error_code(),
+        Some("network.endpoint_identity_unavailable"),
+        "expected the standard profile to pass the latch and reach the endpoint check: {}",
+        std_trustline.stdout
+    );
+    assert!(
+        counter.accepted().unwrap() > 0,
+        "standard testnet write verbs must reach the RPC double"
+    );
+}
+
+/// A mainnet file with `protections = "standard"` and a version 2 protected
+/// testnet file report `validation.config_invalid` on `pay`, `trustline`, and
+/// a smart-account command.
+#[test]
+fn protection_load_errors_report_config_invalid_on_every_write_surface() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let profiles = home.path().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("mstd.toml"),
+        "version = 2\nchain_id = \"stellar:mainnet\"\nprotections = \"standard\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profiles.join("v2prot.toml"),
+        "version = 2\nchain_id = \"stellar:testnet\"\nprotections = \"mainnet-equivalent\"\n",
+    )
+    .unwrap();
+    let asset = format!("USDC:{ACCOUNT_G}");
+    for profile in ["mstd", "v2prot"] {
+        let pay = [
+            "pay",
+            ACCOUNT_G,
+            "1 XLM",
+            "--profile",
+            profile,
+            "--source",
+            ACCOUNT_G,
+            "--secret-env",
+            UNSET_SECRET_ENV,
+        ];
+        let trustline = [
+            "trustline",
+            "--profile",
+            profile,
+            "--from",
+            ACCOUNT_G,
+            "--asset",
+            asset.as_str(),
+        ];
+        let list_intents = ["smart-account", "list-intents", "--profile", profile];
+        for args in [
+            pay.as_slice(),
+            trustline.as_slice(),
+            list_intents.as_slice(),
+        ] {
+            let run = run_in(home.path(), args);
+            assert_eq!(
+                run.code, 1,
+                "{args:?}: stdout={} stderr={}",
+                run.stdout, run.stderr
+            );
+            assert_eq!(
+                run.error_code(),
+                Some("validation.config_invalid"),
+                "{args:?}: stdout={}",
+                run.stdout
+            );
+        }
+    }
+}
+
+/// The synthesized `default` profile passes the latch only when no stored
+/// profile entry exists. A `default.toml` symlink into a directory without
+/// search permission refuses `pay` before any RPC request.
+#[cfg(unix)]
+#[test]
+#[allow(
+    clippy::print_stderr,
+    reason = "the skip notice tells the runner why the permission test asserted nothing"
+)]
+fn an_unreadable_stored_profile_refuses_a_write_verb() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let counter = ConnectionCounter::start().unwrap();
+    let rpc_url = counter.https_uri().replacen("https://", "http://", 1);
+    let locked = home.path().join("locked");
+    let profiles = home.path().join("profiles");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::create_dir_all(&profiles).unwrap();
+    let stored = locked.join("default.toml");
+    std::fs::write(
+        &stored,
+        "version = 3\nchain_id = \"stellar:testnet\"\nprotections = \"mainnet-equivalent\"\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&stored, profiles.join("default.toml")).unwrap();
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A process with CAP_DAC_OVERRIDE searches the directory despite its mode.
+    let searchable = std::fs::metadata(&stored).is_ok();
+    let run = run_in(
+        home.path(),
+        &[
+            "pay",
+            ACCOUNT_G,
+            "1 XLM",
+            "--source",
+            ACCOUNT_G,
+            "--secret-env",
+            UNSET_SECRET_ENV,
+            "--rpc-url",
+            &rpc_url,
+        ],
+    );
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if searchable {
+        eprintln!("skipped: the test runs with permission to search a mode 000 directory");
+        return;
+    }
+    assert_eq!(run.code, 1, "stdout={} stderr={}", run.stdout, run.stderr);
+    assert_eq!(
+        run.error_code(),
+        Some("validation.config_invalid"),
+        "stdout={} stderr={}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        counter.accepted().unwrap(),
+        0,
+        "a refused write sends no RPC request"
+    );
+}

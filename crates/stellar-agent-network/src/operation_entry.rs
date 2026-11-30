@@ -1,10 +1,12 @@
 //! The business-id entry both binaries share on their value paths.
 //!
-//! A mainnet value call names itself with a business id. The helpers here build
-//! the canonical intent of a classic request and the record slot that binds it.
-//! They look the record up and open it, and render the answer a retry of a
-//! retained operation receives. On every other chain a business id is validated
-//! and echoed, and no record exists.
+//! Shared entry requires a business id on every protected profile, mainnet or
+//! protected testnet, and accepts an optional id on standard testnet. The
+//! helpers here build the canonical intent of a classic request and the record
+//! slot that binds it, look the record up and open it, and render the answer a
+//! retry of a retained operation receives. Current CLI and MCP surface
+//! execution routing still creates retained records only on mainnet and echoes
+//! supplied ids on standard testnet.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -1158,7 +1160,7 @@ pub fn replay_next(view: &OperationView) -> &'static str {
     }
 }
 
-/// The answer a call under a retained business id receives in place of new
+/// The answer a call under an operation view receives in place of new
 /// work: `{status: "replayed", business_id, operation: {id, state, tx_hash,
 /// ledger, error_code}, next}`. A payment record also carries `destination`
 /// or `destinations`; a tombstone carries neither.
@@ -1167,7 +1169,7 @@ pub fn replay_json(view: &OperationView) -> Value {
     let result = view.result.as_ref();
     let mut replay = json!({
         "status": "replayed",
-        "business_id": view.business_id.as_str(),
+        "business_id": view.business_id.as_ref().map(BusinessId::as_str),
         "operation": {
             "id": view.operation_id.to_hex(),
             "state": view.state.wire_name(),
@@ -1192,20 +1194,22 @@ pub fn replay_json(view: &OperationView) -> Value {
 
 /// The business id a value call enters with.
 ///
-/// A mainnet profile requires one; every other chain validates a supplied id
-/// and keeps no record of it.
+/// Every protected profile (mainnet or protected testnet) requires one. A
+/// standard testnet profile validates a supplied id and returns `None` when
+/// omitted.
 ///
 /// # Errors
 ///
-/// `validation.business_id_required` for a mainnet call without an id, and
-/// `validation.business_id_invalid` for a malformed one.
+/// `validation.business_id_required` for a protected call without an id or an
+/// explicitly empty id, and `validation.business_id_invalid` for a malformed
+/// one.
 pub fn entry_business_id(
     profile: &Profile,
     raw: Option<&str>,
 ) -> Result<Option<BusinessId>, WalletError> {
     match raw {
         Some(raw) => BusinessId::parse(raw).map(Some),
-        None if profile.chain_id.is_mainnet() => BusinessId::parse("").map(Some),
+        None if profile.protection_requirements().is_protected() => BusinessId::parse("").map(Some),
         None => Ok(None),
     }
 }
@@ -1972,7 +1976,11 @@ fn refuse_foreign_envelope(
     owners: &[OperationView],
     business_id: &BusinessId,
 ) -> Result<(), WalletError> {
-    if !owners.is_empty() && owners.iter().all(|owner| &owner.business_id != business_id) {
+    if !owners.is_empty()
+        && owners
+            .iter()
+            .all(|owner| owner.business_id.as_ref() != Some(business_id))
+    {
         return Err(operation_refusal(WindowStoreError::BusinessIdMismatch));
     }
     Ok(())
@@ -2306,7 +2314,14 @@ pub(crate) mod tests {
     fn view(state: OperationState, compacted: bool) -> OperationView {
         OperationView {
             operation_id: OperationId::from_bytes([0x5a; 16]),
-            business_id: BusinessId::parse("order-7").unwrap(),
+            business_id: Some(BusinessId::parse("order-7").unwrap()),
+            provenance: crate::policy_state::OperationProvenance::for_requirements(
+                stellar_agent_core::profile::ProtectionRequirements::derive(
+                    stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                    None,
+                )
+                .unwrap(),
+            ),
             state,
             tool: None,
             kind: None,
@@ -2370,6 +2385,158 @@ pub(crate) mod tests {
                 "next": "wait",
             })
         );
+    }
+
+    /// Protected testnet and mainnet require a business id at shared entry;
+    /// standard testnet allows None while preserving valid, empty, and malformed
+    /// validation codes.
+    #[test]
+    #[serial_test::serial]
+    fn protected_entry_requires_an_id() {
+        use stellar_agent_core::profile::ProtectionSetting;
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let standard = Profile::builder_testnet_named(
+            "t1-std",
+            "stellar-agent-signer-t1-std",
+            "acct",
+            "n-svc",
+            "n-acct",
+        )
+        .protections(ProtectionSetting::Standard)
+        .build();
+        let protected = Profile::builder_testnet_named(
+            "t1-prot",
+            "stellar-agent-signer-t1-prot",
+            "acct",
+            "n-svc",
+            "n-acct",
+        )
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .build();
+        let mainnet = Profile::builder_mainnet_named(
+            "t1-main",
+            "https://rpc.example",
+            "stellar-agent-signer-t1-main",
+            "acct",
+            "n-svc",
+            "n-acct",
+        )
+        .build();
+
+        assert_eq!(entry_business_id(&standard, None).unwrap(), None);
+        assert_eq!(
+            entry_business_id(&protected, None).unwrap_err().code(),
+            "validation.business_id_required"
+        );
+        assert_eq!(
+            entry_business_id(&mainnet, None).unwrap_err().code(),
+            "validation.business_id_required"
+        );
+
+        for profile in [&standard, &protected, &mainnet] {
+            assert_eq!(
+                entry_business_id(profile, Some("order-1"))
+                    .unwrap()
+                    .map(|id| id.as_str().to_owned()),
+                Some("order-1".to_owned())
+            );
+            assert_eq!(
+                entry_business_id(profile, Some("")).unwrap_err().code(),
+                "validation.business_id_required"
+            );
+            assert_eq!(
+                entry_business_id(profile, Some("has space"))
+                    .unwrap_err()
+                    .code(),
+                "validation.business_id_invalid"
+            );
+            assert_eq!(
+                entry_business_id(profile, Some("é")).unwrap_err().code(),
+                "validation.business_id_invalid"
+            );
+        }
+    }
+
+    /// Shared replay JSON and committed batches distinguish retained ids
+    /// from absent ephemeral ids without fabricating an id.
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn retained_and_absent_ids_render_distinctly() {
+        use crate::policy_state::{
+            EphemeralOperations, OpenOutcome, OpenRequest, OperationKind, OperationProvenance,
+            OperationRecorder, OperationTool, TransitionEvidence,
+        };
+        use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting};
+
+        let retained = view(OperationState::SentOutcomeUnknown, false);
+        assert_eq!(replay_json(&retained)["business_id"], json!("order-7"));
+
+        let mut absent = view(OperationState::Expired, false);
+        absent.business_id = None;
+        absent.provenance = OperationProvenance::for_requirements(
+            ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::Standard))
+                .unwrap(),
+        );
+        let absent_json = replay_json(&absent);
+        assert_eq!(absent_json["business_id"], Value::Null);
+        assert_eq!(absent_json["status"], json!("replayed"));
+        assert_eq!(absent_json["operation"]["state"], json!("expired"));
+
+        let _clock = crate::mainnet::clock::set_now_ms_for_test(1_800_000_000_000);
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let standard = Profile::builder_testnet_named(
+            "t11-ephem",
+            "stellar-agent-signer-t11-ephem",
+            "acct",
+            "n-svc",
+            "n-acct",
+        )
+        .protections(ProtectionSetting::Standard)
+        .build();
+        let mut ephemeral = EphemeralOperations::new(&standard).unwrap();
+        let mut sink = crate::policy_state::operations::tests::Sink::default();
+        let mut recorder =
+            OperationRecorder::ephemeral(&mut ephemeral, &standard, &mut sink, "req-t11").unwrap();
+        let OpenOutcome::New(handle) = recorder
+            .open(&OpenRequest {
+                business_id: None,
+                tool: OperationTool::CliPay,
+                kind: OperationKind::Pay,
+                envelope_xdr: Some("AAAASTORED".to_owned()),
+                intent: IntentSlot::Canonical {
+                    intent_digest: [1; 32],
+                    intent: json!({ "op": "pay" }),
+                },
+                prepared_decision: None,
+                rule_ttl_ms: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected New");
+        };
+        recorder
+            .transition(
+                handle.id(),
+                None,
+                OperationState::Expired,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        let edges: Vec<_> = recorder.take_committed().into_iter().collect();
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[0].operation_id(), handle.id());
+        assert_eq!(edges[0].state(), OperationState::Prepared);
+        assert!(edges[0].business_id().is_none());
+        assert_eq!(edges[1].operation_id(), handle.id());
+        assert_eq!(edges[1].state(), OperationState::Expired);
+        assert!(edges[1].business_id().is_none());
     }
 
     /// Every result shape of `result_destinations` and its literal members.
@@ -2577,7 +2744,7 @@ pub(crate) mod tests {
             let opened = fx
                 .recorder()
                 .open(&OpenRequest {
-                    business_id: BusinessId::parse(&format!("order-{index}")).unwrap(),
+                    business_id: Some(BusinessId::parse(&format!("order-{index}")).unwrap()),
                     tool: OperationTool::CliPay,
                     kind: OperationKind::Pay,
                     intent: intent_slot.clone(),
@@ -2598,7 +2765,11 @@ pub(crate) mod tests {
             let status = OperationStatus::new(&fx.store, &fx.profile);
             assert!(status.view(&business_id).unwrap().is_some(), "{name}");
             let listed: Vec<OperationView> = status.list_since(0).unwrap();
-            assert!(listed.iter().any(|view| view.business_id == business_id));
+            assert!(
+                listed
+                    .iter()
+                    .any(|view| view.business_id.as_ref() == Some(&business_id))
+            );
             let before = std::fs::read(fx.store.path()).unwrap();
             let result = canonical_slot_intent(handle.intent(), &admitted);
             assert_eq!(std::fs::read(fx.store.path()).unwrap(), before, "{name}");
@@ -3048,7 +3219,7 @@ pub(crate) mod tests {
             let opened = fx
                 .recorder()
                 .open(&OpenRequest {
-                    business_id: BusinessId::parse("order-1").unwrap(),
+                    business_id: Some(BusinessId::parse("order-1").unwrap()),
                     tool: crate::policy_state::OperationTool::CliPay,
                     kind: OperationKind::Pay,
                     intent: IntentSlot::Envelope {

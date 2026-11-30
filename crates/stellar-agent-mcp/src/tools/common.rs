@@ -11673,7 +11673,7 @@ pub(crate) mod tests {
                     _ => view.intent_digest,
                 };
                 let request = OpenRequest {
-                    business_id: BusinessId::parse(&fresh).unwrap(),
+                    business_id: Some(BusinessId::parse(&fresh).unwrap()),
                     tool: view.tool.unwrap(),
                     kind: view.kind.unwrap(),
                     intent: operation_entry::envelope_slot(
@@ -13640,7 +13640,7 @@ pub(crate) mod tests {
                     .operation_step(|recorder| {
                         recorder
                             .open(&OpenRequest {
-                                business_id: old_id.clone(),
+                                business_id: Some(old_id.clone()),
                                 tool: OperationTool::StellarPay,
                                 kind: OperationKind::Pay,
                                 intent: stellar_agent_network::operation_entry::envelope_slot(
@@ -18712,6 +18712,11 @@ mod restricted_nonce_tests {
         let grants = root.join("grants.toml");
         let destination = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
         let binding = AttestationBinding::new("restricted", "stellar:testnet");
+        let requirements = stellar_agent_core::profile::ProtectionRequirements::derive(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            None,
+        )
+        .unwrap();
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let grant = record_first_invoke_grant(
             "restricted",
@@ -18739,6 +18744,7 @@ mod restricted_nonce_tests {
                 profile_name: "restricted",
                 attestation_key: &[0xdd; 32],
                 attestation_binding: &binding,
+                requirements,
                 authoritative_destination: destination,
                 authoritative_asset: "XLM",
                 authoritative_amount_stroops: 1,
@@ -18761,6 +18767,7 @@ mod restricted_nonce_tests {
                 profile_name: "restricted",
                 attestation_key: &[0xdd; 32],
                 attestation_binding: &binding,
+                requirements,
                 authoritative_destination: destination,
                 authoritative_asset: "XLM",
                 authoritative_amount_stroops: 1,

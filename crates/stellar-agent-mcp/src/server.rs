@@ -151,7 +151,8 @@ impl ProfileMetadataResource {
     }
 }
 
-/// Whether a call of the tool `descriptor` describes reads the halt marker.
+/// Whether a call of the tool `descriptor` describes runs the halt check and
+/// the protected-testnet write latch.
 ///
 /// Only a tool that declares itself read-only on both axes, `read_only_hint`
 /// and a [`ToolValueKind::ReadOnly`] value kind, skips the check. Every other
@@ -1255,12 +1256,16 @@ impl WalletServer {
             .or_else(|| self.context.secondary_rpc_url.clone()))
     }
 
-    /// Returns the halt refusal for a call of `tool_name`, or `None` when the
-    /// call may proceed.
+    /// Returns the halt or write-latch refusal for a call of `tool_name`, or
+    /// `None` when the call may proceed.
     ///
-    /// The check applies to every tool [`halt_check_applies`] selects; it
-    /// reads the halt marker of [`Self::profile_name_for_approval`] and
-    /// refuses for a valid marker and for one that cannot be read.
+    /// The check applies to every tool [`halt_check_applies`] selects. It runs
+    /// [`halt::ensure_not_halted`] on [`Self::profile_name_for_approval`]
+    /// first, then runs
+    /// [`runtime_write_latch`](stellar_agent_core::profile::protections::runtime_write_latch)
+    /// on the protection requirements of [`Self::security_profile`], the
+    /// profile the security checks read, so a protected testnet profile keeps
+    /// refusing even if the file changes or disappears on disk.
     pub(crate) fn halt_refusal_for_tool(
         &self,
         tool_name: &str,
@@ -1268,13 +1273,20 @@ impl WalletServer {
         if !halt_check_applies(self.tool_registry.get(tool_name)) {
             return None;
         }
-        halt::ensure_not_halted(&self.profile_name_for_approval())
+        let name = self.profile_name_for_approval();
+        halt::ensure_not_halted(&name)
+            .and_then(|()| {
+                stellar_agent_core::profile::protections::runtime_write_latch(
+                    &name,
+                    self.security_profile().protection_requirements(),
+                )
+            })
             .err()
             .map(|error| {
                 tracing::warn!(
                     tool = %stellar_agent_toolsets::sanitise_display(tool_name, 128),
                     code = error.code(),
-                    "stellar-agent-mcp: tool call refused: the profile is halted"
+                    "stellar-agent-mcp: tool call refused"
                 );
                 crate::tools::common::business_error_result(error.code(), error.to_string())
             })
@@ -1500,16 +1512,19 @@ impl WalletServer {
 impl ServerHandler for WalletServer {
     /// Dispatches one `tools/call` request.
     ///
-    /// Every tool call passes here. The halt check is the first step: a tool
-    /// whose descriptor is not read-only refuses with `profile.halted` or
-    /// `profile.halt_unreadable` before its handler runs, so before any
-    /// keyring access, policy evaluation, store reload, or network request of
-    /// the call. A `stellar_toolset_invoke` call is decided by the
+    /// Every tool call passes here. The halt check and the protected-testnet
+    /// write latch run first: a tool whose descriptor is not read-only refuses
+    /// with `profile.halted`, `profile.halt_unreadable`, or
+    /// `profile.protected_writes_unavailable` before its handler runs, so
+    /// before any keyring access, policy evaluation, store reload, or network
+    /// request of the call. A `stellar_toolset_invoke` call is decided by the
     /// descriptor of the tool its action routes to. The server checks before
     /// dispatch. The toolset handler checks the routed action again before its
-    /// gates. The marker is read at each check, so a halt set while the server
-    /// runs takes effect at the next check, and a lifted halt without a
-    /// restart.
+    /// gates. The marker and on-disk profile are read at each check, so a halt
+    /// set while the server runs takes effect at the next check, and a lifted
+    /// halt without a restart. The protection requirements of the profile the
+    /// security checks read are also checked, so a protected testnet profile keeps refusing
+    /// even if its file changes or disappears on disk.
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,

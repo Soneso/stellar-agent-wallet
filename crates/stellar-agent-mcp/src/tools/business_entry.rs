@@ -1374,7 +1374,7 @@ impl WalletServer {
                 binding
                     .owners
                     .iter()
-                    .any(|owner| &owner.business_id == business_id)
+                    .any(|owner| owner.business_id.as_ref() == Some(business_id))
             });
         if bound {
             Ok(())
@@ -1491,7 +1491,7 @@ impl WalletServer {
             return Ok(None);
         };
         let request = stellar_agent_network::policy_state::OpenRequest {
-            business_id: id,
+            business_id: Some(id),
             tool,
             kind,
             intent: stellar_agent_network::policy_state::IntentSlot::X402 {
@@ -2237,7 +2237,14 @@ mod tests {
     fn data_of(destinations: PaymentDestinations, compacted: bool) -> Value {
         let view = OperationView {
             operation_id: OperationId::from_bytes([0x5a; 16]),
-            business_id: BusinessId::parse("order-7").unwrap(),
+            business_id: Some(BusinessId::parse("order-7").unwrap()),
+            provenance: stellar_agent_network::policy_state::OperationProvenance::for_requirements(
+                stellar_agent_core::profile::ProtectionRequirements::derive(
+                    stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                    None,
+                )
+                .unwrap(),
+            ),
             state: OperationState::Sending,
             tool: None,
             kind: Some(OperationKind::Pay),

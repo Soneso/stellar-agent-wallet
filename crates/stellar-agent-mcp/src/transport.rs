@@ -75,7 +75,7 @@ pub use stellar_agent_core::profile::name::{
 /// # Errors
 ///
 /// The [`ProfileLoadError`](stellar_agent_core::profile::loader::ProfileLoadError)
-/// of the load, or the refusal of an implicitly selected mainnet profile.
+/// of the load, or the refusal of an implicitly selected protected profile.
 pub fn load_selected_profile(
     resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
 ) -> Result<
@@ -91,7 +91,7 @@ pub fn load_selected_profile(
     } else {
         loader::load_default_or_testnet_fallback()?
     };
-    stellar_agent_core::profile::check_mainnet_selection(&profile, resolved)?;
+    stellar_agent_core::profile::check_explicit_selection(&profile, resolved)?;
     Ok((profile, origin))
 }
 

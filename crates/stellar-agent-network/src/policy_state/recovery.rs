@@ -3007,7 +3007,9 @@ pub fn canonical_retry_fixture(
     let mut audit = Discard;
     let mut recorder = OperationRecorder::new(store, profile, &mut audit, "retry-fixture");
     let OpenOutcome::New(handle) = recorder.open(&OpenRequest {
-        business_id: BusinessId::parse(business_id).map_err(|error| invalid(error.to_string()))?,
+        business_id: Some(
+            BusinessId::parse(business_id).map_err(|error| invalid(error.to_string()))?,
+        ),
         tool: OperationTool::CliPay,
         kind: OperationKind::Pay,
         intent: IntentSlot::Canonical {
@@ -5723,7 +5725,7 @@ mod tests {
         let unsigned = crate::mainnet::fixtures::unsigned_envelope();
         let xdr = unsigned.envelope_xdr();
         let mut request = OpenRequest {
-            business_id: BusinessId::parse("order-1").unwrap(),
+            business_id: Some(BusinessId::parse("order-1").unwrap()),
             tool: OperationTool::CliPay,
             kind: OperationKind::Pay,
             intent: IntentSlot::Envelope {

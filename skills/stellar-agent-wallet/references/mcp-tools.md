@@ -47,11 +47,12 @@ approval attestations) see `./approvals-and-audit.md` and `./security.md`.
 
 - One process: the `stellar-agent-mcp` binary. It serves one profile, selected
   by `--profile <NAME>`, then `STELLAR_AGENT_PROFILE`, then the name `default`,
-  and bound for the life of the process. A mainnet profile loads only with
-  `--profile <NAME>`; the environment variable and the `default` fallback never
-  select it. Everything else comes from that profile: network, keyring
-  coordinates, and policy engine. The server also accepts
-  `--help` and `--version`; any other argument exits with usage code 2.
+  and bound for the life of the process. A mainnet profile or a protected
+  testnet profile loads only with `--profile <NAME>`; the environment variable
+  and the `default` fallback never select it. Everything else comes from that
+  profile: network, protection level, keyring coordinates, and policy engine.
+  The server also accepts `--help` and `--version`; any other argument exits
+  with usage code 2.
 - Transport: MCP JSON-RPC over stdio (newline-delimited). `stdout` is the
   protocol wire; logs go to `stderr` (already redacted). The transport enforces a
   1 MiB maximum length on each inbound line; the server's own outbound frames
@@ -93,15 +94,20 @@ approval attestations) see `./approvals-and-audit.md` and `./security.md`.
   keep answering. An unreadable marker refuses with `profile.halt_unreadable`.
   Neither code is retryable by the agent: stop and report the message to the
   operator, who lifts the halt with `stellar-agent profile resume <name>`.
+- On a protected testnet profile (`protections = "mainnet-equivalent"`), the
+  same set of non-read-only tools refuses after the halt check with
+  `profile.protected_writes_unavailable`, while the read-only tools and the
+  resources keep answering. Stop and report the message to the operator.
 - The server refuses to start when a named profile has no profile file (it is
   never replaced by the first-run testnet fallback), when the profile name is
   not a safe path component, or when the profile file's keyring coordinates name
   a different profile than the one selected, the state a profile file copied
   from another profile is in.
-- A mainnet profile that `STELLAR_AGENT_PROFILE` or the name `default` selects
-  exits with `profile.mainnet_requires_explicit_profile`. The message names
-  the selection source and `stellar-agent-mcp --profile <name>`, and leaves
-  out the requested name, which may be a value typed into the wrong place.
+- A mainnet profile or a protected testnet profile that `STELLAR_AGENT_PROFILE`
+  or the name `default` selects exits with
+  `profile.mainnet_requires_explicit_profile`. The message names the selection
+  source and `stellar-agent-mcp --profile <name>`, and leaves out the requested
+  name, which may be a value typed into the wrong place.
 
 At startup, an invalid V1 owner signature prompts policy review and re-signing, while a policy body error, such as an unknown key, gets no signing hint.
 

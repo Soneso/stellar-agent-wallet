@@ -89,7 +89,7 @@ pub(crate) fn open_record(
     };
     let opened = OperationRecorder::new(&window, profile, &mut Rows, "fixture")
         .open(&OpenRequest {
-            business_id: BusinessId::parse(&entry.approval_nonce).unwrap(),
+            business_id: Some(BusinessId::parse(&entry.approval_nonce).unwrap()),
             tool,
             kind,
             intent,

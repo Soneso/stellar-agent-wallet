@@ -22,7 +22,8 @@ use serde_json::json;
 use serial_test::serial;
 use stellar_agent_core::approval::{ApprovalError, AttestationBinding, ToolsetGrantStore};
 use stellar_agent_core::error::WalletError;
-use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+use stellar_agent_core::profile::ProtectionRequirements;
+use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_network::mainnet::consumed::AuthorizationConsumed;
 use stellar_agent_network::mainnet::restriction::ToolsetRestriction;
 use stellar_agent_network::mainnet::test_support::{AuthorizedSubmissionFixture, FixtureEnvelope};
@@ -43,7 +44,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 const NOW: u64 = 1_800_000_000_000;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const PROFILE: &str = "operator";
-const CHAIN: &str = "stellar:pubnet";
+const CHAIN: &str = "stellar:mainnet";
 const TOOLSET: &str = "pay-toolset";
 const ACTION: &str = "stellar_pay_commit";
 const INSTALL_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -228,6 +229,7 @@ fn leased_restriction(root: &Path, grants: &Path) -> ToolsetRestriction {
     )
     .unwrap();
     let binding = AttestationBinding::new(PROFILE, CHAIN);
+    let requirements = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
     record_first_invoke_grant(
         PROFILE,
         TOOLSET,
@@ -253,6 +255,7 @@ fn leased_restriction(root: &Path, grants: &Path) -> ToolsetRestriction {
         profile_name: PROFILE,
         attestation_key: &KEY,
         attestation_binding: &binding,
+        requirements,
         authoritative_destination: DESTINATION,
         authoritative_asset: "XLM",
         authoritative_amount_stroops: 10,
@@ -274,6 +277,7 @@ fn leased_restriction(root: &Path, grants: &Path) -> ToolsetRestriction {
         profile_name: PROFILE,
         attestation_key: &KEY,
         attestation_binding: &binding,
+        requirements,
         authoritative_destination: DESTINATION,
         authoritative_asset: "XLM",
         authoritative_amount_stroops: 10,

@@ -6,7 +6,7 @@ use crate::policy_state::operations::{
     EvidenceInput, OperationStatus, RecoveryAttempt, RecoveryUpdate,
 };
 use crate::policy_state::store::{
-    WIRE_VERSION_NATIVE_COVERAGE, WIRE_VERSION_RECOVERY_RUN, WireFile, generation_entry_ref,
+    WIRE_VERSION_OPERATION_PROVENANCE, WIRE_VERSION_RECOVERY_RUN, WireFile, generation_entry_ref,
     select_wire_version, strip_native_coverage_for_test,
 };
 use serde_json::{Value, json};
@@ -236,7 +236,7 @@ fn run_wire_and_exposure() {
     .id();
     let attempt = fx.record(id).attempts[0].clone();
     let before = std::fs::read(fx.store.path()).unwrap();
-    assert_eq!(fx.wire().version, WIRE_VERSION_NATIVE_COVERAGE);
+    assert_eq!(fx.wire().version, WIRE_VERSION_OPERATION_PROVENANCE);
     let view = OperationStatus::new(&fx.store, &fx.profile)
         .recovery_run_view(id, 1, 0)
         .unwrap()
@@ -248,20 +248,25 @@ fn run_wire_and_exposure() {
     let unmarked = |fx: &Fx| {
         let mut wire = fx.wire();
         strip_native_coverage_for_test(&mut wire);
+        if let Some(section) = wire.operations.as_mut() {
+            for record in &mut section.records {
+                record.provenance = None;
+            }
+        }
         wire
     };
     fx.rewrite(|wire| install(wire, id, &raw));
-    assert_eq!(fx.wire().version, WIRE_VERSION_NATIVE_COVERAGE);
+    assert_eq!(fx.wire().version, WIRE_VERSION_OPERATION_PROVENANCE);
     assert_eq!(
         select_wire_version(&unmarked(&fx), None),
         WIRE_VERSION_RECOVERY_RUN,
-        "a recovery run selects version 13"
+        "a legacy operation with a recovery run selects version 13"
     );
     assert!(selected(&fx).recovery_run.unwrap().record().is_some());
     fx.rewrite(|wire| wire.operations.as_mut().unwrap().records[0].attempts[0].recovery_run = None);
     assert_eq!(
         fx.wire().version,
-        WIRE_VERSION_NATIVE_COVERAGE,
+        WIRE_VERSION_OPERATION_PROVENANCE,
         "the committed floor survives removal"
     );
     assert_eq!(
@@ -283,7 +288,7 @@ fn run_wire_and_exposure() {
     let mut future = running(id, &attempt);
     future["version"] = json!(2);
     fx.rewrite(|wire| install(wire, id, &future.to_string()));
-    assert_eq!(fx.wire().version, WIRE_VERSION_NATIVE_COVERAGE);
+    assert_eq!(fx.wire().version, WIRE_VERSION_OPERATION_PROVENANCE);
     assert_eq!(
         select_wire_version(&unmarked(&fx), None),
         WIRE_VERSION_RECOVERY_RUN,

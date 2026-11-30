@@ -571,7 +571,7 @@ async fn approval_status_durable_cli_mcp_parity() {
         let OpenOutcome::New(operation) =
             OperationRecorder::new(&store, fixture.profile(), &mut rows, "status-fixture")
                 .open(&OpenRequest {
-                    business_id: BusinessId::parse("status-order").unwrap(),
+                    business_id: Some(BusinessId::parse("status-order").unwrap()),
                     tool: OperationTool::CliPay,
                     kind: OperationKind::Pay,
                     intent: IntentSlot::Canonical {

@@ -663,6 +663,20 @@ pub fn read_secret_32(
     }
 }
 
+/// Reads the installation's toolset pin key from its fixed coordinate,
+/// [`KeyringEntryRef::toolset_pin_key`], reporting a never-written key as
+/// `Ok(None)`.
+///
+/// Read-only: it initializes no keyring backend and mints no key. The caller
+/// initializes the platform store first; installation mints the key.
+///
+/// # Errors
+///
+/// As [`read_secret_32`].
+pub fn read_toolset_pin_key() -> Result<Option<Zeroizing<[u8; 32]>>, WalletError> {
+    read_secret_32(&KeyringEntryRef::toolset_pin_key())
+}
+
 /// Returns the 32-byte secret at `entry_ref`, minting and storing a fresh one
 /// only when the entry has never been written.
 ///

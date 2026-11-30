@@ -241,6 +241,9 @@ mod tests {
             PolicyError::ResetConsentReplayed,
             PolicyError::EngineSelectionUnsigned { selection: "noop" },
             PolicyError::MainnetTableOnTestnet,
+            PolicyError::ProtectionsChainMismatch {
+                expected: "stellar:mainnet",
+            },
             PolicyError::SequenceRollback,
             PolicyError::SequenceFork,
             PolicyError::PinAbsent,

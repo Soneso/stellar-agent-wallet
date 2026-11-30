@@ -334,8 +334,8 @@ fn refuse_opener(_url: &str) -> io::Result<()> {
 /// The origin and the pin of the unsigned policy body at `path`.
 ///
 /// The body passes the unsigned policy checks for `profile_name` and
-/// `passphrase`, then the bootstrap checks of its `[mainnet]` table. No
-/// signature, credential or installed policy plays a part.
+/// `passphrase`, then the bootstrap checks of its `[protections]` or `[mainnet]`
+/// table. No signature, credential or installed policy plays a part.
 fn signed_origin_from(
     path: &Path,
     profile_name: &str,
@@ -353,8 +353,8 @@ fn signed_origin_from(
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| policy_refusal(&PolicyError::toml_syntax(&body, &e)))?;
     let missing = || Envelope::<()>::err_raw(ORIGIN_MISSING.0, ORIGIN_MISSING.1);
-    let table = doc
-        .get("mainnet")
+    let table = stellar_agent_core::policy::v1::schema::protections_item(&doc)
+        .map_err(|e| policy_refusal(&e))?
         .and_then(toml_edit::Item::as_table_like)
         .ok_or_else(missing)?;
     match validate_bootstrap(table) {

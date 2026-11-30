@@ -48,9 +48,9 @@ pub(crate) enum Classification {
 /// Validates the body and its bootstrap origin/pin pair without reading authority.
 ///
 /// An unsigned version 2 body may omit `sequence` (treated as zero, as signing
-/// does), and a `[mainnet]` table on a testnet profile is refused with
-/// `policy.mainnet_table_on_testnet`.
-pub(crate) fn classify(body: &str, name: &str, passphrase: &str) -> Classification {
+/// does), and a `[protections]` or `[mainnet]` table on a standard testnet
+/// profile is refused with `policy.mainnet_table_on_testnet`.
+pub(crate) fn classify(body: &str, name: &str, profile: &Profile) -> Classification {
     let mut doc = match body.parse::<toml_edit::DocumentMut>() {
         Ok(doc) => doc,
         Err(e) => return Classification::Invalid(PolicyError::toml_syntax(body, &e).wire_code()),
@@ -63,13 +63,17 @@ pub(crate) fn classify(body: &str, name: &str, passphrase: &str) -> Classificati
     } else {
         std::borrow::Cow::Borrowed(body)
     };
-    if let Err(error) = validate_unsigned_policy(&validated, name, passphrase) {
+    if let Err(error) = validate_unsigned_policy(&validated, name, &profile.network_passphrase) {
         return Classification::Invalid(error.wire_code());
     }
-    let Some(table) = doc.get("mainnet").and_then(toml_edit::Item::as_table_like) else {
+    let item = match stellar_agent_core::policy::v1::schema::protections_item(&doc) {
+        Ok(item) => item,
+        Err(error) => return Classification::Invalid(error.wire_code()),
+    };
+    let Some(table) = item.and_then(toml_edit::Item::as_table_like) else {
         return Classification::LocalOnly;
     };
-    if passphrase != stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE {
+    if !profile.protection_requirements().is_protected() {
         return Classification::Invalid(PolicyError::MainnetTableOnTestnet.wire_code());
     }
     match validate_bootstrap(table) {
@@ -90,13 +94,11 @@ pub(crate) fn has_signed_origin(name: &str, profile: &Profile) -> bool {
     default_policy_dir()
         .ok()
         .and_then(|directory| std::fs::read_to_string(directory.join(format!("{name}.toml"))).ok())
-        .is_some_and(|body| {
-            classify(&body, name, &profile.network_passphrase) == Classification::SignedOrigin
-        })
+        .is_some_and(|body| classify(&body, name, profile) == Classification::SignedOrigin)
 }
 
 fn report(body: &str, args: &PolicyCheckArgs, profile: &Profile) -> i32 {
-    match classify(body, &args.profile, &profile.network_passphrase) {
+    match classify(body, &args.profile, profile) {
         Classification::Invalid(code) => {
             render_json(&Envelope::<()>::err_raw(code, INVALID_BODY));
             65
@@ -152,7 +154,7 @@ pub(crate) fn guard_operator_open(name: &str, profile: &Profile) -> Result<(), E
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(Envelope::err_raw(INPUT_UNAVAILABLE.0, INPUT_UNAVAILABLE.1)),
     };
-    match classify(&body, name, &profile.network_passphrase) {
+    match classify(&body, name, profile) {
         Classification::LocalOnly => Ok(()),
         Classification::SignedOrigin => {
             Err(Envelope::err(&stellar_agent_core::WalletError::Approval(
@@ -513,7 +515,7 @@ pub(crate) mod tests {
              match = { tool = \"stellar_balances\", chain = \"*\" }\n\
              criteria = []\ndecision = \"allow\"\n";
         assert_eq!(
-            classify(v2_no_seq, "main", &testnet.network_passphrase),
+            classify(v2_no_seq, "main", &testnet),
             Classification::LocalOnly
         );
         take_rendered_for_test();
@@ -537,7 +539,7 @@ pub(crate) mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(
-            classify(&mainnet_origin_no_seq, "main", &mainnet.network_passphrase),
+            classify(&mainnet_origin_no_seq, "main", &mainnet),
             Classification::SignedOrigin
         );
         take_rendered_for_test();
@@ -603,7 +605,7 @@ pub(crate) mod tests {
 
         for text in [plain_mainnet_table, origin_mainnet_table.as_str()] {
             assert_eq!(
-                classify(text, "main", &testnet.network_passphrase),
+                classify(text, "main", &testnet),
                 Classification::Invalid("policy.mainnet_table_on_testnet")
             );
             for origin in [false, true] {
@@ -629,12 +631,68 @@ pub(crate) mod tests {
 
         // Control: the same bodies pass on a mainnet profile.
         assert_eq!(
-            classify(plain_mainnet_table, "main", &mainnet.network_passphrase),
+            classify(plain_mainnet_table, "main", &mainnet),
             Classification::LocalOnly
         );
         assert_eq!(
-            classify(&origin_mainnet_table, "main", &mainnet.network_passphrase),
+            classify(&origin_mainnet_table, "main", &mainnet),
             Classification::SignedOrigin
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn policy_check_accepts_protections_table_on_protected_profiles_only() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let standard = Profile::builder_testnet_named("main", "s", "a", "n", "b").build();
+        let protected = Profile::builder_testnet_named("main", "s", "a", "n", "b")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .build();
+        let mainnet = Profile::builder_mainnet_named(
+            "main",
+            "https://rpc.example.invalid",
+            "s",
+            "a",
+            "n",
+            "b",
+        )
+        .build();
+
+        let origin_no_seq = body(true)
+            .lines()
+            .filter(|line| !line.starts_with("sequence ="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut alias_doc: toml_edit::DocumentMut = origin_no_seq.parse().unwrap();
+        let table = alias_doc.remove("mainnet").unwrap();
+        alias_doc.insert("protections", table);
+        let alias = alias_doc.to_string();
+
+        assert_eq!(
+            classify(&alias, "main", &mainnet),
+            Classification::SignedOrigin
+        );
+        assert_eq!(
+            classify(&alias, "main", &standard),
+            Classification::Invalid("policy.mainnet_table_on_testnet")
+        );
+        assert_eq!(
+            classify(&alias, "main", &protected),
+            Classification::SignedOrigin
+        );
+        alias_doc["protections"]["chain"] = toml_edit::value("stellar:testnet");
+        assert_eq!(
+            classify(&alias_doc.to_string(), "main", &protected),
+            Classification::SignedOrigin
+        );
+
+        let mut both_doc: toml_edit::DocumentMut = origin_no_seq.parse().unwrap();
+        let copy = both_doc.get("mainnet").unwrap().clone();
+        both_doc.insert("protections", copy);
+        assert_eq!(
+            classify(&both_doc.to_string(), "main", &mainnet),
+            Classification::Invalid("policy.policy_file_parse_failed")
         );
     }
 }

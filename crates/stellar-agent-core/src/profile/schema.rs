@@ -1,24 +1,26 @@
-//! Profile configuration schema — version 2.
+//! Profile configuration schema (versions 2 and 3).
 //!
 //! The [`Profile`] struct is the single source of truth for per-profile
-//! configuration.  It is loaded by [`super::loader`], migrated by
+//! configuration. It is loaded by [`super::loader`], migrated by
 //! [`super::migrate`], and consumed by the MCP server, CLI commands, and the
 //! policy engine.
 //!
 //! # Schema versioning
 //!
-//! Every profile TOML carries a top-level `version` field.  The loader
-//! dispatches on this field so old wallets reading new profiles fail fast with
-//! `ProfileLoadError::VersionUnsupported` rather than silently
+//! Every profile TOML carries a top-level `version` field. The loader
+//! dispatches on this field so binaries that know only older versions fail
+//! fast with `ProfileLoadError::VersionUnsupported` rather than silently
 //! using defaults.
 //!
 //! Supported versions:
-//! - `1` — baseline schema (no security substrate fields).
-//! - `2` — current schema: adds `audit_log_hash_chain_key_id`,
-//!   `policy_owner_key_id`, `attestation_key_id`, `counterparty_cache_key_id`,
-//!   `oracle_provider_url`, `policy.engine`, the optional
-//!   `classic_fee_per_op_stroops` classic-operation fee override, and
-//!   `classic_max_fee_per_op_stroops` optional fee cap.
+//! - `1`: baseline schema (must be migrated with `profile migrate`).
+//! - `2`: standard testnet profiles and mainnet profiles. Adds
+//!   `audit_log_hash_chain_key_id`, `policy_owner_key_id`,
+//!   `attestation_key_id`, `counterparty_cache_key_id`, `oracle_provider_url`,
+//!   `policy.engine`, `classic_fee_per_op_stroops`, and
+//!   `classic_max_fee_per_op_stroops`.
+//! - `3`: protected testnet profiles (`protections = "mainnet-equivalent"`).
+//!   A wallet binary that knows only version `2` refuses a version `3` file.
 //!
 //! # Secret-material discipline
 //!
@@ -39,6 +41,7 @@ use url::Url;
 
 use super::caip2::Caip2;
 use super::name::{OWNER_KEY_SERVICE_PREFIX, windows_reserved_device_refusal};
+use super::protections::{ProtectionRequirements, ProtectionSetting, STANDARD_SCHEMA_VERSION};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MINIMUM_FLOOR
@@ -620,22 +623,24 @@ const fn default_unlock_ttl_seconds() -> u32 {
 // Profile
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Per-profile wallet configuration (schema version 2).
+/// Per-profile wallet configuration (schema versions 2 and 3).
 ///
-/// Every profile maps a CAIP-2 chain ID to an RPC URL, network passphrase,
-/// signer keyring reference, nonce-key keyring reference, and behavioural
-/// thresholds.  Schema version 2 adds security substrate fields and optional
-/// classic-operation fee shaping.
+/// Every profile maps a CAIP-2 chain ID and protection level to an RPC URL,
+/// network passphrase, signer keyring reference, nonce-key keyring reference,
+/// and behavioral thresholds.
 ///
 /// The struct is `#[non_exhaustive]` so fields can be added in future schema
 /// versions without breaking existing serde round-trips.
 ///
 /// # Schema versioning
 ///
-/// `version` MUST be `2` for this struct to load successfully.  A TOML file
-/// with `version = 1` is migrated via `migrate_v1_to_v2` before loading.  A
-/// TOML file with `version > 2` returns
-/// `ProfileLoadError::VersionUnsupported`.
+/// `version` MUST be `2` for a standard testnet profile or a mainnet profile,
+/// and `3` for a protected testnet profile
+/// (`protections = "mainnet-equivalent"`). A TOML file with `version = 1` is
+/// migrated via `migrate_v1_to_v2` before loading. A TOML file with any
+/// version other than `2` or `3` returns `ProfileLoadError::VersionUnsupported`,
+/// and a mismatch between `version`, `chain_id`, and `protections` returns
+/// `ProfileLoadError::ProtectionsVersionMismatch`.
 ///
 /// # Secret-material note
 ///
@@ -691,16 +696,24 @@ pub struct Profile {
     #[serde(skip)]
     pub(crate) overlaid_fields: Vec<&'static str>,
 
-    /// Schema version.  Must be `2`.
+    /// Schema version: `2` for standard testnet and mainnet profiles; `3` for
+    /// protected testnet profiles (`protections = "mainnet-equivalent"`).
     ///
-    /// Forward-compatibility: a wallet reading a profile with `version > 2`
-    /// fails fast rather than silently applying stale defaults.
+    /// A wallet binary that knows only version `2` refuses a version `3` file
+    /// rather than reading it as a standard profile.
     pub version: u32,
 
     /// CAIP-2 chain identifier (`stellar:testnet` or `stellar:mainnet`).
     ///
     /// Drives network-passphrase resolution and the mainnet write-tools gate.
     pub chain_id: Caip2,
+
+    /// Stored protection setting from the profile file, if present.
+    ///
+    /// Call [`Profile::protection_requirements`] for the effective protection
+    /// rules derived from `chain_id` and this setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) protections: Option<ProtectionSetting>,
 
     /// Soroban RPC endpoint URL.
     ///
@@ -1027,6 +1040,8 @@ pub struct RedactedProfile {
     pub version: u32,
     /// Operator-facing value of [`Profile::chain_id`].
     pub chain_id: Caip2,
+    /// Effective protection level derived from [`Profile::protection_requirements`].
+    pub protections: ProtectionSetting,
     /// Scheme, host, and port of [`Profile::rpc_url`].
     pub rpc_url: String,
     /// Operator-facing value of [`Profile::network_passphrase`].
@@ -1415,6 +1430,7 @@ impl std::fmt::Debug for Profile {
         f.debug_struct("Profile")
             .field("version", &self.version)
             .field("chain_id", &self.chain_id)
+            .field("protections", &self.protections)
             .field("rpc_url", &"[redacted]")
             .field("network_passphrase", &self.network_passphrase)
             .field("mcp_signer_default", &self.mcp_signer_default)
@@ -1492,6 +1508,21 @@ pub(crate) const WALLET_KEY_REFERENCE_FIELDS: [&str; 8] = [
 ];
 
 impl Profile {
+    /// Returns the effective protection requirements derived from `chain_id`
+    /// and the stored `protections` setting.
+    ///
+    /// A mainnet chain is always protected, whatever the stored field holds.
+    #[must_use]
+    pub fn protection_requirements(&self) -> ProtectionRequirements {
+        ProtectionRequirements::effective(self.chain_id, self.protections)
+    }
+
+    /// Returns the `protections` value stored in the profile file, if any.
+    #[must_use]
+    pub fn stored_protections(&self) -> Option<ProtectionSetting> {
+        self.protections
+    }
+
     /// Whether a loader overlay (environment or programmatic) set this top-level
     /// key; an alias is reported as written.
     #[must_use]
@@ -1532,11 +1563,13 @@ impl Profile {
     /// Returns the operator-facing view with URL credentials and paths removed.
     #[must_use]
     pub fn redacted(&self) -> RedactedProfile {
+        let effective_protections = self.protection_requirements().setting();
         // Persisted fields are cloned with URL redaction. Overlay provenance stays internal.
         let Self {
             overlaid_fields: _,
             version,
             chain_id,
+            protections: _,
             rpc_url,
             network_passphrase,
             mcp_signer_default,
@@ -1569,6 +1602,7 @@ impl Profile {
         RedactedProfile {
             version: *version,
             chain_id: *chain_id,
+            protections: effective_protections,
             rpc_url: crate::redact::redact_url_authority(rpc_url),
             network_passphrase: network_passphrase.clone(),
             mcp_signer_default: mcp_signer_default.clone(),
@@ -1742,42 +1776,13 @@ impl Profile {
         nonce_service: impl Into<String>,
         nonce_account: impl Into<String>,
     ) -> ProfileBuilder {
-        use super::caip2::{TESTNET_PASSPHRASE, TESTNET_RPC_URL};
-        let signer_account = signer_account.into();
-        // Use signer_account as the profile-name base for v2 key derivation.
-        // Callers that supply a distinct profile name should call
-        // `with_profile_name` on the returned builder.
-        let derived_name = signer_account.clone();
-        ProfileBuilder {
-            version: 2,
-            chain_id: Caip2::Testnet,
-            rpc_url: TESTNET_RPC_URL.to_owned(),
-            network_passphrase: TESTNET_PASSPHRASE.to_owned(),
-            mcp_signer_default: KeyringEntryRef::new(signer_service, signer_account),
-            mcp_nonce_key_alias: KeyringEntryRef::new(nonce_service, nonce_account),
-            cross_check_threshold_stroops: MINIMUM_FLOOR,
-            cross_check_thresholds: CrossCheckThresholds::default(),
-            classic_fee_per_op_stroops: None,
-            classic_max_fee_per_op_stroops: None,
-            submit_timeout_seconds: None,
-            audit_log_path: None,
-            mcp_disabled: false,
-            audit_log_hash_chain_key_id: KeyringEntryRef::default_audit_key(&derived_name),
-            policy_owner_key_id: KeyringEntryRef::default_owner_key(&derived_name),
-            attestation_key_id: KeyringEntryRef::default_attestation_key(&derived_name),
-            counterparty_cache_key_id: KeyringEntryRef::default_counterparty_key(&derived_name),
-            policy_window_state_key_id: KeyringEntryRef::default_policy_window_state_key(
-                &derived_name,
-            ),
-            oracle_provider_url: None,
-            providers: None,
-            policy: PolicyConfig::default(),
-            wallet: WalletConfig::default(),
-            smart_account_max_context_rule_scan_id: None,
-            session_rule_max_horizon_ledgers: None,
-            secondary_rpc_url: None,
-            profile_name: derived_name,
-        }
+        use super::caip2::TESTNET_RPC_URL;
+        ProfileBuilder::for_chain(
+            Caip2::Testnet,
+            TESTNET_RPC_URL.to_owned(),
+            KeyringEntryRef::new(signer_service, signer_account),
+            KeyringEntryRef::new(nonce_service, nonce_account),
+        )
     }
 
     /// Constructs a testnet [`ProfileBuilder`] with an explicit profile name.
@@ -1833,39 +1838,12 @@ impl Profile {
         nonce_service: impl Into<String>,
         nonce_account: impl Into<String>,
     ) -> ProfileBuilder {
-        use super::caip2::MAINNET_PASSPHRASE;
-        let signer_account = signer_account.into();
-        let derived_name = signer_account.clone();
-        ProfileBuilder {
-            version: 2,
-            chain_id: Caip2::Mainnet,
-            rpc_url: rpc_url.into(),
-            network_passphrase: MAINNET_PASSPHRASE.to_owned(),
-            mcp_signer_default: KeyringEntryRef::new(signer_service, signer_account),
-            mcp_nonce_key_alias: KeyringEntryRef::new(nonce_service, nonce_account),
-            cross_check_threshold_stroops: MINIMUM_FLOOR,
-            cross_check_thresholds: CrossCheckThresholds::default(),
-            classic_fee_per_op_stroops: None,
-            classic_max_fee_per_op_stroops: None,
-            submit_timeout_seconds: None,
-            audit_log_path: None,
-            mcp_disabled: false,
-            audit_log_hash_chain_key_id: KeyringEntryRef::default_audit_key(&derived_name),
-            policy_owner_key_id: KeyringEntryRef::default_owner_key(&derived_name),
-            attestation_key_id: KeyringEntryRef::default_attestation_key(&derived_name),
-            counterparty_cache_key_id: KeyringEntryRef::default_counterparty_key(&derived_name),
-            policy_window_state_key_id: KeyringEntryRef::default_policy_window_state_key(
-                &derived_name,
-            ),
-            oracle_provider_url: None,
-            providers: None,
-            policy: PolicyConfig::default(),
-            wallet: WalletConfig::default(),
-            smart_account_max_context_rule_scan_id: None,
-            session_rule_max_horizon_ledgers: None,
-            secondary_rpc_url: None,
-            profile_name: derived_name,
-        }
+        ProfileBuilder::for_chain(
+            Caip2::Mainnet,
+            rpc_url.into(),
+            KeyringEntryRef::new(signer_service, signer_account),
+            KeyringEntryRef::new(nonce_service, nonce_account),
+        )
     }
 
     /// Mainnet equivalent of [`Profile::builder_testnet_named`], taking the RPC
@@ -2934,8 +2912,8 @@ pub enum EndpointUrlRejection {
 /// [`Profile::builder_mainnet`].
 #[must_use]
 pub struct ProfileBuilder {
-    version: u32,
     chain_id: Caip2,
+    protections: Option<ProtectionSetting>,
     rpc_url: String,
     network_passphrase: String,
     mcp_signer_default: KeyringEntryRef,
@@ -2963,6 +2941,56 @@ pub struct ProfileBuilder {
 }
 
 impl ProfileBuilder {
+    /// Shared default initialization for both chain builders.
+    fn for_chain(
+        chain_id: Caip2,
+        rpc_url: String,
+        signer: KeyringEntryRef,
+        nonce: KeyringEntryRef,
+    ) -> Self {
+        let derived_name = signer.account.clone();
+        Self {
+            chain_id,
+            protections: None,
+            rpc_url,
+            network_passphrase: chain_id.network_passphrase().to_owned(),
+            mcp_signer_default: signer,
+            mcp_nonce_key_alias: nonce,
+            cross_check_threshold_stroops: MINIMUM_FLOOR,
+            cross_check_thresholds: CrossCheckThresholds::default(),
+            classic_fee_per_op_stroops: None,
+            classic_max_fee_per_op_stroops: None,
+            submit_timeout_seconds: None,
+            audit_log_path: None,
+            mcp_disabled: false,
+            audit_log_hash_chain_key_id: KeyringEntryRef::default_audit_key(&derived_name),
+            policy_owner_key_id: KeyringEntryRef::default_owner_key(&derived_name),
+            attestation_key_id: KeyringEntryRef::default_attestation_key(&derived_name),
+            counterparty_cache_key_id: KeyringEntryRef::default_counterparty_key(&derived_name),
+            policy_window_state_key_id: KeyringEntryRef::default_policy_window_state_key(
+                &derived_name,
+            ),
+            oracle_provider_url: None,
+            providers: None,
+            policy: PolicyConfig::default(),
+            wallet: WalletConfig::default(),
+            smart_account_max_context_rule_scan_id: None,
+            session_rule_max_horizon_ledgers: None,
+            secondary_rpc_url: None,
+            profile_name: derived_name,
+        }
+    }
+
+    /// Sets or clears the stored protection level.
+    ///
+    /// The builder does not validate the combination of chain and setting;
+    /// the loader and `profile init` refuse `Standard` on mainnet.
+    #[must_use = "builder setters return the updated builder by value"]
+    pub fn protections(mut self, setting: impl Into<Option<ProtectionSetting>>) -> Self {
+        self.protections = setting.into();
+        self
+    }
+
     /// Re-derives the v2 keyring entry references from an explicit profile name.
     ///
     /// Use this when the profile name differs from the `signer_account` value
@@ -3221,10 +3249,15 @@ impl ProfileBuilder {
         let audit_log_path = self
             .audit_log_path
             .unwrap_or_else(|| default_audit_log_path_for(&self.profile_name));
+        let version = ProtectionRequirements::derive(self.chain_id, self.protections).map_or(
+            STANDARD_SCHEMA_VERSION,
+            ProtectionRequirements::schema_version,
+        );
         Profile {
             overlaid_fields: Vec::new(),
-            version: self.version,
+            version,
             chain_id: self.chain_id,
+            protections: self.protections,
             rpc_url: self.rpc_url,
             network_passphrase: self.network_passphrase,
             mcp_signer_default: self.mcp_signer_default,
@@ -3824,6 +3857,7 @@ mod tests {
             overlaid_fields: _,
             version: _,
             chain_id: _,
+            protections: _,
             rpc_url: _,
             network_passphrase: _,
             mcp_signer_default,
@@ -4752,6 +4786,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut profile = Profile::builder_testnet("svc", "acct", "nonce", "acct")
+            .protections(ProtectionSetting::MainnetEquivalent)
             .rpc_url("https://user:SENTINEL-PRIMARY@primary.example:8443/v1/SENTINEL-PRIMARY-PATH?key=SENTINEL-PRIMARY-QUERY")
             .oracle_provider_url(Url::parse("https://user:SENTINEL-ORACLE@oracle.example/SENTINEL-ORACLE-PATH?key=SENTINEL-ORACLE-QUERY").unwrap())
             .build();
@@ -6081,5 +6116,113 @@ mod tests {
                 "{rendered}"
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_two_chain_builders_differ_only_in_chain_fields() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let url = "https://shared-rpc.example";
+        let testnet = Profile::builder_testnet("sig-svc", "acct", "nonce-svc", "nonce-acct")
+            .rpc_url(url)
+            .build();
+        let mainnet =
+            Profile::builder_mainnet(url, "sig-svc", "acct", "nonce-svc", "nonce-acct").build();
+
+        let mut testnet_doc: toml::Table =
+            toml::from_str(&toml::to_string(&testnet).unwrap()).unwrap();
+        let mut mainnet_doc: toml::Table =
+            toml::from_str(&toml::to_string(&mainnet).unwrap()).unwrap();
+        for key in ["chain_id", "network_passphrase"] {
+            assert!(testnet_doc.remove(key).is_some(), "missing {key}");
+            assert!(mainnet_doc.remove(key).is_some(), "missing {key}");
+        }
+        assert_eq!(testnet_doc, mainnet_doc);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_builder_sets_the_version_from_the_setting() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let protected_testnet = Profile::builder_testnet("s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+        assert_eq!(protected_testnet.version, 3);
+        assert_eq!(
+            protected_testnet.stored_protections(),
+            Some(ProtectionSetting::MainnetEquivalent)
+        );
+        assert!(protected_testnet.protection_requirements().is_protected());
+
+        let standard_testnet = Profile::builder_testnet("s", "a", "n", "a")
+            .protections(ProtectionSetting::Standard)
+            .build();
+        assert_eq!(standard_testnet.version, 2);
+        assert_eq!(
+            standard_testnet.stored_protections(),
+            Some(ProtectionSetting::Standard)
+        );
+        assert!(!standard_testnet.protection_requirements().is_protected());
+
+        let default_testnet = Profile::builder_testnet("s", "a", "n", "a").build();
+        assert_eq!(default_testnet.version, 2);
+        assert_eq!(default_testnet.stored_protections(), None);
+
+        let default_mainnet =
+            Profile::builder_mainnet("https://rpc.example", "s", "a", "n", "a").build();
+        assert_eq!(default_mainnet.version, 2);
+        assert_eq!(default_mainnet.stored_protections(), None);
+
+        let explicit_mainnet = Profile::builder_mainnet("https://rpc.example", "s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+        assert_eq!(explicit_mainnet.version, 2);
+        assert_eq!(
+            explicit_mainnet.stored_protections(),
+            Some(ProtectionSetting::MainnetEquivalent)
+        );
+
+        let invalid_mainnet = Profile::builder_mainnet("https://rpc.example", "s", "a", "n", "a")
+            .protections(ProtectionSetting::Standard)
+            .build();
+        assert_eq!(invalid_mainnet.version, 2);
+        assert_eq!(
+            invalid_mainnet.stored_protections(),
+            Some(ProtectionSetting::Standard)
+        );
+        assert!(invalid_mainnet.protection_requirements().is_protected());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn redacted_profile_reports_the_effective_protections() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let default_testnet = Profile::builder_testnet("s", "a", "n", "a").build();
+        assert_eq!(
+            default_testnet.redacted().protections,
+            ProtectionSetting::Standard
+        );
+        assert!(format!("{default_testnet:?}").contains("protections: None"));
+
+        let protected_testnet = Profile::builder_testnet("s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+        assert_eq!(
+            protected_testnet.redacted().protections,
+            ProtectionSetting::MainnetEquivalent
+        );
+        assert!(format!("{protected_testnet:?}").contains("protections: Some(MainnetEquivalent)"));
+
+        let mainnet = Profile::builder_mainnet("https://rpc.example", "s", "a", "n", "a").build();
+        assert_eq!(
+            mainnet.redacted().protections,
+            ProtectionSetting::MainnetEquivalent
+        );
     }
 }

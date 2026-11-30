@@ -119,7 +119,7 @@ impl Fixture {
         for n in 1..=count {
             let opened = OperationRecorder::new(&window, &profile, &mut audit, "request")
                 .open(&OpenRequest {
-                    business_id: BusinessId::parse(&format!("outcome-{n}")).unwrap(),
+                    business_id: Some(BusinessId::parse(&format!("outcome-{n}")).unwrap()),
                     tool: OperationTool::CliPay,
                     kind: OperationKind::Pay,
                     intent: IntentSlot::Canonical {

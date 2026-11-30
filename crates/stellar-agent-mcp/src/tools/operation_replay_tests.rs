@@ -1751,6 +1751,12 @@ async fn transaction_status_forwards_retry_on_a_managed_attempt() {
 
     let replay = status("stellar:mainnet", false).await.unwrap();
     assert_eq!(replay["ok"], true, "{replay}");
+    let operation = &replay["data"]["operation"];
+    assert_eq!(operation["state"], "sent_outcome_unknown", "{replay}");
+    assert!(
+        operation.get("provenance").is_none(),
+        "status JSON carries no provenance member: {operation}"
+    );
     assert!(
         run.control.methods().is_empty(),
         "{:?}",

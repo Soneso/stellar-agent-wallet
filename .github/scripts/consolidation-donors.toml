@@ -145,6 +145,7 @@ scanner = [
   {suite = "crates/stellar-agent-cli/tests/cli/profile_reconciliation_discipline.rs", reads = ["common/signer_ceremony.rs", "stellar-agent-cli/src/commands/profile/show.rs", "stellar-agent-cli/src/common/profile_access.rs"], allowlists = {ALLOW_SET = 3}},
   {suite = "crates/stellar-agent-cli/tests/cli/proof_rows.rs", reads = ["crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-cli/src/commands/trustline.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-cli/tests/cli/reconcile_pass_discipline.rs", reads = ["../../src/commands/accounts/create.rs", "../../src/commands/claim.rs", "../../src/commands/pay.rs", "../../src/commands/smart_account/execute.rs", "../../src/commands/smart_account/multicall.rs", "../../src/commands/smart_account/timelock/execute.rs", "../../src/commands/trade.rs", "../../src/commands/trustline.rs", "../../src/commands/vault.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/tests/cli/toolset_resolution_discipline.rs", reads = ["../../../stellar-agent-mcp/src/tools/toolsets.rs", "../../../stellar-agent-toolsets-runtime/src/lib.rs", "../../src/commands/toolsets/list.rs", "../../src/commands/toolsets/mod.rs", "../../src/commands/toolsets/run.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-cli/tests/cli/unified_dispatch.rs", reads = ["../../../stellar-agent-mcp/src/entry.rs", "../../src/main.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-core/src/audit_log/writer.rs", reads = ["writer.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-core/src/observability/tests.rs", reads = ["src/my.rs"], allowlists = {}},
@@ -173,9 +174,11 @@ module_form = [
   {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1208, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
   {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1210, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
   {file = "crates/stellar-agent-mpp/src/store.rs", line = 1801, target = "crates/stellar-agent-mpp/src/store/tests/generation.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6582, target = "crates/stellar-agent-network/src/policy_state/operations/tests/progress.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6583, target = "crates/stellar-agent-network/src/policy_state/operations/tests/projection.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6585, target = "crates/stellar-agent-network/src/policy_state/operations/tests/preparation_tests.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6832, target = "crates/stellar-agent-network/src/policy_state/operations/tests/ephemeral.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6833, target = "crates/stellar-agent-network/src/policy_state/operations/tests/progress.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6834, target = "crates/stellar-agent-network/src/policy_state/operations/tests/projection.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6835, target = "crates/stellar-agent-network/src/policy_state/operations/tests/provenance.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6837, target = "crates/stellar-agent-network/src/policy_state/operations/tests/preparation_tests.rs", class = "test"},
   {file = "crates/stellar-agent-network/src/submission_flow/recovery.rs", line = 285, target = "crates/stellar-agent-network/src/submission_flow/recovery/tests/progress.rs", class = "test"},
 ]
 

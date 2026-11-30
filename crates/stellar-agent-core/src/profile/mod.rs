@@ -7,19 +7,28 @@
 //!
 //! - `caip2` — CAIP-2 chain-ID enum (`stellar:testnet`, `stellar:mainnet`)
 //!   and network-passphrase / RPC-URL resolution helpers.
-//! - `schema` — [`crate::profile::schema::Profile`] struct (schema version 2)
-//!   and supporting types including [`crate::profile::schema::PolicyEngineKind`]
-//!   and [`crate::profile::schema::PolicyConfig`].
+//! - `protections`: profile protection setting, derived requirements, and the
+//!   runtime write latch for protected testnet profiles.
+//! - `schema` — [`crate::profile::schema::Profile`] struct (schema versions 2
+//!   and 3) and supporting types including
+//!   [`crate::profile::schema::PolicyEngineKind`] and
+//!   [`crate::profile::schema::PolicyConfig`].
 //! - `loader` — figment-backed loader (TOML + env-var + CLI overlay).
 //! - `migrate` — version-dispatched migration command (`v1 → v2`).
 //! - `halt`: the per-profile emergency stop, the halt marker beside the
-//!   profile file, and the check every agent surface runs before it acts.
+//!   profile file, and the check every agent surface runs before it acts
+//!   (including the protected-testnet write latch).
 //! - `name` — profile-name resolution ([`crate::profile::name::resolve_profile_name`],
 //!   which reports the name's provenance) and the path-component safety rule
 //!   ([`crate::profile::name::validate_path_component_ascii_safe`]) both
 //!   binaries share.
 //!
-//! # Schema version 2
+//! # Schema versions 2 and 3
+//!
+//! Schema version 2 is the standard format for testnet and mainnet profiles.
+//! Schema version 3 identifies a protected testnet profile
+//! (`protections = "mainnet-equivalent"`), so a binary that knows only version
+//! 2 refuses to load it rather than treating it as standard.
 //!
 //! Schema version 2 adds six fields to [`crate::profile::schema::Profile`]
 //! beyond the v1 baseline:
@@ -56,6 +65,7 @@ pub mod loader;
 pub mod migrate;
 pub mod name;
 pub mod owner_key;
+pub mod protections;
 pub mod receipt;
 pub mod schema;
 pub mod signer_identity;
@@ -63,9 +73,10 @@ pub use signer_identity::{check_enrolled_signer, enrolled_signer_pin};
 
 pub use caip2::{ChainIdValidationError, validate_chain_id_matches_profile};
 pub use name::{
-    PROFILE_ENV_VAR, ProfileNameSource, ResolvedProfileName, check_mainnet_selection,
+    PROFILE_ENV_VAR, ProfileNameSource, ResolvedProfileName, check_explicit_selection,
     resolve_profile_name, validate_path_component_ascii_safe,
 };
+pub use protections::{ProtectionRequirements, ProtectionSetting};
 pub use receipt::{
     BeginOutcome, ReceiptStatus, ReceiptStore, ReceiptStoreError, SubmissionReceipt,
 };

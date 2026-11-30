@@ -85,7 +85,7 @@ pub enum ProfileNameSource {
 }
 
 impl ProfileNameSource {
-    /// Describes the selection source in a mainnet profile refusal.
+    /// Describes the selection source in a protected profile refusal.
     pub(crate) fn mainnet_selection_description(self) -> &'static str {
         match self {
             Self::Flag => "it was selected by `--profile`",
@@ -144,17 +144,18 @@ impl ResolvedProfileName {
     }
 }
 
-/// Requires an explicit profile flag for a mainnet profile.
+/// Requires an explicit `--profile` flag for a protected profile.
 /// `--profile default` has source `Flag` and passes this check.
-/// The `Default` source never selects a mainnet profile.
+/// The `Env` and `Default` sources never select a protected profile.
 ///
 /// # Errors
-/// Returns `ProfileLoadError::MainnetRequiresExplicitProfile` for implicit mainnet selection.
-pub fn check_mainnet_selection(
+/// Returns `ProfileLoadError::MainnetRequiresExplicitProfile` when a protected
+/// profile (mainnet or protected testnet) is selected without `--profile`.
+pub fn check_explicit_selection(
     profile: &Profile,
     resolved: &ResolvedProfileName,
 ) -> Result<(), super::loader::ProfileLoadError> {
-    if profile.chain_id.is_mainnet() {
+    if profile.protection_requirements().is_protected() {
         match resolved.source {
             ProfileNameSource::Flag => {}
             ProfileNameSource::Env | ProfileNameSource::Default => {
@@ -659,6 +660,12 @@ mod tests {
         profile
     }
 
+    fn protected_testnet_profile(name: &str) -> Profile {
+        Profile::builder_testnet_named(name, "s", "a", "n", "a")
+            .protections(super::super::protections::ProtectionSetting::MainnetEquivalent)
+            .build()
+    }
+
     #[test]
     #[serial_test::serial]
     fn mainnet_selection_flag_passes_for_both_chains_and_default_name() {
@@ -667,14 +674,16 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use super::super::caip2::Caip2;
-        for chain in [Caip2::Testnet, Caip2::Mainnet] {
-            for name in ["alice", "default"] {
-                let resolved = ResolvedProfileName::from_flag(name);
-                assert_eq!(resolved.source, ProfileNameSource::Flag);
-                assert_eq!(resolved.name, name);
-                assert!(
-                    check_mainnet_selection(&selection_profile(chain, name), &resolved).is_ok()
-                );
+        for name in ["alice", "default"] {
+            let resolved = ResolvedProfileName::from_flag(name);
+            assert_eq!(resolved.source, ProfileNameSource::Flag);
+            assert_eq!(resolved.name, name);
+            for profile in [
+                selection_profile(Caip2::Testnet, name),
+                selection_profile(Caip2::Mainnet, name),
+                protected_testnet_profile(name),
+            ] {
+                assert!(check_explicit_selection(&profile, &resolved).is_ok());
             }
         }
     }
@@ -688,19 +697,29 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use super::super::caip2::Caip2;
         let resolved = resolve_from_parts(None, Some("alice".to_owned()));
-        let err = check_mainnet_selection(&selection_profile(Caip2::Mainnet, "alice"), &resolved)
-            .expect_err("implicit mainnet selection refuses");
-        assert!(matches!(
-            err,
-            super::super::loader::ProfileLoadError::MainnetRequiresExplicitProfile {
-                named_by: ProfileNameSource::Env,
-                ..
-            }
-        ));
-        assert!(
-            err.to_string()
-                .contains("`STELLAR_AGENT_PROFILE` environment variable")
-        );
+        for profile in [
+            selection_profile(Caip2::Mainnet, "alice"),
+            protected_testnet_profile("alice"),
+        ] {
+            let err = check_explicit_selection(&profile, &resolved)
+                .expect_err("implicit protected selection refuses");
+            assert!(matches!(
+                err,
+                super::super::loader::ProfileLoadError::MainnetRequiresExplicitProfile {
+                    ref name,
+                    named_by: ProfileNameSource::Env,
+                } if name == "alice"
+            ));
+            let rendered = err.to_string();
+            assert!(
+                rendered.contains("carries mainnet protections"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("`STELLAR_AGENT_PROFILE` environment variable"),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]
@@ -712,16 +731,29 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use super::super::caip2::Caip2;
         let resolved = resolve_from_parts(None, None);
-        let err = check_mainnet_selection(&selection_profile(Caip2::Mainnet, "default"), &resolved)
-            .expect_err("implicit mainnet selection refuses");
-        assert!(matches!(
-            err,
-            super::super::loader::ProfileLoadError::MainnetRequiresExplicitProfile {
-                named_by: ProfileNameSource::Default,
-                ..
-            }
-        ));
-        assert!(err.to_string().contains("no `--profile` flag was given"));
+        for profile in [
+            selection_profile(Caip2::Mainnet, "default"),
+            protected_testnet_profile("default"),
+        ] {
+            let err = check_explicit_selection(&profile, &resolved)
+                .expect_err("implicit protected selection refuses");
+            assert!(matches!(
+                err,
+                super::super::loader::ProfileLoadError::MainnetRequiresExplicitProfile {
+                    ref name,
+                    named_by: ProfileNameSource::Default,
+                } if name == "default"
+            ));
+            let rendered = err.to_string();
+            assert!(
+                rendered.contains("carries mainnet protections"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("no `--profile` flag was given"),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]
@@ -737,7 +769,7 @@ mod tests {
             resolve_from_parts(None, None),
         ] {
             assert!(
-                check_mainnet_selection(
+                check_explicit_selection(
                     &selection_profile(Caip2::Testnet, &resolved.name),
                     &resolved
                 )

@@ -59,7 +59,7 @@ use stellar_agent_core::observability::redact_path_in_message;
 use stellar_agent_core::profile::key_scope::{self, KeyScopeConflict};
 use stellar_agent_core::profile::loader as profile_loader;
 use stellar_agent_core::profile::name::{
-    ProfileNameMismatch, ProfileStateLayout, ResolvedProfileName, check_mainnet_selection,
+    ProfileNameMismatch, ProfileStateLayout, ResolvedProfileName, check_explicit_selection,
     profile_name_mismatch_refusal,
 };
 use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile};
@@ -113,9 +113,10 @@ pub(crate) enum ProfileAccessError {
 impl ProfileAccessError {
     /// The wire code for this failure on the surfaces that render a raw code.
     ///
-    /// Refused overlays, implicit mainnet selections, a mainnet profile
-    /// without `rpc_url`, an invalid provider attestation, and an endpoint URL
-    /// that breaks the endpoint rule keep their typed codes.
+    /// Refused overlays, implicit protected-profile selections, a mainnet
+    /// profile without `rpc_url`, an invalid provider attestation, an
+    /// endpoint URL that breaks the endpoint rule, and a `protections` setting
+    /// or `version` that does not fit the chain keep their typed codes.
     /// These codes come from [`ProfileLoadError::to_validation_error`], so the
     /// raw and typed routes agree.
     /// Other load failures keep `profile.load_failed`.
@@ -135,9 +136,11 @@ impl ProfileAccessError {
             Self::Load(profile_loader::ProfileLoadError::MainnetRpcUrlRequired { .. }) => {
                 "validation.mainnet_rpc_url_required"
             }
-            Self::Load(profile_loader::ProfileLoadError::InvalidEndpointUrl { .. }) => {
-                "validation.config_invalid"
-            }
+            Self::Load(
+                profile_loader::ProfileLoadError::InvalidEndpointUrl { .. }
+                | profile_loader::ProfileLoadError::MainnetRequiresProtections { .. }
+                | profile_loader::ProfileLoadError::ProtectionsVersionMismatch { .. },
+            ) => "validation.config_invalid",
             Self::Load(profile_loader::ProfileLoadError::InvalidProviderAttestation { .. }) => {
                 "validation.provider_attestation_invalid"
             }
@@ -184,8 +187,9 @@ impl ProfileAccessError {
     /// These refusals reach the caller of an optional read, so a profile whose
     /// selection, overlay, or endpoint configuration is wrong never reads as
     /// absent or neutral. They include a mainnet profile without `rpc_url`,
-    /// an endpoint URL that breaks the endpoint rule, and an invalid provider
-    /// attestation.
+    /// an endpoint URL that breaks the endpoint rule, an invalid provider
+    /// attestation, and a `protections` setting or `version` that does not fit
+    /// the chain.
     pub(crate) fn requires_refusal(&self) -> bool {
         matches!(
             self,
@@ -197,6 +201,8 @@ impl ProfileAccessError {
                         | profile_loader::ProfileLoadError::MainnetRequiresExplicitProfile { .. }
                         | profile_loader::ProfileLoadError::MainnetRpcUrlRequired { .. }
                         | profile_loader::ProfileLoadError::InvalidEndpointUrl { .. }
+                        | profile_loader::ProfileLoadError::MainnetRequiresProtections { .. }
+                        | profile_loader::ProfileLoadError::ProtectionsVersionMismatch { .. }
                         | profile_loader::ProfileLoadError::InvalidProviderAttestation { .. }
                 )
         )
@@ -217,18 +223,18 @@ impl std::fmt::Display for ProfileAccessError {
 
 /// Loads the resolved profile and reconciles it.
 ///
-/// The owner-key coordinate must name the requested profile, and the mainnet
-/// selection rule applies. The keyring references must stay within the
-/// profile's host-local scope. A mainnet conflict refuses, and a testnet
-/// conflict warns on target `profile.key_scope`.
+/// The owner-key coordinate must name the requested profile, and the explicit
+/// selection rule applies to protected profiles. The keyring references must
+/// stay within the profile's host-local scope. A mainnet conflict refuses, and
+/// a testnet conflict warns on target `profile.key_scope`.
 ///
 /// The resolved name retains the input that selected the profile.
 ///
 /// # Errors
 ///
 /// Returns [`ProfileAccessError::Load`] for any loader failure and for a
-/// refused mainnet selection. A `NotFound` stays a load error, because this
-/// function never replaces it with a synthesised profile. Returns
+/// refused protected-profile selection. A `NotFound` stays a load error,
+/// because this function never replaces it with a synthesised profile. Returns
 /// [`ProfileAccessError::NameMismatch`] when the file names another profile,
 /// and [`ProfileAccessError::KeyScopeConflict`] when a mainnet profile names a
 /// keyring entry outside its scope (`profile.key_scope_conflict`).
@@ -271,9 +277,10 @@ pub(crate) fn injected_profile_load(
 /// # Errors
 ///
 /// [`ProfileAccessError::Load`] carries `loaded`'s error unchanged, or a
-/// refused mainnet selection; [`ProfileAccessError::NameMismatch`] when the
-/// loaded file names another profile; [`ProfileAccessError::KeyScopeConflict`]
-/// when a mainnet profile names a keyring entry outside its scope.
+/// refused protected-profile selection; [`ProfileAccessError::NameMismatch`]
+/// when the loaded file names another profile;
+/// [`ProfileAccessError::KeyScopeConflict`] when a mainnet profile names a
+/// keyring entry outside its scope.
 pub(crate) fn reconcile_loaded_profile(
     loaded: Result<Profile, profile_loader::ProfileLoadError>,
     resolved: &ResolvedProfileName,
@@ -282,8 +289,8 @@ pub(crate) fn reconcile_loaded_profile(
 }
 
 /// Refuses `profile` when its owner-key coordinate names a profile other than
-/// `resolved.name`, or when the mainnet selection rule refuses it. It also
-/// refuses when the key-scope check finds a mainnet conflict
+/// `resolved.name`, or when the explicit selection rule refuses a protected
+/// profile. It also refuses when the key-scope check finds a mainnet conflict
 /// ([`ProfileAccessError::KeyScopeConflict`]). A testnet conflict is logged at
 /// `warn` on target `profile.key_scope`, and the profile loads.
 ///
@@ -301,7 +308,7 @@ fn reconcile(
     if let Some(mismatch) = profile_name_mismatch_refusal(&profile, &resolved.name) {
         return Err(ProfileAccessError::NameMismatch(mismatch));
     }
-    check_mainnet_selection(&profile, resolved).map_err(ProfileAccessError::Load)?;
+    check_explicit_selection(&profile, resolved).map_err(ProfileAccessError::Load)?;
     key_scope::enforce_key_scope(&profile, &resolved.name)
         .map_err(ProfileAccessError::KeyScopeConflict)?;
     Ok(profile)
@@ -325,9 +332,10 @@ fn reconcile(
 /// `accounts deploy-c`, `trade`, `vault`, `trustline`, and the four
 /// `smart-account deploy-*` commands. They share the Load half only for the
 /// refusals [`ProfileAccessError::code`] keeps typed.
-/// These are a refused overlay, an implicit mainnet selection, a mainnet
-/// profile without `rpc_url`, an endpoint URL that breaks the endpoint rule,
-/// and an invalid provider attestation.
+/// These are a refused overlay, an implicit protected-profile selection, a
+/// mainnet profile without `rpc_url`, an endpoint URL that breaks the endpoint
+/// rule, an invalid provider attestation, and a `protections` setting or
+/// `version` that does not fit the chain.
 /// Every other loader failure
 /// collapses to `profile.load_failed` (`trustline` to
 /// `trustline.profile_load_failed`). The mismatch code is uniform across both
@@ -504,6 +512,17 @@ pub(crate) fn protected_load_errors_for_test() -> Vec<ProfileAccessError> {
                 reason: EndpointUrlRejection::MainnetRequiresHttps,
             },
         }),
+        ProfileAccessError::Load(
+            profile_loader::ProfileLoadError::MainnetRequiresProtections {
+                name: "mainnet".to_owned(),
+            },
+        ),
+        ProfileAccessError::Load(
+            profile_loader::ProfileLoadError::ProtectionsVersionMismatch {
+                name: "staging".to_owned(),
+                required: 3,
+            },
+        ),
     ]
 }
 
@@ -537,6 +556,29 @@ mod tests {
             let value =
                 serde_json::to_value(profile_access_envelope(&error)).expect("valid test fixture");
             assert_eq!(value["error"]["code"], error.code());
+        }
+    }
+
+    /// The two protection refusals keep `validation.config_invalid` on the raw
+    /// route and survive an optional profile read.
+    #[test]
+    fn protection_load_errors_report_config_invalid() {
+        let protection_errors: Vec<_> = protected_load_errors_for_test()
+            .into_iter()
+            .filter(|error| {
+                matches!(
+                    error,
+                    ProfileAccessError::Load(
+                        profile_loader::ProfileLoadError::MainnetRequiresProtections { .. }
+                            | profile_loader::ProfileLoadError::ProtectionsVersionMismatch { .. }
+                    )
+                )
+            })
+            .collect();
+        assert_eq!(protection_errors.len(), 2);
+        for error in &protection_errors {
+            assert_eq!(error.code(), "validation.config_invalid", "{error:?}");
+            assert!(error.requires_refusal(), "{error:?}");
         }
     }
 
@@ -1288,6 +1330,38 @@ mod tests {
         let rendered = envelope.error.as_ref().expect("error envelope");
         assert_eq!(rendered.code, "profile.name_mismatch");
         assert_eq!(rendered.code, err.code());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_testnet_profile_requires_explicit_flag_in_reconcile() {
+        let storage_sandbox =
+            stellar_agent_test_support::sandbox::StateSandbox::new().expect("fixture sandbox");
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let profile = Profile::builder_testnet_named("staging", "svc", "acct", "n-svc", "n-acct")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .build();
+
+        let err = reconcile_loaded_profile(
+            Ok(profile.clone()),
+            &resolved("staging", ProfileNameSource::Env),
+        )
+        .expect_err("env selection must refuse protected testnet profile");
+        assert!(matches!(
+            err,
+            ProfileAccessError::Load(
+                profile_loader::ProfileLoadError::MainnetRequiresExplicitProfile {
+                    ref name,
+                    named_by: ProfileNameSource::Env,
+                }
+            ) if name == "staging"
+        ));
+        assert_eq!(err.code(), "profile.mainnet_requires_explicit_profile");
+
+        let ok = reconcile_loaded_profile(Ok(profile), &ResolvedProfileName::from_flag("staging"))
+            .expect("flag selection must accept protected testnet profile");
+        assert!(ok.protection_requirements().is_protected());
     }
 }
 

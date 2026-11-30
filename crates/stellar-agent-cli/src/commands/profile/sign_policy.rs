@@ -27,7 +27,13 @@
 //! loader's body checks for the engine's profile name and refuses a body the
 //! loader would refuse (`sign_policy.policy_body_invalid`, with the loader's
 //! detail). It then applies the minimum mainnet policy when this build
-//! enforces it and checks the profile-dependent `[mainnet]` fields.
+//! enforces it and checks the profile-dependent `[protections]` or `[mainnet]`
+//! table fields and signed `chain` rule. A protected testnet profile requires
+//! the table with `chain = "stellar:testnet"` (refusing absence or any other
+//! value with `policy.protections_chain_mismatch`), a mainnet profile accepts
+//! an absent `chain` or `chain = "stellar:mainnet"` and refuses other values
+//! with `policy.protections_chain_mismatch`, and a standard testnet profile
+//! refuses the table under either name with `policy.mainnet_table_on_testnet`.
 //! All three installation binding fields may be absent together while the nonce is absent.
 //! A present nonce requires them. An unreadable nonce refuses before either seed is read.
 //! This admission grants no runtime authority. The existing
@@ -513,7 +519,11 @@ pub(super) struct PreparedPolicy {
 /// installation's pin, the v2 sequence, and canonicalization. The loader's
 /// body checks for the engine's profile `name` follow, then the minimum
 /// mainnet policy when this build enforces it, then the profile-dependent
-/// `[mainnet]` fields. Nonce absence permits all three binding fields to be absent.
+/// `[protections]` or `[mainnet]` fields and signed `chain` rule. A protected
+/// testnet profile requires the table with `chain = "stellar:testnet"`, a
+/// mainnet profile accepts an absent `chain` or `chain = "stellar:mainnet"`,
+/// and a standard testnet profile refuses the table under either name. Nonce
+/// absence permits all three binding fields to be absent.
 /// Partial bindings refuse before the nonce probe. Pin absence does not select admission.
 /// The `[signature]` table is not checked: signing
 /// replaces it whole.
@@ -527,11 +537,13 @@ pub(super) struct PreparedPolicy {
 ///
 /// - A body that does not parse as TOML or cannot be canonicalized refuses
 ///   with `sign_policy.canonicalization_failed`.
-/// - A key outside the schema refuses with
-///   `sign_policy.canonicalization_failed`.
+/// - A key outside the schema, or both `[protections]` and `[mainnet]` in one
+///   file, refuses with `sign_policy.canonicalization_failed`.
 /// - A body the loader refuses refuses with `sign_policy.policy_body_invalid`.
 /// - An exhausted sequence refuses with `sign_policy.sequence_exhausted`.
-/// - The minimum and the `[mainnet]` fields keep their policy codes.
+/// - The minimum and the protections-table fields (including
+///   `policy.protections_chain_mismatch` and `policy.mainnet_table_on_testnet`)
+///   keep their policy codes.
 /// - An unreadable nonce refuses with `profile.mainnet_enablement_invalid: nonce`.
 /// - A pin entry that cannot be read or is malformed refuses with
 ///   `policy.pin_unusable`.
@@ -659,7 +671,7 @@ pub(super) fn prepare_policy(
             ),
         )
     };
-    if body.contains_key("mainnet") {
+    if stellar_agent_core::policy::v1::schema::has_protections_table(&body) {
         stellar_agent_core::policy::v1::verified::validate_provisioning_body(&body, profile)
             .map_err(field_error)?;
         let nonce_present = stellar_agent_core::mainnet::enablement::has_enablement_nonce(profile)
@@ -3133,5 +3145,262 @@ pub(super) mod tests {
                 assert_eq!(canonical_bytes(&signed).unwrap(), canonical);
             }
         }
+    }
+
+    struct SecretTrapGuard;
+
+    impl SecretTrapGuard {
+        fn arm() -> Self {
+            SECRET_TRAP.set(true);
+            Self
+        }
+    }
+
+    impl Drop for SecretTrapGuard {
+        fn drop(&mut self) {
+            SECRET_TRAP.set(false);
+        }
+    }
+
+    fn alias_of_table(raw: &str) -> String {
+        let mut doc: toml_edit::DocumentMut = raw.parse().unwrap();
+        let table = doc.remove("mainnet").expect("fixture must carry [mainnet]");
+        doc.insert("protections", table);
+        doc.to_string()
+    }
+
+    fn protected_testnet_profile(name: &str) -> Profile {
+        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .build();
+        profile.wallet.mlock_required = MlockRequired::Warn;
+        profile
+    }
+
+    fn protected_testnet_unbound_body(chain: Option<&str>) -> String {
+        let mut doc: toml_edit::DocumentMut =
+            include_str!("../../../../stellar-agent-core/tests/fixtures/policy-v2.toml")
+                .parse()
+                .unwrap();
+        doc.remove("sequence");
+        let table = doc.remove("mainnet").unwrap();
+        doc.insert("protections", table);
+        let protections = doc["protections"].as_table_like_mut().unwrap();
+        for key in [
+            "profile",
+            "endpoint_host",
+            "oracle_host",
+            "installation_nonce_sha256",
+        ] {
+            protections.remove(key);
+        }
+        if let Some(chain) = chain {
+            protections.insert("chain", toml_edit::value(chain));
+        }
+        doc.to_string()
+    }
+
+    #[test]
+    #[serial]
+    fn the_table_checks_apply_to_both_names() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let directory = TempDir::new().unwrap();
+        let window = directory.path().join("state.window");
+        let policy = directory.path().join("policy.toml");
+        let profile = provisioning_profile();
+        let full = include_str!("../../../../stellar-agent-core/tests/fixtures/policy-v2.toml");
+        let alias = alias_of_table(full);
+
+        let prepared_legacy = prepare_policy(full, &profile, "operator", &policy, &window).unwrap();
+        let prepared_alias =
+            prepare_policy(&alias, &profile, "operator", &policy, &window).unwrap();
+        assert_eq!(prepared_alias.sequence, prepared_legacy.sequence);
+
+        let invalid_alias = alias.replace("max_calls = 10", "max_calls = -1");
+        let (code, _) = prepare_policy(&invalid_alias, &profile, "operator", &policy, &window)
+            .err()
+            .unwrap();
+        assert_eq!(code, "sign_policy.policy_body_invalid");
+
+        let mut partial_legacy: toml_edit::DocumentMut = full.parse().unwrap();
+        partial_legacy["mainnet"]
+            .as_table_like_mut()
+            .unwrap()
+            .remove("installation_nonce_sha256");
+        let mut partial_alias: toml_edit::DocumentMut = alias.parse().unwrap();
+        partial_alias["protections"]
+            .as_table_like_mut()
+            .unwrap()
+            .remove("installation_nonce_sha256");
+        let legacy_err = prepare_policy(
+            &partial_legacy.to_string(),
+            &profile,
+            "operator",
+            &policy,
+            &window,
+        )
+        .err()
+        .unwrap();
+        let alias_err = prepare_policy(
+            &partial_alias.to_string(),
+            &profile,
+            "operator",
+            &policy,
+            &window,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(alias_err, legacy_err);
+        assert_ne!(alias_err.0, "sign_policy.canonicalization_failed");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn signing_refuses_a_foreign_chain_before_the_seed() {
+        keyring_mock::install().unwrap();
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let profile = provisioning_profile();
+        let (_, owner, _) = seed_material([11; 32]);
+        enroll_owner_pubkey("operator", &owner);
+
+        let mut doc: toml_edit::DocumentMut =
+            include_str!("../../../../stellar-agent-core/tests/fixtures/policy-v2.toml")
+                .parse()
+                .unwrap();
+        doc["mainnet"]
+            .as_table_like_mut()
+            .unwrap()
+            .insert("chain", toml_edit::value("stellar:testnet"));
+        let body = doc.to_string();
+        let path = dir.path().join("policy.toml");
+        std::fs::write(&path, &body).unwrap();
+
+        let _trap = SecretTrapGuard::arm();
+        let (status, output) = native_sign(&profile, &path, false).await;
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(output["error"]["code"], "policy.protections_chain_mismatch");
+        let message = output["error"]["message"].as_str().unwrap();
+        assert!(message.ends_with("No file was written."), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    }
+
+    #[test]
+    #[serial]
+    fn signing_a_protected_testnet_policy_needs_the_chain() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let directory = TempDir::new().unwrap();
+        let window = directory.path().join("state.window");
+        let policy = directory.path().join("policy.toml");
+        let protected = protected_testnet_profile("operator");
+        let standard = Profile::builder_testnet_named("operator", "s", "a", "n", "a").build();
+
+        let without_chain = protected_testnet_unbound_body(None);
+        let (code, _) = prepare_policy(&without_chain, &protected, "operator", &policy, &window)
+            .err()
+            .unwrap();
+        assert_eq!(code, "policy.protections_chain_mismatch");
+
+        let with_chain = protected_testnet_unbound_body(Some("stellar:testnet"));
+        let prepared =
+            prepare_policy(&with_chain, &protected, "operator", &policy, &window).unwrap();
+        assert_eq!(prepared.sequence, Some(1));
+
+        let (std_code, _) = prepare_policy(&with_chain, &standard, "operator", &policy, &window)
+            .err()
+            .unwrap();
+        assert_eq!(std_code, "policy.mainnet_table_on_testnet");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn signing_a_protected_testnet_policy_needs_the_table() {
+        keyring_mock::install().unwrap();
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let protected = protected_testnet_profile("operator");
+        let (_, owner, _) = seed_material([11; 32]);
+        enroll_owner_pubkey("operator", &owner);
+
+        let body = policy_body("operator").replace("version = 1", "version = 2");
+        let window = dir.path().join("state.window");
+        let path = dir.path().join("policy.toml");
+        std::fs::write(&path, &body).unwrap();
+
+        let (code, _) = prepare_policy(&body, &protected, "operator", &path, &window)
+            .err()
+            .unwrap();
+        assert_eq!(code, "policy.protections_chain_mismatch");
+
+        let _trap = SecretTrapGuard::arm();
+        let (status, output) = native_sign(&protected, &path, false).await;
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(output["error"]["code"], "policy.protections_chain_mismatch");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn protected_testnet_signing_round_trip_and_explicit_selection() {
+        keyring_mock::install().unwrap();
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let protected = protected_testnet_profile("operator");
+        let (_, owner, _) = seed_material([11; 32]);
+        enroll_owner_pubkey("operator", &owner);
+
+        let valid_body = protected_testnet_unbound_body(Some("stellar:testnet"));
+        let path = dir.path().join("policy.toml");
+        std::fs::write(&path, &valid_body).unwrap();
+        let (status, output) = native_sign(&protected, &path, false).await;
+        assert_eq!(status, 0, "{output}");
+        let signed_text = std::fs::read_to_string(&path).unwrap();
+        load_signed_policy(&path, "operator", &owner, &protected.network_passphrase).unwrap();
+        let signed_doc: toml_edit::DocumentMut = signed_text.parse().unwrap();
+        stellar_agent_core::policy::v1::verified::validate_provisioning_body(
+            &signed_doc,
+            &protected,
+        )
+        .unwrap();
+
+        let missing_chain_body = protected_testnet_unbound_body(None);
+        let missing_path = dir.path().join("missing-chain.toml");
+        std::fs::write(&missing_path, &missing_chain_body).unwrap();
+        {
+            let _trap = SecretTrapGuard::arm();
+            let (status, output) = native_sign(&protected, &missing_path, false).await;
+            assert_eq!(status, 1, "{output}");
+            assert_eq!(output["error"]["code"], "policy.protections_chain_mismatch");
+            assert_eq!(
+                std::fs::read_to_string(&missing_path).unwrap(),
+                missing_chain_body
+            );
+        }
+
+        // Implicit selection (`profile: None`) refuses before `prepare_policy` runs.
+        let resolved = resolve_profile_name(None);
+        let implicit_profile = protected_testnet_profile(&resolved.name);
+        let args = SignPolicyArgs {
+            profile: None,
+            file: Some(missing_path.clone()),
+            secret_env: unique_var("PROTECTED_IMPLICIT"),
+            previous_owner_secret_env: None,
+        };
+        let _trap = SecretTrapGuard::arm();
+        render::take_rendered_for_test();
+        let status =
+            run_with_dependencies(&args, move |_| Ok(implicit_profile.clone()), || Ok(())).await;
+        let output = render::take_rendered_for_test().remove(0);
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output["error"]["code"],
+            "profile.mainnet_requires_explicit_profile"
+        );
     }
 }

@@ -640,6 +640,16 @@ pub mod facade_calls {
     }
 }
 
+fn require_mainnet(profile: &Profile) -> Result<(), WindowStoreError> {
+    if profile.chain_id.is_mainnet() {
+        Ok(())
+    } else {
+        Err(WindowStoreError::AuthorizationRefused {
+            precondition: MainnetPrecondition::ChainNotMainnet,
+        })
+    }
+}
+
 /// Records approval changes under one window lock and one generation commit.
 #[derive(Debug)]
 pub struct ApprovalRecorder<'a> {
@@ -670,6 +680,26 @@ impl<'a> ApprovalRecorder<'a> {
         self.recorder.take_committed()
     }
 
+    /// [`OperationRecorder::run`] for approval records, which exist only on
+    /// mainnet: another chain refuses before the lock, the key and any audit row.
+    fn run<T>(
+        &mut self,
+        step: impl FnOnce(&mut Session<'_>) -> Result<T, WindowStoreError>,
+    ) -> Result<T, WindowStoreError> {
+        require_mainnet(self.profile)?;
+        self.recorder.run(None, step)
+    }
+
+    /// [`Self::run`] under `lock`; see [`OperationRecorder::run_held`].
+    fn run_held<T>(
+        &mut self,
+        lock: &WindowStoreLock,
+        step: impl FnOnce(&mut Session<'_>) -> Result<T, WindowStoreError>,
+    ) -> Result<T, WindowStoreError> {
+        require_mainnet(self.profile)?;
+        self.recorder.run_held(lock, None, step)
+    }
+
     /// Notes one facade call for the test observer.
     fn observed(&self) {
         #[cfg(any(test, feature = "test-helpers"))]
@@ -691,7 +721,7 @@ impl<'a> ApprovalRecorder<'a> {
         decision: PolicyDecision,
     ) -> Result<ApprovalView, WindowStoreError> {
         self.observed();
-        self.recorder.run(None, |session| {
+        self.run(|session| {
             if !waiting_valid(
                 facts.created_at_ms,
                 facts.waiting_expires_at_ms,
@@ -858,7 +888,7 @@ impl<'a> ApprovalRecorder<'a> {
         self.observed();
         let integrated = delivery.is_some();
         let mut expected = None;
-        let result = self.recorder.run(None, |session| {
+        let result = self.run(|session| {
             let profile = session.profile;
             let record = session
                 .wire
@@ -962,7 +992,7 @@ impl<'a> ApprovalRecorder<'a> {
     /// Refuses an absent record, a clock before creation and store errors.
     pub fn revoke(&mut self, id: [u8; 32]) -> Result<ApprovalView, WindowStoreError> {
         self.observed();
-        self.recorder.run(None, |session| revoke_step(session, id))
+        self.run(|session| revoke_step(session, id))
     }
 
     /// [`Self::revoke`] under `lock`, the exclusive policy-state guard the
@@ -978,8 +1008,7 @@ impl<'a> ApprovalRecorder<'a> {
         id: [u8; 32],
     ) -> Result<ApprovalView, WindowStoreError> {
         self.observed();
-        self.recorder
-            .run_held(lock, None, |session| revoke_step(session, id))
+        self.run_held(lock, |session| revoke_step(session, id))
     }
 }
 
@@ -1019,7 +1048,7 @@ pub fn seed_existing_consent_delivery_for_test(
     outbox_row: Option<OutboxRowRef>,
     delivery: ConsentDeliveryV1,
 ) -> Result<ApprovalView, WindowStoreError> {
-    recorder.recorder.run(None, |session| {
+    recorder.run(|session| {
         if !delivery.matches(id, outbox_row.as_ref()) {
             return Err(unexpected("the fixture delivery does not match its sink"));
         }
@@ -2255,7 +2284,7 @@ pub(in crate::policy_state) mod tests {
             let mut rows = Rows::default();
             let opened = OperationRecorder::new(&store, fixture.profile(), &mut rows, "request")
                 .open(&OpenRequest {
-                    business_id: BusinessId::parse("order-1").unwrap(),
+                    business_id: Some(BusinessId::parse("order-1").unwrap()),
                     tool: if x402 {
                         OperationTool::X402CreatePayment
                     } else {
@@ -2891,7 +2920,7 @@ pub(in crate::policy_state) mod tests {
             .map(|edge| {
                 (
                     edge.operation_id(),
-                    edge.business_id().as_str().to_owned(),
+                    edge.business_id().unwrap().as_str().to_owned(),
                     edge.state(),
                     edge.attempt_index(),
                     edge.at_ms(),
@@ -3252,7 +3281,7 @@ pub(in crate::policy_state) mod tests {
         let mut rows = Rows::default();
         let opened = OperationRecorder::new(&store, fixture.profile(), &mut rows, "request")
             .open(&OpenRequest {
-                business_id: BusinessId::parse("order-6").unwrap(),
+                business_id: Some(BusinessId::parse("order-6").unwrap()),
                 tool: OperationTool::CliPay,
                 kind: OperationKind::Pay,
                 intent: IntentSlot::Canonical {
@@ -3573,6 +3602,7 @@ pub(in crate::policy_state) mod tests {
                             .push(super::super::operations::WireTombstone {
                                 id: op.id,
                                 business_id: op.business_id,
+                                provenance: op.provenance,
                                 state: OperationState::NotSent,
                                 result: op.result,
                                 intent_digest: op.intent.intent_digest(),
@@ -4175,5 +4205,86 @@ pub(in crate::policy_state) mod tests {
             Err(WindowStoreError::UnexpectedState { .. })
         ));
         assert_eq!(fx.bytes(), before);
+    }
+
+    /// Approval writes on a standard or protected testnet profile refuse with
+    /// `ChainNotMainnet` before a window file, window key, generation counter
+    /// or audit row exists.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn testnet_approval_writes_refuse_before_effects() {
+        use stellar_agent_core::profile::ProtectionSetting;
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        for (name, setting) in [
+            ("approval-standard", ProtectionSetting::Standard),
+            ("approval-protected", ProtectionSetting::MainnetEquivalent),
+        ] {
+            let dir = home.path().join(name);
+            let mut profile = Profile::builder_testnet_named(
+                name,
+                &format!("stellar-agent-signer-{name}"),
+                "acct",
+                &format!("{name}-svc"),
+                "window-acct",
+            )
+            .protections(setting)
+            .build();
+            profile.audit_log_path = dir.join("audit.jsonl");
+            let store = PersistedWindowStore::at_path(dir.join("ops.window"));
+            let facts = PendingApprovalFacts {
+                nonce: "nonce-1".to_owned(),
+                kind: ApprovedKind::Payment,
+                subject_kind: SubjectKind::IntentDigest,
+                subject: [1; 32],
+                intent_digest: [1; 32],
+                created_at_ms: 1_000,
+                waiting_expires_at_ms: 2_000,
+                rule_ttl_ms: 1_000,
+            };
+            let mut rows = Rows::default();
+            let refused = |result: Result<ApprovalView, WindowStoreError>| {
+                matches!(
+                    result,
+                    Err(WindowStoreError::AuthorizationRefused {
+                        precondition: MainnetPrecondition::ChainNotMainnet
+                    })
+                )
+            };
+            let mut recorder = ApprovalRecorder::new(&store, &profile, &mut rows, "request");
+            assert!(refused(recorder.open_pending(
+                OperationId::random(),
+                &facts,
+                PolicyDecision::RequireApproval,
+            )));
+            assert!(refused(recorder.revoke([1; 32])));
+            std::fs::create_dir_all(&dir).unwrap();
+            let lock =
+                WindowStoreLock::acquire_for(store.path(), &profile.policy_window_state_key_id)
+                    .unwrap();
+            assert!(refused(recorder.revoke_held(&lock, [1; 32])));
+            assert!(recorder.take_committed().is_empty());
+            drop(recorder);
+            drop(lock);
+            assert!(rows.entries.is_empty(), "{name}: no audit row");
+            assert!(!store.path().exists(), "{name}: no window file");
+            assert!(
+                crate::keyring::load_hmac_key_32(&profile.policy_window_state_key_id).is_err(),
+                "{name}: no window key"
+            );
+            let generation = super::super::store::generation_entry_ref(&profile);
+            assert!(
+                matches!(
+                    keyring_core::Entry::new(&generation.service, &generation.account)
+                        .unwrap()
+                        .get_password(),
+                    Err(keyring_core::Error::NoEntry)
+                ),
+                "{name}: no generation counter"
+            );
+        }
     }
 }

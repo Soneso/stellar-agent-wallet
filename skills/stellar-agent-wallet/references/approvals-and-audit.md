@@ -68,7 +68,7 @@ platform. See the
 - `chain_id` is the CAIP-2 id, `stellar:testnet` (default) or `stellar:mainnet`.
 - The `profile`, `credentials`, `approve`, and `audit` groups operate only on
   local state (TOML files and platform-keyring entries). None submits a
-  transaction. Profile selection and enablement still enforce their
+  transaction. Profile selection and enablement enforce explicit-selection and
   mainnet-specific prerequisites.
 
 ## The policy engine

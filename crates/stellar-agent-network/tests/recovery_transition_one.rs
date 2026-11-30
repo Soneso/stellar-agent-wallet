@@ -85,7 +85,7 @@ impl Fixture {
         .unwrap();
         let opened = OperationRecorder::new(&window, &profile, &mut audit, "request")
             .open(&OpenRequest {
-                business_id: BusinessId::parse("recovery-1").unwrap(),
+                business_id: Some(BusinessId::parse("recovery-1").unwrap()),
                 tool: OperationTool::CliPay,
                 kind: OperationKind::Pay,
                 intent: IntentSlot::Canonical {
