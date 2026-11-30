@@ -293,7 +293,9 @@ the endpoint identity check runs before the intent is minted.
 A sent submission keeps counting after an endpoint report alone, including a failure on chain or a refusal at the send.
 Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
 A reported ledger close time alone never backdates that horizon or releases spending.
-Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
+Intents without an authenticated purpose or execution bound never close and count indefinitely.
 Checked mainnet non-inclusion releases exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
 Checked success keeps the debit and call count as confirmed records, which age out of their recorded window.
 Operator overrides keep timed exposure through its horizon; neither clears nor accounting expiry release `total_budget` debits.
@@ -304,6 +306,10 @@ Every `rate_limit` and `bundle_rate_limit` criterion of the profile with the
 same window reads one shared count, whichever rule carries it.
 Each criterion compares that shared count against its own `max_calls`.
 A reservation that is still exposed also counts in the profile's other windows under the exposure rules above.
+An open unlinked untimed reservation counts there until checked inclusion or its receipt clear.
+A time-bounded one counts through the later of its own horizon and its accounting start plus that window's duration.
+Classified bound signed-intent window legs count through the later of their admitted horizon and witnessed expiry plus the queried window.
+A timelock schedule also needs its terminal witness, and an intent without an authenticated purpose or execution bound counts indefinitely.
 A confirmed call counts only in the window it was recorded under.
 `bundle_rate_limit` counts each inner call of a multicall bundle.
 
@@ -913,11 +919,13 @@ Keyed appends commit their in-memory state and retry the anchor once under the
 sidecar lock. Plain appends stay best-effort. A submission recorded through the
 pending row, the window-state reset, and an x402 payment require a current
 anchor before and after their pre-action row. `audit.tip_anchor_unavailable`
-refuses the send or the wipe while repair fails. A pending-row refusal before
-the row writes no receipt and no row. After the row, the recorder attempts the
-release of the reservation, a `value_action_failed` row under
-`submission.record_unavailable` that closes the pending row, and the removal of
-the receipt, each best-effort and logged. A resend that the reservation's
+refuses the send or the wipe while repair fails.
+For an unexposed submission, an anchor refusal before receipt claiming writes
+no receipt and no row. After the row, cleanup attempts reservation release,
+a `value_action_failed` row and receipt removal, each best-effort and logged.
+For an exposed intent, receipt claiming precedes the first anchor check.
+Refusal retains existing records and attempts reservation recording, the
+submitted mark and approval consumption. No send starts. A resend that the reservation's
 duplicate check refuses after its row leaves that row open for the original
 submission's settlement. On testnet,
 an x402 refusal keeps the admitted spend. On mainnet, a consumed payment intent

@@ -475,7 +475,7 @@ pub(super) enum RecordStatus {
     Exposure,
     /// All affected accounting horizons elapsed; the chain outcome stays unknown.
     AccountingExpired,
-    /// An operator records and accepts indefinite execution and uncounted spend.
+    /// An operator accepts execution after unlinked untimed window entries stop counting.
     OperatorCleared,
     /// A checked proof shows the payment debit unused; a fee the transaction
     /// paid stays in its own row.
@@ -705,6 +705,25 @@ pub struct AccountingDecision {
     id: String,
     generation: u64,
     evidence: AccountingEvidence,
+    releases_capacity: bool,
+}
+
+impl AccountingDecision {
+    /// Whether applying this operator clear marks at least one counted
+    /// window entry `OperatorCleared`.
+    ///
+    /// Receipt bookkeeping linked to a bound signed intent never counts, and
+    /// a total-budget row stays charged, so a clear of such rows alone
+    /// releases nothing. Classified bound signed-intent window legs count
+    /// through witnessed ledger expiry plus their admitted window, extended by
+    /// longer queried windows and, for a timelock schedule, by its terminal
+    /// witness; unclassified or unbounded intents count indefinitely, and
+    /// total-budget legs stay charged. `false` for every decision other than
+    /// an operator clear.
+    #[must_use]
+    pub fn releases_capacity(&self) -> bool {
+        self.releases_capacity
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -745,8 +764,9 @@ pub(super) enum ChainTransition {
 pub(super) enum ChainDisposition {
     /// The record becomes confirmed spend with its amount.
     Debit,
-    /// The record stays counted. A native record's amount becomes the
-    /// charged fee at the agreed close time; any other record's becomes zero.
+    /// Non-total exposure records become confirmed. Only the `native` bucket keeps
+    /// the charged fee. Other amounts, including `unlisted:native`, become zero.
+    /// Confirmed rate-limit records keep their call count at the agreed close time.
     FeeOnly {
         /// The fee the chain charged, in stroops.
         fee_charged: i64,
@@ -1371,6 +1391,17 @@ fn establish_native_coverage(wire: &mut WireFile, now_ms: u64) -> Result<(), Win
         since_ms: now_ms,
     });
     Ok(())
+}
+
+/// Exposure evidence derived from bound intents and matching classic attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnvelopeExposure {
+    /// A bound intent or a matching outcome other than `NotSent` establishes exposure.
+    Exposed,
+    /// Every matching attempt is `NotSent`, with no bound intent establishing exposure.
+    NotSent,
+    /// The available records establish neither exposure nor non-send.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3124,6 +3155,8 @@ impl PersistedWindowStore {
             id: id.to_owned(),
             generation: wire.generation,
             evidence,
+            releases_capacity: matches!(evidence, AccountingEvidence::OperatorOverride { .. })
+                && clear_releases_counted(&wire, id),
         })
     }
 
@@ -3205,13 +3238,36 @@ impl PersistedWindowStore {
         self.commit_generation(&key, &gen_entry, original, wire)
     }
 
+    /// Whether an operator clear of reservation `id` would mark at least one
+    /// counted window entry `OperatorCleared`, as
+    /// [`AccountingDecision::releases_capacity`] reports for the decision.
+    ///
+    /// # Errors
+    /// See [`WindowStoreError`].
+    pub fn operator_clear_releases(
+        &self,
+        profile: &Profile,
+        id: &str,
+    ) -> Result<bool, WindowStoreError> {
+        Ok(self
+            .read_for_inspection(profile)?
+            .is_some_and(|wire| clear_releases_counted(&wire, id)))
+    }
+
     /// Checks an explicit operator acknowledgement against authenticated exposure.
     ///
-    /// Bounded window spending stays charged until its horizon. Untimed exposure, on
-    /// every network and whatever an endpoint reported about it, requires
-    /// `acknowledge_unbounded`: the operator accepts indefinite possible
-    /// execution and uncounted spend. The decision records that acceptance
-    /// with the transition that releases window capacity; total-budget debits stay charged.
+    /// Bounded window spending stays charged until its horizon. Untimed holds
+    /// require `acknowledge_unbounded` on every network, whatever an endpoint
+    /// reports. The operator accepts possible execution after unlinked untimed
+    /// window entries stop counting. The decision records that acceptance with
+    /// its accounting transition, which releases window capacity only when an
+    /// unlinked untimed window entry stops counting. Receipt bookkeeping linked
+    /// to a bound signed intent carries no charge. Classified bound
+    /// signed-intent window legs count through witnessed ledger expiry plus
+    /// their admitted window, extended by longer queried windows and, for a
+    /// timelock schedule, by its terminal witness; unclassified or unbounded
+    /// intents count indefinitely, and total-budget legs stay charged.
+    /// Total-budget debits remain charged under either clear form.
     ///
     /// # Errors
     /// Refuses a missing acknowledgement, an unelapsed execution bound, or
@@ -3332,6 +3388,56 @@ impl PersistedWindowStore {
         Ok(self
             .read_for_inspection(profile)?
             .is_some_and(|wire| file_holds_id(&wire, id)))
+    }
+
+    /// Reads authenticated bound-intent and classic-attempt evidence for an envelope's exposure.
+    pub(crate) fn envelope_exposure(
+        &self,
+        profile: &Profile,
+        envelope_hash: &str,
+    ) -> Result<EnvelopeExposure, WindowStoreError> {
+        let Some(wire) = self.read_for_inspection(profile)? else {
+            return Ok(EnvelopeExposure::Unknown);
+        };
+        if wire.signed_intents.iter().any(|intent| {
+            intent.status == SignedIntentStatus::Bound
+                && intent.bound_envelope_hash.as_deref() == Some(envelope_hash)
+        }) {
+            return Ok(EnvelopeExposure::Exposed);
+        }
+        let mut saw_not_sent = false;
+        let mut saw_ambiguous = false;
+        if let Some(section) = &wire.operations {
+            for record in &section.records {
+                for attempt in &record.attempts {
+                    let matches_envelope = attempt.exposure.as_ref().is_some_and(|exposure| {
+                        matches!(
+                            &exposure.identity,
+                            super::operations::ExposureIdentity::Classic {
+                                envelope_sha256,
+                                receipt,
+                                ..
+                            } if receipt == envelope_hash
+                                || stellar_agent_core::hex::encode(envelope_sha256)
+                                    == envelope_hash
+                        )
+                    });
+                    if !matches_envelope {
+                        continue;
+                    }
+                    match attempt.outcome {
+                        Some(super::operations::OperationState::NotSent) => saw_not_sent = true,
+                        Some(_) => return Ok(EnvelopeExposure::Exposed),
+                        None => saw_ambiguous = true,
+                    }
+                }
+            }
+        }
+        if saw_not_sent && !saw_ambiguous {
+            Ok(EnvelopeExposure::NotSent)
+        } else {
+            Ok(EnvelopeExposure::Unknown)
+        }
     }
 
     /// Returns every reservation the file currently holds pending, oldest
@@ -7086,6 +7192,22 @@ fn execution_bound(record: &WireRecord) -> Option<u64> {
         .or_else(|| (record.max_time > 0).then(|| record.max_time.saturating_mul(1000)))
 }
 
+/// Whether an operator clear of reservation `id` marks at least one counted
+/// window entry `OperatorCleared`: an exposed untimed entry outside the total
+/// budget that no bound signed intent carries.
+fn clear_releases_counted(wire: &WireFile, id: &str) -> bool {
+    wire.entries
+        .iter()
+        .filter(|bucket| !is_total_budget_bucket(bucket))
+        .flat_map(|bucket| &bucket.records)
+        .any(|record| {
+            record.id == id
+                && is_exposure(record)
+                && record.signed_intent.is_none()
+                && execution_bound(record).is_none()
+        })
+}
+
 fn exposure_horizon(record: &WireRecord, window_secs: u64) -> Option<u64> {
     let bound = execution_bound(record)?;
     let accounting_at_ms = bound.max(record.observed_at_ms.unwrap_or(0));
@@ -7303,6 +7425,7 @@ pub(super) fn apply_chain_accounting(
             transition,
             decision_id,
         },
+        releases_capacity: false,
     };
     apply_decision_in(wire, &decision).map(|_| ())
 }
@@ -18054,6 +18177,118 @@ mod tests {
         assert!(store.pending_reservations(&profile).unwrap().is_empty());
     }
 
+    /// An operator clear releases capacity only when it marks a counted window
+    /// entry cleared: an unlinked untimed hold does, while a bounded hold and
+    /// an untimed hold of bound signed-intent bookkeeping do not. The linked
+    /// clear leaves the intent's charge in place.
+    #[test]
+    #[serial]
+    fn an_operator_clear_releases_capacity_only_for_counted_untimed_entries() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let profile = test_profile(dir.path(), "intent");
+        let store = PersistedWindowStore::at_path(dir.path().join("releases.window"));
+        let now = now_ms().unwrap();
+        assert!(
+            !store
+                .operator_clear_releases(&profile, &"96".repeat(32))
+                .unwrap()
+        );
+
+        let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(3, 60);
+        let exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
+        let intent_id = exposure.intent_id().unwrap();
+        let facts = crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+            .unwrap();
+        store
+            .bind_signed_intent(&profile, intent_id, &facts, plan.legs())
+            .unwrap();
+        let unlinked = reservation(&"96".repeat(32), "GSOURCE", 1, now);
+        store
+            .record_pending(
+                &profile,
+                &[entry(key("intent", "native", 600), now, 9)],
+                &unlinked,
+            )
+            .unwrap();
+        let mut bounded = reservation(&"97".repeat(32), "GSOURCE", 2, now);
+        bounded.max_time = now / 1_000 - 10;
+        store
+            .record_pending(
+                &profile,
+                &[entry(key("intent", "native", 600), now, 9)],
+                &bounded,
+            )
+            .unwrap();
+        let linked = SubmissionHold {
+            id: facts.envelope_hash.clone(),
+            tx_hash: facts.tx_hash.clone(),
+            source: plan.facts.envelope_source.clone(),
+            sequence: 3,
+            chain_scope: plan.chain_scope(),
+            ..unlinked.clone()
+        };
+        store
+            .record_pending_linked(&profile, plan.legs(), &linked, intent_id)
+            .unwrap();
+        assert!(
+            !store
+                .pre_exposure_cancellation(&profile, &unlinked.id)
+                .unwrap()
+                .releases_capacity(),
+            "only an operator clear reports a release"
+        );
+        let holds = [(&unlinked, true), (&bounded, false), (&linked, false)];
+        for (hold, releases) in holds {
+            assert_eq!(
+                store.operator_clear_releases(&profile, &hold.id).unwrap(),
+                releases,
+                "before any clear: {}",
+                hold.id
+            );
+        }
+
+        for (hold, releases) in holds {
+            assert_eq!(
+                store.operator_clear_releases(&profile, &hold.id).unwrap(),
+                releases,
+                "{}",
+                hold.id
+            );
+            let decision = store
+                .operator_clear_decision(&profile, &hold.id, true, true)
+                .unwrap();
+            assert_eq!(decision.releases_capacity(), releases, "{}", hold.id);
+            store.apply_accounting_decision(&profile, decision).unwrap();
+            let cleared = store
+                .read_for_inspection(&profile)
+                .unwrap()
+                .unwrap()
+                .entries
+                .iter()
+                .flat_map(|bucket| &bucket.records)
+                .any(|record| {
+                    record.id == hold.id && record.status == RecordStatus::OperatorCleared
+                });
+            assert_eq!(cleared, hold.max_time == 0, "{}", hold.id);
+            assert!(
+                !store.operator_clear_releases(&profile, &hold.id).unwrap(),
+                "a cleared entry is no longer exposed: {}",
+                hold.id
+            );
+        }
+        let pending = store.pending_reservations(&profile).unwrap();
+        assert_eq!(pending.len(), 1, "only the bounded hold stays pending");
+        assert_eq!(pending[0].id, bounded.id);
+        let wire = store.read_for_inspection(&profile).unwrap().unwrap();
+        assert_eq!(wire.signed_intents.len(), 1);
+        assert_eq!(wire.signed_intents[0].status, SignedIntentStatus::Bound);
+        assert_eq!(wire.signed_intents[0].expiry_observed_at_ms, None);
+    }
+
     #[test]
     #[cfg(feature = "mainnet-write")]
     fn submission_anchor_requires_the_checked_subject() {
@@ -21182,6 +21417,10 @@ mod tests {
                         unbounded,
                     )
                     .unwrap();
+                assert!(
+                    !decision.releases_capacity(),
+                    "a total-budget row stays charged, so its clear releases no capacity"
+                );
                 f.store
                     .apply_accounting_decision(&f.profile, decision)
                     .unwrap();

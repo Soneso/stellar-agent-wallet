@@ -2617,10 +2617,9 @@ pub fn try_submission_receipt_cleared_exists(
 /// `envelope_hash` that records the unbounded acknowledgement and the release
 /// of the hold.
 ///
-/// Such a row is the durable decision of a clear of an untimed authenticated
-/// hold: `stellar-agent tx receipt clear` writes it before it releases the
-/// hold and marks the receipt, so a re-run after the release finishes the
-/// mark on it.
+/// Such a row records an untimed clear that released capacity. The resume of
+/// an interrupted clear reads [`try_unbounded_submission_receipt_cleared`],
+/// which also answers a recorded clear that released nothing.
 ///
 /// It holds the writer guard and reads the writer's bounded walk as
 /// [`try_value_action_settlement`] does, with such a
@@ -2649,6 +2648,36 @@ pub fn try_unbounded_submission_receipt_cleared_exists(
         .then_some(())
     })?
     .is_some())
+}
+
+/// Returns the `reservation_released` value of the latest operator-clear row
+/// for `envelope_hash` that records the unbounded acknowledgement, or `None`
+/// when the retained history holds no such row.
+///
+/// Such a row is the durable decision of an untimed clear whether or not it
+/// released capacity, so a re-run after its accounting transition finishes
+/// the mark on it and reports the recorded value. A clear row without the
+/// unbounded acknowledgement never matches.
+///
+/// It reads the writer's bounded walk as
+/// [`try_unbounded_submission_receipt_cleared_exists`] does.
+///
+/// # Errors
+///
+/// Returns a read, parse, rotation-gap, in-file chain, bridge, or tip
+/// integrity error.
+pub fn try_unbounded_submission_receipt_cleared(
+    writer: &AuditWriter,
+    envelope_hash: &str,
+) -> Result<Option<bool>, AuditLogIntegrityError> {
+    find_latest_value_row(writer, envelope_hash, |entry| match entry.event_kind {
+        EventKind::SubmissionReceiptCleared {
+            unbounded_exposure: true,
+            reservation_released,
+            ..
+        } => Some(reservation_released),
+        _ => None,
+    })
 }
 
 /// Walks the writer's bounded files newest first and returns what `select`
@@ -3256,6 +3285,71 @@ mod tests {
             ValueActionSettlement::Settled
         );
         assert!(!try_submission_receipt_cleared_exists(&guard, SETTLE_ENVELOPE).unwrap());
+    }
+
+    /// The unbounded clear lookup answers the `reservation_released` value of
+    /// the latest clear row with the unbounded acknowledgement: none without
+    /// a row or with only a bounded row, `false` and `true` as recorded, and a
+    /// later bounded row or another envelope's row does not change it.
+    #[test]
+    fn the_unbounded_clear_lookup_answers_the_recorded_release() {
+        let row = |released: bool, unbounded: bool, envelope: &str| {
+            AuditEntry::new_submission_receipt_cleared(
+                "tx_receipt_clear",
+                Some("stellar:testnet".to_owned()),
+                "hash...tail",
+                "success",
+                released,
+                unbounded,
+                None,
+                Some(envelope.to_owned()),
+                "clear",
+            )
+        };
+        let dir = TempDir::new().unwrap();
+        let path = tmp_log(&dir);
+        let writer = open_writer(path.clone());
+        let mut guard = writer.lock().unwrap();
+        assert_eq!(
+            try_unbounded_submission_receipt_cleared(&guard, SETTLE_ENVELOPE).unwrap(),
+            None
+        );
+        guard.write_entry(pending_row(SETTLE_ENVELOPE)).unwrap();
+        assert_eq!(
+            try_unbounded_submission_receipt_cleared(&guard, SETTLE_ENVELOPE).unwrap(),
+            None,
+            "a row of another kind is no clear"
+        );
+        guard
+            .write_entry(row(false, false, SETTLE_ENVELOPE))
+            .unwrap();
+        assert_eq!(
+            try_unbounded_submission_receipt_cleared(&guard, SETTLE_ENVELOPE).unwrap(),
+            None,
+            "a bounded clear row is not an unbounded clear"
+        );
+        guard
+            .write_entry(row(false, true, SETTLE_ENVELOPE))
+            .unwrap();
+        assert_eq!(
+            try_unbounded_submission_receipt_cleared(&guard, SETTLE_ENVELOPE).unwrap(),
+            Some(false)
+        );
+        assert!(!try_unbounded_submission_receipt_cleared_exists(&guard, SETTLE_ENVELOPE).unwrap());
+        guard.force_rotate_for_test().unwrap();
+        guard.write_entry(row(true, true, SETTLE_ENVELOPE)).unwrap();
+        guard
+            .write_entry(row(false, false, SETTLE_ENVELOPE))
+            .unwrap();
+        guard.write_entry(row(false, true, OTHER_ENVELOPE)).unwrap();
+        assert_eq!(
+            try_unbounded_submission_receipt_cleared(&guard, SETTLE_ENVELOPE).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            try_unbounded_submission_receipt_cleared(&guard, OTHER_ENVELOPE).unwrap(),
+            Some(false)
+        );
     }
 
     // ── Helper: build a SaSignerSetBaselined EventKind ────────────────────────

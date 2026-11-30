@@ -138,21 +138,29 @@ fn approval_status_durable_lifecycle_and_clock_views() {
                     &operations::TransitionEvidence::default(),
                 )
                 .unwrap();
-            recorder
-                .transition(
-                    fx.operation,
-                    Some(1),
-                    operations::OperationState::Succeeded,
-                    &operations::TransitionEvidence {
-                        result: Some(operations::OperationResult {
-                            tx_hash: Some([2; 32]),
-                            ledger: Some(101),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                )
+            let attempt = operations::OperationStatus::new(&fx.store, fx.fixture.profile())
+                .outcome_snapshot(Some(&[2; 32]))
+                .unwrap()
+                .pop()
                 .unwrap();
+            let decision = crate::policy_state::CheckedRecoveryDecision::new(
+                &attempt,
+                [0xd1; 32],
+                (101, 101),
+                crate::policy_state::DecidedTransition::Succeeded(operations::AgreedOutcome {
+                    status: "SUCCESS".to_owned(),
+                    ledger: 101,
+                    created_at: consent.consent_at_ms / 1_000,
+                    result_xdr: "AAAB".to_owned(),
+                    envelope_xdr_sha256: [3; 32],
+                }),
+                operations::RecoveryUpdate {
+                    last_outcome: Some("concurring".to_owned()),
+                    ..attempt.recovery.clone()
+                },
+            )
+            .unwrap();
+            recorder.commit_decision(&decision).unwrap();
             let view = inspect(&fx, consent.consent_at_ms).unwrap();
             assert_eq!(
                 view["outcome"], "confirmed",

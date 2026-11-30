@@ -438,7 +438,7 @@ A sent submission keeps counting after an endpoint report alone, including a fai
 Windowed value caps, unlisted budgets, and call limits account for submissions as follows:
 
 - Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
-- Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+- Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 - Checked mainnet non-inclusion releases the attempt's exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
 - Checked success retains the debit and call count as confirmed records, which age out of their recorded window.
 - An operator override leaves timed exposure charged through its horizon; accounting expiry and operator clears never release `total_budget` debits.
@@ -446,8 +446,8 @@ Windowed value caps, unlisted budgets, and call limits account for submissions a
 
 Unclaimed mainnet authorization holds reserve capacity until consumed, invalidated, or swept as expired; consumption records the debit.
 Signed smart-account intents remain exposed until checked ledger progress proves their execution bound has passed, with a terminal-state witness also required for timelock schedules.
-Closed intents' window charges last through the later of the expiry observation plus the queried window and their admitted accounting horizon; their total-budget charges remain.
-Intents without an authenticated purpose or with retained allowance authority remain open.
+Closed intents' window charges last through the later of the witnessed expiry observation plus the queried window and their admitted accounting horizon, also after an operator clear; their total-budget charges remain.
+Intents without an authenticated purpose or execution bound, or with retained allowance authority, never close and count indefinitely.
 Only cancellation with the original unexposed proof releases a signed intent's charge before exposure.
 The classic envelopes the wallet builds on testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
 Classic mainnet envelopes carry a deadline of at most 120 seconds, which bounds their horizon.
@@ -458,6 +458,10 @@ Every `rate_limit` and `bundle_rate_limit` criterion of the profile with the
 same window reads one shared count, whichever rule carries it.
 Each criterion compares that shared count against its own `max_calls`.
 A reservation that is still exposed also counts in the profile's other windows under the exposure rules above.
+An open unlinked untimed reservation counts there until checked inclusion or its receipt clear.
+A time-bounded one counts through the later of its own horizon and its accounting start plus that window's duration.
+Classified bound signed-intent window legs count through the later of their admitted horizon and witnessed expiry plus the queried window.
+A timelock schedule also needs its terminal witness, and an intent without an authenticated purpose or execution bound counts indefinitely.
 A confirmed call counts only in the window it was recorded under.
 `bundle_rate_limit` counts each inner call of a multicall bundle.
 
@@ -602,7 +606,7 @@ Files rotate at a size bound with a fixed number of rotated files retained.
 
 ### What is recorded
 
-Each entry carries a timestamp, the tool name, the chain id, the **argument key names** (`arg_keys`), the envelope hash, and the nonce id. It also carries the policy decision (`allow` / `deny:<reason>` / `require_approval`), an optional decision reason, a request id, the event kind, and the previous entry's hash. The event kind enumerates tool invocations alongside smart-account lifecycle events (rule changes, signer-set and threshold changes, passkey registration and assertion, multicall, timelock, channel-pool, rotation handoff, and others). Recorded submissions write `value_action_pending` with the gate-sized value legs before sending. No endpoint answer writes an outcome row: a reported success is recorded on the receipt, and the pending row stands. `value_action_failed` closes the pending row of a submission the wallet refused before the send. Key-writing profile commands record `keyring_key_written`. `x402_payment_authorized` is written before a signed x402 authorization leaves the wallet in the RPC re-simulation, and records the signature expiration ledger through which that authorization is valid on chain. `x402_authorization_withheld` is written when that payment then fails, paired with the authorized row by its request id. Approval rows (`approval_attested`, `approval_rejected`, and their remote twins) are written before the decision takes effect.
+Each entry carries a timestamp, the tool name, the chain id, the **argument key names** (`arg_keys`), the envelope hash, and the nonce id. It also carries the policy decision (`allow` / `deny:<reason>` / `require_approval`), an optional decision reason, a request id, the event kind, and the previous entry's hash. The event kind enumerates tool invocations alongside smart-account lifecycle events (rule changes, signer-set and threshold changes, passkey registration and assertion, multicall, timelock, channel-pool, rotation handoff, and others). Recorded submissions write `value_action_pending` with the gate-sized value legs before sending. No endpoint answer writes an outcome row: a reported success is recorded on the receipt, and the pending row stands. `value_action_failed` closes the pending row of a submission refused before exposure and before any send. After exposure, refusal retains any recorded pending row, receipt, reservation and spent approval, or an owed consumption. Key-writing profile commands record `keyring_key_written`. `x402_payment_authorized` is written before a signed x402 authorization leaves the wallet in the RPC re-simulation, and records the signature expiration ledger through which that authorization is valid on chain. `x402_authorization_withheld` is written when that payment then fails, paired with the authorized row by its request id. Approval rows (`approval_attested`, `approval_rejected`, and their remote twins) are written before the decision takes effect.
 
 Raw argument **values are never logged**: `arg_keys` holds only their key names. Typed event fields such as the value legs of `value_action_pending` retain each leg's amount, asset, and redacted destination. Strkeys appearing in a decision reason are redacted to first-five-last-five and transaction hashes to first-eight-last-eight; the envelope hash is left intact because it is a SHA-256 digest carrying no user data.
 

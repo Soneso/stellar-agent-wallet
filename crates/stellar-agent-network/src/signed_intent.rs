@@ -1012,6 +1012,10 @@ impl IntentProof {
 }
 
 /// An admitted intent whose signatures may be externally usable.
+///
+/// Exposure does not require a durable intent identity. Passing this value
+/// to submission retains recorded state on refusal even before the first send.
+/// A send deadline does not revoke signatures usable outside that send.
 pub struct ExposedIntent {
     intent_id: Option<String>,
     plan: SignedIntentPlan,
@@ -1027,6 +1031,10 @@ impl ExposedIntent {
     #[must_use]
     pub fn plan(&self) -> &SignedIntentPlan {
         &self.plan
+    }
+    /// Checks final-envelope facts against this exposure's admitted plan.
+    pub(crate) fn compare_bound(&self, facts: &BindFacts) -> Result<(), WalletError> {
+        self.plan.compare_bound(facts).map_err(mismatch)
     }
 }
 

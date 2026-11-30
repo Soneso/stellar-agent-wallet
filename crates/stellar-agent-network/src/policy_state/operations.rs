@@ -2886,6 +2886,18 @@ pub enum ClearForm {
     Timed,
 }
 
+impl ClearForm {
+    /// Returns `Timed` for a positive `max_time` and `Untimed` for zero.
+    #[must_use]
+    pub fn for_max_time(max_time: u64) -> Self {
+        if max_time > 0 {
+            Self::Timed
+        } else {
+            Self::Untimed
+        }
+    }
+}
+
 /// One evidence row a recovery pass offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvidenceRowInput {
@@ -3120,6 +3132,8 @@ pub struct SubmissionProgress {
     pub attempt: u32,
     /// The authenticated transaction hash.
     pub tx_hash: [u8; 32],
+    /// The exposed transaction's `max_time` in Unix seconds; zero for none.
+    pub max_time: u64,
     /// Whether the selected attempt retains its exposure.
     pub exposure_present: bool,
     /// Whether ordinary evidence recovery is runnable at this read's time and configuration.
@@ -3139,6 +3153,21 @@ pub struct SubmissionProgress {
     pub disagreements: u8,
     /// The exact decision a current repair result can overlay.
     pub(crate) decision: Option<CommitId>,
+    /// The authenticated exposure's envelope digest.
+    pub(crate) envelope_sha256: [u8; 32],
+    /// The authenticated exposure's receipt key.
+    pub(crate) receipt: String,
+}
+
+impl SubmissionProgress {
+    /// Whether the authenticated exposure names `envelope_hash`, the receipt
+    /// key or envelope digest in 64 lowercase hex characters. A transaction
+    /// hash alone does not bind an operation to a receipt.
+    #[must_use]
+    pub fn names_envelope(&self, envelope_hash: &str) -> bool {
+        self.receipt == envelope_hash
+            || stellar_agent_core::hex::encode(&self.envelope_sha256) == envelope_hash
+    }
 }
 
 /// The destinations of a pay record, from its validated canonical intent or
@@ -3916,6 +3945,13 @@ impl Session<'_> {
                 "an agreed outcome commits only through a checked recovery decision",
             ));
         }
+        if record.state == S::SentOutcomeUnknown && to != S::Cancelled {
+            return Err(unexpected(format!(
+                "leaving {} to {} requires checked recovery evidence",
+                S::SentOutcomeUnknown.wire_name(),
+                to.wire_name()
+            )));
+        }
         let clear = if to == S::Cancelled {
             Some(clear_release(&self.wire, &record, evidence.clear, commit)?)
         } else {
@@ -4655,22 +4691,15 @@ pub(super) fn expose_in_consumption(
     now_ms: u64,
     exposure: &ConsumptionExposure<'_>,
 ) -> Result<Vec<AuditEntry>, WindowStoreError> {
-    let mut session = Session {
+    let mut session = Session::for_step(
         profile,
-        now: now_ms,
+        exposure.request_id,
+        now_ms,
         original,
-        wire: std::mem::take(wire),
-        mint_expires: None,
-        held: None,
-        audit: AuditBatch {
-            request_id: exposure.request_id,
-            chain_id: profile.chain_id.caip2_str(),
-            commit: CommitId::random(),
-            entries: Vec::new(),
-            committed: CommittedBatch::default(),
-        },
-        changed: false,
-    };
+        std::mem::take(wire),
+        None,
+        None,
+    );
     let exposed = session.expose_swept(
         exposure.operation_id,
         exposure.attempt_index,
@@ -5118,13 +5147,16 @@ impl<'a> OperationRecorder<'a> {
     /// transition to the current state of the same attempt returns the
     /// record's last commit and writes nothing. A non-inclusion or an agreed
     /// outcome commits only through [`Self::commit_decision`].
+    /// From `SentOutcomeUnknown`, this method permits only the operator clear
+    /// to `Cancelled`; other exits require checked recovery evidence.
     ///
     /// # Errors
     ///
     /// `internal.unexpected_state` for an edge outside the table or owned by
     /// another step, a stale attempt index, a non-inclusion or agreed
-    /// outcome, an exposure edge without a committed exposure, or a
-    /// cancellation without the clear form its exposure needs;
+    /// outcome, an exposure edge without a committed exposure, a
+    /// cancellation without the clear form its exposure needs, or another
+    /// exit from `SentOutcomeUnknown`;
     /// `audit.append_failed`; and every store error.
     pub fn transition(
         &mut self,
@@ -5197,9 +5229,13 @@ impl<'a> OperationRecorder<'a> {
     /// row. One transition audit row names the evidence digest and both
     /// deciding ledgers.
     ///
-    /// Success keeps its debit; a failure keeps its counts and debits the
-    /// charged fee; a non-inclusion releases every hold under an `Always`
-    /// row of class `proved_unspent`. A failure or a non-inclusion also
+    /// Success confirms exposed window entries and keeps its debit. Failure
+    /// confirms exposed rate-limit counts and retains the charged fee only in
+    /// exposed `native`-bucket period-cap entries. Other exposed value amounts,
+    /// including `unlisted:native`, become zero. Non-inclusion releases exposed
+    /// window entries under an `Always` row of class `proved_unspent`.
+    /// Already-expired entries stay expired.
+    /// A failure or a non-inclusion also
     /// releases the attempt's total-budget debits once: its rows become
     /// `proved_unspent`, and an authorization that still holds is settled as
     /// expired with its total holds released and its other holds retained as
@@ -5910,10 +5946,17 @@ impl<'a> OperationStatus<'a> {
         let configuration = super::recovery_run::recovery_configuration_digest(self.profile);
         for record in records(&wire) {
             for attempt in &record.attempts {
-                if !matches!(
-                    attempt.exposure.as_ref().map(|exposure| &exposure.identity),
-                    Some(ExposureIdentity::Classic { tx_hash: stored, .. }) if stored == tx_hash
-                ) {
+                let Some(ExposureIdentity::Classic {
+                    tx_hash: stored,
+                    max_time,
+                    envelope_sha256,
+                    receipt,
+                    ..
+                }) = attempt.exposure.as_ref().map(|exposure| &exposure.identity)
+                else {
+                    continue;
+                };
+                if stored != tx_hash {
                     continue;
                 }
                 let decision = committed_decision(&wire, record, attempt);
@@ -5932,6 +5975,7 @@ impl<'a> OperationStatus<'a> {
                     operation: OperationView::of_record(record),
                     attempt: attempt.index,
                     tx_hash: *tx_hash,
+                    max_time: *max_time,
                     exposure_present: true,
                     outcome_recoverable: attempt_runnable(
                         &wire,
@@ -5957,10 +6001,47 @@ impl<'a> OperationStatus<'a> {
                         .as_ref()
                         .map_or(0, |recovery| recovery.disagreements),
                     decision: decision.map(|decision| decision.commit_id),
+                    envelope_sha256: *envelope_sha256,
+                    receipt: receipt.clone(),
                 }));
             }
         }
         Ok(None)
+    }
+
+    /// Checks whether [`OperationRecorder::transition`] would accept this edge without writing anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns the read, validation, and transition refusals of [`OperationRecorder::transition`].
+    pub fn check_transition(
+        &self,
+        operation_id: OperationId,
+        attempt_index: Option<u32>,
+        to: OperationState,
+        evidence: &TransitionEvidence,
+    ) -> Result<(), WindowStoreError> {
+        if !self.profile.chain_id.is_mainnet() {
+            return Err(WindowStoreError::AuthorizationRefused {
+                precondition: MainnetPrecondition::ChainNotMainnet,
+            });
+        }
+        let now = now_ms()?;
+        let original = self.read_raw()?.unwrap_or_default();
+        let mut session = Session::for_step(
+            self.profile,
+            "",
+            now,
+            &original,
+            original.clone(),
+            None,
+            None,
+        );
+        session.transition(operation_id, attempt_index, to, evidence)?;
+        if session.changed {
+            prune_stale(&mut session.wire, now)?;
+        }
+        Ok(())
     }
 
     /// The retained slot, the latest attempt's authorization and the
@@ -11017,6 +11098,28 @@ pub(crate) mod tests {
             .unwrap();
     }
 
+    /// Rewrites an operation record to `Expired` in place without recording an authorization release.
+    fn rewrite_expired_without_release(fx: &Fx, id: OperationId, now: u64) {
+        fx.rewrite(|wire| {
+            let record = section_mut(wire)
+                .records
+                .iter_mut()
+                .find(|record| record.id == id)
+                .unwrap();
+            if let Some(current) = record.current_attempt().map(|attempt| attempt.index) {
+                record.attempt_mut(current).unwrap().outcome = Some(OperationState::Expired);
+            }
+            record
+                .step(
+                    OperationState::Expired,
+                    now,
+                    None,
+                    CommitId::from_bytes([0xee; 16]),
+                )
+                .unwrap();
+        });
+    }
+
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
@@ -11132,7 +11235,7 @@ pub(crate) mod tests {
             Some(1),
             OperationState::SentOutcomeUnknown,
         );
-        step(&mut fx, &handle, Some(1), OperationState::Expired);
+        rewrite_expired_without_release(&fx, handle.id(), fx.now());
         let mut wire = fx.wire();
         let auth = wire
             .authorizations
@@ -11613,7 +11716,7 @@ pub(crate) mod tests {
             Some(1),
             OperationState::SentOutcomeUnknown,
         );
-        step(&mut fx, &handle, Some(1), OperationState::Expired);
+        rewrite_expired_without_release(&fx, handle.id(), fx.now());
         fx.clock.set(T0 + APPROVAL_MS + 1);
         let now = fx.now();
         assert!(fx.auth(auth_id).authority_end_ms() <= now);
@@ -11636,21 +11739,624 @@ pub(crate) mod tests {
         assert_eq!(fx.record(handle.id()).state, OperationState::Expired);
     }
 
+    /// Plain transitions out of an exposed `SentOutcomeUnknown` record refuse without changing state or authorization release.
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
-    fn an_exposed_unknown_outcome_expires_without_a_row() {
+    fn plain_exits_from_exposed_unknown_outcome_are_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut fx = Fx::new();
         let handle = unknown_outcome(&mut fx);
         let auth_id = fx.record(handle.id()).attempts[0].authorization_id;
-        step(&mut fx, &handle, Some(1), OperationState::Expired);
-        assert_eq!(fx.record(handle.id()).state, OperationState::Expired);
-        let auth = fx.auth(auth_id);
-        assert_eq!(auth.disposition, None);
-        assert_eq!(auth.native_release, None);
+        let before = fx.generation();
+        for to in [
+            OperationState::Expired,
+            OperationState::Succeeded,
+            OperationState::Failed,
+            OperationState::NotIncluded,
+        ] {
+            let error = fx
+                .recorder()
+                .transition(handle.id(), Some(1), to, &TransitionEvidence::default())
+                .unwrap_err();
+            assert_eq!(
+                code(&error),
+                "internal.unexpected_state",
+                "{to:?}: {error:?}"
+            );
+            let expected_detail = if to == OperationState::NotIncluded {
+                "a non-inclusion commits only through a checked recovery decision".to_owned()
+            } else {
+                format!(
+                    "leaving sent_outcome_unknown to {} requires checked recovery evidence",
+                    to.wire_name()
+                )
+            };
+            assert!(
+                matches!(
+                    &error,
+                    WindowStoreError::UnexpectedState { detail } if detail == &expected_detail
+                ),
+                "{to:?}: {error:?}"
+            );
+            assert_eq!(fx.generation(), before, "{to:?}");
+            assert_eq!(
+                fx.record(handle.id()).state,
+                OperationState::SentOutcomeUnknown,
+                "{to:?}"
+            );
+            let auth = fx.auth(auth_id);
+            assert_eq!(auth.disposition, None, "{to:?}");
+            assert_eq!(auth.native_release, None, "{to:?}");
+        }
+    }
+
+    /// Evidence-backed recovery decisions, x402 expiry, and explicit operator clears all exit `SentOutcomeUnknown`.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn evidence_backed_exits_from_sent_outcome_unknown_succeed() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        // Succeeded via checked recovery decision.
+        {
+            let mut fx = Fx::new();
+            let (handle, attempt) = decided_attempt(&mut fx, 1);
+            fx.recorder()
+                .commit_decision(&decide(
+                    &attempt,
+                    DecidedTransition::Succeeded(agreed(1, "SUCCESS")),
+                ))
+                .unwrap();
+            assert_eq!(fx.record(handle.id()).state, OperationState::Succeeded);
+        }
+        // Failed via checked recovery decision.
+        {
+            let mut fx = Fx::new();
+            let (handle, attempt) = decided_attempt(&mut fx, 2);
+            fx.recorder()
+                .commit_decision(&decide(
+                    &attempt,
+                    DecidedTransition::Failed {
+                        outcome: agreed(2, "FAILED"),
+                        fee_charged: 100,
+                    },
+                ))
+                .unwrap();
+            assert_eq!(fx.record(handle.id()).state, OperationState::Failed);
+        }
+        // NotIncluded via checked recovery decision.
+        {
+            let mut fx = Fx::new();
+            let (handle, attempt) = decided_attempt(&mut fx, 3);
+            fx.recorder()
+                .commit_decision(&decide(
+                    &attempt,
+                    DecidedTransition::NotIncluded(not_included_proof()),
+                ))
+                .unwrap();
+            assert_eq!(fx.record(handle.id()).state, OperationState::NotIncluded);
+        }
+        // x402 Expired via release_obligation past signature_expiration_ledger.
+        {
+            let mut fx = Fx::new();
+            let mut req = request(
+                "x402-expire",
+                IntentSlot::X402 {
+                    intent_digest: [0x44; 32],
+                    intent: X402Intent {
+                        network: "stellar:pubnet".to_owned(),
+                        asset: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+                            .to_owned(),
+                        payer: SOURCE.to_owned(),
+                        pay_to: SOURCE.to_owned(),
+                        amount: "100".to_owned(),
+                    },
+                },
+            );
+            req.tool = OperationTool::X402CreatePayment;
+            req.kind = OperationKind::X402Payment;
+            req.envelope_xdr = None;
+            let handle = fx.open_new(&req);
+            let mint = fx.operation_mint_request(
+                &handle,
+                DomainBinding::Soroban {
+                    intent_digest: [0x44; 32],
+                },
+                fx.policy(),
+                vec![],
+            );
+            let started = fx.begin_mint(&handle, &mint).unwrap();
+            fx.claim(&mint, started.minted.as_ref().unwrap());
+            let exposure = ExposureIdentity::X402 {
+                authorization_id: started.authorization_id,
+                auth_entry_sha256: [0x46; 32],
+                signature_expiration_ledger: 100,
+            };
+            fx.recorder()
+                .expose(handle.id(), started.attempt_index, &exposure, None)
+                .unwrap();
+            step(
+                &mut fx,
+                &handle,
+                Some(1),
+                OperationState::SentOutcomeUnknown,
+            );
+            let observation = WindowObservation {
+                ledger: 101,
+                close_time_floor_ms: T0 + 1_000,
+                observed_at_ms: T0 + 1_000,
+            };
+            fx.recorder()
+                .release_obligation(handle.id(), 1, observation, false)
+                .unwrap();
+            assert_eq!(fx.record(handle.id()).state, OperationState::Expired);
+        }
+        // Cancelled via explicit operator clear.
+        {
+            let mut fx = Fx::new();
+            let handle = unknown_outcome(&mut fx);
+            fx.recorder()
+                .transition(
+                    handle.id(),
+                    Some(1),
+                    OperationState::Cancelled,
+                    &TransitionEvidence {
+                        clear: Some(ClearForm::Untimed),
+                        ..TransitionEvidence::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(fx.record(handle.id()).state, OperationState::Cancelled);
+        }
+    }
+
+    /// `ClearForm::for_max_time` and `SubmissionProgress::max_time` distinguish timed, untimed, x402, and absent exposures.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn clear_form_and_submission_progress_max_time() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        assert_eq!(ClearForm::for_max_time(0), ClearForm::Untimed);
+        assert_eq!(ClearForm::for_max_time(1), ClearForm::Timed);
+        assert_eq!(ClearForm::for_max_time(1_700_000_000), ClearForm::Timed);
+
+        let mut fx = Fx::new();
+        let mut x402_req = request("x402-skip", x402([0x55; 32]));
+        x402_req.tool = OperationTool::X402CreatePayment;
+        x402_req.kind = OperationKind::X402Payment;
+        x402_req.envelope_xdr = None;
+        let x402_op = fx.open_new(&x402_req);
+        let x402_mint = fx.operation_mint_request(&x402_op, soroban(55), fx.fresh_policy(), vec![]);
+        let x402_started = fx.begin_mint(&x402_op, &x402_mint).unwrap();
+        fx.claim(&x402_mint, x402_started.minted.as_ref().unwrap());
+        fx.recorder()
+            .expose(
+                x402_op.id(),
+                x402_started.attempt_index,
+                &ExposureIdentity::X402 {
+                    authorization_id: x402_started.authorization_id,
+                    auth_entry_sha256: [0x56; 32],
+                    signature_expiration_ledger: 200,
+                },
+                None,
+            )
+            .unwrap();
+
+        let timed = fx.open_new(&request("timed-progress", canonical(1)));
+        let timed_exp = ExposureIdentity::Classic {
+            envelope_sha256: [0x11; 32],
+            tx_hash: [0x21; 32],
+            sequence: 101,
+            max_time: 1_700_000_123,
+            receipt: stellar_agent_core::hex::encode(&[0x11; 32]),
+        };
+        exposed_attempt(&mut fx, &timed, 1, &timed_exp, vec![]);
+        step(&mut fx, &timed, Some(1), OperationState::SentOutcomeUnknown);
+
+        let untimed = fx.open_new(&request("untimed-progress", canonical(2)));
+        let untimed_exp = ExposureIdentity::Classic {
+            envelope_sha256: [0x12; 32],
+            tx_hash: [0x22; 32],
+            sequence: 102,
+            max_time: 0,
+            receipt: stellar_agent_core::hex::encode(&[0x12; 32]),
+        };
+        exposed_attempt(&mut fx, &untimed, 2, &untimed_exp, vec![]);
+        step(
+            &mut fx,
+            &untimed,
+            Some(1),
+            OperationState::SentOutcomeUnknown,
+        );
+
+        let status = OperationStatus::new(&fx.store, &fx.profile);
+        let found_timed = status.submission_progress(&[0x21; 32]).unwrap().unwrap();
+        assert_eq!(found_timed.max_time, 1_700_000_123);
+        assert_eq!(
+            ClearForm::for_max_time(found_timed.max_time),
+            ClearForm::Timed
+        );
+
+        let found_untimed = status.submission_progress(&[0x22; 32]).unwrap().unwrap();
+        assert_eq!(found_untimed.max_time, 0);
+        assert_eq!(
+            ClearForm::for_max_time(found_untimed.max_time),
+            ClearForm::Untimed
+        );
+        assert!(status.submission_progress(&[0x99; 32]).unwrap().is_none());
+    }
+
+    /// `OperationStatus::check_transition` validates edges, clear forms, capacity, and pruning without modifying disk or audit state.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn check_transition_validates_without_writing() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = Fx::new();
+        // Absent store refuses unknown operation without creating a file.
+        let missing_err = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                OperationId::random(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Untimed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(code(&missing_err), "internal.unexpected_state");
+        assert!(!fx.store.path().exists());
+
+        // Non-mainnet profile refuses with ChainNotMainnet.
+        let testnet = Profile::builder_testnet_named("tn", "s", "tn", "n", "tn").build();
+        let testnet_err = OperationStatus::new(&fx.store, &testnet)
+            .check_transition(
+                OperationId::random(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Untimed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            testnet_err,
+            WindowStoreError::AuthorizationRefused {
+                precondition: MainnetPrecondition::ChainNotMainnet
+            }
+        ));
+
+        let handle = unknown_outcome(&mut fx);
+        let gen_before = fx.generation();
+        let bytes_before = file_bytes(&fx);
+        let audit_before = fx.sink.entries.len();
+
+        // Matching clear form passes and writes nothing.
+        OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                handle.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Untimed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(fx.generation(), gen_before);
+        assert_eq!(file_bytes(&fx), bytes_before);
+        assert_eq!(fx.sink.entries.len(), audit_before);
+        assert_eq!(
+            fx.record(handle.id()).state,
+            OperationState::SentOutcomeUnknown
+        );
+
+        // Mismatched ClearForm and stale attempt index refuse without writing.
+        for (attempt, form) in [(Some(1), ClearForm::Timed), (Some(2), ClearForm::Untimed)] {
+            let err = OperationStatus::new(&fx.store, &fx.profile)
+                .check_transition(
+                    handle.id(),
+                    attempt,
+                    OperationState::Cancelled,
+                    &TransitionEvidence {
+                        clear: Some(form),
+                        ..TransitionEvidence::default()
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(code(&err), "internal.unexpected_state");
+            assert_eq!(fx.generation(), gen_before);
+            assert_eq!(file_bytes(&fx), bytes_before);
+        }
+
+        // Timed exposure accepts Timed and refuses Untimed without writing.
+        let timed = fx.open_new(&request("timed-check", canonical(9)));
+        let timed_exp = ExposureIdentity::Classic {
+            envelope_sha256: [0x31; 32],
+            tx_hash: [0x41; 32],
+            sequence: 109,
+            max_time: 1_700_000_500,
+            receipt: stellar_agent_core::hex::encode(&[0x31; 32]),
+        };
+        exposed_attempt(&mut fx, &timed, 9, &timed_exp, vec![]);
+        step(&mut fx, &timed, Some(1), OperationState::SentOutcomeUnknown);
+        let timed_gen = fx.generation();
+        let timed_bytes = file_bytes(&fx);
+        OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                timed.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Timed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(fx.generation(), timed_gen);
+        assert_eq!(file_bytes(&fx), timed_bytes);
+        let mismatch = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                timed.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Untimed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(code(&mismatch), "internal.unexpected_state");
+
+        // Full commit_ids refuses without writing.
+        fx.rewrite(|wire| {
+            let rec = wire
+                .operations
+                .as_mut()
+                .unwrap()
+                .records
+                .iter_mut()
+                .find(|r| r.id == timed.id())
+                .unwrap();
+            while rec.commit_ids.len() < COMMIT_IDS_MAX {
+                rec.commit_ids.push(CommitId::random());
+            }
+        });
+        let full_gen = fx.generation();
+        let full_bytes = file_bytes(&fx);
+        let full_err = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                timed.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Timed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(code(&full_err), "internal.unexpected_state");
+        assert_eq!(fx.generation(), full_gen);
+        assert_eq!(file_bytes(&fx), full_bytes);
+
+        // A failing prune_stale refuses a state-changing check_transition without writing,
+        // while an idempotent no-op transition (session.changed == false) skips prune_stale.
+        fx.rewrite(|wire| {
+            let epoch = [0xee; 32];
+            wire.entries.push(super::super::store::WireBucket {
+                scope_specificity: 0,
+                bucket: "total:native".to_owned(),
+                window_secs: 0,
+                records: vec![super::super::store::WireRecord {
+                    ts_ms: 1,
+                    amount: 1,
+                    status: super::super::store::RecordStatus::FinalTotal,
+                    epoch: Some(epoch),
+                    ..super::super::store::WireRecord::confirmed_defaults()
+                }],
+            });
+            wire.total_sums.push(super::super::store::WireTotalSum {
+                scope_specificity: 0,
+                bucket: "total:native".to_owned(),
+                epoch,
+                amount: i128::MAX,
+                settled_until_ms: 1,
+            });
+        });
+        let prune_bytes = file_bytes(&fx);
+        OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                handle.id(),
+                Some(1),
+                OperationState::SentOutcomeUnknown,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        let prune_err = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                handle.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Untimed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(prune_err, WindowStoreError::Invalid { .. }));
+        assert_eq!(file_bytes(&fx), prune_bytes);
+
+        // Corrupt store propagates its read error without writing.
+        fs::write(fx.store.path(), b"corrupt").unwrap();
+        let read_err = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                timed.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Timed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap_err();
+        assert_ne!(code(&read_err), "internal.unexpected_state");
+    }
+
+    /// Consumption exposure and recorder sessions carry the caller request ID, profile chain ID, and store clock into audit rows and exposure state.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn session_construction_carries_request_id_chain_id_and_clock() {
+        use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+        use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
+
+        /// Audit facts carried through consumption in the session construction test.
+        const AUDIT: AuditFacts = AuditFacts {
+            segment: [0; 32],
+            log_path_digest: [5; 32],
+            anchored_count: 0,
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = Fx::new();
+        let handle = fx.open_new(&request("order-session-audit", canonical(7)));
+        let binding = DomainBinding::Transaction {
+            unsigned_envelope_sha256: [7; 32],
+            tx_hash: [7 ^ 0x80; 32],
+            source: SOURCE.to_owned(),
+            sequence: 107,
+        };
+        let mint = fx.operation_mint_request(&handle, binding, fx.policy(), vec![]);
+        let started = fx.begin_mint(&handle, &mint).unwrap();
+        assert!(!fx.sink.entries.is_empty());
+        for entry in &fx.sink.entries {
+            assert_eq!(entry.request_id, REQUEST_ID);
+            assert_eq!(entry.chain_id.as_deref(), Some("stellar:mainnet"));
+        }
+
+        let minted = started.minted.as_ref().unwrap();
+        fx.claim(&mint, minted);
+        let auth = fx.auth(minted.id);
+        let envelope_sha256: [u8; 32] = Sha256::digest(envelope_text(7)).into();
+        let expose_time = T0 + 4_321;
+        fx.clock.set(expose_time);
+        let mut consume_sink = Sink::default();
+        let exposure_identity = ExposureIdentity::Classic {
+            envelope_sha256,
+            tx_hash: [7 ^ 0x80; 32],
+            sequence: 107,
+            max_time: expose_time / 1_000 + 60,
+            receipt: envelope_id(7),
+        };
+        fx.store
+            .consume_authorization_exposing(
+                &fx.profile,
+                minted.id,
+                &ConsumeExpect::new(
+                    auth.profile.clone(),
+                    auth.chain,
+                    auth.consumer,
+                    auth.binding.clone(),
+                    auth.policy_sequence,
+                    auth.policy_digest,
+                    mint.authority.clone(),
+                    auth.reservation,
+                    auth.bindings_digest,
+                    AUDIT,
+                    &RecomputedFacts {
+                        content_digest: auth.content_digest,
+                        entries_digest: auth.entries_digest,
+                        audit: AUDIT,
+                    },
+                ),
+                &ConsumptionBinding::Transaction(SubmissionBinding {
+                    destinations: Default::default(),
+                    chain_scope: Some(ChainScope::for_chain(Caip2::Mainnet)),
+                    fee_bump: None,
+                    envelope_hash: envelope_sha256,
+                    tx_hash: [7 ^ 0x80; 32],
+                    source: SOURCE.to_owned(),
+                    sequence: 107,
+                    max_time: expose_time / 1_000 + 60,
+                    pending_since_ms: expose_time,
+                    submission_ledger: CONSUMED_LEDGER,
+                    submission_anchor: None,
+                }),
+                ConsumptionExposure {
+                    operation_id: handle.id(),
+                    attempt_index: started.attempt_index,
+                    identity: exposure_identity.clone(),
+                    pre_exposure_ledger: Some(10),
+                    source: Some(SOURCE.to_owned()),
+                    submission_ledger: Some(CONSUMED_LEDGER),
+                    audit: &mut consume_sink,
+                    request_id: "req-consume-expose-4636",
+                },
+            )
+            .unwrap();
+        assert_eq!(consume_sink.entries.len(), 1);
+        assert_eq!(
+            consume_sink.entries[0].request_id,
+            "req-consume-expose-4636"
+        );
+        assert_eq!(
+            consume_sink.entries[0].chain_id.as_deref(),
+            Some("stellar:mainnet")
+        );
+        let record = fx.record(handle.id());
+        let stored_exposure = record.attempts[0].exposure.as_ref().unwrap();
+        assert_eq!(stored_exposure.exposed_at_ms, expose_time);
+        assert_eq!(stored_exposure.identity, exposure_identity);
+    }
+
+    /// `OperationStatus::check_transition` passes the store clock into its session so live authorization adoption reflects current time.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn check_transition_uses_session_clock_for_adoption() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = Fx::new();
+        let handle = fx.open_new(&request("order-check-clock", linkable(1)));
+        let mut linked = fx.operation_mint_request(&handle, tx(1), fx.fresh_policy(), vec![]);
+        linked.operation = Some(OperationLink {
+            operation_id: handle.id(),
+            attempt_index: 1,
+        });
+        let _minted = fx.store.mint_authorization(&fx.profile, &linked).unwrap();
+        assert_eq!(fx.record(handle.id()).state, OperationState::Prepared);
+
+        let before_bytes = file_bytes(&fx);
+        OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                handle.id(),
+                None,
+                OperationState::Authorized,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        let err = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                handle.id(),
+                None,
+                OperationState::Prepared,
+                &TransitionEvidence::default(),
+            )
+            .unwrap_err();
+        assert_eq!(code(&err), "internal.unexpected_state");
+        assert_eq!(file_bytes(&fx), before_bytes);
     }
 
     /// An expiry pass over an ended record leaves an open authorization an
@@ -11665,7 +12371,7 @@ pub(crate) mod tests {
         let mut fx = Fx::new();
         let handle = unknown_outcome(&mut fx);
         let auth_id = fx.record(handle.id()).attempts[0].authorization_id;
-        step(&mut fx, &handle, Some(1), OperationState::Expired);
+        rewrite_expired_without_release(&fx, handle.id(), fx.now());
         rewrite_auth(&fx, auth_id, |auth| {
             auth.state = AuthorizationState::Open;
             auth.claimed_ms = None;
@@ -14639,14 +15345,7 @@ pub(crate) mod tests {
     /// unknown outcome to `Expired`.
     pub(crate) fn terminal_classic(fx: &mut Fx, n: u8, max_time: u64) -> OperationHandle {
         let handle = unknown_with(fx, n, max_time, vec![]);
-        fx.recorder()
-            .transition(
-                handle.id(),
-                Some(1),
-                OperationState::Expired,
-                &TransitionEvidence::default(),
-            )
-            .unwrap();
+        rewrite_expired_without_release(fx, handle.id(), fx.now());
         handle
     }
 
@@ -15020,11 +15719,15 @@ pub(crate) mod tests {
         fx.recorder()
             .expose(successor.id(), 2, &classic_exposure(21), None)
             .unwrap();
-        for to in [OperationState::SentOutcomeUnknown, OperationState::Expired] {
-            fx.recorder()
-                .transition(successor.id(), Some(2), to, &TransitionEvidence::default())
-                .unwrap();
-        }
+        fx.recorder()
+            .transition(
+                successor.id(),
+                Some(2),
+                OperationState::SentOutcomeUnknown,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        rewrite_expired_without_release(&fx, successor.id(), fx.now());
         assert_eq!(
             candidates(&fx, Some(&[21 ^ 0x80; 32])),
             vec![(successor.id(), 2, ObligationKind::TerminalUntimed)]

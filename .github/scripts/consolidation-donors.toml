@@ -174,11 +174,11 @@ module_form = [
   {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1208, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
   {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1210, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
   {file = "crates/stellar-agent-mpp/src/store.rs", line = 1801, target = "crates/stellar-agent-mpp/src/store/tests/generation.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6832, target = "crates/stellar-agent-network/src/policy_state/operations/tests/ephemeral.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6833, target = "crates/stellar-agent-network/src/policy_state/operations/tests/progress.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6834, target = "crates/stellar-agent-network/src/policy_state/operations/tests/projection.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6835, target = "crates/stellar-agent-network/src/policy_state/operations/tests/provenance.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6837, target = "crates/stellar-agent-network/src/policy_state/operations/tests/preparation_tests.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6913, target = "crates/stellar-agent-network/src/policy_state/operations/tests/ephemeral.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6914, target = "crates/stellar-agent-network/src/policy_state/operations/tests/progress.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6915, target = "crates/stellar-agent-network/src/policy_state/operations/tests/projection.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6916, target = "crates/stellar-agent-network/src/policy_state/operations/tests/provenance.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6918, target = "crates/stellar-agent-network/src/policy_state/operations/tests/preparation_tests.rs", class = "test"},
   {file = "crates/stellar-agent-network/src/submission_flow/recovery.rs", line = 285, target = "crates/stellar-agent-network/src/submission_flow/recovery/tests/progress.rs", class = "test"},
 ]
 
