@@ -491,7 +491,7 @@ own check comes after the nonce is consumed.
 |---|---|---|
 | `network.endpoint_network_mismatch` | The endpoint serves a different network than the one declared (an RPC URL and a `chain_id` / network passphrase that disagree). | Do not retry as-is. Report to the operator: the profile's `rpc_url` and its network do not name the same chain. |
 | `network.endpoint_identity_unavailable` | The endpoint's network identity could not be established within the check's deadline, or its `getNetwork` answer did not parse. A transport failure is retried with bounded backoff; an answer that does not parse is not retried. The probe never falls back to the declared network. | No transaction or payment was sent. Treat the endpoint as unusable and surface it to the operator; do not switch to a different endpoint on your own. |
-| `network.pre_send_timeout` | A read the submit layer makes before the send, the endpoint identity probe or the signer-set read, did not answer within the 30-second pre-send budget. The message names the read. `--timeout-seconds` and `submit_timeout_seconds` do not change the budget. | Nothing was sent, so no reconciliation is needed. Retry once the endpoint answers promptly; if the refusal persists, report the named read to the operator. Do not switch to a different endpoint on your own. |
+| `network.pre_send_timeout` | A read the submit layer makes before the send, the endpoint identity probe or the signer-set read, did not answer within the 30-second pre-send budget. The message names the read. `--timeout-seconds` and `submit_timeout_seconds` do not change the budget. | No transaction send starts. An exposed signing intent can still retain a receipt, reservation and spent approval. Reconcile any retained submission before retrying. Otherwise retry once the endpoint answers promptly; report a persistent refusal to the operator. Do not switch endpoints on your own. |
 | `network.endpoint_not_ready` | The endpoint reports a status other than healthy, its latest-ledger read failed, or its latest ledger closed more than 60 seconds from the host clock. The message names the reason. The classic MCP prepare tools and CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` run this check before they sign. | No transaction was signed or sent. Retry once the endpoint is current; if the refusal persists, report the reason to the operator and check the host clock. Do not switch to a different endpoint on your own. |
 | `network.rpc_credential_refused` | RPC credential invalid or rejected. | See below. |
 | `network.unsupported_protocol_version` | A mainnet endpoint runs a protocol version outside the range this release supports (protocols 29 and 30). The message names the version and the range. Ordinary submission refuses mainnet before this check. Authorized submission enforces it. On testnet and other networks the same version is a logged warning, not a refusal. | No transaction or payment was sent. Report the version to the operator; do not switch to a different endpoint on your own. |
@@ -548,8 +548,8 @@ again.
 | `submission.tx_timeout` | The submission ended without a confirmed outcome: the deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. On a mainnet profile it also reports a failure or a refusal the primary endpoint reported and the oracle did not confirm. It may still apply; the message says to settle it by its transaction hash and not to resubmit. `details` carries `tx_hash`, `timeout_seconds`, `outcome: "unknown"`, `reconcile_with`, and `envelope_hash` where the reporting surface holds the signed bytes. | Call `stellar_transaction_status` with `details.tx_hash` (CLI: `stellar-agent tx status <HASH>`). Do not re-simulate, rebuild, or resubmit. |
 | `submission.tx_already_submitted` | A pending record already holds this transaction's source account and sequence, or the spending window already holds these signed bytes. Nothing was sent. `details.tx_hash` names the transaction to reconcile. | Reconcile `details.tx_hash` first. Once its receipt is no longer pending, that receipt no longer holds the source account and sequence. A fresh simulate-and-commit must still pass the spending window's duplicate and cap checks. |
 | `submission.hash_mismatch` | The endpoint reported a transaction hash that does not describe the transaction that was sent. `details` carries both hashes. | Reconcile `details.tx_hash`. Report the mismatch to the operator: the endpoint is not describing what it was handed. |
-| `submission.record_unavailable` | A receipt, spending-window, or audit-record failure. Before submission, this means that attempt sent nothing; a pending-row anchor failure carries `audit.tip_anchor_unavailable` in the message. During status recovery, it concerns an existing submission and does not establish whether it was sent. From `stellar_sep43_sign_transaction`, it means the approval could not be spent, so no signature was returned. | Report to the operator. After repair, repeat `stellar_transaction_status` for an existing submission; do not rebuild or resubmit it. Retry submission only when the failure is known to precede the send. |
-| `submission.tx_malformed` | The endpoint refused the transaction outright, reporting a validation error for the envelope (for example the fee was below the current floor). The wallet never sends those bytes again. A reported failure or missing transaction does not release possible spending: the record stays `pending`. The reservation keeps counting through its accounting horizon or, without a time bound, until the operator clears it with both acknowledgement flags. On a mainnet profile a refusal is reported as `submission.tx_timeout` instead, because no second endpoint confirms it. | The error carries no `details` object. Report it to the operator. Once the accounting horizon has passed or the operator has cleared the record, a fresh attempt must still pass the spending window's duplicate and cap checks. Do not resubmit the same bytes. |
+| `submission.record_unavailable` | A receipt, spending-window, or audit-record failure. Before submission, this means that attempt sent nothing; a pending-row anchor failure carries `audit.tip_anchor_unavailable` in the message. During status recovery, it concerns an existing submission and does not establish whether it was sent. From `stellar_sep43_sign_transaction`, it means the approval could not be spent, so no signature was returned. | Report to the operator. After repair, repeat `stellar_transaction_status` for an existing submission; do not rebuild or resubmit it. Retry submission only when the failure precedes exposure and every send. |
+| `submission.tx_malformed` | The endpoint refused the transaction outright, reporting a validation error for the envelope (for example the fee was below the current floor). The wallet never sends those bytes again. A reported failure or missing transaction does not release possible spending: the record stays `pending`. Unlinked window entries keep counting through their accounting horizon or, without a time bound, until the operator clears them with both acknowledgement flags. Classified bound signed-intent window legs retain their ledger-witness horizon after clear. Intents without an authenticated purpose or execution bound count indefinitely. On a mainnet profile a refusal is reported as `submission.tx_timeout` instead, because no second endpoint confirms it. | The error carries no `details` object. Report it to the operator. Once the accounting horizon has passed or the operator has cleared the record, a fresh attempt must still pass the spending window's duplicate and cap checks. Do not resubmit the same bytes. |
 | `policy.approval_consumed` | The approval presented was already spent. A classic approval was spent on a submission. A `stellar_sep43_sign_transaction` approval is spent before the signature is returned; a tombstone write failure after the protected marker is written withholds the signature (`submission.record_unavailable`) while leaving the approval spent. A `stellar_rule_create_commit` approval stays unspent on refusals of the audit outbox drain, signer load, manager build, and local install checks (run without taking a rule lock), and is spent before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so any post-spend refusal (including `rule_lock`, `baseline_read`, signer, or RPC failures) leaves it spent. A consumed x402 approval cannot be replayed. Its stored digest identifies the final envelope on mainnet or signed authorization entries on testnet. It is not a chain transaction hash. On mainnet the code also answers a proof of another operation, such as a call under another `business_id`. | Do not re-present the same approval. For another operation, present it only under the `business_id` of the call that prepared it. For a classic approval, check that transaction's status before asking for the action again. For `stellar_sep43_sign_transaction`, request a new approval if the signature was withheld. For `stellar_rule_create_commit`, list the account's rules before proposing again. For an x402 payment, request a new payment intent with call 1 and a fresh approval. |
 
 For `pay`, `claim`, sponsored `accounts create`, and `trustline`, `--timeout-seconds` bounds the send and the confirmation poll.
@@ -568,7 +568,8 @@ A `NOT_FOUND` answer alone neither allows a retry nor releases the spending rese
 
 What `stellar_transaction_status` reports, and what it means:
 
-A reported failure or missing transaction alone does not release possible spending.
+A single endpoint's reported failure or absence alone releases no possible spending.
+The endpoint-report cases below apply without a checked recovery decision.
 
 - On testnet, `chain_status: "SUCCESS"`: the endpoint reports that the payment went
   through. Report it as done. A time-bounded spend keeps counting through the
@@ -579,7 +580,7 @@ A reported failure or missing transaction alone does not release possible spendi
   nothing answers `record.reservation_open: false`.
 - On testnet, `chain_status: "FAILED"`: the endpoint reports that the transaction applied
   and failed. The record keeps its status, and the reservation keeps counting
-  through its accounting horizon. Without a time bound it counts until the
+  through its accounting horizon. Without a time bound, an unlinked window entry counts until the
   operator clears it with both acknowledgement flags.
 - On testnet, `chain_status: "NOT_FOUND"` with `record.status: "pending"`: nothing is
   established. The transaction can still apply. Wait and call again.
@@ -587,8 +588,10 @@ A reported failure or missing transaction alone does not release possible spendi
   from cached recovery evidence, or `UNKNOWN` without it, and sends no
   additional transaction lookup. Its `recovery` field carries each attempt's
   typed result: `Included`, `NeverApplicable`, or `NeedsEvidence`. A checked
-  recovery decision settles it once this host's clock is at least six seconds
-  past the envelope's maxTime. The decision needs identical answers from the
+  first automatic recovery run waits until six seconds past a finite,
+  representable maxTime expiry. Otherwise it waits until `send_by_ms`.
+  Recovery treats zero, `u64::MAX` and an overflowing expiry as untimed.
+  Untimed attempts use hash-pair inclusion checks and cannot establish non-inclusion. The decision needs identical answers from the
   primary endpoint and the oracle, and the profile's audit writer.
   Checked success projects a `success` receipt; checked failure projects `failed`.
   Checked non-inclusion projects `ambiguous` with `accounting.released_on_evidence`.
@@ -615,9 +618,12 @@ A reported failure or missing transaction alone does not release possible spendi
   lengthen counting only while the exposure remains open. Once every affected
   stored horizon has passed, accounting expiry removes the exposure from all
   windows; `total_budget` stays charged. The reservation has
-  ended with the outcome unknown, and no failed row is written. A fresh
-  simulate-and-commit is the next step.
-- Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+  ended with the outcome unknown, and no failed row is written. Accounting
+  expiry grants no retry of an unknown operation. Continue recovery or use an
+  eligible operator clear. New operations still face retained total-budget charges.
+- Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries stay counted, on every network and whatever the endpoint reports, until checked recovery proves inclusion or the operator clears the receipt with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+  Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
+  Intents without an authenticated purpose or execution bound never close and count indefinitely.
 - On testnet, `chain_status: "NOT_FOUND"` with `record.status: "ambiguous"` and no
   `release_code`: the endpoint can no longer answer for it at all. A
   time-bounded reservation still ends at its accounting horizon. Once its
@@ -628,7 +634,7 @@ A reported failure or missing transaction alone does not release possible spendi
 - On testnet, a validation error for the envelope at the send, such as
   `submission.tx_malformed`, records no failure. The record stays
   `pending`. The reservation keeps counting through its accounting horizon,
-  or, without a time bound, until the operator clears it with both
+  or, for unlinked entries without a time bound, until the operator clears it with both
   acknowledgement flags. The wallet never sends those bytes again.
 - No `record`, and a `reservation` with `operator_required: true`: the receipt
   is missing and the endpoint can no longer answer for the transaction. A
@@ -638,6 +644,19 @@ A reported failure or missing transaction alone does not release possible spendi
   floor. On mainnet the oracle is asked as well and can refuse the clear. The
   bounded spend stays charged through the horizon. An untimed hold clears
   with `--acknowledge --acknowledge-unbounded`.
+
+Checked recovery keeps the operation record with its agreed decision.
+Receipt repair projects `success` or `failed` for inclusion.
+Non-inclusion projects `ambiguous` with `accounting.released_on_evidence`.
+An existing `cleared_by_operator` receipt keeps that status with no ledger.
+Success confirms window entries and keeps total-budget debits.
+Failure retains the charged fee only in exposed `native`-bucket period-cap entries.
+Other exposed value amounts, including `unlisted:native`, become zero.
+Confirmed rate-limit call counts remain. Failure releases the attempt's total debits.
+Non-inclusion releases window entries and the attempt's total debits.
+Expired window entries stay expired, and any pending value-action row stays owed.
+Spent approval stays spent; a live canonical operation can defer consumption
+for a successor. Receipt projection can require a later repair.
 
 Read `record.status` and `record.release_code`, not `record.reservation_open`.
 An action the policy engine sized no value for takes no reservation at all, so
@@ -664,10 +683,46 @@ also refuse. Both are operator conditions: wait, or ask the operator. An
 authenticated hold without a time bound needs `--acknowledge-unbounded` as well
 on every network, whatever its record says and whatever the endpoint or the
 oracle reports; without it the clear refuses with
-`submission.unbounded_exposure`, and with it the hold is released. A clear
-of such a hold stopped after the release finishes when it is run again with
-both flags. On a mainnet profile a sent `pending`, `ambiguous` or `failed`
+`submission.unbounded_exposure`. With it the hold's entries are marked cleared:
+unlinked untimed window entries stop counting, and bound signed-intent legs stay
+charged. A clear
+of such a hold stopped after its accounting transition finishes on its recorded
+clear row when it is run again with both flags, even after pruning. For a
+`pending` or `ambiguous` record, recovered or not, the applicable endpoint,
+oracle and orphan-retention checks still run first and can refuse that re-run.
+A recovered record of `success` resumes its interrupted clear without
+them.
+On a mainnet profile a sent `pending`, `ambiguous` or `failed`
 record without a time bound and with no hold needs the same flag.
+
+On mainnet, a successful clear also cancels a linked `sent_outcome_unknown`
+operation. An otherwise clearable receipt linked to an untimed unknown operation
+requires `--acknowledge-unbounded`, even without a hold and whatever time bound
+the receipt records; the prompt names that flag for it. Cancellation follows the receipt mark and commits an
+`unknown` native release, timed at `max_time` or unconditional when untimed.
+The receipt remains as `cleared_by_operator`, and the operation record remains.
+Any pending value-action row stays owed. Spent approval stays spent, and deferred
+consumption stays owed. Total-budget debits remain charged.
+Bounded window entries keep their accounting horizon.
+Unlinked untimed window entries stop counting after the acknowledged clear.
+Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
+Intents without an authenticated purpose or execution bound never close and count indefinitely.
+
+Cancellation preflight runs before audit writer acquisition, including on
+interrupted-clear resumes. A refused preflight leaves the audit log, queued
+rows, receipt and window unchanged.
+State-transition refusals report `submission.record_unavailable`.
+Other window failures keep their submission codes.
+Transition audit append failures keep `audit.append_failed`.
+Cancellation reports `audit.chain_key_unavailable` for a missing or poisoned writer.
+A receipt for an older attempt of a currently unknown operation fails cancellation
+preflight with `submission.record_unavailable`. Cancellation requires the current attempt.
+If cancellation fails after receipt clearing, rerun with the required flags.
+A cleared receipt with a retained clear row resumes cancellation without
+reconciliation and reports `reservation_released: false`.
+The rerun performs no second accounting release or `submission_receipt_cleared` append.
+A failed window generation commit can leave an `operation_transition` row.
+A retry uses a fresh `CommitId`; the uncommitted row establishes no cancellation or release.
 
 An operator policy that lists tools explicitly must include
 `stellar_transaction_status`, or a timed-out submission cannot be resolved

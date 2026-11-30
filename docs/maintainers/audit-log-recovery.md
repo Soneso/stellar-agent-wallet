@@ -773,10 +773,12 @@ A submission recorded through the pending row, the window-state reset, and an
 x402 payment require repair before and after their pre-action row.
 The pending row maps the refusal to `submission.record_unavailable`; the reset
 and x402 use `audit.chain_key_unavailable`. The detail names the sub-code.
-A pending-row refusal before the row writes no receipt and no row. After the
-row, the recorder attempts the release of the reservation, a
-`value_action_failed` row under `submission.record_unavailable` that closes
-the pending row, and the removal of the receipt, each best-effort and logged.
+For an unexposed submission, an anchor refusal before receipt claiming writes
+no receipt and no row. After the row, cleanup attempts reservation release,
+a `value_action_failed` row and receipt removal, each best-effort and logged.
+For an exposed intent, receipt claiming precedes the first anchor check.
+Refusal retains existing records and attempts reservation recording, the
+submitted mark and approval consumption. No send starts.
 On the authorized mainnet path, an anchor that still does not cover the
 pending row refuses with `network.mainnet_authorization_refused`, and the
 closing row carries that code.

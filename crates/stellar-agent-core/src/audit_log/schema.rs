@@ -3587,10 +3587,11 @@ pub enum EventKind {
         /// `"pending"` or `"ambiguous"`, and under an untimed hold also
         /// `"success"`, `"failed"` or `"reorged"`.
         cleared_from: String,
-        /// True when the clear releases a held reservation: an untimed hold
-        /// the operator's decision releases, or one this run's reconciliation
-        /// ended. False when no reservation is held while it runs, and for a
-        /// bounded hold, which keeps counting until its accounting horizon.
+        /// True only when the checked operator decision marks at least one
+        /// counted window entry cleared: an unlinked untimed entry outside the
+        /// total budget. False otherwise, including a bounded hold, a hold of
+        /// bound signed-intent bookkeeping or total-budget rows alone, a hold
+        /// accounting expiry ended during the clear, and no held reservation.
         reservation_released: bool,
         /// True when the operator acknowledges that untimed bytes can still apply
         /// after their spend stops counting against the window.
