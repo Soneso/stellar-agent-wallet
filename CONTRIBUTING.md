@@ -77,8 +77,11 @@ request description. Issue-specific acceptance commands still apply.
 including coverage. Local coverage, `cargo machete`, and `cargo deny check` are
 optional reproductions of CI checks.
 
-CI runs the offline gates on every pull request; a docs-only pull request into
-`next` runs the reduced set that
+CI classifies changes as documentation-only, no Rust input, or full.
+Pull requests and unforced pushes into `next` can use either reduced class.
+Both reduced classes run documentation tests and skip the twelve Rust jobs.
+Other events and uncertain diffs run the full set.
+The `ci-result` check validates each class as
 [docs/maintainers/building.md](docs/maintainers/building.md) describes.
 Opening, pushing to, or reopening a pull request evaluates coverage.
 The required `coverage` check stays on both branches and runs on every triggered event.

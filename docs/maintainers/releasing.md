@@ -229,8 +229,12 @@ verification jobs hold no publishing or signing credential, their token has
 dependencies. The archive checks run on a runner of each release target, and
 the rehearsal packages with the toolchain that `publish.yml` packages with.
 In `ci.yml`, `feature-discipline` runs unless cancelled. The other feature jobs
-also skip documentation-only pull requests and pushes into `next`, where
+also skip documentation-only pull requests and unforced pushes into `next`, where
 `docs-tests` runs instead. Each job runs its defining commands unconditionally.
+CI distinguishes documentation-only, no Rust input, and full changes.
+Pull requests and unforced pushes into `next` with known paths outside Rust inputs also skip the Rust feature jobs.
+The no-Rust class keeps `feature-discipline` and `release-shape` and runs `docs-tests`.
+Other events and uncertain diffs run the full set.
 
 The `release-cache` rule refuses cache actions in the release and rehearsal.
 Both build cold from locked sources. The `release-toolchain` rule requires
@@ -577,9 +581,11 @@ It holds no publishing credential.
 Package and install inventory rows use these marker checks as their evidence.
 They require no graph claim about registry sources.
 
-The `ci-result` aggregate requires `feature-on-clippy`, `feature-on-doc`,
+For full changes, the `ci-result` aggregate requires `feature-on-clippy`, `feature-on-doc`,
 `feature-discipline`, and `release-shape`, along with both test matrices:
-the `test` and `feature-on-test` shards, `test-extra`, and `feature-on-test-extra`. The `coverage` required check
+the `test` and `feature-on-test` shards, `test-extra`, and `feature-on-test-extra`.
+For reduced classes, it requires the skips and successes specified in [Building](building.md#gate-suite).
+The `coverage` required check
 needs both coverage measurement jobs and enforces the floors of both feature
 configurations when measurement is required.
 Opening, pushing to, or reopening a pull request evaluates coverage.

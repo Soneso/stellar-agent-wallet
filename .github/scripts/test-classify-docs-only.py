@@ -6,6 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import importlib.util
+from unittest.mock import patch
+import io
+from contextlib import redirect_stdout, redirect_stderr
 
 SCRIPT = Path(__file__).with_name("classify-docs-only.py")
 BASE_FILES = {
@@ -17,9 +21,23 @@ BASE_FILES = {
     "skills/stellar-agent-wallet.zip": "archive\n",
     "crates/core/src/lib.rs": "pub fn f() {}\n",
     ".github/workflows/ci.yml": "name: CI\n",
+    ".github/scripts/tool.py": "tool\n",
 }
 # label, base ref, files written in the head commit, renames (old, new), expected output.
 CASES = [
+    ("maintainer script", "next", {".github/scripts/check-consolidation.py": "edit\n"}, [], "false"),
+    ("consolidation donors", "next", {".github/scripts/consolidation-donors.toml": "edit\n"}, [], "false"),
+    ("non-markdown fragment", "next", {"changelog.d/data.txt": "edit\n"}, [], "false"),
+    ("Cargo.lock", "next", {"Cargo.lock": "edit\n"}, [], "false"),
+    ("unknown path", "next", {"unknown.txt": "edit\n"}, [], "false"),
+    ("source deletion", "next", {"crates/core/src/lib.rs": None, "docs/new.md": "new\n"}, [], "false"),
+    ("mixed docs and script", "next",
+     {"docs/maintainers/building.md": "edit\n", ".github/scripts/tool.py": "edit\n"}, [], "false"),
+    ("script renamed into source", "next", {},
+     [(".github/scripts/tool.py", "crates/core/src/guide.rs")], "false"),
+    *((f"Rust input {name}", "next", {f".github/scripts/{name}": "edit\n"}, [], "false")
+      for name in ("check-proof-matrix.py", "proof-matrix.toml", "rebuild-vendored-wasm.sh",
+                   "classify-docs-only.py", "changed_paths.py", "docs_paths.py", "ci-result.py")),
     ("docs only", "next", {"docs/maintainers/building.md": "edit\n", "docs/new.md": "new\n"}, [], "true"),
     ("root README.md only", "next", {"README.md": "edit\n"}, [], "true"),
     ("PR template only", "next", {".github/PULL_REQUEST_TEMPLATE.md": "edit\n"}, [], "true"),
@@ -58,7 +76,10 @@ def write(root, files):
     for relative, body in files.items():
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body)
+        if body is None:
+            path.unlink()
+        else:
+            path.write_text(body)
 
 
 def classify(root, environ):
@@ -99,7 +120,33 @@ def push_checks(base, head, code_head, rename_head):
 
 
 def main():
-    scratch = SCRIPT.resolve().parents[2] / "target" / "tmp"
+    selected = sys.argv[2] if len(sys.argv) == 3 and sys.argv[1] == "--case" else None
+    unit_cases = ("unexpected exception", "one shared collection", "mixed reason", "unreadable diff")
+    if selected is None or selected in unit_cases:
+        spec = importlib.util.spec_from_file_location("classifier", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        if selected in (None, "unexpected exception"):
+            output, error = io.StringIO(), io.StringIO()
+            with patch.object(module, "collect", side_effect=RuntimeError("broken diff")), \
+                    redirect_stdout(output), redirect_stderr(error):
+                assert module.main() == 0
+            assert output.getvalue() == "docs_only=false\nrust_inputs=true\n", output.getvalue()
+            assert "unexpected error: broken diff" in error.getvalue(), error.getvalue()
+        if selected in (None, "one shared collection"):
+            with patch.object(module, "collect", return_value=(["docs/a.md"], "ok")) as collect:
+                assert module.classify({}) == (True, False, "all 1 changed files are documentation")
+                collect.assert_called_once_with({})
+        if selected in (None, "mixed reason"):
+            with patch.object(module, "collect", return_value=(["docs/a.md", ".github/scripts/tool.py"], "ok")):
+                assert module.classify({}) == (
+                    False, False, "1 of 2 changed files are not documentation, first .github/scripts/tool.py")
+        if selected in (None, "unreadable diff"):
+            with patch.object(module, "collect", return_value=(None, "git diff failed")):
+                assert module.classify({}) == (False, True, "git diff failed")
+        if selected:
+            return 0
+    scratch = Path(os.environ.get("TMPDIR") or SCRIPT.resolve().parents[2] / "target" / "tmp")
     scratch.mkdir(parents=True, exist_ok=True)
     failures = []
     with tempfile.TemporaryDirectory(prefix="classify-docs-only-", dir=scratch) as tmp:
@@ -120,12 +167,18 @@ def main():
             head = git(root, "rev-parse", "HEAD")
             environ = {"EVENT_NAME": "pull_request", "BASE_REF": base_ref, "BASE_SHA": base, "HEAD_SHA": head}
             checks.append((label, environ, expected))
-        head = checks[0][1]["HEAD_SHA"]
         by_label = {label: env["HEAD_SHA"] for label, env, _ in checks}
+        head = by_label["docs only"]
         checks.extend(push_checks(base, head, by_label["one .rs file"], by_label["docs renamed into source"]))
+        checks.append(("maintainer push", {
+            "EVENT_NAME": "push", "REF": "refs/heads/next", "BEFORE_SHA": base,
+            "AFTER_SHA": by_label["maintainer script"], "FORCED": "false"}, "false"))
         checks += [
             ("push event", {"EVENT_NAME": "push", "BASE_REF": "", "BASE_SHA": base, "HEAD_SHA": head}, "false"),
             ("unknown event", {}, "false"),
+            ("schedule", {"EVENT_NAME": "schedule", "BASE_REF": "next", "BASE_SHA": base,
+                          "HEAD_SHA": head, "REF": "refs/heads/next", "BEFORE_SHA": base,
+                          "AFTER_SHA": head, "FORCED": "false"}, "false"),
             # ci.yml passes a dispatch empty pull request and push fields; any ref runs the full suite.
             *((f"workflow dispatch on {ref}", {"EVENT_NAME": "workflow_dispatch", "BASE_REF": "", "BASE_SHA": "",
                                                "HEAD_SHA": "", "REF": ref, "BEFORE_SHA": "", "AFTER_SHA": "",
@@ -136,9 +189,16 @@ def main():
             ("malformed head", {"EVENT_NAME": "pull_request", "BASE_REF": "next",
                                 "BASE_SHA": base, "HEAD_SHA": "HEAD"}, "false"),
         ]
+        if selected:
+            checks = [check for check in checks if check[0] == selected]
+            assert len(checks) == 1, f"unknown case: {selected}"
         for label, environ, expected in checks:
             rc, output = classify(root, environ)
-            wanted = f"docs_only={expected}\n"
+            no_rust = expected == "true" or label in {
+                "maintainer script", "maintainer push", "consolidation donors", "non-markdown fragment",
+                "nested changelog.d path", "mixed docs and script"}
+            rust_inputs = "false" if no_rust else "true"
+            wanted = f"docs_only={expected}\nrust_inputs={rust_inputs}\n"
             if rc != 0 or output != wanted:
                 failures.append(f"{label}: exit {rc}, output {output!r}, expected {wanted!r}")
             else:

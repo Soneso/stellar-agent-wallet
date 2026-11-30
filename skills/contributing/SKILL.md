@@ -33,8 +33,9 @@ in these steps from the checkout root.
    Use `bash .github/scripts/preflight.sh --list` to inspect the selection.
    `bash .github/scripts/preflight.sh --full` runs the complete local registry,
    including coverage. Local coverage, machete, and deny are optional reproductions.
-   CI runs the offline gates on every pull request; a docs-only pull request
-   into `next` runs the reduced set that
+   CI classifies changes as documentation-only, no Rust input, or full.
+   Pull requests and unforced pushes into `next` can use either reduced class.
+   Both reduced classes run documentation tests, as
    [docs/maintainers/building.md](../../docs/maintainers/building.md) describes.
    Opening, pushing to, or reopening a pull request evaluates coverage.
    The required `coverage` check stays on both branches and runs on every triggered event.

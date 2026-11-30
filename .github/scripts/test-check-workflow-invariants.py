@@ -521,13 +521,16 @@ CI_OFF_JOBS = {
             'cargo doc --workspace --no-deps --no-default-features --features "$FEATURES_EXCEPT_MAINNET_WRITE"'),
 }
 # The dependency and condition lines that skip a ci.yml job on a docs-only
-# pull request into next.
+# pull request or unforced push into next.
 DOCS_ONLY_JOB = ("    needs: changes\n"
                  "    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}\n")
+RUST_INPUT_CONDITION = " && needs.changes.outputs.rust_inputs != 'false'"
+RUST_JOB = DOCS_ONLY_JOB.replace(" }}", RUST_INPUT_CONDITION + " }}")
 DOCS_ONLY_FEATURE_JOBS = ("clippy", "doc", "feature-on-clippy", "feature-on-doc",
                           "release-shape")
 DOCS_TESTS_HEADER = ("  docs-tests:\n    name: docs-tests\n    needs: changes\n"
-                     "    if: ${{ !cancelled() && needs.changes.outputs.docs_only == 'true' }}\n")
+                     "    if: ${{ !cancelled() && (needs.changes.outputs.docs_only == 'true'"
+                     " || needs.changes.outputs.rust_inputs == 'false') }}\n")
 DOCS_TESTS_ON_RUN = ("        run: python3 .github/scripts/run-docs-tests.py "
                      "--features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry\n")
 
@@ -539,7 +542,8 @@ def conditional_feature_job(header):
         header = "  feature-discipline:\n    needs: changes\n    if: ${{ !cancelled() }}\n"
         return (CI, header, header.replace("${{ !cancelled() }}", "false"), 1)
     if job in DOCS_ONLY_FEATURE_JOBS:
-        return (CI, header + DOCS_ONLY_JOB, header + "    needs: changes\n    if: false\n", 1)
+        condition = DOCS_ONLY_JOB if job == "release-shape" else RUST_JOB
+        return (CI, header + condition, header + "    needs: changes\n    if: false\n", 1)
     return (CI, header, header + "    if: false\n", 1)
 
 
@@ -2180,15 +2184,18 @@ CASES = [
     for job, (header, _) in CI_OFF_JOBS.items()
 ] + [
     ("docs-only job without the changes dependency", "ci-feature-jobs", "ci.yml: ci-feature-jobs: doc can be bypassed", [
-        (CI, CI_OFF_JOBS["doc"][0] + DOCS_ONLY_JOB, CI_OFF_JOBS["doc"][0] + DOCS_ONLY_JOB.replace(
+        (CI, CI_OFF_JOBS["doc"][0] + RUST_JOB, CI_OFF_JOBS["doc"][0] + RUST_JOB.replace(
             "needs: changes", "needs: [changes, fmt]"), 1)]),
     ("docs-only job that a failed changes job skips", "ci-feature-jobs",
      "ci.yml: ci-feature-jobs: release-shape can be bypassed", [
         (CI, "  release-shape:\n    name: release-shape\n" + DOCS_ONLY_JOB,
          "  release-shape:\n    name: release-shape\n" + DOCS_ONLY_JOB.replace("!cancelled() && ", ""), 1)]),
     ("docs-tests job removed", "ci-feature-jobs", "ci.yml: ci-feature-jobs: missing docs-tests", [
-        (CI, DOCS_TESTS_HEADER, "  docs-tests-renamed:\n    name: docs-tests\n    needs: changes\n"
-         "    if: ${{ !cancelled() && needs.changes.outputs.docs_only == 'true' }}\n", 1)]),
+        (CI, DOCS_TESTS_HEADER, DOCS_TESTS_HEADER.replace("  docs-tests:", "  docs-tests-renamed:"), 1)]),
+    ("docs-tests omits no Rust class", "ci-feature-jobs", "docs-tests can be bypassed", [
+        (CI, DOCS_TESTS_HEADER, DOCS_TESTS_HEADER.replace(
+            "(needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.rust_inputs == 'false')",
+            "needs.changes.outputs.docs_only == 'true'"), 1)], 3),
     ("docs-tests on every pull request", "ci-feature-jobs", "ci.yml: ci-feature-jobs: docs-tests can be bypassed", [
         (CI, DOCS_TESTS_HEADER, DOCS_TESTS_HEADER.replace("docs_only == 'true'", "docs_only != 'true'"), 1)]),
     ("docs-tests without the feature-on run", "ci-feature-jobs",
@@ -2259,10 +2266,24 @@ CI_RESULT_LAST_CANCEL = ("      - name: Reject a run cancelled during result che
                          "        if: always() && cancelled()\n        run: exit 1\n")
 CI_RESULT_DOCS_REQUIRED = 'DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts"}\n'
 CI_RESULT_TIMEOUT = "    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    permissions:\n"
-CI_FMT_HEADER = ("  fmt:\n    name: fmt\n    needs: changes\n"
-                 "    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}\n")
+CI_FMT_HEADER = "  fmt:\n    name: fmt\n" + RUST_JOB
+CI_DENY_HEADER = "  deny:\n    name: licenses-advisories\n" + DOCS_ONLY_JOB
 PUSH_GROUP = "  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n"
 CASES.extend([
+    ("Rust gate missing", "ci-result", "fmt must gate Rust inputs", [
+        (CI, CI_FMT_HEADER, CI_FMT_HEADER.replace(RUST_INPUT_CONDITION, ""), 1)], 1),
+    ("Rust gate on kept job", "ci-result", "deny must not gate Rust inputs", [
+        (CI, CI_DENY_HEADER, CI_DENY_HEADER.replace(" }}", RUST_INPUT_CONDITION + " }}"), 1)], 1),
+    ("Rust-only output without changes dependency", "ci-result", "fmt must need changes to read its outputs", [
+        (CI, CI_FMT_HEADER, CI_FMT_HEADER.replace("    needs: changes\n", "").replace(
+            "needs.changes.outputs.docs_only != 'true' && ", ""), 1)], 2),
+    ("Rust job set differs", "ci-result", "RUST_JOBS must match", [
+        (CI_RESULT_SCRIPT, '    "windows-storage", "platform-keyring", "machete",\n',
+         '    "windows-storage", "platform-keyring",\n', 1)]),
+    ("Rust output missing", "docs-classifier", "shared environment", [
+        (CI, "      rust_inputs: ${{ steps.classify.outputs.rust_inputs }}\n", "", 1)]),
+    ("Rust environment missing", "ci-result", "exact environment", [
+        (CI, "          RUST_INPUTS: ${{ needs.changes.outputs.rust_inputs }}\n", "", 1)]),
     ("ci-result missing need", "ci-result", "needs must include every other", [
         (CI, CI_RESULT_NEEDS, CI_RESULT_NEEDS.replace(", deny]", "]"), 1)]),
     ("ci-result wrong name", "ci-result", "name must identify the base", [
@@ -2290,9 +2311,9 @@ CASES.extend([
     ("ci-result docs-required adds skipped job", "ci-result", "DOCS_REQUIRED must match", [
         (CI_RESULT_SCRIPT, CI_RESULT_DOCS_REQUIRED, CI_RESULT_DOCS_REQUIRED.replace('{', '{"fmt", '), 1)]),
     ("ci-result docs-only workflow condition differs", "ci-result", "DOCS_REQUIRED must match", [
-        (CI, CI_FMT_HEADER, CI_FMT_HEADER.split("    if:")[0], 1)]),
+        (CI, CI_DENY_HEADER, CI_DENY_HEADER.split("    if:")[0], 1)], 1),
     ("ci-result docs-only workflow condition unknown", "ci-result", "unsupported docs-only job condition", [
-        (CI, CI_FMT_HEADER, CI_FMT_HEADER.split("    if:")[0] + "    if: false\n", 1)]),
+        (CI, CI_DENY_HEADER, CI_DENY_HEADER.split("    if:")[0] + "    if: false\n", 1)], 1),
     ("ci-result docs-required job with empty condition", "ci-result",
      "release-contracts has an unsupported docs-only job condition", [
         (CI, "  release-contracts:\n    needs: changes\n    if: ${{ !cancelled() }}\n", '  release-contracts:\n    if: ""\n', 1)]),
@@ -2316,6 +2337,14 @@ CASES.extend([
     ("coverage skips without successful classifier", "coverage-condition", "measure condition", [
         (COVERAGE, COVERAGE_OFF_HEADER, COVERAGE_OFF_HEADER.replace("needs.changes.result == 'success' && ", ""), 1)]),
 ])
+for job, header in (("fmt", CI_FMT_HEADER), ("deny", CI_DENY_HEADER)):
+    for label, dependency in (("missing", ""), ("wrong string", "    needs: feature-discipline\n"),
+                              ("wrong list", "    needs: [feature-discipline]\n")):
+        CASES.append((f"{job} changes dependency {label}", "ci-result",
+                      f"{job} must need changes to read its outputs", [
+            (CI, header, header.replace("    needs: changes\n", dependency), 1)], 1))
+    PASSING.append((f"{job} changes dependency list", [
+        (CI, header, header.replace("needs: changes", "needs: [changes, feature-discipline]"), 1)]))
 for name in ("changes", "docs-tests", "feature-discipline", "release-contracts"):
     CASES.append((f"ci-result docs-required omits {name}", "ci-result", "DOCS_REQUIRED must match", [
         (CI_RESULT_SCRIPT, CI_RESULT_DOCS_REQUIRED,
