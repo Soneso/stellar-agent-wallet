@@ -2223,7 +2223,11 @@ mod tests {
     // ── helpers ───────────────────────────────────────────────────────────────
 
     fn make_keypair() -> (ed25519_dalek::SigningKey, [u8; 32]) {
-        let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let sk = ed25519_dalek::SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let pk = sk.verifying_key().to_bytes();
         (sk, pk)
     }

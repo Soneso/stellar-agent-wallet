@@ -103,7 +103,11 @@ pub fn digest(canonical_bytes: &[u8]) -> [u8; 32] {
 /// use rand_core::OsRng;
 /// use stellar_agent_core::policy::v1::signature::{digest, verify};
 ///
-/// let signing_key = SigningKey::generate(&mut OsRng);
+/// let signing_key = SigningKey::from_bytes(&{
+///     let mut bytes = [0u8; 32];
+///     rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+///     bytes
+/// });
 /// let pubkey_bytes = signing_key.verifying_key().to_bytes();
 ///
 /// let canonical = b"version = 1\nscope = \"profile:default\"\n";
@@ -163,7 +167,11 @@ pub fn verify(
 /// use rand_core::OsRng;
 /// use stellar_agent_core::policy::v1::signature::{digest, sign, verify};
 ///
-/// let signing_key = SigningKey::generate(&mut OsRng);
+/// let signing_key = SigningKey::from_bytes(&{
+///     let mut bytes = [0u8; 32];
+///     rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+///     bytes
+/// });
 /// let pubkey = signing_key.verifying_key().to_bytes();
 ///
 /// let d = digest(b"version = 1\nscope = \"profile:default\"\n");
@@ -407,7 +415,11 @@ mod tests {
     use super::*;
 
     fn make_keypair() -> (ed25519_dalek::SigningKey, [u8; 32]) {
-        let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let sk = ed25519_dalek::SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let pk = sk.verifying_key().to_bytes();
         (sk, pk)
     }

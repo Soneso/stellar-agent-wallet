@@ -2,6 +2,8 @@
 
 #[path = "core/audit_log_alpha9_signer_set_fixture.rs"]
 mod audit_log_alpha9_signer_set_fixture;
+#[path = "core/ed25519_rfc8032_known_answers.rs"]
+mod ed25519_rfc8032_known_answers;
 #[path = "core/envelope_decode_authoritative_args.rs"]
 mod envelope_decode_authoritative_args;
 #[path = "core/panic_hook_message_bound.rs"]

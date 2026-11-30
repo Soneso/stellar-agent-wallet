@@ -182,7 +182,11 @@ fn rid() -> String {
 
 /// Generates a fresh ed25519 keypair. Returns `(g_strkey, software_signer)`.
 fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = format!(
         "{}",
@@ -666,7 +670,11 @@ async fn policy_observability_full_flow_testnet_acceptance() {
     let operator_signer_sc =
         parse_g_strkey_to_signer_address(&operator_g).expect("operator G-strkey must parse");
 
-    let agent_signing_key = SigningKey::generate(&mut OsRng);
+    let agent_signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let agent_pubkey_bytes: [u8; 32] = agent_signing_key.verifying_key().to_bytes();
     let agent_seed: Zeroizing<[u8; 32]> = Zeroizing::new(agent_signing_key.to_bytes());
     let agent_signer_box: Box<dyn Signer + Send + Sync> =
@@ -1025,7 +1033,11 @@ async fn policy_observability_full_flow_testnet_acceptance() {
     // The MCP signing key seeded here is unused by the read-only rules tools;
     // WalletServer::new still requires it to exist in the keyring.
     let (_mcp_signer_g, mcp_signer_seed) = {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let seed = Zeroizing::new(signing_key.to_bytes());
         (
             stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes()).to_string(),

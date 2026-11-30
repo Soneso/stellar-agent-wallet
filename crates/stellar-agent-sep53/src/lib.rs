@@ -275,7 +275,8 @@ pub fn verify_message(
     })?;
 
     // Build the ed25519 Signature from the 64 raw bytes.
-    // from_bytes is infallible in ed25519-dalek 2.x (no Result return).
+    // from_bytes is infallible in ed25519 3.0.0, which ed25519-dalek 3.0.0
+    // re-exports as `Signature` (no Result return).
     let sig = ed25519_dalek::Signature::from_bytes(signature);
 
     // Verify over the 32-byte digest (the SHA-256 of the prefixed preimage).

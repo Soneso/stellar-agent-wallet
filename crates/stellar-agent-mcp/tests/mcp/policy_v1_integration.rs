@@ -52,7 +52,11 @@ use tempfile::TempDir;
 
 /// Generates a fresh ed25519 keypair, returning `(SigningKey, public_key_bytes)`.
 fn fresh_keypair() -> (SigningKey, [u8; 32]) {
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let pk = sk.verifying_key().to_bytes();
     (sk, pk)
 }
