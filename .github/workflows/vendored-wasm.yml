@@ -228,6 +228,24 @@ jobs:
           path: ${{ runner.temp }}/stellar-cli-28
           key: ${{ steps.key.outputs.key }}
 
+  # Bash-3.2 + BSD portability of the self-test, split out of `rebuild` so the
+  # reproducible rebuild is not blocked behind the full self-test; both run in
+  # parallel. Same check, separate job; nothing is dropped from the gate.
+  macos-portability:
+    name: macos portability (bash 3.2, BSD)
+    needs: check
+    if: needs.check.outputs.rebuild == 'true'
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # /bin/bash is Bash 3.2 here; a bash placed earlier on PATH never
+      # replaces it.
+      - name: Self-test (bash 3.2, BSD tools)
+        run: /bin/bash .github/scripts/test-rebuild-vendored-wasm.sh
+
   rebuild:
     name: rebuild
     needs: [check, stellar-cli-25, stellar-cli-28]
@@ -238,10 +256,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # /bin/bash is Bash 3.2 here; a bash placed earlier on PATH never
-      # replaces it.
-      - name: Self-test (bash 3.2, BSD tools)
-        run: /bin/bash .github/scripts/test-rebuild-vendored-wasm.sh
       - name: Install the pinned toolchains
         run: |
           set -euo pipefail
@@ -284,7 +298,7 @@ jobs:
 
   vendored-wasm:
     name: vendored-wasm
-    needs: [check, stellar-cli-25, stellar-cli-28, rebuild]
+    needs: [check, stellar-cli-25, stellar-cli-28, rebuild, macos-portability]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -301,3 +315,16 @@ jobs:
           REBUILD_JOB: ${{ needs.rebuild.result }}
           REF_TYPE: ${{ github.ref_type }}
         run: bash .github/scripts/rebuild-vendored-wasm.sh --gate "$CHECK" "$REBUILD" "$CLI25" "$CLI28" "$REBUILD_JOB" "$REF_TYPE"
+      # macos-portability is only run when a rebuild is needed; require it
+      # only in that case, mirroring how `rebuild` is handled. Kept after the
+      # single `--gate` step so gate-step ordering is unchanged.
+      - name: Require macOS portability
+        env:
+          REBUILD: ${{ needs.check.outputs.rebuild }}
+          PORTABILITY: ${{ needs.macos-portability.result }}
+        run: |
+          set -euo pipefail
+          if [ "$REBUILD" = "true" ] && [ "$PORTABILITY" != "success" ]; then
+            echo "macos-portability reported '$PORTABILITY', not success" >&2
+            exit 1
+          fi

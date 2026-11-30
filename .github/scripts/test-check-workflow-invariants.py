@@ -820,7 +820,7 @@ WASM_REBUILD_IF = "    needs: [check, stellar-cli-25, stellar-cli-28]\n    if: n
 WASM_DOWNLOAD_25 = "          name: vendored-wasm-stellar-cli-25\n          path: ${{ runner.temp }}/stellar-cli-artifacts\n"
 WASM_COMPARE = '            --work "$RUNNER_TEMP/rebuild-work"\n'
 WASM_COMPARE_STEP = "      - name: Rebuild and compare\n"
-WASM_GATE_NEEDS = "    needs: [check, stellar-cli-25, stellar-cli-28, rebuild]\n"
+WASM_GATE_NEEDS = "    needs: [check, stellar-cli-25, stellar-cli-28, rebuild, macos-portability]\n"
 WASM_GATE_IF = WASM_GATE_NEEDS + "    if: always()\n"
 WASM_GATE_STEP = "      - name: Gate on every job result\n"
 WASM_GATE_RUN = ('        run: bash .github/scripts/rebuild-vendored-wasm.sh --gate "$CHECK" "$REBUILD" "$CLI25" "$CLI28" '
@@ -887,7 +887,7 @@ PASSING = [
          "    needs: [check, stellar-cli-25, stellar-cli-28]\n    if: ${{ needs.check.outputs.rebuild == 'true' }}\n", 1),
         (WASM, WASM_GATE_IF, WASM_GATE_NEEDS + "    if: ${{ always() }}\n", 1)]),
     ("Wasm gate needs in another order pass", [
-        (WASM, WASM_GATE_NEEDS, "    needs: [rebuild, stellar-cli-28, stellar-cli-25, check]\n", 1)]),
+        (WASM, WASM_GATE_NEEDS, "    needs: [macos-portability, rebuild, stellar-cli-28, stellar-cli-25, check]\n", 1)]),
     ("coverage job condition without expression wrapper passes", [
         (COVERAGE, COVERAGE_OFF_HEADER, COVERAGE_OFF_HEADER.replace(COVERAGE_IF_LINE, COVERAGE_IF_UNWRAPPED_LINE), 1)]),
     ("coverage job condition with surrounding whitespace passes", [
@@ -1116,7 +1116,7 @@ CASES = [
         (WASM, "        run: rustup toolchain install \"$HOST_RUSTC\" --profile minimal\n",
          "        run: rustup toolchain install \"$HOST_RUSTC\" --profile minimal\n        continue-on-error: true\n", 2)], 2),
     ("Wasm rebuild suppresses a failure", "release-wasm-gate",
-     "vendored-wasm.yml:rebuild: release-wasm-gate: rebuild step 8 suppresses failures", [
+     "vendored-wasm.yml:rebuild: release-wasm-gate: rebuild step 7 suppresses failures", [
         (WASM, WASM_COMPARE, WASM_COMPARE.replace('-work"\n', '-work" || true\n'), 1)], 1),
     ("Wasm check turns off errexit", "release-wasm-gate",
      "vendored-wasm.yml:check: release-wasm-gate: check step 5 suppresses failures", [
@@ -1130,11 +1130,11 @@ CASES = [
     ("Wasm gate job on success only", "release-wasm-gate", "the vendored-wasm job must run on always()", [
         (WASM, WASM_GATE_IF, WASM_GATE_NEEDS + "    if: success()\n", 1)], 1),
     ("Wasm gate job without the rebuild dependency", "release-wasm-gate",
-     "the vendored-wasm job must need exactly check, rebuild, stellar-cli-25, stellar-cli-28", [
-        (WASM, WASM_GATE_NEEDS, "    needs: [check, stellar-cli-25, stellar-cli-28]\n", 1)], 1),
+     "the vendored-wasm job must need exactly check, macos-portability, rebuild, stellar-cli-25, stellar-cli-28", [
+        (WASM, WASM_GATE_NEEDS, "    needs: [check, stellar-cli-25, stellar-cli-28, macos-portability]\n", 1)], 1),
     ("Wasm gate job with an extra dependency", "release-wasm-gate",
-     "the vendored-wasm job must need exactly check, rebuild, stellar-cli-25, stellar-cli-28", [
-        (WASM, WASM_GATE_NEEDS, "    needs: [check, stellar-cli-25, stellar-cli-28, rebuild, rebuild]\n", 1)], 1),
+     "the vendored-wasm job must need exactly check, macos-portability, rebuild, stellar-cli-25, stellar-cli-28", [
+        (WASM, WASM_GATE_NEEDS, "    needs: [check, stellar-cli-25, stellar-cli-28, rebuild, macos-portability, rebuild]\n", 1)], 1),
     ("conditional Wasm gate step", "release-wasm-gate", "the vendored-wasm job must run one gate step unconditionally", [
         (WASM, WASM_GATE_STEP, WASM_GATE_STEP + "        if: github.ref_type == 'tag'\n", 1)], 1),
     ("Wasm gate step without the ref type", "release-wasm-gate", "the gate step must run exactly", [

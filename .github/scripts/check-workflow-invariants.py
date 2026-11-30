@@ -384,7 +384,7 @@ SETUP_ACTION = re.compile(r"actions/setup-[\w.-]+@", re.IGNORECASE)
 # The jobs of vendored-wasm.yml whose results the gate job reads, the gate
 # command, and the environment it reads them from. A tag run passes the gate
 # only after a rebuild, so the release's dependents wait for one.
-WASM_GATE_NEEDS = ["check", "rebuild", "stellar-cli-25", "stellar-cli-28"]
+WASM_GATE_NEEDS = ["check", "macos-portability", "rebuild", "stellar-cli-25", "stellar-cli-28"]
 WASM_GATE_CALL = ('bash .github/scripts/rebuild-vendored-wasm.sh --gate "$CHECK" "$REBUILD" "$CLI25" "$CLI28" '
                   '"$REBUILD_JOB" "$REF_TYPE"')
 WASM_GATE_ENV = {
