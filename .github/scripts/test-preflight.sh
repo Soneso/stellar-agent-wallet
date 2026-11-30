@@ -59,7 +59,7 @@ target-specific-edge dev-dependency-edge optional-dependency-edge root-manifest 
 unowned-rust-path
 wallet-manifest removed-member untracked-test-file fixture-markdown crate-sources-select-proof-matrix
 committed-cross-scope-rename staged-rename-record spaces-and-an-apostrophe
-full vendored contracts action-script invariants-helper release-build-scripts duplicate-triggers changed-self-test
+full vendored contracts action-script invariants-helper release-build-scripts duplicate-triggers changed-self-test rebuild-wasm-script
 publish-evidence-workflow publish-evidence-provenance publish-evidence-sums publish-evidence-fixture publish-evidence-jq
 deleted-shell-script deleted-self-test unavailable-tool missing-pyyaml
 exit-aggregation table gate-count-pinning bad-base missing-next-upstream-hint malformed-manifest unloadable-install-surface-check
@@ -358,7 +358,7 @@ expect_list() {
   case "$CASE_NAME" in
     build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed)
       extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py) ;;
-    deleted-install-surface-doc | welcome-workflow | release-workflow | release-rehearsal-workflow | vendored-wasm-workflow | triage-workflow | triage-review-workflow | triage-sweep-workflow | ci-yml-only | python-check-script | run-evidence-script | proof-matrix-only | shell-check-script | one-crate | sep43-through-mcp | two-owners | target-specific-edge | dev-dependency-edge | optional-dependency-edge | root-manifest | lockfile | wallet-manifest | removed-member | untracked-test-file | crate-sources-select-proof-matrix | staged-rename-record | spaces-and-an-apostrophe | action-script | invariants-helper | release-build-scripts | duplicate-triggers | changed-self-test | deleted-shell-script | deleted-self-test | the-preflight-itself)
+    deleted-install-surface-doc | welcome-workflow | release-workflow | release-rehearsal-workflow | vendored-wasm-workflow | triage-workflow | triage-review-workflow | triage-sweep-workflow | ci-yml-only | python-check-script | run-evidence-script | proof-matrix-only | shell-check-script | one-crate | sep43-through-mcp | two-owners | target-specific-edge | dev-dependency-edge | optional-dependency-edge | root-manifest | lockfile | wallet-manifest | removed-member | untracked-test-file | crate-sources-select-proof-matrix | staged-rename-record | spaces-and-an-apostrophe | action-script | invariants-helper | release-build-scripts | duplicate-triggers | changed-self-test | rebuild-wasm-script | deleted-shell-script | deleted-self-test | the-preflight-itself)
       extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py)
       ;;
   esac
@@ -370,7 +370,9 @@ expect_list() {
   expected_rows "$@" ${extra[@]+"${extra[@]}"} >"$CASE_DIR.unordered"
   printf '%s\n' "$EXPECTED_REGISTRY" >"$CASE_DIR.registry"
   awk -F '\t' 'FILENAME == ARGV[1] { rows[$1]=$0; next } $1 in rows { print rows[$1]; delete rows[$1] }
-    END { if ("shellcheck-changed" in rows) print rows["shellcheck-changed"] }' \
+    $1 == "shellcheck-preflight" && "shellcheck-changed" in rows {
+      print rows["shellcheck-changed"]; delete rows["shellcheck-changed"]
+    }' \
     "$CASE_DIR.unordered" "$CASE_DIR.registry" >"$CASE_DIR.expected"
   "$REAL_BASH" "$SCRIPT_REL" "${flags[@]}" >"$CASE_DIR.actual" 2>"$CASE_DIR.stderr" || rc=$?
   if [ "$rc" -ne 0 ] || [ -s "$CASE_DIR.stderr" ]; then
@@ -1864,10 +1866,21 @@ case_nextest_config() {
 
 case_changed_self_test() {
   start_case
-  edit .github/scripts/test-compare-crate-sums.py .github/scripts/test-check-docs-style.py
+  edit .github/scripts/test-compare-crate-sums.py .github/scripts/test-check-docs-style.py \
+    .github/scripts/test-rebuild-vendored-wasm.sh
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-compare-crate-sums.py \
     self-test:test-check-workflow-invariants.py \
-    self-test:test-check-docs-style.py self-test:test-check-docs-style.py-mutations
+    self-test:test-check-docs-style.py self-test:test-check-docs-style.py-mutations \
+    self-test:test-rebuild-vendored-wasm.sh self-test:test-rebuild-vendored-wasm.sh-mutations \
+    "shellcheck-changed=shellcheck -s bash .github/scripts/test-rebuild-vendored-wasm.sh"
+}
+
+case_rebuild_wasm_script() {
+  start_case
+  edit .github/scripts/rebuild-vendored-wasm.sh
+  expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
+    self-test:test-rebuild-vendored-wasm.sh self-test:test-rebuild-vendored-wasm.sh-mutations vendored-tree-check \
+    "shellcheck-changed=shellcheck -s bash .github/scripts/rebuild-vendored-wasm.sh"
 }
 
 # A deleted script still selects the gates of its scope, but it is never an
@@ -1885,8 +1898,10 @@ case_deleted_shell_script() {
 # ci.yml names it, so the workflow checks run.
 case_deleted_self_test() {
   start_case
-  git rm -q .github/scripts/test-check-ref-on-main.sh .github/scripts/test-check-docs-style.py
-  assert_changed .github/scripts/test-check-ref-on-main.sh .github/scripts/test-check-docs-style.py
+  git rm -q .github/scripts/test-check-ref-on-main.sh .github/scripts/test-check-docs-style.py \
+    .github/scripts/test-rebuild-vendored-wasm.sh
+  assert_changed .github/scripts/test-check-ref-on-main.sh .github/scripts/test-check-docs-style.py \
+    .github/scripts/test-rebuild-vendored-wasm.sh
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py
 }
 

@@ -380,10 +380,15 @@ select_self_tests() {
       select_gate self-test:test-publish-crates-check.sh
       select_gate self-test:test-publish-crates-verify.sh
       ;;
-    .github/scripts/rebuild-vendored-wasm.sh) select_gate self-test:test-rebuild-vendored-wasm.sh ;;
-    .github/scripts/test-rebuild-vendored-wasm.sh)
+    .github/scripts/rebuild-vendored-wasm.sh)
       select_gate self-test:test-rebuild-vendored-wasm.sh
       select_gate self-test:test-rebuild-vendored-wasm.sh-mutations ;;
+    .github/scripts/test-rebuild-vendored-wasm.sh)
+      if [ -f "$1" ]; then
+        select_gate self-test:test-rebuild-vendored-wasm.sh
+        select_gate self-test:test-rebuild-vendored-wasm.sh-mutations
+      fi
+      ;;
     .github/scripts/run-testnet-acceptance.sh | .github/scripts/check-payment-evidence.py) select_gate self-test:test-run-testnet-acceptance.sh ;;
     .github/scripts/sync-labels.py | .github/labels.yml | .github/workflows/labels.yml)
       select_gate self-test:test-sync-labels.py

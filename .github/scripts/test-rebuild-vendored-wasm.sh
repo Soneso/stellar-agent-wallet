@@ -14,7 +14,6 @@
 # CARGO_HOME is an empty scratch directory.
 set -euo pipefail
 MODE=default
-MUTATION_NAME=
 if [ "$#" -gt 0 ]; then
   if [ "$1" != --mutations ]; then
     echo 'usage: test-rebuild-vendored-wasm.sh [--mutations [NAME]]' >&2
@@ -26,7 +25,6 @@ if [ "$#" -gt 0 ]; then
     echo 'usage: test-rebuild-vendored-wasm.sh --mutations [NAME]' >&2
     exit 2
   }
-  MUTATION_NAME=${1:-}
 fi
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -1245,7 +1243,7 @@ full_args() {
 }
 
 run_full_mutant() {
-  run_script "SCRIPT=$MUTANT" "${MUT_ENV[@]}" -- "${MUT_ARGS[@]}"
+  run_script "SCRIPT=$MUTANT" ${MUT_ENV[@]+"${MUT_ENV[@]}"} -- "${MUT_ARGS[@]}"
 }
 
 check_tree_mutant() {
@@ -1359,6 +1357,8 @@ control_rustup_auto_install() {
   rm -f "$CASE/env"
   run_script "SCRIPT=$MUTANT" -- --exec --dir "$CASE/build" -- /bin/sh -c "env >'$CASE/env'"
   expect_rc 0 "control rustup_auto_install mutant"
+  [ -s "$CASE/env" ] ||
+    fail "control rustup_auto_install mutant: the command did not write its environment"
   if grep -qx 'RUSTUP_AUTO_INSTALL=0' "$CASE/env"; then
     fail "control rustup_auto_install mutant: the command still saw RUSTUP_AUTO_INSTALL=0"
   fi
@@ -1569,9 +1569,9 @@ control_literal_audit_status() {
 }
 
 run_mutation_controls() {
-  local requested=$1 name rc
+  local requested=${1-} name rc
   local -a failed=()
-  if [ -n "$requested" ]; then
+  if [ "$#" -gt 0 ]; then
     case " $MUTATION_NAMES " in
       *" $requested "*) ;;
       *)
@@ -1587,7 +1587,7 @@ run_mutation_controls() {
   fi
   for name in $MUTATION_NAMES; do
     local log="$TMP/mut-$name.log"
-    if bash "$SELF" --mutations "$name" >"$log" 2>&1; then
+    if "$BASH_BIN" "$SELF" --mutations "$name" >"$log" 2>&1; then
       MUTATION_PASSED=$((MUTATION_PASSED + 1))
       echo "ok - mutation control $name"
     else
@@ -1598,14 +1598,14 @@ run_mutation_controls() {
     fi
   done
   echo "test-rebuild-vendored-wasm mutation controls: $MUTATION_PASSED of $MUTATION_TOTAL passed"
-  if [ "${#failed[@]}" -gt 0 ]; then
+  if [ "$MUTATION_PASSED" -lt "$MUTATION_TOTAL" ]; then
     echo "failed controls: ${failed[*]}" >&2
     return 1
   fi
 }
 
 if [ "$MODE" = mutations ]; then
-  run_mutation_controls "$MUTATION_NAME"
+  run_mutation_controls "$@"
   exit $?
 fi
 

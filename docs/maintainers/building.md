@@ -1430,20 +1430,21 @@ global or system configuration and a placeholder identity, and sets
 `CARGO_HOME` to an empty scratch directory, so the host's settings never reach
 its cases.
 
-The self-test also runs 26 mutation controls. Each control gives the original
-checker and a one-string mutant the same fixture in separate scratch
-repositories. The replacement must match exactly once. Each control declares
-the exit code and literal output expected on each side, so a mutant passes
-only when it breaks the declared behavior. Run all controls with
+The self-test's `--mutations` mode runs 26 controls. Each control compares the original
+checker with a one-string mutant using scratch fixtures. Some controls reuse
+a fixture; full rebuild controls use separate scratch repositories.
+The replacement must match exactly once. Each control checks exit codes and
+the relevant diagnostics, table columns, or command environment on each side.
+A control passes only when it observes the declared change. Run all controls with
 `bash .github/scripts/test-rebuild-vendored-wasm.sh --mutations`, or one with
-`--mutations <control>`. An unknown name prints the list and exits 2. The full
+`--mutations <control>`. An unknown or empty name prints the list and exits 2. The full
 mode runs each control in its own process and, on failure, names every failed
 control before exiting 1. The `vendored-wasm` workflow runs the full control set
 in its own step.
 
 | Control | Clause under test | Fixture result |
 | --- | --- | --- |
-| `row_output_deletion` | Each row deletes its build output before writing | Stale output stops masking a missing build |
+| `row_output_deletion` | Each row deletes its build output before writing | Stale output masks a missing build |
 | `rustup_auto_install` | `--exec` sets `RUSTUP_AUTO_INSTALL=0` | The command loses that variable |
 | `refused_rustflags` | `^(RUSTFLAGS\|` | `RUSTFLAGS` is no longer refused |
 | `refused_cargo_encoded_rustflags` | `\|CARGO_ENCODED_RUSTFLAGS` | That variable is no longer refused |
@@ -1456,11 +1457,11 @@ in its own step.
 | `refused_cargo_build_rustc` | `\|CARGO_BUILD_RUSTC[^=]*\|` | Build rustc overrides are no longer refused |
 | `refused_cargo_profile` | `\|CARGO_PROFILE_[^=]*` | Profile overrides are no longer refused |
 | `vendored_digest` | End-of-run comparison of vendored digests | The vendored-file failure disappears |
-| `gate_cli25_success` | The macOS 25 success predicate in `--gate` | A failed job no longer fails the gate |
+| `gate_cli25_success` | The Stellar CLI 25 success predicate in `--gate` | A failed job no longer fails the gate |
 | `gate_unknown_ref_type` | Unknown ref-type rejection | An unknown ref type passes the gate |
 | `gate_tag_rebuild` | A tag must rebuild | A skipped rebuild passes the gate |
 | `rebuild_needed_event` | Only pull requests and pushes compare commits | Another event reports `false` |
-| `rebuild_needed_no_renames` | `--rebuild-needed` ignores renames | A rename reports `false` |
+| `rebuild_needed_no_renames` | `--rebuild-needed` disables rename detection | A rename reports `false` |
 | `non_literal_includes` | The smart-account include argument check | A non-literal include passes |
 | `initializer_direct_value` | Direct-value check for watched initializers | An identifier initializer passes |
 | `known_macro_name` | Added macros are matched by name | A renamed macro passes |
