@@ -1,7 +1,7 @@
 # The consolidation donor manifest. check-consolidation.py checks it; see its docstring.
 schema = 1
 baseline = "0ddf274f0b36d964e19a1ba7e3898157115caa8e"
-landed = ["consolidation-gates", "consolidation-donors", "protection-requirements", "signed-policy-chain-binding", "audit-acquisition-core", "operation-provenance-storage", "feature-independent-policy-verification", "smart-account-definition-validation"]
+landed = ["consolidation-gates", "consolidation-donors", "protection-requirements", "signed-policy-chain-binding", "audit-acquisition-core", "operation-provenance-storage", "feature-independent-policy-verification", "smart-account-definition-validation", "toolset-grant-evidence"]
 
 # Changes in merge order.
 change = [
@@ -508,10 +508,10 @@ owner = "toolset-grant-evidence"
 deletes = "toolset-policy-delegates"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/toolsets/list.rs:1-83", "crates/stellar-agent-cli/src/commands/toolsets/run.rs:1-150", "crates/stellar-agent-cli/src/commands/toolsets/mod.rs:1-103", "crates/stellar-agent-mcp/src/tools/toolsets.rs:1-1625"]
-symbols = []
+symbols = ["resolve_toolsets_root", "read_toolset_pin_key"]
 scope = ["crates/stellar-agent-cli/src/commands/toolsets/list.rs", "crates/stellar-agent-cli/src/commands/toolsets/run.rs", "crates/stellar-agent-cli/src/commands/toolsets/mod.rs", "crates/stellar-agent-mcp/src/tools/toolsets.rs"]
-reason = "The CLI check and report and the MCP invocation transport are kept."
-pending_expansion = "Unresolved: the duplicate pin and root resolution, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+sequences = [["read_secret_32", "KeyringEntryRef::toolset_pin_key"], ["default_toolsets_dir"]]
+reason = "Root resolution uses the toolset runtime; pin reads use the network keyring helper. The CLI check and report, platform keyring initialization, and MCP invocation transport are kept."
 
 [[donor]]
 key = "balances"
