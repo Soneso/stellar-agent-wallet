@@ -27,7 +27,8 @@ use crate::signing::{
 /// # Secret-material policy
 ///
 /// Boxed homes expose their bytes through `expose_secret_for_signing` to
-/// `SoftwareSigningKey::sign_raw` and `SoftwareSigningKey::public_key` only.
+/// `SoftwareSigningKey::sign_raw` and `SoftwareSigningKey::public_key_sync`
+/// (called by `Signer::public_key`) only.
 /// Locked homes use their in-page key directly.
 ///
 /// This type deliberately does not implement `Debug`, `Display`, `Clone`, or
@@ -157,6 +158,25 @@ impl SoftwareSigningKey {
             }
         }
     }
+
+    /// Returns the ed25519 public key derived synchronously from the secret seed.
+    pub(crate) fn public_key_sync(&self) -> stellar_strkey::ed25519::PublicKey {
+        use ed25519_dalek::SigningKey;
+
+        let verifying_key = |key: &SigningKey| {
+            #[cfg(test)]
+            record_key_address(key);
+            key.verifying_key()
+        };
+        let vk = match &self.0 {
+            SeedHome::Locked(seed) => verifying_key(seed.signing_key()),
+            SeedHome::Boxed(_) => {
+                let signing_key = SigningKey::from_bytes(self.expose_secret_for_signing());
+                verifying_key(&signing_key)
+            }
+        };
+        stellar_strkey::ed25519::PublicKey(vk.to_bytes())
+    }
 }
 
 /// Both seed homes zeroize through their field's drop implementation.
@@ -249,21 +269,7 @@ impl Signer for SoftwareSigningKey {
     /// This implementation does not return errors; the public key is derived
     /// deterministically from the seed, which is always 32 bytes.
     async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
-        use ed25519_dalek::SigningKey;
-
-        let verifying_key = |key: &SigningKey| {
-            #[cfg(test)]
-            record_key_address(key);
-            key.verifying_key()
-        };
-        let vk = match &self.0 {
-            SeedHome::Locked(seed) => verifying_key(seed.signing_key()),
-            SeedHome::Boxed(_) => {
-                let signing_key = SigningKey::from_bytes(self.expose_secret_for_signing());
-                verifying_key(&signing_key)
-            }
-        };
-        Ok(stellar_strkey::ed25519::PublicKey(vk.to_bytes()))
+        Ok(self.public_key_sync())
     }
 }
 

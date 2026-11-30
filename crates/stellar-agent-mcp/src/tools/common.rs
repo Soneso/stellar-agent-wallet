@@ -3317,8 +3317,8 @@ pub(crate) fn authority_refusal_result(
 /// The attestation binds the profile name and chain id. Call this gate
 /// **before** [`commit_envelope_and_verify_nonce`] per the commit-step ordering:
 ///
-/// > dispatch_gate → re-derive args → re-evaluate → **attestation gate** →
-/// > nonce HMAC+replay → sign+submit+persist
+/// > decode arguments → validate addresses → probe endpoint → policy gate →
+/// > **attestation gate** → nonce HMAC+replay → sign+submit+persist
 ///
 /// Calling nonce-verify before attestation would allow a timing oracle: a
 /// forged attestation could observe whether it reached the nonce-expiry check,
@@ -3347,7 +3347,11 @@ pub(crate) fn authority_refusal_result(
 ///
 /// Live rejection and consumption markers retain their terminal error codes.
 /// A durable receipt holding the nonce also reports `policy.approval_consumed`.
-/// Other failures produce [`approval_required_indistinguishable`].
+/// Off mainnet, nonce-marker tools (`stellar_sep43_sign_transaction`,
+/// `stellar_x402_create_payment`, `stellar_x402_authenticated_payment`)
+/// propagate `approval.spent_record_unavailable` when the protected spent
+/// record or its lock cannot be used. Other failures produce
+/// [`approval_required_indistinguishable`].
 /// Internal debug tracing identifies the refusal for operator forensics.
 ///
 /// Returns `Ok(None)` when `dispatch_outcome` is `DispatchOutcome::Allow` off
@@ -3461,6 +3465,12 @@ pub(crate) async fn verify_attestation_subject_gate(
     if matches!(&receipt_hold, Ok(Some(_))) {
         return Err(approval_consumed_error());
     }
+    let uses_nonce_marker = matches!(
+        tool_name,
+        "stellar_sep43_sign_transaction"
+            | "stellar_x402_create_payment"
+            | "stellar_x402_authenticated_payment"
+    );
 
     // A mainnet approval verifies only against its durable record, so the
     // version 4 HMAC below never admits a mainnet commit, also on a server
@@ -3480,6 +3490,14 @@ pub(crate) async fn verify_attestation_subject_gate(
         .await
         .map(Some);
     }
+
+    let spent = uses_nonce_marker
+        .then(|| {
+            server
+                .lock_approval_spent(approval_nonce_str)
+                .map_err(|err| err.into_result(approval_consumed_error))
+        })
+        .transpose()?;
 
     // 3. Open store and look up entry.
     //
@@ -3532,6 +3550,9 @@ pub(crate) async fn verify_attestation_subject_gate(
     };
 
     // 5. Confirm the approval's clock interval.
+    if let Some(spent) = &spent {
+        spent.check_expiry(entry.expires_at_unix_ms)?;
+    }
     let now_ms_attest = server.clock.now_unix_ms().map_err(|e| {
         tracing::debug!(error = %e, tool = tool_name, "clock error for expiry check");
         approval_required_indistinguishable(&profile_name)
@@ -3660,6 +3681,21 @@ pub(crate) async fn verify_attestation_subject_gate(
             "envelope hash mismatch"
         );
         return Err(approval_required_indistinguishable(&profile_name));
+    }
+
+    // 6b. A payment or trustline payload can come from a SEP-43 sign-only
+    //     request whose spent marker is pruned, so its expiry must lie above
+    //     the protected clock floor. The check also refuses an approval that
+    //     was never spent when its expiry lies at or below the floor, and
+    //     refuses when the record cannot be read or parsed.
+    if spent.is_none()
+        && matches!(
+            expected.kind,
+            stellar_agent_core::approval::witness::ApprovedKind::Payment
+                | stellar_agent_core::approval::witness::ApprovedKind::Trustline
+        )
+    {
+        server.check_approval_floor(entry.expires_at_unix_ms)?;
     }
 
     // 7. Load attestation key from keyring (zeroized via drop).
@@ -7420,6 +7456,12 @@ pub(crate) mod tests {
                     .unwrap()
             );
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            inbox.allow_collection_with(|entry| {
+                receipts
+                    .find_by_approval_nonce(&entry.approval_nonce)
+                    .unwrap()
+                    .is_some_and(|receipt| receipt.submitted && receipt.approval_consumed)
+            });
             assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 1);
             assert!(inbox.get(&entry.approval_nonce).is_none());
         }
@@ -7475,6 +7517,406 @@ pub(crate) mod tests {
                 gate_code(&server, &dispatch, nonce, attestation).await,
                 "policy.approval_required"
             );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn nonce_floor_preserves_expiry_and_rejection_order_and_classic_independence() {
+        use stellar_agent_core::approval::{
+            DEFAULT_TTL_MS, InMemoryRuleApprovalSpentStore, PendingApprovalStore,
+            RuleApprovalSpentStore, SpentSet,
+        };
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let mut server = envelope_gate_server(dir.path());
+        let record = std::sync::Arc::new(InMemoryRuleApprovalSpentStore::default());
+        server.rule_approval_spent_store_override = Some(record.clone());
+        let entry = envelope_gate_entry(GatedApprovalKind::Payment);
+        let blob = park_gate_entry(&server, dir.path(), &entry);
+        let path = dir
+            .path()
+            .join(format!("{}.toml", server.profile_name_for_approval()));
+        PendingApprovalStore::open(path)
+            .unwrap()
+            .reject(
+                &entry.approval_nonce,
+                entry.created_at_unix_ms,
+                DEFAULT_TTL_MS,
+            )
+            .unwrap();
+        let dispatch = DispatchOutcome::RequireApproval(
+            ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+        );
+        let mut spent = SpentSet::default();
+        spent
+            .insert([1; 32], u64::MAX, entry.expires_at_unix_ms)
+            .unwrap();
+        record.store(&spent.encode()).unwrap();
+        let result = verify_attestation_gate(
+            &server,
+            &dispatch,
+            GatedApprovalKind::Payment,
+            "AAAA",
+            Some(&entry.approval_nonce),
+            Some(&blob),
+            "stellar_sep43_sign_transaction",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            assert_business_envelope(&result).0,
+            "policy.approval_required"
+        );
+        record.store(&SpentSet::default().encode()).unwrap();
+        let result = verify_attestation_gate(
+            &server,
+            &dispatch,
+            GatedApprovalKind::Payment,
+            "AAAA",
+            Some(&entry.approval_nonce),
+            Some(&blob),
+            "stellar_sep43_sign_transaction",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            assert_business_envelope(&result).0,
+            "policy.approval_rejected"
+        );
+        record
+            .fail_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for tool in [
+            "stellar_pay_commit",
+            "stellar_create_account_commit",
+            "stellar_claim_commit",
+            "stellar_trustline_commit",
+            "stellar_sep43_sign_and_submit_transaction",
+        ] {
+            let result = verify_attestation_gate(
+                &server,
+                &dispatch,
+                GatedApprovalKind::Payment,
+                "AAAA",
+                Some(&entry.approval_nonce),
+                Some(&blob),
+                tool,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                assert_business_envelope(&result).0,
+                "policy.approval_rejected",
+                "{tool}"
+            );
+        }
+    }
+
+    /// Receipt evidence survives collection and restoration for every classic kind.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn receipt_guards_refuse_every_classic_kind_after_collection_and_restore() {
+        use stellar_agent_core::approval::{ConsumedOutcome, PendingApprovalStore};
+        use stellar_agent_core::profile::receipt::ReceiptStore;
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let server = envelope_gate_server(dir.path());
+        let path = dir
+            .path()
+            .join(format!("{}.toml", server.profile_name_for_approval()));
+        let receipts = ReceiptStore::open(&server.profile_name_for_approval()).unwrap();
+        for (index, kind) in [
+            GatedApprovalKind::Payment,
+            GatedApprovalKind::Claim,
+            GatedApprovalKind::Trustline,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = envelope_gate_entry(kind);
+            let blob = park_gate_entry(&server, dir.path(), &entry);
+            let snapshot = std::fs::read(&path).unwrap();
+            let hash = format!("hash{index}");
+            receipts
+                .begin_submission_with_approval(
+                    &hash,
+                    &"ab".repeat(32),
+                    "source",
+                    index as i64 + 1,
+                    0,
+                    100,
+                    Some(&entry.approval_nonce),
+                )
+                .unwrap();
+            receipts.mark_submitted(&hash).unwrap();
+            receipts.mark_approval_consumed(&hash).unwrap();
+            let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+            store
+                .consume(
+                    &entry.approval_nonce,
+                    &"ab".repeat(32),
+                    ConsumedOutcome::Unknown,
+                )
+                .unwrap();
+            store.allow_collection_with(|entry| {
+                receipts
+                    .find_by_approval_nonce(&entry.approval_nonce)
+                    .unwrap()
+                    .is_some_and(|receipt| receipt.submitted && receipt.approval_consumed)
+            });
+            assert_eq!(
+                store
+                    .gc_expired_and_consumed(entry.created_at_unix_ms)
+                    .unwrap(),
+                1
+            );
+            drop(store);
+            let receipt_path = receipts.file_path().unwrap();
+            let before = std::fs::read(&receipt_path).unwrap();
+            for state in ["collected", "deleted", "restored"] {
+                if state == "deleted" {
+                    std::fs::remove_file(&path).unwrap();
+                } else if state == "restored" {
+                    std::fs::write(&path, &snapshot).unwrap();
+                }
+                let dispatch = DispatchOutcome::RequireApproval(
+                    ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+                );
+                let refusal = verify_attestation_gate(
+                    &server,
+                    &dispatch,
+                    kind,
+                    "AAAA",
+                    Some(&entry.approval_nonce),
+                    Some(&blob),
+                    "stellar_pay_commit",
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    assert_business_envelope(&refusal).0,
+                    "policy.approval_consumed"
+                );
+                assert_eq!(std::fs::read(&receipt_path).unwrap(), before);
+            }
+        }
+    }
+
+    /// Protected consumption is checked even when the payload was collected.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn protected_nonce_guard_precedes_payload_lookup() {
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let server = envelope_gate_server(dir.path());
+        let entry = envelope_gate_entry(GatedApprovalKind::Payment);
+        let blob = park_gate_entry(&server, dir.path(), &entry);
+        server
+            .record_approval_spent(
+                &entry.approval_nonce,
+                entry.expires_at_unix_ms,
+                entry.created_at_unix_ms,
+            )
+            .unwrap();
+        let path = dir
+            .path()
+            .join(format!("{}.toml", server.profile_name_for_approval()));
+        let mut store = stellar_agent_core::approval::PendingApprovalStore::open(path).unwrap();
+        store.allow_collection_with(|_| true);
+        assert_eq!(store.gc_expired(u64::MAX).unwrap(), 1);
+        drop(store);
+        let dispatch = DispatchOutcome::RequireApproval(
+            ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+        );
+        let result = verify_attestation_gate(
+            &server,
+            &dispatch,
+            GatedApprovalKind::Payment,
+            "AAAA",
+            Some(&entry.approval_nonce),
+            Some(&blob),
+            "stellar_sep43_sign_transaction",
+        )
+        .await
+        .unwrap_err();
+        let (code, message, _) = assert_business_envelope(&result);
+        assert_eq!(code, "policy.approval_consumed");
+        assert_eq!(
+            message,
+            assert_business_envelope(&approval_consumed_error()).1
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn protected_floor_refuses_a_restored_payload_after_marker_pruning() {
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let server = envelope_gate_server(dir.path());
+        let entry = envelope_gate_entry(GatedApprovalKind::Payment);
+        let blob = park_gate_entry(&server, dir.path(), &entry);
+        let path = dir
+            .path()
+            .join(format!("{}.toml", server.profile_name_for_approval()));
+        let snapshot = std::fs::read(&path).unwrap();
+        server
+            .record_approval_spent(
+                &entry.approval_nonce,
+                entry.expires_at_unix_ms,
+                entry.created_at_unix_ms,
+            )
+            .unwrap();
+        server
+            .record_approval_spent(
+                "later",
+                entry.expires_at_unix_ms + 100_000,
+                entry.expires_at_unix_ms + 1,
+            )
+            .unwrap();
+        std::fs::write(path, snapshot).unwrap();
+        let dispatch = DispatchOutcome::RequireApproval(
+            ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+        );
+        let result = verify_attestation_gate(
+            &server,
+            &dispatch,
+            GatedApprovalKind::Payment,
+            "AAAA",
+            Some(&entry.approval_nonce),
+            Some(&blob),
+            "stellar_sep43_sign_transaction",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            assert_business_envelope(&result).0,
+            "policy.approval_required"
+        );
+    }
+
+    /// The classic consumers of the kinds a SEP-43 sign-only spend shares
+    /// refuse a restored payload whose expiry lies at the protected floor, and
+    /// refuse when the protected record cannot be read or parsed.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn classic_consumers_refuse_a_restored_payload_at_the_floor() {
+        use std::sync::atomic::Ordering;
+        use stellar_agent_core::approval::{
+            InMemoryRuleApprovalSpentStore, RuleApprovalSpentStore, SpentSet,
+        };
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let mut server = envelope_gate_server(dir.path());
+        let record = std::sync::Arc::new(InMemoryRuleApprovalSpentStore::default());
+        server.rule_approval_spent_store_override = Some(record.clone());
+        let sep43 = "stellar_sep43_sign_and_submit_transaction";
+        for (kind, tools) in [
+            (
+                GatedApprovalKind::Payment,
+                &["stellar_pay_commit", "stellar_create_account_commit", sep43][..],
+            ),
+            (
+                GatedApprovalKind::Trustline,
+                &["stellar_trustline_commit", sep43][..],
+            ),
+        ] {
+            let entry = envelope_gate_entry(kind);
+            let blob = park_gate_entry(&server, dir.path(), &entry);
+            let dispatch = DispatchOutcome::RequireApproval(
+                ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+            );
+            let mut at_floor = SpentSet::default();
+            at_floor
+                .insert([1; 32], u64::MAX, entry.expires_at_unix_ms)
+                .unwrap();
+            let mut below = SpentSet::default();
+            below
+                .insert([1; 32], u64::MAX, entry.expires_at_unix_ms - 1)
+                .unwrap();
+            for tool in tools {
+                let gate = || {
+                    verify_attestation_gate(
+                        &server,
+                        &dispatch,
+                        kind,
+                        "AAAA",
+                        Some(&entry.approval_nonce),
+                        Some(&blob),
+                        tool,
+                    )
+                };
+                record.store(&below.encode()).unwrap();
+                assert!(gate().await.is_ok(), "{tool}");
+                record.store(&at_floor.encode()).unwrap();
+                let refusal = gate().await.unwrap_err();
+                assert_eq!(
+                    assert_business_envelope(&refusal).0,
+                    "policy.approval_required",
+                    "{tool}"
+                );
+                record.store("v1.malformed").unwrap();
+                let refusal = gate().await.unwrap_err();
+                assert_eq!(
+                    assert_business_envelope(&refusal).0,
+                    "policy.approval_required",
+                    "{tool}"
+                );
+                record.store(&below.encode()).unwrap();
+                record.fail_read.store(true, Ordering::SeqCst);
+                let refusal = gate().await.unwrap_err();
+                record.fail_read.store(false, Ordering::SeqCst);
+                assert_eq!(
+                    assert_business_envelope(&refusal).0,
+                    "policy.approval_required",
+                    "{tool}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn protected_nonce_guard_propagates_spent_record_unavailable() {
+        use stellar_agent_core::approval::InMemoryRuleApprovalSpentStore;
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let mut server = envelope_gate_server(dir.path());
+        let backend = std::sync::Arc::new(InMemoryRuleApprovalSpentStore::default());
+        backend
+            .fail_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        server.rule_approval_spent_store_override = Some(backend);
+        let entry = envelope_gate_entry(GatedApprovalKind::Payment);
+        let blob = park_gate_entry(&server, dir.path(), &entry);
+        let dispatch = DispatchOutcome::RequireApproval(
+            ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+        );
+        for tool in [
+            "stellar_sep43_sign_transaction",
+            "stellar_x402_create_payment",
+            "stellar_x402_authenticated_payment",
+        ] {
+            let result = verify_attestation_gate(
+                &server,
+                &dispatch,
+                GatedApprovalKind::Payment,
+                "AAAA",
+                Some(&entry.approval_nonce),
+                Some(&blob),
+                tool,
+            )
+            .await
+            .unwrap_err();
+            let (code, message, _) = assert_business_envelope(&result);
+            assert_eq!(code, "approval.spent_record_unavailable", "{tool}");
+            assert!(message.contains("it cannot be read"), "{tool}: {message}");
         }
     }
 
@@ -12409,6 +12851,13 @@ pub(crate) mod tests {
         /// whether its record holds a stored intent.
         async fn accept_run(run: ClassicRun, canonical: bool) {
             let tool = run.tool;
+            let approval_path = run
+                .f
+                .server
+                .resolve_approval_dir()
+                .unwrap()
+                .join("operator.toml");
+            let snapshot = std::fs::read(&approval_path).unwrap();
             let result = run.commit().await;
             assert_eq!(result["ok"], true, "{tool:?}: {result}");
             assert_eq!(
@@ -12486,6 +12935,24 @@ pub(crate) mod tests {
                 );
             }
             assert_eq!(run.seed_reads(), 1, "{tool:?}");
+            for deleted in [false, true] {
+                if deleted {
+                    std::fs::remove_file(&approval_path).unwrap();
+                    assert!(!approval_path.exists());
+                } else {
+                    std::fs::write(&approval_path, &snapshot).unwrap();
+                }
+                let mut fresh = run.args.clone();
+                fresh["business_id"] = serde_json::json!(run.bind_new_business_id());
+                let refusal = run.commit_with(fresh).await;
+                assert_eq!(
+                    refusal["error"]["code"], "policy.approval_consumed",
+                    "{tool:?}, deleted={deleted}: {refusal}"
+                );
+                assert_eq!(run.control.count("sendTransaction"), 0);
+                assert_eq!(run.seed_reads(), 1);
+                assert_eq!(authorizations(&run.f), records);
+            }
         }
 
         #[tokio::test]
@@ -15815,6 +16282,13 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn mainnet_x402_consumes_intent_and_child_before_release() {
             let run = X402Run::new().await;
+            let approval_path = run
+                .f
+                .server
+                .resolve_approval_dir()
+                .unwrap()
+                .join("operator.toml");
+            let snapshot = std::fs::read(&approval_path).unwrap();
             let at_signing = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen = Arc::clone(&at_signing);
             let window = run.f.server.window_store.path().to_path_buf();
@@ -15919,6 +16393,24 @@ pub(crate) mod tests {
             assert_eq!(replay["error"]["code"], "policy.approval_required");
             assert!(run.control.methods().is_empty());
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
+            let mut inbox =
+                stellar_agent_core::approval::PendingApprovalStore::open(approval_path.clone())
+                    .unwrap();
+            inbox.allow_collection_with(|entry| entry.approval_nonce == run.nonce);
+            assert_eq!(inbox.gc_expired_and_consumed(1).unwrap(), 1);
+            drop(inbox);
+            for state in ["collected", "deleted", "restored"] {
+                if state == "deleted" {
+                    std::fs::remove_file(&approval_path).unwrap();
+                } else if state == "restored" {
+                    std::fs::write(&approval_path, &snapshot).unwrap();
+                }
+                let replay = run.pay().await;
+                assert_eq!(replay["error"]["code"], "policy.approval_required");
+                assert!(run.control.methods().is_empty());
+                assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
+                assert_eq!(authorizations(&run.f), records);
+            }
         }
 
         /// Asserts that the one `x402_payment_authorized` row of `f` records

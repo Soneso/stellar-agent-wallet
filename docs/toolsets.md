@@ -368,11 +368,29 @@ mainnet the queued consent binds the operation that the running server
 prepared for the nonce. After a server restart, a commit without approval
 proof for an earlier preparation refuses `nonce.expired` and queues nothing,
 so the agent prepares again.
-The pending approval store holds at most 4,096 live entries. A new consent at
-that limit refuses with `approval.store_error`. Run
-`stellar-agent approve gc --profile <profile>` to remove expired entries; add
-`--include-consumed` to also remove consumed ones. Rejected, consumed and
-retained-expired consent cannot authorize another send. Retry with the same
+The pending approval cap counts 4,096 distinct nonces across all retained
+payloads and recovery bindings. Pending, attested, rejected, consumed and expired
+payloads count. A payload and its binding count once. A binding without a
+payload still counts until its retention ends. A new consent at the cap refuses
+with `approval.store_error`.
+Run `stellar-agent approve gc --profile <profile>` to collect expired payloads;
+add `--include-consumed` to also collect consumed payloads before expiry.
+Consumed tombstones require independent durable consumption evidence.
+For `approve gc`, that is a receipt marked submitted and approval-consumed, a
+protected nonce marker, the mainnet Consumed state, or an MPP authorization that
+is Authorized, AuthorizedWithheld, ReceiptObserved or Settled.
+Off mainnet, it is also the protected time floor at or past the expiry of a
+consumed x402 payment, rule, payment or trustline approval. Every off-mainnet
+consumer of those kinds refuses a payload whose expiry lies at or below that floor.
+Insertion pruning accepts only the receipt evidence.
+Expired pending, attested and rejected payloads are collected without evidence.
+Receipt evidence comes from the approval store's own state root, under
+`receipts/<profile>.json`. Collection reads it without creating files or directories.
+Missing, unreadable or invalid receipts supply no evidence. Consumed payloads remain until eligible
+collection, and retained bindings can keep their slots occupied after collection.
+Rejected, consumed and retained-expired consent cannot authorize another send.
+Replay and revocation protection survive payload collection, deletion and
+restoration of an older pending file. Retry with the same
 business ID to recover the stored result; an uncertain submission needs status
 reconciliation by its transaction hash, not a replacement payment.
 A crash between the mainnet window preparation and the spend of the

@@ -1338,7 +1338,7 @@ Other codes include `approval.writer_locked`, `approval.store_open_failed`, `app
 `approval.origin_signed_remote`: The owner-signed policy serves mainnet consent at its approval origin; approve there.
 `approval.gc_failed` reports a collection failure from `approve gc`.
 `approval.operator_credential_revoked` reports a remote approval whose operator credential is missing from the profile's `allowed_credentials` list or from the operator-credential store; `approval.remote_authorization_unavailable` reports that the profile's remote-approval authorization or the operator-credential store could not be read, or that the profile does not enable remote approval for that chain.
-`approval.spent_record_unavailable` reports, from `stellar_rule_create_commit`, that the platform keyring record of spent rule approvals cannot be read or written, does not parse, is busy, holds 16 live approvals, or is past this approval's expiry. The commit installs nothing.
+`approval.spent_record_unavailable`: The protected spent record is shared by rule approvals, testnet x402, and SEP-43 sign-only. Its cap is 16 markers. An x402 or SEP-43 spend needs one free marker and a rule approval needs two. An unreadable, unwritable, malformed or busy record, or one without those free markers, refuses before releasing a signature or installing a rule.
 `approval.entry_inconsistent` reports a payment, claim, or trustline request whose stored digest is not the digest of its stored envelope, or whose envelope does not decode; a rule proposal whose stored digest is not the digest of what it shows; and an MPP charge request whose shown terms do not match what it would authorize.
 Authentication, validation, and audit failures on approval paths carry their own codes.
 A nonce the store does not hold gets a different answer on each path:
@@ -1485,13 +1485,13 @@ The state remains revoked. Retrying returns the view without another revocation 
 stellar-agent approve gc --profile default
 ```
 
-State-changing (removes expired entries). Opens the pending-approval store and evicts every entry whose TTL has elapsed, then reports the count.
+State-changing. Opens the pending-approval store and collects expired pending, attested and rejected payloads without evidence, then reports the count.
 
 - `--profile <NAME>`: the profile whose store to garbage-collect. Optional; same resolution as above.
-- `--include-consumed`: also evicts consumed entries before their TTL ends. Optional; without it, `approve gc` removes expired entries only.
+- `--include-consumed`: also collects consumed payloads before expiry. Every consumed tombstone requires independent durable consumption evidence, even after expiry.
 
 `evicted_count` counts each removed entry once, so an expired consumed entry counts one.
-Removing a consumed entry keeps replay protection. The submission receipt holds the spent nonce, so a commit that reuses it still fails with `policy.approval_consumed`.
+Submission receipts, protected spent markers and payment authorization state preserve replay protection independently of collected payloads. `gc` accepts a receipt marked submitted and approval-consumed, a protected nonce marker, the mainnet Consumed state, or an MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or Settled. Off mainnet, it also accepts the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval: every off-mainnet consumer of those kinds refuses such a payload. Consumed tombstones without such evidence remain, even after expiry. Expired pending, attested and rejected payloads are collected without evidence.
 
 When the `gc` subcommand is present, any `--id` is ignored. Evicting zero entries is a success.
 The report names `profile` only when the name resolves to a saved profile.
@@ -1511,8 +1511,11 @@ with wallet-controlled summaries and expiry, so the operator does not depend
 on the agent relaying a nonce. `pending` contains only non-tombstone entries.
 `resolved` contains consumed and rejected tombstones, distinguished by
 `kind_name` values `Consumed` and `Rejected`, with the same entry shape.
-Tombstones remain listed until their TTL ends;
-`approve gc --include-consumed` removes consumed ones earlier. Only an entry
+Consumed tombstones stay in the store until collection, also past their TTL.
+Collection requires independent consumption evidence; `approve gc --include-consumed`
+also collects them before expiry. Rejected tombstones remain listed until expiry.
+The default list omits expired entries; `--include-expired` shows retained tombstones.
+Only an entry
 with a request `kind_name`, such as `PaymentSimulated` or
 `TrustlineSimulated`, awaits a decision.
 `attested` is `true` only for a request entry that holds unspent consent, and a
@@ -1564,7 +1567,7 @@ offers Approve and Reject. Approve drives the same attestation path as
 Reject replaces the entry with a short-lived rejection marker so the agent's
 next commit attempt is refused with the distinct `policy.approval_rejected`
 code. (Answering `n` at the `approve --id <nonce> --profile <name>` prompt
-records nothing, and the entry stays until it expires; only the inbox's Reject
+records nothing, and the entry remains subject to retention; only the inbox's Reject
 records an explicit rejection.)
 
 Operator-open requires no display and launches no browser or private handoff.
@@ -2101,4 +2104,4 @@ The CLI labels spent x402 approvals with `payment digest`.
 On mainnet, this hashes the final envelope's base64 text.
 On testnet, this hashes the XDR vector of signed authorization entries.
 Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet retains its consumption after payload release authorization.
+Mainnet retains consumption in authorization state after releasing the consent payload.

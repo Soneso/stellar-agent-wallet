@@ -487,7 +487,7 @@ The store is a per-profile TOML file holding a flat list of pending entries:
 
 - A single exclusive advisory lock on a sidecar lock file is held for the store's lifetime. A second opener is rejected immediately.
 - Writes are atomic (write-to-temp then rename, with a parent-directory fsync) and the file is created with owner-only permissions.
-- Nonces are validated on load; malformed nonces are rejected. The store has a hard cap on the number of pending entries (expired entries are pruned first) and a default entry TTL of 24 hours.
+- Nonces are validated on load; malformed nonces are rejected. The cap counts 4,096 distinct nonces across all retained payloads and recovery bindings. Expired pending, attested and rejected payloads are pruned without evidence. Consumed tombstones require independent durable evidence even after expiry. The default entry TTL is 24 hours.
 
 Entries are kinded. The kinds are `PaymentSimulated`, `TrustlineSimulated`,
 `ClaimSimulated`, `SignWithPasskey`, `RegisterPasskey`, `ToolsetFirstInvokeGate`,

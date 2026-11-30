@@ -1459,9 +1459,9 @@ Unreadable authenticated state refuses with `submission.record_unavailable`.
 
 ### `approve gc`
 
-State-changing. Evicts every expired entry from the pending-approval store and reports the count (`evicted_count`). When `gc` is present, `--id` is ignored. Evicting zero is a success. `--profile <NAME>` selects the store.
+State-changing. Collects expired pending, attested and rejected payloads without evidence and reports `evicted_count`. When `gc` is present, `--id` is ignored. Collecting zero is a success. `--profile <NAME>` selects the store.
 
-`--include-consumed` also evicts consumed entries before their TTL ends; without it, only expired entries go. `evicted_count` counts each removed entry once. The submission receipt holds the spent nonce, so reusing it still fails with `policy.approval_consumed`.
+`--include-consumed` also collects consumed payloads before expiry. Every consumed tombstone requires independent durable evidence: a receipt marked submitted and approval-consumed, a protected nonce marker, the mainnet Consumed state, or an MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or Settled. Off mainnet, the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval is also evidence: every off-mainnet consumer of those kinds refuses such a payload. Expired pending, attested and rejected payloads are collected without evidence. `evicted_count` counts each removed payload once.
 
 ```bash
 stellar-agent approve gc --profile default
@@ -1967,8 +1967,8 @@ immediately before the signing primitive, with no intervening I/O or await.
 
 An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
-On testnet a repeated proof with a live spent tombstone answers `policy.approval_consumed`.
-An expired or pruned tombstone can answer `policy.approval_required`.
+On testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
+Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
 On mainnet a repeated proof of a completed payment answers `policy.approval_required`; only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
@@ -1990,4 +1990,4 @@ The CLI labels spent x402 approvals with `payment digest`.
 On mainnet, this hashes the final envelope's base64 text.
 On testnet, this hashes the XDR vector of signed authorization entries.
 Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet retains its consumption after payload release authorization.
+Mainnet retains consumption in authorization state after releasing the consent payload.

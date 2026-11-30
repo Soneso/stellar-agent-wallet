@@ -82,9 +82,10 @@
 //! # Related
 //!
 //! - [`super::signing::source`] — `signer_from_env` / `signer_from_ledger`
-//!   (the same zeroisation discipline; `signer_from_s_strkey` in that module
-//!   is the canonical reference implementation reused by `signer_from_keyring`
-//!   and `sign_payload_from_s_strkey`).
+//!   (the same zeroisation discipline; `signer_from_s_strkey_sync` in that
+//!   module is the canonical synchronous implementation reused by
+//!   `signer_from_keyring_sync`, behind [`signer_from_keyring`] and
+//!   [`enrolled_keyring_signer_sync`]).
 //! - [`super::signing::software::SoftwareSigningKey`] — the signing backend
 //!   consumed by the lazy-load path in `sign_tx_payload`.
 //! - [`stellar_agent_core::profile::schema::KeyringEntryRef`] — the
@@ -112,7 +113,7 @@ use stellar_agent_core::{
 };
 use zeroize::Zeroizing;
 
-use crate::signing::source::{SecretStrkeySource, signer_from_s_strkey};
+use crate::signing::source::{SecretStrkeySource, signer_from_s_strkey_sync};
 use crate::signing::{
     MessagePayload, Signer, SmartAccountAuthDigest, SorobanAuthPayload, TxSigningPayload,
     WebAuthnAssertion, software::SoftwareSigningKey,
@@ -1641,14 +1642,15 @@ pub fn lazy_signer_from_keyring(
 /// Resolves a keyring signing handle from a [`KeyringEntryRef`].
 ///
 /// Looks up the keyring entry identified by `entry_ref`, reads the secret as
-/// a `Zeroizing<String>`, delegates to
-/// `signing::source::signer_from_s_strkey` for the full parse-verify-zeroise
-/// sequence (steps 2-6 from the module-level doc), derives the cached public
-/// key bytes from the returned signer, then drops the signer immediately so
+/// a `Zeroizing<String>`, delegates through `signer_from_keyring_sync` to
+/// `signing::source::signer_from_s_strkey_sync` for the full
+/// parse-verify-zeroise sequence (steps 2-6 from the module-level doc),
+/// derives the cached public key bytes synchronously via
+/// `SoftwareSigningKey::public_key_sync`, then drops the signer immediately so
 /// `SecretBox::drop` fires.  Returns a [`KeyringSignHandle`] carrying only the
 /// lookup-ref and the cached public key — no secret material.
 ///
-/// The G-strkey comparison inside `signer_from_s_strkey` ensures no RPC or
+/// The G-strkey comparison inside `signer_from_s_strkey_sync` ensures no RPC or
 /// network call proceeds if the key doesn't match the claimed source, matching
 /// the same discipline as `signer_from_env` and `signer_from_ledger`.
 ///
@@ -1684,8 +1686,15 @@ pub async fn signer_from_keyring(
     entry_ref: &KeyringEntryRef,
     expected_source_g: &str,
 ) -> Result<KeyringSignHandle, WalletError> {
+    signer_from_keyring_sync(entry_ref, expected_source_g)
+}
+
+fn signer_from_keyring_sync(
+    entry_ref: &KeyringEntryRef,
+    expected_source_g: &str,
+) -> Result<KeyringSignHandle, WalletError> {
     // Load the secret into a Zeroizing<String>; dropped inside
-    // signer_from_s_strkey after the seed bytes are captured.
+    // signer_from_s_strkey_sync after the seed bytes are captured.
     let entry = open_entry(entry_ref)?;
     let s_strkey: Zeroizing<String> = Zeroizing::new(entry.get_password().map_err(|e| {
         map_keyring_operation_error(&e, KeyringOperation::Read, &entry_ref.service)
@@ -1696,15 +1705,14 @@ pub async fn signer_from_keyring(
     // Zeroizing<String> drop, SecretBox heap) and verifies the G-strkey before
     // returning. The keyring-entry source classifies a parse failure as a
     // keyring-content condition naming the service alias.
-    let signer = signer_from_s_strkey(
+    let signer = signer_from_s_strkey_sync(
         s_strkey,
         expected_source_g,
         SecretStrkeySource::KeyringEntry,
-    )
-    .await?;
+    )?;
 
     // Derive cached public key from the signer; vk holds no secret material.
-    let pk: stellar_strkey::ed25519::PublicKey = signer.public_key().await?;
+    let pk = signer.public_key_sync();
     let cached_pubkey_bytes = pk.0;
     // Explicit drop: SecretBox inside the signer zeroes the heap allocation.
     drop(signer);
@@ -1726,15 +1734,18 @@ pub async fn signer_from_keyring(
 
 /// The profile's enrolled keyring signer; on mainnet the pin must be valid and the stored key must derive to it.
 ///
-/// The identity record beside the seed must serve this profile and chain,
-/// and on mainnet the established `owner`, before the seed is read: see
-/// [`read_and_check_signer_binding`]. Testnet callers pass `None`.
+/// Synchronous form of [`enrolled_keyring_signer`] for callers that verify the
+/// enrolled signer while holding synchronous store locks, without crossing an
+/// `.await` point. The identity record beside the seed must serve this profile
+/// and chain, and on mainnet the established `owner`, before the seed is read:
+/// see [`read_and_check_signer_binding`]. Testnet callers pass `None`.
 ///
 /// # Errors
+///
 /// Refuses invalid enrollment, an identity record that is absent or serves
 /// another profile, chain or owner (`auth.enrolled_identity_unusable`), a
 /// different stored key, or a keyring load failure.
-pub async fn enrolled_keyring_signer(
+pub fn enrolled_keyring_signer_sync(
     profile_name: &str,
     profile: &stellar_agent_core::profile::Profile,
     expected_source_g: &str,
@@ -1743,7 +1754,7 @@ pub async fn enrolled_keyring_signer(
     use stellar_agent_core::profile::enrolled_signer_pin;
     let pin = enrolled_signer_pin(profile_name, profile)?;
     read_and_check_signer_binding(profile_name, profile, owner)?;
-    let result = signer_from_keyring(&profile.mcp_signer_default, expected_source_g).await;
+    let result = signer_from_keyring_sync(&profile.mcp_signer_default, expected_source_g);
     if let Some(enrolled) = pin {
         let derived = match &result {
             Ok(handle) => Some(handle.public_key().to_string().to_string()),
@@ -1762,6 +1773,25 @@ pub async fn enrolled_keyring_signer(
         }
     }
     result
+}
+
+/// The profile's enrolled keyring signer; on mainnet the pin must be valid and the stored key must derive to it.
+///
+/// The identity record beside the seed must serve this profile and chain,
+/// and on mainnet the established `owner`, before the seed is read: see
+/// [`read_and_check_signer_binding`]. Testnet callers pass `None`.
+///
+/// # Errors
+/// Refuses invalid enrollment, an identity record that is absent or serves
+/// another profile, chain or owner (`auth.enrolled_identity_unusable`), a
+/// different stored key, or a keyring load failure.
+pub async fn enrolled_keyring_signer(
+    profile_name: &str,
+    profile: &stellar_agent_core::profile::Profile,
+    expected_source_g: &str,
+    owner: Option<&[u8; 32]>,
+) -> Result<KeyringSignHandle, WalletError> {
+    enrolled_keyring_signer_sync(profile_name, profile, expected_source_g, owner)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2873,6 +2903,39 @@ mod tests {
         assert_eq!(
             result.err().expect("source mismatch").code(),
             "auth.signer_key_mismatch"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn enrolled_keyring_signer_sync_refuses_missing_identity_binding() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let profile = enrolled_profile(false, &gstrkey_for_seed([1; 32]));
+        store_sstrkey(&profile.mcp_signer_default, &sstrkey_for_seed([1; 32]));
+        let result =
+            enrolled_keyring_signer_sync("enrolled", &profile, &gstrkey_for_seed([1; 32]), None);
+        assert_eq!(
+            result.err().expect("missing identity").code(),
+            "auth.enrolled_identity_unusable"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn signer_from_keyring_sync_maps_entry_open_failure() {
+        let _store = RestoreStore::new();
+        let entry_ref = KeyringEntryRef::new("stellar-agent-signer-open-fail", "default");
+        let err = signer_from_keyring_sync(&entry_ref, &gstrkey_for_seed([1; 32]))
+            .err()
+            .expect("missing default store must fail open_entry");
+        assert_eq!(err.code(), "auth.keyring_platform_error");
+        assert!(
+            err.message().contains("construct"),
+            "expected construct failure from open_entry, got: {}",
+            err.message()
         );
     }
 

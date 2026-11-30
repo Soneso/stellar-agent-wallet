@@ -374,8 +374,20 @@ the signed approval origin. Never
 try to produce an approval yourself; report the refusal to the operator. A
 live rejection uses `policy.approval_rejected`. On
 testnet a live consumed approval or an approval held by a submission receipt
-uses `policy.approval_consumed`, and expired tombstones use
-`policy.approval_required`. On mainnet a repeated proof of a completed payment
+uses `policy.approval_consumed`. Protected consumption markers also use
+`policy.approval_consumed`, including after collection or restoration.
+The protected time floor refuses a restored payload whose expiry has lapsed with `policy.approval_required`.
+It also refuses an approval that was never spent when its expiry lies at or below the floor, for example after the clock moves back. Profiles that share an attestation key share the floor.
+Testnet x402, SEP-43 sign-only and rule approvals consult the spent record's markers.
+Testnet x402 and SEP-43 sign-only approvals check a nonce's own marker after proof-field decoding and the receipt check, before the pending file is read.
+A direct rule commit checks its marker after the policy gate and before it opens the pending file. It decodes the proof fields after the payload checks and has no receipt check.
+The toolset route of a rule commit reads the pending file before the commit runs. For these approvals, payload expiry, including the protected floor, precedes rejection.
+Testnet payment, account-creation and trustline commits, including SEP-43 sign-and-submit, read only the floor, after the rejection, consumption and subject checks. An unreadable or malformed record refuses them with `policy.approval_required`.
+Receipt-backed classic commits and SEP-43 sign-and-submit use receipts.
+Classic MCP commits decode arguments, check addresses, probe the endpoint and apply policy before checking consumption.
+On testnet, `Allow` ignores a stray proof when the call needs no approval.
+Expired tombstones without that evidence use `policy.approval_required`.
+On mainnet a repeated proof of a completed payment
 answers `policy.approval_required`; only a submission receipt or a proof of
 another operation answers `policy.approval_consumed`.
 On mainnet a commit verifies the presented attestation against the wallet's
@@ -829,7 +841,7 @@ submission, which can still fail `SpendingLimitExceeded`.
 | Tool | Purpose | Gating |
 | --- | --- | --- |
 | `stellar_rule_create` | Testnet-only. Resolve and simulate an `add_context_rule` installation you are proposing (signers, policies, context, name, expiry, `auth_rule_ids`), and park it as a pending approval. A delegated signer is a G-strkey account or a C-strkey contract address. Install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`. An `external` entry whose `pubkey_data_hex` decodes to empty key data refuses with `sa.auth_entry_construction_failed`. | No signing; no submission. Always mints an `approval_nonce`. Response includes top-level `profile` and `chain_id`. |
-| `stellar_rule_create_commit` | Testnet-only. Verify the operator's attestation over the resolved definition through a dedicated gate and recompute its digest from the stored snapshot. Operator attestation is always required, regardless of the policy verdict. The commit spends the approval before the install starts, so a retry with the same approval returns `policy.approval_consumed` for every install outcome. See [stellar_rule_create_commit arguments](#stellar_rule_create_commit-arguments) for the refusals. | Signs and submits. Two-phase verb; approval spine. ALWAYS requires operator attestation, regardless of any policy verdict. |
+| `stellar_rule_create_commit` | Testnet-only. Verify the operator's attestation over the resolved definition through a dedicated gate and recompute its digest from the stored snapshot. Operator attestation is always required, regardless of the policy verdict. Drains the audit outbox, loads the signer, builds the manager, and runs the local install checks before spending, without taking a rule lock (leaving the approval unspent on refusal). It then spends the approval before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so any post-spend outcome (including a `rule_lock` timeout, `baseline_read` deadline, signer failure, or RPC failure) leaves the approval spent. While the nonce marker is held, a direct retry returns `policy.approval_consumed`. See [stellar_rule_create_commit arguments](#stellar_rule_create_commit-arguments) for the refusals. | Signs and submits. Two-phase verb; approval spine. ALWAYS requires operator attestation, regardless of any policy verdict. |
 
 You never hold rule-write authority. `stellar_rule_create` resolves and
 simulates; commit installs only with the operator's attestation over the exact
@@ -880,18 +892,30 @@ Returns `{ rule_id, tx_hash }` on success. A dedicated attestation gate
 recomputes the digest from the stored snapshot before installing.
 A mismatch refuses with `simulation.divergence` regardless of the policy verdict.
 
-The commit spends the approval in the platform keyring before the install starts.
-Restoring the pending store or moving the clock back does not re-arm it.
+Before spending, the commit takes no rule lock and runs these checks: audit
+outbox drain, enrolled signer load, manager construction, and the local install
+checks (mainnet-endpoint refusal, definition checks, witness configuration,
+smart-account validation, and stored non-zero auth-rule baselines); any refusal
+there leaves the approval unspent. The commit then spends the approval in the
+active keyring backend before rule locks, deadline-bounded
+baseline reads, signing, and RPC calls start, and any refusal after the spend
+(such as a `rule_lock` timeout, `baseline_read` deadline, signer failure, or RPC
+failure) leaves the approval spent. Restoring the pending store or moving the
+clock back does not re-arm it.
 The commit refuses with `approval.spent_record_unavailable` and installs nothing
 when the spent record cannot be read or written, does not parse, or is busy.
-It refuses the same way when the record holds 16 live approvals or is past this
-approval's expiry. A marker-write error leaves the pending entry unconsumed but
+It refuses the same way when the record lacks room for both consumption markers.
+A lapsed payload refuses with `policy.approval_required`.
+A marker-write error leaves the pending entry unconsumed but
 can leave the marker stored. A stored marker keeps the approval spent, so a
 pending entry can already be spent. A commit that stores the record and then
 cannot update the pending store refuses with `approval.record_failed` and
-installs nothing. The approval stays spent. A retry with the same spent approval
-returns `policy.approval_consumed` whether the install confirmed, failed, or
-lost its confirmation. After a failed install, call `stellar_rules_list` for
+installs nothing. The approval stays spent. While its nonce marker is held, a
+direct commit retry with the same spent approval returns
+`policy.approval_consumed` whether the install confirmed, failed, or lost its
+confirmation. A pruned marker leaves `policy.approval_required`. The toolset
+route reads the pending file first and refuses a collected entry with
+`toolset.gated_missing_approval_nonce`. After a failed install, call `stellar_rules_list` for
 the account before proposing the rule again.
 
 Install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`. An `external` entry whose `pubkey_data_hex` decodes to empty key data refuses with `sa.auth_entry_construction_failed`.
@@ -1245,8 +1269,8 @@ immediately before the signing primitive, with no intervening I/O or await.
 
 An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
-On testnet a repeated proof with a live spent tombstone answers `policy.approval_consumed`.
-An expired or pruned tombstone can answer `policy.approval_required`.
+On testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
+Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
 On mainnet a repeated proof of a completed payment answers `policy.approval_required`; only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
@@ -1268,7 +1292,7 @@ The CLI labels spent x402 approvals with `payment digest`.
 On mainnet, this hashes the final envelope's base64 text.
 On testnet, this hashes the XDR vector of signed authorization entries.
 Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet retains its consumption after payload release authorization.
+Mainnet retains consumption in authorization state after releasing the consent payload.
 
 ## Machine Payments Protocol
 

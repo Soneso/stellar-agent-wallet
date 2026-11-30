@@ -201,8 +201,14 @@ It backs duplicate source-and-sequence refusal, duplicate-envelope refusal,
 approval-nonce checks, reconciliation identity, approval-consumption repair,
 and operator-clear state. The chain refuses a reused source sequence after
 receipt loss or rollback. At the MCP gate's approval-nonce check, the receipt
-hold refuses first. On testnet the approval-store consumption tombstone refuses
-next, with the same code. The receipt covers the
+hold refuses before the pending store opens, after proof-field decoding.
+Testnet x402 and SEP-43 sign-only approvals then check the nonce's own marker.
+A direct rule commit checks its marker outside this gate, after the policy gate and before it opens the pending store. It decodes its proof fields after the payload checks.
+For a present payload of these approvals, expiry and the protected floor precede rejection and consumption tombstones.
+Testnet payment, account-creation and trustline commits read only the floor, after those tombstones and the subject check, before the attestation key loads.
+An unreadable or malformed record refuses them with `policy.approval_required`.
+Classic MCP commits check arguments, addresses, the endpoint and policy before this approval gate.
+The receipt covers the
 window in which a tombstone write is still owed, and the approval's lifetime,
 the single-use commit nonce and the chain bound that window. On mainnet the
 CLI reads the approval record by operation and can commit the consent first.
@@ -353,7 +359,8 @@ Each binding's creation time, expiry, and subject are checked against its
 payload at use, so a broken link refuses only its own payment.
 
 Lookup precedes pruning and capacity checks. A binding past its retention end
-is absent, and the new entry's write drops it with its expired payload. A
+is absent, and the new entry's write drops it with any expired unconsumed payload.
+Consumed payloads require independent durable evidence for collection. A
 retained terminal binding refuses replacement even after its payload is
 collected. Proof consumers check recorded
 terminal state without writing; clock expiry still needs its ordinary interval
@@ -3228,8 +3235,8 @@ immediately before the signing primitive, with no intervening I/O or await.
 
 An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
-On testnet a repeated proof with a live spent tombstone answers `policy.approval_consumed`.
-An expired or pruned tombstone can answer `policy.approval_required`.
+On testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
+Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
 On mainnet a repeated proof of a completed payment answers `policy.approval_required`; only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
@@ -3251,4 +3258,4 @@ The CLI labels spent x402 approvals with `payment digest`.
 On mainnet, this hashes the final envelope's base64 text.
 On testnet, this hashes the XDR vector of signed authorization entries.
 Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet retains its consumption after payload release authorization.
+Mainnet retains consumption in authorization state after releasing the consent payload.

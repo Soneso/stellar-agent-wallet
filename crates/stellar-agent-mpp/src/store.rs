@@ -727,6 +727,27 @@ impl MppAuthorizationStore {
             .ok_or_else(MppError::authorization_not_found)
     }
 
+    /// Reads approval states by nonce from one verified snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a state error if the store cannot be read or verified.
+    pub fn states_by_approval_nonce(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, AuthorizationStatus>, MppError> {
+        let lock = self.acquire_lock()?;
+        let wire = self.read_verified(&lock)?;
+        Ok(wire
+            .records
+            .iter()
+            .filter_map(|record| {
+                record
+                    .approval_nonce()
+                    .map(|nonce| (nonce.to_owned(), record.status()))
+            })
+            .collect())
+    }
+
     /// Loads the unique authorization attached to a pending approval nonce.
     ///
     /// # Errors
@@ -3546,8 +3567,19 @@ pub(crate) mod tests {
                 .code(),
             "mpp.authorization_not_found"
         );
+        assert_eq!(
+            store.states_by_approval_nonce().expect("snapshot"),
+            std::collections::BTreeMap::from([(
+                nonce.clone(),
+                AuthorizationStatus::ApprovalPending
+            )])
+        );
         store.mark_ready(&pending_id, now + 2).expect("approved");
         authorize(&pending_id);
+        assert_eq!(
+            store.states_by_approval_nonce().expect("snapshot"),
+            std::collections::BTreeMap::from([(nonce.clone(), AuthorizationStatus::Authorized)])
+        );
 
         let receipt = |reference: char, challenge_id: Option<&str>| {
             let mut value = serde_json::json!({
