@@ -1394,7 +1394,170 @@ def case_inner_frames(m, tmp):
     assert found == [True], f'inner-frame-propagation: {found}'
 
 
+def multi_donors(m, tmp, third=False, deleted=False):
+    fixture = Fixture(m, tmp)
+    fixture.changes.append(('z', []))
+    fixture.tables['donor'] = [donor(owner='h', deletes='g' if deleted else 'z', absent=['gone_beta']),
+                              donor(key='r2', owner='k', deletes='z', spans=[f'{LIB}:14'],
+                                    symbols=['delta'], absent=['gone_delta'])]
+    if third:
+        fixture.tables['donor'].append(donor(key='r3', owner='z', deletes='z', spans=[f'{LIB}:12'],
+                                             symbols=['gamma'], absent=['gone_gamma']))
+    parent = fixture.change()
+    for row in fixture.tables['donor']:
+        row['summary'] = 'updated'
+    return fixture, parent
+
+
+@unit('multi-donor-accept')
+def case_multi_donor_accept(m, tmp):
+    fixture, parent = multi_donors(m, tmp)
+    fixture.change(landed=['h', 'k'])
+    errors = fixture.pair_errors(parent)
+    assert errors == [], f'multi-donor-accept: {errors}'
+
+
+@unit('multi-donor-outsider')
+def case_multi_donor_outsider(m, tmp):
+    fixture, parent = multi_donors(m, tmp, third=True)
+    child = fixture.change(landed=['h', 'k'])
+    errors = fixture.pair_errors(parent, child)
+    assert errors == [f'pair {parent} -> {child}:',
+                      'pair: donor row r3 changed without landing its owner or deletion'], \
+        f'multi-donor-outsider: {errors}'
+
+
+@unit('multi-donor-deleted')
+def case_multi_donor_deleted(m, tmp):
+    fixture, parent = multi_donors(m, tmp, deleted=True)
+    child = fixture.change(landed=['h', 'k'])
+    errors = fixture.pair_errors(parent, child)
+    assert errors == [f'pair {parent} -> {child}:', 'pair: donor row r1 changed after its deletion landed'], \
+        f'multi-donor-deleted: {errors}'
+
+
+@unit('multi-r5')
+def case_multi_r5(m, tmp):
+    fixture = Fixture(m, tmp)
+    source = ungate(SOURCE, 'gamma').replace(FEATURE + '\npub fn alpha', 'pub fn alpha', 1)
+    source = source.replace('pub fn delta', FEATURE + '\npub fn delta') + FEATURE + '\npub fn epsilon() {}\n'
+    retained = [{'crate': A, 'identity': f'{A}:src/lib::fn {name}', 'change': key, 'reason': 'r'}
+                for name, key in [('delta', 'k'), ('epsilon', 'h')]]
+    fixture.change({LIB: source}, landed=['k', 'h'], ungated=ungated('gamma'), retained=retained)
+    errors = fixture.pair_errors()
+    assert errors == [], f'multi-r5 accepted: {errors}'
+    for row in retained:
+        fixture.tables['retained'] = [r for r in retained if r != row]
+        child = fixture.change()
+        errors = fixture.pair_errors(child=child)
+        assert errors == [f'pair {fixture.init} -> {child}:',
+                          f'R5: {row["identity"]} is newly gated without a retained row of k, h'], \
+            f'multi-r5 missing: {errors}'
+    fixture.tables['retained'] = [{**r, 'change': 'g'} for r in retained]
+    child = fixture.change()
+    errors = fixture.pair_errors(child=child)
+    assert errors == [f'pair {fixture.init} -> {child}:'] + [
+        f'R5: {r["identity"]} is newly gated without a retained row of k, h' for r in retained], \
+        f'multi-r5 old key: {errors}'
+
+
+@unit('event-diverged')
+def case_event_diverged(m, tmp):
+    fixture = Fixture(m, tmp)
+    fixture.git('branch', 'topic')
+    base = fixture.change(landed=['h'])
+    fixture.git('checkout', '-q', 'topic')
+    fixture.landed = ['g']
+    head = fixture.change(landed=['k'])
+    fixture.git('checkout', '-q', 'next')
+    fixture.git('merge', '-q', '--no-ff', '--no-commit', '-s', 'ours', 'topic')
+    fixture.landed = ['g', 'h', 'k']
+    fixture.commit(data=True)
+    code, output = fixture.main('event', EVENT_NAME='pull_request', BASE_REF='next', BASE_SHA=base, HEAD_SHA=head)
+    assert (code, output.splitlines()) == (0, []), f'event-diverged: {output}'
+
+
+@unit('multi-donor-deletion-added')
+def case_multi_donor_deletion_added(m, tmp):
+    fixture, _ = multi_donors(m, tmp)
+    rows = fixture.tables['donor']
+    fixture.tables['donor'] = [{**rows[0], 'owner': 'z', 'deletes': 'h'}]
+    parent = fixture.change()
+    fixture.tables['donor'] = [{**row, 'owner': 'z', 'deletes': key} for row, key in zip(rows, ['h', 'k'])]
+    fixture.tables['donor'][0]['summary'] = 'changed again'
+    fixture.change(landed=['h', 'k'])
+    errors = fixture.pair_errors(parent)
+    assert errors == [], f'multi-donor-deletion-added: {errors}'
+
+
+@unit('r5-initial-inventory')
+def case_r5_initial_inventory(m, tmp):
+    fixture = Fixture(m, tmp)
+    retained = [{'crate': A, 'identity': f'{A}:src/lib::fn delta', 'change': 'h', 'reason': 'r'}]
+    fixture.change({LIB: ungate(SOURCE, 'gamma').replace('pub fn delta', FEATURE + '\npub fn delta')},
+                   landed=['h'], ungated=ungated('gamma'), retained=retained)
+    errors = fixture.pair_errors(fixture.baseline)
+    assert errors == [], f'r5-initial-inventory: {errors}'
+
+
+def event_range(m, tmp, landed):
+    fixture = Fixture(m, tmp)
+    fixture.tables['donor'] = [donor()]
+    parent = fixture.change()
+    fixture.git('branch', 'topic')
+    base = fixture.change(landed=['h'])
+    fixture.git('checkout', '-q', 'topic')
+    fixture.landed = ['g']
+    fixture.tables['donor'] = [donor(summary='updated')]
+    bad = fixture.change()
+    fixture.tables['donor'] = [donor()]
+    head = fixture.change(landed=landed)
+    fixture.git('checkout', '-q', 'next')
+    fixture.git('merge', '-q', '--no-ff', '-s', 'ours', '-m', 'merge', 'topic')
+    return fixture, parent, bad, base, head
+
+
+@unit('event-range-comparison')
+def case_event_range_comparison(m, tmp):
+    fixture, parent, bad, base, head = event_range(m, tmp, ['h'])
+    code, output = fixture.main('event', EVENT_NAME='pull_request', BASE_REF='next', BASE_SHA=base, HEAD_SHA=head)
+    assert (code, output.splitlines()) == (1, [f'pair {parent} -> {bad}:',
+        'pair: donor row r1 changed without landing its owner or deletion']), f'event-range-comparison: {output}'
+
+
+@unit('event-range-unchanged')
+def case_event_range_unchanged(m, tmp):
+    fixture, _, _, base, head = event_range(m, tmp, [])
+    code, output = fixture.main('event', EVENT_NAME='pull_request', BASE_REF='next', BASE_SHA=base, HEAD_SHA=head)
+    assert (code, output.splitlines()) == (0, []), f'event-range-unchanged: {output}'
+
+
 MUTATIONS = {
+    'multi-owner': ('multi-donor-accept', "changes = set(added)", 'changes = set(added[:1])', 'multi-donor-accept:'),
+    'multi-outsider': ('multi-donor-outsider', "elif row['owner'] not in changes and row['deletes'] not in changes:",
+                       'elif False:', 'multi-donor-outsider:'),
+    'multi-deleted': ('multi-donor-deleted', "if row['deletes'] in old_donors['landed']:", 'if False:',
+                      'multi-donor-deleted:'),
+    'multi-retained': ('multi-r5', "for r in retained if r['change'] in changes}",
+                       "for r in retained if r['change'] == added[0]}", 'multi-r5 accepted:'),
+    'multi-diagnostic': ('multi-r5', '", ".join(added) or None', '", ".join(sorted(added)) or None', 'multi-r5 missing:'),
+    'multi-old-key': ('multi-r5', "if key not in (old_donors or {}).get('landed', [])]", ']', 'multi-r5 missing:'),
+    'multi-r5-old-key': ('multi-r5', 'changes = set(added)', "changes = set(donors['landed'])", 'multi-r5 old key:'),
+    'multi-deletion-added': ('multi-donor-deletion-added', " and row['deletes'] not in changes:", ':',
+                             'multi-donor-deletion-added:'),
+    'initial-added': ('r5-initial-inventory', "(old_donors or {}).get('landed', [])",
+                      "(old_donors or {'landed': donors['landed']}).get('landed', [])", 'r5-initial-inventory:'),
+    'event-merge-base': ('event-range-comparison', "base = git('merge-base', env['BASE_SHA'], env['HEAD_SHA']).strip()",
+                         "base = env['BASE_SHA']", 'event-range-comparison:'),
+    'event-walk-required': ('event-range-comparison', "pairs += first_parent(base, env['HEAD_SHA'])",
+                            'pairs += []', 'event-range-comparison:'),
+    'event-diverged': ('event-diverged', "base = git('merge-base', env['BASE_SHA'], env['HEAD_SHA']).strip()",
+                       "base = env['BASE_SHA']", 'event-diverged:'),
+    'event-compare-base': ('event-range-comparison', "if landed(base) != landed(env['HEAD_SHA']):",
+                           "if landed(env['BASE_SHA']) != landed(env['HEAD_SHA']):", 'event-range-comparison:'),
+    'event-compare-unchanged': ('event-range-unchanged', "if landed(base) != landed(env['HEAD_SHA']):",
+                                'if True:', 'event-range-unchanged:'),
+    'r5-none-message': ('r5-new-identity', '", ".join(added) or None', '", ".join(added)', 'r5-new-identity:'),
     'polarity-off': ('polarity-negative', 'if never(node, {ATOM: False}):', 'if never(node, {ATOM: True}):',
                      'polarity-negative:'),
     'polarity-on': ('polarity-positive', "        return 'positive'", "        return 'mixed'", 'polarity-positive:'),
@@ -1436,9 +1599,9 @@ MUTATIONS = {
     'r4-forms': ('regate-forms', "if site['cls'] != 'doctest' and any(", "if site['cls'] == 'positive' and any(",
                  'regate-forms 0:'),
     'r5-justified': ('r5-new-identity', 'if key not in justified:', 'if False:', 'r5-new-identity:'),
-    'r5-retained': ('r5-retained-accept', "justified = {(r['crate'], r['identity']) for r in retained if r['change'] == change}",
+    'r5-retained': ('r5-retained-accept', "justified = {(r['crate'], r['identity']) for r in retained if r['change'] in changes}",
                     'justified = set()', 'r5-retained-accept:'),
-    'r5-change': ('r5-retained-other-change', "for r in retained if r['change'] == change}", 'for r in retained}',
+    'r5-change': ('r5-retained-other-change', "for r in retained if r['change'] in changes}", 'for r in retained}',
                   'r5-retained-other-change:'),
     'r6-undeclared': ('doctest-fall-undeclared',
                       "            errors.append(f'R6: {crate} doctest count fell from {was} to {now} in {commit}; '\n"
@@ -1534,7 +1697,7 @@ MUTATIONS = {
                         'donor-adapter:'),
     'donor-adapter-missing': ('donor-adapter', 'for name in sorted(adapters - found):', 'for name in []:',
                               'donor-adapter missing:'),
-    'donor-changed': ('donor-pair', "elif change not in (row['owner'], row['deletes']):", 'elif False:',
+    'donor-changed': ('donor-pair', "elif row['owner'] not in changes and row['deletes'] not in changes:", 'elif False:',
                       'donor-pair changed:'),
     'donor-deleted': ('donor-pair', "if row['deletes'] in old_donors['landed']:", 'if False:', 'donor-pair deleted:'),
     'scanner-unlisted': ('scanner-rows', 'for suite in sorted(found.keys() - rows.keys()):', 'for suite in []:',
@@ -1710,7 +1873,7 @@ MUTATIONS = {
     'base-dirty': ('base-dirty', "pairs.append((Tree('HEAD'), Tree()))", 'pass', 'base-dirty:'),
     'event-push': ('event-push', "pairs = first_parent(env['BEFORE_SHA'], env['AFTER_SHA'])", 'pairs = []',
                    'event-push:'),
-    'event-stack': ('event-stack', "if landed(env['BASE_SHA']) != landed(env['HEAD_SHA']):", 'if False:',
+    'event-stack': ('event-stack', "if landed(base) != landed(env['HEAD_SHA']):", 'if False:',
                     'event-stack:'),
 }
 DEFINES_LINE = "DEFINES = ('fn', 'const', 'static', 'static mut', 'struct', 'enum', 'union', 'type', 'trait', 'mod', 'macro_rules !')"

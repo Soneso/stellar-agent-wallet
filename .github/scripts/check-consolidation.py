@@ -11,8 +11,10 @@ member, the gate owners and the retained, ungated and moved identities.
 tree checks the working tree; base checks each first-parent pair from
 merge-base(REV, HEAD) to HEAD, then HEAD against a dirty working tree; event
 selects the pairs from the CI event: a pull request into next checks its
-merge result against its base and, when its range changes landed, every
-first-parent pair of the range; an unforced push into next checks every
+merge result against its base and, when the landed keys at
+merge-base(BASE_SHA, HEAD_SHA) differ from those at HEAD_SHA, every
+first-parent pair from that merge base to HEAD_SHA;
+an unforced push into next checks every
 first-parent pair it adds; any other event checks the working tree. Other
 commits are read through git ls-tree, git show and git cat-file only.
 
@@ -104,14 +106,14 @@ count except doctest, and each unassigned count, only falls; an identity
 whose gates fall to zero needs an ungated row or a moved row from it; a
 moved row stays in its crate and moves a gated identity; no gate site but a
 doctest lands on an ungated identity or inside one; a newly gated identity
-needs a retained row that the commit adds, at any position, of the change
-the commit lands, or a moved row to it; R6: a member's doctest count may
-fall only when the changes the commit lands declare doctests_removed for it
+needs a retained row that the pair adds, at any position, of any change
+the pair lands, or a moved row to it; R6: a member's doctest count may
+fall only when the changes the pair lands declare doctests_removed for it
 with exactly the number removed, and a declaration for a member whose count
 did not fall fails too; a rise is allowed. B6: a donor row is never
-removed, changes or is added only in a commit that lands its owner or
-deletes, and never after its deletes landed; the commit that adds the first
-donor rows adds them freely. No scanner allowlist count rises, and a suite
+removed, changes or is added only when its owner or deletes is among the
+keys the pair lands, and never after its deletes landed; the pair that
+adds the first donor rows adds them freely. No scanner allowlist count rises, and a suite
 that the parent lacks counts from an empty allowlist.
 """
 import bisect
@@ -756,11 +758,6 @@ def baseline_spans(base, texts, where, errors):
     return found
 
 
-def landed_key(parent, child):
-    added = [key for key in child['landed'] if key not in (parent or {}).get('landed', [])]
-    return added[0] if len(added) == 1 else None
-
-
 def check_tree(tree, errors, baselines={}):
     donors = load(tree, DONORS, 'donors', errors)
     gates = load(tree, GATES, 'gates', errors)
@@ -1006,10 +1003,10 @@ def check_scanners(tree, donors, errors):
             errors.append(f'{DONORS}: scanner {suite}: allowlists differ from the measured {found[suite]["allowlists"]}')
 
 
-def check_donor_pair(parent, child, old_donors, donors, change, errors):
+def check_donor_pair(parent, child, old_donors, donors, changes, errors):
     """B6: donor rows close and are never deleted, and change only with their owner or deletion; no allowlist grows."""
     old, rows = ({row['key']: row for row in data.get('donor', [])} for data in (old_donors, donors))
-    # The commit that adds the first donor rows initializes them; after it, an added row is a change too.
+    # The pair that adds the first donor rows initializes them; after it, an added row is a change too.
     for key in sorted(old.keys() | (rows.keys() if old else set())):
         row, verb = old.get(key, rows.get(key)), 'changed' if key in old else 'added'
         if key not in rows:
@@ -1017,7 +1014,7 @@ def check_donor_pair(parent, child, old_donors, donors, change, errors):
         elif rows[key] != old.get(key):
             if row['deletes'] in old_donors['landed']:
                 errors.append(f'pair: donor row {key} {verb} after its deletion landed')
-            elif change not in (row['owner'], row['deletes']):
+            elif row['owner'] not in changes and row['deletes'] not in changes:
                 errors.append(f'pair: donor row {key} {verb} without landing its owner or deletion')
     old_scan = measured_scanners(parent)[0]
     for suite, row in measured_scanners(child)[0].items():
@@ -1046,7 +1043,8 @@ def check_pair(parent, child, errors):
     if quiet or (parent.read(DONORS) is None) != (parent.read(GATES) is None):
         errors.append(f'{parent.rev}: the parent inventory does not load')
         return
-    change = landed_key(old_donors, donors)
+    added = [key for key in donors['landed'] if key not in (old_donors or {}).get('landed', [])]
+    changes = set(added)
     if old_donors:
         if (old_donors['schema'], old_donors['baseline']) != (donors['schema'], donors['baseline']) \
                 or old_gates['schema'] != gates['schema']:
@@ -1056,7 +1054,7 @@ def check_pair(parent, child, errors):
                 errors.append(f'pair: landed lost {key}')
         for key in sorted({r['key'] for r in old_donors['change']} - {r['key'] for r in donors['change']}):
             errors.append(f'pair: change row {key} removed')
-        check_donor_pair(parent, child, old_donors, donors, change, errors)
+        check_donor_pair(parent, child, old_donors, donors, changes, errors)
     old_gates = old_gates or {}
     for table in ('ungated', 'moved'):
         old, new = old_gates.get(table, []), gates.get(table, [])
@@ -1090,14 +1088,13 @@ def check_pair(parent, child, errors):
                                             for c, i in ungated):
             errors.append(f'R4: {site["path"]}:{site["line"]}: gate on ungated identity {site["identity"]}')
     retained = [r for r in gates.get('retained', []) if r not in old_gates.get('retained', [])]
-    justified = {(r['crate'], r['identity']) for r in retained if r['change'] == change}
+    justified = {(r['crate'], r['identity']) for r in retained if r['change'] in changes}
     justified |= {(r['crate'], r['to']) for r in new_moves}
     for key in sorted(now.keys() - was.keys()):
         if key not in justified:
-            errors.append(f'R5: {key[1]} is newly gated without a retained row of {change}')
+            errors.append(f'R5: {key[1]} is newly gated without a retained row of {", ".join(added) or None}')
     # R6: a member's doctest count falls only by the number that the changes
-    # this commit lands declare in doctests_removed.
-    added = [key for key in donors['landed'] if key not in (old_donors or {}).get('landed', [])]
+    # the pair lands declare in doctests_removed.
     declared = {}
     for row in donors['change']:
         for member, count in row.get('doctests_removed', {}).items() if row['key'] in added else ():
@@ -1153,8 +1150,9 @@ def main(argv):
             pairs = []
             if env.get('EVENT_NAME') == 'pull_request' and env.get('BASE_REF') == 'next':
                 pairs = [('HEAD^1', 'HEAD')]
-                if landed(env['BASE_SHA']) != landed(env['HEAD_SHA']):
-                    pairs += first_parent(env['BASE_SHA'], env['HEAD_SHA'])
+                base = git('merge-base', env['BASE_SHA'], env['HEAD_SHA']).strip()
+                if landed(base) != landed(env['HEAD_SHA']):
+                    pairs += first_parent(base, env['HEAD_SHA'])
             elif (env.get('EVENT_NAME') == 'push' and env.get('REF') == 'refs/heads/next'
                   and env.get('FORCED') == 'false' and env.get('BEFORE_SHA', ZERO) != ZERO):
                 pairs = first_parent(env['BEFORE_SHA'], env['AFTER_SHA'])

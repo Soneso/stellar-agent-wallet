@@ -1841,11 +1841,11 @@ falls to zero in every class and keeps an all-zero row. A named identity that
 loses its last gate needs an `ungated` row or a `moved` row from it. A
 non-doctest gate on an ungated identity, or inside one, fails. A newly gated
 identity needs a
-`retained` row, added in that commit, of the change that the commit lands,
+`retained` row, added in that pair, of any change that the pair lands,
 unless a `moved` row names it as its target. A member's `doctest` count
-may fall only in a commit that lands a change whose row declares
-`doctests_removed = { "<member>" = N }` with N equal to the number removed.
-A fall without that declaration, a different N, and a declaration for a
+may fall only when the changes the pair lands declare
+`doctests_removed = { "<member>" = N }` with their total N equal to the number removed.
+A fall without declarations, a different total, and declarations for a
 member whose count did not fall each fail, naming the member, both counts,
 and the commit. N must be a positive integer for a member that
 `feature-gates.toml` lists.
@@ -1872,8 +1872,11 @@ counts as its plain spelling.
 The
 `feature-discipline` CI job runs `check-consolidation.py event` on a
 full-history checkout. A pull request into `next` checks its merge result
-against its base, and every commit when it lands change keys. An unforced
-push into `next` checks every commit it adds. Every other event checks the
+against its base. It compares the landed keys at the merge base of
+`BASE_SHA` and `HEAD_SHA` with those at `HEAD_SHA`.
+When they differ, it checks every first-parent pair from that merge base to
+`HEAD_SHA`. An unforced
+push into `next` checks every first-parent pair it adds. Every other event checks the
 checked-out tree alone.
 
 #### Donor manifest
@@ -1909,10 +1912,10 @@ that keys a scanner allowlist. A function whose signature holds a macro
 invocation, such as `-> ty!{()}`, is refused as a "macro in a function
 signature", naming the file and the function.
 
-In a pair, a donor row is never removed. A row changes, or is added, only in
-a commit that lands its owner or deleting change, and never after its
-deleting change landed. The commit that adds the first donor rows adds them
-freely.
+In a pair, a donor row is never removed. A pair may land several change keys.
+A row changes, or is added, only when its owner or deleting change is among
+those keys, and never after its deleting change landed.
+The pair that adds the first donor rows adds them freely.
 
 Each `[[scanner]]` row names a member `src/` or `tests/` file that reads Rust
 source, and no two rows name the same suite. A row lists the files the suite
