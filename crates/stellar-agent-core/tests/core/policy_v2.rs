@@ -132,6 +132,478 @@ fn without_mainnet() -> String {
     doc.to_string()
 }
 
+/// Retarget only chain matchers and the signed table, preserving asset identities.
+fn protected_body(mainnet: bool, alias: bool) -> String {
+    let raw = if mainnet {
+        FULL.to_owned()
+    } else {
+        with_chain(FULL, "mainnet", value("stellar:testnet"))
+            .replace("chain = \"stellar:mainnet\"", "chain = \"stellar:testnet\"")
+    };
+    if alias { alias_of(&raw) } else { raw }
+}
+
+#[test]
+#[serial]
+fn protected_minimum_applies_on_every_verification_entry() {
+    protected_verification_entries(false);
+}
+
+#[test]
+#[serial]
+fn protected_test_owner_refuses_without_pin_effects() {
+    protected_verification_entries(true);
+    protected_verification_entries(false);
+}
+
+fn protected_verification_entries(test_owner: bool) {
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    for mainnet in [false, true] {
+        let (dir, _, key) = fixture();
+        let standard = profile(mainnet);
+        for raw in [V1.to_owned(), without_mainnet()] {
+            assert!(!mainnet_minimum::required(&raw.parse().unwrap(), &standard));
+            std::fs::write(dir.path().join("policy.toml"), signed(&raw, &key)).unwrap();
+            let accepted = load_file(
+                dir.path(),
+                &standard,
+                &key,
+                if test_owner {
+                    OwnerKeySource::TestFile
+                } else {
+                    OwnerKeySource::Keyring
+                },
+                PinMode::CompareOnly,
+            )
+            .unwrap();
+            assert!(accepted.mainnet().is_none());
+        }
+    }
+    for mainnet in [true, false] {
+        for alias in [false, true] {
+            for existing_pin in [false, true] {
+                for invalid in [false, true] {
+                    let (dir, _, key) = fixture();
+                    let profile = if mainnet {
+                        profile(true)
+                    } else {
+                        protected_testnet_profile()
+                    };
+                    let raw = protected_body(mainnet, alias);
+                    let raw = if invalid {
+                        raw.replace("ttl_secs = 3600", "ttl_secs = 86401")
+                    } else {
+                        raw
+                    };
+                    let mut document: DocumentMut = raw.parse().unwrap();
+                    if !test_owner {
+                        assert!(mainnet_minimum::required(&document, &profile));
+                    }
+                    let previous = SigningKey::from_bytes(&[12; 32]);
+                    document["owner_rotation"] = toml_edit::Item::Table(
+                        stellar_agent_core::policy::v1::signature::build_owner_rotation(
+                            &raw,
+                            &previous,
+                            &key.verifying_key().to_bytes(),
+                        )
+                        .unwrap(),
+                    );
+                    let previous_pin =
+                        Pin::new(6, [6; 32], previous.verifying_key().to_bytes()).unwrap();
+                    let text = signed(&document.to_string(), &key);
+                    let body = text.parse().unwrap();
+                    let path = dir.path().join("policy.toml");
+                    let window_path = dir.path().join("state.window");
+                    std::fs::write(&path, text).unwrap();
+                    let owner = key.verifying_key().to_bytes();
+                    if existing_pin {
+                        put_pin(
+                            dir.path(),
+                            &profile,
+                            6,
+                            [6; 32],
+                            previous.verifying_key().to_bytes(),
+                        );
+                    }
+                    let load = PolicyLoad {
+                        path: &path,
+                        profile: &profile,
+                        profile_name: "operator",
+                        owner_pubkey: &owner,
+                        owner_source: if test_owner {
+                            OwnerKeySource::TestFile
+                        } else {
+                            OwnerKeySource::Keyring
+                        },
+                        window_path: &window_path,
+                    };
+                    // Provisioning must meet the original pin before Advance can replace it.
+                    for entry in [0, 1, 2, 3, 5, 4, 6] {
+                        let before = pinned(dir.path(), &profile);
+                        if entry == 5 && existing_pin {
+                            assert_eq!(before, PinState::Present(previous_pin.clone()));
+                        }
+                        let result = match entry {
+                            0 => verified::check_signed_policy(&load),
+                            1 => load_verified_policy(
+                                &load,
+                                PolicyStateStore::new(),
+                                PinMode::CompareOnly,
+                            )
+                            .map(|_| ()),
+                            2 => verified::load_verified_policy_against(
+                                &load,
+                                PolicyStateStore::new(),
+                                &before,
+                            )
+                            .map(|_| ()),
+                            3 => inspect_verified_policy(&load, PolicyStateStore::new())
+                                .verified
+                                .map(|_| ()),
+                            4 => load_verified_policy(
+                                &load,
+                                PolicyStateStore::new(),
+                                PinMode::Advance,
+                            )
+                            .map(|_| ()),
+                            5 => verified::pin_provisioning_policy(&load, &body),
+                            6 => verified::check_owner_enrollment(&load, &previous_pin),
+                            _ => unreachable!(),
+                        };
+                        if test_owner {
+                            assert!(
+                                matches!(result, Err(PolicyError::TestOwnerKeyRefused)),
+                                "entry {entry}: {result:?}"
+                            );
+                        } else if invalid {
+                            assert!(
+                                matches!(
+                                    result,
+                                    Err(PolicyError::MainnetMinimumUnmet {
+                                        requirement: "rule_ttl",
+                                        rule: Some(0)
+                                    })
+                                ),
+                                "entry {entry}: {result:?}"
+                            );
+                        } else {
+                            result.unwrap();
+                        }
+                        if test_owner || invalid || (entry == 5 && existing_pin) {
+                            assert_eq!(pinned(dir.path(), &profile), before, "entry {entry}");
+                        }
+                    }
+                    if !test_owner && !invalid && existing_pin {
+                        put_pin(
+                            dir.path(),
+                            &profile,
+                            8,
+                            [8; 32],
+                            previous.verifying_key().to_bytes(),
+                        );
+                        let before = pinned(dir.path(), &profile);
+                        let PinState::Present(ref pin) = before else {
+                            unreachable!()
+                        };
+                        for entry in 0..5 {
+                            let result = match entry {
+                                0 => load_verified_policy(
+                                    &load,
+                                    PolicyStateStore::new(),
+                                    PinMode::CompareOnly,
+                                )
+                                .map(|_| ()),
+                                1 => verified::load_verified_policy_against(
+                                    &load,
+                                    PolicyStateStore::new(),
+                                    &before,
+                                )
+                                .map(|_| ()),
+                                2 => inspect_verified_policy(&load, PolicyStateStore::new())
+                                    .verified
+                                    .map(|_| ()),
+                                3 => load_verified_policy(
+                                    &load,
+                                    PolicyStateStore::new(),
+                                    PinMode::Advance,
+                                )
+                                .map(|_| ()),
+                                4 => verified::check_owner_enrollment(&load, pin),
+                                _ => unreachable!(),
+                            };
+                            assert!(
+                                matches!(result, Err(PolicyError::SequenceRollback)),
+                                "rollback entry {entry}: {result:?}"
+                            );
+                            assert_eq!(pinned(dir.path(), &profile), before);
+                        }
+                    }
+                    let pin = Pin::new(7, [1; 32], owner).unwrap();
+                    let absent_path = dir.path().join("absent.toml");
+                    let same_owner = PolicyLoad {
+                        path: &absent_path,
+                        ..load
+                    };
+                    verified::check_owner_enrollment(&same_owner, &pin).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn minimum_rule_chain_uses_actual_profile_chain() {
+    use mainnet_minimum::{
+        MAINNET_CLAIM_TOOLS, MAINNET_READ_ONLY_TOOLS, MAINNET_TRUSTLINE_TOOLS,
+        MAINNET_VALUE_OUT_TOOLS,
+    };
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    for mainnet in [false, true] {
+        let (dir, _, key) = fixture();
+        let profile = if mainnet {
+            profile(true)
+        } else {
+            protected_testnet_profile()
+        };
+        let actual = profile.protection_requirements().chain().caip2_str();
+        for asset in [
+            "native",
+            "USD:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        ] {
+            let canonical = if asset == "native" {
+                stellar_agent_core::asset_id::CanonicalAsset::Native
+            } else {
+                stellar_agent_core::asset_id::CanonicalAsset::parse_threshold_key(asset).unwrap()
+            };
+            let actual_contract = canonical
+                .sac_contract_id(&profile.network_passphrase)
+                .unwrap();
+            let other_profile = self::profile(!mainnet);
+            let other_contract = canonical
+                .sac_contract_id(&other_profile.network_passphrase)
+                .unwrap();
+            assert_ne!(actual_contract, other_contract);
+            for (contract, valid) in [(actual_contract, true), (other_contract, false)] {
+                let mut doc = protected_body(mainnet, false)
+                    .parse::<DocumentMut>()
+                    .unwrap();
+                criterion(&mut doc, 0).insert(
+                    "assets",
+                    toml_edit::Value::Array(toml_edit::Array::from_iter([contract.as_str()])),
+                );
+                for index in [2, 3] {
+                    criterion(&mut doc, index).insert("asset", toml_edit::Value::from(asset));
+                }
+                let result = load(
+                    dir.path(),
+                    &doc.to_string(),
+                    &profile,
+                    &key,
+                    PinMode::CompareOnly,
+                );
+                if valid {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(PolicyError::MainnetMinimumUnmet {
+                                requirement: "per_tx_cap",
+                                rule: Some(0)
+                            })
+                        ),
+                        "{result:?}"
+                    );
+                }
+            }
+        }
+        let other = if mainnet {
+            "stellar:testnet"
+        } else {
+            "stellar:mainnet"
+        };
+        for tool in MAINNET_VALUE_OUT_TOOLS
+            .iter()
+            .chain(MAINNET_TRUSTLINE_TOOLS)
+            .chain(MAINNET_CLAIM_TOOLS)
+            .chain(MAINNET_READ_ONLY_TOOLS)
+            .chain([&"stellar_toolset_invoke"])
+        {
+            for decision in ["allow", "deny", "require_approval"] {
+                let raw = protected_body(mainnet, false)
+                    .replace("stellar_pay", tool)
+                    .replace(
+                        "decision = \"require_approval\"",
+                        &format!("decision = \"{decision}\""),
+                    );
+                for chain in [
+                    Some(value(actual)),
+                    Some(value(other)),
+                    Some(value("*")),
+                    None,
+                    Some(value(1)),
+                ] {
+                    let mut doc = raw.parse::<DocumentMut>().unwrap();
+                    let rule = doc["rules"]
+                        .as_array_of_tables_mut()
+                        .unwrap()
+                        .get_mut(0)
+                        .unwrap();
+                    if decision != "require_approval" {
+                        rule.remove("reason");
+                        rule.remove("ttl_secs");
+                    }
+                    if MAINNET_CLAIM_TOOLS.contains(tool) {
+                        rule["criteria"] = value(toml_edit::Array::from_iter([
+                            "{ kind = \"rate_limit\", max_calls = 10, window = \"1d\" }"
+                                .parse::<toml_edit::Value>()
+                                .unwrap(),
+                        ]));
+                    }
+                    let matcher = rule["match"].as_inline_table_mut().unwrap();
+                    matcher.remove("chain");
+                    if let Some(chain) = chain {
+                        matcher.insert("chain", chain.into_value().unwrap());
+                    }
+                    let correct =
+                        matcher.get("chain").and_then(toml_edit::Value::as_str) == Some(actual);
+                    let outcomes = mainnet_minimum::evaluate(&doc, &profile, "operator");
+                    let outcome = outcomes
+                        .iter()
+                        .find(|outcome| outcome.requirement == "chain")
+                        .unwrap();
+                    assert_eq!(
+                        matches!(outcome.status, RequirementStatus::Passed),
+                        correct,
+                        "{tool}/{decision}: {outcome:?}"
+                    );
+                    let failures = mainnet_minimum::failures(&doc, &profile, "operator");
+                    if !correct {
+                        assert!(
+                            matches!(
+                                failures.first(),
+                                Some(PolicyError::MainnetMinimumUnmet {
+                                    requirement: "chain",
+                                    rule: Some(0)
+                                })
+                            ),
+                            "{failures:?}"
+                        );
+                        assert!(matches!(
+                            mainnet_minimum::validate(&doc, &profile, "operator"),
+                            Err(PolicyError::MainnetMinimumUnmet {
+                                requirement: "chain",
+                                rule: Some(0)
+                            })
+                        ));
+                        let error = load(
+                            dir.path(),
+                            &doc.to_string(),
+                            &profile,
+                            &key,
+                            PinMode::CompareOnly,
+                        )
+                        .unwrap_err();
+                        if doc["rules"].as_array_of_tables().unwrap().get(0).unwrap()["match"]
+                            .get("chain")
+                            .and_then(toml_edit::Item::as_str)
+                            .is_some()
+                        {
+                            assert!(
+                                matches!(
+                                    error,
+                                    PolicyError::MainnetMinimumUnmet {
+                                        requirement: "chain",
+                                        rule: Some(0)
+                                    }
+                                ),
+                                "{error:?}"
+                            );
+                        } else {
+                            assert_eq!(
+                                error.wire_code(),
+                                "policy.policy_file_parse_failed",
+                                "{error:?}"
+                            );
+                        }
+                    } else {
+                        mainnet_minimum::validate(&doc, &profile, "operator").unwrap();
+                        load(
+                            dir.path(),
+                            &doc.to_string(),
+                            &profile,
+                            &key,
+                            PinMode::CompareOnly,
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+        let outer = protected_body(mainnet, false).replace("stellar_pay", "stellar_toolset_invoke");
+        for (field, expected) in [
+            ("classic_max_fee_per_op_stroops", "fee_cap"),
+            ("cross_check_thresholds", "thresholds"),
+        ] {
+            let mut doc = outer.parse::<DocumentMut>().unwrap();
+            if field == "cross_check_thresholds" {
+                doc["mainnet"][field]["native"] = value("0");
+            } else {
+                doc["mainnet"].as_table_like_mut().unwrap().remove(field);
+            }
+            let result = load(
+                dir.path(),
+                &doc.to_string(),
+                &profile,
+                &key,
+                PinMode::CompareOnly,
+            );
+            assert!(
+                matches!(result, Err(PolicyError::MainnetMinimumUnmet { requirement, rule: None }) if requirement == expected),
+                "{expected}: {result:?}"
+            );
+        }
+        for (expected, index) in [
+            ("asset_allowlist", 0),
+            ("destination", 1),
+            ("per_tx_cap", 2),
+            ("per_period_cap", 3),
+            ("rate_limit", 4),
+        ] {
+            let mut doc = outer.parse::<DocumentMut>().unwrap();
+            rule(&mut doc)["criteria"]
+                .as_array_mut()
+                .unwrap()
+                .remove(index);
+            let result = load(
+                dir.path(),
+                &doc.to_string(),
+                &profile,
+                &key,
+                PinMode::CompareOnly,
+            );
+            assert!(
+                matches!(result, Err(PolicyError::MainnetMinimumUnmet { requirement, rule: Some(0) }) if requirement == expected),
+                "{expected}: {result:?}"
+            );
+        }
+    }
+    assert_eq!(
+        mainnet_minimum::MAINNET_VALUE_OUT_TOOLS,
+        [
+            "stellar_pay",
+            "stellar_pay_commit",
+            "stellar_create_account",
+            "stellar_create_account_commit",
+            "stellar_x402_create_payment",
+            "stellar_x402_authenticated_payment",
+        ]
+    );
+}
+
 #[test]
 fn engine_selection_signature_binds_kind() {
     use stellar_agent_core::policy::v1::loader::load_signed_policy_text;
@@ -505,6 +977,7 @@ fn a_protected_testnet_policy_needs_its_signed_chain() {
         ("mainnet", FULL.to_owned()),
         ("protections", alias_of(FULL)),
     ] {
+        let base = base.replace("chain = \"stellar:mainnet\"", "chain = \"stellar:testnet\"");
         let missing = load(dir.path(), &base, &protected, &key, PinMode::CompareOnly).unwrap_err();
         assert!(
             matches!(
@@ -667,7 +1140,7 @@ fn a_bound_body_passes_the_signed_check() {
     let protected = protected_testnet_profile();
     let owner = key.verifying_key().to_bytes();
 
-    let testnet_body = with_chain(FULL, "mainnet", value("stellar:testnet"));
+    let testnet_body = protected_body(false, false);
     std::fs::write(dir.path().join("policy.toml"), signed(&testnet_body, &key)).unwrap();
     verified::check_signed_policy(&PolicyLoad {
         path: &dir.path().join("policy.toml"),
@@ -807,6 +1280,49 @@ fn public_docs_cover_both_owner_ceremonies() {
         ] {
             assert!(document.contains(rule), "selection ceremony: {rule}");
         }
+    }
+}
+
+#[test]
+fn protections_chain_mismatch_reference_covers_missing_chain() {
+    const RULE: &str = "Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain.";
+    for (document, count) in [
+        (
+            include_str!("../../../../docs/cli-reference/profile-and-governance.md"),
+            1,
+        ),
+        (include_str!("../../../../docs/profiles.md"), 2),
+        (
+            include_str!("../../../../skills/stellar-agent-wallet/references/cli-reference.md"),
+            1,
+        ),
+        (
+            include_str!("../../../../skills/stellar-agent-wallet/references/profiles-and-keys.md"),
+            1,
+        ),
+        (
+            include_str!("../../../../skills/stellar-agent-wallet/references/troubleshooting.md"),
+            1,
+        ),
+    ] {
+        let normalized = document.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            normalized.matches(RULE).count(),
+            count,
+            "every active chain summary includes the missing-chain case"
+        );
+    }
+}
+
+#[test]
+fn protections_public_constants_are_announced() {
+    let text = include_str!("../../../../changelog.d/protected-policy-verification.added.md");
+    for marker in [
+        "stellar_agent_core::policy::v1::schema::{PROTECTIONS_TABLE, LEGACY_PROTECTIONS_TABLE}",
+        r#"`"protections"`"#,
+        r#"`"mainnet"`"#,
+    ] {
+        assert!(text.contains(marker), "{marker}");
     }
 }
 
@@ -1992,10 +2508,7 @@ fn mainnet_configuration_condition() {
         .is_ok()
     );
     let invalid = FULL.replace("ttl_secs = 3600", "ttl_secs = 86401");
-    assert_eq!(
-        load(dir.path(), &invalid, &profile, &key, PinMode::CompareOnly).is_err(),
-        cfg!(feature = "mainnet-write")
-    );
+    assert!(load(dir.path(), &invalid, &profile, &key, PinMode::CompareOnly).is_err());
     let legacy_outcome = load(dir.path(), &invalid, &profile, &key, PinMode::CompareOnly);
     let alias_outcome = load(
         dir.path(),
@@ -2007,20 +2520,43 @@ fn mainnet_configuration_condition() {
     assert!(
         matches!(
             (&legacy_outcome, &alias_outcome),
-            (Ok(_), Ok(_))
-                | (
-                    Err(PolicyError::MainnetMinimumUnmet {
-                        requirement: "rule_ttl",
-                        ..
-                    }),
-                    Err(PolicyError::MainnetMinimumUnmet {
-                        requirement: "rule_ttl",
-                        ..
-                    }),
-                )
+            (
+                Err(PolicyError::MainnetMinimumUnmet {
+                    requirement: "rule_ttl",
+                    ..
+                }),
+                Err(PolicyError::MainnetMinimumUnmet {
+                    requirement: "rule_ttl",
+                    ..
+                }),
+            )
         ),
         "unexpected outcomes: mainnet={legacy_outcome:?}, alias={alias_outcome:?}"
     );
+    let protected = protected_testnet_profile();
+    for raw in [V1.to_owned(), without_mainnet()] {
+        let result = load(dir.path(), &raw, &protected, &key, PinMode::CompareOnly);
+        assert!(
+            matches!(result, Err(PolicyError::ProtectionsChainMismatch { .. })),
+            "{result:?}"
+        );
+    }
+    for alias in [false, true] {
+        let raw = protected_body(false, alias);
+        load(dir.path(), &raw, &protected, &key, PinMode::CompareOnly).unwrap();
+        let invalid = raw.replace("ttl_secs = 3600", "ttl_secs = 86401");
+        let result = load(dir.path(), &invalid, &protected, &key, PinMode::CompareOnly);
+        assert!(
+            matches!(
+                result,
+                Err(PolicyError::MainnetMinimumUnmet {
+                    requirement: "rule_ttl",
+                    rule: Some(0)
+                })
+            ),
+            "{result:?}"
+        );
+    }
 }
 /// The engine of a verified policy carries the digest of the signed canonical
 /// bytes, which is the proof's digest and the epoch of a sized total entry.
@@ -2401,6 +2937,171 @@ fn nonce(
     _: &stellar_agent_core::profile::schema::KeyringEntryRef,
 ) -> Result<String, stellar_agent_core::error::ValidationError> {
     Ok("installation-nonce".into())
+}
+
+#[test]
+#[serial]
+fn enablement_checks_actual_chain_and_every_binding() {
+    // Stored-only protection/version downgrade on the same testnet chain is
+    // outside this binding view. A checked testnet context must compare that snapshot before a
+    // testnet capability exists; these supplied-requirements tests do not
+    // establish a stored-protection drift refusal or a permanent acceptance.
+    use sha2::Digest as _;
+    use stellar_agent_core::profile::caip2::Caip2;
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    for mainnet in [false, true] {
+        let (dir, _, key) = fixture();
+        let mut profile = with_oracle(
+            &if mainnet {
+                profile(true)
+            } else {
+                protected_testnet_profile()
+            },
+            ORACLE_URL,
+        );
+        profile.rpc_url = "https://rpc.example.invalid".into();
+        let digest = stellar_agent_core::hex::encode(&sha2::Sha256::digest(b"installation-nonce"));
+        let raw = protected_body(mainnet, false).replace(&"0".repeat(64), &digest);
+        let policy = load(dir.path(), &raw, &profile, &key, PinMode::CompareOnly).unwrap();
+        loader::save_to_dir("operator", &profile, dir.path()).unwrap();
+        let record = verify_enablement(
+            &policy,
+            "operator",
+            ProfileNameSource::Flag,
+            &profile,
+            dir.path(),
+            &nonce,
+        )
+        .unwrap();
+        assert_eq!(record.profile(), "operator");
+        assert_eq!(record.policy_sequence(), 7);
+        assert_eq!(record.endpoint_host(), "rpc.example.invalid");
+        assert_eq!(record.oracle_host(), "oracle.example.invalid");
+        assert_eq!(record.fee_cap(), 500);
+        assert_eq!(record.authorization_ttl(), Some(60));
+        let default_path = dir.path().join("default-policy.toml");
+        std::fs::write(
+            &default_path,
+            signed(&raw.replace("operator", "default"), &key),
+        )
+        .unwrap();
+        let default_policy = load_verified_policy(
+            &PolicyLoad {
+                path: &default_path,
+                profile: &profile,
+                profile_name: "default",
+                owner_pubkey: &key.verifying_key().to_bytes(),
+                owner_source: OwnerKeySource::Keyring,
+                window_path: &dir.path().join("default.window"),
+            },
+            PolicyStateStore::new(),
+            PinMode::CompareOnly,
+        )
+        .unwrap();
+        let early_calls = AtomicUsize::new(0);
+        let early_reader = |_: &stellar_agent_core::profile::schema::KeyringEntryRef| {
+            early_calls.fetch_add(1, Ordering::SeqCst);
+            nonce(&profile.policy_window_state_key_id)
+        };
+        assert!(matches!(
+            verify_enablement(
+                &default_policy,
+                "default",
+                ProfileNameSource::Flag,
+                &profile,
+                dir.path(),
+                &early_reader
+            ),
+            Err(
+                stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+                    binding: "default"
+                }
+            )
+        ));
+        assert_eq!(early_calls.load(Ordering::SeqCst), 0);
+        for (case, binding) in [
+            ("name", "profile"),
+            ("source", "source"),
+            ("disk_chain", "chain_id"),
+            ("merged_chain", "chain_id"),
+            ("standard", "chain_id"),
+            ("disk_host", "on_disk_host"),
+            ("merged_host", "merged_host"),
+            ("disk_oracle", "on_disk_oracle_host"),
+            ("merged_oracle", "merged_oracle_host"),
+            ("digest", "nonce_digest"),
+            ("missing_nonce", "nonce"),
+            ("unreadable_nonce", "nonce"),
+        ] {
+            if mainnet && case == "standard" {
+                continue;
+            }
+            let mut disk = profile.clone();
+            let mut merged = profile.clone();
+            let mut name = "operator";
+            let mut source = ProfileNameSource::Flag;
+            match case {
+                "name" => name = "other",
+                "source" => source = ProfileNameSource::Env,
+                "disk_chain" => {
+                    disk.chain_id = if mainnet {
+                        Caip2::Testnet
+                    } else {
+                        Caip2::Mainnet
+                    }
+                }
+                "merged_chain" => {
+                    merged.chain_id = if mainnet {
+                        Caip2::Testnet
+                    } else {
+                        Caip2::Mainnet
+                    }
+                }
+                "standard" => {
+                    merged = with_oracle(
+                        &Profile::builder_testnet_named("operator", "s", "a", "n", "a")
+                            .rpc_url("https://rpc.example.invalid")
+                            .build(),
+                        ORACLE_URL,
+                    )
+                }
+                "disk_host" => disk.rpc_url = "https://other.example.invalid".into(),
+                "merged_host" => merged.rpc_url = "https://other.example.invalid".into(),
+                "disk_oracle" => disk.oracle_provider_url = None,
+                "merged_oracle" => merged.oracle_provider_url = None,
+                "digest" | "missing_nonce" | "unreadable_nonce" => {}
+                _ => unreachable!(),
+            }
+            loader::save_to_dir("operator", &disk, dir.path()).unwrap();
+            let calls = AtomicUsize::new(0);
+            let reader = |_: &stellar_agent_core::profile::schema::KeyringEntryRef| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if matches!(case, "missing_nonce" | "unreadable_nonce") {
+                    return Err(
+                        stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+                            binding: "nonce",
+                        },
+                    );
+                }
+                Ok("wrong-nonce".to_owned())
+            };
+            let error =
+                verify_enablement(&policy, name, source, &merged, dir.path(), &reader).unwrap_err();
+            assert!(
+                matches!(error, stellar_agent_core::error::ValidationError::MainnetEnablementInvalid { binding: found } if found == binding),
+                "{case}: {error:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                usize::from(matches!(
+                    case,
+                    "digest" | "missing_nonce" | "unreadable_nonce"
+                )),
+                "{case}"
+            );
+        }
+    }
 }
 #[test]
 #[serial]
@@ -2983,32 +3684,49 @@ fn home_domain_criteria_are_valid_but_fail_the_minimum() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    for criterion in [
-        r#"{ kind = "home_domain_resolved" }"#,
-        r#"{ kind = "counterparty_allowlist", kinds = ["HOME_DOMAIN"], allowlist = ["example.org"] }"#,
-    ] {
-        let (dir, profile, key) = fixture();
-        let body = with_criterion(criterion);
-        stellar_agent_core::policy::v1::validate_unsigned_policy(
-            &body,
-            "operator",
-            &profile.network_passphrase,
-        )
-        .unwrap();
-        let failures =
-            mainnet_minimum::failures(&body.parse::<DocumentMut>().unwrap(), &profile, "operator");
-        assert!(
-            matches!(
-                failures.as_slice(),
-                [PolicyError::MainnetMinimumUnmet {
-                    requirement: "home_domain",
-                    rule: Some(0)
-                }]
-            ),
-            "{criterion}: {failures:?}"
-        );
-        let result = load(dir.path(), &body, &profile, &key, PinMode::Advance);
-        if cfg!(feature = "mainnet-write") {
+    for mainnet in [false, true] {
+        for criterion in [
+            r#"{ kind = "home_domain_resolved" }"#,
+            r#"{ kind = "counterparty_allowlist", kinds = ["HOME_DOMAIN"], allowlist = ["example.org"] }"#,
+        ] {
+            let (dir, _, key) = fixture();
+            let profile = if mainnet {
+                profile(true)
+            } else {
+                protected_testnet_profile()
+            };
+            let body = if mainnet {
+                with_criterion(criterion)
+            } else {
+                with_chain(
+                    &with_criterion(criterion),
+                    "mainnet",
+                    value("stellar:testnet"),
+                )
+                .replace("chain = \"stellar:mainnet\"", "chain = \"stellar:testnet\"")
+            };
+            stellar_agent_core::policy::v1::validate_unsigned_policy(
+                &body,
+                "operator",
+                &profile.network_passphrase,
+            )
+            .unwrap();
+            let failures = mainnet_minimum::failures(
+                &body.parse::<DocumentMut>().unwrap(),
+                &profile,
+                "operator",
+            );
+            assert!(
+                matches!(
+                    failures.as_slice(),
+                    [PolicyError::MainnetMinimumUnmet {
+                        requirement: "home_domain",
+                        rule: Some(0)
+                    }]
+                ),
+                "{criterion}: {failures:?}"
+            );
+            let result = load(dir.path(), &body, &profile, &key, PinMode::Advance);
             assert!(
                 matches!(
                     result,
@@ -3019,8 +3737,6 @@ fn home_domain_criteria_are_valid_but_fail_the_minimum() {
                 ),
                 "{criterion}: {result:?}"
             );
-        } else {
-            assert_eq!(result.unwrap().sequence(), 7, "{criterion}");
         }
     }
 }
@@ -3031,18 +3747,27 @@ fn test_owner_source_refuses_an_enabled_mainnet_body_and_keeps_the_pin() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let (dir, profile, key) = fixture();
-    std::fs::write(dir.path().join("policy.toml"), signed(FULL, &key)).unwrap();
-    let refused = |dir: &Path| {
-        load_file(
-            dir,
-            &profile,
-            &key,
-            OwnerKeySource::TestFile,
-            PinMode::Advance,
+    for mainnet in [false, true] {
+        let (dir, _, key) = fixture();
+        let profile = if mainnet {
+            profile(true)
+        } else {
+            protected_testnet_profile()
+        };
+        std::fs::write(
+            dir.path().join("policy.toml"),
+            signed(&protected_body(mainnet, false), &key),
         )
-    };
-    if cfg!(feature = "mainnet-write") {
+        .unwrap();
+        let refused = |dir: &Path| {
+            load_file(
+                dir,
+                &profile,
+                &key,
+                OwnerKeySource::TestFile,
+                PinMode::Advance,
+            )
+        };
         let err = refused(dir.path()).unwrap_err();
         assert!(matches!(err, PolicyError::TestOwnerKeyRefused), "{err:?}");
         assert_eq!(err.to_string(), "policy.engine_unavailable: test_owner_key");
@@ -3061,19 +3786,19 @@ fn test_owner_source_refuses_an_enabled_mainnet_body_and_keeps_the_pin() {
             Err(PolicyError::TestOwnerKeyRefused)
         ));
         assert_eq!(pin_value(&profile), before);
-    } else {
-        assert_eq!(refused(dir.path()).unwrap().sequence(), 7);
+        let accepted = load_file(
+            dir.path(),
+            &profile,
+            &key,
+            OwnerKeySource::Keyring,
+            PinMode::Advance,
+        )
+        .unwrap();
+        assert_eq!(accepted.sequence(), 7);
+        assert!(
+            matches!(pinned(dir.path(), &profile), PinState::Present(pin) if pin.sequence() == 7)
+        );
     }
-    let accepted = load_file(
-        dir.path(),
-        &profile,
-        &key,
-        OwnerKeySource::Keyring,
-        PinMode::Advance,
-    )
-    .unwrap();
-    assert_eq!(accepted.sequence(), 7);
-    assert!(matches!(pinned(dir.path(), &profile), PinState::Present(pin) if pin.sequence() == 7));
 }
 
 #[test]

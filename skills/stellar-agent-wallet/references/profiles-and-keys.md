@@ -72,11 +72,10 @@ mismatched profile, so the offending field can be read.
 
 Create a new profile file with `stellar-agent profile init` (name resolves
 `--profile` -> `STELLAR_AGENT_PROFILE` -> `default`; testnet,
-`engine = "v1"`); pass `--protections mainnet-equivalent` on testnet to author a
-protected schema version 3 profile. A protected testnet profile requires a
-version 2 policy body with a `[protections]` table carrying
-`chain = "stellar:testnet"`; a version 1 body or a body without the table
-refuses there. Mainnet requires an explicit `https://`
+`engine = "v1"`). Protected testnet initialization requires
+`--protections mainnet-equivalent --engine noop` and authors schema version 3.
+Protected testnet V1 initialization refuses because installation binding and
+approval-credential enrollment are unavailable. Mainnet requires an explicit `https://`
 `--rpc-url` and refuses `--protections standard`.
 On `--network mainnet --engine v1`, `init` also writes the unsigned v2 policy
 body of a spending preset (`--preset`, default `api-day`) to
@@ -1032,7 +1031,7 @@ An absent statement refuses with `policy.owner_rotation_required`; an invalid
 one refuses with `policy.owner_rotation_invalid`.
 
 Engine `v1`, policy-body version 2, and profile-schema versions 2 and 3 are separate.
-The enabled-policy minimum applies to feature-on mainnet profiles with a
+The protected-policy minimum applies in both builds to protected profiles with a
 signed v2 body containing `[protections]` or `[mainnet]`. `profile enable-mainnet --check`
 evaluates the restrictions in either build. The `approval_credentials`
 requirement holds in either build for every policy with a `[protections]` or
@@ -1105,7 +1104,7 @@ reason = "review"
 | `version`, `scope`, `sequence`, `[[rules]]` | `version = 2`, profile-specific scope, a positive sequence, and explicit rules. This policy is separate from the profile document. |
 | Sequence allocation | Signing assigns `max(pin, body) + 1`. Signing does not advance the pin. The first CLI value verb or MCP server start on the new body advances it; `profile enable-mainnet --check` does not. |
 | Pin comparison | A pin refuses v1 or a lower sequence. Equal sequence with another digest or owner is a fork. |
-| `[mainnet].chain` | Optional on mainnet, where an absent key or `"stellar:mainnet"` passes and any other value refuses with `policy.protections_chain_mismatch`. Required as `"stellar:testnet"` for a protected testnet profile, which refuses a policy without the table. Part of the signed canonical bytes when present. |
+| `[mainnet].chain` | Optional on mainnet, where an absent key or `"stellar:mainnet"` passes and any other value refuses with `policy.protections_chain_mismatch`. Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain. Part of the signed canonical bytes when present. |
 | `[mainnet].profile` | Dedicated profile name. |
 | `[mainnet].endpoint_host` | Ceremony-normalized endpoint host. This policy field remains named `endpoint_host`. |
 | `[mainnet].oracle_host` | Required. Ceremony-normalized host of `oracle_provider_url`: lowercase, with a nondefault port. The only host whose cross-check witness a mainnet signature accepts. |
@@ -1211,7 +1210,7 @@ Ledger signing requires this passkey ceremony when the CLI policy requires appro
 | `mainnet_table` | A `[protections]` or `[mainnet]` table exists. |
 | `rules_empty` | At least one rule exists. |
 | `scope` | Scope names this profile, optionally followed by project scope. Wildcard profile scope refuses. |
-| `chain` | Every rule names exactly `stellar:mainnet`. |
+| `chain` | Every rule names exactly the actual profile chain, `stellar:mainnet` or `stellar:testnet`. |
 | `tool` | Every rule names an admitted policy tool or an explicitly listed read/local tool. A rule does not itself admit a binary operation. |
 | `opaque` | `allow_opaque_signing` is absent or false. |
 | `rule_ttl` | Every RequireApproval rule supplies `ttl_secs` from 1 through 86400. |

@@ -265,8 +265,8 @@ pub(crate) fn load_v1_policy_engine(
 
     // The CLI selects no profile for installation verification, so no profile
     // directory is resolved. The owner-key source travels into the verified
-    // load, which refuses the test-only source for an enabled mainnet policy
-    // on the bytes it verifies.
+    // load. Both builds refuse the test-only source when the verified bytes
+    // require protected-policy minimums.
     let built = build_policy_engine(
         profile,
         None,
@@ -3803,7 +3803,7 @@ decision = "allow"
     }
     #[test]
     #[serial_test::serial]
-    fn test_owner_file_is_refused_only_for_enabled_mainnet() {
+    fn test_owner_file_is_refused_for_protected_policies() {
         use stellar_agent_core::policy::v1::{
             canonical::canonical_bytes,
             signature::{digest, sign},
@@ -3814,6 +3814,7 @@ decision = "allow"
             (true, 2, false),
             (false, 2, false),
             (true, 2, true),
+            (false, 2, true),
         ] {
             stellar_agent_test_support::keyring_mock::install().unwrap();
             let directory = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3836,7 +3837,13 @@ decision = "allow"
                 )
                 .build()
             } else {
-                Profile::builder_testnet_named("operator", "s", "a", "n", "a").build()
+                Profile::builder_testnet_named("operator", "s", "a", "n", "a")
+                    .protections(if table {
+                        stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent
+                    } else {
+                        stellar_agent_core::profile::ProtectionSetting::Standard
+                    })
+                    .build()
             };
             let owner = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
             let key_file = directory.path().join("owner-public-key");
@@ -3854,6 +3861,14 @@ decision = "allow"
             }
             if !table {
                 body.remove("mainnet");
+            }
+            if !mainnet {
+                for rule in body["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+                    rule["match"]["chain"] = toml_edit::value("stellar:testnet");
+                }
+                if table {
+                    body["mainnet"]["chain"] = toml_edit::value("stellar:testnet");
+                }
             }
             let body = body.to_string();
             let signature = sign(&digest(&canonical_bytes(&body).unwrap()), &owner);
@@ -3878,7 +3893,7 @@ decision = "allow"
                     .ok()
             };
             let result = load_v1_policy_engine("pay", &profile, "operator");
-            let refused = cfg!(feature = "mainnet-write") && mainnet && version == 2 && table;
+            let refused = version == 2 && table;
             assert_eq!(result.is_err(), refused);
             if let Err(detail) = result {
                 assert_eq!(

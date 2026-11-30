@@ -180,13 +180,13 @@ fn noop_does_not_require_an_owner_namespace() {
     profile.policy_owner_key_id.service = "unrelated-service".into();
     assert!(WalletServer::new(profile).is_ok());
 }
-/// The startup builder passes the operator's selection, so a mainnet policy
+/// The startup builder passes the operator's selection, so a protected policy
 /// bound to another installation nonce, or a name not selected by flag,
-/// refuses in a `mainnet-write` build. Construction without a selection does
+/// refuses in both builds. Construction without a selection does
 /// not verify the binding.
-#[test]
+#[tokio::test]
 #[serial]
-fn selected_startup_verifies_the_installation_binding() {
+async fn selected_startup_verifies_the_installation_binding() {
     use sha2::Digest as _;
     use stellar_agent_core::{
         audit_log::BindingCheck,
@@ -198,84 +198,205 @@ fn selected_startup_verifies_the_installation_binding() {
         },
     };
     use stellar_agent_mcp::transport::{build_selected_server, build_server};
-    keyring_mock::install().unwrap();
-    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    assert!(
-        home.path()
-            .join(stellar_agent_test_support::sandbox::MARKER)
-            .is_file(),
-        "owned wallet root is marked before the home guard"
-    );
-    let _home = StellarAgentHomeGuard::new(home.path());
-    let mut profile = Profile::builder_mainnet_named(
-        "operator",
-        "https://rpc.example.invalid",
-        "stellar-agent-signer-operator",
-        &stellar_strkey::ed25519::PublicKey([21; 32]).to_string(),
-        "n",
-        "a",
-    )
-    .build();
-    stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
-    stellar_agent_core::profile::loader::save_to_dir(
-        "operator",
-        &profile,
-        &default_profile_dir().unwrap(),
-    )
-    .unwrap();
-    let key = SigningKey::from_bytes(&[11; 32]);
-    let pk = key.verifying_key().to_bytes();
-    let owner = KeyringEntryRef::default_owner_key("operator");
-    keyring_core::Entry::new(&owner.service, &owner.account)
-        .unwrap()
-        .set_password(&stellar_strkey::ed25519::PublicKey(pk).to_string())
-        .unwrap();
-    let identity =
-        stellar_agent_core::profile::schema::signer_identity_entry_ref(&profile.mcp_signer_default);
-    let record = SignerIdentityRecord::signed_for_test([21; 32], "operator", &profile, &key);
-    keyring_core::Entry::new(&identity.service, &identity.account)
-        .unwrap()
-        .set_password(&record.render().unwrap())
-        .unwrap();
-    let nonce = "installation-nonce";
-    let body = include_str!("../../../stellar-agent-core/tests/fixtures/policy-v2.toml").replace(
-        &"0".repeat(64),
-        &stellar_agent_core::hex::encode(&sha2::Sha256::digest(nonce.as_bytes())),
-    );
-    let signature = sign(&digest(&canonical_bytes(&body).unwrap()), &key);
-    let dir = default_policy_dir().unwrap();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("operator.toml"),
-        format!(
-            "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-            stellar_strkey::ed25519::PublicKey(pk),
-            stellar_agent_core::hex::encode(&signature)
-        ),
-    )
-    .unwrap();
-    drop(build_server(profile.clone(), BindingCheck::Enforce).unwrap());
-    let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
-    let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account).unwrap();
-    entry.set_password(nonce).unwrap();
-    let selected = |source| build_selected_server(profile.clone(), source, BindingCheck::Enforce);
-    let refusal = |binding| {
-        BuildRegistryError::PolicyEngineError {
-            detail: ValidationError::MainnetEnablementInvalid { binding }.to_string(),
+    for mainnet in [false, true] {
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        assert!(
+            home.path()
+                .join(stellar_agent_test_support::sandbox::MARKER)
+                .is_file(),
+            "owned wallet root is marked before the home guard"
+        );
+        let _home = StellarAgentHomeGuard::new(home.path());
+        let mut profile = Profile::builder_mainnet_named(
+            "operator",
+            "https://rpc.example.invalid",
+            "stellar-agent-signer-operator",
+            &stellar_strkey::ed25519::PublicKey([21; 32]).to_string(),
+            "n",
+            "a",
+        )
+        .build();
+        if !mainnet {
+            profile = Profile::builder_testnet_named(
+                "operator",
+                "stellar-agent-signer-operator",
+                &stellar_strkey::ed25519::PublicKey([21; 32]).to_string(),
+                "n",
+                "a",
+            )
+            .rpc_url("https://rpc.example.invalid")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .build();
         }
-        .to_string()
-    };
-    assert!(selected(ProfileNameSource::Flag).is_ok());
-    let by_env = selected(ProfileNameSource::Env);
-    assert_eq!(by_env.is_err(), cfg!(feature = "mainnet-write"));
-    if let Err(error) = by_env {
-        assert_eq!(error.to_string(), refusal("source"));
+        stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
+        stellar_agent_core::profile::loader::save_to_dir(
+            "operator",
+            &profile,
+            &default_profile_dir().unwrap(),
+        )
+        .unwrap();
+        let key = SigningKey::from_bytes(&[11; 32]);
+        let pk = key.verifying_key().to_bytes();
+        let owner = KeyringEntryRef::default_owner_key("operator");
+        keyring_core::Entry::new(&owner.service, &owner.account)
+            .unwrap()
+            .set_password(&stellar_strkey::ed25519::PublicKey(pk).to_string())
+            .unwrap();
+        let identity = stellar_agent_core::profile::schema::signer_identity_entry_ref(
+            &profile.mcp_signer_default,
+        );
+        let record = SignerIdentityRecord::signed_for_test([21; 32], "operator", &profile, &key);
+        keyring_core::Entry::new(&identity.service, &identity.account)
+            .unwrap()
+            .set_password(&record.render().unwrap())
+            .unwrap();
+        let nonce = "installation-nonce";
+        let mut body = include_str!("../../../stellar-agent-core/tests/fixtures/policy-v2.toml")
+            .replace(
+                &"0".repeat(64),
+                &stellar_agent_core::hex::encode(&sha2::Sha256::digest(nonce.as_bytes())),
+            );
+        if !mainnet {
+            body = body
+                .replace("stellar:mainnet", "stellar:testnet")
+                .replace("[mainnet]", "[mainnet]\nchain = \"stellar:testnet\"");
+        }
+        let chain = profile.chain_id.caip2_str();
+        body.push_str(&format!("\n[[rules]]\nmatch = {{ chain = \"{chain}\", tool = \"stellar_sep43_get_network\" }}\ncriteria = []\ndecision = \"allow\"\n"));
+        let signature = sign(&digest(&canonical_bytes(&body).unwrap()), &key);
+        let dir = default_policy_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("operator.toml"),
+            format!(
+                "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+                stellar_strkey::ed25519::PublicKey(pk),
+                stellar_agent_core::hex::encode(&signature)
+            ),
+        )
+        .unwrap();
+        drop(build_server(profile.clone(), BindingCheck::Enforce).unwrap());
+        let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+        let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account).unwrap();
+        entry.set_password(nonce).unwrap();
+        let selected =
+            |source| build_selected_server(profile.clone(), source, BindingCheck::Enforce);
+        let refusal = |binding| {
+            BuildRegistryError::PolicyEngineError {
+                detail: ValidationError::MainnetEnablementInvalid { binding }.to_string(),
+            }
+            .to_string()
+        };
+        let server = selected(ProfileNameSource::Flag).unwrap();
+        assert_selected_tools(server, &profile).await;
+        let by_env = selected(ProfileNameSource::Env);
+        assert!(by_env.is_err());
+        if let Err(error) = by_env {
+            assert_eq!(error.to_string(), refusal("source"));
+        }
+        entry.set_password("changed").unwrap();
+        let rebound = selected(ProfileNameSource::Flag);
+        assert!(rebound.is_err());
+        if let Err(error) = rebound {
+            assert_eq!(error.to_string(), refusal("nonce_digest"));
+        }
+        assert!(build_server(profile, BindingCheck::Enforce).is_ok());
     }
-    entry.set_password("changed").unwrap();
-    let rebound = selected(ProfileNameSource::Flag);
-    assert_eq!(rebound.is_err(), cfg!(feature = "mainnet-write"));
-    if let Err(error) = rebound {
-        assert_eq!(error.to_string(), refusal("nonce_digest"));
+}
+
+async fn assert_selected_tools(server: WalletServer, profile: &Profile) {
+    use rmcp::ServiceExt as _;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    let (client, transport) = tokio::io::duplex(1 << 20);
+    let task = tokio::spawn(async move {
+        server
+            .serve(tokio::io::split(transport))
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .unwrap();
+    });
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let chain = profile.chain_id.caip2_str();
+    for (id, method, params) in [
+        (
+            1,
+            "initialize",
+            json!({"protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"binding-test","version":"0"}}),
+        ),
+        (
+            2,
+            "tools/call",
+            json!({"name":"stellar_sep43_get_network", "arguments":{"chain_id":chain}}),
+        ),
+        (
+            3,
+            "tools/call",
+            json!({"name":"stellar_pay", "arguments":{"chain_id":chain,"source":format!("{}", stellar_strkey::ed25519::PublicKey([21;32])),"destination":format!("{}", stellar_strkey::ed25519::PublicKey([22;32])),"amount":"10 XLM","asset":"native"}}),
+        ),
+    ] {
+        if id == 3 && profile.chain_id.is_mainnet() && stellar_agent_core::build_info::MAINNET_WRITE
+        {
+            break;
+        }
+        let message = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        write
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+        let response = loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            if response["id"] == id {
+                break response;
+            }
+        };
+        if id == 1 {
+            assert!(response.get("result").is_some(), "{response}");
+            write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .await
+                .unwrap();
+        } else {
+            let envelope: Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            if id == 2 {
+                assert_eq!(response["result"]["isError"], false, "{response}");
+                assert_eq!(
+                    envelope["data"]["network"],
+                    if profile.chain_id.is_mainnet() {
+                        "PUBLIC"
+                    } else {
+                        "TESTNET"
+                    }
+                );
+                assert_eq!(
+                    envelope["data"]["networkPassphrase"],
+                    profile.network_passphrase
+                );
+            } else {
+                assert_eq!(
+                    envelope["error"]["code"],
+                    if profile.chain_id.is_mainnet() {
+                        "network.mainnet_write_forbidden"
+                    } else {
+                        "profile.protected_writes_unavailable"
+                    },
+                    "{envelope}"
+                );
+            }
+        }
     }
-    assert!(build_server(profile, BindingCheck::Enforce).is_ok());
+    drop(write);
+    drop(lines);
+    task.await.unwrap();
 }

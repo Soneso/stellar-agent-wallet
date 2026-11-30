@@ -1081,6 +1081,7 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.pay"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::selected_enabled_profiles_preserve_read_only_startup", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::pay_prepare_refuses_mainnet_at_entry", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::pay_v1_profile_refuses_mainnet_at_entry", builds = "feature-off" },
 ]
@@ -1686,12 +1687,13 @@ id = "sizing.toolset_signed_minimums"
 family = "sizing"
 statement = "The exact outer payment rule loads through the signed minimum validator without changing preset targets."
 applies = ["prepare", "commit"]
-builds = "feature-on"
+builds = "both"
 
 [[cell]]
 claim = "sizing.toolset_signed_minimums"
 rows = ["mcp.toolset_pay", "mcp.toolset_pay_commit"]
 tests = [
+  { package = "stellar-agent-core", target = "test:core", name = "policy_v2::minimum_rule_chain_uses_actual_profile_chain" },
   { package = "stellar-agent-core", target = "test:core", name = "policy_v2::signed_toolset_payment_rule_loads_with_payment_minimums", builds = "feature-on" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::toolset_preparation_composes_before_exposure", builds = "feature-on" },
 ]

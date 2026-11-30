@@ -98,6 +98,8 @@ fn init_authors_a_protected_testnet_profile() {
             "testnet",
             "--protections",
             "mainnet-equivalent",
+            "--engine",
+            "noop",
         ],
     );
     assert_eq!(
@@ -132,6 +134,188 @@ fn init_authors_a_protected_testnet_profile() {
     );
     assert_eq!(show.envelope["data"]["version"], 3);
     assert_eq!(show.envelope["data"]["protections"], "mainnet-equivalent");
+}
+
+#[test]
+fn init_refuses_unprovisionable_protected_v1_without_effects() {
+    for (name, network, protection, endpoint, existing, code, detail) in [
+        (
+            "../bad",
+            "testnet",
+            "mainnet-equivalent",
+            Some("ftp://rpc.example.invalid"),
+            false,
+            "validation.config_invalid",
+            "profile name",
+        ),
+        (
+            "p",
+            "mainnet",
+            "standard",
+            None,
+            false,
+            "validation.config_invalid",
+            "protections",
+        ),
+        (
+            "p",
+            "mainnet",
+            "mainnet-equivalent",
+            None,
+            false,
+            "validation.mainnet_rpc_url_required",
+            "",
+        ),
+        (
+            "p",
+            "testnet",
+            "mainnet-equivalent",
+            Some("ftp://rpc.example.invalid"),
+            true,
+            "validation.profile_already_exists",
+            "",
+        ),
+        (
+            "p",
+            "testnet",
+            "mainnet-equivalent",
+            Some("ftp://rpc.example.invalid"),
+            false,
+            "validation.config_invalid",
+            "rpc_url",
+        ),
+    ] {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        if existing {
+            std::fs::create_dir_all(home.path().join("profiles")).unwrap();
+            std::fs::write(home.path().join("profiles/p.toml"), "existing profile").unwrap();
+        }
+        let mut args = vec![
+            "profile",
+            "init",
+            "--profile",
+            name,
+            "--network",
+            network,
+            "--protections",
+            protection,
+            "--preset",
+            "api-day",
+        ];
+        if let Some(endpoint) = endpoint {
+            args.extend(["--rpc-url", endpoint]);
+        }
+        let result = run_in(home.path(), &args);
+        assert_eq!(result.code, 1, "{}", result.stdout);
+        assert_eq!(result.error_code(), Some(code), "{}", result.stdout);
+        let message = result.envelope["error"]["message"].as_str().unwrap();
+        assert!(message.contains(detail), "{message}");
+        assert!(
+            !message.contains("approval-credential enrollment"),
+            "{message}"
+        );
+        assert!(!home.path().join("policies/p.toml").exists());
+        if existing {
+            assert_eq!(
+                std::fs::read_to_string(home.path().join("profiles/p.toml")).unwrap(),
+                "existing profile"
+            );
+        } else {
+            assert!(!home.path().join("profiles/p.toml").exists());
+        }
+    }
+    for explicit_engine in [false, true] {
+        for spending in [false, true] {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let mut args = vec![
+                "profile",
+                "init",
+                "--profile",
+                "p",
+                "--network",
+                "testnet",
+                "--protections",
+                "mainnet-equivalent",
+            ];
+            if explicit_engine {
+                args.extend(["--engine", "v1"]);
+            }
+            if spending {
+                args.extend(["--preset", "api-day"]);
+            }
+            let result = run_in(home.path(), &args);
+            assert_eq!(result.code, 1, "{}", result.stdout);
+            assert_eq!(result.error_code(), Some("validation.config_invalid"));
+            let message = result.envelope["error"]["message"].as_str().unwrap();
+            assert!(
+                message.starts_with("configuration invalid for 'protections':"),
+                "{message}"
+            );
+            for clause in [
+                "installation binding",
+                "approval-credential enrollment",
+                "protected testnet",
+            ] {
+                assert!(message.contains(clause), "{message}");
+            }
+            assert!(
+                result.stderr.is_empty(),
+                "no preview or prompt: {}",
+                result.stderr
+            );
+            assert!(!home.path().join("profiles/p.toml").exists());
+            assert!(!home.path().join("policies/p.toml").exists());
+        }
+    }
+}
+
+#[test]
+fn init_preserves_standard_testnet_and_mainnet_v1() {
+    for network in ["testnet", "mainnet"] {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let mut args = vec![
+            "profile",
+            "init",
+            "--profile",
+            "p",
+            "--network",
+            network,
+            "--rpc-url",
+            "https://rpc.example.invalid",
+            "--engine",
+            "v1",
+        ];
+        if network == "mainnet" {
+            args.extend(["--unlisted-budget", "no"]);
+        }
+        let result = run_in(home.path(), &args);
+        assert_eq!(result.code, 0, "{}", result.stdout);
+        assert!(home.path().join("profiles/p.toml").exists());
+        assert_eq!(
+            home.path().join("policies/p.toml").exists(),
+            network == "mainnet"
+        );
+    }
+}
+
+#[test]
+fn enable_mainnet_rotate_help_names_identity_bindings() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let help = run_in(home.path(), &["profile", "enable-mainnet", "--help"]);
+    assert_eq!(help.code, 0, "{}", help.stderr);
+    for text in [
+        help.stdout.as_str(),
+        include_str!("../../../../docs/cli-reference/profile-and-governance.md"),
+        include_str!("../../../../skills/stellar-agent-wallet/references/cli-reference.md"),
+    ] {
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for sentence in [
+            "A missing protections table, or absence of any of `profile`, `endpoint_host` and `oracle_host`, causes full binding.",
+            "A table containing those three keys retains its hosts during rotation and receives a new nonce digest",
+        ] {
+            assert!(normalized.contains(sentence), "{sentence}: {normalized}");
+        }
+    }
 }
 
 #[test]

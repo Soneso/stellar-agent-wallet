@@ -29,7 +29,8 @@ pub struct BuiltPolicyEngine {
     pub engine: Arc<dyn PolicyEngine>,
     /// Signature and freshness proof, absent for a Noop engine.
     pub verified: Option<VerifiedPolicy>,
-    /// Installation proof, present only for a fully enabled mainnet selection.
+    /// Installation evidence for a protected selection, verified in both builds.
+    /// This record grants no signing capability.
     pub enablement: Option<EnablementRecord>,
     /// The verified policy's path, absent for an ownerless Noop engine.
     pub policy_path: Option<PathBuf>,
@@ -83,7 +84,7 @@ pub enum PolicyEngineBuildError {
         /// The store's error.
         source: WindowStoreError,
     },
-    /// Mainnet installation binding failed.
+    /// Protected-profile installation binding failed.
     #[error("{0}")]
     Enablement(stellar_agent_core::error::ValidationError),
     /// The owner-key namespace or the policy directory could not be resolved.
@@ -200,26 +201,24 @@ pub fn build_policy_engine(
             policy_path: Some(path),
         });
     }
-    let enablement = if cfg!(feature = "mainnet-write")
-        && profile.chain_id.is_mainnet()
-        && verified.mainnet().is_some()
-    {
-        selection
-            .map(|selection| {
-                verify_enablement(
-                    &verified,
-                    selection.name,
-                    selection.source,
-                    profile,
-                    selection.profile_dir,
-                    &read_enablement_nonce,
-                )
-            })
-            .transpose()
-            .map_err(PolicyEngineBuildError::Enablement)?
-    } else {
-        None
-    };
+    let enablement =
+        if profile.protection_requirements().is_protected() && verified.mainnet().is_some() {
+            selection
+                .map(|selection| {
+                    verify_enablement(
+                        &verified,
+                        selection.name,
+                        selection.source,
+                        profile,
+                        selection.profile_dir,
+                        &read_enablement_nonce,
+                    )
+                })
+                .transpose()
+                .map_err(PolicyEngineBuildError::Enablement)?
+        } else {
+            None
+        };
     Ok(BuiltPolicyEngine {
         engine: verified.engine(),
         verified: Some(verified),

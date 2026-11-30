@@ -779,10 +779,12 @@ enrollment next steps, mints no key material, and emits no audit row.
 
 `--profile <NAME>` resolves through `STELLAR_AGENT_PROFILE`, then `default`.
 `--network <testnet|mainnet>` defaults to `testnet`. `--protections <standard|mainnet-equivalent>` sets the protection level: on
-testnet, `mainnet-equivalent` writes schema version 3 with `protections =
-"mainnet-equivalent"`, prepends a write-latch notice to `next_steps`, and with
-engine `v1` directs the policy-file step to a version 2 body with a
-`[protections]` table carrying `chain = "stellar:testnet"`. On mainnet,
+testnet, `mainnet-equivalent` with engine `noop` writes schema version 3 with
+`protections = "mainnet-equivalent"` and prepends a write-latch notice to
+`next_steps`. With engine `v1`, initialization refuses with
+`validation.config_invalid`: installation binding and approval-credential
+enrollment are unavailable for protected testnet. It writes no profile or policy.
+On mainnet,
 `standard` refuses with `validation.config_invalid`, and `mainnet-equivalent`
 writes the same version 2 profile as omitting the flag.
 `--rpc-url <URL>` is optional on testnet and required on mainnet, which has no
@@ -832,8 +834,9 @@ mainnet` with `--protections standard` (`validation.config_invalid`), a missing
 mainnet endpoint (`validation.mainnet_rpc_url_required`), and an existing
 profile (`validation.profile_already_exists`). An endpoint that breaks the URL
 rule then refuses with `validation.config_invalid`. The rule requires `http`
-or `https`, and on mainnet `https` with no username or password. Then come a
-preset flag outside mainnet V1 (`validation.usage_error`), a refused preset
+or `https`, and on mainnet `https` with no username or password. Then come
+protected-testnet V1 initialization (`validation.config_invalid`), a preset
+flag outside mainnet V1 (`validation.usage_error`), a refused preset
 input (`profile.preset_invalid`, `profile.preset_input_required`), an
 unwritable preview (`profile.spending_preview_unwritable`), and the policy
 file (`profile.policy_already_exists`, `profile.preset_write_failed`). These
@@ -1038,9 +1041,11 @@ the policy with the profile, the normalized endpoint host, the oracle host,
 and the nonce digest. The oracle host is the host of `oracle_provider_url`,
 normalized as the endpoint host is: lowercase, with a nondefault port. A bound
 policy carries `profile`, `endpoint_host`, and `oracle_host` in its
-`[protections]` or `[mainnet]` table. Running `--rotate` on a bound policy
-keeps its signed hosts and replaces only the nonce digest. Running `--rotate`
-on any other policy writes the full binding. The result reports `endpoint_host`
+`[protections]` or `[mainnet]` table.
+A missing protections table, or absence of any of `profile`, `endpoint_host`
+and `oracle_host`, causes full binding.
+A table containing those three keys retains its hosts during rotation and receives
+a new nonce digest, regardless of the keys' value types. The result reports `endpoint_host`
 and `oracle_host` as the written policy carries them, or `null` when a kept
 field is not a string. A stored `oracle_provider_url` without a host does not
 load, and the ceremony refuses it with `profile.enable_mainnet_precondition`
@@ -1189,7 +1194,9 @@ requirements and pin rollback. A protected testnet profile requires a
 `[protections]` or `[mainnet]` table with `chain = "stellar:testnet"`, and a
 mainnet profile accepts an absent `chain` or `chain = "stellar:mainnet"`.
 Signing checks this rule before reading the owner seed and refuses a mismatch
-with `policy.protections_chain_mismatch`. A refusal names the policy file and
+with `policy.protections_chain_mismatch`.
+Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain.
+A refusal names the policy file and
 leaves it unwritten. Pin and lock errors retain their `policy.*` codes. Signing
 does not check owner continuity: `policy.pin_absent`,
 `policy.owner_rotation_required`, and `policy.owner_rotation_invalid` are

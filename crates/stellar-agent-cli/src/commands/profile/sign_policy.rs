@@ -26,15 +26,15 @@
 //! and assigns a version 2 body the next sequence. Before signing, it runs the
 //! loader's body checks for the engine's profile name and refuses a body the
 //! loader would refuse (`sign_policy.policy_body_invalid`, with the loader's
-//! detail). It then applies the minimum mainnet policy when this build
-//! enforces it and checks the profile-dependent `[protections]` or `[mainnet]`
+//! detail). Both builds apply the minimum to a protected version 2 body with
+//! either table, then check the profile-dependent `[protections]` or `[mainnet]`
 //! table fields and signed `chain` rule. A protected testnet profile requires
 //! the table with `chain = "stellar:testnet"` (refusing absence or any other
 //! value with `policy.protections_chain_mismatch`), a mainnet profile accepts
 //! an absent `chain` or `chain = "stellar:mainnet"` and refuses other values
 //! with `policy.protections_chain_mismatch`, and a standard testnet profile
 //! refuses the table under either name with `policy.mainnet_table_on_testnet`.
-//! All three installation binding fields may be absent together while the nonce is absent.
+//! All four installation binding fields may be absent together while the nonce is absent.
 //! A present nonce requires them. An unreadable nonce refuses before either seed is read.
 //! This admission grants no runtime authority. The existing
 //! `[signature]` table is not checked: signing replaces it whole, so a stale or
@@ -518,12 +518,12 @@ pub(super) struct PreparedPolicy {
 /// The checks run in this order: a key outside the policy schema, the
 /// installation's pin, the v2 sequence, and canonicalization. The loader's
 /// body checks for the engine's profile `name` follow, then the minimum
-/// mainnet policy when this build enforces it, then the profile-dependent
+/// protected policy in both builds when required, then the profile-dependent
 /// `[protections]` or `[mainnet]` fields and signed `chain` rule. A protected
 /// testnet profile requires the table with `chain = "stellar:testnet"`, a
 /// mainnet profile accepts an absent `chain` or `chain = "stellar:mainnet"`,
 /// and a standard testnet profile refuses the table under either name. Nonce
-/// absence permits all three binding fields to be absent.
+/// absence permits all four binding fields to be absent together.
 /// Partial bindings refuse before the nonce probe. Pin absence does not select admission.
 /// The `[signature]` table is not checked: signing
 /// replaces it whole.
@@ -656,7 +656,7 @@ pub(super) fn prepare_policy(
             (
                 e.wire_code(),
                 format!(
-                    "policy file {path} does not meet the minimum mainnet policy ({e}); correct \
+                    "policy file {path} does not meet the minimum protected policy ({e}); correct \
                      the policy, then sign again. No file was written."
                 ),
             )
@@ -666,7 +666,7 @@ pub(super) fn prepare_policy(
         (
             e.wire_code(),
             format!(
-                "the [mainnet] table of policy file {path} does not fit this profile ({e}); \
+                "the protections of policy file {path} do not fit this profile ({e}); \
                  correct the policy, then sign again. No file was written."
             ),
         )
@@ -2473,14 +2473,14 @@ pub(super) mod tests {
         );
         let unmet = full.replace("ttl_secs = 3600", "ttl_secs = 86401");
         let result = prepare_policy(&unmet, &profile, "operator", &policy, &window);
-        assert_eq!(result.is_err(), cfg!(feature = "mainnet-write"));
+        assert!(result.is_err());
         if let Err(error) = result {
             assert_eq!(
                 error,
                 (
                     "policy.mainnet_minimum_unmet",
                     format!(
-                        "policy file {} does not meet the minimum mainnet policy \
+                        "policy file {} does not meet the minimum protected policy \
                          (policy.mainnet_minimum_unmet: requirement=rule_ttl, rule=Some(0)); \
                          correct the policy, then sign again. No file was written.",
                         policy.display()
@@ -3169,6 +3169,169 @@ pub(super) mod tests {
         doc.to_string()
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn protected_minimum_refuses_before_owner_seed() {
+        for mainnet in [false, true] {
+            for alias in [false, true] {
+                keyring_mock::install().unwrap();
+                let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+                let profile = if mainnet {
+                    provisioning_profile()
+                } else {
+                    protected_testnet_profile("operator")
+                };
+                let (_, owner, _) = seed_material([11; 32]);
+                enroll_owner_pubkey("operator", &owner);
+                let mut body = protected_testnet_unbound_body(Some("stellar:testnet"));
+                if mainnet {
+                    body = body.replace("stellar:testnet", "stellar:mainnet");
+                }
+                if !alias {
+                    body = body.replace("[protections", "[mainnet");
+                }
+                let path = home.path().join("policy.toml");
+                let invalid = body.replace("ttl_secs = 3600", "ttl_secs = 86401");
+                std::fs::write(&path, &invalid).unwrap();
+                {
+                    let _trap = SecretTrapGuard::arm();
+                    let (status, output) = native_sign(&profile, &path, false).await;
+                    assert_eq!(status, 1, "{output}");
+                    assert_eq!(output["error"]["code"], "policy.mainnet_minimum_unmet");
+                    let message = output["error"]["message"].as_str().unwrap();
+                    assert_eq!(
+                        message,
+                        format!(
+                            "policy file {} does not meet the minimum protected policy \
+                             (policy.mainnet_minimum_unmet: requirement=rule_ttl, rule=Some(0)); \
+                             correct the policy, then sign again. No file was written.",
+                            path.display()
+                        )
+                    );
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+                }
+                std::fs::write(&path, &body).unwrap();
+                let (status, output) = native_sign(&profile, &path, false).await;
+                assert_eq!(status, 0, "{output}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn protections_refusals_describe_the_checked_body() {
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = protected_testnet_profile("operator");
+        let (_, owner, _) = seed_material([11; 32]);
+        enroll_owner_pubkey("operator", &owner);
+        for version in [1, 2] {
+            let body =
+                policy_body("operator").replace("version = 1", &format!("version = {version}"));
+            let path = home.path().join("policy.toml");
+            std::fs::write(&path, &body).unwrap();
+            let _trap = SecretTrapGuard::arm();
+            let (status, output) = native_sign(&profile, &path, false).await;
+            assert_eq!(status, 1, "{output}");
+            assert_eq!(output["error"]["code"], "policy.protections_chain_mismatch");
+            let message = output["error"]["message"].as_str().unwrap();
+            assert!(
+                message.starts_with(&format!(
+                    "the protections of policy file {} do not fit this profile (",
+                    path.display()
+                )),
+                "{message}"
+            );
+            assert!(message.ends_with("No file was written."), "{message}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        }
+        for legacy in [false, true] {
+            for installed in [false, true] {
+                keyring_mock::install().unwrap();
+                enroll_owner_pubkey("operator", &owner);
+                let mut body = protected_testnet_unbound_body(Some(if installed {
+                    "stellar:testnet"
+                } else {
+                    "stellar:mainnet"
+                }));
+                if legacy {
+                    body = body.replace("[protections", "[mainnet");
+                }
+                if installed {
+                    nonce_state(&profile, "present");
+                }
+                let path = home.path().join("policy.toml");
+                std::fs::write(&path, &body).unwrap();
+                let _trap = SecretTrapGuard::arm();
+                let (status, output) = native_sign(&profile, &path, false).await;
+                assert_eq!(status, 1, "{output}");
+                assert_eq!(
+                    output["error"]["code"],
+                    if installed {
+                        "policy.policy_file_parse_failed"
+                    } else {
+                        "policy.protections_chain_mismatch"
+                    },
+                    "{output}"
+                );
+                let message = output["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.starts_with(&format!(
+                        "the protections of policy file {} do not fit this profile (",
+                        path.display()
+                    )),
+                    "{message}"
+                );
+                assert!(message.ends_with("No file was written."));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+            }
+        }
+        for legacy in [false, true] {
+            keyring_mock::install().unwrap();
+            enroll_owner_pubkey("operator", &owner);
+            let body = protected_testnet_unbound_body(Some("stellar:testnet"))
+                .replace("ttl_secs = 3600", "ttl_secs = 86401");
+            let body = if legacy {
+                body.replace("[protections", "[mainnet")
+            } else {
+                body
+            };
+            let path = home.path().join("policy.toml");
+            std::fs::write(&path, &body).unwrap();
+            let _trap = SecretTrapGuard::arm();
+            let (status, output) = native_sign(&profile, &path, false).await;
+            assert_eq!(status, 1, "{output}");
+            assert_eq!(output["error"]["code"], "policy.mainnet_minimum_unmet");
+            assert_eq!(
+                output["error"]["message"],
+                format!(
+                    "policy file {} does not meet the minimum protected policy (policy.mainnet_minimum_unmet: requirement=rule_ttl, rule=Some(0)); correct the policy, then sign again. No file was written.",
+                    path.display()
+                )
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        }
+        keyring_mock::install().unwrap();
+        enroll_owner_pubkey("operator", &owner);
+        let path = home.path().join("policy.toml");
+        std::fs::write(&path, policy_body("operator")).unwrap();
+        let mainnet = provisioning_profile();
+        let (status, output) = native_sign(&mainnet, &path, false).await;
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(
+            output["data"]["warnings"],
+            serde_json::json!(["Mainnet writes require a v2 policy body with [mainnet]."])
+        );
+        assert_eq!(
+            load_signed_policy(&path, "operator", &owner, &mainnet.network_passphrase)
+                .unwrap()
+                .version,
+            1
+        );
+    }
+
     fn protected_testnet_profile(name: &str) -> Profile {
         let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a")
             .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
@@ -3182,6 +3345,9 @@ pub(super) mod tests {
             include_str!("../../../../stellar-agent-core/tests/fixtures/policy-v2.toml")
                 .parse()
                 .unwrap();
+        for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+            rule["match"]["chain"] = toml_edit::value("stellar:testnet");
+        }
         doc.remove("sequence");
         let table = doc.remove("mainnet").unwrap();
         doc.insert("protections", table);

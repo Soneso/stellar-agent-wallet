@@ -104,6 +104,14 @@ a different profile than intended.
 
 A mainnet profile or a protected testnet profile loads only through `--profile <name>`. `STELLAR_AGENT_PROFILE` never selects one, and a protected `default.toml` needs `--profile default`. Keep the filename: its identity is bound to its keyring entries.
 
+Both builds verify protected version 2 policy minimums and selected installation
+bindings. Enabled mainnet starts with read access when `mainnet-write` is off.
+Its writes refuse with `network.mainnet_write_forbidden`.
+Protected testnet keeps its verified evidence and read access, uses no mainnet
+write context, and retains `profile.protected_writes_unavailable` for writes.
+Protected testnet V1 initialization refuses because installation binding and
+approval-credential enrollment are unavailable.
+
 Implicit selection of a protected profile exits with `profile.mainnet_requires_explicit_profile`.
 The message names the selection source and the recovery command:
 `stellar-agent-mcp --profile <name>`.
@@ -610,8 +618,9 @@ commit within 90 seconds of the preview.
 | `simulation.divergence` | The rebuilt envelope differs from the presented bytes, or, for a stored intent, the ledger no longer matches it (a claimable balance that changed). |
 | `simulation.deadline_invalid` | The mainnet envelope has no valid on-chain deadline. Simulate again for a fresh envelope. |
 
-Feature-on startup loads the mainnet write context for a verified enabled
-profile. Failed enablement or policy checks abort startup. Admission refusals
+Feature-on startup loads the mainnet write context only for an actual-mainnet
+profile with verified enablement. Protected testnet retains verification evidence
+without that context. Failed enablement or policy checks abort startup. Admission refusals
 use `network.mainnet_write_forbidden` for unsupported tools or missing V1 engine,
 verified policy, enablement, enabled context, or profiles directory. A stored
 or merged `oracle_provider_url` that is absent or names another host than the
@@ -1085,7 +1094,7 @@ envelope.
 | `stellar_claim_commit` | Recheck record, witness, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances for an account. | Read-only. |
 | `stellar_friendbot` | Fund a testnet account via Friendbot. HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, returns `network.friendbot_account_already_funded`. Check the balance of an account created by an earlier attempt. | Mutating, testnet-only; gated. |
-| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and update the wallet's record of it, by its receipt or, when the receipt is missing, by its reservation. The way out of `submission.tx_timeout`. A reported failure or missing transaction alone does not release possible spending. Reports `record.release_code` for an accounting disposition such as `submission.accounting_expired`, `record.settlement_evidence: "unavailable"` with an optional `record.settlement_decision_id`, and `reservation` for a hold that remains. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet the call reconciles only with the startup enablement record and a fresh check of it, which refuses with `network.mainnet_write_forbidden`; without a record it answers from the stored state and the primary's lookup. | Reads the chain and writes the wallet's record; moves no value and never sends. Not annotated read-only. |
+| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and update the wallet's record of it, by its receipt or, when the receipt is missing, by its reservation. The way out of `submission.tx_timeout`. A reported failure or missing transaction alone does not release possible spending. Reports `record.release_code` for an accounting disposition such as `submission.accounting_expired`, `record.settlement_evidence: "unavailable"` with an optional `record.settlement_decision_id`, and `reservation` for a hold that remains. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet the call reconciles only with the startup mainnet write context, verified policy, enablement record, profiles directory, and a successful freshness check, which refuses with `network.mainnet_write_forbidden`; without those startup prerequisites it answers from the stored state and the primary's lookup. | Reads the chain and writes the wallet's record; moves no value and never sends. Not annotated read-only. |
 
 `stellar_claim_commit` witnesses the source account and complete fresh
 claimable-balance record. It does not re-read the source trustline at commit.

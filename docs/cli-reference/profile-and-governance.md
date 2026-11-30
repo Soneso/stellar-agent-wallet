@@ -52,7 +52,7 @@ State-changing (writes the profile file; no network, no keyring). Creates and pe
 - `--network <testnet|mainnet>`: target network (default `testnet`).
 - `--protections <standard|mainnet-equivalent>`: protection level for the new profile. On testnet, `mainnet-equivalent` writes a schema version 3 profile with `protections = "mainnet-equivalent"`. On mainnet, `standard` refuses with `validation.config_invalid`, and `mainnet-equivalent` writes the same version 2 profile as omitting the flag.
 - `--rpc-url <URL>`: optional on testnet, where an omitted value takes the testnet endpoint; required with `--network mainnet`, which has no default endpoint. The URL must use `http` or `https`, and `https` on mainnet. The flag parser refuses credentials.
-- `--engine <v1|noop>`: policy engine (default `v1`). See the `[policy]` block in [profiles.md](../profiles.md). On a V1 profile, the MCP server starts once the owner key is enrolled and the owner-signed policy loads; the rest of the [V1 setup](../profiles.md#opt-in-to-v1) gates approvals and signing. For V1, `next_steps` adds `profile enroll-owner-key`, `profile rotate-attestation-key`, a step to [create the policy file](../profiles.md#create-the-v1-policy-file) `policies/<name>.toml`, then `profile sign-policy`. On mainnet `init` has already written that file, so the step asks to review the generated `version = 2` body instead. On a protected testnet profile, the step asks to create a `version = 2` body with a `[protections]` table carrying `chain = "stellar:testnet"`. On mainnet, `next_steps` also ends with `profile bind-signer` and with setting `oracle_provider_url` and its provider records. A testnet `noop` profile supports server startup and read access immediately. Mint the audit key with `profile rotate-audit-key` before `profile enroll-signer` so enrollment writes its audit row. Then run `profile rotate-nonce-key` before MCP payment simulation.
+- `--engine <v1|noop>`: policy engine (default `v1`). See the `[policy]` block in [profiles.md](../profiles.md). On a V1 profile, the MCP server starts once the owner key is enrolled and the owner-signed policy loads; the rest of the [V1 setup](../profiles.md#opt-in-to-v1) gates approvals and signing. For V1, `next_steps` adds `profile enroll-owner-key`, `profile rotate-attestation-key`, a step to [create the policy file](../profiles.md#create-the-v1-policy-file) `policies/<name>.toml`, then `profile sign-policy`. On mainnet `init` has already written that file, so the step asks to review the generated `version = 2` body instead. Protected testnet V1 initialization refuses because installation binding and approval-credential enrollment are unavailable. Use explicit `--engine noop` to author a protected testnet profile. On mainnet, `next_steps` also ends with `profile bind-signer` and with setting `oracle_provider_url` and its provider records. A testnet `noop` profile supports server startup and read access immediately. Mint the audit key with `profile rotate-audit-key` before `profile enroll-signer` so enrollment writes its audit row. Then run `profile rotate-nonce-key` before MCP payment simulation.
 - `--preset <NAME>`: spending preset of the generated policy body (default `api-day`). Each `-week` preset fits an agent left unattended for a week. The presets are listed in [Mainnet policy body](../profiles.md#mainnet-policy-body).
 - `--asset <USDC|XLM>`: asset of the caps (default `USDC`).
 - `--tolerated-loss <AMOUNT>` and `--typical-payment <AMOUNT>`: the XLM amounts the caps derive from. USDC presets carry their own amounts and refuse these flags.
@@ -90,7 +90,7 @@ See [Thresholds and fees](../profiles.md#thresholds-and-fees) for the commands t
 
 The signer and nonce keyring coordinates are named `stellar-agent-signer-<name>` / `stellar-agent-nonce-<name>`, each seeded with the placeholder account `"default"`. The signer's eventual G-strkey is not known until a seed is enrolled (see `profile enroll-signer` below). The five security-substrate references (`audit_log_hash_chain_key_id`, `policy_owner_key_id`, `attestation_key_id`, `counterparty_cache_key_id`, `policy_window_state_key_id`) are derived from the profile name the same way `profile migrate` derives them.
 
-`init` writes the `audit_log_hash_chain_key_id` coordinate; `profile rotate-audit-key <name>` mints the key material. On both engines, `next_steps` lists `rotate-audit-key`, then `enroll-signer`, then `rotate-nonce-key`. For a protected testnet profile (`--network testnet --protections mainnet-equivalent`), `next_steps` starts with a notice that actions that sign or submit refuse with `profile.protected_writes_unavailable`. With engine `v1`, its policy-file step asks for a version 2 policy body with a `[protections]` table carrying `chain = "stellar:testnet"`. A version 1 body or a body without the table refuses there. The audit key must exist before the first key-writing command so its audit row is written. Every value-moving signing verb requires the audit key before signing or submitting, refusing `audit.chain_key_unavailable` otherwise. MCP payment simulation requires the commit-nonce key.
+`init` writes the `audit_log_hash_chain_key_id` coordinate; `profile rotate-audit-key <name>` mints the key material. On both engines, `next_steps` lists `rotate-audit-key`, then `enroll-signer`, then `rotate-nonce-key`. For a protected testnet profile (`--network testnet --protections mainnet-equivalent`), `next_steps` starts with a notice that actions that sign or submit refuse with `profile.protected_writes_unavailable`. With explicit or default engine `v1`, initialization refuses because installation binding and approval-credential enrollment are unavailable. Protected testnet `noop` initialization remains available. The audit key must exist before the first key-writing command so its audit row is written. Every value-moving signing verb requires the audit key before signing or submitting, refusing `audit.chain_key_unavailable` otherwise. MCP payment simulation requires the commit-nonce key.
 
 `init` refuses, without writing or modifying anything, if `<name>.toml` already exists; the write itself is no-clobber, so a file appearing concurrently is never overwritten either.
 
@@ -105,14 +105,15 @@ The flag parser refuses a malformed `--rpc-url`, or one that carries credentials
 3. `validation.mainnet_rpc_url_required` if `--network mainnet` is selected without `--rpc-url`.
 4. `validation.profile_already_exists` if the named profile already exists.
 5. `validation.config_invalid` if the resolved `rpc_url` breaks the endpoint rule: it must use `http` or `https`, and on mainnet `https` with no username or password (see [Loader source order](../profiles.md#loader-source-order)).
-6. `validation.usage_error` if a preset flag or `--output` is given outside `--network mainnet --engine v1`.
-7. `profile.preset_invalid` for an unknown preset, a malformed amount, or an amount flag on a USDC preset. It also covers `--unlisted-budget yes` on a preset other than api, a derived limit of zero, and an answer outside the accepted set.
-8. `profile.preset_input_required` for a missing XLM amount or api answer that no terminal can supply.
-9. `internal.unexpected_state` if the generated policy body does not load.
-10. `profile.spending_preview_unwritable` if the preview cannot be written to stderr.
-11. `profile.policy_already_exists` if the policy file holds other content, and `profile.preset_write_failed` if it cannot be written.
+6. `validation.config_invalid`, component `protections`, for protected testnet with explicit or default engine `v1`. Installation binding and approval-credential enrollment are unavailable.
+7. `validation.usage_error` if a preset flag or `--output` is given outside `--network mainnet --engine v1`.
+8. `profile.preset_invalid` for an unknown preset, a malformed amount, or an amount flag on a USDC preset. It also covers `--unlisted-budget yes` on a preset other than api, a derived limit of zero, and an answer outside the accepted set.
+9. `profile.preset_input_required` for a missing XLM amount or api answer that no terminal can supply.
+10. `internal.unexpected_state` if the generated policy body does not load.
+11. `profile.spending_preview_unwritable` if the preview cannot be written to stderr.
+12. `profile.policy_already_exists` if the policy file holds other content, and `profile.preset_write_failed` if it cannot be written.
 
-Each exits `1`. Refusals 1 to 10 write nothing, and refusal 11 writes no profile. A failed profile write (I/O error, unwritable directory) exits `1` with an internal error, after the policy file is written.
+Each exits `1`. Refusals 1 to 11 write nothing, and refusal 12 writes no profile. A failed profile write (I/O error, unwritable directory) exits `1` with an internal error, after the policy file is written.
 
 On mainnet, `init` lists a review step for the generated policy file in place of the create step. It reads:
 
@@ -502,8 +503,8 @@ Additional refusals:
 
 - `sign_policy.sequence_exhausted`: the previous maximum is `i64::MAX`.
 - `policy.mainnet_table_on_testnet`: a standard testnet profile carries `[protections]` or `[mainnet]`.
-- `policy.protections_chain_mismatch`: a protected testnet profile omits the protections table, or the table's `chain` value disagrees with the profile's chain.
-- `policy.mainnet_minimum_unmet`: an enabled mainnet policy omits a restriction.
+- `policy.protections_chain_mismatch`: Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain.
+- `policy.mainnet_minimum_unmet`: a protected version 2 policy with a protections table omits a restriction, in either build.
   A `[protections]` or `[mainnet]` table without `approval_credentials` refuses with
   `requirement=approval_credentials` in either build.
 - `sign_policy.canonicalization_failed` also reports an empty or malformed
@@ -596,7 +597,7 @@ The command writes `Policy owner seed (hidden): ` to stderr and reads the seed f
 
 The prompt can wait for minutes, and a hand edit, a profile save, or a pin advance takes no authoring guard. After the prompt and before signing, the command repeats the checks of the file, the profile, the pin, and the prepared body. The signed body must equal the previewed body, and the rendered text must verify against the enrolled owner. Either failure refuses with `sign_policy.policy_body_invalid`. The command then reloads the profile once more and takes the policy-state lock, which every pin writer takes. Under that lock it compares the pin, reads the file again, and replaces it atomically. The lock order is the authoring lock, then the policy-state lock. A difference refuses with `profile.policy_changed_during_edit`; a write failure refuses with `sign_policy.policy_file_write_failed`.
 
-**Draft path.** An unsigned body carries no authority, so the command reads no keyring entry, pin, or seed, and needs no terminal. The edited draft must pass the loader's unsigned checks for the profile, or it refuses with `sign_policy.policy_body_invalid`. The draft keeps its own sequence and gains no `signature`. The mainnet minimum and the `[mainnet]` fields are checked when the owner signs the draft. After the preview, the command takes the guard, reads the file and the profile again, and replaces the file. A difference refuses with `profile.policy_changed_during_edit`. Every draft outcome writes `Next: stellar-agent profile sign-policy --profile <NAME> --secret-env <VAR>` to stderr.
+**Draft path.** An unsigned body carries no authority, so the command reads no keyring entry, pin, or seed, and needs no terminal. The edited draft must pass the loader's unsigned checks for the profile, or it refuses with `sign_policy.policy_body_invalid`. The draft keeps its own sequence and gains no `signature`. Both builds check the protected-policy minimum and the fields under either protections-table spelling when the owner signs the draft. After the preview, the command takes the guard, reads the file and the profile again, and replaces the file. A difference refuses with `profile.policy_changed_during_edit`. Every draft outcome writes `Next: stellar-agent profile sign-policy --profile <NAME> --secret-env <VAR>` to stderr.
 
 **Output.** Every success exits `0` with `profile`, `recipient`, `kind`, `changed`, `signed`, `policy_path`, `updated_rules`, `kinds_added`, `split_rules`, `edit_scope`, `ungated_tools`, `denied_tools`, `spending_summary`, and `warnings`. Rule indexes are zero-based. A signed change adds `owner_address`, `previous_sequence`, `sequence`, and `digest`, and its summary reads `authority_status = "verified"`. With a `total_budget` criterion, `warnings` adds `The changed policy digest starts a new total_budget allocation.` The allocation follows the signed body digest, and the new sequence changes that digest. A draft adds `next_steps` with the `profile sign-policy` command, and its summary reads `"draft"`. A note that cannot be written to stderr leaves the exit status `0`.
 
@@ -665,9 +666,11 @@ the policy with the profile, the normalized endpoint host, the oracle host,
 and the nonce digest. The oracle host is the host of `oracle_provider_url`,
 normalized as the endpoint host is: lowercase, with a nondefault port. A bound
 policy carries `profile`, `endpoint_host`, and `oracle_host` in its
-`[protections]` or `[mainnet]` table. Running `--rotate` on a bound policy
-keeps its signed hosts and replaces only the nonce digest. Running `--rotate`
-on any other policy writes the full binding. The result reports `endpoint_host`
+`[protections]` or `[mainnet]` table.
+A missing protections table, or absence of any of `profile`, `endpoint_host`
+and `oracle_host`, causes full binding.
+A table containing those three keys retains its hosts during rotation and receives
+a new nonce digest, regardless of the keys' value types. The result reports `endpoint_host`
 and `oracle_host` as the written policy carries them, or `null` when a kept
 field is not a string. A stored `oracle_provider_url` without a host does not
 load, and the ceremony refuses it with `profile.enable_mainnet_precondition`

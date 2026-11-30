@@ -1,5 +1,11 @@
 # MCP tools
 
+Both builds verify protected version 2 policy minimums and selected installation
+bindings. Enabled mainnet starts with read access when `mainnet-write` is off.
+Its writes refuse with `network.mainnet_write_forbidden`.
+Protected testnet retains verified evidence and read access, uses no mainnet
+write context, and refuses writes with `profile.protected_writes_unavailable`.
+
 See [Mainnet configurations and scope](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions. Per tool on
 `stellar:mainnet`:
@@ -340,8 +346,9 @@ with `simulation.deadline_invalid`; simulate again for a fresh envelope.
 | `simulation.divergence` | The rebuilt envelope differs from the presented bytes. |
 | `simulation.deadline_invalid` | The mainnet envelope has no valid on-chain deadline. Simulate again for a fresh envelope. |
 
-Feature-on startup loads the mainnet write context for a verified enabled
-profile. Failed enablement or policy checks abort startup. Admission refusals
+Feature-on startup loads the mainnet write context only for an actual-mainnet
+profile with verified enablement. Protected testnet retains verification evidence
+without that context. Failed enablement or policy checks abort startup. Admission refusals
 use `network.mainnet_write_forbidden` for unsupported tools or missing V1 engine,
 verified policy, enablement, enabled context, or profiles directory. A stored
 or merged `oracle_provider_url` that is absent or names another host than the
@@ -562,7 +569,7 @@ requests, key access, or state writes.
 | `stellar_create_account_commit` | Verify the nonce, re-check the envelope, sign, submit. | Signs and submits. Two-phase; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances. | Read-only. |
 | `stellar_friendbot` | Fund a testnet account via Friendbot. | Mutating, testnet-only; gated. |
-| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and, on testnet, record a reported success, by its receipt or, when the receipt is missing, by its reservation. Returns `record` (with `release_code`, `settlement_evidence: "unavailable"` and an optional `settlement_decision_id`) and `reservation`. `record` is display data and authenticates no settlement. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional transaction lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet it reconciles only with the startup enablement record and a fresh check of it, which refuses with `network.mainnet_write_forbidden`; without a record it answers from the stored state and the primary's lookup. | Reads the chain, writes the wallet's record; moves no value and never sends. The way out of `submission.tx_timeout`. |
+| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and, on testnet, record a reported success, by its receipt or, when the receipt is missing, by its reservation. Returns `record` (with `release_code`, `settlement_evidence: "unavailable"` and an optional `settlement_decision_id`) and `reservation`. `record` is display data and authenticates no settlement. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional transaction lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet it reconciles only with the startup mainnet write context, verified policy, enablement record, profiles directory, and a successful freshness check, which refuses with `network.mainnet_write_forbidden`; without those startup prerequisites it answers from the stored state and the primary's lookup. | Reads the chain, writes the wallet's record; moves no value and never sends. The way out of `submission.tx_timeout`. |
 
 `stellar_transaction_status` refuses with `submission.record_unavailable` when the spending-window file cannot be read.
 

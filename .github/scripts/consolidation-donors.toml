@@ -1,7 +1,7 @@
 # The consolidation donor manifest. check-consolidation.py checks it; see its docstring.
 schema = 1
 baseline = "0ddf274f0b36d964e19a1ba7e3898157115caa8e"
-landed = ["consolidation-gates", "consolidation-donors", "protection-requirements"]
+landed = ["consolidation-gates", "consolidation-donors", "protection-requirements", "signed-policy-chain-binding", "audit-acquisition-core", "operation-provenance-storage", "feature-independent-policy-verification"]
 
 # Changes in merge order.
 change = [

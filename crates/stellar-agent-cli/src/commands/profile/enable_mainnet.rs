@@ -128,8 +128,11 @@ pub struct EnableMainnetArgs {
     /// Inspect installation nonce presence without changing persisted state.
     #[arg(long, conflicts_with_all = ["check", "rotate"])]
     state: bool,
-    /// Replace the installation nonce and bind the policy to it. A policy
-    /// whose protections table lacks a binding key is bound in full.
+    /// Replace the installation nonce and bind the policy to it.
+    /// A missing protections table, or absence of any of `profile`,
+    /// `endpoint_host` and `oracle_host`, causes full binding.
+    /// A table containing those three keys retains its hosts during rotation
+    /// and receives a new nonce digest.
     #[arg(long)]
     rotate: bool,
 }
@@ -1595,6 +1598,30 @@ mod tests {
             check["status"].as_str().unwrap().to_owned(),
             check["detail"].as_str().map(str::to_owned),
         )
+    }
+
+    #[test]
+    #[serial]
+    fn enablement_check_reports_minimum_before_pin_in_both_builds() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let mut fixture = Fixture::new();
+        fixture.sign(&FULL.replace("ttl_secs = 3600", "ttl_secs = 86401"));
+        fixture.args.check = true;
+        let output = fixture.run().unwrap();
+        assert_eq!(output["valid"], false);
+        let verified = check_of(&output, "verified_policy");
+        assert_eq!(verified.0, "failed");
+        assert!(
+            verified
+                .1
+                .unwrap()
+                .contains("requirement=rule_ttl, rule=Some(0)")
+        );
+        assert_eq!(check_of(&output, "rule_ttl").0, "failed");
+        assert_eq!(check_of(&output, "pin").0, "not_evaluated");
+        assert_eq!(check_of(&output, "enablement").0, "not_evaluated");
+        assert_eq!(fixture.pin(), PinState::Absent);
     }
 
     #[test]
@@ -4864,10 +4891,8 @@ mod tests {
                 _ => unreachable!(),
             }
             let body = doc.to_string();
-            let applicable = defect != "minimum" || cfg!(feature = "mainnet-write");
             let core_code = match defect {
-                "credentials" => "policy.mainnet_minimum_unmet",
-                "fee" | "ttl" | "thresholds" | "minimum" if cfg!(feature = "mainnet-write") => {
+                "credentials" | "fee" | "ttl" | "thresholds" | "minimum" => {
                     "policy.mainnet_minimum_unmet"
                 }
                 _ => "policy.policy_file_parse_failed",
@@ -4883,14 +4908,10 @@ mod tests {
             let (status, output) =
                 super::super::sign_policy::tests::native_sign(&profile, &fixture.path(), false)
                     .await;
-            if applicable {
-                assert_eq!(status, 1, "{defect}: {output}");
-                assert_eq!(output["error"]["code"], signing_code, "{defect}: {output}");
-                assert_eq!(std::fs::read_to_string(fixture.path()).unwrap(), body);
-                assert_eq!(fixture.pin(), PinState::Absent);
-            } else {
-                assert_eq!(status, 0, "{output}");
-            }
+            assert_eq!(status, 1, "{defect}: {output}");
+            assert_eq!(output["error"]["code"], signing_code, "{defect}: {output}");
+            assert_eq!(std::fs::read_to_string(fixture.path()).unwrap(), body);
+            assert_eq!(fixture.pin(), PinState::Absent);
             if defect == "keys" {
                 std::fs::write(
                     fixture.path(),
@@ -4908,15 +4929,11 @@ mod tests {
             }
             let signed = std::fs::read(fixture.path()).unwrap();
             let result = fixture.run();
-            if applicable {
-                assert_eq!(result.unwrap_err().0, core_code, "{defect}");
-                assert_eq!(std::fs::read(fixture.path()).unwrap(), signed);
-                assert_eq!(fixture.pin(), PinState::Absent);
-                assert!(get(&fixture.nonce_ref()).is_none());
-                assert!(!fixture.dir.path().join("audit.jsonl").exists());
-            } else {
-                result.unwrap();
-            }
+            assert_eq!(result.unwrap_err().0, core_code, "{defect}");
+            assert_eq!(std::fs::read(fixture.path()).unwrap(), signed);
+            assert_eq!(fixture.pin(), PinState::Absent);
+            assert!(get(&fixture.nonce_ref()).is_none());
+            assert!(!fixture.dir.path().join("audit.jsonl").exists());
         }
     }
 

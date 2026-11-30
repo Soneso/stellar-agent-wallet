@@ -576,7 +576,7 @@ fn build_counterparty_resolver(profile: &Profile) -> Arc<dyn CounterpartyResolve
 /// - [`BuildRegistryError::PolicyDirResolutionFailed`]: OS state directory
 ///   could not be determined.
 /// - [`BuildRegistryError::PolicyFileLoadFailed`]: policy file I/O,
-///   signature verification, the minimum mainnet policy, or the pin
+///   signature verification, the minimum protected policy, or the pin
 ///   comparison failed.
 /// - [`BuildRegistryError::UnsupportedEngineKind`]: the profile names an
 ///   unknown `PolicyEngineKind` variant.
@@ -898,8 +898,9 @@ impl WalletServer {
 
     /// Constructs the server for the startup's profile selection: `source` is
     /// how the profile name was selected and `profile_dir` holds the profile
-    /// file. In a `mainnet-write` build, the policy engine runs installation
-    /// verification for a mainnet profile with a verified mainnet body.
+    /// file. Both builds verify installation bindings for protected profiles
+    /// with a verified protections table. Evidence is retained for read access.
+    /// A mainnet write context also requires the build capability and mainnet chain.
     ///
     /// # Errors
     /// Returns the errors of [`WalletServer::new`], and
@@ -967,7 +968,10 @@ impl WalletServer {
             })
             .transpose()?;
         let (built, policy_path) = build_policy_engine(&profile, policy_dir_override, selection)?;
-        let mainnet_context = if built.enablement.is_some() {
+        let mainnet_context = if stellar_agent_core::build_info::MAINNET_WRITE
+            && profile.chain_id.is_mainnet()
+            && built.enablement.is_some()
+        {
             let (resolved, directory) = resolved
                 .as_ref()
                 .zip(selection.map(|(_, dir)| dir))
@@ -1835,10 +1839,11 @@ impl WalletServer {
     /// recovery stage and its release.
     ///
     /// Off mainnet the answer is `true`. On mainnet it is `true` only when
-    /// the startup enablement record exists and
+    /// the startup mainnet write context, verified policy, enablement record,
+    /// and profiles directory all exist and
     /// [`Self::verify_mainnet_freshness`] succeeds; the steps then use the
-    /// startup snapshot clients, whose hosts that record binds. Without a
-    /// record it is `false`.
+    /// startup snapshot clients, whose hosts that record binds. Missing any
+    /// prerequisite returns `false`, including in feature-off builds.
     ///
     /// # Errors
     /// The freshness refusal the value tools give,
@@ -2069,6 +2074,351 @@ mod tests {
     use stellar_agent_core::profile::schema::{MINIMUM_FLOOR, Profile};
 
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn selected_enabled_profiles_preserve_read_only_startup() {
+        selected_profiles_startup(false, None).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn selected_enabled_profiles_make_no_write_rpc() {
+        selected_profiles_startup(true, None).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn selected_mainnet_without_identity_checks_binding_only_with_write_context() {
+        selected_profiles_startup(false, Some((true, false, true))).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn selected_mainnet_without_enablement_has_no_write_context() {
+        selected_profiles_startup(false, Some((true, false, false))).await;
+    }
+
+    async fn selected_profiles_startup(count_rpc: bool, only_case: Option<(bool, bool, bool)>) {
+        use ed25519_dalek::SigningKey;
+        use sha2::Digest as _;
+        use stellar_agent_core::policy::v1::canonical::canonical_bytes;
+        use stellar_agent_core::profile::{
+            ProtectionSetting,
+            name::ProfileNameSource,
+            schema::{default_policy_dir, default_profile_dir, mainnet_enablement_entry_ref},
+        };
+        fn fixture_state(root: &Path) -> Vec<(std::path::PathBuf, [u8; 32])> {
+            let mut image = Vec::new();
+            for entry in std::fs::read_dir(root).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    image.extend(fixture_state(&path));
+                } else {
+                    image.push((
+                        path.clone(),
+                        sha2::Sha256::digest(std::fs::read(&path).unwrap()).into(),
+                    ));
+                }
+            }
+            image.sort();
+            image
+        }
+        for (mainnet, identity_written, enabled) in [
+            (false, true, true),
+            (true, true, true),
+            (true, false, true),
+            (true, false, false),
+        ] {
+            if only_case.is_some_and(|case| case != (mainnet, identity_written, enabled)) {
+                continue;
+            }
+            let counter =
+                count_rpc.then(|| stellar_agent_test_support::ConnectionCounter::start().unwrap());
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let account = stellar_strkey::ed25519::PublicKey([21; 32]).to_string();
+            let mut profile = if mainnet {
+                Profile::builder_mainnet_named(
+                    "operator",
+                    "https://rpc.example.invalid",
+                    "stellar-agent-signer-operator",
+                    &account,
+                    "n",
+                    "a",
+                )
+                .build()
+            } else {
+                Profile::builder_testnet_named(
+                    "operator",
+                    "stellar-agent-signer-operator",
+                    &account,
+                    "n",
+                    "a",
+                )
+                .protections(ProtectionSetting::MainnetEquivalent)
+                .rpc_url("https://rpc.example.invalid")
+                .build()
+            };
+            stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hooks = [
+                &profile.mcp_signer_default,
+                &profile.mcp_nonce_key_alias,
+                &profile.attestation_key_id,
+                &profile.policy_window_state_key_id,
+                &profile.audit_log_hash_chain_key_id,
+            ]
+            .into_iter()
+            .map(|entry| {
+                let reads = reads.clone();
+                stellar_agent_test_support::keyring_mock::ReadHook::new(
+                    &entry.service,
+                    &entry.account,
+                    Arc::new(move || {
+                        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }),
+                )
+            })
+            .collect();
+            stellar_agent_test_support::keyring_mock::install_with_read_hooks(hooks).unwrap();
+            let profiles = default_profile_dir().unwrap();
+            stellar_agent_core::profile::loader::save_to_dir("operator", &profile, &profiles)
+                .unwrap();
+            let key = SigningKey::from_bytes(&[11; 32]);
+            let owner = profile.policy_owner_key_id.clone();
+            keyring_core::Entry::new(&owner.service, &owner.account)
+                .unwrap()
+                .set_password(
+                    &stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()).to_string(),
+                )
+                .unwrap();
+            let identity = stellar_agent_core::profile::schema::signer_identity_entry_ref(
+                &profile.mcp_signer_default,
+            );
+            let record =
+                stellar_agent_core::profile::signer_identity::SignerIdentityRecord::signed_for_test(
+                    [21; 32], "operator", &profile, &key,
+                );
+            if identity_written {
+                keyring_core::Entry::new(&identity.service, &identity.account)
+                    .unwrap()
+                    .set_password(&record.render().unwrap())
+                    .unwrap();
+            }
+            let mut body = include_str!("../../stellar-agent-core/tests/fixtures/policy-v2.toml")
+                .replace(
+                    &"0".repeat(64),
+                    &stellar_agent_core::hex::encode(&sha2::Sha256::digest(b"installation-nonce")),
+                );
+            if !mainnet {
+                body = body
+                    .replace("stellar:mainnet", "stellar:testnet")
+                    .replace("[mainnet]", "[mainnet]\nchain = \"stellar:testnet\"");
+            }
+            let chain = profile.chain_id.caip2_str();
+            if !enabled {
+                let mut document: toml_edit::DocumentMut = body.parse().unwrap();
+                document.remove("mainnet");
+                body = document.to_string();
+            }
+            body.push_str(&format!("\n[[rules]]\nmatch = {{ chain = \"{chain}\", tool = \"stellar_sep43_get_network\" }}\ncriteria = []\ndecision = \"allow\"\n"));
+            let signature = stellar_agent_core::policy::v1::signature::sign(
+                &stellar_agent_core::policy::v1::signature::digest(
+                    &canonical_bytes(&body).unwrap(),
+                ),
+                &key,
+            );
+            let policies = default_policy_dir().unwrap();
+            std::fs::create_dir_all(&policies).unwrap();
+            std::fs::write(
+                policies.join("operator.toml"),
+                format!(
+                    "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+                    stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()),
+                    stellar_agent_core::hex::encode(&signature)
+                ),
+            )
+            .unwrap();
+            if enabled {
+                drop(WalletServer::new(profile.clone()).unwrap());
+            }
+            let nonce = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+            if enabled {
+                keyring_core::Entry::new(&nonce.service, &nonce.account)
+                    .unwrap()
+                    .set_password("installation-nonce")
+                    .unwrap();
+            }
+            let server = if let Some(counter) = &counter {
+                let endpoint = counter.https_uri();
+                WalletServer::new_with_selection_and_routes_for_test(
+                    profile.clone(),
+                    ProfileNameSource::Flag,
+                    &profiles,
+                    &[
+                        ("rpc.example.invalid", &endpoint),
+                        ("oracle.example.invalid", &endpoint),
+                    ],
+                )
+            } else {
+                WalletServer::new_with_selection(
+                    profile.clone(),
+                    ProfileNameSource::Flag,
+                    &profiles,
+                )
+            };
+            if mainnet
+                && enabled
+                && !identity_written
+                && stellar_agent_core::build_info::MAINNET_WRITE
+            {
+                let error = server
+                    .err()
+                    .expect("a write context requires signer identity");
+                assert!(error.to_string().contains("signer"), "{error}");
+                continue;
+            }
+            let server = server.unwrap();
+            assert!(server.verified_policy.is_some());
+            assert_eq!(
+                server.enablement.as_ref().map(|record| record.profile()),
+                enabled.then_some("operator")
+            );
+            assert_eq!(
+                server.mainnet_context.is_some(),
+                mainnet && enabled && stellar_agent_core::build_info::MAINNET_WRITE
+            );
+            use rmcp::ServiceExt as _;
+            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+            let (client_io, server_io) = tokio::io::duplex(1 << 20);
+            let task = tokio::spawn(async move {
+                server
+                    .serve(tokio::io::split(server_io))
+                    .await
+                    .unwrap()
+                    .waiting()
+                    .await
+                    .unwrap();
+            });
+            let (read, mut write) = tokio::io::split(client_io);
+            let mut lines = BufReader::new(read).lines();
+            async fn request(
+                write: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+                lines: &mut tokio::io::Lines<
+                    BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+                >,
+                id: u64,
+                method: &str,
+                params: Value,
+            ) -> Value {
+                let mut bytes = serde_json::to_vec(&serde_json::json!({
+                    "jsonrpc": "2.0", "id": id, "method": method, "params": params
+                }))
+                .unwrap();
+                bytes.push(b'\n');
+                write.write_all(&bytes).await.unwrap();
+                loop {
+                    let line =
+                        tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap();
+                    let value: Value = serde_json::from_str(&line).unwrap();
+                    if value["id"] == id {
+                        return value;
+                    }
+                }
+            }
+            let initialized = request(
+                &mut write,
+                &mut lines,
+                1,
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": "2024-11-05", "capabilities": {},
+                    "clientInfo": {"name": "startup-regression", "version": "0"}
+                }),
+            )
+            .await;
+            assert!(initialized.get("result").is_some(), "{initialized}");
+            write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .await
+                .unwrap();
+            let read = request(
+                &mut write,
+                &mut lines,
+                2,
+                "tools/call",
+                serde_json::json!({
+                    "name": "stellar_sep43_get_network", "arguments": {"chain_id": chain}
+                }),
+            )
+            .await;
+            assert_eq!(read["result"]["isError"], false, "{read}");
+            let value: Value =
+                serde_json::from_str(read["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(
+                value["data"]["network"],
+                if mainnet { "PUBLIC" } else { "TESTNET" }
+            );
+            assert_eq!(
+                value["data"]["networkPassphrase"],
+                profile.network_passphrase
+            );
+            if !mainnet || !stellar_agent_core::build_info::MAINNET_WRITE {
+                reads.store(0, std::sync::atomic::Ordering::SeqCst);
+                let state = fixture_state(home.path());
+                let connections = counter.as_ref().map(|counter| counter.accepted().unwrap());
+                for (index, (name, arguments)) in
+                    crate::tools::mainnet_entry_refusal_tests::startup_write_cases(chain)
+                        .into_iter()
+                        .enumerate()
+                {
+                    let response = request(
+                        &mut write,
+                        &mut lines,
+                        index as u64 + 3,
+                        "tools/call",
+                        serde_json::json!({
+                            "name": name, "arguments": arguments
+                        }),
+                    )
+                    .await;
+                    let value: Value = serde_json::from_str(
+                        response["result"]["content"][0]["text"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        value["error"]["code"],
+                        if mainnet {
+                            "network.mainnet_write_forbidden"
+                        } else {
+                            "profile.protected_writes_unavailable"
+                        },
+                        "{name}: {value}"
+                    );
+                    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0, "{name}");
+                    assert_eq!(
+                        fixture_state(home.path()),
+                        state,
+                        "{name}: persisted state changed"
+                    );
+                    assert_eq!(
+                        counter.as_ref().map(|counter| counter.accepted().unwrap()),
+                        connections,
+                        "{name}"
+                    );
+                }
+            }
+            drop(write);
+            drop(lines);
+            task.await.unwrap();
+        }
+    }
 
     #[test]
     fn the_halt_selector_uses_the_routed_action_as_sent() {
