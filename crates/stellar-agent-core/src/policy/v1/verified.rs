@@ -14,12 +14,13 @@ use crate::{
         state_lock::{StateLockError, WindowStoreLock, WindowStoreReadLock},
     },
     profile::{
+        ProtectionRequirements,
         loader::{ThresholdIdentityConflict, threshold_identity_conflict},
         schema::{MINIMUM_FLOOR, Profile},
     },
 };
 use std::{collections::BTreeMap, path::Path, sync::Arc};
-use toml_edit::{DocumentMut, Item};
+use toml_edit::{DocumentMut, Item, TableLike};
 
 /// Whether a verified load may advance the installation's policy pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +143,27 @@ pub(crate) fn parse_thresholds(
     Ok(Some(result))
 }
 
+fn check_signed_chain(
+    table: &dyn TableLike,
+    requirements: ProtectionRequirements,
+) -> Result<(), PolicyError> {
+    let expected = requirements.chain().caip2_str();
+    match table.get("chain") {
+        Some(item) => {
+            let chain = item
+                .as_str()
+                .ok_or_else(|| parse_error("mainnet.chain must be a string"))?;
+            if chain == expected {
+                Ok(())
+            } else {
+                Err(PolicyError::ProtectionsChainMismatch { expected })
+            }
+        }
+        None if requirements.chain().is_mainnet() => Ok(()),
+        None => Err(PolicyError::ProtectionsChainMismatch { expected }),
+    }
+}
+
 fn parse_mainnet(doc: &DocumentMut, profile: &Profile) -> Result<Option<MainnetBody>, PolicyError> {
     parse_mainnet_fields(doc, profile, false)
 }
@@ -151,15 +173,21 @@ fn parse_mainnet_fields(
     profile: &Profile,
     allow_unbound: bool,
 ) -> Result<Option<MainnetBody>, PolicyError> {
-    let Some(item) = doc.get("mainnet") else {
+    let requirements = profile.protection_requirements();
+    let expected = requirements.chain().caip2_str();
+    let Some(item) = super::schema::protections_item(doc)? else {
+        if requirements.is_protected() && !requirements.chain().is_mainnet() {
+            return Err(PolicyError::ProtectionsChainMismatch { expected });
+        }
         return Ok(None);
     };
-    if !profile.chain_id.is_mainnet() {
+    if !requirements.is_protected() {
         return Err(PolicyError::MainnetTableOnTestnet);
     }
     let table = item
         .as_table_like()
         .ok_or_else(|| parse_error("mainnet must be a table"))?;
+    check_signed_chain(table, requirements)?;
     let (approval_origin, approval_cert_spki_sha256) = super::approval_origin::parse_fields(table)?;
     let text = |key| {
         table
@@ -235,22 +263,27 @@ fn parse_mainnet_fields(
 
 /// Validates profile-dependent fields before a policy is signed.
 ///
-/// A present `[mainnet]` table requires `approval_credentials` with at least
-/// one credential in every build.
+/// A present `[protections]` or `[mainnet]` table requires
+/// `approval_credentials` with at least one credential in every build and must
+/// satisfy the profile's signed `chain` rule. A protected non-mainnet profile
+/// requires the table with its chain.
 ///
 /// # Errors
-/// Refuses malformed mainnet fields, a mainnet table without approval
-/// credentials, or a mainnet table on testnet.
+/// Refuses malformed protections-table fields, a protections table without
+/// approval credentials, a protections table on a standard testnet profile,
+/// duplicate `[protections]` and `[mainnet]` tables, or a chain mismatch.
 pub fn validate_profile_body(doc: &DocumentMut, profile: &Profile) -> Result<(), PolicyError> {
     parse_mainnet(doc, profile).map(|_| ())
 }
 
-/// Validates mainnet content for signing before installation enablement.
-/// All binding fields may be absent together. Partial bindings remain invalid.
-/// This validation grants no runtime authority.
+/// Validates protections-table content for signing before installation
+/// enablement. All binding fields may be absent together. Partial bindings
+/// remain invalid. This validation grants no runtime authority.
 ///
 /// # Errors
-/// Refuses malformed content, partial bindings, or a mainnet table on testnet.
+/// Refuses malformed content, partial bindings, duplicate `[protections]` and
+/// `[mainnet]` tables, a protections table on a standard testnet profile, or a
+/// chain mismatch.
 pub fn validate_provisioning_body(doc: &DocumentMut, profile: &Profile) -> Result<(), PolicyError> {
     parse_mainnet_fields(doc, profile, true).map(|_| ())
 }

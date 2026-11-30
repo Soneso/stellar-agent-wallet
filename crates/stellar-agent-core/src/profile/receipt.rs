@@ -1157,7 +1157,9 @@ fn lock_path_for(file_path: &Path) -> PathBuf {
 }
 
 /// Reads the store file into a map. A missing file is an empty store.
-fn read_map(file_path: &Path) -> Result<HashMap<String, SubmissionReceipt>, ReceiptStoreError> {
+pub(crate) fn read_map(
+    file_path: &Path,
+) -> Result<HashMap<String, SubmissionReceipt>, ReceiptStoreError> {
     match std::fs::read_to_string(file_path) {
         Ok(raw) => serde_json::from_str(&raw).map_err(|e| ReceiptStoreError::Json {
             path: file_path.to_path_buf(),

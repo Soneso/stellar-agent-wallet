@@ -659,6 +659,57 @@ fn a_mainnet_default_profile_needs_the_flag() {
     assert_eq!(session.active_network_passphrase(), MAINNET_PASSPHRASE);
 }
 
+fn protected_testnet_profile_toml(name: &str) -> String {
+    noop_profile_toml(name, "stellar:testnet", "https://testnet.example.invalid").replacen(
+        "version = 2",
+        "version = 3\nprotections = \"mainnet-equivalent\"",
+        1,
+    )
+}
+
+#[test]
+fn profile_flag_serves_a_protected_testnet_profile() {
+    let home = ProfileHome::new();
+    home.write_profile("staging", &protected_testnet_profile_toml("staging"));
+    let mut session = ChildDriver::spawn(home.command(&["--profile", "staging"]));
+    assert_eq!(session.active_network_passphrase(), TESTNET_PASSPHRASE);
+}
+
+#[test]
+fn environment_variable_never_selects_a_protected_testnet_profile() {
+    let home = ProfileHome::new();
+    home.write_profile("staging", &protected_testnet_profile_toml("staging"));
+    let mut command = home.command(&[]);
+    command.env("STELLAR_AGENT_PROFILE", "staging");
+    let stderr = assert_refused_with(&run_with_initialize(command), 1);
+    assert!(
+        stderr.contains("profile.mainnet_requires_explicit_profile"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("STELLAR_AGENT_PROFILE"), "{stderr}");
+    assert!(
+        stderr.contains("stellar-agent-mcp --profile <name>"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_protected_testnet_default_profile_needs_the_flag() {
+    let home = ProfileHome::new();
+    home.write_profile("default", &protected_testnet_profile_toml("default"));
+    let stderr = assert_refused_with(&run_with_initialize(home.command(&[])), 1);
+    assert!(
+        stderr.contains("profile.mainnet_requires_explicit_profile"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("stellar-agent-mcp --profile <name>"),
+        "{stderr}"
+    );
+    let mut session = ChildDriver::spawn(home.command(&["--profile", "default"]));
+    assert_eq!(session.active_network_passphrase(), TESTNET_PASSPHRASE);
+}
+
 /// Trust-root overlays refuse MCP startup on a testnet profile, naming the
 /// key.
 #[test]

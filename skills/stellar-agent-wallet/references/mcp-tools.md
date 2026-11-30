@@ -47,11 +47,12 @@ approval attestations) see `./approvals-and-audit.md` and `./security.md`.
 
 - One process: the `stellar-agent-mcp` binary. It serves one profile, selected
   by `--profile <NAME>`, then `STELLAR_AGENT_PROFILE`, then the name `default`,
-  and bound for the life of the process. A mainnet profile loads only with
-  `--profile <NAME>`; the environment variable and the `default` fallback never
-  select it. Everything else comes from that profile: network, keyring
-  coordinates, and policy engine. The server also accepts
-  `--help` and `--version`; any other argument exits with usage code 2.
+  and bound for the life of the process. A mainnet profile or a protected
+  testnet profile loads only with `--profile <NAME>`; the environment variable
+  and the `default` fallback never select it. Everything else comes from that
+  profile: network, protection level, keyring coordinates, and policy engine.
+  The server also accepts `--help` and `--version`; any other argument exits
+  with usage code 2.
 - Transport: MCP JSON-RPC over stdio (newline-delimited). `stdout` is the
   protocol wire; logs go to `stderr` (already redacted). The transport enforces a
   1 MiB maximum length on each inbound line; the server's own outbound frames
@@ -93,15 +94,20 @@ approval attestations) see `./approvals-and-audit.md` and `./security.md`.
   keep answering. An unreadable marker refuses with `profile.halt_unreadable`.
   Neither code is retryable by the agent: stop and report the message to the
   operator, who lifts the halt with `stellar-agent profile resume <name>`.
+- On a protected testnet profile (`protections = "mainnet-equivalent"`), the
+  same set of non-read-only tools refuses after the halt check with
+  `profile.protected_writes_unavailable`, while the read-only tools and the
+  resources keep answering. Stop and report the message to the operator.
 - The server refuses to start when a named profile has no profile file (it is
   never replaced by the first-run testnet fallback), when the profile name is
   not a safe path component, or when the profile file's keyring coordinates name
   a different profile than the one selected, the state a profile file copied
   from another profile is in.
-- A mainnet profile that `STELLAR_AGENT_PROFILE` or the name `default` selects
-  exits with `profile.mainnet_requires_explicit_profile`. The message names
-  the selection source and `stellar-agent-mcp --profile <name>`, and leaves
-  out the requested name, which may be a value typed into the wrong place.
+- A mainnet profile or a protected testnet profile that `STELLAR_AGENT_PROFILE`
+  or the name `default` selects exits with
+  `profile.mainnet_requires_explicit_profile`. The message names the selection
+  source and `stellar-agent-mcp --profile <name>`, and leaves out the requested
+  name, which may be a value typed into the wrong place.
 
 At startup, an invalid V1 owner signature prompts policy review and re-signing, while a policy body error, such as an unknown key, gets no signing hint.
 
@@ -374,8 +380,20 @@ the signed approval origin. Never
 try to produce an approval yourself; report the refusal to the operator. A
 live rejection uses `policy.approval_rejected`. On
 testnet a live consumed approval or an approval held by a submission receipt
-uses `policy.approval_consumed`, and expired tombstones use
-`policy.approval_required`. On mainnet a repeated proof of a completed payment
+uses `policy.approval_consumed`. Protected consumption markers also use
+`policy.approval_consumed`, including after collection or restoration.
+The protected time floor refuses a restored payload whose expiry has lapsed with `policy.approval_required`.
+It also refuses an approval that was never spent when its expiry lies at or below the floor, for example after the clock moves back. Profiles that share an attestation key share the floor.
+Testnet x402, SEP-43 sign-only and rule approvals consult the spent record's markers.
+Testnet x402 and SEP-43 sign-only approvals check a nonce's own marker after proof-field decoding and the receipt check, before the pending file is read.
+A direct rule commit checks its marker after the policy gate and before it opens the pending file. It decodes the proof fields after the payload checks and has no receipt check.
+The toolset route of a rule commit reads the pending file before the commit runs. For these approvals, payload expiry, including the protected floor, precedes rejection.
+Testnet payment, account-creation and trustline commits, including SEP-43 sign-and-submit, read only the floor, after the rejection, consumption and subject checks. An unreadable or malformed record refuses them with `policy.approval_required`.
+Receipt-backed classic commits and SEP-43 sign-and-submit use receipts.
+Classic MCP commits decode arguments, check addresses, probe the endpoint and apply policy before checking consumption.
+On testnet, `Allow` ignores a stray proof when the call needs no approval.
+Expired tombstones without that evidence use `policy.approval_required`.
+On mainnet a repeated proof of a completed payment
 answers `policy.approval_required`; only a submission receipt or a proof of
 another operation answers `policy.approval_consumed`.
 On mainnet a commit verifies the presented attestation against the wallet's
@@ -828,8 +846,8 @@ submission, which can still fail `SpendingLimitExceeded`.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_rule_create` | Testnet-only. Resolve and simulate an `add_context_rule` installation you are proposing (signers, policies, context, name, expiry, `auth_rule_ids`), and park it as a pending approval. A delegated signer is a G-strkey account or a C-strkey contract address. Install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`. An `external` entry whose `pubkey_data_hex` decodes to empty key data refuses with `sa.auth_entry_construction_failed`. | No signing; no submission. Always mints an `approval_nonce`. Response includes top-level `profile` and `chain_id`. |
-| `stellar_rule_create_commit` | Testnet-only. Verify the operator's attestation over the resolved definition through a dedicated gate and recompute its digest from the stored snapshot. Operator attestation is always required, regardless of the policy verdict. The commit spends the approval before the install starts, so a retry with the same approval returns `policy.approval_consumed` for every install outcome. See [stellar_rule_create_commit arguments](#stellar_rule_create_commit-arguments) for the refusals. | Signs and submits. Two-phase verb; approval spine. ALWAYS requires operator attestation, regardless of any policy verdict. |
+| `stellar_rule_create` | Testnet-only. Resolve and simulate an `add_context_rule` installation you are proposing (signers, policies, context, name, expiry, `auth_rule_ids`), and park it as a pending approval. A delegated signer is a G-strkey account or a C-strkey contract address. Install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`. `stellar_rule_create` refuses empty `external` key data, duplicate signers, and malformed passkey metadata as invalid parameters before audit and the policy gate. Passkey metadata needs an unpadded base64url key of 65 bytes starting with `0x04` and a credential id of 1 to 191 bytes. The rebuilt commit definition is checked before attestation and spending; a malformed definition refuses with `simulation.divergence: snapshot reconstruction failed` and leaves the approval unspent. | No signing; no submission. Always mints an `approval_nonce`. Response includes top-level `profile` and `chain_id`. |
+| `stellar_rule_create_commit` | Testnet-only. Verify the operator's attestation over the resolved definition through a dedicated gate and recompute its digest from the stored snapshot. Operator attestation is always required, regardless of the policy verdict. Drains the audit outbox, loads the signer, builds the manager, and runs the local install checks before spending, without taking a rule lock (leaving the approval unspent on refusal). It then spends the approval before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so any post-spend outcome (including a `rule_lock` timeout, `baseline_read` deadline, signer failure, or RPC failure) leaves the approval spent. While the nonce marker is held, a direct retry returns `policy.approval_consumed`. See [stellar_rule_create_commit arguments](#stellar_rule_create_commit-arguments) for the refusals. | Signs and submits. Two-phase verb; approval spine. ALWAYS requires operator attestation, regardless of any policy verdict. |
 
 You never hold rule-write authority. `stellar_rule_create` resolves and
 simulates; commit installs only with the operator's attestation over the exact
@@ -856,10 +874,10 @@ have no meaningful preview for operator consent.
 | `valid_until` | integer (u32) | no | Ledger sequence at which the rule expires; omit for permanent. |
 | `signers` | array | yes | At least one entry (OZ cap 15). A delegated entry is `{"kind": "delegated", "address": <G-strkey or C-strkey>}`: an account, or a contract whose own authorization decides for the signer. An external entry is `{"kind": "external", "verifier": <C-strkey>, "pubkey_data_hex": <hex>}`, and a passkey entry is `{"kind": "webauthn", "credential_name": <name>}`, resolved from the passkey store at propose time. |
 | `policies` | array | no | Up to 5. Each is `{"kind": "raw", "policy_address": <C-strkey>, "install_param_xdr_b64": <base64>}` or `{"kind": "spending_limit", "limit_stroops": <decimal string>, "period_ledgers": <u32>, "policy_address": <C-strkey, optional>}`. |
-| `auth_rule_ids` | array of integer | no | Defaults to `[0]` (the bootstrap rule). |
+| `auth_rule_ids` | array of integer | no | One to eight ids; defaults to `[0]` (the bootstrap rule). Empty or oversized lists refuse as invalid parameters before audit and dispatch. |
 | `accept_mutable_verifier` | bool | no | Opt in to a mutable verifier/policy contract: an admin/owner key, or an owner-managed external-reference executable. Rendered as a warning on every approval surface when set. An external reference is pinned by owner, tag and full resolved hash (listed in `pinned_verifier_executable_refs` / `pinned_policy_executable_refs`; the full pinned hashes are in `pinned_verifier_wasm_hashes` / `pinned_policy_wasm_hashes`), and signing refuses when any of them or the executable kind changes; `accept_unknown_verifier` is also required when the resolved hash is outside the allowlist. Does not admit an external reference with no live tag entry, an undecodable instance, a contract with no Wasm code, a non-Wasm executable, or an executable that changed during install (`sa.contract_instance_unsupported`). |
 | `accept_unknown_verifier` | bool | no | Opt in to a verifier/policy wasm hash outside the compile-time allowlist. Rendered as a warning when set. |
-| `accept_no_delegated_fallback` | bool | no | Required `true` when the signers include no `delegated` account (G-strkey): such a rule has no ed25519 fallback if the passkey device is lost. A contract delegate is not a fallback signer. |
+| `accept_no_delegated_fallback` | bool | no | Required `true` when the signers include an `external` or `webauthn` entry and no `delegated` account (G-strkey): such a rule has no ed25519 fallback if the passkey device is lost. A contract delegate is not a fallback signer. |
 
 Returns `{ approval_nonce, expires_at_unix_ms, requires_operator_approval,
 proposal_sha256_hex, summary: { context_type_label, name, signer_count,
@@ -880,21 +898,33 @@ Returns `{ rule_id, tx_hash }` on success. A dedicated attestation gate
 recomputes the digest from the stored snapshot before installing.
 A mismatch refuses with `simulation.divergence` regardless of the policy verdict.
 
-The commit spends the approval in the platform keyring before the install starts.
-Restoring the pending store or moving the clock back does not re-arm it.
+Before spending, the commit takes no rule lock and runs these checks: audit
+outbox drain, enrolled signer load, manager construction, and the local install
+checks (mainnet-endpoint refusal, definition checks, witness configuration,
+smart-account validation, and stored non-zero auth-rule baselines); any refusal
+there leaves the approval unspent. The commit then spends the approval in the
+active keyring backend before rule locks, deadline-bounded
+baseline reads, signing, and RPC calls start, and any refusal after the spend
+(such as a `rule_lock` timeout, `baseline_read` deadline, signer failure, or RPC
+failure) leaves the approval spent. Restoring the pending store or moving the
+clock back does not re-arm it.
 The commit refuses with `approval.spent_record_unavailable` and installs nothing
 when the spent record cannot be read or written, does not parse, or is busy.
-It refuses the same way when the record holds 16 live approvals or is past this
-approval's expiry. A marker-write error leaves the pending entry unconsumed but
+It refuses the same way when the record lacks room for both consumption markers.
+A lapsed payload refuses with `policy.approval_required`.
+A marker-write error leaves the pending entry unconsumed but
 can leave the marker stored. A stored marker keeps the approval spent, so a
 pending entry can already be spent. A commit that stores the record and then
 cannot update the pending store refuses with `approval.record_failed` and
-installs nothing. The approval stays spent. A retry with the same spent approval
-returns `policy.approval_consumed` whether the install confirmed, failed, or
-lost its confirmation. After a failed install, call `stellar_rules_list` for
+installs nothing. The approval stays spent. While its nonce marker is held, a
+direct commit retry with the same spent approval returns
+`policy.approval_consumed` whether the install confirmed, failed, or lost its
+confirmation. A pruned marker leaves `policy.approval_required`. The toolset
+route reads the pending file first and refuses a collected entry with
+`toolset.gated_missing_approval_nonce`. After a failed install, call `stellar_rules_list` for
 the account before proposing the rule again.
 
-Install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`. An `external` entry whose `pubkey_data_hex` decodes to empty key data refuses with `sa.auth_entry_construction_failed`.
+Install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`. `stellar_rule_create` refuses empty `external` key data, duplicate signers, and malformed passkey metadata as invalid parameters before audit and the policy gate. Passkey metadata needs an unpadded base64url key of 65 bytes starting with `0x04` and a credential id of 1 to 191 bytes. The rebuilt commit definition is checked before attestation and spending; a malformed definition refuses with `simulation.divergence: snapshot reconstruction failed` and leaves the approval unspent.
 
 Every non-zero `auth_rule_ids` entry first passes the pre-submission checks, and a refusal signs nothing. Baseline and comparison refusals are `sa.signer_set_missing_baseline`, `sa.signer_set_diverged`, `sa.audit_log`, and `network.rpc_divergence`. Lock timeout is `sa.auth_entry_construction_failed` at stage `rule_lock`. A deadline that elapses during the baseline read or the comparison uses that code at `baseline_read` or `signer_set_compare`. Pin refusals are `sa.verifier_hash_drift`, `sa.policy_hash_drift`, `sa.pinned_policy_absent`, `sa.pinned_verifier_absent`, `sa.verifier_wasm_revoked`, `sa.verifier_wasm_retired`, `sa.wasm_pin_incomplete` (a pin record of eight-byte hash prefixes, which no flag bypasses; reinstall the rule through rule 0), and `sa.pin_check_unavailable`. Every pin comparison covers all 32 bytes of the code hash. A version 1 authorizing rule compares through its projection. Its own refusals are `sa.threshold_policy_not_installed`, `sa.threshold_policy_identification_failed`, and `sa.deployment_failed`. After the install confirms, the observed rule's signer identities and simple threshold must equal the proposal's. That observation is recorded as the rule's signer-set baseline. The name, context, expiry, and other policy attachments are not compared. Otherwise the rule stays on chain without a baseline, and the tool returns `sa.install_state_mismatch` or `sa.baseline_write_failed` with the transaction hash.
 
@@ -1245,8 +1275,8 @@ immediately before the signing primitive, with no intervening I/O or await.
 
 An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
-On testnet a repeated proof with a live spent tombstone answers `policy.approval_consumed`.
-An expired or pruned tombstone can answer `policy.approval_required`.
+On testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
+Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
 On mainnet a repeated proof of a completed payment answers `policy.approval_required`; only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
@@ -1268,7 +1298,7 @@ The CLI labels spent x402 approvals with `payment digest`.
 On mainnet, this hashes the final envelope's base64 text.
 On testnet, this hashes the XDR vector of signed authorization entries.
 Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet retains its consumption after payload release authorization.
+Mainnet retains consumption in authorization state after releasing the consent payload.
 
 ## Machine Payments Protocol
 

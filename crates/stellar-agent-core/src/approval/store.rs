@@ -196,13 +196,13 @@ pub const MPP_APPROVAL_MAX_TTL_MS: u64 = 5 * 60 * 1_000;
 /// Expected nonce length in characters (16 bytes as URL-safe base64 no-pad).
 pub const EXPECTED_NONCE_LEN: usize = 22;
 
-/// Hard cap on the number of pending approvals held in a single store at one
-/// time. `insert` prunes expired entries before checking this limit. The cap
-/// is therefore reached only when a single-user wallet holds more than 4 096
-/// simultaneous live (non-expired) approvals, which is not a plausible
-/// legitimate scenario. Consumed tombstones count until they
-/// expire; [`PendingApprovalStore::gc_expired_and_consumed`] frees them
-/// earlier.
+/// Maximum distinct nonces across every retained payload and recovery binding.
+/// Pending, attested, rejected, consumed and expired payloads all count.
+/// A payload and its binding count once; a binding without a payload counts.
+/// Bindings count until their retention ends. Expired pending, attested and
+/// rejected payloads are pruned without evidence. Consumed tombstones require
+/// independent durable consumption evidence at every age; combined GC can
+/// collect them before expiry. Unexpired payloads of every other kind remain.
 const MAX_PENDING_APPROVALS: usize = 4_096;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -791,8 +791,8 @@ pub enum ApprovalKind {
     /// The commit-path attestation gate maps a live (non-expired) `Rejected`
     /// entry to the distinct `policy.approval_rejected` wire code, so the
     /// agent can tell "the operator said no" apart from "no decision yet".
-    /// The entry expires (and is swept by the existing GC) like any other
-    /// pending approval; a `Rejected` entry can never be attested.
+    /// The entry expires on its stored schedule and is then collected.
+    /// A rejected entry cannot be attested.
     Rejected {
         /// `kind_name()` of the entry before it was rejected (e.g.
         /// `"PaymentSimulated"`).
@@ -811,11 +811,9 @@ pub enum ApprovalKind {
     ///
     /// The entry keeps its `attestation_blob_b64`, the evidence of the
     /// operator decision behind the submission. It also keeps the original
-    /// entry's expiry, so expiry collection sweeps it on the same schedule as
-    /// any other entry. [`PendingApprovalStore::gc_expired_and_consumed`]
-    /// removes it earlier.
-    /// Replay protection does not depend on it: the submission receipt holds
-    /// the spent nonce. A `Consumed` entry can never be attested.
+    /// entry's expiry. Collection requires independent durable consumption
+    /// evidence, including when [`PendingApprovalStore::gc_expired_and_consumed`]
+    /// collects it before expiry. A consumed entry cannot be attested.
     ///
     /// Summary data from the original entry does not survive: only the kind
     /// name it replaced, the value it was spent on, and what is known about
@@ -5555,6 +5553,8 @@ pub struct PendingApprovalStore {
     /// In-memory list of pending approvals.
     entries: Vec<PendingApproval>,
     payment_recovery: Vec<recovery::Recovery>,
+    /// Verified independent evidence, scoped to this locked store session.
+    collection_evidence: std::collections::BTreeSet<String>,
     /// Exclusive advisory lock on the sidecar `.lock` file.
     ///
     /// Held for the lifetime of `PendingApprovalStore`.  Released on drop.
@@ -5679,6 +5679,7 @@ impl PendingApprovalStore {
             path,
             entries,
             payment_recovery,
+            collection_evidence: std::collections::BTreeSet::new(),
             _lock: lock,
         };
         store.validate_recovery()?;
@@ -5687,21 +5688,21 @@ impl PendingApprovalStore {
 
     /// Inserts a new `PendingApproval` entry and persists the store.
     ///
-    /// Before inserting, expired entries (those whose `expires_at_unix_ms <=
-    /// now_unix_ms`) are pruned from memory.  The pruned state is persisted
+    /// Before inserting, expired payloads are pruned from memory. Consumed
+    /// tombstones require independent durable evidence. The pruned state is persisted
     /// together with the new entry in a single atomic write, so no intermediate
     /// persist occurs on the prune step alone.
     ///
-    /// After pruning, if the store already holds the hard cap (4 096) or more
-    /// entries the new entry is rejected and the pruned state is persisted
-    /// (removing stale entries even when the cap is hit).
+    /// After pruning, the cap counts distinct nonces across retained payloads
+    /// and recovery bindings. At 4,096 nonces the insert refuses and persists
+    /// any eligible collection.
     ///
     /// # Errors
     ///
     /// - [`ApprovalError::InvalidEntry`] if a payment destination does not
     ///   have the canonical form its record admits.
-    /// - [`ApprovalError::PendingStoreFull`] if, after pruning expired entries,
-    ///   the store already contains the maximum number of entries (4 096).
+    /// - [`ApprovalError::PendingStoreFull`] if retained payloads and bindings
+    ///   still occupy 4,096 distinct nonces after eligible collection.
     /// - [`ApprovalError::DuplicateNonce`] if `entry.approval_nonce` already exists.
     /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
     ///
@@ -5735,9 +5736,9 @@ impl PendingApprovalStore {
                     .to_owned(),
             });
         }
-        // Step 1: prune expired entries in memory.
+        // Step 1: prune expired payloads; consumed tombstones require evidence.
         self.prune_recovery(now_unix_ms);
-        self.entries.retain(|e| !e.is_expired(now_unix_ms));
+        self.prune_protected_payloads(now_unix_ms, false);
 
         // Step 2: enforce the hard cap after pruning.
         if self.retained_count() >= MAX_PENDING_APPROVALS {
@@ -5866,11 +5867,10 @@ impl PendingApprovalStore {
 
     /// Returns the total number of pending approvals currently in the store.
     ///
-    /// Expired entries are removed automatically on each successful `insert`
-    /// call. Entries that expire after the last `insert` count here until
-    /// `insert` or an explicit `gc_expired` call prunes them. Consumed
-    /// tombstones count until they expire or `gc_expired_and_consumed`
-    /// removes them.
+    /// Every retained payload counts, including expired, rejected and consumed
+    /// entries. Consumed tombstones require independent evidence for collection.
+    /// Recovery bindings without payloads contribute to the capacity limit,
+    /// but this method counts payloads only.
     ///
     /// Useful for assertions in integration tests.
     #[must_use]
@@ -6129,9 +6129,8 @@ impl PendingApprovalStore {
     /// The tombstone carries only the rejected entry's `kind_name()` — none of
     /// its summary data (destination, amount, asset, and so on) survive the
     /// reject action. `created_at_unix_ms` is set to `now_unix_ms` (the
-    /// rejection time) and `expires_at_unix_ms` to `now_unix_ms + ttl_ms`, so
-    /// the tombstone is swept by the existing [`Self::gc_expired`] /
-    /// [`Self::insert`]-time pruning like any other entry.
+    /// rejection time) and `expires_at_unix_ms` to `now_unix_ms + ttl_ms`.
+    /// Collection and insertion pruning remove it after its expiry.
     ///
     /// A `Rejected` tombstone can never be attested: it is not one of the
     /// kinds any attestation path dispatches on, so an attest attempt against
@@ -6196,10 +6195,12 @@ impl PendingApprovalStore {
     /// These digest outcomes stay `unknown`.
     ///
     /// The entry keeps its `attestation_blob_b64` and its original
-    /// `created_at_unix_ms` / `expires_at_unix_ms`. [`Self::gc_expired`] and
-    /// [`Self::insert`]-time pruning therefore sweep it on the original
-    /// entry's schedule, and [`Self::gc_expired_and_consumed`] sweeps it at
-    /// once.
+    /// `created_at_unix_ms` / `expires_at_unix_ms`. Expired collection and
+    /// insertion pruning require independent durable consumption evidence.
+    /// Without session evidence from [`Self::allow_collection_with`], only a
+    /// submitted, approval-consumed receipt qualifies.
+    /// [`Self::gc_expired_and_consumed`] permits collection before expiry with
+    /// that same evidence.
     ///
     /// A `Consumed` tombstone can never be attested: it is not one of the
     /// kinds any attestation path dispatches on, so an attest attempt against
@@ -6681,7 +6682,7 @@ impl PendingApprovalStore {
         self.persist()
     }
 
-    /// Removes all entries where `expires_at_unix_ms <= now_unix_ms`.
+    /// Removes expired payloads; consumed tombstones require durable evidence.
     ///
     /// Returns the count of removed entries.
     ///
@@ -6692,7 +6693,7 @@ impl PendingApprovalStore {
     pub fn gc_expired(&mut self, now_unix_ms: u64) -> Result<usize, ApprovalError> {
         let recovery_changed = self.prune_recovery(now_unix_ms);
         let before = self.entries.len();
-        self.entries.retain(|e| !e.is_expired(now_unix_ms));
+        self.prune_protected_payloads(now_unix_ms, false);
         let removed = before - self.entries.len();
         if removed > 0 || recovery_changed {
             self.persist()?;
@@ -6700,15 +6701,14 @@ impl PendingApprovalStore {
         Ok(removed)
     }
 
-    /// Removes every entry that is expired at `now_unix_ms` or is a
-    /// [`ApprovalKind::Consumed`] tombstone, and persists once when it
-    /// removed one.
+    /// Removes expired payloads and consumed tombstones, persisting once when
+    /// it removes one. Every consumed tombstone requires durable evidence.
     ///
     /// Returns the count of removed entries; an expired tombstone counts
     /// once. Live pending, attested and rejected entries keep their bytes.
-    /// Replay protection never depends on a tombstone: the submission
-    /// receipt holds the spent nonce, and the durable approval record admits
-    /// only its own operation.
+    /// Consumed tombstones without evidence remain even after expiry.
+    /// Receipts and caller-verified protected records keep replay protection
+    /// outside the removable payload.
     ///
     /// # Errors
     ///
@@ -6716,14 +6716,65 @@ impl PendingApprovalStore {
     pub fn gc_expired_and_consumed(&mut self, now_unix_ms: u64) -> Result<usize, ApprovalError> {
         let recovery_changed = self.prune_recovery(now_unix_ms);
         let before = self.entries.len();
-        self.entries.retain(|e| {
-            !(e.is_expired(now_unix_ms) || matches!(e.kind, ApprovalKind::Consumed { .. }))
-        });
+        self.prune_protected_payloads(now_unix_ms, true);
         let removed = before - self.entries.len();
         if removed > 0 || recovery_changed {
             self.persist()?;
         }
         Ok(removed)
+    }
+
+    /// Supplies independently verified consumption evidence for collection.
+    ///
+    /// The predicate must establish durable consumption outside this file,
+    /// using the protected spent record or payment authorization state. A payload
+    /// tombstone alone is insufficient. Evidence lasts for this locked session.
+    pub fn allow_collection_with(&mut self, mut evidence: impl FnMut(&PendingApproval) -> bool) {
+        self.collection_evidence.extend(
+            self.entries
+                .iter()
+                .filter(|entry| evidence(entry))
+                .map(|entry| entry.approval_nonce.clone()),
+        );
+    }
+
+    fn collection_evidence(&self) -> std::collections::BTreeSet<String> {
+        let mut evidence = self.collection_evidence.clone();
+        if let Some(profile) = self.path.file_stem().and_then(|name| name.to_str())
+            && let Some(root) = self.path.parent().and_then(std::path::Path::parent)
+            && let Ok(receipts) = crate::profile::receipt::read_map(
+                &root.join("receipts").join(format!("{profile}.json")),
+            )
+        {
+            evidence.extend(
+                receipts
+                    .into_values()
+                    .filter(|receipt| receipt.submitted && receipt.approval_consumed)
+                    .filter_map(|receipt| receipt.approval_nonce),
+            );
+        }
+        evidence
+    }
+
+    fn prune_protected_payloads(&mut self, now: u64, include_consumed: bool) {
+        let evidence = self.collection_evidence();
+        self.prune_payloads_with_evidence(now, include_consumed, &evidence);
+    }
+
+    fn prune_payloads_with_evidence(
+        &mut self,
+        now: u64,
+        include_consumed: bool,
+        evidence: &std::collections::BTreeSet<String>,
+    ) {
+        self.entries.retain(|entry| {
+            if matches!(entry.kind, ApprovalKind::Consumed { .. }) {
+                !((entry.is_expired(now) || include_consumed)
+                    && evidence.contains(&entry.approval_nonce))
+            } else {
+                !entry.is_expired(now)
+            }
+        });
     }
 
     /// Records the HMAC-SHA256 attestation blob for a `TrustlineClawbackOptIn`
@@ -8107,8 +8158,7 @@ mod tests {
         assert_eq!(store.len(), 1);
     }
 
-    /// Expired entries whose destinations refuse leave the cap free for an
-    /// insert, as every expired entry does.
+    /// Expired unconsumed payloads leave capacity for an insert.
     #[test]
     fn expired_refused_entries_do_not_block_an_insert() {
         let [g, ..] = payment_destinations();
@@ -12271,8 +12321,8 @@ issuer = "{TESTNET_USDC_ISSUER}"
 
     // ── insert: prune-on-insert behaviour ────────────────────────────────────
 
-    /// An expired entry is pruned when a later `insert` call advances the
-    /// clock past its `expires_at_unix_ms`.  After the insert, the store
+    /// An expired unconsumed entry is pruned when a later insert
+    /// advances past its expiry. After the insert, the store
     /// contains only the new entry.
     #[test]
     fn insert_prunes_expired_entries() {
@@ -14780,12 +14830,194 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
         ));
     }
 
+    /// Expiry collects unconsumed payloads; consumed tombstones require evidence.
+    #[test]
+    fn collection_requires_evidence_even_for_expired_tombstones() {
+        let dir = TempDir::new().unwrap();
+        let mut store = open_store(&dir);
+        let mut expired = make_payment_entry(DEFAULT_TTL_MS);
+        expired.created_at_unix_ms = 1;
+        expired.expires_at_unix_ms = 2;
+        let consumed = consumed_row(&expired, "consumednoevidence0000".to_owned());
+        let nonces = [
+            expired.approval_nonce.clone(),
+            consumed.approval_nonce.clone(),
+        ];
+        store.entries = vec![expired, consumed];
+        store.persist().unwrap();
+        assert_eq!(store.gc_expired(3).unwrap(), 1);
+        assert_eq!(store.gc_expired_and_consumed(3).unwrap(), 0);
+        store.insert(make_payment_entry(DEFAULT_TTL_MS), 3).unwrap();
+        assert_eq!(store.len(), 2);
+        store.allow_collection_with(|entry| entry.approval_nonce == nonces[1]);
+        assert_eq!(store.gc_expired_and_consumed(3).unwrap(), 1);
+        assert!(store.get(&nonces[0]).is_none());
+        assert!(store.get(&nonces[1]).is_none());
+        drop(store);
+        let mut reopened = open_store(&dir);
+        assert_eq!(reopened.gc_expired(3).unwrap(), 0);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn collection_reads_durable_receipt_consumption() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = TempDir::new().unwrap();
+        let mut store =
+            PendingApprovalStore::open(dir.path().join("approvals").join("default.toml")).unwrap();
+        let entry = make_payment_entry(DEFAULT_TTL_MS);
+        let nonce = entry.approval_nonce.clone();
+        store.insert(entry, 1).unwrap();
+        store
+            .consume(&nonce, &"ab".repeat(32), ConsumedOutcome::Unknown)
+            .unwrap();
+        assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 0);
+        assert!(!dir.path().join("receipts").exists());
+        assert!(!sandbox.path().join("receipts").exists());
+        let foreign = crate::profile::receipt::ReceiptStore::open("default").unwrap();
+        foreign
+            .begin_submission_with_approval(
+                "foreign",
+                &"ab".repeat(32),
+                "source",
+                1,
+                0,
+                100,
+                Some(&nonce),
+            )
+            .unwrap();
+        foreign.mark_submitted("foreign").unwrap();
+        foreign.mark_approval_consumed("foreign").unwrap();
+        assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 0);
+        assert!(!dir.path().join("receipts").exists());
+        let receipt_path = dir.path().join("receipts").join("default.json");
+        std::fs::create_dir_all(&receipt_path).unwrap();
+        assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 0);
+        std::fs::remove_dir(&receipt_path).unwrap();
+        std::fs::write(&receipt_path, "invalid json").unwrap();
+        assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 0);
+        std::fs::remove_file(&receipt_path).unwrap();
+        let receipts =
+            crate::profile::receipt::ReceiptStore::open_at(&dir.path().join("receipts"), "default")
+                .unwrap();
+        receipts
+            .begin_submission_with_approval(
+                "hash",
+                &"ab".repeat(32),
+                "source",
+                1,
+                0,
+                100,
+                Some(&nonce),
+            )
+            .unwrap();
+        assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 0);
+        receipts.mark_approval_consumed("hash").unwrap();
+        assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 0);
+        receipts.mark_submitted("hash").unwrap();
+        assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 1);
+        assert_eq!(
+            receipts
+                .find_by_approval_nonce(&nonce)
+                .unwrap()
+                .unwrap()
+                .approval_nonce,
+            Some(nonce)
+        );
+    }
+
+    #[test]
+    fn expired_gc_keeps_live_consumed_payloads_with_evidence() {
+        let dir = TempDir::new().unwrap();
+        let mut store =
+            PendingApprovalStore::open(dir.path().join("approvals").join("default.toml")).unwrap();
+        let entry = make_payment_entry(DEFAULT_TTL_MS);
+        let nonce = entry.approval_nonce.clone();
+        store.insert(entry, 1).unwrap();
+        store
+            .consume(&nonce, &"ab".repeat(32), ConsumedOutcome::Unknown)
+            .unwrap();
+        store.allow_collection_with(|_| true);
+        assert_eq!(store.gc_expired(1).unwrap(), 0);
+        assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_submitted_receipt_without_consumption_retains_its_payload() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = TempDir::new().unwrap();
+        let mut store =
+            PendingApprovalStore::open(dir.path().join("approvals").join("default.toml")).unwrap();
+        let entry = make_payment_entry(DEFAULT_TTL_MS);
+        let nonce = entry.approval_nonce.clone();
+        store.insert(entry, 1).unwrap();
+        store
+            .consume(&nonce, &"ab".repeat(32), ConsumedOutcome::Unknown)
+            .unwrap();
+        let receipts =
+            crate::profile::receipt::ReceiptStore::open_at(&dir.path().join("receipts"), "default")
+                .unwrap();
+        receipts
+            .begin_submission_with_approval(
+                "hash",
+                &"ab".repeat(32),
+                "source",
+                1,
+                0,
+                100,
+                Some(&nonce),
+            )
+            .unwrap();
+        receipts.mark_submitted("hash").unwrap();
+        assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 0);
+        assert!(store.get(&nonce).is_some());
+    }
+
+    #[test]
+    fn the_cap_counts_every_retained_payload_state() {
+        let dir = TempDir::new().unwrap();
+        let mut store = open_store(&dir);
+        for index in 0..MAX_PENDING_APPROVALS {
+            let mut entry = make_payment_entry(DEFAULT_TTL_MS);
+            match index % 5 {
+                0 => {
+                    entry.created_at_unix_ms = 1;
+                    entry.expires_at_unix_ms = 2;
+                    entry = consumed_row(&entry, entry.approval_nonce.clone());
+                }
+                1 => {
+                    entry.attestation_blob_b64 = Some(URL_SAFE_NO_PAD.encode([7; 32]));
+                }
+                2 => {
+                    entry.kind = ApprovalKind::Rejected {
+                        original_kind_name: "PaymentSimulated".to_owned(),
+                    };
+                }
+                3 => {
+                    entry = consumed_row(&entry, entry.approval_nonce.clone());
+                }
+                _ => {}
+            }
+            store.entries.push(entry);
+        }
+        assert_eq!(store.retained_count(), MAX_PENDING_APPROVALS);
+        assert!(matches!(
+            store.insert(make_payment_entry(DEFAULT_TTL_MS), 3),
+            Err(ApprovalError::PendingStoreFull { .. })
+        ));
+        assert_eq!(store.gc_expired_and_consumed(3).unwrap(), 0);
+        assert_eq!(store.retained_count(), MAX_PENDING_APPROVALS);
+    }
+
     /// The TOML text of one entry, for byte comparisons of single rows.
     fn entry_toml(entry: &PendingApproval) -> String {
         toml::to_string_pretty(entry).unwrap()
     }
 
-    /// Combined collection drops expired rows and both consumed outcomes,
+    /// With supplied evidence, collection drops expired rows and consumed outcomes,
     /// and keeps live pending, attested and rejected rows byte for byte. It
     /// persists exactly once when it removed a row and never otherwise.
     #[test]
@@ -14845,6 +15077,7 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
         store.entries.clone_from(&entries);
         store.persist().unwrap();
 
+        store.allow_collection_with(|entry| removed_nonces.contains(&entry.approval_nonce));
         let (removed, persists) = persists_during(|| store.gc_expired_and_consumed(now).unwrap());
         assert_eq!(removed, 3);
         assert_eq!(persists, 1, "a collection that removes rows persists once");
@@ -14893,8 +15126,8 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
         row
     }
 
-    /// An expired consumed row counts once, and collecting a store full of
-    /// consumed rows frees its capacity durably.
+    /// With supplied evidence, an expired consumed row counts once, and
+    /// collecting a store full of consumed rows frees capacity durably.
     #[test]
     fn gc_with_consumed_counts_once_and_frees_capacity() {
         let now = 1_000_000;
@@ -14908,6 +15141,7 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
         let dir = TempDir::new().unwrap();
         let mut store = open_store(&dir);
         store.entries = vec![expired, live];
+        store.allow_collection_with(|_| true);
         assert_eq!(
             store.gc_expired_and_consumed(now).unwrap(),
             2,
@@ -14935,7 +15169,10 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
             }
         ));
         assert_eq!(
-            store.gc_expired_and_consumed(now).unwrap(),
+            {
+                store.allow_collection_with(|_| true);
+                store.gc_expired_and_consumed(now).unwrap()
+            },
             MAX_PENDING_APPROVALS
         );
         drop(store);

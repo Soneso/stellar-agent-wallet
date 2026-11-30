@@ -1,12 +1,30 @@
-//! Protected records of spent rule approvals, independent of the pending file.
+//! Protected records of spent approvals, independent of the pending file.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest as _, Sha256};
 
-/// Maximum live records per profile. The time floor and sixteen records encode
-/// to 867 characters, keeping the UTF-16 value inside Windows Credential
-/// Manager's 2560-byte limit.
+/// Maximum live records per spent-record keyring coordinate. Profiles sharing
+/// one attestation key coordinate share this capacity. The time floor and
+/// sixteen records encode to 867 characters, keeping the UTF-16 value inside
+/// Windows Credential Manager's 2560-byte limit.
 pub const MAX_SPENT_RULE_APPROVALS: usize = 16;
+
+/// Binds consumption to a profile, chain and approval nonce independently of
+/// the removable payload. The domain differs from proposal-bound markers.
+#[must_use]
+pub fn approval_nonce_spent_marker(
+    profile: &str,
+    chain_id: &str,
+    approval_nonce: &str,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"stellar-agent-approval-nonce-spent:v1\0");
+    for value in [profile, chain_id, approval_nonce] {
+        hash.update((value.len() as u64).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    hash.finalize().into()
+}
 
 /// Binds a spent approval to its profile, chain, nonce and proposal digest.
 #[must_use]
@@ -211,6 +229,46 @@ impl RuleApprovalSpentStore for InMemoryRuleApprovalSpentStore {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonce_markers_are_domain_separated_and_use_the_existing_layout() {
+        let marker = approval_nonce_spent_marker("unit", "stellar:testnet", "nonce");
+        assert_eq!(
+            crate::hex::encode(&marker),
+            "c44d05b8571a99d4e5aa13bf9335bd803eeae503012c1bc983880df7a070e124"
+        );
+        assert_ne!(
+            marker,
+            rule_approval_spent_marker("unit", "stellar:testnet", "nonce", &[7; 32])
+        );
+        for (profile, chain, nonce) in [
+            ("other", "stellar:testnet", "nonce"),
+            ("unit", "stellar:mainnet", "nonce"),
+            ("unit", "stellar:testnet", "other"),
+        ] {
+            assert_ne!(marker, approval_nonce_spent_marker(profile, chain, nonce));
+        }
+        assert_ne!(
+            approval_nonce_spent_marker("ab", "c", "d"),
+            approval_nonce_spent_marker("a", "bc", "d")
+        );
+        let old = rule_approval_spent_marker("unit", "stellar:testnet", "nonce", &[7; 32]);
+        let mut set = SpentSet::default();
+        set.insert(old, 100, 1).unwrap();
+        let before = set.encode();
+        set.insert(marker, 100, 1).unwrap();
+        let parsed = SpentSet::parse(Some(&set.encode())).unwrap();
+        assert!(parsed.contains(&old));
+        assert!(parsed.contains(&marker));
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(set.encode().strip_prefix("v1.").unwrap())
+                .unwrap()
+                .len(),
+            88
+        );
+        assert_eq!(SpentSet::parse(Some(&before)).unwrap().encode(), before);
+    }
 
     #[test]
     fn the_marker_covers_every_input() {

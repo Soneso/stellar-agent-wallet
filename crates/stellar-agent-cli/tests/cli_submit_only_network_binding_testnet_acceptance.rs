@@ -89,7 +89,11 @@ const AMOUNT: &str = "1 XLM";
 
 /// Returns `(G-strkey, S-strkey, raw seed)` for a fresh ed25519 keypair.
 fn fresh_keypair() -> (String, Zeroizing<String>, Zeroizing<[u8; 32]>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let g_strkey = stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
         .to_string()
         .to_string();

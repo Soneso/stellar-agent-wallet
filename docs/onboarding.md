@@ -138,8 +138,8 @@ and other AI coding agents discover tools. A first session looks like this:
    ```
 
    The server serves the profile that `--profile` names, then
-   `STELLAR_AGENT_PROFILE`, then `default`. A mainnet profile starts only
-   when `--profile` names it:
+   `STELLAR_AGENT_PROFILE`, then `default`. A mainnet profile or a protected
+   testnet profile starts only when `--profile` names it:
 
    ```bash
    claude mcp add stellar-agent -- /absolute/path/to/target/release/stellar-agent-mcp --profile alice

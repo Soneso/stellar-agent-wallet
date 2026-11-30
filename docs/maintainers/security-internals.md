@@ -201,8 +201,14 @@ It backs duplicate source-and-sequence refusal, duplicate-envelope refusal,
 approval-nonce checks, reconciliation identity, approval-consumption repair,
 and operator-clear state. The chain refuses a reused source sequence after
 receipt loss or rollback. At the MCP gate's approval-nonce check, the receipt
-hold refuses first. On testnet the approval-store consumption tombstone refuses
-next, with the same code. The receipt covers the
+hold refuses before the pending store opens, after proof-field decoding.
+Testnet x402 and SEP-43 sign-only approvals then check the nonce's own marker.
+A direct rule commit checks its marker outside this gate, after the policy gate and before it opens the pending store. It decodes its proof fields after the payload checks.
+For a present payload of these approvals, expiry and the protected floor precede rejection and consumption tombstones.
+Testnet payment, account-creation and trustline commits read only the floor, after those tombstones and the subject check, before the attestation key loads.
+An unreadable or malformed record refuses them with `policy.approval_required`.
+Classic MCP commits check arguments, addresses, the endpoint and policy before this approval gate.
+The receipt covers the
 window in which a tombstone write is still owed, and the approval's lifetime,
 the single-use commit nonce and the chain bound that window. On mainnet the
 CLI reads the approval record by operation and can commit the consent first.
@@ -353,7 +359,8 @@ Each binding's creation time, expiry, and subject are checked against its
 payload at use, so a broken link refuses only its own payment.
 
 Lookup precedes pruning and capacity checks. A binding past its retention end
-is absent, and the new entry's write drops it with its expired payload. A
+is absent, and the new entry's write drops it with any expired unconsumed payload.
+Consumed payloads require independent durable evidence for collection. A
 retained terminal binding refuses replacement even after its payload is
 collected. Proof consumers check recorded
 terminal state without writing; clock expiry still needs its ordinary interval
@@ -1051,6 +1058,18 @@ Nor do the CLI verbs that only record or reconcile local state
 (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`,
 `tx status`): they sign and submit nothing, while their MCP counterparts are
 not read-only and refuse.
+
+`ensure_not_halted_in` also hosts the runtime write latch for protected testnet
+profiles (`protections = "mainnet-equivalent"`). After the halt check passes, it
+reads the stored profile's protection requirements via `read_protections_on_disk`
+and refuses a protected testnet profile with
+`profile.protected_writes_unavailable`. When no directory entry exists at the
+profile path (the synthesized first-run fallback), the latch admits the call.
+Any other lookup or read error refuses fail-closed, a directory without search
+permission and a dangling symlink included. In `stellar-agent-mcp`,
+`halt_refusal_for_tool` also runs `runtime_write_latch` against the profile the
+server's security checks read, so a protected testnet profile keeps refusing
+even if the file changes on disk.
 
 ### Audit rows
 
@@ -1769,7 +1788,7 @@ A provider record can name a keyring entry and a placement for its role's endpoi
 - Every error the client builds from transport or server text replaces the stored value and the form it sends with `[redacted]` before the URL scrub. For a header value with a scheme prefix, the token after the first space is replaced too when it holds at least 8 bytes. The `error` field of a simulation answer gets the same scrub. A value the server splits, truncates, or re-encodes is not caught.
 - The transport's own copies of the value, in the header map and the interpolated target, are not zeroized and live until the client drops.
 
-The reserved-entry rule keeps a credential reference off the entries of the wallet's own keys, so an edited profile cannot make the wallet send a seed or HMAC key to an endpoint. It compares the reference with the wallet key references of the profile being loaded, taken from the merged profile and from the file alone, because a testnet overlay can replace `mcp_signer_default`:
+The reserved-entry rule keeps a credential reference off the entries of the wallet's own keys, so an edited profile cannot make the wallet send a seed or HMAC key to an endpoint. It compares the reference with the wallet key references of the profile being loaded, taken from the merged profile and from the file alone, because a standard testnet overlay can replace `mcp_signer_default`:
 
 - The ASCII-lowercased `account.service` must differ from that form of every wallet key reference. The Windows store names an entry by joining account and service with a `.`, and both may contain one.
 - The service must differ, ASCII case-insensitively, from every wallet key reference's service, which covers accounts derived from that service.
@@ -1973,6 +1992,14 @@ network-aware asset identity. A classic asset and its SAC count together;
 a SAC derived on another network does not match the classic identity.
 Claim legs have no asset and are not covered by the allowlist.
 
+Version 2 policies accept the signed protections table under `[protections]` or
+`[mainnet]`, refusing a file that carries both. Both spellings canonicalize
+under `[mainnet]` with optional `chain` first, so identical content shares one
+digest and signature. A mainnet profile accepts an absent `chain` or
+`chain = "stellar:mainnet"`, a protected testnet profile requires the table
+with `chain = "stellar:testnet"`, and a standard testnet profile refuses the
+table under either name.
+
 The signed optional `mainnet.approval_origin` and
 `mainnet.approval_cert_spki_sha256` fields follow the credentials in canonical
 scalar order. Omitted fields emit no bytes; policy version remains 2.
@@ -1990,11 +2017,11 @@ relying-party ID, the exact origin, and the certificate pin that a ceremony
 binds, and their absence selects `localhost`.
 
 Every build requires `mainnet.approval_credentials` with 1 to 16 credentials
-in any policy with a `[mainnet]` table; the loader, the minimum evaluator, the
+in any policy with a `[protections]` or `[mainnet]` table; the loader, the minimum evaluator, the
 profile-body validator, and the canonicalizer share one parser, and the
 canonical form sorts the entries by raw credential ID.
 A `mainnet-write` build enforces the minimum policy when a mainnet profile
-loads or signs a v2 body with `[mainnet]`. It requires a positive sequence,
+loads or signs a v2 body with `[protections]` or `[mainnet]`. It requires a positive sequence,
 a profile-specific scope, at least one rule, exact mainnet chain and tool
 matches, and no opaque signing or home-domain criteria.
 Approval rules require an explicit TTL of at most 86,400 seconds.
@@ -2089,8 +2116,10 @@ Canonical authorization intent digests and attempt predecessors require version 
 Every write carries the native coverage marker, so it selects at least version 18 and keeps that floor.
 Canonical C provenance in reservations, consumptions, or accounting expiries selects version 19.
 A committed version 19 floor remains after those records are collected.
-Absent lineage fields retain their legacy serialized form. Duplicate or unknown fields refuse the authenticated file.
-Builds capped at 12 refuse version 13, builds capped at 13 refuse version 14, and builds capped at 14 refuse version 15 with `UnsupportedVersion`.
+Explicit operation provenance in any record or tombstone selects version 20.
+A committed version 20 floor remains after compaction, removal, reset, or prepared-successor writes.
+Absent lineage and legacy mainnet operation provenance fields retain their legacy serialized form. Duplicate or unknown fields refuse the authenticated file.
+Builds capped at 12 refuse version 13, builds capped at 13 refuse version 14, builds capped at 14 refuse version 15, and builds capped at 19 refuse version 20 with `UnsupportedVersion`.
 
 A total row is final when no supported release can change it. Admitted authorized spend and a consumption without a transaction are final. So is a counted row of an authorization whose retained attempt holds a checked success, whatever status it reached. A success decided while its claim still holds keeps the hold charged; the conversion of the hold marks the row final while the decision is retained. Final means no later release applies, not that an external authorization executed.
 
@@ -2137,7 +2166,7 @@ Intents without an authenticated purpose remain open. Calls whose authorization 
 
 Timelock envelopes carry an exact maximum ledger before signing. The maximum ledger is exclusive.
 
-Snapshots containing signed intents or intent links need version 9 or later. Writes without C provenance or a committed C floor use version 18. C provenance requires version 19. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
+Snapshots containing signed intents or intent links need version 9 or later. Writes without C provenance, explicit operation provenance, or a committed higher floor use version 18. C provenance requires version 19. Explicit operation provenance requires version 20. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
 
 An unavailable observation leaves retained charges unchanged while the policy check continues. Read only tools and preparation requests acquire no charge closure witnesses.
 
@@ -2267,12 +2296,66 @@ Reset also refuses while a signed intent stands, with `submission.record_unavail
 
 ### Operation records
 
-A mainnet operation record holds one value call under the caller's business
-id. A business id has 1 to 64 bytes, each from 0x21 to 0x7E. An empty id
-refuses with `validation.business_id_required` and any other malformed id
-with `validation.business_id_invalid`. The retained records and tombstones of
-a profile hold each business id at most once. A business id is reusable only
-after its tombstone leaves the window.
+A retained operation record holds one value call under the caller's business
+id on its actual Stellar chain. A business id has 1 to 64 bytes, each from
+0x21 to 0x7E. An empty id refuses with `validation.business_id_required` and
+any other malformed id with `validation.business_id_invalid`. Shared entry
+requires a business id on every protected profile, mainnet or protected
+testnet. The retained records and tombstones of a profile share one business
+id namespace across protection settings and hold each id at most once. A
+business id is reusable only after its tombstone leaves the window.
+
+#### Provenance, wire version 20, and ephemeral state
+
+Every new operation record carries explicit version-1 `OperationProvenance`
+naming its opening chain and effective `ProtectionSetting` derived by
+`ProtectionRequirements::derive`. Explicit provenance requires window wire
+version 20 and raises the committed floor to 20 permanently across
+compaction, removal, reset, and prepared successors. Older binaries capped
+at version 19 refuse newly written version-20 windows with
+`UnsupportedVersion`. Legacy mainnet records and tombstones without explicit
+provenance normalize in memory to version 0 (`stellar:mainnet`,
+`mainnet-equivalent`) only when the authenticated window scope proves
+mainnet. Absent provenance on testnet or without an authenticated mainnet
+scope refuses as `Invalid`; readers never guess provenance from the caller's
+current profile.
+
+Changing a profile's protection setting never rewrites, upgrades, or erases
+stored provenance. Replay, lookup, and status projection return the original
+identity and stored provenance from the authenticated image. Calling
+`begin_attempt` when the profile's current setting differs from the stored
+setting refuses with `operation.business_id_conflict` before minting or
+adopting authority, while chain or passphrase disagreement keeps its chain
+refusal. Compaction copies provenance verbatim, including absence for legacy
+mainnet records, and preserves existing release, receipt, and accounting
+eligibility checks.
+
+In the library layer, `OperationRecorder::new` retains records for a
+supplied business id on mainnet, protected testnet, and standard testnet.
+Standard testnet requests without a business id run through process-local
+`EphemeralOperations` attached to `OperationRecorder::ephemeral` and
+`OperationStatus::ephemeral`. Both backends execute the same session engine
+and transition edges. Ephemeral state stays in memory at format version 20,
+opens each request under a fresh `OperationId` with `business_id: None`, and
+discards on drop. A finished ephemeral record that compaction would turn into
+a tombstone leaves the memory image in the same step, under the same
+retention, cap and eligibility rules as a retained record. It never writes
+files, locks, keyring entries, counters, or tombstones, and it refuses
+authorization minting and `run_held` with `UnexpectedState`.
+
+Every authenticated read checks the profile name each operation record
+stores, on the current image and on a prepared successor, before the store
+selects one; another name refuses as `Invalid`. Approval records exist only
+on mainnet: an approval write on any other chain refuses with
+`ChainNotMainnet` before the window lock, key, or audit row. Status
+projections carry the stored provenance to library callers only; the CLI and
+MCP status JSON has no provenance member.
+
+Public CLI and MCP execution routing still retains records only on mainnet
+and echoes supplied standard-testnet business ids until later workflow
+deliveries migrate those routes. Protected testnet writes remain refused at
+CLI and MCP entry by the runtime write latch described above in the
+`ensure_not_halted_in` and `halt_refusal_for_tool` rules.
 
 The record stores the intent slot: an envelope hash, a canonical intent or an
 x402 intent, each with the caller's intent digest. The store compares the slot
@@ -2508,7 +2591,7 @@ progress. It is returned to library callers only.
 one authenticated image, and `OperationStatus::projection` reads one more
 image after reconciliation and repair. Both are lock-free inspection reads
 with the store's generation-race retries; they take no window, audit-writer
-or inbox lock and write nothing. A mainnet business id names a record before
+or inbox lock and write nothing. A retained business id names a record before
 a tombstone. A hash with it must match one of that record's retained classic
 exposures or the tombstone's result hash. A business id alone targets the latest
 exposure, so a retried operation reconciles its current attempt. The projection
@@ -2526,9 +2609,9 @@ Later steps never refuse by size.
 
 An ended record stays for seven days, and at most 256 stay. A record whose
 linked authorizations lack a release row stays until each has one, beyond
-that cap. A compacted record leaves a tombstone with its business id, slot
-kind, digest and result for 30 days, at most 1,024. The oldest eligible entry
-leaves first.
+that cap. A compacted record leaves a tombstone with its business id,
+provenance, slot kind, digest and result for 30 days, at most 1,024. The
+oldest eligible entry leaves first.
 
 Every removal of a release row with a ledger or close-time bound raises the
 window's admissible floors to at least that bound in the same commit. An
@@ -3228,8 +3311,8 @@ immediately before the signing primitive, with no intervening I/O or await.
 
 An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
-On testnet a repeated proof with a live spent tombstone answers `policy.approval_consumed`.
-An expired or pruned tombstone can answer `policy.approval_required`.
+On testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
+Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
 On mainnet a repeated proof of a completed payment answers `policy.approval_required`; only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
@@ -3251,4 +3334,4 @@ The CLI labels spent x402 approvals with `payment digest`.
 On mainnet, this hashes the final envelope's base64 text.
 On testnet, this hashes the XDR vector of signed authorization entries.
 Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet retains its consumption after payload release authorization.
+Mainnet retains consumption in authorization state after releasing the consent payload.

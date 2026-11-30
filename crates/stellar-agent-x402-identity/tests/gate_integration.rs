@@ -71,7 +71,11 @@ const SEP10_AUTH_PATH: &str = "/sep10/auth";
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn gen_keypair() -> SigningKey {
-    SigningKey::generate(&mut OsRng)
+    SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    })
 }
 
 fn pubkey_to_gstrkey(sk: &SigningKey) -> String {

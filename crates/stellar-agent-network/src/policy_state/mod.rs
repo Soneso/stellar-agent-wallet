@@ -252,6 +252,7 @@ pub use operations::{
     OperationTool, OperationView, RecoveryUpdate, ReleaseObligation, SequenceReleaseInput,
     SlotKind, StatusSelectors, StatusTarget, TransitionEvidence, WindowObservation, X402Intent,
 };
+pub use operations::{EphemeralOperations, OperationProvenance};
 pub use recovery::{
     AccountAnswer, CheckedRecoveryDecision, DecidedTransition, EndpointPair, LedgerAnswer,
     OutcomeAnswer, RecoveryAction, RecoveryAttemptResult, RecoveryError, RecoveryInclusion,

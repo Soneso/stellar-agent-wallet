@@ -56,7 +56,11 @@ const FAKE_VALID_NONCE: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn fresh_keypair() -> (String, Zeroizing<[u8; 32]>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey: String = stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
         .to_string()

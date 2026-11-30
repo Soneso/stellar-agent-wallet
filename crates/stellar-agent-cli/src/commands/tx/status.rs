@@ -967,6 +967,10 @@ mod tests {
                 assert_eq!(view["tx_hash"], tx_hash.as_str(), "{view}");
                 assert_eq!(view["chain_status"], "UNKNOWN", "cached evidence: {view}");
                 assert_eq!(view.get("business_id").and_then(|v| v.as_str()), id);
+                assert!(
+                    view["operation"].is_object() && view["operation"].get("provenance").is_none(),
+                    "status JSON carries no provenance member: {view}"
+                );
             }
             operations.push(cli["data"]["operation"].clone());
         }

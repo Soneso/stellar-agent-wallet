@@ -9,7 +9,7 @@ fn w_address(seed: u8, id: u64) -> String {
 }
 
 fn recipient_body() -> String {
-    policy_body(PROFILE, &derived("api-day", false, true))
+    policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", false, true))
 }
 
 fn recipient_edit(body: &str, recipient: &str, tools: &[&str]) -> RecipientEdit {
@@ -753,7 +753,7 @@ fn wildcard_scope_names_non_payment_tools() {
 
 fn domain_body(unlisted: bool) -> String {
     all_recipient_lists(
-        &policy_body(PROFILE, &derived("api-day", unlisted, true)),
+        &policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", unlisted, true)),
         |list| {
             list["kinds"].as_array_mut().unwrap().push("HOME_DOMAIN");
         },
@@ -885,7 +885,7 @@ fn domain_list_with_unlisted_refuses() {
 
 #[test]
 fn edit_preserves_unlisted_bytes() {
-    let body = policy_body(PROFILE, &derived("api-day", true, true));
+    let body = policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", true, true));
     let added = addition(&body, &account(7), &[]);
     assert_eq!(
         added.body.replace(

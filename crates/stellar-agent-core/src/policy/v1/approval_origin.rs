@@ -173,9 +173,9 @@ pub fn validate_pair(origin_present: bool, pin_present: bool) -> Result<(), Poli
     })
 }
 
-/// Reads the origin and the pin from an unsigned `[mainnet]` table.
+/// Reads the origin and the pin from an unsigned `[protections]` or `[mainnet]` table.
 ///
-/// Applies the closed mainnet key set, the field grammar, and
+/// Applies the closed protections key set, the field grammar, and
 /// [`validate_pair`]. It reads no credential and verifies no signature, so it
 /// accepts a table before the policy is complete or signed.
 ///
@@ -188,7 +188,7 @@ pub fn validate_bootstrap(
 ) -> Result<(Option<ApprovalOrigin>, Option<[u8; 32]>), PolicyError> {
     super::schema::reject_unknown_keys(
         table,
-        super::schema::MAINNET_KEYS,
+        super::schema::PROTECTIONS_KEYS,
         Some("mainnet"),
         "the mainnet table",
     )?;

@@ -40,7 +40,6 @@ use rmcp::{
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
-use stellar_agent_core::profile::schema::KeyringEntryRef;
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_toolsets_runtime::{
     GatedInvokeParams, GatedResolveOutcome, PinKey, list_pinned_toolsets,
@@ -268,10 +267,7 @@ impl WalletServer {
             return e.into_result();
         }
 
-        let toolsets_root =
-            stellar_agent_core::profile::schema::default_toolsets_dir().map_err(|e| {
-                rmcp::ErrorData::internal_error(format!("toolset.toolsets_dir_error: {e}"), None)
-            })?;
+        let toolsets_root = self.toolsets_root()?;
 
         let pin_key = self.toolset_pin_key()?;
         let entries = list_pinned_toolsets(&toolsets_root, pin_key.as_ref()).map_err(|e| {
@@ -631,13 +627,14 @@ impl WalletServer {
         }
     }
 
-    /// The root directory of installed toolsets.
+    /// The root directory of installed toolsets, for listing and invocation
+    /// alike.
     fn toolsets_root(&self) -> Result<std::path::PathBuf, rmcp::ErrorData> {
         #[cfg(any(test, feature = "test-helpers"))]
-        if let Some(ref override_root) = self.toolsets_root_override {
-            return Ok(override_root.clone());
-        }
-        stellar_agent_core::profile::schema::default_toolsets_dir().map_err(|e| {
+        let override_root = self.toolsets_root_override.as_deref();
+        #[cfg(not(any(test, feature = "test-helpers")))]
+        let override_root = None;
+        stellar_agent_toolsets_runtime::resolve_toolsets_root(override_root).map_err(|e| {
             rmcp::ErrorData::internal_error(format!("toolset.toolsets_dir_error: {e}"), None)
         })
     }
@@ -672,6 +669,7 @@ impl WalletServer {
             profile_name: &profile_name,
             attestation_key: &attestation_key,
             attestation_binding: &attestation_binding,
+            requirements: self.security_profile().protection_requirements(),
             authoritative_destination: &destination,
             authoritative_asset: &asset,
             authoritative_amount_stroops: amount_stroops,
@@ -718,7 +716,7 @@ impl WalletServer {
         if let Some(key) = &self.toolset_pin_key_override {
             return Ok(Some(key.clone()));
         }
-        stellar_agent_network::keyring::read_secret_32(&KeyringEntryRef::toolset_pin_key())
+        stellar_agent_network::keyring::read_toolset_pin_key()
             .map(|key| key.map(PinKey::from_bytes))
             .map_err(|e| {
                 rmcp::ErrorData::internal_error(
@@ -943,6 +941,7 @@ impl WalletServer {
             profile_name: &profile_name,
             attestation_key: &attestation_key,
             attestation_binding: &attestation_binding,
+            requirements: self.security_profile().protection_requirements(),
             authoritative_destination: &destination,
             authoritative_asset: &asset,
             authoritative_amount_stroops: amount_stroops,
@@ -958,6 +957,7 @@ impl WalletServer {
             profile_name: &profile_name,
             attestation_key: &attestation_key,
             attestation_binding: &attestation_binding,
+            requirements: self.security_profile().protection_requirements(),
             authoritative_destination: &destination,
             authoritative_asset: &asset,
             authoritative_amount_stroops: amount_stroops,
@@ -1237,6 +1237,7 @@ impl WalletServer {
             profile_name: &profile_name,
             attestation_key: &attestation_key,
             attestation_binding: &attestation_binding,
+            requirements: self.security_profile().protection_requirements(),
             authoritative_destination: &smart_account,
             authoritative_asset:
                 stellar_agent_toolsets_runtime::matrix::SIGN_RULE_CREATE_ASSET_SENTINEL,
@@ -1254,6 +1255,7 @@ impl WalletServer {
             profile_name: &profile_name,
             attestation_key: &attestation_key,
             attestation_binding: &attestation_binding,
+            requirements: self.security_profile().protection_requirements(),
             authoritative_destination: &smart_account,
             authoritative_asset:
                 stellar_agent_toolsets_runtime::matrix::SIGN_RULE_CREATE_ASSET_SENTINEL,
@@ -1610,6 +1612,10 @@ impl stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence for Probed
     fn facts(&self) -> stellar_agent_core::mainnet::toolset_grant::ToolsetGrantFacts<'_> {
         stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence::facts(&self.lease)
     }
+
+    fn requirements(&self) -> stellar_agent_core::profile::ProtectionRequirements {
+        stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence::requirements(&self.lease)
+    }
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -1676,6 +1682,101 @@ mod tests {
 
     fn pin_key(byte: u8) -> PinKey {
         PinKey::from_bytes(zeroize::Zeroizing::new([byte; 32]))
+    }
+
+    /// Writes a `read-balance` toolset named `package` into `root`.
+    fn write_reporter(root: &std::path::Path, package: &str, key: &PinKey) {
+        std::fs::create_dir_all(root).unwrap();
+        stellar_agent_toolsets_install::write_toolset_for_test(
+            root,
+            package,
+            &["read-balance"],
+            &[],
+            "2026-06-02T00:00:00Z",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            key,
+        )
+        .unwrap();
+    }
+
+    /// The bare array `stellar_toolset_list` returns, and its text.
+    async fn list_toolsets(server: &WalletServer) -> (serde_json::Value, String) {
+        let result = server
+            .stellar_toolset_list(rmcp::handler::server::wrapper::Parameters(
+                super::StellarToolsetListArgs {},
+            ))
+            .await
+            .unwrap();
+        let text = result.content[0].as_text().unwrap().text.clone();
+        (serde_json::from_str(&text).unwrap(), text)
+    }
+
+    /// The list tool reads the same root as invocation: with a root override
+    /// it lists only the override's toolsets, never those of the default
+    /// root, with the key override and with the key read from the keyring.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn toolset_list_uses_the_invocation_root() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let override_root = tempfile::TempDir::new().unwrap();
+        let default_root = stellar_agent_core::profile::schema::default_toolsets_dir().unwrap();
+        let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+            .with_noop_engine()
+            .build();
+
+        let key = pin_key(0x5a);
+        write_reporter(override_root.path(), "override-reporter", &key);
+        write_reporter(&default_root, "default-reporter", &key);
+        let mut server = WalletServer::new(profile.clone()).unwrap();
+        server.set_toolsets_root_for_test(override_root.path().to_path_buf());
+        server.set_toolset_pin_key_for_test(pin_key(0x5a));
+        let (listed, text) = list_toolsets(&server).await;
+        let expected =
+            stellar_agent_toolsets_runtime::list_pinned_toolsets(override_root.path(), Some(&key))
+                .unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(listed, serde_json::to_value(&expected).unwrap());
+        assert_eq!(listed[0]["name"], "override-reporter");
+        assert!(
+            !listed[0]["actions"].as_array().unwrap().is_empty(),
+            "{text}"
+        );
+
+        // Without the key override the key comes from the keyring.
+        let minted = PinKey::from_bytes(
+            stellar_agent_network::keyring::load_or_mint_secret_32(
+                &stellar_agent_core::profile::schema::KeyringEntryRef::toolset_pin_key(),
+            )
+            .unwrap(),
+        );
+        write_reporter(override_root.path(), "override-minted", &minted);
+        write_reporter(&default_root, "default-minted", &minted);
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_toolsets_root_for_test(override_root.path().to_path_buf());
+        let (listed, text) = list_toolsets(&server).await;
+        let names: Vec<&str> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["override-minted"], "{text}");
+        assert!(
+            !listed[0]["actions"].as_array().unwrap().is_empty(),
+            "{text}"
+        );
+        for hidden in [
+            "default-reporter",
+            "default-minted",
+            default_root.to_str().unwrap(),
+            override_root.path().to_str().unwrap(),
+        ] {
+            assert!(!text.contains(hidden), "{text} names {hidden}");
+        }
     }
 
     fn balances_invoke(toolset: &str) -> StellarToolsetInvokeArgs {

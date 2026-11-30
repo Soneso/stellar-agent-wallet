@@ -268,7 +268,7 @@ pub(super) const WIRE_VERSION_LEDGER: u32 = 4;
 /// A file written by a newer build carries records this one cannot account
 /// for, so it is refused rather than read with the fields it happens to
 /// recognise.
-pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_CONTRACT_DESTINATION;
+pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_OPERATION_PROVENANCE;
 
 /// Wire version binding the accounting network on every snapshot.
 #[cfg_attr(
@@ -332,6 +332,9 @@ pub(crate) const WIRE_VERSION_NATIVE_COVERAGE: u32 = 18;
 /// Wire version retaining canonical C payment destination provenance.
 pub(crate) const WIRE_VERSION_CONTRACT_DESTINATION: u32 = 19;
 
+/// Wire version carrying explicit operation protection provenance.
+pub(crate) const WIRE_VERSION_OPERATION_PROVENANCE: u32 = 20;
+
 fn has_contract_destination(wire: &WireFile) -> bool {
     wire.entries
         .iter()
@@ -359,10 +362,15 @@ fn has_contract_destination(wire: &WireFile) -> bool {
 /// Selects the format required by stored fields and retains each committed floor.
 ///
 /// Every committed write carries the native coverage marker, so it selects
-/// at least version 18. Canonical C provenance requires version 19.
+/// at least version 18. Canonical C provenance requires version 19. Explicit
+/// operation provenance requires version 20.
 /// The lower branches serve only an unmarked image.
 pub(in crate::policy_state) fn select_wire_version(wire: &WireFile, committed: Option<u32>) -> u32 {
-    if committed.is_some_and(|version| version >= WIRE_VERSION_CONTRACT_DESTINATION)
+    if committed.is_some_and(|version| version >= WIRE_VERSION_OPERATION_PROVENANCE)
+        || operations::has_explicit_provenance(wire)
+    {
+        WIRE_VERSION_OPERATION_PROVENANCE
+    } else if committed.is_some_and(|version| version >= WIRE_VERSION_CONTRACT_DESTINATION)
         || has_contract_destination(wire)
     {
         WIRE_VERSION_CONTRACT_DESTINATION
@@ -516,11 +524,22 @@ impl ChainScope {
         self.chain
     }
 
-    fn validate(self) -> Result<(), WindowStoreError> {
+    pub(super) fn validate(self) -> Result<(), WindowStoreError> {
         if self != Self::for_chain(self.chain) {
             return Err(WindowStoreError::ChainUnverifiable);
         }
         Ok(())
+    }
+
+    /// Derives `profile`'s canonical scope and verifies its network passphrase.
+    pub(super) fn for_profile(profile: &Profile) -> Result<Self, WindowStoreError> {
+        let expected = Self::for_chain(profile.protection_requirements().chain());
+        let passphrase = Self::from_passphrase(&profile.network_passphrase)
+            .map_err(|_| WindowStoreError::ChainUnverifiable)?;
+        if passphrase != expected {
+            return Err(WindowStoreError::ChainMismatch);
+        }
+        Ok(expected)
     }
 
     /// Requires this scope to name the profile's network, from the two values
@@ -1229,6 +1248,8 @@ pub(super) struct WireTotalSum {
 /// attempt predecessors at version 17, and [`WIRE_VERSION_NATIVE_COVERAGE`]
 /// the native coverage marker at version 18.
 /// [`WIRE_VERSION_CONTRACT_DESTINATION`] carries C provenance at version 19.
+/// [`WIRE_VERSION_OPERATION_PROVENANCE`] carries explicit operation provenance
+/// at version 20.
 /// Optional fields
 /// preserve the serialized shape of legacy snapshots for integrity checks;
 /// missing network provenance refuses at the authenticated read boundary.
@@ -1956,6 +1977,10 @@ impl PersistedWindowStore {
         if scope != ChainScope::for_chain(profile.chain_id) {
             return Err(WindowStoreError::ChainMismatch);
         }
+        operations::check_records_profile(&wire, profile)?;
+        if let Some(prepared) = &wire.prepared {
+            operations::check_records_profile(prepared, profile)?;
+        }
         select_generation(wire, counter)
     }
 
@@ -2097,6 +2122,14 @@ impl PersistedWindowStore {
         wire.version = WIRE_VERSION_OPERATIONS;
         wire.retired_total_epoch = None;
         strip_native_coverage_for_test(&mut wire);
+        if let Some(section) = wire.operations.as_mut() {
+            for record in &mut section.records {
+                record.provenance = None;
+            }
+            for tombstone in &mut section.tombstones {
+                tombstone.provenance = None;
+            }
+        }
         self.write_atomic(&key, &wire)?;
         write_generation(&generation, &wire)
     }
@@ -4533,6 +4566,14 @@ impl PersistedWindowStore {
         wire.version = WIRE_VERSION_OPERATIONS;
         wire.retired_total_epoch = None;
         strip_native_coverage_for_test(&mut wire);
+        if let Some(section) = wire.operations.as_mut() {
+            for record in &mut section.records {
+                record.provenance = None;
+            }
+            for tombstone in &mut section.tombstones {
+                tombstone.provenance = None;
+            }
+        }
         if let Some(amount) = total {
             wire.entries.push(WireBucket {
                 scope_specificity: 1,
@@ -5260,6 +5301,7 @@ fn authenticated_scope(wire: &WireFile) -> Result<ChainScope, WindowStoreError> 
     {
         return Err(WindowStoreError::ChainUnverifiable);
     }
+    operations::check_scope(wire, scope)?;
     if let Some(prepared) = &wire.prepared
         && authenticated_scope(prepared)? != scope
     {
@@ -5290,12 +5332,19 @@ fn authenticated_scope(wire: &WireFile) -> Result<ChainScope, WindowStoreError> 
 /// Total-budget intent legs require version 16, which readers capped at 15 refuse.
 /// Canonical lineage requires version 17 and the native coverage marker 18.
 /// Canonical C destination provenance requires version 19.
+/// Explicit operation protection provenance requires version 20.
 fn check_snapshot(wire: &WireFile) -> Result<(), WindowStoreError> {
     let max_version = WIRE_VERSION_MAX;
     #[cfg(test)]
     let max_version = READER_VERSION_CAP.get().unwrap_or(max_version);
     if wire.version > max_version {
         return Err(WindowStoreError::UnsupportedVersion);
+    }
+    if wire.version < WIRE_VERSION_OPERATION_PROVENANCE && operations::has_explicit_provenance(wire)
+    {
+        return Err(WindowStoreError::Invalid {
+            detail: "operation provenance requires wire version 20".to_owned(),
+        });
     }
     if wire.version < WIRE_VERSION_CONTRACT_DESTINATION && has_contract_destination(wire) {
         return Err(WindowStoreError::Invalid {
@@ -8107,6 +8156,11 @@ mod tests {
         let mut current = fx.wire();
         current.version = WIRE_VERSION_TOTAL_EPOCH;
         strip_native_coverage_for_test(&mut current);
+        if let Some(section) = current.operations.as_mut() {
+            for record in &mut section.records {
+                record.provenance = None;
+            }
+        }
         let (key, _) = fx.store.load_or_mint_key(&fx.profile).unwrap();
         let verify = |body: &[u8]| {
             let mut bytes = compute_tag(&key[..], body).unwrap().to_vec();
@@ -14315,7 +14369,7 @@ mod tests {
                 .unwrap();
             let after = store.read_for_inspection(&profile).unwrap().unwrap();
             assert_eq!(after.generation, before.generation + 1);
-            assert_eq!(after.version, WIRE_VERSION_NATIVE_COVERAGE);
+            assert_eq!(after.version, WIRE_VERSION_OPERATION_PROVENANCE);
             assert_eq!(
                 serde_json::to_vec(&after.operations).unwrap(),
                 serde_json::to_vec(&before.operations).unwrap()
@@ -14325,7 +14379,12 @@ mod tests {
             let mut kept: Vec<_> = section
                 .records
                 .iter()
-                .map(|record| (record.business_id.as_str().to_owned(), record.state))
+                .map(|record| {
+                    (
+                        record.business_id.as_ref().unwrap().as_str().to_owned(),
+                        record.state,
+                    )
+                })
                 .collect();
             kept.sort_by(|a, b| a.0.cmp(&b.0));
             assert_eq!(
@@ -14394,7 +14453,7 @@ mod tests {
                 let mut extra = template.clone();
                 extra.id = operations::OperationId::random();
                 extra.business_id =
-                    operations::BusinessId::parse(&format!("capacity-{n}")).unwrap();
+                    Some(operations::BusinessId::parse(&format!("capacity-{n}")).unwrap());
                 section.records.push(extra);
             }
             operations::Operations::prune(&mut unreleased, now);
@@ -18638,7 +18697,7 @@ mod tests {
             .unwrap();
         let bytes = fs::read(store.path()).unwrap();
         let loaded = store.read_for_inspection(&profile).unwrap().unwrap();
-        assert_eq!(loaded.version, WIRE_VERSION_NATIVE_COVERAGE);
+        assert_eq!(loaded.version, WIRE_VERSION_OPERATION_PROVENANCE);
         assert_eq!(body_digest(&loaded).unwrap(), committed_digest(&profile));
         assert_reserializes_byte_identically(&store, &profile);
         assert_eq!(fs::read(store.path()).unwrap(), bytes);
@@ -18896,7 +18955,7 @@ mod tests {
     /// A pay operation over a canonical intent with digest `[n; 32]`.
     fn operation_request(business_id: &str, n: u8) -> operations::OpenRequest {
         operations::OpenRequest {
-            business_id: operations::BusinessId::parse(business_id).unwrap(),
+            business_id: Some(operations::BusinessId::parse(business_id).unwrap()),
             tool: operations::OperationTool::CliPay,
             kind: operations::OperationKind::Pay,
             intent: operations::IntentSlot::Canonical {
@@ -19153,13 +19212,18 @@ mod tests {
             .unwrap();
         let after = store.read_for_inspection(&profile).unwrap().unwrap();
         assert_eq!(after.generation, before.generation + 1);
-        assert_eq!(after.version, WIRE_VERSION_NATIVE_COVERAGE);
+        assert_eq!(after.version, WIRE_VERSION_OPERATION_PROVENANCE);
         assert_eq!(after.operations, before.operations);
         let section = after.operations.as_ref().unwrap();
         let mut kept: Vec<_> = section
             .records
             .iter()
-            .map(|record| (record.business_id.as_str().to_owned(), record.state))
+            .map(|record| {
+                (
+                    record.business_id.as_ref().unwrap().as_str().to_owned(),
+                    record.state,
+                )
+            })
             .collect();
         kept.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
@@ -19227,7 +19291,8 @@ mod tests {
         for n in section.records.len()..=operations::TERMINAL_RECORDS_MAX + 1 {
             let mut extra = template.clone();
             extra.id = operations::OperationId::random();
-            extra.business_id = operations::BusinessId::parse(&format!("capacity-{n}")).unwrap();
+            extra.business_id =
+                Some(operations::BusinessId::parse(&format!("capacity-{n}")).unwrap());
             section.records.push(extra);
         }
         operations::Operations::prune(&mut unreleased, now);
@@ -19487,7 +19552,7 @@ mod tests {
         let mut audit = OperationRows::default();
         open_operation(&store, &profile, &mut audit, "order-1", 1);
         let eleven = store.read_for_inspection(&profile).unwrap().unwrap();
-        assert_eq!(eleven.version, WIRE_VERSION_NATIVE_COVERAGE);
+        assert_eq!(eleven.version, WIRE_VERSION_OPERATION_PROVENANCE);
         assert_eq!(
             eleven.authorizations[0].native_reservation,
             held.native_reservation
@@ -19530,7 +19595,7 @@ mod tests {
         let mut audit = OperationRows::default();
         open_operation(&store, &profile, &mut audit, "order-1", 1);
         let after = store.read_for_inspection(&profile).unwrap().unwrap();
-        assert_eq!(after.version, WIRE_VERSION_NATIVE_COVERAGE);
+        assert_eq!(after.version, WIRE_VERSION_OPERATION_PROVENANCE);
         assert_eq!(after.generation, before.generation + 1);
         assert_eq!(after.chain_scope, before.chain_scope);
         for (stored, kept) in [
@@ -22720,7 +22785,7 @@ mod tests {
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             assert_eq!(WIRE_VERSION_TOTAL_EPOCH, 12);
             assert_eq!(WIRE_VERSION_TOTAL_SUMS, WIRE_VERSION_DESTINATION + 1);
-            assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_CONTRACT_DESTINATION);
+            assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_OPERATION_PROVENANCE);
             let f = fx("total-sums-version");
             let mut marked = version_twelve();
             f.push_final(&mut marked, 1, "total:native", 1, D1);

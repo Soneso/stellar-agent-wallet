@@ -368,11 +368,29 @@ mainnet the queued consent binds the operation that the running server
 prepared for the nonce. After a server restart, a commit without approval
 proof for an earlier preparation refuses `nonce.expired` and queues nothing,
 so the agent prepares again.
-The pending approval store holds at most 4,096 live entries. A new consent at
-that limit refuses with `approval.store_error`. Run
-`stellar-agent approve gc --profile <profile>` to remove expired entries; add
-`--include-consumed` to also remove consumed ones. Rejected, consumed and
-retained-expired consent cannot authorize another send. Retry with the same
+The pending approval cap counts 4,096 distinct nonces across all retained
+payloads and recovery bindings. Pending, attested, rejected, consumed and expired
+payloads count. A payload and its binding count once. A binding without a
+payload still counts until its retention ends. A new consent at the cap refuses
+with `approval.store_error`.
+Run `stellar-agent approve gc --profile <profile>` to collect expired payloads;
+add `--include-consumed` to also collect consumed payloads before expiry.
+Consumed tombstones require independent durable consumption evidence.
+For `approve gc`, that is a receipt marked submitted and approval-consumed, a
+protected nonce marker, the mainnet Consumed state, or an MPP authorization that
+is Authorized, AuthorizedWithheld, ReceiptObserved or Settled.
+Off mainnet, it is also the protected time floor at or past the expiry of a
+consumed x402 payment, rule, payment or trustline approval. Every off-mainnet
+consumer of those kinds refuses a payload whose expiry lies at or below that floor.
+Insertion pruning accepts only the receipt evidence.
+Expired pending, attested and rejected payloads are collected without evidence.
+Receipt evidence comes from the approval store's own state root, under
+`receipts/<profile>.json`. Collection reads it without creating files or directories.
+Missing, unreadable or invalid receipts supply no evidence. Consumed payloads remain until eligible
+collection, and retained bindings can keep their slots occupied after collection.
+Rejected, consumed and retained-expired consent cannot authorize another send.
+Replay and revocation protection survive payload collection, deletion and
+restoration of an older pending file. Retry with the same
 business ID to recover the stored result; an uncertain submission needs status
 reconciliation by its transaction hash, not a replacement payment.
 A crash between the mainnet window preparation and the spend of the
@@ -434,12 +452,30 @@ locks, refuses at or after the stored expiry, and never renews it. It creates,
 repairs, and prunes nothing. While it holds its locks, no install, uninstall, or
 grant change proceeds.
 
+Resolution and recheck run under the profile's effective protection
+requirements, which its chain and its `protections` setting derive. The grant's
+attestation binding must name the call's profile and the exact CAIP-2 chain of
+those requirements. Otherwise both refuse with `toolset.binding_mismatch` before
+any lock, store, or clock is read. Through `stellar_toolset_invoke`, the
+resolution's refusal arrives inside a `toolset.enforcement_error:` internal
+error, and the recheck's as a business code. A recheck under other requirements than the
+resolution's refuses with `toolset.grant_invocation_mismatch`. The grant lookup
+compares the profile, chain, installation, and invocation, never the
+`protections` setting. When only that setting changes on the same chain, a new
+resolution finds the same stored grant with its original expiry. This holds
+while the grant is unexpired, unrevoked, unreplaced, and from the unchanged
+installation. The lookup takes the first stored grant that verifies, not the
+previous grant's identity, so a replacement grant is selected instead.
+The requirements narrow which checked grant a payment may use; they
+enable no write. On a protected testnet profile, `stellar_toolset_invoke`
+refuses every write action with `profile.protected_writes_unavailable`.
+
 A `stellar_pay_commit` action of `stellar_toolset_invoke` runs the recheck
 before it uses the nonce and holds the grant lease through submission. No CLI
 command runs it. It answers these refusals as business codes:
 
-- `toolset.grant_invocation_mismatch`: the invocation differs from the one the
-  grant was verified for.
+- `toolset.grant_invocation_mismatch`: the invocation or the protection
+  requirements differ from the ones the grant was verified for.
 - `toolset.coordination_busy`: an install, uninstall, or grant writer holds a
   lock.
 - `toolset.coordination_unavailable`: a lock file is absent.
@@ -587,8 +623,10 @@ fixed. The server reads the pin key from the platform keyring at every call. See
 Takes no arguments and returns a JSON array of installed-toolset entries. Each entry
 has the same per-toolset shape as the elements of the `toolsets` array inside the
 `toolsets list` command's `data.toolsets`; the MCP tool returns the bare array
-rather than the standard `{ ok, data, request_id }` envelope. Read-only and
-non-destructive.
+rather than the standard `{ ok, data, request_id }` envelope. It reads the
+toolsets root and the pin key that `stellar_toolset_invoke` reads: the
+OS-conventional toolsets directory and the installation's pin key, which it
+never mints. Read-only and non-destructive.
 
 ```json
 {}

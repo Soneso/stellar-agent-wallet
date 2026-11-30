@@ -63,7 +63,11 @@ mod live {
     ///
     /// No `S...` seed is committed — the key is generated fresh each test run.
     fn gen_ephemeral_key() -> (String, SoftwareSigningKey) {
-        let signing_key = DalekSigningKey::generate(&mut OsRng);
+        let signing_key = DalekSigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let pk_bytes: [u8; 32] = signing_key.verifying_key().to_bytes();
         let strkey = StrPublicKey(pk_bytes).to_string().as_str().to_owned();
         let secret_bytes: [u8; 32] = signing_key.to_bytes();

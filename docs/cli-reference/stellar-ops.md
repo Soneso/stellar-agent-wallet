@@ -770,7 +770,7 @@ operation's latest exposed classic hash, including after a retry. An operation
 with no exposed classic hash, or a compacted one, is reported without the hash
 keys (MCP reports them as null) and reads no network. On testnet a business id is checked and echoed as
 `business_id`, `operation`, `chain`, `receipt` and `reservation`, the last four
-null, because testnet keeps no operation records.
+null, because testnet status routing does not query operation records.
 
 Every success payload adds `operation`. It is `null` on testnet and for a hash
 that no retained mainnet operation exposed. Otherwise it projects the stored

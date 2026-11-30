@@ -299,7 +299,8 @@ outer invocation policies compose: `Allow` submits unattended, while either
 policy's `RequireApproval` requires consent bound to the executed envelope,
 or on mainnet to the stored intent of a payment that `stellar_pay` prepared.
 Preparation requires `propose-transaction` without a signing grant. Commit
-checks its own grant, retains its lease through submission, and stops at the
+checks its own grant under the profile's protection requirements, which the
+recheck requires unchanged, retains its lease through submission, and stops at the
 earliest policy or grant end. Limits from both policies account for one payment.
 On mainnet one payment has one record per business ID, and its first
 preparation decides its kind: `stellar_pay` stores the intent, a toolset
@@ -518,7 +519,8 @@ stellar-agent toolsets uninstall balance-reporter
 | `toolset.tool_not_allowed` | Resolved tool is excluded by the toolset's `allowed_tools` narrowing. |
 | `toolset.first_invoke_approval_required` | Gated payment or rule-create commit has no current matching grant; returns an approval nonce for `stellar-agent approve --id <nonce> --profile <name>`. |
 | `toolset.coordination_busy` | An install, uninstall, or grant writer holds a lock. Retry once that write ends. |
-| `toolset.grant_invocation_mismatch` | The invocation differs from the one the grant was verified for. |
+| `toolset.binding_mismatch` | The grant's attestation binding names another profile, or another chain than the profile's protection requirements. Refused before any lock, store, or clock read. At resolution, MCP returns it inside a `toolset.enforcement_error:` internal error; at the commit's recheck, as a business code. |
+| `toolset.grant_invocation_mismatch` | The invocation or the protection requirements differ from the ones the grant was verified for. Invoke again to resolve under the current ones. |
 | `toolset.grant_changed` | The installation changed, or the grant was revoked, replaced, or no longer verifies. |
 | `toolset.grant_expired` | The clock reads at or after the grant's stored expiry. |
 | `toolsets.install_failed` | CLI `toolsets install` refused; the detail is in `error.message`. |

@@ -750,7 +750,9 @@ impl WalletServer {
             Ok(entry) => entry,
             Err(result) => return Ok(result),
         };
-        let business_id = entry.as_ref().map(|handle| handle.business_id().clone());
+        let business_id = entry
+            .as_ref()
+            .and_then(|handle| handle.business_id().cloned());
         let value = ValueClass::single(x402_value_leg(&requirements, amount));
         let audit_leg = ValueLegRecord::from(&x402_value_leg(&requirements, amount));
         let payer_view = match self
@@ -1094,9 +1096,9 @@ fn live_attested_x402_entry(
         || entry.is_expired(now_ms)
         || entry.created_at_unix_ms.saturating_add(governing_ttl_ms) <= now_ms;
     match &entry.kind {
-        ApprovalKind::Consumed { .. } => Err(approval_consumed_error()),
-        ApprovalKind::Rejected { .. } if !expired => Err(approval_rejected_error()),
         _ if expired => Err(required()),
+        ApprovalKind::Consumed { .. } => Err(approval_consumed_error()),
+        ApprovalKind::Rejected { .. } => Err(approval_rejected_error()),
         ApprovalKind::X402Payment { .. } if entry.attestation_blob_b64.is_some() => {
             Ok(entry.clone())
         }
@@ -1113,9 +1115,16 @@ pub(super) fn spend_x402_approval(
 ) -> Result<(), CallToolResult> {
     let profile = server.profile_name_for_approval();
     let required = || crate::tools::common::approval_required_indistinguishable(&profile);
+    let mut spent = server
+        .lock_approval_spent(nonce)
+        .map_err(|err| err.into_result(crate::tools::common::approval_consumed_error))?;
     let mut store = server.x402_approval_store().map_err(|_| required())?;
     let now = server.clock.now_unix_ms().map_err(|_| required())?;
-    live_attested_x402_entry(&store, nonce, now, governing_ttl_ms, &profile)?;
+    if let Some(entry) = store.get(nonce) {
+        spent.check_expiry(entry.expires_at_unix_ms)?;
+    }
+    let entry = live_attested_x402_entry(&store, nonce, now, governing_ttl_ms, &profile)?;
+    spent.record(None, entry.expires_at_unix_ms, now)?;
     let digest = stellar_agent_core::hex::encode(signed_entries_sha256);
     match store.consume(
         nonce,
@@ -1124,6 +1133,20 @@ pub(super) fn spend_x402_approval(
     ) {
         Ok(true) => Ok(()),
         _ => Err(required()),
+    }
+}
+
+#[cfg(feature = "test-helpers")]
+impl WalletServer {
+    /// Spends `nonce` through the x402 spend for tests outside this crate,
+    /// with no governing lifetime bound and a zero signed-entries digest.
+    ///
+    /// # Errors
+    ///
+    /// As the spend before an x402 authorization leaves the wallet.
+    #[doc(hidden)]
+    pub fn spend_x402_approval_for_test(&self, nonce: &str) -> Result<(), CallToolResult> {
+        spend_x402_approval(self, nonce, u64::MAX, &[0; 32])
     }
 }
 
@@ -1174,7 +1197,13 @@ fn x402_pre_sign_guard(
     use stellar_agent_core::approval::{ApprovalKind, AttestationBinding, verify_attestation};
     let profile = server.profile_name_for_approval();
     let required = || crate::tools::common::approval_required_indistinguishable(&profile);
+    let spent = server
+        .lock_approval_spent(&proof.nonce)
+        .map_err(|err| err.into_result(crate::tools::common::approval_consumed_error))?;
     let store = server.x402_approval_store().map_err(|_| required())?;
+    if let Some(entry) = store.get(&proof.nonce) {
+        spent.check_expiry(entry.expires_at_unix_ms)?;
+    }
     let key =
         crate::tools::common::load_attestation_key(&server.profile).map_err(|_| required())?;
     let now = server.clock.now_unix_ms().map_err(|_| required())?;
@@ -2443,6 +2472,71 @@ pub(super) mod approval_tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
+    async fn public_testnet_x402_refuses_collected_deleted_and_restored_consent() {
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let mut fixture = crate::tools::message_signing_tests::Fixture::new();
+        let mock = MockServer::start().await;
+        fixture.profile.rpc_url = mock.uri();
+        fixture.seed_signer();
+        fixture.seed_audit();
+        let mut server = fixture.server();
+        server.policy_engine = super::tests::make_require_approval_server().policy_engine;
+        server.set_approval_dir_for_test(fixture.dir.path().join("approvals"));
+        let queued = value(&call(&server, false, None).await);
+        let nonce = queued["data"]["approval"]["approval_nonce"]
+            .as_str()
+            .unwrap();
+        let proof = attest(&server, nonce);
+        let path = fixture
+            .dir
+            .path()
+            .join("approvals")
+            .join(format!("{}.toml", server.profile_name_for_approval()));
+        let snapshot = std::fs::read(&path).unwrap();
+        let public = stellar_strkey::ed25519::PublicKey::from_string(&fixture.account).unwrap();
+        let simulations = Arc::new(AtomicUsize::new(0));
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(Rpc {
+                payer: stellar_xdr::ScAddress::Account(stellar_xdr::AccountId(
+                    stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(public.0)),
+                )),
+                clock: Arc::new(AtomicU64::new(0)),
+                health_expiry: Arc::new(AtomicU64::new(0)),
+                simulations: simulations.clone(),
+            })
+            .mount(&mock)
+            .await;
+        let released = call(&server, false, Some(&proof)).await;
+        assert_ne!(released.is_error, Some(true), "{:?}", value(&released));
+        assert!(simulations.load(Ordering::SeqCst) > 0);
+        server
+            .check_approval_spent(nonce, None)
+            .expect_err("public signing persists its marker");
+        let mut store = server.x402_approval_store().unwrap();
+        store.allow_collection_with(|entry| entry.approval_nonce == nonce);
+        assert_eq!(store.gc_expired_and_consumed(1).unwrap(), 1);
+        drop(store);
+        for state in ["collected", "deleted", "restored"] {
+            if state == "deleted" {
+                std::fs::remove_file(&path).unwrap();
+            } else if state == "restored" {
+                std::fs::write(&path, &snapshot).unwrap();
+            }
+            let before = transmit_gate_entries_on_this_thread();
+            let rpc_before = simulations.load(Ordering::SeqCst);
+            let refused = value(&call(&server, false, Some(&proof)).await);
+            assert_eq!(
+                refused["error"]["code"], "policy.approval_consumed",
+                "{state}: {refused}"
+            );
+            assert_eq!(transmit_gate_entries_on_this_thread(), before);
+            assert_eq!(simulations.load(Ordering::SeqCst), rpc_before);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
     async fn approval_expiring_during_preparation_signs_nothing() {
         expiry_case(false, false).await;
     }
@@ -2914,11 +3008,43 @@ pub(super) mod approval_tests {
         }
     }
 
+    struct ChildSpentStore(std::path::PathBuf);
+
+    impl stellar_agent_core::approval::RuleApprovalSpentStore for ChildSpentStore {
+        fn load(&self) -> Result<Option<String>, stellar_agent_core::approval::SpentSetError> {
+            match std::fs::read_to_string(&self.0) {
+                Ok(value) => Ok(Some(value)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(stellar_agent_core::approval::SpentSetError::Unavailable {
+                    code: "test.read",
+                }),
+            }
+        }
+
+        fn store(&self, value: &str) -> Result<(), stellar_agent_core::approval::SpentSetError> {
+            use std::io::Write as _;
+            let write = || -> std::io::Result<()> {
+                let mut file = std::fs::File::create(&self.0)?;
+                file.write_all(value.as_bytes())?;
+                file.sync_all()
+            };
+            write().map_err(
+                |_| stellar_agent_core::approval::SpentSetError::Unavailable { code: "test.write" },
+            )
+        }
+    }
+
     fn child_server() -> Option<WalletServer> {
         let profile = std::env::var("X402_CHILD_PROFILE").ok()?;
         let profile = serde_json::from_str(&profile).unwrap();
         let mut server = WalletServer::new(profile).unwrap();
         server.set_approval_dir_for_test(std::env::var_os("X402_CHILD_APPROVALS").unwrap().into());
+        server.rule_approval_spent_store_override = Some(Arc::new(ChildSpentStore(
+            server
+                .resolve_approval_dir()
+                .unwrap()
+                .join("spent-test-record"),
+        )));
         Some(server)
     }
 
@@ -3259,6 +3385,152 @@ pub(super) mod approval_tests {
     #[test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
+    fn x402_spent_guard_precedes_the_pending_lock() {
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        let mut server = fixture.server();
+        server.set_approval_dir_for_test(fixture.dir.path().join("approvals"));
+        let entry = pending(&server);
+        server
+            .x402_approval_store()
+            .unwrap()
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        server
+            .record_approval_spent(
+                &entry.approval_nonce,
+                entry.expires_at_unix_ms,
+                entry.created_at_unix_ms,
+            )
+            .unwrap();
+        let proof = X402ApprovalProof {
+            nonce: entry.approval_nonce.clone(),
+            attestation: String::new(),
+            expected_subject: [0; 32],
+            governing_ttl_ms: 120_000,
+        };
+        let _held = server.x402_approval_store().unwrap();
+        let expected_message = crate::tools::common::assert_business_envelope(
+            &crate::tools::common::approval_consumed_error(),
+        )
+        .1;
+        let result =
+            spend_x402_approval(&server, &entry.approval_nonce, 120_000, &[1; 32]).unwrap_err();
+        assert_eq!(value(&result)["error"]["code"], "policy.approval_consumed");
+        assert_eq!(value(&result)["error"]["message"], expected_message);
+        let result = x402_pre_sign_guard(&server, &proof).err().unwrap();
+        assert_eq!(value(&result)["error"]["code"], "policy.approval_consumed");
+        assert_eq!(value(&result)["error"]["message"], expected_message);
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn x402_pre_sign_and_spend_propagate_spent_record_unavailable() {
+        use stellar_agent_core::approval::InMemoryRuleApprovalSpentStore;
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        fixture.seed_audit();
+        let mut server = fixture.server();
+        server.set_approval_dir_for_test(fixture.dir.path().join("approvals"));
+        let mut entry = pending(&server);
+        entry.attestation_blob_b64 = None;
+        server
+            .x402_approval_store()
+            .unwrap()
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        let proof = attest(&server, &entry.approval_nonce);
+        let backend = Arc::new(InMemoryRuleApprovalSpentStore::default());
+        backend
+            .fail_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        server.rule_approval_spent_store_override = Some(backend);
+        let pre_sign = x402_pre_sign_guard(&server, &proof).err().unwrap();
+        assert_eq!(
+            value(&pre_sign)["error"]["code"],
+            "approval.spent_record_unavailable"
+        );
+        assert!(
+            value(&pre_sign)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("it cannot be read"),
+            "{}",
+            value(&pre_sign)
+        );
+        let spend =
+            spend_x402_approval(&server, &entry.approval_nonce, 120_000, &[1; 32]).unwrap_err();
+        assert_eq!(
+            value(&spend)["error"]["code"],
+            "approval.spent_record_unavailable"
+        );
+        assert!(
+            value(&spend)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("it cannot be read"),
+            "{}",
+            value(&spend)
+        );
+        assert!(matches!(
+            server
+                .x402_approval_store()
+                .unwrap()
+                .get(&entry.approval_nonce)
+                .unwrap()
+                .kind,
+            ApprovalKind::X402Payment { .. }
+        ));
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn x402_pre_sign_and_spend_respect_the_protected_floor() {
+        use stellar_agent_core::approval::{
+            InMemoryRuleApprovalSpentStore, RuleApprovalSpentStore, SpentSet,
+        };
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        fixture.seed_audit();
+        let mut server = fixture.server();
+        server.set_approval_dir_for_test(fixture.dir.path().join("approvals"));
+        let backend = Arc::new(InMemoryRuleApprovalSpentStore::default());
+        server.rule_approval_spent_store_override = Some(backend.clone());
+        let mut entry = pending(&server);
+        entry.attestation_blob_b64 = None;
+        server
+            .x402_approval_store()
+            .unwrap()
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        let proof = attest(&server, &entry.approval_nonce);
+        assert!(x402_pre_sign_guard(&server, &proof).is_ok());
+        let mut spent = SpentSet::default();
+        spent
+            .insert([9; 32], u64::MAX, entry.expires_at_unix_ms)
+            .unwrap();
+        backend.store(&spent.encode()).unwrap();
+        let result = x402_pre_sign_guard(&server, &proof).err().unwrap();
+        assert_eq!(value(&result)["error"]["code"], "policy.approval_required");
+        let result =
+            spend_x402_approval(&server, &entry.approval_nonce, 120_000, &[1; 32]).unwrap_err();
+        assert_eq!(value(&result)["error"]["code"], "policy.approval_required");
+        assert!(matches!(
+            server
+                .x402_approval_store()
+                .unwrap()
+                .get(&entry.approval_nonce)
+                .unwrap()
+                .kind,
+            ApprovalKind::X402Payment { .. }
+        ));
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
     fn spend_refuses_a_spent_approval() {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let fixture = crate::tools::message_signing_tests::Fixture::new();
@@ -3281,6 +3553,48 @@ pub(super) mod approval_tests {
             panic!("spent");
         };
         assert_eq!(tx_hash, &stellar_agent_core::hex::encode(&[1; 32]));
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn x402_spend_survives_collection_and_restoring_the_pending_file() {
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        let mut server = fixture.server();
+        let approvals = fixture.dir.path().join("approvals");
+        server.set_approval_dir_for_test(approvals.clone());
+        let path = approvals.join(format!("{}.toml", server.profile_name_for_approval()));
+        let entry = pending(&server);
+        let nonce = &entry.approval_nonce;
+        server
+            .x402_approval_store()
+            .unwrap()
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        let snapshot = std::fs::read(&path).unwrap();
+        spend_x402_approval(&server, nonce, 120_000, &[1; 32]).unwrap();
+        let mut store = server.x402_approval_store().unwrap();
+        store.allow_collection_with(|entry| entry.approval_nonce == *nonce);
+        assert_eq!(
+            store
+                .gc_expired_and_consumed(entry.created_at_unix_ms)
+                .unwrap(),
+            1
+        );
+        drop(store);
+        let refused = spend_x402_approval(&server, nonce, 120_000, &[2; 32]).unwrap_err();
+        assert_eq!(value(&refused)["error"]["code"], "policy.approval_consumed");
+        std::fs::remove_file(&path).unwrap();
+        let refused = spend_x402_approval(&server, nonce, 120_000, &[2; 32]).unwrap_err();
+        assert_eq!(value(&refused)["error"]["code"], "policy.approval_consumed");
+        std::fs::write(&path, &snapshot).unwrap();
+        drop(server);
+        let mut server = fixture.server();
+        server.set_approval_dir_for_test(approvals);
+        let refused = spend_x402_approval(&server, nonce, 120_000, &[3; 32]).unwrap_err();
+        assert_eq!(value(&refused)["error"]["code"], "policy.approval_consumed");
+        assert_eq!(std::fs::read(path).unwrap(), snapshot);
     }
 
     #[test]

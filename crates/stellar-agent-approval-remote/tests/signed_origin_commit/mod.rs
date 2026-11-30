@@ -521,7 +521,7 @@ pub(super) async fn commit(f: &Fixture) {
         let OpenOutcome::New(handle) =
             OperationRecorder::new(&window, profile, &mut *guard, "open")
                 .open(&OpenRequest {
-                    business_id: BusinessId::parse(&entry.approval_nonce).unwrap(),
+                    business_id: Some(BusinessId::parse(&entry.approval_nonce).unwrap()),
                     tool: OperationTool::CliPay,
                     kind: OperationKind::Pay,
                     intent: IntentSlot::Envelope {

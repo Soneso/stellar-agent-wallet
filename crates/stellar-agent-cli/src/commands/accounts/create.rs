@@ -47,7 +47,8 @@
 //! ## Keypair generation (`--generate`)
 //!
 //! When `--generate` is present, a fresh ed25519 keypair is generated
-//! in-process using `SigningKey::generate(&mut OsRng)`. Both the G-strkey
+//! in-process: `OsRng` fills a 32-byte seed held in `Zeroizing`, and
+//! `SigningKey::from_bytes` builds the key from it. Both the G-strkey
 //! (public) and S-strkey (secret) are included in the output envelope's
 //! `data.secret_key` field. The S-strkey is NEVER emitted in table-mode
 //! output or in any `tracing` event.
@@ -569,10 +570,10 @@ where
 /// `Zeroizing<String>` so the heap allocation is cleared when this struct
 /// drops.
 ///
-/// Implements `Debug` via `Zeroizing<String>`'s redacting `Debug` impl
-/// (prints `"[REDACTED]"` for the secret content) — safe to use in
-/// `assert!` / `unwrap_err` contexts without leaking secret bytes.
-#[derive(Debug)]
+/// The hand-written `Debug` prints `g_strkey` and prints `secret` as
+/// `Some("[REDACTED]")` or `None`, so `assert!` and `unwrap_err` output never
+/// holds the secret. `Zeroizing<String>` derives a plain `Debug` that prints
+/// its content, so the derive is not used.
 struct NewAccount {
     /// G-strkey of the new account.
     pub g_strkey: String,
@@ -580,6 +581,15 @@ struct NewAccount {
     ///
     /// Captured by the caller; never logged.
     pub secret: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for NewAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewAccount")
+            .field("g_strkey", &self.g_strkey)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Resolves or generates the new account keypair.
@@ -595,7 +605,9 @@ fn resolve_new_account(args: &CreateArgs) -> Result<NewAccount, WalletError> {
     if args.generate {
         // Generate a fresh ed25519 keypair in-process.
         // `SigningKey` is `ZeroizeOnDrop` via ed25519-dalek's `zeroize` feature.
-        let signing_key = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let mut generated_seed = Zeroizing::new([0u8; 32]);
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut *generated_seed);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&generated_seed);
         let verifying_key = signing_key.verifying_key();
 
         let g_strkey = stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
@@ -4772,6 +4784,64 @@ pub(crate) mod tests {
         assert_eq!(
             mainnet_rendered[0]["error"]["code"],
             "network.friendbot_mainnet_forbidden"
+        );
+    }
+
+    /// Two `--generate` calls give different accounts, and neither is the
+    /// account of the all-zero seed. This detects an omitted RNG fill.
+    #[test]
+    fn generate_draws_a_fresh_random_seed() {
+        let args = try_parse_create(&["create", "--generate", "--fund-with-friendbot"]).unwrap();
+        let zero_seed_g = format!(
+            "{}",
+            stellar_strkey::ed25519::PublicKey(
+                ed25519_dalek::SigningKey::from_bytes(&[0u8; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            )
+        );
+        let first = resolve_new_account(&args).unwrap();
+        let second = resolve_new_account(&args).unwrap();
+        assert!(first.secret.is_some() && second.secret.is_some());
+        assert_ne!(
+            first.g_strkey, second.g_strkey,
+            "two generated accounts must differ"
+        );
+        assert_ne!(
+            first.g_strkey, zero_seed_g,
+            "first account must not use the zero seed"
+        );
+        assert_ne!(
+            second.g_strkey, zero_seed_g,
+            "second account must not use the zero seed"
+        );
+    }
+
+    /// The `Debug` output of a `NewAccount` never contains the secret.
+    #[test]
+    fn new_account_debug_redacts_the_secret() {
+        let account = NewAccount {
+            g_strkey: SOURCE_G.to_owned(),
+            secret: Some(Zeroizing::new("sentinel".to_owned())),
+        };
+        let rendered = format!("{account:?}");
+        assert!(!rendered.contains("sentinel"), "{rendered}");
+        assert_eq!(
+            rendered,
+            format!("NewAccount {{ g_strkey: \"{SOURCE_G}\", secret: Some(\"[REDACTED]\") }}")
+        );
+    }
+
+    /// A `NewAccount` without a secret prints `secret: None`.
+    #[test]
+    fn new_account_debug_prints_none_without_a_secret() {
+        let account = NewAccount {
+            g_strkey: SOURCE_G.to_owned(),
+            secret: None,
+        };
+        assert_eq!(
+            format!("{account:?}"),
+            format!("NewAccount {{ g_strkey: \"{SOURCE_G}\", secret: None }}")
         );
     }
 }

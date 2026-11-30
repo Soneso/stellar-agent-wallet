@@ -1306,9 +1306,18 @@ pub enum PolicyError {
         /// The engine selected by the profile.
         selection: &'static str,
     },
-    /// A mainnet binding appeared on a testnet policy.
+    /// A protections table appeared in the policy of a profile with standard protections.
     #[error("policy.mainnet_table_on_testnet")]
     MainnetTableOnTestnet,
+    /// The protections table is absent on a protected non-mainnet profile, or
+    /// its `chain` key disagrees with the profile's chain.
+    #[error(
+        "policy.protections_chain_mismatch: the protections table must carry chain = \"{expected}\""
+    )]
+    ProtectionsChainMismatch {
+        /// The CAIP-2 chain identifier the profile requires.
+        expected: &'static str,
+    },
     /// The policy predates the installation's pin.
     #[error("policy.sequence_rollback")]
     SequenceRollback,
@@ -1547,6 +1556,7 @@ impl PolicyError {
     pub fn wire_code(&self) -> &'static str {
         match self {
             Self::MainnetTableOnTestnet => "policy.mainnet_table_on_testnet",
+            Self::ProtectionsChainMismatch { .. } => "policy.protections_chain_mismatch",
             Self::EngineSelectionUnsigned { .. } => "policy.engine_selection_unsigned",
             Self::ResetConsentReplayed => "policy.reset_consent_replayed",
             Self::SequenceRollback => "policy.sequence_rollback",
@@ -2371,6 +2381,7 @@ mod tests {
                 PolicyError::EngineSelectionUnsigned { .. } => {}
                 PolicyError::ResetConsentReplayed => {}
                 PolicyError::MainnetTableOnTestnet => {}
+                PolicyError::ProtectionsChainMismatch { .. } => {}
                 PolicyError::SequenceRollback => {}
                 PolicyError::PinAbsent => {}
                 PolicyError::OwnerRotationRequired => {}
@@ -2396,6 +2407,9 @@ mod tests {
 
         vec![
             PolicyError::MainnetTableOnTestnet,
+            PolicyError::ProtectionsChainMismatch {
+                expected: "stellar:mainnet",
+            },
             PolicyError::EngineSelectionUnsigned { selection: "noop" },
             PolicyError::ResetConsentReplayed,
             PolicyError::SequenceRollback,
@@ -2448,6 +2462,7 @@ mod tests {
             PolicyError::EngineSelectionUnsigned { .. } => "policy.engine_selection_unsigned",
             PolicyError::ResetConsentReplayed => "policy.reset_consent_replayed",
             PolicyError::MainnetTableOnTestnet => "policy.mainnet_table_on_testnet",
+            PolicyError::ProtectionsChainMismatch { .. } => "policy.protections_chain_mismatch",
             PolicyError::SequenceRollback => "policy.sequence_rollback",
             PolicyError::PinAbsent => "policy.pin_absent",
             PolicyError::OwnerRotationRequired => "policy.owner_rotation_required",

@@ -2657,7 +2657,7 @@ async fn busy_mainnet_resimulation(busy: usize) {
     let OpenOutcome::New(operation) =
         OperationRecorder::new(&store, profile, &mut *writer.lock().unwrap(), "busy-x402")
             .open(&OpenRequest {
-                business_id: BusinessId::parse("busy-x402").unwrap(),
+                business_id: Some(BusinessId::parse("busy-x402").unwrap()),
                 tool: OperationTool::X402CreatePayment,
                 kind: OperationKind::X402Payment,
                 intent: IntentSlot::X402 {

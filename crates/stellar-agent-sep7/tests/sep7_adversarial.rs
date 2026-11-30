@@ -64,7 +64,11 @@ use stellar_agent_sep7::verify::build_signature_payload;
 /// Never commits a literal `S...` seed.
 #[cfg(feature = "test-helpers")]
 fn make_ephemeral_keypair() -> SigningKey {
-    SigningKey::generate(&mut OsRng)
+    SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    })
 }
 
 /// Returns the G-strkey for an ephemeral signing key.

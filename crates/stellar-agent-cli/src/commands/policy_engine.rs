@@ -3164,12 +3164,20 @@ decision = "allow"
         // The enrolled (correct) owner keypair — its PUBLIC key is what
         // `build_v1_policy_engine` verifies against via the gated
         // owner_pubkey file source below.
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let owner_pk = owner_sk.verifying_key().to_bytes();
 
         // A DIFFERENT keypair, used only to forge a signature that must NOT
         // verify under `owner_pk`.
-        let attacker_sk = SigningKey::generate(&mut OsRng);
+        let attacker_sk = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
 
         let policy_body = format!(
             "version = 1\nscope = \"profile:{name}\"\n\n[[rules]]\nmatch = {{ tool = \"stellar_pay\", chain = \"*\" }}\ncriteria = []\ndecision = \"allow\"\n"
@@ -3236,7 +3244,11 @@ decision = "allow"
         );
         write_v1_profile_toml(home.path(), name);
 
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let owner_pk = owner_sk.verifying_key().to_bytes();
 
         let canon = stellar_agent_core::policy::v1::canonical::canonical_bytes(policy_body)
@@ -3416,7 +3428,11 @@ decision = "allow"
         let name = "cross-process-seam";
         write_v1_profile_toml(home.path(), name);
 
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let owner_pk = owner_sk.verifying_key().to_bytes();
 
         // per_period_cap: 100 XLM cap, 1-day window, on the "pay" tool name
@@ -3564,7 +3580,11 @@ decision = "allow"
         );
         write_v1_profile_toml_owned_by(home.path(), I114_REQUESTED, I114_DERIVED);
 
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let owner_pk = owner_sk.verifying_key().to_bytes();
 
         // The policy document is addressed by the DERIVED name: its path and

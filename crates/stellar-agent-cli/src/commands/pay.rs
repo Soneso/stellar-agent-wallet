@@ -4289,7 +4289,11 @@ pub(crate) mod tests {
 
     /// Generates a fresh ed25519 keypair and returns `(G-strkey, S-strkey)`.
     fn fresh_keypair_strkeys() -> (String, String) {
-        let signing_key = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+            bytes
+        });
         let g_strkey = stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
             .to_string()
             .to_string();

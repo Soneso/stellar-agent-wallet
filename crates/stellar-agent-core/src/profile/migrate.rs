@@ -49,15 +49,16 @@
 use std::path::{Path, PathBuf};
 
 use super::loader::{ProfileLoadError, ProfileSaveError, save_to_dir};
+use super::protections::{PROTECTED_SCHEMA_VERSION, STANDARD_SCHEMA_VERSION};
 use super::schema::{KeyringEntryRef, PolicyConfig, PolicyEngineKind, Profile};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal: v1-only partial loader used exclusively by migrate_v1_to_v2.
 //
-// The main loader rejects version != SUPPORTED_VERSION (currently 2).  To
-// migrate a v1 profile we need a loader that accepts version 1 without
-// requiring the v2-specific fields.  This partial struct and the associated
-// figment extraction are intentionally private to this module.
+// The main loader accepts only schema versions 2 and 3.  To migrate a v1
+// profile we need a loader that accepts version 1 without requiring the
+// v2-specific fields.  This partial struct and the associated figment
+// extraction are intentionally private to this module.
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(serde::Deserialize)]
@@ -81,11 +82,11 @@ struct PartialV1Profile {
     mcp_disabled: bool,
 }
 
-/// Extracts a v1 profile from the profile body, bypassing the v2 version
+/// Extracts a v1 profile from the profile body, bypassing the loader version
 /// check.
 ///
 /// This is the ONLY call site that should accept version `1`; the production
-/// loader requires version `2`.
+/// loader accepts only versions `2` and `3`.
 ///
 /// # Errors
 ///
@@ -134,8 +135,8 @@ pub enum MigrateError {
     ///
     /// The production loader's version guard fires first in normal operation;
     /// this variant is a safety net for versions the migration chain cannot
-    /// handle (e.g. a future v3 profile opened by a v2 wallet).  The message
-    /// states the supported version and never the one the file holds.
+    /// handle (for example, a v4 profile).  The message states the supported
+    /// version and never the one the file holds.
     #[error(
         "the profile version has no migration path in this wallet version \
          (supports up to {supported})"
@@ -150,9 +151,10 @@ pub enum MigrateError {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum MigrateOutcome {
-    /// The profile was already at the latest version; the file was not touched.
+    /// The profile is already at a supported schema version (2 or 3); the file
+    /// was not touched.
     NoOp {
-        /// The current (already-latest) schema version.
+        /// The profile's current schema version (`2` or `3`).
         version: u32,
     },
     /// The profile was migrated from `from_version` to `to_version`.
@@ -166,17 +168,16 @@ pub enum MigrateOutcome {
     },
 }
 
-/// Current supported schema version.
-const CURRENT_VERSION: u32 = 2;
+/// Target schema version for v1 profile migration.
+const CURRENT_VERSION: u32 = STANDARD_SCHEMA_VERSION;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public API
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Migrates the named profile in the given directory to the current schema
-/// version.
+/// Migrates a v1 profile in the given directory to schema version 2.
 ///
-/// If the profile is already at the current version, returns
+/// If the profile is already at schema version 2 or 3, returns
 /// [`MigrateOutcome::NoOp`] without touching the file.
 ///
 /// On success, the original file is atomically replaced with the migrated
@@ -211,7 +212,10 @@ pub fn migrate(name: &str, profile_dir: &Path) -> Result<MigrateOutcome, Migrate
     // Peek at the version field without requiring v2-specific fields.
     let raw_version = peek_version(&body)?;
 
-    if raw_version == CURRENT_VERSION {
+    if matches!(
+        raw_version,
+        STANDARD_SCHEMA_VERSION | PROTECTED_SCHEMA_VERSION
+    ) {
         return Ok(MigrateOutcome::NoOp {
             version: raw_version,
         });
@@ -312,8 +316,8 @@ fn apply_migrations(name: &str, body: &str, from_version: u32) -> Result<Profile
 ///
 /// # Idempotency
 ///
-/// The public [`migrate`] function guards on `from_version == CURRENT_VERSION`
-/// before calling into [`apply_migrations`], so re-running on a v2 profile
+/// The public [`migrate`] function guards on schema versions 2 and 3 before
+/// calling into [`apply_migrations`], so re-running on a v2 or v3 profile
 /// returns `MigrateOutcome::NoOp` without ever reaching this function.
 ///
 fn migrate_v1_to_v2(profile_name: &str, v1: PartialV1Profile) -> Result<Profile, MigrateError> {
@@ -339,8 +343,9 @@ fn migrate_v1_to_v2(profile_name: &str, v1: PartialV1Profile) -> Result<Profile,
 
     let profile = Profile {
         overlaid_fields: Vec::new(),
-        version: 2,
+        version: STANDARD_SCHEMA_VERSION,
         chain_id,
+        protections: None,
         rpc_url,
         network_passphrase,
         mcp_signer_default: v1.mcp_signer_default,
@@ -894,5 +899,28 @@ account = "a"
         let body = std::fs::read_to_string(&path).unwrap();
         let err = load_v1(&body).err().unwrap();
         assert_no_marker(&err, CREDENTIAL_MARKER);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_version_3_profile_is_a_no_op() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::builder_testnet_named("protected-v3", "svc", "acct", "n", "a")
+            .protections(crate::profile::ProtectionSetting::MainnetEquivalent)
+            .audit_log_path(dir.path().join("audit.log"))
+            .build();
+        assert_eq!(profile.version, 3);
+        let path = save_to_dir("protected-v3", &profile, dir.path()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let outcome = migrate("protected-v3", dir.path()).unwrap();
+        assert!(
+            matches!(outcome, MigrateOutcome::NoOp { version: 3 }),
+            "expected NoOp version 3, got {outcome:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

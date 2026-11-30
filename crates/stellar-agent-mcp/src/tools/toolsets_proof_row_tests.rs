@@ -361,7 +361,7 @@ async fn a_refused_toolset_preparation_preserves_the_prior_settlement() {
             .operation_step(|recorder| {
                 recorder
                     .open(&OpenRequest {
-                        business_id: old_id.clone(),
+                        business_id: Some(old_id.clone()),
                         tool: OperationTool::StellarPay,
                         kind: OperationKind::Pay,
                         intent: stellar_agent_network::operation_entry::envelope_slot(

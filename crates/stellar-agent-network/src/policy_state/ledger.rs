@@ -3087,7 +3087,7 @@ mod tests {
                     let opened =
                         OperationRecorder::new(&self.store, &self.profile, &mut rows, "open")
                             .open(&OpenRequest {
-                                business_id: BusinessId::parse(witness.nonce()).unwrap(),
+                                business_id: Some(BusinessId::parse(witness.nonce()).unwrap()),
                                 tool: OperationTool::CliPay,
                                 kind: OperationKind::Pay,
                                 // A public mint under an approval identity
@@ -4106,7 +4106,7 @@ mod tests {
         let wire = l.wire();
         assert_eq!(
             wire.version,
-            super::super::store::WIRE_VERSION_NATIVE_COVERAGE
+            super::super::store::WIRE_VERSION_OPERATION_PROVENANCE
         );
         let record = l.record(minted.id);
         assert_eq!(record.state, AuthorizationState::Open);
@@ -5723,7 +5723,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             l.wire().version,
-            super::super::store::WIRE_VERSION_NATIVE_COVERAGE,
+            super::super::store::WIRE_VERSION_OPERATION_PROVENANCE,
             "settled history retains its scope"
         );
 
@@ -5744,8 +5744,8 @@ mod tests {
         assert!(wire.authorizations.is_empty());
         assert_eq!(
             wire.version,
-            super::super::store::WIRE_VERSION_NATIVE_COVERAGE,
-            "pruning retains authenticated network scope"
+            super::super::store::WIRE_VERSION_OPERATION_PROVENANCE,
+            "pruning retains authenticated network scope and version 20 floor"
         );
         let body: serde_json::Value = serde_json::from_slice(&l.bytes()[32..]).unwrap();
         assert!(body.get("authorizations").is_none());
@@ -8014,7 +8014,7 @@ mod tests {
         let version = l.wire().version;
         assert_eq!(
             version,
-            super::super::store::WIRE_VERSION_NATIVE_COVERAGE,
+            super::super::store::WIRE_VERSION_OPERATION_PROVENANCE,
             "{version}"
         );
         let policy = under_policy(l.request(tx(2), vec![hold(5)]), T0 + APPROVAL_MS);
@@ -8022,7 +8022,7 @@ mod tests {
         let wire = l.wire();
         assert_eq!(
             wire.version,
-            super::super::store::WIRE_VERSION_NATIVE_COVERAGE
+            super::super::store::WIRE_VERSION_OPERATION_PROVENANCE
         );
         let record = l.record(minted.id);
         assert_eq!(record.approval_nonce, None);
@@ -8049,6 +8049,11 @@ mod tests {
         let mut lowered = wire;
         lowered.version = WIRE_VERSION_POLICY_AUTHORITY - 1;
         super::super::store::strip_native_coverage_for_test(&mut lowered);
+        if let Some(section) = lowered.operations.as_mut() {
+            for record in &mut section.records {
+                record.provenance = None;
+            }
+        }
         l.store.seal_unchecked_for_test(&l.profile, &lowered);
         let result = l.store.read_for_inspection(&l.profile);
         #[cfg(feature = "mainnet-write")]
@@ -8741,7 +8746,7 @@ mod tests {
     #[serial(mainnet_clock)]
     #[serial]
     fn inbox_gc_leaves_the_durable_approval_record() {
-        use super::super::approvals::{ApprovalState, tests::Fx};
+        use super::super::approvals::{ApprovalState, ApprovalStatus, tests::Fx};
         use stellar_agent_core::approval::store::{
             ApprovalKind, ConsumedOutcome, PendingApprovalStore,
         };
@@ -8776,6 +8781,17 @@ mod tests {
             inbox.get(&fx.facts.nonce).unwrap().kind,
             ApprovalKind::Consumed { .. }
         ));
+        assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 0);
+        assert!(matches!(
+            inbox.get(&fx.facts.nonce).unwrap().kind,
+            ApprovalKind::Consumed { .. }
+        ));
+        let states = ApprovalStatus::new(&fx.store, fx.fixture.profile())
+            .states_by_nonce()
+            .unwrap();
+        inbox.allow_collection_with(|entry| {
+            states.get(&entry.approval_nonce) == Some(&ApprovalState::Consumed)
+        });
         assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 1);
         drop(inbox);
         assert!(
@@ -8962,7 +8978,7 @@ mod tests {
         let mut audit = NullAudit;
         let opened = OperationRecorder::new(&l.store, &l.profile, &mut audit, "request-1")
             .open(&OpenRequest {
-                business_id: BusinessId::parse("order-1").unwrap(),
+                business_id: Some(BusinessId::parse("order-1").unwrap()),
                 tool: OperationTool::CliPay,
                 kind: OperationKind::Pay,
                 // A canonical operation's authorization is minted only inside

@@ -116,10 +116,12 @@ Every `rules` subcommand prints JSON for both `--output` values. `rules list` lo
 
 Installs a new context rule (OZ `add_context_rule`) and returns the newly minted `rule_id`. Signs and submits, then records the confirmed rule as its signer-set baseline, as **Signer-set baseline** in this section describes. Testnet only.
 
+Duplicate signers refuse as `validation.address_invalid`, naming the repeated and original positions. WebAuthn metadata must decode from unpadded base64url to a 65-byte key starting with `0x04` and a credential id of 1 to 191 bytes. These checks precede the audit writer and signer load. Malformed verifier addresses refuse as `sa.auth_entry_construction_failed` with the same fixed verifier-address messages as `signers add`.
+
 Flags:
 
 - `--account <C_STRKEY>` (required): smart-account contract address.
-- `--name <STRING>` (required): rule name; refused as `validation.rule_name_too_long` over 20 bytes.
+- `--name <STRING>` (required): rule name; an empty name refuses as `validation.address_invalid` (`--name must not be empty`); over 20 bytes refuses as `validation.rule_name_too_long`.
 - `--context <SPEC>`: the rule's context type. `default` (also the default when the flag is omitted) authorizes any invocation; `call-contract:<C_STRKEY>` scopes the rule to invocations of one target contract; `create-contract:<64_HEX_WASM_HASH>` scopes it to creating a contract with that wasm hash. A malformed spec is refused before any network call, naming the accepted grammar. See [Agent delegation](../agent-delegation.md) for the `call-contract` shape for scoping an autonomous agent to one token contract.
 - `--signer-delegated <STRKEY>`: a delegated signer, given as a G-strkey for an ed25519 account or a C-strkey for a contract whose own authorization decides for the signer. Repeatable. Only an account delegate counts as the delegated fallback of `--accept-no-delegated-fallback`.
 - `--signer-webauthn <CREDENTIAL_NAME>`: a passkey signer, resolved from the profile's passkey registry (see [`credentials add-passkey`](profile-and-governance.md)). Repeatable. The verifier contract address is read from the verifier registry, which is populated by `smart-account deploy-webauthn-verifier`.
