@@ -310,6 +310,440 @@ allow_opaque_signing = false
     );
 }
 
+fn alias_of(raw: &str) -> String {
+    let mut doc = raw.parse::<DocumentMut>().unwrap();
+    let table = doc.remove("mainnet").expect("fixture must carry [mainnet]");
+    doc.insert("protections", table);
+    doc.to_string()
+}
+
+fn with_both_tables(raw: &str) -> String {
+    let mut doc = raw.parse::<DocumentMut>().unwrap();
+    let table = doc
+        .get("mainnet")
+        .expect("fixture must carry [mainnet]")
+        .clone();
+    doc.insert("protections", table);
+    doc.to_string()
+}
+
+fn with_chain(raw: &str, table: &str, chain: impl Into<toml_edit::Item>) -> String {
+    let mut doc = raw.parse::<DocumentMut>().unwrap();
+    doc[table]
+        .as_table_like_mut()
+        .expect("table must exist")
+        .insert("chain", chain.into());
+    doc.to_string()
+}
+
+fn protected_testnet_profile() -> Profile {
+    Profile::builder_testnet_named("operator", "s", "a", "n", "a")
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .build()
+}
+
+fn unbound_body(raw: &str, table_name: &str) -> String {
+    let mut doc = raw.parse::<DocumentMut>().unwrap();
+    let table = doc[table_name].as_table_like_mut().unwrap();
+    for key in [
+        "profile",
+        "endpoint_host",
+        "oracle_host",
+        "installation_nonce_sha256",
+    ] {
+        table.remove(key);
+    }
+    doc.to_string()
+}
+
+#[test]
+fn both_table_names_sign_the_same_bytes() {
+    assert_eq!(
+        canonical_bytes(&alias_of(FULL)).unwrap(),
+        canonical_bytes(FULL).unwrap()
+    );
+}
+
+#[test]
+fn a_signed_chain_is_part_of_the_canonical_bytes() {
+    const EXPECTED: &str = r#"version = 2
+scope = "profile:operator"
+sequence = 7
+
+[mainnet]
+chain = "stellar:mainnet"
+profile = "operator"
+endpoint_host = "rpc.example.invalid"
+oracle_host = "oracle.example.invalid"
+installation_nonce_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+classic_max_fee_per_op_stroops = 500
+authorization_ttl_seconds = 60
+approval_credentials = [{ credential_id_b64url = "WlpaWlpaWlpaWlpaWlpaWg", public_key_sec1_b64url = "BEYtuhrk_BqWi02s8gzdbb4frjSqlxUUpj00BcPRz9ODtYu7CMEzg0KMWFPHHEyFHhNLBWgh5Gj-Cpd6v0MT3eE" }]
+
+[mainnet.cross_check_thresholds]
+"USD:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF" = "100"
+native = "10000000000"
+
+[[rules]]
+match = { chain = "stellar:mainnet", tool = "stellar_pay" }
+criteria = [{ assets = ["native"], kind = "asset_allowlist" }, { allowlist = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"], kind = "counterparty_allowlist", kinds = ["G_ACCOUNT"] }, { asset = "native", kind = "per_tx_cap", max_stroops = "100" }, { asset = "native", kind = "per_period_cap", max_stroops = "200", window = "1d" }, { kind = "rate_limit", max_calls = 10, window = "1d" }]
+decision = "require_approval"
+reason = "review"
+ttl_secs = 3600
+allow_opaque_signing = false
+"#;
+    let mainnet_bytes =
+        canonical_bytes(&with_chain(FULL, "mainnet", value("stellar:mainnet"))).unwrap();
+    assert_eq!(String::from_utf8(mainnet_bytes.clone()).unwrap(), EXPECTED);
+    let testnet_bytes =
+        canonical_bytes(&with_chain(FULL, "mainnet", value("stellar:testnet"))).unwrap();
+    assert_ne!(mainnet_bytes, testnet_bytes);
+}
+
+#[test]
+fn canonical_bytes_refuse_both_table_names() {
+    use stellar_agent_core::policy::v1::canonical::owner_rotation_bytes;
+    let both = with_both_tables(FULL);
+    const DETAIL: &str = "the policy file holds both [protections] and [mainnet]; keep one table";
+    for err in [
+        canonical_bytes(&both).unwrap_err(),
+        owner_rotation_bytes(&both).unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, PolicyError::PolicyFileParseFailed { ref detail } if detail == DETAIL),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn one_signature_verifies_both_spellings() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let (dir, profile, key) = fixture();
+    let signed_mainnet = signed(FULL, &key);
+    let signed_doc = signed_mainnet.parse::<DocumentMut>().unwrap();
+    let signature = signed_doc.get("signature").unwrap().clone();
+    let mut alias_doc = alias_of(FULL).parse::<DocumentMut>().unwrap();
+    alias_doc.insert("signature", signature);
+    let signed_alias = alias_doc.to_string();
+
+    std::fs::write(dir.path().join("policy.toml"), &signed_mainnet).unwrap();
+    let loaded_mainnet = load_file(
+        dir.path(),
+        &profile,
+        &key,
+        OwnerKeySource::Keyring,
+        PinMode::CompareOnly,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("policy.toml"), &signed_alias).unwrap();
+    let loaded_alias = load_file(
+        dir.path(),
+        &profile,
+        &key,
+        OwnerKeySource::Keyring,
+        PinMode::CompareOnly,
+    )
+    .unwrap();
+
+    assert_eq!(loaded_mainnet.digest(), loaded_alias.digest());
+    assert_eq!(loaded_mainnet.mainnet(), loaded_alias.mainnet());
+    assert!(loaded_alias.mainnet().is_some());
+}
+
+#[test]
+#[serial]
+fn mainnet_refuses_a_foreign_signed_chain() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let (dir, profile, key) = fixture();
+
+    let foreign = with_chain(FULL, "mainnet", value("stellar:testnet"));
+    let err = load(dir.path(), &foreign, &profile, &key, PinMode::Advance).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PolicyError::ProtectionsChainMismatch {
+                expected: "stellar:mainnet"
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(err.wire_code(), "policy.protections_chain_mismatch");
+    assert_eq!(pinned(dir.path(), &profile), PinState::Absent);
+
+    let bad_type = with_chain(FULL, "mainnet", value(1));
+    let err = load(dir.path(), &bad_type, &profile, &key, PinMode::Advance).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PolicyError::PolicyFileParseFailed { ref detail } if detail == "mainnet.chain must be a string"
+        ),
+        "{err:?}"
+    );
+    assert_eq!(pinned(dir.path(), &profile), PinState::Absent);
+
+    let matching = with_chain(FULL, "mainnet", value("stellar:mainnet"));
+    let verified = load(dir.path(), &matching, &profile, &key, PinMode::Advance).unwrap();
+    assert!(verified.mainnet().is_some());
+}
+
+#[test]
+#[serial]
+fn a_protected_testnet_policy_needs_its_signed_chain() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let (dir, _, key) = fixture();
+    let protected = protected_testnet_profile();
+
+    for (table, base) in [
+        ("mainnet", FULL.to_owned()),
+        ("protections", alias_of(FULL)),
+    ] {
+        let missing = load(dir.path(), &base, &protected, &key, PinMode::CompareOnly).unwrap_err();
+        assert!(
+            matches!(
+                missing,
+                PolicyError::ProtectionsChainMismatch {
+                    expected: "stellar:testnet"
+                }
+            ),
+            "{table} missing: {missing:?}"
+        );
+
+        let wrong = with_chain(&base, table, value("stellar:mainnet"));
+        let wrong_err =
+            load(dir.path(), &wrong, &protected, &key, PinMode::CompareOnly).unwrap_err();
+        assert!(
+            matches!(
+                wrong_err,
+                PolicyError::ProtectionsChainMismatch {
+                    expected: "stellar:testnet"
+                }
+            ),
+            "{table} wrong: {wrong_err:?}"
+        );
+
+        let matching = with_chain(&base, table, value("stellar:testnet"));
+        let verified = load(
+            dir.path(),
+            &matching,
+            &protected,
+            &key,
+            PinMode::CompareOnly,
+        )
+        .unwrap();
+        let body = verified
+            .mainnet()
+            .expect("protections body must be present");
+        assert_eq!(body.profile, "operator");
+        assert_eq!(body.classic_max_fee_per_op_stroops, 500);
+    }
+}
+
+#[test]
+#[serial]
+fn a_protected_testnet_profile_refuses_a_policy_without_the_table() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let (dir, _, key) = fixture();
+    let protected = protected_testnet_profile();
+    let standard = profile(false);
+    let no_table = without_mainnet();
+
+    for (label, body) in [("v2_without_table", no_table.as_str()), ("v1", V1)] {
+        let err = load(dir.path(), body, &protected, &key, PinMode::Advance).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PolicyError::ProtectionsChainMismatch {
+                    expected: "stellar:testnet"
+                }
+            ),
+            "{label}: {err:?}"
+        );
+        assert_eq!(pinned(dir.path(), &protected), PinState::Absent);
+
+        let loaded = load(dir.path(), body, &standard, &key, PinMode::CompareOnly).unwrap();
+        assert!(loaded.mainnet().is_none());
+    }
+}
+
+#[test]
+#[serial]
+fn a_standard_testnet_profile_refuses_the_table_under_both_names() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let (dir, _, key) = fixture();
+    let standard = profile(false);
+    for body in [
+        alias_of(FULL),
+        with_chain(FULL, "mainnet", value("stellar:testnet")),
+    ] {
+        let err = load(dir.path(), &body, &standard, &key, PinMode::CompareOnly).unwrap_err();
+        assert!(matches!(err, PolicyError::MainnetTableOnTestnet), "{err:?}");
+    }
+}
+
+#[test]
+#[serial]
+fn provisioning_validation_applies_the_chain_rule() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let mainnet = profile(true);
+    let protected = protected_testnet_profile();
+
+    let unbound_no_chain: DocumentMut = unbound_body(FULL, "mainnet").parse().unwrap();
+    let unbound_testnet: DocumentMut = with_chain(
+        &unbound_body(FULL, "mainnet"),
+        "mainnet",
+        value("stellar:testnet"),
+    )
+    .parse()
+    .unwrap();
+    let bound_no_chain: DocumentMut = FULL.parse().unwrap();
+    let bound_testnet: DocumentMut = with_chain(FULL, "mainnet", value("stellar:testnet"))
+        .parse()
+        .unwrap();
+    let no_table: DocumentMut = without_mainnet().parse().unwrap();
+
+    assert!(matches!(
+        verified::validate_provisioning_body(&unbound_no_chain, &protected),
+        Err(PolicyError::ProtectionsChainMismatch {
+            expected: "stellar:testnet"
+        })
+    ));
+    assert!(verified::validate_provisioning_body(&unbound_testnet, &protected).is_ok());
+    assert!(matches!(
+        verified::validate_provisioning_body(&unbound_testnet, &mainnet),
+        Err(PolicyError::ProtectionsChainMismatch {
+            expected: "stellar:mainnet"
+        })
+    ));
+
+    assert!(matches!(
+        verified::validate_profile_body(&bound_no_chain, &protected),
+        Err(PolicyError::ProtectionsChainMismatch {
+            expected: "stellar:testnet"
+        })
+    ));
+    assert!(verified::validate_profile_body(&bound_testnet, &protected).is_ok());
+    assert!(matches!(
+        verified::validate_profile_body(&bound_testnet, &mainnet),
+        Err(PolicyError::ProtectionsChainMismatch {
+            expected: "stellar:mainnet"
+        })
+    ));
+
+    assert!(matches!(
+        verified::validate_provisioning_body(&no_table, &protected),
+        Err(PolicyError::ProtectionsChainMismatch {
+            expected: "stellar:testnet"
+        })
+    ));
+    assert!(matches!(
+        verified::validate_profile_body(&no_table, &protected),
+        Err(PolicyError::ProtectionsChainMismatch {
+            expected: "stellar:testnet"
+        })
+    ));
+}
+
+#[test]
+#[serial]
+fn a_bound_body_passes_the_signed_check() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let (dir, mainnet, key) = fixture();
+    let protected = protected_testnet_profile();
+    let owner = key.verifying_key().to_bytes();
+
+    let testnet_body = with_chain(FULL, "mainnet", value("stellar:testnet"));
+    std::fs::write(dir.path().join("policy.toml"), signed(&testnet_body, &key)).unwrap();
+    verified::check_signed_policy(&PolicyLoad {
+        path: &dir.path().join("policy.toml"),
+        profile: &protected,
+        profile_name: "operator",
+        owner_pubkey: &owner,
+        owner_source: OwnerKeySource::Keyring,
+        window_path: &dir.path().join("state.window"),
+    })
+    .unwrap();
+
+    std::fs::write(dir.path().join("policy.toml"), signed(FULL, &key)).unwrap();
+    verified::check_signed_policy(&PolicyLoad {
+        path: &dir.path().join("policy.toml"),
+        profile: &mainnet,
+        profile_name: "operator",
+        owner_pubkey: &owner,
+        owner_source: OwnerKeySource::Keyring,
+        window_path: &dir.path().join("state.window"),
+    })
+    .unwrap();
+}
+
+#[test]
+#[serial]
+fn the_minimum_applies_to_both_table_names() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let mainnet = profile(true);
+    let legacy: DocumentMut = FULL.parse().unwrap();
+    let alias: DocumentMut = alias_of(FULL).parse().unwrap();
+    assert_eq!(
+        mainnet_minimum::required(&legacy, &mainnet),
+        mainnet_minimum::required(&alias, &mainnet)
+    );
+    assert_eq!(
+        mainnet_minimum::evaluate(&legacy, &mainnet, "operator"),
+        mainnet_minimum::evaluate(&alias, &mainnet, "operator")
+    );
+}
+
+#[test]
+#[serial]
+fn both_tables_fail_every_table_row_of_the_minimum() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    const DETAIL: &str = "the policy file holds both [protections] and [mainnet]; keep one table";
+    let mainnet = profile(true);
+    let both: DocumentMut = with_both_tables(FULL).parse().unwrap();
+    let outcomes = mainnet_minimum::evaluate(&both, &mainnet, "operator");
+    for requirement in [
+        "mainnet_table",
+        "fee_cap",
+        "thresholds",
+        "ttl",
+        "approval_credentials",
+        "approval.cert_pin_without_origin",
+        "approval.origin_without_cert_pin",
+    ] {
+        let outcome = outcomes
+            .iter()
+            .find(|outcome| outcome.requirement == requirement)
+            .expect("requirement present in evaluate output");
+        assert_eq!(
+            outcome.status,
+            RequirementStatus::Failed {
+                rules: Vec::new(),
+                detail: DETAIL.to_owned(),
+            },
+            "{requirement}"
+        );
+    }
+}
+
 #[test]
 fn public_docs_cover_both_owner_ceremonies() {
     const CLI: &str = include_str!("../../../../docs/cli-reference/profile-and-governance.md");
@@ -1561,6 +1995,31 @@ fn mainnet_configuration_condition() {
     assert_eq!(
         load(dir.path(), &invalid, &profile, &key, PinMode::CompareOnly).is_err(),
         cfg!(feature = "mainnet-write")
+    );
+    let legacy_outcome = load(dir.path(), &invalid, &profile, &key, PinMode::CompareOnly);
+    let alias_outcome = load(
+        dir.path(),
+        &alias_of(&invalid),
+        &profile,
+        &key,
+        PinMode::CompareOnly,
+    );
+    assert!(
+        matches!(
+            (&legacy_outcome, &alias_outcome),
+            (Ok(_), Ok(_))
+                | (
+                    Err(PolicyError::MainnetMinimumUnmet {
+                        requirement: "rule_ttl",
+                        ..
+                    }),
+                    Err(PolicyError::MainnetMinimumUnmet {
+                        requirement: "rule_ttl",
+                        ..
+                    }),
+                )
+        ),
+        "unexpected outcomes: mainnet={legacy_outcome:?}, alias={alias_outcome:?}"
     );
 }
 /// The engine of a verified policy carries the digest of the signed canonical

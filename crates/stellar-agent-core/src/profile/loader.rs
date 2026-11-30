@@ -4,9 +4,10 @@
 //! roots come from that file only. An overlay may set a fixed allowlist of
 //! operational fields. `submit_timeout_seconds` is overlayable on every chain.
 //! The endpoint, signer, fee, threshold, and scan-bound fields are overlayable
-//! on testnet only. `mcp_disabled` accepts only `true`. Naming any other
-//! profile key, alias included, is refused even with an equal value, because
-//! an overlay can hide a later edit to that record.
+//! on a testnet profile with standard protections only. `mcp_disabled` accepts
+//! only `true`. Naming any other profile key, `chain_id`, `protections`, and
+//! aliases included, is refused even with an equal value, because an overlay
+//! can hide a later edit to that record.
 //!
 //! Loads the permitted fields from three sources in priority order:
 //!
@@ -37,12 +38,14 @@
 //!
 //! # Version enforcement
 //!
-//! After loading, the `version` field is checked.  Any value other than `2`
-//! (the current supported version) returns
-//! [`ProfileLoadError::VersionUnsupported`].  A profile at version `1` must
-//! first be migrated via `stellar-agent profile migrate <name>`.
-//! Forward-compatibility: future wallets reading version-3+ profiles fail fast
-//! rather than silently using stale defaults.
+//! Before reading any overlay, the loader checks `version`, `chain_id`, and
+//! `protections` from the file alone. Any `version` other than `2` or `3`
+//! returns [`ProfileLoadError::VersionUnsupported`]. A profile at version `1`
+//! must first be migrated via `stellar-agent profile migrate <name>`. A
+//! protected testnet profile requires `version = 3`; standard testnet and
+//! mainnet profiles require `version = 2`. A mismatch returns
+//! [`ProfileLoadError::ProtectionsVersionMismatch`]. A wallet binary that knows
+//! only version `2` refuses a version `3` file.
 //!
 //! # Loader dependency choice
 //!
@@ -58,6 +61,9 @@ use figment::{
 };
 
 use super::name::validate_path_component_ascii_safe;
+use super::protections::{
+    PROTECTED_SCHEMA_VERSION, ProtectionRequirements, ProtectionSetting, STANDARD_SCHEMA_VERSION,
+};
 use super::schema::{
     KeyringEntryRef, MAX_SERVED_PAGE_DISPLAY_NAME_CHARS, PrimaryProviderRecord, Profile,
     ProviderAttestationError, ProviderAttestationRejection, ProviderRecord, ProviderRole,
@@ -176,15 +182,14 @@ pub trait MulticallRegistryHook: Send + Sync {
     fn lookup(&self, network_passphrase: &str) -> Option<()>;
 }
 
-/// The current supported schema version.
-const SUPPORTED_VERSION: u32 = 2;
-
 /// The environment-variable prefix used to override profile fields.
 ///
-/// On a testnet profile, `STELLAR_AGENT_RPC_URL=https://...` overrides
-/// `rpc_url`. [`OVERLAY_CLASSES`] lists the keys an overlay may set and on
-/// which chains. A variable whose suffix names no profile key, such as
-/// `STELLAR_AGENT_HOME`, is not an overlay and is ignored.
+/// On a testnet profile with standard protections,
+/// `STELLAR_AGENT_RPC_URL=https://...` overrides `rpc_url`.
+/// [`OVERLAY_CLASSES`] lists the keys an overlay may set and under which
+/// protection requirements. `chain_id` and `protections` are always refused.
+/// A variable whose suffix names no profile key, such as `STELLAR_AGENT_HOME`,
+/// is not an overlay and is ignored.
 const ENV_PREFIX: &str = "STELLAR_AGENT_";
 
 /// The environment-variable prefix of profile overrides, `STELLAR_AGENT_`,
@@ -202,7 +207,8 @@ pub const fn env_prefix() -> &'static str {
 enum OverlayClass {
     /// Any value, on every chain.
     EveryChain,
-    /// Any value on a testnet profile; refused on every other chain.
+    /// Any value on a testnet profile with standard protections; refused on
+    /// protected testnet profiles and on mainnet.
     TestnetOnly,
     /// Only the boolean `true`, on every chain, so an overlay can tighten the
     /// profile and never loosen it.
@@ -255,14 +261,15 @@ const OVERLAY_CLASSES: &[(&str, OverlayClass)] = &[
     ("policy_window_state_key_id", OverlayClass::Never),
 ];
 
-/// Refuses an overlay that names a key its class forbids on `chain_id`.
+/// Refuses an overlay that names a key forbidden under `requirements`.
 ///
-/// `chain_id` is checked first and on every chain, then each row of
-/// [`OVERLAY_CLASSES`] in order. A nested key reaches the check through its
-/// top-level name, so `wallet.mlock_required` is checked as `wallet`.
+/// `chain_id` is checked first and `protections` second, on every chain and
+/// for every value, then each row of [`OVERLAY_CLASSES`] in order. A nested
+/// key reaches the check through its top-level name, so
+/// `wallet.mlock_required` is checked as `wallet`.
 fn check_overlay_keys(
     overlay_data: &figment::value::Map<figment::Profile, figment::value::Dict>,
-    chain_id: Caip2,
+    requirements: ProtectionRequirements,
 ) -> Result<(), ProfileLoadError> {
     fn named<'a>(
         overlay_data: &'a figment::value::Map<figment::Profile, figment::value::Dict>,
@@ -273,6 +280,11 @@ fn check_overlay_keys(
     if named(overlay_data, "chain_id").next().is_some() {
         return Err(ProfileLoadError::NonOverlayableField { field: "chain_id" });
     }
+    if named(overlay_data, "protections").next().is_some() {
+        return Err(ProfileLoadError::NonOverlayableField {
+            field: "protections",
+        });
+    }
     for &(field, class) in OVERLAY_CLASSES {
         let mut values = named(overlay_data, field).peekable();
         if values.peek().is_none() {
@@ -281,7 +293,7 @@ fn check_overlay_keys(
         match class {
             OverlayClass::EveryChain => {}
             OverlayClass::TestnetOnly => {
-                if chain_id != Caip2::Testnet {
+                if !requirements.overlay_allowed_testnet_only() {
                     return Err(ProfileLoadError::NonOverlayableField { field });
                 }
             }
@@ -337,8 +349,11 @@ pub enum ProfileLoadError {
         field: &'static str,
     },
 
-    /// A mainnet profile was selected without an explicit profile flag.
-    #[error("profile `{name}` is a mainnet profile and loads only with `--profile {name}`; {}", named_by.mainnet_selection_description())]
+    /// A protected profile was selected without an explicit `--profile` flag.
+    #[error(
+        "profile `{name}` carries mainnet protections and loads only with `--profile {name}`; {}",
+        named_by.mainnet_selection_description()
+    )]
     MainnetRequiresExplicitProfile {
         /// The selected profile name.
         name: String,
@@ -387,6 +402,28 @@ pub enum ProfileLoadError {
         supported: u32,
     },
 
+    /// A mainnet profile file sets `protections = "standard"`.
+    #[error(
+        "profile '{name}': a mainnet profile always carries mainnet protections; \
+         remove `protections = \"standard\"` from the profile file"
+    )]
+    MainnetRequiresProtections {
+        /// The profile name as supplied by the caller.
+        name: String,
+    },
+
+    /// The profile file's `version` does not match its chain and `protections` setting.
+    #[error(
+        "profile '{name}': the profile file's `version` must be {required} for its chain and \
+         `protections` setting"
+    )]
+    ProtectionsVersionMismatch {
+        /// The profile name as supplied by the caller.
+        name: String,
+        /// The schema version required for the stored chain and setting.
+        required: u32,
+    },
+
     /// A mainnet profile file names no `rpc_url`.
     ///
     /// Mainnet has no default endpoint, so the file must name one.
@@ -428,11 +465,12 @@ pub enum ProfileLoadError {
         source: ProviderAttestationError,
     },
 
-    /// A v2 profile omitted the required `[policy]` TOML section.
+    /// A v2 or v3 profile omitted the required `[policy]` TOML section.
     ///
-    /// V2 profiles must explicitly choose `engine = "noop"` or `engine = "v1"`
-    /// so hand-edited files cannot silently inherit `PolicyEngineKind::V1` and
-    /// crash later at server construction.
+    /// Profiles at schema version 2 or 3 must explicitly choose
+    /// `engine = "noop"` or `engine = "v1"` so hand-edited files cannot
+    /// silently inherit `PolicyEngineKind::V1` and crash later at server
+    /// construction.
     #[error("profile at '{path}' is missing required [policy] section")]
     MissingPolicySection {
         /// The profile path that omitted `[policy]`.
@@ -649,6 +687,8 @@ impl ProfileLoadError {
             | Self::MainnetRequiresExplicitProfile { .. }
             | Self::InvalidName { .. }
             | Self::VersionUnsupported { .. }
+            | Self::MainnetRequiresProtections { .. }
+            | Self::ProtectionsVersionMismatch { .. }
             | Self::MainnetRpcUrlRequired { .. }
             | Self::InvalidEndpointUrl { .. }
             | Self::InvalidProviderAttestation { .. }
@@ -704,15 +744,22 @@ fn guard_name_for_save(name: &str) -> Result<(), ProfileSaveError> {
 /// Steps:
 /// 1. Resolve the profile-file path via `default_profile_dir()`.
 /// 2. Fail fast if the file does not exist.
-/// 3. Reject `version != 2` with [`ProfileLoadError::VersionUnsupported`].
-/// 4. Refuse an overlay that names `chain_id`, then check every other overlay
-///    key against its class. `submit_timeout_seconds` is overlayable on every
-///    chain. `rpc_url`, `secondary_rpc_url`, `oracle_provider_url`,
+/// 3. From the file body alone, verify `version` is `2` or `3`
+///    ([`ProfileLoadError::VersionUnsupported`]), derive
+///    [`ProtectionRequirements`] from `chain_id` and `protections`
+///    ([`ProfileLoadError::MainnetRequiresProtections`]), and verify `version`
+///    matches `requirements.schema_version()`
+///    ([`ProfileLoadError::ProtectionsVersionMismatch`]).
+/// 4. Refuse an overlay that names `chain_id` or `protections`, then check
+///    every other overlay key against its class under the derived
+///    [`ProtectionRequirements`]. `submit_timeout_seconds` is overlayable on
+///    every chain. `rpc_url`, `secondary_rpc_url`, `oracle_provider_url`,
 ///    `mcp_signer_default`, `cross_check_threshold_stroops` (alias
 ///    `usd_threshold`), `cross_check_thresholds`, the two classic fee fields,
 ///    `smart_account_max_context_rule_scan_id`, and
-///    `session_rule_max_horizon_ledgers` are overlayable on testnet only.
-///    `mcp_disabled` accepts only `true`, refusing any other value with
+///    `session_rule_max_horizon_ledgers` are overlayable on a testnet profile
+///    with standard protections only. `mcp_disabled` accepts only `true`,
+///    refusing any other value with
 ///    [`ProfileLoadError::OverlayMayOnlyTighten`]. Every other profile key
 ///    refuses with [`ProfileLoadError::NonOverlayableField`]. A variable that
 ///    names no profile key is ignored.
@@ -884,46 +931,79 @@ pub(crate) fn read_profile_toml(path: &Path) -> Result<String, ProfileLoadError>
         key: None,
         count: 1,
     })?;
-    toml::from_str::<toml::Value>(&body).map_err(|e| ProfileLoadError::TomlSyntax {
-        position: super::toml_diagnostic::toml_error_position(&body, e.span().map(|s| s.start)),
-    })?;
+    check_toml_syntax(&body)?;
     Ok(body)
+}
+
+/// Refuses `body` when it is not valid TOML, keeping only the error position.
+fn check_toml_syntax(body: &str) -> Result<(), ProfileLoadError> {
+    toml::from_str::<toml::Value>(body)
+        .map(drop)
+        .map_err(|e| ProfileLoadError::TomlSyntax {
+            position: super::toml_diagnostic::toml_error_position(body, e.span().map(|s| s.start)),
+        })
+}
+
+/// Reads the stored version, chain, and protection setting from `body` alone,
+/// deriving the profile's immutable [`ProtectionRequirements`].
+fn stored_identity(
+    name: &str,
+    body: &str,
+) -> Result<(OnDiskIdentity, ProtectionRequirements), ProfileLoadError> {
+    let raw: RawVersion = Figment::new()
+        .merge(Toml::string(body))
+        .extract()
+        .map_err(extraction_error)?;
+
+    if !matches!(
+        raw.version,
+        STANDARD_SCHEMA_VERSION | PROTECTED_SCHEMA_VERSION
+    ) {
+        return Err(ProfileLoadError::VersionUnsupported {
+            supported: PROTECTED_SCHEMA_VERSION,
+        });
+    }
+
+    let on_disk: OnDiskIdentity = Figment::new()
+        .merge(Toml::string(body))
+        .extract()
+        .map_err(extraction_error)?;
+    let requirements = ProtectionRequirements::derive(on_disk.chain_id, on_disk.protections)
+        .map_err(|_| ProfileLoadError::MainnetRequiresProtections {
+            name: name.to_owned(),
+        })?;
+    let required = requirements.schema_version();
+    if raw.version != required {
+        return Err(ProfileLoadError::ProtectionsVersionMismatch {
+            name: name.to_owned(),
+            required,
+        });
+    }
+    Ok((on_disk, requirements))
+}
+
+/// Derives the profile's [`ProtectionRequirements`] from its file body alone.
+fn stored_requirements(name: &str, body: &str) -> Result<ProtectionRequirements, ProfileLoadError> {
+    stored_identity(name, body).map(|(_, requirements)| requirements)
 }
 
 /// Reads identity from the file before applying permitted overlays.
 /// The file is the operator's audited record. An overlay key is checked
-/// against `chain_id` first and then against [`OVERLAY_CLASSES`], after the
-/// version check and before any merge.
+/// against `chain_id`, then `protections`, then [`OVERLAY_CLASSES`], after
+/// stored version and requirements validation and before any merge.
 fn load_from_path_with_overlays(
     name: &str,
     path: &Path,
     overlays: impl figment::Provider,
     multicall_hook: Option<&dyn MulticallRegistryHook>,
 ) -> Result<Profile, ProfileLoadError> {
-    // ── Step 1: read the raw `version` field before full extraction so we
-    // can provide a typed error (VersionUnsupported) rather than a generic
-    // figment error when the version is wrong.  figment does not allow us to
-    // partially extract a single field without running the full extraction, so
-    // we use a serde-based pre-check via a lightweight wrapper.
+    // ── Step 1: validate stored version, chain, and protections before any overlay is read.
     let body = read_profile_toml(path)?;
-    let raw: RawVersion = Figment::new()
-        .merge(Toml::string(&body))
-        .extract()
-        .map_err(extraction_error)?;
+    let (on_disk, requirements) = stored_identity(name, &body)?;
 
-    if raw.version != SUPPORTED_VERSION {
-        return Err(ProfileLoadError::VersionUnsupported {
-            supported: SUPPORTED_VERSION,
-        });
-    }
-
-    // ── Step 2: read the file identity, refuse non-overlayable keys, and extract the profile.
-    let on_disk: OnDiskChainId = Figment::new()
-        .merge(Toml::string(&body))
-        .extract()
-        .map_err(extraction_error)?;
+    // ── Step 2: refuse non-overlayable keys and extract the profile.
     let overlay_data = overlays.data().map_err(extraction_error)?;
-    check_overlay_keys(&overlay_data, on_disk.chain_id)?;
+    check_overlay_keys(&overlay_data, requirements)?;
     let overlaid_fields = OVERLAY_CLASSES
         .iter()
         .filter_map(|&(field, _)| {
@@ -1022,13 +1102,14 @@ fn load_from_path_with_overlays(
         .map_err(invalid_endpoint)?;
 
     // The provider credential rules compare against the wallet key references
-    // of the merged profile and of the file alone, because a testnet overlay
-    // can replace `mcp_signer_default`.
+    // of the merged profile and of the file alone, because a standard testnet
+    // overlay can replace `mcp_signer_default`.
     let file_key_refs = wallet_key_references_from_toml(&body)?;
     let mut profile = Profile {
         overlaid_fields,
         version: partial.version,
         chain_id,
+        protections: on_disk.protections,
         rpc_url,
         network_passphrase,
         mcp_signer_default: partial.mcp_signer_default,
@@ -1486,6 +1567,46 @@ pub fn read_mainnet_view_on_disk(
         rpc_url,
         oracle_provider_url,
     })
+}
+
+/// Reads the stored version, chain, and `protections` setting from the profile
+/// file alone and derives its effective [`ProtectionRequirements`], without
+/// applying overlays or validating other fields.
+///
+/// # Errors
+///
+/// - [`ProfileLoadError::InvalidName`] for a name the loader refuses.
+/// - [`ProfileLoadError::NotFound`] only when no directory entry exists at the
+///   profile path. A lookup that fails for any other reason, such as a
+///   directory without search permission, returns
+///   [`ProfileLoadError::Extraction`], so the write latch never admits it.
+/// - [`ProfileLoadError::TomlSyntax`] or [`ProfileLoadError::Extraction`] when
+///   the file cannot be read or parsed, a dangling symlink included.
+/// - [`ProfileLoadError::VersionUnsupported`],
+///   [`ProfileLoadError::MainnetRequiresProtections`], or
+///   [`ProfileLoadError::ProtectionsVersionMismatch`] when the stored version,
+///   chain, and `protections` setting are invalid.
+pub fn read_protections_on_disk(
+    name: &str,
+    dir: &Path,
+) -> Result<ProtectionRequirements, ProfileLoadError> {
+    guard_name_for_load(name)?;
+    let path = dir.join(format!("{name}.toml"));
+    let unreadable = || ProfileLoadError::Extraction {
+        class: "the profile file cannot be read",
+        key: None,
+        count: 1,
+    };
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ProfileLoadError::NotFound);
+        }
+        Err(_) => return Err(unreadable()),
+    }
+    let body = std::fs::read_to_string(&path).map_err(|_| unreadable())?;
+    check_toml_syntax(&body)?;
+    stored_requirements(name, &body)
 }
 
 /// The stored chain and endpoints, without environment or programmatic overlays.
@@ -2161,10 +2282,13 @@ struct RawVersion {
     version: u32,
 }
 
-/// The chain identity read from the profile file alone; overlays never reach it.
+/// The chain and protection setting read from the profile file alone; overlays
+/// never reach them.
 #[derive(serde::Deserialize)]
-struct OnDiskChainId {
+struct OnDiskIdentity {
     chain_id: Caip2,
+    #[serde(default)]
+    protections: Option<ProtectionSetting>,
 }
 
 /// Reads the wallet key references the profile file names, without overlays.
@@ -2613,11 +2737,11 @@ fn normalized_record_host(raw: &str) -> Option<String> {
 /// default endpoint; a mainnet file must set it.  `network_passphrase` is NOT
 /// present in the TOML: it is always derived from `chain_id`.
 ///
-/// The v2 fields (`audit_log_hash_chain_key_id`, `policy_owner_key_id`,
-/// `attestation_key_id`, `counterparty_cache_key_id`) are required in v2
-/// profiles; they are populated by `migrate_v1_to_v2` with default-derived
-/// names.  `oracle_provider_url` defaults to `None` and is read as a string,
-/// so the endpoint rule reports a malformed value.
+/// The security-substrate key fields (`audit_log_hash_chain_key_id`,
+/// `policy_owner_key_id`, `attestation_key_id`, `counterparty_cache_key_id`)
+/// are required in v2 and v3 profiles; `migrate_v1_to_v2` populates them with
+/// default-derived names.  `oracle_provider_url` defaults to `None` and is read
+/// as a string, so the endpoint rule reports a malformed value.
 /// `policy` defaults to `PolicyConfig::default()` (engine `V1`).
 /// `classic_fee_per_op_stroops`, `classic_max_fee_per_op_stroops`, and
 /// `submit_timeout_seconds` default to `None` for pre-existing v2 profiles
@@ -3171,7 +3295,14 @@ mod tests {
             ProfileLoadError::TomlSyntax {
                 position: "line 1, column 1".into(),
             },
-            ProfileLoadError::VersionUnsupported { supported: 2 },
+            ProfileLoadError::VersionUnsupported { supported: 3 },
+            ProfileLoadError::MainnetRequiresProtections {
+                name: "p".to_owned(),
+            },
+            ProfileLoadError::ProtectionsVersionMismatch {
+                name: "p".to_owned(),
+                required: 3,
+            },
             ProfileLoadError::MissingPolicySection {
                 path: PathBuf::from("/tmp/p.toml"),
             },
@@ -3577,6 +3708,467 @@ mod tests {
         }
     }
 
+    fn protected_testnet_toml() -> String {
+        minimal_toml().replace(
+            "version = 2",
+            "version = 3\nprotections = \"mainnet-equivalent\"",
+        )
+    }
+
+    fn standard_testnet_toml() -> String {
+        minimal_toml().replace("version = 2", "version = 2\nprotections = \"standard\"")
+    }
+
+    #[test]
+    fn mainnet_with_standard_protections_refuses_to_load() {
+        let toml = mainnet_toml().replace("version = 2", "version = 2\nprotections = \"standard\"");
+        let (dir, name) = write_profile(&toml);
+        for err in [
+            load_from_dir(&name, dir.path(), None).unwrap_err(),
+            load_from_dir_without_overlays(&name, dir.path(), None).unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, ProfileLoadError::MainnetRequiresProtections { ref name } if name == "test-profile"),
+                "{err:?}"
+            );
+            assert_eq!(
+                err.to_validation_error().code(),
+                "validation.config_invalid"
+            );
+            assert_eq!(
+                err.disposition(),
+                ProfileLoadDisposition::OperatorCorrectable
+            );
+        }
+    }
+
+    #[test]
+    fn the_mainnet_protections_refusal_precedes_the_overlay_check() {
+        let toml = mainnet_toml().replace("version = 2", "version = 2\nprotections = \"standard\"");
+        let err = provider_load(
+            &toml,
+            "rpc_url",
+            serde_json::json!("https://overlay.example"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ProfileLoadError::MainnetRequiresProtections { .. }),
+            "{err:?}"
+        );
+
+        let v4_toml = toml.replace("version = 2", "version = 4");
+        let err = provider_load(
+            &v4_toml,
+            "rpc_url",
+            serde_json::json!("https://overlay.example"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ProfileLoadError::VersionUnsupported { supported: 3 }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn mainnet_with_explicit_mainnet_equivalent_loads_protected() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let toml = mainnet_toml().replace(
+            "version = 2",
+            "version = 2\nprotections = \"mainnet-equivalent\"",
+        );
+        let (dir, name) = write_profile(&toml);
+        let profile = load_from_dir(&name, dir.path(), None).unwrap();
+        assert_eq!(profile.version, 2);
+        assert!(profile.protection_requirements().is_protected());
+        assert_eq!(
+            profile.stored_protections(),
+            Some(ProtectionSetting::MainnetEquivalent)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn mainnet_without_the_key_loads_protected() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let (dir, name) = write_profile(&mainnet_toml());
+        let profile = load_from_dir(&name, dir.path(), None).unwrap();
+        assert_eq!(profile.version, 2);
+        assert!(profile.protection_requirements().is_protected());
+        assert_eq!(profile.stored_protections(), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_protected_testnet_file_needs_version_3() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let (dir, name) = write_profile(&protected_testnet_toml());
+        let profile = load_from_dir(&name, dir.path(), None).unwrap();
+        assert_eq!(profile.version, 3);
+        assert!(profile.protection_requirements().is_protected());
+        assert_eq!(
+            profile.stored_protections(),
+            Some(ProtectionSetting::MainnetEquivalent)
+        );
+
+        let v2_protected = protected_testnet_toml().replace("version = 3", "version = 2");
+        let (dir2, name2) = write_profile(&v2_protected);
+        let err = load_from_dir(&name2, dir2.path(), None).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProfileLoadError::ProtectionsVersionMismatch { required: 3, .. }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_validation_error().code(),
+            "validation.config_invalid"
+        );
+        assert_eq!(
+            err.disposition(),
+            ProfileLoadDisposition::OperatorCorrectable
+        );
+
+        let v3_mainnet = mainnet_toml().replace("version = 2", "version = 3");
+        let (dir3, name3) = write_profile(&v3_mainnet);
+        let err = load_from_dir(&name3, dir3.path(), None).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProfileLoadError::ProtectionsVersionMismatch { required: 2, .. }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_validation_error().code(),
+            "validation.config_invalid"
+        );
+        assert_eq!(
+            err.disposition(),
+            ProfileLoadDisposition::OperatorCorrectable
+        );
+    }
+
+    #[test]
+    fn the_version_rule_precedes_the_overlay_check() {
+        let v2_protected = protected_testnet_toml().replace("version = 3", "version = 2");
+        let err = provider_load(
+            &v2_protected,
+            "rpc_url",
+            serde_json::json!("https://overlay.example"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProfileLoadError::ProtectionsVersionMismatch { required: 3, .. }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn testnet_only_overlays_refuse_on_protected_testnet() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let protected = protected_testnet_toml();
+        let standard = standard_testnet_toml();
+        for (key, value) in testnet_only_overlays() {
+            let result = provider_load(&protected, key, value.clone());
+            assert!(
+                matches!(
+                    result,
+                    Err(ProfileLoadError::NonOverlayableField { field }) if field == key
+                ),
+                "{key}: {result:?}"
+            );
+            let profile = provider_load(&standard, key, value.clone())
+                .unwrap_or_else(|e| panic!("standard testnet overlay of {key} must load: {e:?}"));
+            assert_eq!(testnet_only_field(&profile, key), value, "{key}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn every_chain_and_tighten_only_overlays_load_on_protected_testnet() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let protected = protected_testnet_toml();
+        let with_timeout =
+            provider_load(&protected, "submit_timeout_seconds", serde_json::json!(45)).unwrap();
+        assert_eq!(with_timeout.submit_timeout_seconds, Some(45));
+
+        let disabled = provider_load(&protected, "mcp_disabled", serde_json::json!(true)).unwrap();
+        assert!(disabled.mcp_disabled);
+
+        let loosened =
+            provider_load(&protected, "mcp_disabled", serde_json::json!(false)).unwrap_err();
+        assert!(
+            matches!(
+                loosened,
+                ProfileLoadError::OverlayMayOnlyTighten {
+                    field: "mcp_disabled"
+                }
+            ),
+            "{loosened:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_protections_overlay_is_refused_for_every_value() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        for file in [standard_testnet_toml(), protected_testnet_toml()] {
+            for value in ["standard", "mainnet-equivalent"] {
+                let err =
+                    provider_load(&file, "protections", serde_json::json!(value)).unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        ProfileLoadError::NonOverlayableField {
+                            field: "protections"
+                        }
+                    ),
+                    "{value}: {err:?}"
+                );
+            }
+        }
+        let (dir, name) = write_profile(&protected_testnet_toml());
+        let err = load_from_path_with_overlays(
+            &name,
+            &dir.path().join(format!("{name}.toml")),
+            Serialized::defaults(HashMap::from([
+                ("protections", serde_json::json!("standard")),
+                ("chain_id", serde_json::json!("stellar:testnet")),
+            ])),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProfileLoadError::NonOverlayableField { field: "chain_id" }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_protections_value_refuses() {
+        for line in ["protections = \"strict\"", "protections = 1"] {
+            let toml = minimal_toml().replace("version = 2", &format!("version = 2\n{line}"));
+            let (dir, name) = write_profile(&toml);
+            let err = load_from_dir(&name, dir.path(), None).unwrap_err();
+            assert!(
+                matches!(err, ProfileLoadError::Extraction { .. }),
+                "{line}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_setting_round_trips_through_the_file() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+
+        let protected = Profile::builder_testnet_named("prot", "s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .audit_log_path(dir.path().join("prot.jsonl"))
+            .build();
+        let path = save_to_dir("prot", &protected, dir.path()).unwrap();
+        let doc: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["version"].as_integer(), Some(3));
+        assert_eq!(doc["protections"].as_str(), Some("mainnet-equivalent"));
+        let loaded = load_from_dir("prot", dir.path(), None).unwrap();
+        assert_eq!(loaded.version, 3);
+        assert!(loaded.protection_requirements().is_protected());
+        assert_eq!(
+            loaded.stored_protections(),
+            Some(ProtectionSetting::MainnetEquivalent)
+        );
+
+        let default_testnet = Profile::builder_testnet_named("std", "s", "a", "n", "a")
+            .audit_log_path(dir.path().join("std.jsonl"))
+            .build();
+        let path = save_to_dir("std", &default_testnet, dir.path()).unwrap();
+        let doc: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["version"].as_integer(), Some(2));
+        assert!(!doc.contains_key("protections"));
+
+        let mainnet =
+            Profile::builder_mainnet_named("main", "https://rpc.example", "s", "a", "n", "a")
+                .audit_log_path(dir.path().join("main.jsonl"))
+                .build();
+        let path = save_to_dir("main", &mainnet, dir.path()).unwrap();
+        let doc: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["version"].as_integer(), Some(2));
+        assert!(!doc.contains_key("protections"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_whole_file_rewrite_keeps_the_version_and_the_setting() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+        let protected = Profile::builder_testnet_named("pin-prot", "s", "default", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .audit_log_path(dir.path().join("pin.jsonl"))
+            .build();
+        let path = save_to_dir("pin-prot", &protected, dir.path()).unwrap();
+
+        pin_signer_account_on_disk(
+            "pin-prot",
+            dir.path(),
+            "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+        )
+        .unwrap();
+
+        let doc: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["version"].as_integer(), Some(3));
+        assert_eq!(doc["protections"].as_str(), Some("mainnet-equivalent"));
+        let loaded = load_from_dir("pin-prot", dir.path(), None).unwrap();
+        assert_eq!(loaded.version, 3);
+        assert!(loaded.protection_requirements().is_protected());
+        assert_eq!(
+            loaded.mcp_signer_default.account,
+            "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn read_protections_on_disk_reads_stored_identity_without_overlays() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert!(matches!(
+            read_protections_on_disk("absent", dir.path()),
+            Err(ProfileLoadError::NotFound)
+        ));
+        assert!(matches!(
+            read_protections_on_disk("../bad", dir.path()),
+            Err(ProfileLoadError::InvalidName { .. })
+        ));
+
+        std::fs::write(dir.path().join("standard.toml"), standard_testnet_toml()).unwrap();
+        std::fs::write(dir.path().join("protected.toml"), protected_testnet_toml()).unwrap();
+        std::fs::write(dir.path().join("mainnet.toml"), mainnet_toml()).unwrap();
+        std::fs::write(dir.path().join("invalid.toml"), "not valid toml [").unwrap();
+        std::fs::write(
+            dir.path().join("mainnet-std.toml"),
+            mainnet_toml().replace("version = 2", "version = 2\nprotections = \"standard\""),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("v2-prot.toml"),
+            protected_testnet_toml().replace("version = 3", "version = 2"),
+        )
+        .unwrap();
+
+        let std_req = read_protections_on_disk("standard", dir.path()).unwrap();
+        assert_eq!(std_req.chain(), Caip2::Testnet);
+        assert!(!std_req.is_protected());
+
+        let prot_req = read_protections_on_disk("protected", dir.path()).unwrap();
+        assert_eq!(prot_req.chain(), Caip2::Testnet);
+        assert!(prot_req.is_protected());
+
+        let main_req = read_protections_on_disk("mainnet", dir.path()).unwrap();
+        assert_eq!(main_req.chain(), Caip2::Mainnet);
+        assert!(main_req.is_protected());
+
+        // An rpc_url environment overlay does not interfere with the on-disk read.
+        let _rpc_env = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+            "STELLAR_AGENT_RPC_URL",
+            Some(std::ffi::OsStr::new("https://overlay.example")),
+        );
+        assert_eq!(
+            read_protections_on_disk("protected", dir.path()).unwrap(),
+            prot_req
+        );
+        drop(_rpc_env);
+
+        let err = read_protections_on_disk("invalid", dir.path()).unwrap_err();
+        assert!(
+            matches!(err, ProfileLoadError::TomlSyntax { .. }),
+            "{err:?}"
+        );
+
+        assert!(matches!(
+            read_protections_on_disk("mainnet-std", dir.path()),
+            Err(ProfileLoadError::MainnetRequiresProtections { .. })
+        ));
+        assert!(matches!(
+            read_protections_on_disk("v2-prot", dir.path()),
+            Err(ProfileLoadError::ProtectionsVersionMismatch { required: 3, .. })
+        ));
+    }
+
+    /// Only a missing directory entry reads as absent. A path below a
+    /// directory without search permission, a symlink into such a directory,
+    /// and a dangling symlink are unreadable profiles.
+    #[cfg(unix)]
+    #[test]
+    #[allow(
+        clippy::print_stderr,
+        reason = "the skip notice tells the runner why the permission test asserted nothing"
+    )]
+    fn read_protections_on_disk_reports_absence_only_for_a_missing_entry() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        let profiles = root.path().join("profiles");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(locked.join("p.toml"), protected_testnet_toml()).unwrap();
+        std::os::unix::fs::symlink(locked.join("p.toml"), profiles.join("p.toml")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("gone.toml"), profiles.join("q.toml")).unwrap();
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A process with CAP_DAC_OVERRIDE searches the directory despite its mode.
+        let searchable = std::fs::metadata(locked.join("p.toml")).is_ok();
+        let below = read_protections_on_disk("p", &locked);
+        let linked = read_protections_on_disk("p", &profiles);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if searchable {
+            eprintln!("skipped: the test runs with permission to search a mode 000 directory");
+            return;
+        }
+        for result in [below, linked] {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, ProfileLoadError::Extraction { .. }),
+                "{error:?}"
+            );
+            assert_eq!(
+                error.to_validation_error().code(),
+                "validation.config_invalid"
+            );
+        }
+
+        let dangling = read_protections_on_disk("q", &profiles).unwrap_err();
+        assert!(
+            matches!(dangling, ProfileLoadError::Extraction { .. }),
+            "{dangling:?}"
+        );
+    }
+
     /// The alias is its own key: accepted on testnet over a file that sets
     /// neither spelling, refused on mainnet whether the file uses the alias
     /// or neither spelling.
@@ -3865,7 +4457,7 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(ProfileLoadError::VersionUnsupported { supported: 2 })
+                Err(ProfileLoadError::VersionUnsupported { supported: 3 })
             ),
             "{result:?}"
         );
@@ -4415,7 +5007,7 @@ account = "a"
         let (dir, name) = write_profile(toml);
         let err = load_from_dir(&name, dir.path(), None).unwrap_err();
         assert!(
-            matches!(err, ProfileLoadError::VersionUnsupported { supported: 2 }),
+            matches!(err, ProfileLoadError::VersionUnsupported { supported: 3 }),
             "unexpected error: {err}"
         );
     }
@@ -4589,7 +5181,7 @@ account = "a"
         let (dir, name) = write_profile(toml);
         let err = load_from_dir(&name, dir.path(), None).unwrap_err();
         assert!(
-            matches!(err, ProfileLoadError::VersionUnsupported { supported: 2 }),
+            matches!(err, ProfileLoadError::VersionUnsupported { supported: 3 }),
             "expected VersionUnsupported for v1 profile, got {err}"
         );
     }
@@ -5429,7 +6021,7 @@ account = "a"
         let overlay: HashMap<&'static str, serde_json::Value> = HashMap::new();
         let err = load_with_overlay_from_dir(&name, dir.path(), overlay, None).unwrap_err();
         assert!(
-            matches!(err, ProfileLoadError::VersionUnsupported { supported: 2 }),
+            matches!(err, ProfileLoadError::VersionUnsupported { supported: 3 }),
             "expected VersionUnsupported, got: {err}"
         );
     }
@@ -5932,19 +6524,16 @@ account = "a"
         );
     }
 
-    // ── SUPPORTED_VERSION constant ────────────────────────────────────────────
+    // ── Schema versions 2 and 3 ───────────────────────────────────────────────
 
-    /// The `SUPPORTED_VERSION` is 2 — the loader rejects v1 and v3.
-    ///
-    /// Tests that the constant used internally equals 2; if it drifts the
-    /// VersionUnsupported tests above would need updating.
+    /// Standard files require version 2, protected testnet files require
+    /// version 3, and any other version refuses with `VersionUnsupported { supported: 3 }`.
     #[test]
     #[serial_test::serial]
-    fn supported_version_is_2() {
+    fn supported_versions_are_2_and_3() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        // Proxy test via the loader: a v2 TOML loads, a v3 does not.
         let (dir, name) = write_profile(minimal_toml());
         let p = load_from_dir(&name, dir.path(), None).unwrap();
         assert_eq!(p.version, 2);
@@ -5953,8 +6542,19 @@ account = "a"
         let (dir3, name3) = write_profile(&v3_toml);
         let err = load_from_dir(&name3, dir3.path(), None).unwrap_err();
         assert!(
-            matches!(err, ProfileLoadError::VersionUnsupported { supported: 2 }),
-            "expected VersionUnsupported supported=2, got: {err}"
+            matches!(
+                err,
+                ProfileLoadError::ProtectionsVersionMismatch { required: 2, .. }
+            ),
+            "expected ProtectionsVersionMismatch required=2, got: {err}"
+        );
+
+        let v4_toml = minimal_toml().replace("version = 2", "version = 4");
+        let (dir4, name4) = write_profile(&v4_toml);
+        let err = load_from_dir(&name4, dir4.path(), None).unwrap_err();
+        assert!(
+            matches!(err, ProfileLoadError::VersionUnsupported { supported: 3 }),
+            "expected VersionUnsupported supported=3, got: {err}"
         );
     }
 
@@ -8909,7 +9509,7 @@ account = "a"
         for (body, expected) in [
             (
                 "version = 31337\n".to_owned(),
-                "the profile file has an unsupported version; this wallet supports version 2",
+                "the profile file has an unsupported version; this wallet supports version 3",
             ),
             (
                 minimal_toml_with_extra("smart_account_max_context_rule_scan_id = 31337"),
@@ -9028,7 +9628,7 @@ account = "a"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (dir, name) = write_profile(minimal_toml());
         let profile = load_from_dir(&name, dir.path(), None).unwrap();
-        assert_eq!(profile.version, SUPPORTED_VERSION);
+        assert_eq!(profile.version, STANDARD_SCHEMA_VERSION);
         assert_eq!(profile.chain_id, super::super::caip2::Caip2::Testnet);
     }
 

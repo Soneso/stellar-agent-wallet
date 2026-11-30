@@ -337,9 +337,10 @@ in the shell history. To remove it:
 
 ## Set up a profile
 
-A profile is a per-environment TOML config (schema version 2) that binds a CAIP-2
-chain id, an RPC endpoint, keyring entry references, thresholds, and the active
-policy engine. A profile names keyring entries instead of holding keys. The
+A profile is a per-environment TOML config (schema version 2, or version 3 for a
+protected testnet profile) that binds a CAIP-2 chain id, a protection level, an
+RPC endpoint, keyring entry references, thresholds, and the active policy
+engine. A profile names keyring entries instead of holding keys. The
 signer seed, nonce key, and all HMAC keys live in the platform keyring (macOS
 Keychain, Linux Secret Service, Windows Credential Manager). An endpoint URL can
 embed a credential in its path or query on any network. Mainnet refuses only a
@@ -449,19 +450,24 @@ and placeholder signer/nonce keyring coordinates. The full setup flow is:
    `profile sign-policy`. See [Opt in to V1](profiles.md#opt-in-to-v1).
 
 Pass `--profile <NAME>` for a non-default profile, `--rpc-url <URL>` to
-override the testnet default. Pass `--network mainnet --rpc-url <URL>` for a
-mainnet profile. Mainnet has no default endpoint, so it requires an explicit
-`https://` `--rpc-url` with no username or password. Pass `--engine noop` to
-skip the V1 owner-key ceremony for now. See [`profile
+override the testnet default, and `--protections mainnet-equivalent` on testnet
+to author a protected schema version 3 profile. A protected testnet profile
+requires a version 2 policy body with a `[protections]` table carrying
+`chain = "stellar:testnet"`; a version 1 body or a body without the table
+refuses there. Pass `--network mainnet
+--rpc-url <URL>` for a mainnet profile. Mainnet has no default endpoint, so it
+requires an explicit `https://` `--rpc-url` with no username or password. Pass
+`--engine noop` to skip the V1 owner-key ceremony for now. See [`profile
 init`](cli-reference/profile-and-governance.md#profile-init) for the full
 flag reference.
 
 Every profile-aware command takes the same `--profile <NAME>`, and so does the
 MCP server (`stellar-agent-mcp --profile <NAME>`). Without the flag,
-`STELLAR_AGENT_PROFILE` in the environment selects a testnet profile for both.
-A mainnet profile always needs `--profile <NAME>`. A profile file
-belongs to its name: back it up freely, but restoring it under a different file
-name does not create a second profile. Run `profile init` for that.
+`STELLAR_AGENT_PROFILE` in the environment selects a standard testnet profile
+for both. A mainnet profile or a protected testnet profile always needs
+`--profile <NAME>`. A profile file belongs to its name: back it up freely, but
+restoring it under a different file name does not create a second profile. Run
+`profile init` for that.
 
 On a `v1` profile, the MCP server starts once the owner key is enrolled and
 the owner-signed policy loads; until then it refuses and names what is
@@ -533,11 +539,11 @@ requirement is independent of the policy engine.
   (`profile rotate-attestation-key`), and a policy file signed with
   `profile sign-policy`. Enable it only after that setup.
 
-A version-2 profile must declare a `[policy]` block explicitly. There is no
-silent default: the loader refuses a v2 file without one. The example profile
-chooses `noop` for a permissive testnet start. When the wallet mints a profile
-for you it writes `engine = "v1"`, and a profile migrated from an older schema
-is set to `noop`.
+A version 2 or version 3 profile must declare a `[policy]` block explicitly.
+There is no silent default: the loader refuses a file without one. The example
+profile chooses `noop` for a permissive testnet start. When the wallet mints a
+profile for you it writes `engine = "v1"`, and a profile migrated from an older
+schema is set to `noop`.
 
 The CLI reads and manages existing profiles:
 
@@ -557,9 +563,11 @@ For the full profile schema, every field, and the key-rotation ceremony, see
 
 ### Create the V1 policy file
 
-This testnet example is a version 1 document. Unlisted budgets, total
-budgets, balance floors, and memo bindings need `version = 2`; see
-[V1 engine](concepts.md#v1-engine).
+This testnet example is a version 1 document for a standard testnet profile.
+Unlisted budgets, total budgets, balance floors, and memo bindings need
+`version = 2`; see [V1 engine](concepts.md#v1-engine). A protected testnet
+profile requires `version = 2` with a `[protections]` table carrying
+`chain = "stellar:testnet"`; see [Mainnet policy body](profiles.md#mainnet-policy-body).
 
 Before `profile sign-policy`, create `policies/<name>.toml` in the wallet's
 state directory. The default paths are:
@@ -711,7 +719,7 @@ start moves it. A check before that reports `total_budget_usage: null` with
 owns ceremony flags and recovery.
 
 Engine `v1` evaluates the signed policy body. Policy-body version 2 carries
-mainnet bindings and a sequence. Profile-schema version 2 describes the
+mainnet bindings and a sequence. Profile-schema versions 2 and 3 describe the
 configuration file. These versions are independent.
 
 ## Enroll the MCP signer

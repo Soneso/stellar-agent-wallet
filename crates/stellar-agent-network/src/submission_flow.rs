@@ -940,9 +940,9 @@ pub enum StatusFailure {
     SelectorRefused(WalletError),
 }
 
-/// Resolves a status call's selectors before any reconciliation. A testnet
-/// profile keeps no operation records, so its selectors read nothing and
-/// target only the supplied hash.
+/// Resolves a status call's selectors before any reconciliation. This
+/// submission facade still routes non-mainnet profiles around retained
+/// operation lookup, so their selectors target only the supplied hash.
 ///
 /// # Errors
 ///
@@ -957,6 +957,7 @@ pub fn select_status(
         return Ok(crate::policy_state::StatusTarget {
             operation_id: None,
             tx_hash: selectors.tx_hash.clone(),
+            provenance: None,
         });
     }
     crate::policy_state::OperationStatus::new(window, profile)

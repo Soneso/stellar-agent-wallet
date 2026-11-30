@@ -707,7 +707,7 @@ impl IntentFx {
         let OpenOutcome::New(handle) =
             OperationRecorder::new(&store, fixture.profile(), &mut rows, "request")
                 .open(&OpenRequest {
-                    business_id: BusinessId::parse("durable-intent").unwrap(),
+                    business_id: Some(BusinessId::parse("durable-intent").unwrap()),
                     tool: OperationTool::CliPay,
                     kind: OperationKind::Pay,
                     intent: IntentSlot::Canonical {

@@ -45,7 +45,7 @@ The effective profile name is resolved in this order:
 2. The `STELLAR_AGENT_PROFILE` environment variable.
 3. The literal `"default"`.
 
-A mainnet profile loads only through `--profile <name>`. `STELLAR_AGENT_PROFILE` never selects one, and a mainnet `default.toml` needs `--profile default`. Keep the filename: its identity is bound to its keyring entries.
+A mainnet profile or a protected testnet profile loads only through `--profile <name>`. `STELLAR_AGENT_PROFILE` never selects one, and a protected `default.toml` needs `--profile default`. Keep the filename: its identity is bound to its keyring entries.
 
 Some commands take the profile as a positional argument instead of a flag (the `profile` group itself); those cases are noted on their page.
 
@@ -237,7 +237,7 @@ Authorized signing and submission independently check sealed authorization.
 
 `stellar-agent profile halt <name>` stops the agent actions on a profile that sign or submit until `stellar-agent profile resume <name>` runs. While the profile is halted, every verb that signs or submits refuses with `profile.halted` and exits `1`. The refusal comes after the profile load and before the verb reads a signer or sends a request. The message names the halt time, the operator's reason, and the resume command. A halt marker that exists but cannot be read refuses the same verbs with `profile.halt_unreadable`.
 
-Read-only commands, `pay --build-only`, `claim --build-only`, `smart-account migrate-verifier --dry-run`, the operator ceremonies (`profile sign-policy`, `profile enroll-*`, `profile rotate-*`), `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. [`profile halt`](profile-and-governance.md#profile-halt-name---reason-reason) lists every refused verb.
+Read-only commands, `pay --build-only`, `claim --build-only`, `smart-account migrate-verifier --dry-run`, the operator ceremonies (`profile sign-policy`, `profile enroll-*`, `profile rotate-*`), `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. [`profile halt`](profile-and-governance.md#profile-halt-name---reason-reason) lists every refused verb. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same verbs after the halt check with `profile.protected_writes_unavailable`.
 
 ## Endpoint identity before the first read
 

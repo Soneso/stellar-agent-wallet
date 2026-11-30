@@ -102,9 +102,9 @@ per-request profile switching. Any other argument is refused with exit 2
 rather than ignored, so a mistyped flag cannot silently start the server on
 a different profile than intended.
 
-A mainnet profile loads only through `--profile <name>`. `STELLAR_AGENT_PROFILE` never selects one, and a mainnet `default.toml` needs `--profile default`. Keep the filename: its identity is bound to its keyring entries.
+A mainnet profile or a protected testnet profile loads only through `--profile <name>`. `STELLAR_AGENT_PROFILE` never selects one, and a protected `default.toml` needs `--profile default`. Keep the filename: its identity is bound to its keyring entries.
 
-Implicit mainnet selection exits with `profile.mainnet_requires_explicit_profile`.
+Implicit selection of a protected profile exits with `profile.mainnet_requires_explicit_profile`.
 The message names the selection source and the recovery command:
 `stellar-agent-mcp --profile <name>`.
 The message leaves out the requested name, which may be a value typed into the
@@ -113,13 +113,14 @@ refusal of a named profile without a file leaves the name out too.
 An environment or programmatic overlay may set only operational fields.
 `submit_timeout_seconds` is overlayable on every chain, and `mcp_disabled`
 accepts only `true`. [Loader source order](profiles.md#loader-source-order)
-lists the keys that are overlayable on testnet only. Every other profile key, `chain_id` and
-every keyring coordinate included, comes from the file only. A refused overlay
+lists the keys that are overlayable on standard testnet profiles only. Every
+other profile key, `chain_id`, `protections`, and every keyring coordinate
+included, comes from the file only. A refused overlay
 exits with `profile.non_overlayable_field` and asks the operator to remove the
 field from the environment or the overlay. A variable that names no profile
 key, such as `STELLAR_AGENT_HOME`, is ignored.
 
-Unset the refused `STELLAR_AGENT_*` variable named in the message, remove the key from programmatic overlays too, and set the value in the profile file instead. Then run `stellar-agent profile show --profile <name>` to confirm the file's chain and endpoint. Correct the profile file if either value differs from the intended configuration.
+Unset the refused `STELLAR_AGENT_*` variable named in the message, remove the key from programmatic overlays too, and set the value in the profile file instead. Then run `stellar-agent profile show --profile <name>` to confirm the file's chain, protections, and endpoint. Correct the profile file if any value differs from the intended configuration.
 
 The server resolves one `NetworkContext` at construction for tool network reads.
 Profile resources keep their loader behavior: a profile under a refused overlay
@@ -202,7 +203,8 @@ for the trust model before enabling it.
 
 The wallet holds no keys in its config, though an endpoint URL can embed a
 credential. A [profile](./profiles.md) is a
-per-environment TOML file (schema version 2) that binds a CAIP-2 chain id, an
+per-environment TOML file (schema version 2, or version 3 for a protected
+testnet profile) that binds a CAIP-2 chain id, a protection level, an
 RPC endpoint, keyring entry references, thresholds, and the active policy
 engine. Each keyring entry reference is a service-plus-account pair naming a
 secret held in the platform keyring; it is never the secret itself.
@@ -283,6 +285,10 @@ A marker that exists but cannot be read refuses the same tools with
 `halted: true` with a null `halted_at`. `stellar-agent profile resume <name>`
 refuses such a marker too, so the operator repairs the file or removes the
 marker path by hand. Once the marker is gone, the next call is served normally.
+On a protected testnet profile (`protections = "mainnet-equivalent"`), the same
+set of non-read-only tools refuses after the halt check with
+`profile.protected_writes_unavailable`, while the read-only tools and resources
+keep answering.
 
 ## Configuring an MCP client
 
@@ -307,8 +313,9 @@ Notes:
 - Use an absolute path to the binary, or ensure it is on the `PATH` the client
   uses to spawn subprocesses.
 - No arguments are required. To bind the server to a profile other than
-  `default`, pass one: `"args": ["--profile", "alice"]`, or set
-  `STELLAR_AGENT_PROFILE` in the environment the client spawns the process with.
+  `default`, pass `"args": ["--profile", "alice"]`, or set
+  `STELLAR_AGENT_PROFILE` for a standard testnet profile (mainnet and protected
+  testnet profiles require `--profile`).
   Arguments other than `--profile`, `--help` (`-h`), and `--version` (`-V`) are refused.
   On both routes the first line of `--version` and `--help` output is
   `stellar-agent-mcp <version>`, `stellar-agent mcp serve --version` included.
@@ -1831,8 +1838,9 @@ rule-creation call in that state answers an internal error whose message is
 `toolset.enforcement_error:` followed by the nested `toolset.coordination_busy`
 diagnostic. A `stellar_pay_commit` action of `stellar_toolset_invoke` rechecks
 its grant before it uses the nonce and holds the grant lease through
-submission. That recheck answers its refusals as business codes:
-`toolset.grant_invocation_mismatch`, `toolset.coordination_busy`,
+submission. The resolution and the recheck run under the server profile's
+protection requirements. That recheck answers its refusals as business codes:
+`toolset.binding_mismatch`, `toolset.grant_invocation_mismatch`, `toolset.coordination_busy`,
 `toolset.coordination_unavailable`, `toolset.grant_changed`,
 `toolset.grant_expired`, and `toolset.io_error` with `clock_unavailable` for a
 clock failure. See

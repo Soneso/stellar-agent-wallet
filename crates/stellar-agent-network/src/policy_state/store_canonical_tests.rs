@@ -49,15 +49,25 @@ fn canonical_wire_compatibility_and_lifecycle() {
         .unwrap();
     let wire = store.read_for_inspection(&profile).unwrap().unwrap();
     assert_eq!(
-        wire.version, WIRE_VERSION_NATIVE_COVERAGE,
-        "a canonical mint carries the native coverage marker"
+        wire.version, WIRE_VERSION_OPERATION_PROVENANCE,
+        "a newly opened canonical operation carries explicit provenance at version 20"
     );
     let mut unmarked = wire.clone();
     strip_native_coverage_for_test(&mut unmarked);
     assert_eq!(
         select_wire_version(&unmarked, Some(WIRE_VERSION_TOTAL_INTENTS)),
+        WIRE_VERSION_OPERATION_PROVENANCE,
+        "explicit provenance selects version 20"
+    );
+    if let Some(section) = unmarked.operations.as_mut() {
+        for record in &mut section.records {
+            record.provenance = None;
+        }
+    }
+    assert_eq!(
+        select_wire_version(&unmarked, Some(WIRE_VERSION_TOTAL_INTENTS)),
         WIRE_VERSION_CANONICAL_LINEAGE,
-        "canonical mint selects version 17"
+        "legacy operation without explicit provenance selects version 17"
     );
     assert_eq!(
         serde_json::to_vec(
@@ -157,11 +167,19 @@ fn canonical_wire_compatibility_and_lifecycle() {
         "expired authorizations are collected"
     );
     assert_eq!(
-        collected.version, WIRE_VERSION_NATIVE_COVERAGE,
+        collected.version, WIRE_VERSION_OPERATION_PROVENANCE,
         "collection retains the version floor"
     );
     let mut unmarked = collected.clone();
     strip_native_coverage_for_test(&mut unmarked);
+    if let Some(section) = unmarked.operations.as_mut() {
+        for record in &mut section.records {
+            record.provenance = None;
+        }
+        for tombstone in &mut section.tombstones {
+            tombstone.provenance = None;
+        }
+    }
     assert_eq!(
         select_wire_version(&unmarked, Some(WIRE_VERSION_CANONICAL_LINEAGE)),
         WIRE_VERSION_CANONICAL_LINEAGE,

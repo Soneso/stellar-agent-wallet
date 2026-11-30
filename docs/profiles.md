@@ -3,11 +3,12 @@
 See [Mainnet configurations and scope](getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
 
-A **profile** is a per-environment TOML config file (schema `version = 2`) that
-binds a CAIP-2 chain, an RPC endpoint, a set of keyring entry references,
-behavioral thresholds, and the active policy engine. It is the single source of
-truth that the `stellar-agent` CLI, the `stellar-agent-mcp` server, and the
-policy engine all read.
+A **profile** is a per-environment TOML config file that binds a CAIP-2 chain,
+a protection level, an RPC endpoint, keyring entry references, behavioral
+thresholds, and the active policy engine. Standard testnet and mainnet profiles
+use schema `version = 2`; protected testnet profiles use `version = 3`. It is
+the single source of truth that the `stellar-agent` CLI, the `stellar-agent-mcp`
+server, and the policy engine all read.
 
 A profile holds **no keys**. Every key it references lives in the platform
 keyring; the profile only names those entries. An endpoint URL can still
@@ -85,8 +86,8 @@ Message signing refuses signer-scope conflicts on every chain with
 and a signer account matching a mainnet sibling (`mainnet_signer_identity`).
 An unreadable sibling, selected document, or profiles directory also refuses
 message signing. Both message tools reject an `mcp_signer_default` overlay with
-`profile.non_overlayable_field`, even on testnet. Other testnet tools retain
-the overlay behavior. The comparison covers the selected data root; the keyring
+`profile.non_overlayable_field`, even on testnet. Other tools on a standard
+testnet profile retain the overlay behavior. The comparison covers the selected data root; the keyring
 entry remains the custody boundary for keys accessible outside that root.
 
 The policy spend window does not travel with a copied file either. Rolling
@@ -164,23 +165,25 @@ a fixed allowlist of operational fields, in three classes:
 | Class | Keys |
 | --- | --- |
 | Every chain | `submit_timeout_seconds` |
-| Testnet only | See the testnet overlay keys below. |
+| Standard testnet only | See the standard testnet overlay keys below. |
 | Tighten only, every chain | `mcp_disabled`, and only to `true` |
 
-Testnet overlay keys are `rpc_url`, `secondary_rpc_url`, `oracle_provider_url`,
+Standard testnet overlay keys are `rpc_url`, `secondary_rpc_url`, `oracle_provider_url`,
 `mcp_signer_default`, `cross_check_threshold_stroops` (alias `usd_threshold`),
 `cross_check_thresholds`, `classic_fee_per_op_stroops`, `classic_max_fee_per_op_stroops`,
 `smart_account_max_context_rule_scan_id`, and `session_rule_max_horizon_ledgers`.
+Mainnet profiles and protected testnet profiles (`protections = "mainnet-equivalent"`)
+refuse every key in this class.
 
 Every other profile key is never overlayable, on any chain: `chain_id`,
-`version`, every `*_key_id` coordinate and `mcp_nonce_key_alias`,
+`protections`, `version`, every `*_key_id` coordinate and `mcp_nonce_key_alias`,
 `audit_log_path`, `policy`, `wallet`, `providers`, `remote_approval`, `served_pages`,
 `pool_master_key_id`, `pool_config`, and `pool_initialization`. An overlay
 naming one is refused with `profile.non_overlayable_field`, even when its value
 equals the file; an equal overlay can hide a later edit to the audited record.
 An overlay that sets `mcp_disabled` to anything but `true` is refused with the
-same code. The loader checks `chain_id` first and then each key in a fixed
-order, so the refused key it names is the same on every run. A nested key is
+same code. The loader checks `chain_id` first, then `protections`, and then each
+key in a fixed order, so the refused key it names is the same on every run. A nested key is
 checked by its top-level name, so `wallet.mlock_required` is `wallet`. A
 `STELLAR_AGENT_*` variable that names no profile key, such as
 `STELLAR_AGENT_HOME`, `STELLAR_AGENT_PROFILE`, `STELLAR_AGENT_KEYRING_BACKEND`,
@@ -193,9 +196,9 @@ The permitted fields merge in increasing priority:
 2. The environment overlay: variables prefixed `STELLAR_AGENT_`.
 3. The programmatic overlay: key/value pairs supplied by a command.
 
-A mainnet profile loads only through `--profile <name>`. `STELLAR_AGENT_PROFILE` never selects one, and a mainnet `default.toml` needs `--profile default`. Keep the filename: its identity is bound to its keyring entries.
+A mainnet profile or a protected testnet profile loads only through `--profile <name>`. `STELLAR_AGENT_PROFILE` never selects one, and a protected `default.toml` needs `--profile default`. Keep the filename: its identity is bound to its keyring entries.
 
-To recover from the refusal, unset the `STELLAR_AGENT_*` variable for the key the message names, set the value in the profile file if it is needed, and remove the key from programmatic overlays too. On mainnet that includes `STELLAR_AGENT_RPC_URL`, `STELLAR_AGENT_SECONDARY_RPC_URL`, `STELLAR_AGENT_ORACLE_PROVIDER_URL`, and `STELLAR_AGENT_MCP_SIGNER_DEFAULT`; on every chain it includes `STELLAR_AGENT_CHAIN_ID` and `STELLAR_AGENT_AUDIT_LOG_PATH`. Then run `stellar-agent profile show --profile <name>` to confirm the file's chain and endpoint. Correct the profile file if either value differs from the intended configuration.
+To recover from the refusal, unset the `STELLAR_AGENT_*` variable for the key the message names, set the value in the profile file if it is needed, and remove the key from programmatic overlays too. On mainnet and protected testnet profiles that includes `STELLAR_AGENT_RPC_URL`, `STELLAR_AGENT_SECONDARY_RPC_URL`, `STELLAR_AGENT_ORACLE_PROVIDER_URL`, and `STELLAR_AGENT_MCP_SIGNER_DEFAULT`; on every chain it includes `STELLAR_AGENT_CHAIN_ID`, `STELLAR_AGENT_PROTECTIONS`, and `STELLAR_AGENT_AUDIT_LOG_PATH`. Then run `stellar-agent profile show --profile <name>` to confirm the file's chain, protections, and endpoint. Correct the profile file if any value differs from the intended configuration.
 
 After merging, the loader resolves derived fields and validates:
 
@@ -235,9 +238,9 @@ After merging, the loader resolves derived fields and validates:
   profile files of one name in two data roots that share one keyring therefore
   bind different digests and refuse each other. Set an explicit
   `audit_log_path` in such a deployment.
-- A `version` 2 profile must carry an explicit `[policy]` section; a v2 file
-  with no `[policy]` block is refused rather than silently inheriting a default
-  engine.
+- A `version` 2 or `version` 3 profile must carry an explicit `[policy]`
+  section; a file with no `[policy]` block is refused rather than silently
+  inheriting a default engine.
 
 Overlays are load-time-only. Commands that update an existing profile
 (`profile enroll-signer`, `pool init`) change only the keys they own in the
@@ -253,15 +256,25 @@ binding. A mainnet
 
 ## Schema version handling
 
-Every profile carries a top-level `version` field. The loader dispatches on it:
+Every profile carries a top-level `version` field. The loader dispatches on
+`version`, `chain_id`, and `protections` before reading any overlay:
 
-- `version = 2`: the current schema; loads directly.
+- `version = 2`: standard testnet profiles (`protections` omitted or
+  `"standard"`) and mainnet profiles (`protections` omitted or
+  `"mainnet-equivalent"`). A mainnet file with `protections = "standard"`
+  refuses to load.
+- `version = 3`: protected testnet profiles (`chain_id = "stellar:testnet"` with
+  `protections = "mainnet-equivalent"`). A wallet binary that knows only
+  version 2 refuses a version 3 file rather than reading it as a standard
+  profile.
 - `version = 1`: **not** loaded directly. The loader fails fast and the file
   must first be migrated with
   `stellar-agent profile migrate <name>` (see
   [Migration and key rotation](#migration-and-key-rotation)).
-- `version > 2`: refused. A profile written by a newer wallet is rejected so an
-  older wallet never silently applies stale defaults.
+- Any other `version` (for example `version > 3`), or a mismatch between
+  `version` and the stored protection level: refused. A protected testnet
+  profile requires `version = 3`; every other valid profile requires
+  `version = 2`.
 
 ## Field reference
 
@@ -274,9 +287,10 @@ secret.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `version` | integer | yes | none | Schema version. Must be `2`. |
+| `version` | integer | yes | none | Schema version. Must be `3` for a protected testnet profile (`protections = "mainnet-equivalent"`) and `2` for every other valid profile. |
 | `chain_id` | string (CAIP-2) | yes | none | `stellar:testnet` or `stellar:mainnet`. Drives passphrase resolution and the mainnet-write gate. |
-| `rpc_url` | string (URL) | on mainnet | testnet endpoint | Profile endpoint used by transaction commands. Omitted testnet values use `https://soroban-testnet.stellar.org`. Mainnet has no default endpoint, so a mainnet profile must set this field. Follows the endpoint rule in [Loader source order](#loader-source-order): `http` or `https`, and on mainnet `https` with no username or password. Mainnet endpoint flags and overlays are refused. `[providers.primary]` names its operator and host and can name a keyring credential for this endpoint. |
+| `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and refuses signing and submission actions with `profile.protected_writes_unavailable`. Not overlayable. |
+| `rpc_url` | string (URL) | on mainnet | testnet endpoint | Profile endpoint used by transaction commands. Omitted testnet values use `https://soroban-testnet.stellar.org`. Mainnet has no default endpoint, so a mainnet profile must set this field. Follows the endpoint rule in [Loader source order](#loader-source-order): `http` or `https`, and on mainnet `https` with no username or password. Mainnet endpoint flags are refused, and overlays are refused on mainnet and protected testnet profiles. `[providers.primary]` names its operator and host and can name a keyring credential for this endpoint. |
 | `network_passphrase` | string | resolved | from `chain_id` | The Stellar network passphrase. Resolved from `chain_id`; **not overridable** from the TOML or overlays. Surfaced for callers. |
 
 ### Signer and nonce references
@@ -298,7 +312,7 @@ The owner key must differ from the signer key.
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `cross_check_threshold_stroops` | integer | no | `0` | Native threshold; see below. |
-| `[cross_check_thresholds]` | table | no | empty | Asset thresholds; testnet-only overlay. |
+| `[cross_check_thresholds]` | table | no | empty | Asset thresholds; standard-testnet-only overlay. |
 | `classic_fee_per_op_stroops` | integer | no | unset (`100`) | Per-operation fee, in stroops, when no fee is passed. MCP `stellar_pay`, `stellar_create_account`, and `stellar_trustline` use it without a `fee` argument. MCP `stellar_claim` takes no `fee` argument and always uses it. CLI `trustline` uses it without `--fee`, and `pool init` uses it. CLI `pay`, `claim`, sponsored `accounts create`, and `accounts deploy-c` do not read it and use their command default of 100. When unset, the readers use 100. |
 | `classic_max_fee_per_op_stroops` | integer | mainnet, at action time | unset (no cap) | Per-operation fee cap, in stroops; see below. |
 | `submit_timeout_seconds` | integer | no | `60` | How long the wallet waits for the send and the confirmation poll. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--timeout-seconds`. Each CLI endpoint identity check and readiness check gets its own 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends that submission budget with `network.mainnet_authorization_refused`. |
@@ -431,7 +445,7 @@ actual keys (see [Migration and key rotation](#migration-and-key-rotation)).
 | `oracle_provider_url` | URL | for mainnet enablement and mainnet writes | unset | Oracle witness endpoint, with its `providers.oracle` record. Mainnet reads run without it; see below. |
 | `mcp_disabled` | bool | no | `false` | When `true`, the `stellar-agent-mcp` server refuses to start with error `mcp.disabled_per_profile`. |
 | `audit_log_path` | string (path) | no | OS-conventional | Path to the per-profile audit log. |
-| `secondary_rpc_url` | string (URL) | no | unset | Secondary endpoint for cross-RPC checks. Every signing `smart-account` verb on testnet, `rules create`, `rules delete`, `rules set-name`, and `multicall` included, requires an effective secondary on a host other than the primary's. It comes from this field or `--secondary-rpc-url`; without one the verb refuses with `smart_account.ledger_witness_unavailable` before the signer loads. `profile init` writes none. Follows the endpoint rule in [Loader source order](#loader-source-order). Mainnet reads this field from the file only and requires `providers.secondary`, its independence assertion, a host distinct from the primary, and a `[providers.primary]` record. Debug output is redacted. `providers.secondary` can name a keyring credential; the smart-account and DeFi commands that read this endpoint send none. |
+| `secondary_rpc_url` | string (URL) | no | unset | Secondary endpoint for cross-RPC checks. Every signing `smart-account` verb on testnet, `rules create`, `rules delete`, `rules set-name`, and `multicall` included, requires an effective secondary on a host other than the primary's. It comes from this field or `--secondary-rpc-url`; without one the verb refuses with `smart_account.ledger_witness_unavailable` before the signer loads. `profile init` writes none. Follows the endpoint rule in [Loader source order](#loader-source-order). Mainnet and protected testnet profiles refuse overlays of this field; mainnet reads it from the file only and requires `providers.secondary`, its independence assertion, a host distinct from the primary, and a `[providers.primary]` record. Debug output is redacted. `providers.secondary` can name a keyring credential; the smart-account and DeFi commands that read this endpoint send none. |
 | `smart_account_max_context_rule_scan_id` | integer | no | engine default | Override for the maximum rule-id scan bound. Rejected at load when above `10000`. |
 | `session_rule_max_horizon_ledgers` | integer | no | engine default | Override for the maximum session-rule lookahead window, in ledgers. Rejected at load when above `10000`. |
 
@@ -585,7 +599,7 @@ The stored value is at most 1024 bytes and holds no control character.
 
 A client reads the key from the keyring when it is built for the role's URL from the profile.
 A URL that differs by any byte, such as a CLI flag or the `stellar_fee_stats` `rpc_url` input, gets no credential, and no keyring entry is opened.
-A testnet environment overlay of the role's URL keeps the credential, because the loader checked the record against the merged URL.
+A standard testnet environment overlay of the role's URL keeps the credential, because the loader checked the record against the merged URL.
 
 These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `tx status`, `tx receipt clear`, and `fees stats --profile`.
 The MCP classic tools send it too: `stellar_pay`, `stellar_create_account`, `stellar_trustline`, `stellar_claim` and their commits, `stellar_balances`, `stellar_transaction_status`, `stellar_fee_stats`, and the x402 tools.
@@ -664,7 +678,7 @@ Ownerless profiles keep their engine behavior; unreadable owner state refuses.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `engine` | string | yes (in v2) | none | `"noop"` or `"v1"`. `noop`: testnet allow-all; mainnet non-destructive tools allowed; mainnet destructive operations refused with `policy.engine_required`; `smart-account multicall` refused on testnet with `policy.engine_required`, since mainnet refuses it earlier with `network.mainnet_write_forbidden`. `v1`: signature-verified typed-criteria engine, first-match default-deny. Newly minted profiles default to `v1`; a profile migrated from v1 is set to `noop` explicitly. |
+| `engine` | string | yes (in v2 and v3) | none | `"noop"` or `"v1"`. `noop`: testnet allow-all; mainnet non-destructive tools allowed; mainnet destructive operations refused with `policy.engine_required`; `smart-account multicall` refused on testnet with `policy.engine_required`, since mainnet refuses it earlier with `network.mainnet_write_forbidden`. `v1`: signature-verified typed-criteria engine, first-match default-deny. Newly minted profiles default to `v1`; a profile migrated from v1 is set to `noop` explicitly. |
 
 ### `[remote_approval]` block
 
@@ -761,7 +775,10 @@ accepted, and the file is at most 4096 bytes.
 While the file exists, every action that signs or submits refuses with
 `profile.halted`, and so does every MCP tool that is not read-only. A marker
 that cannot be read refuses the same actions with `profile.halt_unreadable`.
-`profile show` reports `halted`, `halted_at`, and `halt_reason`. See
+On a protected testnet profile (`protections = "mainnet-equivalent"`), the same
+actions refuse after the halt check with `profile.protected_writes_unavailable`.
+`profile show` reports `halted`, `halted_at`, `halt_reason`, and the effective
+`protections` level. See
 [`profile resume`](cli-reference/profile-and-governance.md#profile-resume-name)
 for the resume steps and its audit row.
 
@@ -883,8 +900,8 @@ stellar-agent profile migrate my-profile
 ```
 
 This rewrites the file in place (atomically), sets the five `*_key_id` reference
-names, and sets `[policy] engine = "noop"`. Running it again on an
-already-current profile is a no-op.
+names, and sets `[policy] engine = "noop"`. Running it again on a version 2 or
+version 3 profile is a no-op.
 The atomic rewrite relies on a rename, which is atomic on single-host POSIX
 filesystems; NFS, SMB, and FUSE mounts may rename with weaker guarantees.
 
@@ -1070,11 +1087,19 @@ A new owner at a higher sequence requires a valid previous-owner statement.
 An absent statement refuses with `policy.owner_rotation_required`; an invalid
 one refuses with `policy.owner_rotation_invalid`.
 
-Engine `v1`, policy-body version 2, and profile-schema version 2 are separate.
+Engine `v1`, policy-body version 2, and profile-schema versions 2 and 3 are separate.
 The enabled-policy minimum applies to feature-on mainnet profiles with a
-signed v2 body containing `[mainnet]`. `profile enable-mainnet --check`
+signed v2 body containing `[protections]` or `[mainnet]`. `profile enable-mainnet --check`
 evaluates the restrictions in either build. The `approval_credentials`
-requirement holds in either build for every policy with a `[mainnet]` table.
+requirement holds in either build for every policy with a `[protections]` or
+`[mainnet]` table.
+
+Version 2 policies accept this signed table under the name `[protections]` or
+under the name `[mainnet]`. Both names select the same signed table and produce
+identical canonical bytes, so one owner signature verifies either spelling of
+the same content. A file containing both tables refuses. Diagnostics and tools
+name the table `[mainnet]`. The policy file's `[protections]` table is distinct
+from the profile file's top-level `protections` key.
 
 The profile file and policy file are separate documents. This policy example
 contains complete payment rules for CLI and MCP. Replace the destination with
@@ -1137,6 +1162,7 @@ reason = "review"
 | Root `contract_transfer_max_fee_stroops` | Optional signed total transaction fee cap in policy versions 1 and 2, from 0 through 4294967295. Zero permits no positive fee. It is not required for G/M payments. The SEP-43 transaction tools apply it to the full fee of a transaction with a resource fee. Testnet uses 1,000,000 stroops when it is absent. |
 | Sequence allocation | Signing assigns `max(pin, body) + 1`. Signing does not advance the pin. The first CLI value verb or MCP server start on the new body advances it; `profile enable-mainnet --check` does not. |
 | Pin comparison | A pin refuses v1 or a lower sequence. Equal sequence with another digest or owner is a fork. |
+| `[mainnet].chain` | Optional on mainnet, where an absent key or `"stellar:mainnet"` passes and any other value refuses with `policy.protections_chain_mismatch`. Required as `"stellar:testnet"` for a protected testnet profile, which refuses a policy without the table. Part of the signed canonical bytes when present. |
 | `[mainnet].profile` | Dedicated profile name. |
 | `[mainnet].endpoint_host` | Ceremony-normalized endpoint host. This policy field remains named `endpoint_host`. |
 | `[mainnet].oracle_host` | Required. Ceremony-normalized host of `oracle_provider_url`: lowercase, with a nondefault port. The only host whose cross-check witness a mainnet signature accepts. |
@@ -1147,7 +1173,7 @@ reason = "review"
 | `[mainnet].approval_origin` | Optional canonical `https://<host>[:<port>]` origin. The RP ID is the entire host, excluding the port. |
 | `[mainnet].approval_cert_spki_sha256` | Optional SHA-256 of the served leaf certificate SPKI DER, encoded as 64 lowercase hexadecimal characters. |
 | `[mainnet.cross_check_thresholds]` | Optional signed thresholds, each a positive TOML integer or a positive decimal string within the i128 range, such as `native = "10000000000"`. On mainnet an asset other than XLM and its SAC without an entry here has no threshold and refuses, and XLM without one uses at most 1000 XLM; profile thresholds only lower these values. |
-| Signature coverage | V2 signs sequence and mainnet fields. Match and criterion keys are sorted canonically. The approval credentials are signed sorted by raw credential ID, so reordering entries or their keys keeps the signed bytes. |
+| Signature coverage | V2 signs sequence and the `[protections]` or `[mainnet]` table, canonicalized under `[mainnet]` with `chain` first when present. Match and criterion keys are sorted canonically. Approval credentials are signed sorted by raw credential ID, so reordering entries or their keys keeps the signed bytes. |
 
 #### Generated policy body
 
@@ -1302,11 +1328,11 @@ A missing or empty list refuses with `policy.mainnet_minimum_unmet` and
 duplicate ID, or an invalid ID or key refuses with
 `policy.policy_file_parse_failed` and a fixed detail that names the problem.
 `sign-policy` refuses both and writes nothing. An existing mainnet policy
-whose `[mainnet]` table lacks the list needs it and a new signature before the
-MCP server or `approve serve` starts on that profile, read-only use included.
-A policy without a `[mainnet]` table, such as one for a profile that was never
-enabled, carries no such requirement, and the MCP server starts on it without
-the list. Mainnet writes and `approve serve` still need
+whose `[protections]` or `[mainnet]` table lacks the list needs it and a new
+signature before the MCP server or `approve serve` starts on that profile,
+read-only use included. A policy without that table, such as one for a profile
+that was never enabled, carries no such requirement, and the MCP server starts
+on it without the list. Mainnet writes and `approve serve` still need
 `profile enable-mainnet`.
 
 To revoke a credential, remove its entry and sign the policy at a higher
@@ -1325,7 +1351,7 @@ for the refusals, Ledger signing, and the loopback binding rule.
 | Requirement | Restriction |
 |---|---|
 | `body_version` | Body v2 with sequence from 1 through `i64::MAX`. |
-| `mainnet_table` | A `[mainnet]` table exists. |
+| `mainnet_table` | A `[protections]` or `[mainnet]` table exists. |
 | `rules_empty` | At least one rule exists. |
 | `scope` | Scope names this profile, optionally followed by project scope. Wildcard profile scope refuses. |
 | `chain` | Every rule names exactly `stellar:mainnet`. |
@@ -1341,7 +1367,7 @@ for the refusals, Ledger signing, and the loopback binding rule.
 | `fee_cap` | The signed mainnet table contains the classic per-operation cap. |
 | `thresholds` | Signed thresholds use pinned identities and positive i128 values. The native threshold meets the floor. |
 | `ttl` | Authorization TTL is absent or from 1 through 120 seconds. |
-| `approval_credentials` | The `[mainnet]` table lists 1 to 16 approval credentials. Required in either build. |
+| `approval_credentials` | The `[protections]` or `[mainnet]` table lists 1 to 16 approval credentials. Required in either build. |
 | `approval.cert_pin_without_origin` | A certificate pin requires an approval origin. |
 | `approval.origin_without_cert_pin` | An approval origin requires a certificate pin. |
 
@@ -1369,7 +1395,7 @@ or approval threshold to bind.
 The two pairing requirements follow the existing table requirements.
 A singleton refuses with `policy.mainnet_minimum_unmet`, its requirement
 name, and no rule index. Both rows pass when neither field is present.
-Both rows fail with the missing-table detail when `[mainnet]` is absent.
+Both rows fail with the missing-table detail when neither `[protections]` nor `[mainnet]` is present.
 Pairing applies when the enabled-policy minimum is required.
 
 The minimum has no memo criterion. SEP-29 still refuses a missing memo when
@@ -1409,7 +1435,8 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 |---|---|
 | `policy.engine_required` | Noop refuses destructive mainnet policy decisions. Surface entry checks can refuse earlier. |
 | `policy.engine_unavailable` | The policy engine cannot be built. Enabled mainnet refuses `test_owner_key` before pin advancement. |
-| `policy.mainnet_table_on_testnet` | The policy contains `[mainnet]` on a testnet profile. |
+| `policy.mainnet_table_on_testnet` | The policy contains `[protections]` or `[mainnet]` on a standard testnet profile. |
+| `policy.protections_chain_mismatch` | The signed protections table is absent on a protected testnet profile, or its `chain` value disagrees with the profile's chain. |
 | `policy.sequence_rollback` | The policy is older than the installation pin, or uses v1 after a pin exists. |
 | `policy.sequence_fork` | The pinned sequence has a different digest or owner. |
 | `policy.state_lock_busy` | The state lock remains held through the bounded acquisition attempts. |

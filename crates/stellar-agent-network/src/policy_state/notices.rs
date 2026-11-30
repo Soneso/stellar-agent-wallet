@@ -19,7 +19,7 @@ const ATTENTION_DISAGREEMENTS: u8 = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedTransition {
     operation_id: OperationId,
-    business_id: BusinessId,
+    business_id: Option<BusinessId>,
     state: OperationState,
     attempt_index: Option<u32>,
     at_ms: u64,
@@ -52,7 +52,7 @@ impl CommittedTransition {
     #[must_use]
     pub fn for_test(
         operation_id: OperationId,
-        business_id: BusinessId,
+        business_id: Option<BusinessId>,
         state: OperationState,
         attempt_index: Option<u32>,
         at_ms: u64,
@@ -74,10 +74,11 @@ impl CommittedTransition {
         self.operation_id
     }
 
-    /// The caller's business id, verbatim.
+    /// The caller's business id, verbatim, or `None` for an ephemeral
+    /// operation.
     #[must_use]
-    pub fn business_id(&self) -> &BusinessId {
-        &self.business_id
+    pub fn business_id(&self) -> Option<&BusinessId> {
+        self.business_id.as_ref()
     }
 
     /// The state the edge reaches.
@@ -267,7 +268,8 @@ mod tests {
                 .tombstones
                 .push(WireTombstone {
                     id,
-                    business_id: BusinessId::parse(&format!("gone-{n}")).unwrap(),
+                    business_id: Some(BusinessId::parse(&format!("gone-{n}")).unwrap()),
+                    provenance: None,
                     state,
                     result: None,
                     intent_digest: [n; 32],

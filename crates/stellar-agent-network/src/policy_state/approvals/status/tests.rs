@@ -208,3 +208,42 @@ fn approval_status_duplicate_durable_identity_refuses() {
         "submission.record_unavailable"
     );
 }
+
+/// Approval status renders the retained business id of the linked operation
+/// record, and of its tombstone after compaction, verbatim.
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn approval_status_renders_retained_business_ids() {
+    let mut fx = Fx::new(300_000);
+    let opened = fx.open().record;
+    let retained = inspect(&fx, opened.created_at_ms).unwrap();
+    assert_eq!(retained["business_id"], "order-1");
+
+    let mut wire_tomb = fx.wire();
+    let section = wire_tomb.operations.as_mut().unwrap();
+    let rec = section.records.remove(0);
+    section.tombstones.push(operations::WireTombstone {
+        id: rec.id,
+        business_id: rec.business_id,
+        provenance: rec.provenance,
+        state: operations::OperationState::Expired,
+        result: rec.result,
+        intent_digest: rec.intent.intent_digest(),
+        slot_kind: rec.intent.kind(),
+        closed_at_ms: opened.created_at_ms,
+    });
+    let snapshot = ApprovalStatusSnapshot {
+        wire: Some(wire_tomb),
+        store: &fx.store,
+        name: fx.fixture.name(),
+        profile: fx.fixture.profile(),
+        now_ms: opened.created_at_ms,
+    };
+    assert_eq!(
+        snapshot
+            .inspect(&fx.facts.nonce, &fx.fixture.home().join("absent.toml"))
+            .unwrap()["business_id"],
+        "order-1"
+    );
+}

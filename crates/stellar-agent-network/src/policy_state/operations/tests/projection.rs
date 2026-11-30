@@ -142,6 +142,7 @@ fn operation_projection_state_matrix() {
         compacted,
         OperationProjection {
             business_id: decided.business_id.clone(),
+            provenance: decided.provenance,
             state: OperationState::Succeeded,
             compacted: true,
             attempts: Vec::new(),
@@ -210,9 +211,16 @@ fn status_selection_matrix() {
     let other = unknown_named(&mut fx, 3);
     let prepared = fx.open_new(&request("prepared", canonical(4)));
     let (done, _) = commit_checked(&mut fx, 5, Checked::Succeeded);
-    let business =
-        |handle: &OperationHandle| fx.record(handle.id()).business_id.as_str().to_owned();
+    let business = |handle: &OperationHandle| {
+        fx.record(handle.id())
+            .business_id
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .to_owned()
+    };
     let (retried_id, other_id, done_id) = (business(&retried), business(&other), business(&done));
+    let mainnet_prov = OperationProvenance::for_requirements(fx.profile.protection_requirements());
     fx.rewrite(|wire| {
         let section = wire.operations.as_mut().unwrap();
         let at = section
@@ -232,6 +240,7 @@ fn status_selection_matrix() {
         StatusTarget {
             operation_id: Some(retried.id()),
             tx_hash: hex(2),
+            provenance: Some(mainnet_prov),
         },
         "the latest exposed attempt"
     );
@@ -240,6 +249,7 @@ fn status_selection_matrix() {
         StatusTarget {
             operation_id: Some(retried.id()),
             tx_hash: hex(1),
+            provenance: Some(mainnet_prov),
         },
         "an earlier retained attempt agrees"
     );
@@ -268,6 +278,7 @@ fn status_selection_matrix() {
         StatusTarget {
             operation_id: None,
             tx_hash: Some(stellar_agent_core::hex::encode(&[0x42; 32])),
+            provenance: None,
         },
         "an unrecorded hash keeps its lookup"
     );
@@ -276,6 +287,7 @@ fn status_selection_matrix() {
         StatusTarget {
             operation_id: Some(prepared.id()),
             tx_hash: None,
+            provenance: Some(mainnet_prov),
         },
         "no exposed hash, no network target"
     );
@@ -284,6 +296,7 @@ fn status_selection_matrix() {
         StatusTarget {
             operation_id: Some(done.id()),
             tx_hash: None,
+            provenance: Some(mainnet_prov),
         },
         "a tombstone keeps no attempt to recover"
     );
@@ -307,4 +320,240 @@ fn status_selection_matrix() {
             "{id:?}"
         );
     }
+}
+
+/// Status selection and projection expose the stored provenance of
+/// protected testnet records and tombstones even after disabling protection,
+/// return `None` provenance for unowned hashes, leave files unchanged, and
+/// support ephemeral status reads.
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn status_selects_retained_provenance() {
+    use stellar_agent_core::profile::ProtectionSetting;
+
+    let (_guard, _home) = homed();
+    keyring_mock::install().unwrap();
+    let dir = TempDir::new().unwrap();
+    let mut protected = Profile::builder_testnet_named(
+        "proj-prot",
+        "stellar-agent-signer-proj-prot",
+        "acct",
+        "n-svc",
+        "n-acct",
+    )
+    .protections(ProtectionSetting::MainnetEquivalent)
+    .build();
+    protected.audit_log_path = dir.path().join("audit.jsonl");
+    let mut fx = Fx::with_profile(dir, protected.clone(), None);
+    let protected_prov = OperationProvenance::for_requirements(protected.protection_requirements());
+
+    let exposed = fx.open_new(&request("prot-exposed", canonical(1)));
+    let other = fx.open_new(&request("prot-other", canonical(2)));
+    let compacted = fx.open_new(&request("prot-tomb", canonical(3)));
+
+    let exposed_hash = [0x11; 32];
+    let other_hash = [0x22; 32];
+    let tomb_hash = [0x33; 32];
+    let unowned_hash = [0x44; 32];
+
+    fx.rewrite(|wire| {
+        let section = wire.operations.as_mut().unwrap();
+        let make_attempt = |hash: [u8; 32]| WireAttempt {
+            index: 1,
+            authorization_id: AuthorizationId::random(),
+            authority: OperationAuthority::Policy {
+                policy_digest: [7; 32],
+                rule_index: 1,
+            },
+            send_by_ms: T0 + TTL_MS,
+            request_id: REQUEST_ID.to_owned(),
+            started_at_ms: T0,
+            outcome: None,
+            pre_exposure_ledger: Some(10),
+            exposure: Some(WireExposure {
+                identity: ExposureIdentity::Classic {
+                    envelope_sha256: [0x5a; 32],
+                    tx_hash: hash,
+                    sequence: 101,
+                    max_time: 0,
+                    receipt: "receipt".to_owned(),
+                },
+                commit_id: CommitId::random(),
+                exposed_at_ms: T0,
+                source: Some(SOURCE.to_owned()),
+                submission_ledger: None,
+            }),
+            sequence_released: None,
+            not_included: None,
+            agreed_outcome: None,
+            evidence: Vec::new(),
+            recovery: None,
+            recovery_run: None,
+            decision: None,
+        };
+        section.records[0].state = OperationState::SentOutcomeUnknown;
+        section.records[0].history.push(HistoryEntry {
+            from: Some(OperationState::Prepared),
+            to: OperationState::SentOutcomeUnknown,
+            at_ms: T0,
+            evidence: None,
+        });
+        section.records[0].attempts.push(make_attempt(exposed_hash));
+        section.records[1].state = OperationState::SentOutcomeUnknown;
+        section.records[1].history.push(HistoryEntry {
+            from: Some(OperationState::Prepared),
+            to: OperationState::SentOutcomeUnknown,
+            at_ms: T0,
+            evidence: None,
+        });
+        section.records[1].attempts.push(make_attempt(other_hash));
+        let mut tomb_rec = section.records.remove(2);
+        tomb_rec.state = OperationState::Succeeded;
+        tomb_rec.closed_at_ms = Some(T0);
+        tomb_rec.result = Some(OperationResult {
+            tx_hash: Some(tomb_hash),
+            ledger: Some(200),
+            error_code: None,
+            payload_released: false,
+        });
+        section.tombstones.push(tomb_rec.tombstone());
+    });
+
+    // Switch profile to standard testnet while keeping store path and key ids.
+    let mut standard = Profile::builder_testnet_named(
+        "proj-prot",
+        "stellar-agent-signer-proj-prot",
+        "acct",
+        "n-svc",
+        "n-acct",
+    )
+    .protections(ProtectionSetting::Standard)
+    .build();
+    standard.audit_log_path = fx.profile.audit_log_path.clone();
+    standard.policy_window_state_key_id = fx.profile.policy_window_state_key_id.clone();
+
+    let bytes_before = fs::read(fx.store.path()).unwrap();
+    let gen_before = fx.generation();
+    let audit_before = fx.sink.entries.len();
+
+    let status = OperationStatus::new(&fx.store, &standard);
+    let sel = |hash: Option<[u8; 32]>, id: Option<&str>| {
+        let hex_hash = hash.map(|h| stellar_agent_core::hex::encode(&h));
+        let selectors = StatusSelectors::parse(hex_hash.as_deref(), id).unwrap();
+        status
+            .select(&selectors)
+            .unwrap()
+            .map_err(|error| error.code())
+    };
+
+    // By business ID.
+    assert_eq!(
+        sel(None, Some("prot-exposed")).unwrap(),
+        StatusTarget {
+            operation_id: Some(exposed.id()),
+            tx_hash: Some(stellar_agent_core::hex::encode(&exposed_hash)),
+            provenance: Some(protected_prov),
+        }
+    );
+    // By hash alone.
+    assert_eq!(
+        sel(Some(exposed_hash), None).unwrap(),
+        StatusTarget {
+            operation_id: Some(exposed.id()),
+            tx_hash: Some(stellar_agent_core::hex::encode(&exposed_hash)),
+            provenance: Some(protected_prov),
+        }
+    );
+    // Matching both hash and business ID.
+    assert_eq!(
+        sel(Some(exposed_hash), Some("prot-exposed")).unwrap(),
+        StatusTarget {
+            operation_id: Some(exposed.id()),
+            tx_hash: Some(stellar_agent_core::hex::encode(&exposed_hash)),
+            provenance: Some(protected_prov),
+        }
+    );
+    // Mismatching hash and business ID.
+    assert_eq!(
+        sel(Some(other_hash), Some("prot-exposed")),
+        Err("validation.usage_error")
+    );
+    // Tombstone by ID and by matching both.
+    assert_eq!(
+        sel(None, Some("prot-tomb")).unwrap(),
+        StatusTarget {
+            operation_id: Some(compacted.id()),
+            tx_hash: None,
+            provenance: Some(protected_prov),
+        }
+    );
+    assert_eq!(
+        sel(Some(tomb_hash), Some("prot-tomb")).unwrap(),
+        StatusTarget {
+            operation_id: Some(compacted.id()),
+            tx_hash: Some(stellar_agent_core::hex::encode(&tomb_hash)),
+            provenance: Some(protected_prov),
+        }
+    );
+    // Unowned hash carries None provenance.
+    assert_eq!(
+        sel(Some(unowned_hash), None).unwrap(),
+        StatusTarget {
+            operation_id: None,
+            tx_hash: Some(stellar_agent_core::hex::encode(&unowned_hash)),
+            provenance: None,
+        }
+    );
+
+    // Projections report stored MainnetEquivalent provenance despite standard profile.
+    let exp_proj = status.projection(&exposed.id()).unwrap().unwrap();
+    assert_eq!(exp_proj.provenance, protected_prov);
+    assert_eq!(
+        exp_proj.provenance.setting(),
+        ProtectionSetting::MainnetEquivalent
+    );
+    let tomb_proj = status.projection(&compacted.id()).unwrap().unwrap();
+    assert!(tomb_proj.compacted);
+    assert_eq!(tomb_proj.provenance, protected_prov);
+    let _ = other;
+
+    assert_eq!(fs::read(fx.store.path()).unwrap(), bytes_before);
+    assert_eq!(fx.generation(), gen_before);
+    assert_eq!(fx.sink.entries.len(), audit_before);
+
+    // Ephemeral status projection exposes standard testnet provenance and None business_id.
+    let mut ephemeral = EphemeralOperations::new(&standard).unwrap();
+    let mut ephem_sink = Sink::default();
+    let ephem_id = {
+        let mut recorder =
+            OperationRecorder::ephemeral(&mut ephemeral, &standard, &mut ephem_sink, REQUEST_ID)
+                .unwrap();
+        let OpenOutcome::New(h) = recorder
+            .open(&OpenRequest {
+                business_id: None,
+                tool: OperationTool::CliPay,
+                kind: OperationKind::Pay,
+                envelope_xdr: Some("AAAASTORED".to_owned()),
+                intent: canonical(7),
+                prepared_decision: None,
+                rule_ttl_ms: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected New");
+        };
+        h.id()
+    };
+    let ephem_status = OperationStatus::ephemeral(&ephemeral, &standard).unwrap();
+    let ephem_proj = ephem_status.projection(&ephem_id).unwrap().unwrap();
+    assert!(ephem_proj.business_id.is_none());
+    assert_eq!(
+        ephem_proj.provenance,
+        OperationProvenance::for_requirements(standard.protection_requirements())
+    );
+    let listed = ephem_status.list_since(0).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].business_id.is_none());
+    assert_eq!(listed[0].provenance, ephem_proj.provenance);
 }

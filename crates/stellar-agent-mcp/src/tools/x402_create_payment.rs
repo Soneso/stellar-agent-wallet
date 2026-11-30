@@ -750,7 +750,9 @@ impl WalletServer {
             Ok(entry) => entry,
             Err(result) => return Ok(result),
         };
-        let business_id = entry.as_ref().map(|handle| handle.business_id().clone());
+        let business_id = entry
+            .as_ref()
+            .and_then(|handle| handle.business_id().cloned());
         let value = ValueClass::single(x402_value_leg(&requirements, amount));
         let audit_leg = ValueLegRecord::from(&x402_value_leg(&requirements, amount));
         let payer_view = match self

@@ -3,8 +3,10 @@
 //! Docs and the MCP server's first-run guidance reference this command as the
 //! way to move past the in-memory testnet fallback (see
 //! [`stellar_agent_core::profile::loader::load_default_or_testnet_fallback`]).
-//! It mints a version-2 profile with the per-profile-derived keyring entry
-//! references [`Profile::builder_testnet_named`] / [`Profile::builder_mainnet_named`]
+//! It mints a version-2 profile (or version-3 for a protected testnet profile
+//! created with `--protections mainnet-equivalent`) with the
+//! per-profile-derived keyring entry references
+//! [`Profile::builder_testnet_named`] / [`Profile::builder_mainnet_named`]
 //! produce, then writes it to `<profile_dir>/<name>.toml`.
 //!
 //! # Keyring references
@@ -34,6 +36,12 @@
 //! does to `v1`, since the audit pre-flight is independent of the policy
 //! engine. On both engines, `next_steps` lists `rotate-audit-key` first,
 //! then `enroll-signer`, then `rotate-nonce-key` for MCP payment simulation.
+//! A protected testnet profile prepends a notice that signing and submission
+//! actions refuse with `profile.protected_writes_unavailable`, and for the V1
+//! engine points the operator at creating a version 2 policy file with a
+//! `[protections]` table carrying `chain = "stellar:testnet"` (whereas standard
+//! testnet points at a version 1 policy file and mainnet points at reviewing
+//! the generated version 2 policy file).
 //! The audit key must exist before the first key-writing command so its
 //! `keyring_key_written` audit row is written.
 //!
@@ -100,11 +108,11 @@
 //! userinfo, before the command runs: exit code `1` with one
 //! `validation.usage_error` envelope on stdout, whose message never repeats
 //! the rejected value. After the arguments parse, `init` refuses in this
-//! order: an unsafe profile name, mainnet without `--rpc-url`, an existing
-//! destination file, and an endpoint that breaks the endpoint rule. Then
-//! come a spending flag outside mainnet V1, a refused preset input, a
-//! generated body that does not load, an unwritable preview, the policy
-//! file, and the profile write.
+//! order: an unsafe profile name, `--network mainnet --protections standard`,
+//! mainnet without `--rpc-url`, an existing destination file, and an endpoint
+//! that breaks the endpoint rule. Then come a spending flag outside mainnet
+//! V1, a refused preset input, a generated body that does not load, an
+//! unwritable preview, the policy file, and the profile write.
 //!
 //! # Overwrite refusal
 //!
@@ -126,6 +134,7 @@
 //!     "profile": "default",
 //!     "path": "/home/user/.local/share/stellar-agent/profiles/default.toml",
 //!     "chain_id": "stellar:testnet",
+//!     "protections": "standard",
 //!     "rpc_url": "https://soroban-testnet.stellar.org",
 //!     "engine": "v1",
 //!     "next_steps": [
@@ -148,6 +157,8 @@
 //!
 //! - `validation.config_invalid` when the profile name is not a safe path
 //!   component.
+//! - `validation.config_invalid` when `--network mainnet` is combined with
+//!   `--protections standard`.
 //! - `validation.mainnet_rpc_url_required` when `--network mainnet` is
 //!   selected without `--rpc-url`.
 //! - `validation.profile_already_exists` when a profile named
@@ -188,8 +199,9 @@ use stellar_agent_core::policy::v1::presets::{
     PresetInput, PresetPlan, SpendingSummary,
 };
 use stellar_agent_core::policy::v1::validate_unsigned_policy;
-use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_core::profile::loader;
+use stellar_agent_core::profile::protections::{ProtectionRequirements, ProtectionSetting};
 use stellar_agent_core::profile::schema::{
     KeyringEntryRef, PolicyEngineKind, Profile, default_policy_dir,
 };
@@ -244,6 +256,12 @@ pub(crate) struct InitArgs {
     /// Target network for the new profile.
     #[arg(long, default_value_t = TargetNetwork::Testnet, value_name = "NETWORK")]
     pub(crate) network: TargetNetwork,
+
+    /// Protection level of the new profile: `standard` or `mainnet-equivalent`.
+    ///
+    /// A mainnet profile is always `mainnet-equivalent`. Testnet defaults to `standard`.
+    #[arg(long, value_name = "LEVEL")]
+    pub(crate) protections: Option<ProtectionSetting>,
 
     /// Soroban RPC endpoint for the new profile.
     ///
@@ -317,12 +335,15 @@ struct InitData {
     path: String,
     /// CAIP-2 chain id (`"stellar:testnet"` or `"stellar:mainnet"`).
     chain_id: String,
+    /// Effective protection level (`"standard"` or `"mainnet-equivalent"`).
+    protections: String,
     /// Resolved Soroban RPC endpoint as scheme, host, and port only.
     rpc_url: String,
     /// Selected policy engine (`"v1"` or `"noop"`).
     engine: String,
     /// Operator-facing enrollment guidance: the follow-up steps needed
-    /// before the profile can sign, in order. See [`next_steps`].
+    /// before the profile can sign, in order. See
+    /// [`next_steps_for_requirements`].
     next_steps: Vec<String>,
     /// The bounds of the generated policy body, on mainnet V1 only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -378,6 +399,7 @@ pub async fn run(args: &InitArgs) -> i32 {
 ///
 /// Pinned by unit tests via the wire codes, in this order:
 /// `validation.config_invalid` (unsafe profile name),
+/// `validation.config_invalid` (`--network mainnet --protections standard`),
 /// `validation.mainnet_rpc_url_required` (mainnet without `--rpc-url`), and
 /// `validation.profile_already_exists` (destination file present; the
 /// no-clobber persist repeats this refusal atomically at write time). The
@@ -394,6 +416,13 @@ fn init_refusal(args: &InitArgs, profile_name: &str, profile_dir: &Path) -> Opti
         return Some(WalletError::Validation(ValidationError::ConfigInvalid {
             component: "profile",
             reason: format!("the profile name is not a valid profile name: {reason}"),
+        }));
+    }
+
+    if let Err(err) = ProtectionRequirements::derive(args.network.caip2(), args.protections) {
+        return Some(WalletError::Validation(ValidationError::ConfigInvalid {
+            component: "protections",
+            reason: err.to_string(),
         }));
     }
 
@@ -447,7 +476,8 @@ fn build_profile(args: &InitArgs, profile_name: &str) -> Result<Profile, WalletE
                 &signer.account,
                 &nonce.service,
                 &nonce.account,
-            );
+            )
+            .protections(args.protections);
             match &args.rpc_url {
                 Some(url) => builder.rpc_url(url.clone()),
                 None => builder,
@@ -465,6 +495,7 @@ fn build_profile(args: &InitArgs, profile_name: &str) -> Result<Profile, WalletE
                 &nonce.service,
                 &nonce.account,
             )
+            .protections(None)
             .classic_max_fee_per_op_stroops(Some(MAINNET_CLASSIC_MAX_FEE_PER_OP_STROOPS))
         }
     };
@@ -708,7 +739,7 @@ where
     let derived = preset_spending(args, stderr, read_line)
         .await
         .map_err(|error| preset_refusal(&error))?;
-    let body = presets::policy_body(profile_name, &derived);
+    let body = presets::policy_body(profile_name, Caip2::Mainnet, &derived);
     let does_not_load = |detail: String| {
         internal_refusal(format!("the generated policy body does not load: {detail}"))
     };
@@ -873,17 +904,44 @@ where
     let (spending_summary, plan) = generated.map_or((None, None), |generated| {
         (Some(generated.summary), Some(generated.plan))
     });
+    let requirements = profile.protection_requirements();
     render::render_json(&Envelope::ok(InitData {
         profile: profile_name.clone(),
         path: written_path.display().to_string(),
         chain_id: profile.chain_id.caip2_str().to_owned(),
+        protections: requirements.setting().to_string(),
         rpc_url: redact_url_authority(&profile.rpc_url),
         engine: profile.policy.engine.to_string(),
-        next_steps: next_steps(&profile_name, args.engine, args.network),
+        next_steps: next_steps_for_requirements(&profile_name, args.engine, requirements),
         spending_summary,
         plan,
     }));
     0
+}
+
+/// Enrollment guidance for `requirements`, prepending the protected-testnet
+/// write-latch note when applicable.
+fn next_steps_for_requirements(
+    profile_name: &str,
+    engine: PolicyEngineKind,
+    requirements: ProtectionRequirements,
+) -> Vec<String> {
+    let network = if requirements.chain().is_mainnet() {
+        TargetNetwork::Mainnet
+    } else {
+        TargetNetwork::Testnet
+    };
+    let protected_testnet = requirements.is_protected() && !requirements.chain().is_mainnet();
+    let mut steps = Vec::new();
+    if protected_testnet {
+        steps.push(
+            "Actions that sign or submit on this profile refuse with \
+             `profile.protected_writes_unavailable`."
+                .to_owned(),
+        );
+    }
+    steps.extend(next_steps(profile_name, engine, network, protected_testnet));
+    steps
 }
 
 /// The enrollment guidance `init` prints for a new profile, in the order the
@@ -895,11 +953,18 @@ where
 /// `rotate-nonce-key` follows, because MCP
 /// payment simulation requires the commit-nonce key. The V1 list then names
 /// owner enrollment, attestation key rotation, the policy file `sign-policy`
-/// reads, and policy signing, in that order. On testnet the operator creates
-/// a version 1 policy file; on mainnet `init` has generated a version 2 body
-/// to review. A mainnet V1 profile adds the signer binding, the oracle
+/// reads, and policy signing, in that order. On standard testnet the operator
+/// creates a version 1 policy file; on protected testnet the operator creates
+/// a version 2 policy file with a `[protections]` table carrying
+/// `chain = "stellar:testnet"`; on mainnet `init` has generated a version 2
+/// body to review. A mainnet V1 profile adds the signer binding, the oracle
 /// setting, and what running without it costs.
-fn next_steps(profile_name: &str, engine: PolicyEngineKind, network: TargetNetwork) -> Vec<String> {
+fn next_steps(
+    profile_name: &str,
+    engine: PolicyEngineKind,
+    network: TargetNetwork,
+    protected_testnet: bool,
+) -> Vec<String> {
     let mut steps = vec![
         format!(
             "Run `stellar-agent profile rotate-audit-key {profile_name}` to mint the audit-log \
@@ -928,6 +993,13 @@ fn next_steps(profile_name: &str, engine: PolicyEngineKind, network: TargetNetwo
                 "Review the generated policy file `policies/{profile_name}.toml` in the wallet's \
                  state directory, with `version = 2` and `scope = \"profile:{profile_name}\"` \
                  (see \"Set up mainnet writes\" in the getting-started guide)."
+            )
+        } else if protected_testnet {
+            format!(
+                "Create the policy file `policies/{profile_name}.toml` in the wallet's state \
+                 directory, with `version = 2`, `scope = \"profile:{profile_name}\"` and a \
+                 `[protections]` table that carries `chain = \"stellar:testnet\"` (see \"Mainnet \
+                 policy body\" in the profile reference)."
             )
         } else {
             format!(
@@ -979,6 +1051,7 @@ mod tests {
         InitArgs {
             profile: Some(profile.to_owned()),
             network: TargetNetwork::Testnet,
+            protections: None,
             rpc_url: None,
             engine: PolicyEngineKind::V1,
             preset: None,
@@ -1573,7 +1646,12 @@ mod tests {
     /// key, in that order, and nothing of the V1 setup.
     #[test]
     fn next_steps_for_noop_list_audit_signer_and_nonce_keys() {
-        let steps = next_steps("alpha", PolicyEngineKind::Noop, TargetNetwork::Testnet);
+        let steps = next_steps(
+            "alpha",
+            PolicyEngineKind::Noop,
+            TargetNetwork::Testnet,
+            false,
+        );
         assert_steps_in_order(
             &steps,
             &[
@@ -1589,7 +1667,7 @@ mod tests {
     /// `sign-policy`.
     #[test]
     fn next_steps_for_v1_create_the_policy_file_before_signing_it() {
-        let steps = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Testnet);
+        let steps = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Testnet, false);
         assert_steps_in_order(
             &steps,
             &[
@@ -1612,7 +1690,7 @@ mod tests {
     /// A mainnet V1 profile ends with the oracle setting.
     #[test]
     fn next_steps_for_mainnet_v1_end_with_the_oracle_setting() {
-        let steps = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Mainnet);
+        let steps = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Mainnet, false);
         assert_eq!(steps.len(), 9, "{steps:#?}");
         assert!(steps[7].contains("profile bind-signer --profile alpha --owner-secret-env <VAR>"));
         assert!(steps[8].contains("`oracle_provider_url`"), "{}", steps[8]);
@@ -1816,7 +1894,7 @@ mod tests {
             total_budget,
         })
         .unwrap();
-        presets::policy_body(name, &derived)
+        presets::policy_body(name, Caip2::Mainnet, &derived)
     }
 
     /// Asserts that a refused run wrote neither the policy file nor the
@@ -2628,7 +2706,7 @@ mod tests {
     /// creates a version 1 file.
     #[test]
     fn next_steps_for_mainnet_v1_require_policy_body_version_2() {
-        let steps = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Mainnet);
+        let steps = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Mainnet, false);
         assert_eq!(steps.len(), 9, "{steps:#?}");
         for marker in [
             "policies/alpha.toml",
@@ -2637,7 +2715,7 @@ mod tests {
         ] {
             assert!(steps[5].contains(marker), "{marker}: {}", steps[5]);
         }
-        let testnet = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Testnet);
+        let testnet = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Testnet, false);
         assert!(testnet[5].contains("`version = 1`"), "{}", testnet[5]);
     }
 
@@ -2770,5 +2848,129 @@ mod tests {
             summary.notes
         );
         assert!(table.contains(expected), "{table}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protections_flag_refusal_builder_version_and_next_steps() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut mainnet_std = mainnet("main-std");
+        mainnet_std.protections = Some(ProtectionSetting::Standard);
+        let err = init_refusal(&mainnet_std, "main-std", dir.path()).expect("must refuse");
+        assert!(matches!(
+            err,
+            WalletError::Validation(ValidationError::ConfigInvalid {
+                component: "protections",
+                ref reason,
+            }) if reason == "a mainnet profile always carries mainnet protections"
+        ));
+
+        let mut mainnet_prot = mainnet("main-prot");
+        mainnet_prot.protections = Some(ProtectionSetting::MainnetEquivalent);
+        let built_mainnet = build_profile(&mainnet_prot, "main-prot").unwrap();
+        assert_eq!(built_mainnet.stored_protections(), None);
+        assert_eq!(built_mainnet.version, 2);
+        assert!(built_mainnet.protection_requirements().is_protected());
+
+        let mut testnet_prot = args("test-prot");
+        testnet_prot.protections = Some(ProtectionSetting::MainnetEquivalent);
+        let built_testnet = build_profile(&testnet_prot, "test-prot").unwrap();
+        assert_eq!(
+            built_testnet.stored_protections(),
+            Some(ProtectionSetting::MainnetEquivalent)
+        );
+        assert_eq!(built_testnet.version, 3);
+        assert!(built_testnet.protection_requirements().is_protected());
+
+        let steps = next_steps_for_requirements(
+            "test-prot",
+            PolicyEngineKind::Noop,
+            built_testnet.protection_requirements(),
+        );
+        assert_eq!(
+            steps[0],
+            "Actions that sign or submit on this profile refuse with `profile.protected_writes_unavailable`."
+        );
+        assert_eq!(
+            steps.len(),
+            next_steps(
+                "test-prot",
+                PolicyEngineKind::Noop,
+                TargetNetwork::Testnet,
+                true,
+            )
+            .len()
+                + 1
+        );
+
+        let mainnet_steps = next_steps_for_requirements(
+            "main-prot",
+            PolicyEngineKind::Noop,
+            built_mainnet.protection_requirements(),
+        );
+        assert_eq!(
+            mainnet_steps,
+            next_steps(
+                "main-prot",
+                PolicyEngineKind::Noop,
+                TargetNetwork::Mainnet,
+                false,
+            )
+        );
+    }
+
+    #[test]
+    fn a_protected_testnet_profile_is_pointed_at_a_version_2_policy_body() {
+        let protected = ProtectionRequirements::derive(
+            Caip2::Testnet,
+            Some(ProtectionSetting::MainnetEquivalent),
+        )
+        .unwrap();
+        let steps = next_steps_for_requirements("p", PolicyEngineKind::V1, protected);
+        assert_eq!(
+            steps[0],
+            "Actions that sign or submit on this profile refuse with \
+             `profile.protected_writes_unavailable`."
+        );
+        let policy_step = &steps[6];
+        for marker in [
+            "policies/p.toml",
+            "`version = 2`",
+            "[protections]",
+            "chain = \"stellar:testnet\"",
+        ] {
+            assert!(policy_step.contains(marker), "{marker}: {policy_step}");
+        }
+        assert!(
+            !policy_step.contains("version = 1"),
+            "protected testnet must not point at version 1: {policy_step}"
+        );
+        assert!(
+            steps[7].contains("profile sign-policy --profile p "),
+            "policy step must stand directly before sign-policy: {steps:#?}"
+        );
+
+        let standard =
+            ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::Standard))
+                .unwrap();
+        let standard_steps = next_steps_for_requirements("p", PolicyEngineKind::V1, standard);
+        assert!(
+            standard_steps[5].contains("`version = 1`"),
+            "{}",
+            standard_steps[5]
+        );
+
+        let mainnet = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
+        let mainnet_steps = next_steps_for_requirements("p", PolicyEngineKind::V1, mainnet);
+        assert_eq!(
+            mainnet_steps[5],
+            "Review the generated policy file `policies/p.toml` in the wallet's state directory, \
+             with `version = 2` and `scope = \"profile:p\"` (see \"Set up mainnet writes\" in the \
+             getting-started guide)."
+        );
     }
 }

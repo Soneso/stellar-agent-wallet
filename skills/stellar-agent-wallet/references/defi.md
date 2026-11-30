@@ -15,7 +15,8 @@ decisions without creating pending approval. The CLI returns
 `policy.approval_required`; the MCP policy gate returns
 `policy.approval_required_unsupported`.
 Channel-pool initialization is CLI-only operator setup and bypasses wallet
-policy. It retains the halt check and mainnet refusal. See
+policy. It retains the halt check, the protected-testnet write latch, and the
+mainnet refusal. See
 [signing coverage](cli-reference.md#signing-and-approval-coverage).
 
 ## Conventions
@@ -51,7 +52,8 @@ Before signing, each one:
 1. Loads the named profile (`--profile`, else `STELLAR_AGENT_PROFILE`, else
    `default`) and resolves the CAIP-2 chain id, RPC endpoint, and network
    passphrase from it. A halted profile refuses with `profile.halted` after
-   this load.
+   this load, and a protected testnet profile refuses with
+   `profile.protected_writes_unavailable`.
 2. Refuses a mainnet profile with `network.mainnet_write_forbidden`, before the
    keyring, the signer, and any RPC call.
 3. Pins the target contract by WASM hash (a two-RPC cross-check when

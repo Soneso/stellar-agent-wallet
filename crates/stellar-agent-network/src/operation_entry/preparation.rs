@@ -179,7 +179,7 @@ impl Preparation {
             ),
         };
         let request = OpenRequest {
-            business_id,
+            business_id: Some(business_id),
             tool,
             kind,
             intent: slot,

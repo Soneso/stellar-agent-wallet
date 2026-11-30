@@ -1587,13 +1587,29 @@ pub enum ValidationError {
         detail: String,
     },
 
-    /// A mainnet profile was selected without an explicit profile flag.
-    #[error("profile `{name}` is a mainnet profile and loads only with `--profile {name}`; {}", named_by.mainnet_selection_description())]
+    /// A protected profile was selected without an explicit `--profile` flag.
+    #[error(
+        "profile `{name}` carries mainnet protections and loads only with `--profile {name}`; {}",
+        named_by.mainnet_selection_description()
+    )]
     MainnetRequiresExplicitProfile {
         /// The selected profile name.
         name: String,
         /// The input that supplied the profile name.
         named_by: crate::profile::ProfileNameSource,
+    },
+
+    /// A protected testnet profile cannot run actions that sign or submit on this build.
+    ///
+    /// # Wire code
+    ///
+    /// `"profile.protected_writes_unavailable"`.
+    #[error(
+        "profile `{profile}` selects mainnet-equivalent protections on testnet; this build refuses every action that signs or submits on it"
+    )]
+    ProtectedWritesUnavailable {
+        /// The protected testnet profile.
+        profile: String,
     },
 
     /// The selected profile's `policy_owner_key_id.service` names a different
@@ -2601,6 +2617,9 @@ impl ValidationError {
             }
             Self::MainnetRequiresExplicitProfile { .. } => {
                 "profile.mainnet_requires_explicit_profile"
+            }
+            Self::ProtectedWritesUnavailable { .. } => {
+                crate::profile::protections::PROTECTED_WRITES_UNAVAILABLE_CODE
             }
             Self::ProfileHalted { .. } => crate::profile::halt::HALTED_CODE,
             Self::ProfileHaltUnreadable { .. } => crate::profile::halt::HALT_UNREADABLE_CODE,
@@ -4741,6 +4760,12 @@ mod tests {
                 "profile.mainnet_requires_explicit_profile",
             ),
             (
+                ValidationError::ProtectedWritesUnavailable {
+                    profile: "staging".to_owned(),
+                },
+                "profile.protected_writes_unavailable",
+            ),
+            (
                 ValidationError::ProfileHalted {
                     profile: "alice".to_owned(),
                     halted_at: "2026-10-31T12:00:00Z".to_owned(),
@@ -5175,6 +5200,11 @@ mod tests {
                     ValidationError::MainnetRequiresExplicitProfile {
                         name: name.clone(),
                         named_by: *named_by,
+                    }
+                }
+                ValidationError::ProtectedWritesUnavailable { profile } => {
+                    ValidationError::ProtectedWritesUnavailable {
+                        profile: profile.clone(),
                     }
                 }
                 ValidationError::ProfileNameMismatch { detail } => {

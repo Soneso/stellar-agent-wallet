@@ -182,7 +182,7 @@ impl CanonicalFx {
         let OpenOutcome::New(handle) =
             OperationRecorder::new(&f.window, &f.profile, &mut rows, "open")
                 .open(&OpenRequest {
-                    business_id: BusinessId::parse(witness.nonce()).unwrap(),
+                    business_id: Some(BusinessId::parse(witness.nonce()).unwrap()),
                     tool: if claim {
                         OperationTool::CliClaim
                     } else {
@@ -1169,7 +1169,7 @@ async fn legacy_binding_is_never_promoted() {
             let OpenOutcome::New(handle) =
                 OperationRecorder::new(&f.window, &f.profile, &mut ApprovalRows, "x402")
                     .open(&OpenRequest {
-                        business_id: BusinessId::parse("legacy-x402").unwrap(),
+                        business_id: Some(BusinessId::parse("legacy-x402").unwrap()),
                         tool: OperationTool::X402CreatePayment,
                         kind: OperationKind::X402Payment,
                         intent: IntentSlot::X402 {
@@ -1304,7 +1304,7 @@ async fn bad_canonical_slots_refuse_only_use() {
 fn consented_waiters_keep_capacity_until_execution_end() {
     let fx = CanonicalFx::new(false, 900_000, str::to_owned);
     let open = |name: &str| OpenRequest {
-        business_id: BusinessId::parse(name).unwrap(),
+        business_id: Some(BusinessId::parse(name).unwrap()),
         tool: OperationTool::CliPay,
         kind: OperationKind::Pay,
         intent: fx.handle.intent().clone(),

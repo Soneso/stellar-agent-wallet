@@ -144,8 +144,9 @@ See the [dedicated-user deployment page](https://github.com/Soneso/stellar-agent
 ## Self-custody and the platform keyring
 
 Keys are never stored in configuration. A profile is a per-environment TOML
-file (schema version 2) that binds a CAIP-2 chain id, an RPC endpoint, keyring
-entry references, thresholds, and the active policy engine. It holds no key
+file (schema version 2, or version 3 for a protected testnet profile) that binds
+a CAIP-2 chain id, a protection level, an RPC endpoint, keyring entry
+references, thresholds, and the active policy engine. It holds no key
 material. An endpoint URL can embed a credential in its path or query on any
 network. Mainnet refuses only a username or password in the URL.
 
@@ -254,7 +255,7 @@ A signer can run before verification rejects its signature.
 | Mainnet destructive action | Refuse with `policy.engine_required`. |
 
 Smart-account multicall independently requires V1 even on testnet.
-Mainnet selection requires an explicit profile. Writes require a dedicated
+Mainnet and protected testnet selection require an explicit profile. Mainnet writes require a dedicated
 nondefault profile and matching stored chain, endpoint, oracle host, and
 installation binding. The owner-signed policy names both the endpoint host and
 the oracle host, and a mainnet signature accepts a cross-check witness only

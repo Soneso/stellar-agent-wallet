@@ -36,7 +36,7 @@ fn durable_record(f: &ResolverFixture, witness: &ApprovalWitness, consent: bool)
     let mut rows = ApprovalRows;
     let OpenOutcome::New(handle) = OperationRecorder::new(&f.window, &f.profile, &mut rows, "open")
         .open(&OpenRequest {
-            business_id: BusinessId::parse(witness.nonce()).unwrap(),
+            business_id: Some(BusinessId::parse(witness.nonce()).unwrap()),
             tool: OperationTool::CliPay,
             kind: OperationKind::Pay,
             intent: IntentSlot::Envelope {
@@ -111,7 +111,7 @@ fn other_operation(f: &ResolverFixture) -> OperationLink {
     let OpenOutcome::New(handle) =
         OperationRecorder::new(&f.window, &f.profile, &mut ApprovalRows, "open")
             .open(&OpenRequest {
-                business_id: BusinessId::parse("another-operation").unwrap(),
+                business_id: Some(BusinessId::parse("another-operation").unwrap()),
                 tool: OperationTool::CliPay,
                 kind: OperationKind::Pay,
                 intent: IntentSlot::Envelope {

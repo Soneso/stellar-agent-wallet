@@ -111,8 +111,8 @@ Point your MCP client at the server name:
 The server serves the `default` profile unless another is named: pass
 `"args": ["--profile", "alice"]`, or set `STELLAR_AGENT_PROFILE` in the
 environment the client spawns it with. The flag wins over the variable. A
-mainnet profile loads only with `--profile <NAME>`, including `--profile
-default`; `STELLAR_AGENT_PROFILE` never selects one. The selected profile binds at startup and stays bound; keys are resolved from the
+mainnet profile or a protected testnet profile loads only with `--profile <NAME>`,
+including `--profile default`; `STELLAR_AGENT_PROFILE` never selects one. The selected profile binds at startup and stays bound; keys are resolved from the
 platform keyring that profile names. After connecting, the client issues
 `initialize`, then
 `tools/list` and `resources/list`. The schemas returned by `tools/list` are the
@@ -353,6 +353,11 @@ commit actions. See `references/toolsets-feature.md`.
   `halted`. On either code, stop and report the message to the operator. Never
   run `stellar-agent profile resume` yourself, and do not retry under another
   profile; the halt is the operator's decision.
+- A protected testnet profile (`protections = "mainnet-equivalent"`, schema
+  `version = 3`) refuses every CLI verb that signs or submits, and every MCP
+  tool that is not read-only, with `profile.protected_writes_unavailable`.
+  Read-only tools and resources keep answering. Stop and report the message to
+  the operator.
 - Builds with default features carry `mainnet-write`, and `--version` reports
   the compiled state. The four classic full-mode CLI operations sign `Allow` without
   a passkey ceremony; `RequireApproval` runs one. Setup and policy minimums remain required.

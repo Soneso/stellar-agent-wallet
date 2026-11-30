@@ -16,6 +16,7 @@
 //!   a distinct entry point from [`resolve_toolset_and_check`], NOT a
 //!   `route_to_matrix_tool` arm.
 //! - [`list_pinned_toolsets`] — enumerate installed toolsets + their declared actions.
+//! - [`resolve_toolsets_root`]: the toolsets root every surface reads.
 //!
 //! ## What a toolset bounds
 //!
@@ -60,10 +61,12 @@
 //!
 //! ## What this crate does NOT do
 //!
-//! - Per-action attestation verification gate — performed by the consumer
-//!   (CLI/MCP) layer, not this crate. This crate DOES build HMAC-attested
-//!   grants via [`record_first_invoke_grant`]; the verification of those
-//!   grants on each action invocation is the consumer's responsibility.
+//! - Payment policy, payment consent, nonce handling, and submission. The
+//!   consumer composes those around the grant this crate checks. This crate
+//!   builds HMAC-attested grants via [`record_first_invoke_grant`], verifies
+//!   them in [`resolve_toolset_sign_payment_gated`], and reverifies them,
+//!   under the same profile, chain, and protection requirements, in
+//!   [`acquire_toolset_grant_lease`].
 //! - Dynamic tool registration — explicitly out of scope.
 //! - Restricting the native tools of a server; the operator policy does that.
 
@@ -88,6 +91,8 @@ use stellar_agent_core::approval::{
     PendingApproval, TOOLSET_GRANT_DEFAULT_TTL_MS, ToolsetGrant, ToolsetGrantStore,
     build_attested_grant, default_toolset_grants_path, open_with_retry,
 };
+use stellar_agent_core::profile::ProtectionRequirements;
+use stellar_agent_core::profile::schema::{StateDirError, default_toolsets_dir};
 use stellar_agent_toolsets::{Capability, CapabilitySet, sanitise_display};
 pub use stellar_agent_toolsets_install::PinKey;
 use stellar_agent_toolsets_install::{
@@ -97,6 +102,33 @@ use stellar_agent_toolsets_install::{
 use tracing::debug;
 
 // ── Public API ────────────────────────────────────────────────────────────────
+
+/// The toolsets root a surface reads: `override_root` as supplied, otherwise
+/// the OS-conventional default.
+///
+/// Resolves a path only. It neither canonicalizes nor creates the directory,
+/// and it reads no file and no key.
+///
+/// # Errors
+///
+/// Returns [`StateDirError`] when `override_root` is `None` and the default
+/// data root cannot be determined.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+/// use stellar_agent_toolsets_runtime::resolve_toolsets_root;
+///
+/// let root = resolve_toolsets_root(Some(Path::new("/tmp/toolsets"))).unwrap();
+/// assert_eq!(root, Path::new("/tmp/toolsets"));
+/// ```
+pub fn resolve_toolsets_root(override_root: Option<&Path>) -> Result<PathBuf, StateDirError> {
+    match override_root {
+        Some(root) => Ok(root.to_path_buf()),
+        None => default_toolsets_dir(),
+    }
+}
 
 /// A single installed-toolset entry as returned by [`list_pinned_toolsets`].
 ///
@@ -472,8 +504,12 @@ pub struct GatedInvokeParams<'a> {
     pub profile_name: &'a str,
     /// The profile's attestation key.
     pub attestation_key: &'a [u8; 32],
-    /// The binding under which the profile's grants are attested.
+    /// The binding under which the profile's grants are attested. Its profile
+    /// must be `profile_name` and its chain the chain of `requirements`.
     pub attestation_binding: &'a stellar_agent_core::approval::AttestationBinding<'a>,
+    /// The profile's effective protection requirements, from its loaded
+    /// identity. A resolved grant carries them into its lease.
+    pub requirements: ProtectionRequirements,
     /// Canonical G-strkey or M-strkey destination from the AUTHORITATIVE
     /// envelope decode (never from toolset-supplied args). An M-strkey keeps
     /// its mux ID, and grants match it exactly.
@@ -558,11 +594,13 @@ struct GrantInvocation {
 ///
 /// Only the resolver constructs one. It is a snapshot: it grants no signing
 /// authority and holds no lock. [`acquire_toolset_grant_lease`] checks it
-/// against the current records and locks them.
+/// against the current records and locks them. It also holds the protection
+/// requirements it was resolved under, and a lease requires the same ones.
 pub struct VerifiedToolsetGrant {
     pin: ToolsetPinRecord,
     grant: ToolsetGrant,
     invocation: GrantInvocation,
+    requirements: ProtectionRequirements,
 }
 
 impl std::fmt::Debug for VerifiedToolsetGrant {
@@ -596,7 +634,8 @@ impl VerifiedToolsetGrant {
 
 /// The current invocation a [`VerifiedToolsetGrant`] is rechecked for.
 ///
-/// Every field must equal the invocation the grant was verified for.
+/// Every field must equal the invocation the grant was verified for, and
+/// `requirements` must equal the requirements it was resolved under.
 pub struct GrantRecheckParams<'a> {
     /// Package name of the toolset.
     pub toolset_name: &'a str,
@@ -608,8 +647,12 @@ pub struct GrantRecheckParams<'a> {
     pub profile_name: &'a str,
     /// The profile's attestation key.
     pub attestation_key: &'a [u8; 32],
-    /// The binding under which the profile's grants are attested.
+    /// The binding under which the profile's grants are attested. Its profile
+    /// must be `profile_name` and its chain the chain of `requirements`.
     pub attestation_binding: &'a stellar_agent_core::approval::AttestationBinding<'a>,
+    /// The profile's effective protection requirements, from its loaded
+    /// identity.
+    pub requirements: ProtectionRequirements,
     /// Destination from the authoritative envelope decode.
     pub authoritative_destination: &'a str,
     /// Asset from the authoritative envelope decode.
@@ -647,13 +690,15 @@ impl ToolsetGrantLease {
 
 /// The facts come from the invocation acquisition checked and the token it
 /// reverified, so the destination is the invocation's exact address even
-/// when the stored grant names its base account.
+/// when the stored grant names its base account. The requirements are the
+/// ones the token was resolved under, which acquisition required unchanged.
 impl stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence for ToolsetGrantLease {
     fn facts(&self) -> stellar_agent_core::mainnet::toolset_grant::ToolsetGrantFacts<'_> {
         let VerifiedToolsetGrant {
             pin,
             grant,
             invocation,
+            requirements: _,
         } = &self.grant;
         stellar_agent_core::mainnet::toolset_grant::ToolsetGrantFacts {
             grant_id: &grant.grant_id,
@@ -670,9 +715,35 @@ impl stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence for Toolse
             amount_stroops: invocation.amount_stroops,
         }
     }
+
+    fn requirements(&self) -> ProtectionRequirements {
+        self.grant.requirements
+    }
+}
+
+/// Refuses a binding that names another profile than `profile_name`, or
+/// another chain than `requirements`, by exact canonical CAIP-2 text.
+///
+/// Both the gated resolver and lease acquisition run this first, before any
+/// root, pin, grant store, clock, or approval access.
+fn check_invocation_binding(
+    profile_name: &str,
+    binding: &stellar_agent_core::approval::AttestationBinding<'_>,
+    requirements: ProtectionRequirements,
+) -> Result<(), ToolsetRuntimeError> {
+    if binding.profile_name != profile_name || binding.chain_id != requirements.chain().caip2_str()
+    {
+        return Err(ToolsetRuntimeError::BindingMismatch);
+    }
+    Ok(())
 }
 
 /// Locks and rechecks `expected` for the current invocation in `params`.
+///
+/// The binding must agree with the call's profile and requirements, and the
+/// requirements must equal the ones `expected` was resolved under, before
+/// any store path or lock is touched. A protection change in either
+/// direction therefore needs a new resolution.
 ///
 /// Takes the shared root lock, then the shared grant lock, from existing
 /// lock files only. The reread install record must equal the snapshot, and
@@ -682,8 +753,9 @@ impl stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence for Toolse
 ///
 /// # Errors
 ///
-/// [`ToolsetRuntimeError::GrantInvocationMismatch`] when any invocation field
-/// differs, `CoordinationUnavailable`, `CoordinationBusy`, `GrantChanged`,
+/// [`ToolsetRuntimeError::BindingMismatch`] when the binding names another
+/// profile or chain, [`ToolsetRuntimeError::GrantInvocationMismatch`] when
+/// the requirements or any invocation field differ, `CoordinationUnavailable`, `CoordinationBusy`, `GrantChanged`,
 /// `GrantExpired`, [`ToolsetRuntimeError::Io`] for an unavailable clock, and
 /// the binding, install, manifest, capability, amount, and store errors of
 /// [`resolve_toolset_sign_payment_gated`].
@@ -715,8 +787,13 @@ fn acquire_lease_with_clock(
     params: &GrantRecheckParams<'_>,
     clock: &mut dyn FnMut() -> Result<u64, ToolsetRuntimeError>,
 ) -> Result<ToolsetGrantLease, ToolsetRuntimeError> {
-    if params.attestation_binding.profile_name != params.profile_name {
-        return Err(ToolsetRuntimeError::BindingMismatch);
+    check_invocation_binding(
+        params.profile_name,
+        params.attestation_binding,
+        params.requirements,
+    )?;
+    if params.requirements != expected.requirements {
+        return Err(ToolsetRuntimeError::GrantInvocationMismatch);
     }
     #[cfg(feature = "test-helpers")]
     let override_path = params.grant_store_path_override.clone();
@@ -779,6 +856,7 @@ fn acquire_lease_with_clock(
             pin: install.pin,
             grant: expected.grant.clone(),
             invocation,
+            requirements: expected.requirements,
         },
         _grants: grants,
         _root: root,
@@ -942,7 +1020,8 @@ fn grant_store_open_error(error: ApprovalError) -> ToolsetRuntimeError {
 ///
 /// - [`ToolsetRuntimeError::ToolsetNotInstalled`]: toolset not installed or
 ///   name fails charset validation.
-/// - [`ToolsetRuntimeError::BindingMismatch`]: the binding names another profile.
+/// - [`ToolsetRuntimeError::BindingMismatch`]: the binding names another
+///   profile, or another chain than `params.requirements`.
 /// - [`ToolsetRuntimeError::PinUnverifiable`]: the pin record does not verify
 ///   under `params.pin_key`, or no key is available.
 /// - [`ToolsetRuntimeError::ContentDigestMismatch`]: the on-disk `TOOLSET.md`
@@ -964,9 +1043,11 @@ fn grant_store_open_error(error: ApprovalError) -> ToolsetRuntimeError {
 pub fn resolve_toolset_sign_payment_gated(
     params: &GatedInvokeParams<'_>,
 ) -> Result<GatedResolveOutcome, ToolsetRuntimeError> {
-    if params.attestation_binding.profile_name != params.profile_name {
-        return Err(ToolsetRuntimeError::BindingMismatch);
-    }
+    check_invocation_binding(
+        params.profile_name,
+        params.attestation_binding,
+        params.requirements,
+    )?;
     let toolset_name = params.toolset_name;
     let action = params.action;
 
@@ -1032,6 +1113,7 @@ pub fn resolve_toolset_sign_payment_gated(
             grant: grant.clone(),
             pin,
             invocation,
+            requirements: params.requirements,
         });
         return Ok(GatedResolveOutcome::Resolved { tool_name, grant });
     }
@@ -1299,6 +1381,20 @@ mod tests {
         static KEY: std::sync::LazyLock<PinKey> =
             std::sync::LazyLock::new(|| PinKey::from_bytes(zeroize::Zeroizing::new([0x5a; 32])));
         &KEY
+    }
+
+    /// Requirements derived from a stored chain and setting, as the loader
+    /// derives them for a profile.
+    fn requirements_for(
+        chain: stellar_agent_core::profile::caip2::Caip2,
+        setting: Option<stellar_agent_core::profile::ProtectionSetting>,
+    ) -> ProtectionRequirements {
+        ProtectionRequirements::derive(chain, setting).unwrap()
+    }
+
+    /// The requirements of a standard testnet profile, the fixtures' profile.
+    fn testnet_requirements() -> ProtectionRequirements {
+        requirements_for(stellar_agent_core::profile::caip2::Caip2::Testnet, None)
     }
 
     fn all_caps() -> CapabilitySet {
@@ -2154,6 +2250,8 @@ mod tests {
     struct GatedGrantFixture {
         dir: tempfile::TempDir,
         binding: stellar_agent_core::approval::AttestationBinding<'static>,
+        setting: Option<stellar_agent_core::profile::ProtectionSetting>,
+        requirements: ProtectionRequirements,
     }
 
     #[cfg(feature = "test-helpers")]
@@ -2163,15 +2261,46 @@ mod tests {
         const DESTINATION: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
 
         fn new() -> Self {
+            Self::for_scope(stellar_agent_core::profile::caip2::Caip2::Testnet, None)
+        }
+
+        /// A fixture for a profile with `chain` and the stored `setting`; its
+        /// binding and requirements are that profile's.
+        fn for_scope(
+            chain: stellar_agent_core::profile::caip2::Caip2,
+            setting: Option<stellar_agent_core::profile::ProtectionSetting>,
+        ) -> Self {
             let fixture = Self {
                 dir: tempfile::TempDir::new().unwrap(),
                 binding: stellar_agent_core::approval::AttestationBinding::new(
                     "test",
-                    "stellar:testnet",
+                    chain.caip2_str(),
                 ),
+                setting,
+                requirements: requirements_for(chain, setting),
             };
             write_sign_payment_pin(fixture.dir.path(), "pay-toolset");
             fixture
+        }
+
+        /// The fixture's profile, which needs a storage sandbox to build. Its
+        /// requirements are the fixture's.
+        fn profile(&self) -> stellar_agent_core::profile::schema::Profile {
+            use stellar_agent_core::profile::schema::Profile;
+            let builder = if self.requirements.chain().is_mainnet() {
+                Profile::builder_mainnet(
+                    "https://rpc.example.invalid",
+                    "svc",
+                    "test",
+                    "nonce",
+                    "test",
+                )
+            } else {
+                Profile::builder_testnet("svc", "test", "nonce", "test")
+            };
+            let profile = builder.protections(self.setting).build();
+            assert_eq!(profile.protection_requirements(), self.requirements);
+            profile
         }
 
         fn params(&self) -> GatedInvokeParams<'_> {
@@ -2182,6 +2311,7 @@ mod tests {
                 profile_name: "test",
                 attestation_key: &Self::KEY,
                 attestation_binding: &self.binding,
+                requirements: self.requirements,
                 authoritative_destination: Self::DESTINATION,
                 authoritative_asset: "XLM",
                 authoritative_amount_stroops: 10,
@@ -2198,12 +2328,10 @@ mod tests {
         }
 
         fn record_grant_result(&self) -> Result<ToolsetGrant, ToolsetRuntimeError> {
-            let profile = stellar_agent_core::profile::schema::Profile::builder_testnet(
-                "svc", "test", "nonce", "test",
-            )
-            .build();
-            let context =
-                stellar_agent_core::approval::ApprovalContext::from_profile("test", &profile);
+            let context = stellar_agent_core::approval::ApprovalContext::from_profile(
+                "test",
+                &self.profile(),
+            );
             record_first_invoke_grant(
                 "test",
                 "pay-toolset",
@@ -2243,6 +2371,7 @@ mod tests {
                 profile_name: params.profile_name,
                 attestation_key: params.attestation_key,
                 attestation_binding: params.attestation_binding,
+                requirements: params.requirements,
                 authoritative_destination: params.authoritative_destination,
                 authoritative_asset: params.authoritative_asset,
                 authoritative_amount_stroops: params.authoritative_amount_stroops,
@@ -2489,6 +2618,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
             authoritative_asset: "XLM",
             authoritative_amount_stroops: 10_000_000,
@@ -2525,6 +2655,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
             authoritative_asset: "XLM",
             authoritative_amount_stroops: 10_000_000,
@@ -2564,6 +2695,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
             authoritative_asset: "XLM",
             authoritative_amount_stroops: 10_000_000,
@@ -2609,6 +2741,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
             authoritative_asset: "XLM",
             authoritative_amount_stroops: 10_000_000,
@@ -2654,6 +2787,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
             authoritative_asset: "XLM",
             authoritative_amount_stroops: 10_000_000,
@@ -2692,6 +2826,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
             authoritative_asset: "XLM",
             authoritative_amount_stroops: 10_000_000,
@@ -2773,6 +2908,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: destination,
             authoritative_asset: asset,
             authoritative_amount_stroops: amount_stroops,
@@ -2848,6 +2984,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
             authoritative_asset: SIGN_RULE_CREATE_ASSET_SENTINEL,
             authoritative_amount_stroops: SIGN_RULE_CREATE_AMOUNT_SENTINEL,
@@ -2924,6 +3061,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: smart_account,
             authoritative_asset: SIGN_RULE_CREATE_ASSET_SENTINEL,
             authoritative_amount_stroops: SIGN_RULE_CREATE_AMOUNT_SENTINEL,
@@ -3018,6 +3156,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: destination,
             authoritative_asset: asset,
             authoritative_amount_stroops: 0,
@@ -3056,6 +3195,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
             authoritative_asset: "XLM",
             authoritative_amount_stroops: 0,
@@ -3092,6 +3232,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
             authoritative_asset: "XLM",
             authoritative_amount_stroops: -1,
@@ -3145,6 +3286,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
             authoritative_asset: "XLM",
             authoritative_amount_stroops: 10_000_000,
@@ -3241,6 +3383,7 @@ attestation_version = 3
                 "test",
                 "stellar:testnet",
             ),
+            requirements: testnet_requirements(),
             authoritative_destination: destination,
             authoritative_asset: asset,
             authoritative_amount_stroops: over_max_stroops,
@@ -3783,16 +3926,28 @@ attestation_version = 3
     #[cfg(feature = "test-helpers")]
     #[serial_test::serial]
     fn a_lease_holds_off_every_writer_until_it_drops() {
-        fn assert_send<T: Send>() {}
-        assert_send::<ToolsetGrantLease>();
-        let (_sandbox, fixture, token) = leased_fixture();
-        let lease = fixture.lease(&token).unwrap();
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ToolsetGrantLease>();
+        let _storage = storage_guard();
+        for (chain, setting, expected) in scopes() {
+            let fixture = GatedGrantFixture::for_scope(chain, setting);
+            fixture.record_grant();
+            let token = fixture.resolve();
+            assert_eq!(token.requirements, expected, "{chain:?}");
+            lease_holds_off_every_writer(&fixture, &token);
+        }
+    }
+
+    #[cfg(feature = "test-helpers")]
+    fn lease_holds_off_every_writer(fixture: &GatedGrantFixture, token: &VerifiedToolsetGrant) {
+        let lease = fixture.lease(token).unwrap();
+        assert_eq!(lease.grant().requirements, token.requirements);
         assert_eq!(lease.grant().grant_id(), token.grant_id());
         assert_eq!(
             lease.grant().expires_at_unix_ms(),
             token.expires_at_unix_ms()
         );
-        let second = fixture.lease(&token);
+        let second = fixture.lease(token);
         assert!(second.is_ok(), "two leases coexist: {second:?}");
         let grants = std::fs::read(fixture.grants_path()).unwrap();
 
@@ -3818,21 +3973,55 @@ attestation_version = 3
 
         fixture.record_grant();
         drop(stellar_agent_toolsets_install::lock_toolsets(fixture.dir.path()).unwrap());
-        fixture.recheck(&token).unwrap();
+        fixture.recheck(token).unwrap();
+    }
+
+    /// The standard testnet, protected testnet, and mainnet scopes, with the
+    /// requirements each profile's chain and stored setting derive.
+    #[cfg(feature = "test-helpers")]
+    fn scopes() -> [(
+        stellar_agent_core::profile::caip2::Caip2,
+        Option<stellar_agent_core::profile::ProtectionSetting>,
+        ProtectionRequirements,
+    ); 3] {
+        use stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent;
+        use stellar_agent_core::profile::caip2::Caip2::{Mainnet, Testnet};
+        [
+            (Testnet, None, requirements_for(Testnet, None)),
+            (
+                Testnet,
+                Some(MainnetEquivalent),
+                requirements_for(Testnet, Some(MainnetEquivalent)),
+            ),
+            (Mainnet, None, requirements_for(Mainnet, None)),
+        ]
     }
 
     /// A stored G grant covers a lease for an exact M invocation; the
-    /// lease's evidence reports that invocation, and boxed as evidence it
-    /// still holds off writers until the box drops.
+    /// lease's evidence reports that invocation and the requirements it was
+    /// resolved under, and boxed as evidence it still holds off writers
+    /// until the box drops, on every chain and protection scope.
     #[test]
     #[cfg(feature = "test-helpers")]
     #[serial_test::serial]
     fn lease_evidence_reports_the_checked_invocation() {
-        use stellar_agent_core::mainnet::toolset_grant::{ToolsetGrantEvidence, ToolsetGrantFacts};
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fixture = GatedGrantFixture::new();
+        for (chain, setting, expected) in scopes() {
+            let fixture = GatedGrantFixture::for_scope(chain, setting);
+            assert_eq!(fixture.profile().protection_requirements(), expected);
+            evidence_reports_the_checked_invocation(&fixture, chain, expected);
+        }
+    }
+
+    #[cfg(feature = "test-helpers")]
+    fn evidence_reports_the_checked_invocation(
+        fixture: &GatedGrantFixture,
+        chain: stellar_agent_core::profile::caip2::Caip2,
+        expected: ProtectionRequirements,
+    ) {
+        use stellar_agent_core::mainnet::toolset_grant::{ToolsetGrantEvidence, ToolsetGrantFacts};
         let recorded = fixture.record_grant();
         let key = stellar_strkey::ed25519::PublicKey::from_string(GatedGrantFixture::DESTINATION)
             .unwrap()
@@ -3867,7 +4056,7 @@ attestation_version = 3
                     package_version: &pin.version,
                     package_shasum: &pin.shasum,
                     profile_name: "test",
-                    chain_id: "stellar:testnet",
+                    chain_id: chain.caip2_str(),
                     toolset_name: "pay-toolset",
                     action: "stellar_pay_commit",
                     destination: &muxed,
@@ -3876,6 +4065,7 @@ attestation_version = 3
                 },
                 "{id}"
             );
+            assert_eq!(evidence.requirements(), expected, "{chain:?} {id}");
             assert!(matches!(
                 fixture.record_grant_result(),
                 Err(ToolsetRuntimeError::CoordinationBusy)
@@ -3892,8 +4082,10 @@ attestation_version = 3
         let (_sandbox, fixture, token) = leased_fixture();
         let other_binding =
             stellar_agent_core::approval::AttestationBinding::new("other", "stellar:testnet");
-        let pubnet =
-            stellar_agent_core::approval::AttestationBinding::new("test", "stellar:pubnet");
+        let mainnet =
+            stellar_agent_core::approval::AttestationBinding::new("test", "stellar:mainnet");
+        let mainnet_requirements =
+            requirements_for(stellar_agent_core::profile::caip2::Caip2::Mainnet, None);
         let other_root = tempfile::TempDir::new().unwrap();
         type Change = fn(&mut GrantRecheckParams<'_>);
         let changes: [(&str, Change); 7] = [
@@ -3920,7 +4112,10 @@ attestation_version = 3
             let mut params = fixture.recheck_params();
             change(&mut params);
             if name == "chain" {
-                params.attestation_binding = &pubnet;
+                // A consistent binding and requirements for another chain
+                // pass the binding check and then differ from the token.
+                params.attestation_binding = &mainnet;
+                params.requirements = mainnet_requirements;
             }
             let error = recheck_at_fixture_time(&token, &params).unwrap_err();
             assert!(
@@ -3928,6 +4123,15 @@ attestation_version = 3
                 "{name}: {error:?}"
             );
         }
+        // A binding whose chain disagrees with the requirements refuses as a
+        // binding mismatch before the token is compared.
+        let mut params = fixture.recheck_params();
+        params.attestation_binding = &mainnet;
+        let error = recheck_at_fixture_time(&token, &params).unwrap_err();
+        assert!(
+            matches!(error, ToolsetRuntimeError::BindingMismatch),
+            "{error:?}"
+        );
         let mut params = fixture.recheck_params();
         params.toolsets_root = other_root.path();
         let error = recheck_at_fixture_time(&token, &params).unwrap_err();
@@ -3959,6 +4163,215 @@ attestation_version = 3
         let mut params = fixture.recheck_params();
         params.authoritative_amount_stroops = 5;
         recheck_at_fixture_time(&rebound, &params).unwrap();
+    }
+
+    /// An override is returned as supplied, uncreated; without one the root
+    /// is the default toolsets directory.
+    #[test]
+    #[cfg(feature = "test-helpers")]
+    #[serial_test::serial]
+    fn resolve_toolsets_root_returns_the_override_or_the_default() {
+        let _storage = storage_guard();
+        let dir = tempfile::TempDir::new().unwrap();
+        let supplied = dir.path().join("absent").join("..").join("root");
+        assert_eq!(resolve_toolsets_root(Some(&supplied)).unwrap(), supplied);
+        assert!(!dir.path().join("absent").exists());
+        let default = default_toolsets_dir().unwrap();
+        assert_eq!(resolve_toolsets_root(None).unwrap(), default);
+        assert_ne!(default, supplied);
+    }
+
+    /// Records a grant for the fixture invocation at the system time and
+    /// returns the token the resolver gives for it at that time.
+    #[cfg(feature = "test-helpers")]
+    fn current_token(fixture: &GatedGrantFixture) -> VerifiedToolsetGrant {
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let context =
+            stellar_agent_core::approval::ApprovalContext::from_profile("test", &fixture.profile());
+        record_first_invoke_grant(
+            "test",
+            "pay-toolset",
+            &"a".repeat(32),
+            "1.0.0",
+            &"d".repeat(64),
+            "sign-payment",
+            GatedGrantFixture::DESTINATION,
+            "XLM",
+            0,
+            10,
+            "1000",
+            now,
+            &GatedGrantFixture::KEY,
+            &context.binding(),
+            Some(fixture.grants_path()),
+        )
+        .unwrap();
+        resolve_current(fixture, fixture.requirements)
+    }
+
+    /// The resolver's token for the fixture invocation under `requirements`
+    /// at the system time.
+    #[cfg(feature = "test-helpers")]
+    fn resolve_current(
+        fixture: &GatedGrantFixture,
+        requirements: ProtectionRequirements,
+    ) -> VerifiedToolsetGrant {
+        let mut params = fixture.params();
+        params.now_unix_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        params.requirements = requirements;
+        match resolve_toolset_sign_payment_gated(&params).unwrap() {
+            GatedResolveOutcome::Resolved { grant, .. } => *grant,
+            other => panic!("expected Resolved: {other:?}"),
+        }
+    }
+
+    /// A binding whose chain is not the exact canonical chain of the
+    /// requirements refuses through the public resolver and the public
+    /// lease, before any lock, store, clock, or approval access, on every
+    /// scope.
+    #[test]
+    #[cfg(feature = "test-helpers")]
+    #[serial_test::serial]
+    fn requirements_binding_refuses_before_effects() {
+        use stellar_agent_core::approval::AttestationBinding;
+        const MESSAGE: &str = "toolset.binding_mismatch: the attestation binding and the toolset \
+                               call name different profiles or chains; the call was refused";
+        let _storage = storage_guard();
+        for (chain, setting, requirements) in scopes() {
+            let fixture = GatedGrantFixture::for_scope(chain, setting);
+            let token = current_token(&fixture);
+            let other_chain = if chain.is_mainnet() {
+                "stellar:testnet"
+            } else {
+                "stellar:mainnet"
+            };
+            let bindings = [
+                AttestationBinding::new("test", other_chain),
+                AttestationBinding::new("test", "stellar:pubnet"),
+                AttestationBinding::new("test", "Stellar:Testnet"),
+                AttestationBinding::new("test", " stellar:mainnet"),
+                AttestationBinding::new("test", "stellar:futurenet"),
+                AttestationBinding::new("test", ""),
+                AttestationBinding::new("other", chain.caip2_str()),
+            ];
+
+            // A held root writer turns any lock attempt into CoordinationBusy.
+            let writer = stellar_agent_toolsets_install::lock_toolsets(fixture.dir.path()).unwrap();
+            let before = tree(fixture.dir.path());
+            let absent = fixture.dir.path().join("absent");
+            for binding in &bindings {
+                let mut invoke = fixture.params();
+                invoke.attestation_binding = binding;
+                let mut absent_invoke = fixture.params();
+                absent_invoke.attestation_binding = binding;
+                absent_invoke.toolsets_root = &absent;
+                absent_invoke.approval_dir_override = Some(absent.join("approvals"));
+                absent_invoke.grant_store_path_override = Some(absent.join("grants.toml"));
+                let mut recheck = fixture.recheck_params();
+                recheck.attestation_binding = binding;
+                let mut absent_recheck = fixture.recheck_params();
+                absent_recheck.attestation_binding = binding;
+                absent_recheck.toolsets_root = &absent;
+                absent_recheck.grant_store_path_override = Some(absent.join("grants.toml"));
+                let errors = [
+                    resolve_toolset_sign_payment_gated(&invoke).unwrap_err(),
+                    resolve_toolset_sign_payment_gated(&absent_invoke).unwrap_err(),
+                    acquire_toolset_grant_lease(&token, &recheck).unwrap_err(),
+                    acquire_toolset_grant_lease(&token, &absent_recheck).unwrap_err(),
+                ];
+                for error in errors {
+                    assert!(
+                        matches!(error, ToolsetRuntimeError::BindingMismatch),
+                        "{chain:?} {setting:?} {binding:?}: {error:?}"
+                    );
+                    assert_eq!(error.to_string(), MESSAGE);
+                }
+                assert!(!absent.exists(), "{binding:?}");
+            }
+            assert_eq!(tree(fixture.dir.path()), before, "{chain:?} {setting:?}");
+            assert_eq!(fixture.approval_count(), 0);
+            drop(writer);
+
+            // A consistent binding for another profile or chain passes the
+            // binding check and differs from the token.
+            let other_requirements = if chain.is_mainnet() {
+                requirements_for(stellar_agent_core::profile::caip2::Caip2::Testnet, None)
+            } else {
+                requirements_for(stellar_agent_core::profile::caip2::Caip2::Mainnet, None)
+            };
+            let moved = AttestationBinding::new("test", other_chain);
+            let renamed = AttestationBinding::new("other", chain.caip2_str());
+            let mut recheck = fixture.recheck_params();
+            recheck.attestation_binding = &moved;
+            recheck.requirements = other_requirements;
+            let error = acquire_toolset_grant_lease(&token, &recheck).unwrap_err();
+            assert!(
+                matches!(error, ToolsetRuntimeError::GrantInvocationMismatch),
+                "{error:?}"
+            );
+            let mut recheck = fixture.recheck_params();
+            recheck.attestation_binding = &renamed;
+            recheck.profile_name = "other";
+            let error = acquire_toolset_grant_lease(&token, &recheck).unwrap_err();
+            assert!(
+                matches!(error, ToolsetRuntimeError::GrantInvocationMismatch),
+                "{error:?}"
+            );
+
+            let lease = acquire_toolset_grant_lease(&token, &fixture.recheck_params()).unwrap();
+            assert_eq!(
+                stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence::requirements(
+                    &lease
+                ),
+                requirements
+            );
+        }
+    }
+
+    /// A lease refuses a token resolved under other protection requirements
+    /// on the same chain, in either direction, before any lock; a new
+    /// resolution under the new requirements finds the same stored grant.
+    #[test]
+    #[cfg(feature = "test-helpers")]
+    #[serial_test::serial]
+    fn a_lease_refuses_a_changed_protection_scope() {
+        use stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence;
+        use stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent;
+        use stellar_agent_core::profile::caip2::Caip2::Testnet;
+        let _storage = storage_guard();
+        let fixture = GatedGrantFixture::new();
+        let standard = requirements_for(Testnet, None);
+        let protected = requirements_for(Testnet, Some(MainnetEquivalent));
+        let first = current_token(&fixture);
+        assert_eq!(first.requirements, standard);
+
+        let mut token = first;
+        for (from, to) in [(standard, protected), (protected, standard)] {
+            assert_eq!(token.requirements, from);
+            let writer = stellar_agent_toolsets_install::lock_toolsets(fixture.dir.path()).unwrap();
+            let before = tree(fixture.dir.path());
+            let mut recheck = fixture.recheck_params();
+            recheck.requirements = to;
+            let error = acquire_toolset_grant_lease(&token, &recheck).unwrap_err();
+            assert!(
+                matches!(error, ToolsetRuntimeError::GrantInvocationMismatch),
+                "{from:?} -> {to:?}: {error:?}"
+            );
+            assert_eq!(tree(fixture.dir.path()), before);
+            drop(writer);
+
+            let grants = std::fs::read(fixture.grants_path()).unwrap();
+            let rebound = resolve_current(&fixture, to);
+            assert_eq!(rebound.grant_id(), token.grant_id());
+            assert_eq!(rebound.expires_at_unix_ms(), token.expires_at_unix_ms());
+            let lease = acquire_toolset_grant_lease(&rebound, &recheck).unwrap();
+            assert_eq!(lease.requirements(), to);
+            assert_eq!(lease.grant().grant_id(), token.grant_id());
+            drop(lease);
+            assert_eq!(std::fs::read(fixture.grants_path()).unwrap(), grants);
+            assert_eq!(fixture.approval_count(), 0);
+            token = rebound;
+        }
     }
 
     #[test]

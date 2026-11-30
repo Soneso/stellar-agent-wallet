@@ -210,15 +210,17 @@ pub fn required(doc: &DocumentMut, profile: &Profile) -> bool {
     cfg!(feature = "mainnet-write")
         && profile.chain_id.is_mainnet()
         && doc.get("version").and_then(Item::as_integer) == Some(2)
-        && doc.contains_key("mainnet")
+        && super::schema::has_protections_table(doc)
 }
 
 /// Evaluates every requirement, returning one outcome per entry of
 /// [`REQUIREMENTS`], in that order.
 ///
 /// The evaluation runs independently of the build feature, so an inspection
-/// reports every requirement. Without a `[mainnet]` table each table
-/// requirement fails with a detail naming the missing table.
+/// reports every requirement. Without a `[protections]` or `[mainnet]` table
+/// each table requirement fails with a detail naming the missing table; when
+/// both tables appear together each table requirement fails with the
+/// duplicate-table detail.
 #[must_use]
 pub fn evaluate(
     doc: &DocumentMut,
@@ -232,11 +234,10 @@ pub fn evaluate(
         Requirement::BodyVersion,
         (!version_ok).then(|| "version must be 2 with a positive integer sequence".to_owned()),
     );
-    let mainnet = doc.get("mainnet").and_then(Item::as_table_like);
-    let table_failure = if doc.contains_key("mainnet") {
-        "mainnet is not a table"
-    } else {
-        MISSING_TABLE
+    let (mainnet, table_failure) = match super::schema::protections_item(doc) {
+        Ok(Some(item)) => (item.as_table_like(), "mainnet is not a table"),
+        Ok(None) => (None, MISSING_TABLE),
+        Err(_) => (None, super::schema::BOTH_PROTECTIONS_TABLES_DETAIL),
     };
     findings.body(
         Requirement::MainnetTable,

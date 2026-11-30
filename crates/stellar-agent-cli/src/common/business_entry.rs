@@ -43,8 +43,9 @@ const UNKNOWN_OUTCOME_EXIT: i32 = 1;
 
 /// The business id a value verb enters with.
 ///
-/// A mainnet profile requires one; every other chain validates a supplied id
-/// and keeps no record of it.
+/// Every protected profile (mainnet or protected testnet) requires one;
+/// standard testnet validates an optional id. Current CLI execution routing
+/// still creates operation records only on mainnet.
 ///
 /// # Errors
 ///
@@ -430,7 +431,7 @@ pub(crate) fn replay_exit_code(view: &OperationView) -> i32 {
 pub(crate) fn replay_line(view: &OperationView) -> String {
     let mut line = format!(
         "Operation replayed: business_id {}  state {}",
-        view.business_id.as_str(),
+        view.business_id.as_ref().map_or("none", |id| id.as_str()),
         view.state.wire_name()
     );
     if let Some(result) = view.result.as_ref() {
@@ -748,7 +749,14 @@ mod tests {
     fn view(destinations: PaymentDestinations, compacted: bool) -> OperationView {
         OperationView {
             operation_id: OperationId::from_bytes([0x5a; 16]),
-            business_id: BusinessId::parse("order-7").unwrap(),
+            business_id: Some(BusinessId::parse("order-7").unwrap()),
+            provenance: stellar_agent_network::policy_state::OperationProvenance::for_requirements(
+                stellar_agent_core::profile::ProtectionRequirements::derive(
+                    stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                    None,
+                )
+                .unwrap(),
+            ),
             state: OperationState::SentOutcomeUnknown,
             tool: None,
             kind: Some(OperationKind::Pay),
@@ -854,6 +862,26 @@ mod tests {
                  destination {}  next wait\n",
                 crate::common::render::sanitize_for_table("M\u{1b}[31mé\u{7}")
             )
+        );
+    }
+
+    /// CLI replay output renders retained business ids verbatim and absent
+    /// ids distinctly as `none` in table output and `null` in JSON.
+    #[test]
+    fn retained_and_absent_ids_render_distinctly() {
+        let retained = view(PaymentDestinations::None, false);
+        assert_eq!(json_data(&retained)["business_id"], "order-7");
+        assert_eq!(
+            written(OutputFormat::Table, &retained),
+            "Operation replayed: business_id order-7  state sent_outcome_unknown  next wait\n"
+        );
+
+        let mut absent = view(PaymentDestinations::None, false);
+        absent.business_id = None;
+        assert_eq!(json_data(&absent)["business_id"], serde_json::Value::Null);
+        assert_eq!(
+            written(OutputFormat::Table, &absent),
+            "Operation replayed: business_id none  state sent_outcome_unknown  next wait\n"
         );
     }
 }

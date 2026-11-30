@@ -172,6 +172,7 @@ fn tombstone(fx: &mut Fx) {
         section.tombstones.push(WireTombstone {
             id: op.id,
             business_id: op.business_id,
+            provenance: op.provenance,
             state: OperationState::NotSent,
             result: op.result,
             intent_digest: op.intent.intent_digest(),
