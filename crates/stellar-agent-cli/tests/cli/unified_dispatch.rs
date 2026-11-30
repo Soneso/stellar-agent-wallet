@@ -357,6 +357,191 @@ fn mcp_serve_forwards_profile() {
 
 #[test]
 #[serial]
+fn mcp_profile_refusal_precedes_keyring_initialization() {
+    use stellar_agent_core::profile::{Profile, ProtectionSetting, loader};
+    for (executable, prefix) in [
+        ("stellar-agent-mcp", &[][..]),
+        ("wallet-x", &["mcp", "serve"][..]),
+    ] {
+        for case in [
+            "missing",
+            "malformed",
+            "schema",
+            "implicit",
+            "disabled",
+            "copied",
+            "overlay",
+            "key-scope",
+        ] {
+            let binary = Binary::new(executable);
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(binary.home.path());
+            let directory = binary.home.path().join("profiles");
+            std::fs::create_dir_all(&directory).unwrap();
+            let mut profile = (if case == "key-scope" {
+                Profile::builder_mainnet_named(
+                    "entry",
+                    "https://rpc.example.invalid",
+                    "s",
+                    "a",
+                    "n",
+                    "a",
+                )
+            } else {
+                Profile::builder_testnet_named(
+                    if case == "copied" { "other" } else { "entry" },
+                    "s",
+                    "a",
+                    "n",
+                    "a",
+                )
+            })
+            .protections(if matches!(case, "implicit" | "key-scope") {
+                ProtectionSetting::MainnetEquivalent
+            } else {
+                ProtectionSetting::Standard
+            })
+            .with_noop_engine()
+            .build();
+            profile.mcp_disabled = case == "disabled";
+            if case == "key-scope" {
+                let mut sibling = Profile::builder_testnet_named("sibling", "ss", "a", "nn", "a")
+                    .with_noop_engine()
+                    .build();
+                sibling.attestation_key_id = profile.attestation_key_id.clone();
+                loader::save_to_dir("sibling", &sibling, &directory).unwrap();
+            }
+            match case {
+                "missing" => {}
+                "malformed" => std::fs::write(directory.join("entry.toml"), "not = [toml").unwrap(),
+                "schema" => std::fs::write(directory.join("entry.toml"), "version = 999").unwrap(),
+                _ => {
+                    loader::save_to_dir("entry", &profile, &directory).unwrap();
+                }
+            }
+            let mut command = binary.command(prefix);
+            command.env("STELLAR_AGENT_LOG_FORMAT", "json");
+            if case == "overlay" {
+                command.env("STELLAR_AGENT_CHAIN_ID", "stellar:mainnet");
+            }
+            if case == "implicit" {
+                command.env("STELLAR_AGENT_PROFILE", "entry");
+            } else {
+                command.args(["--profile", "entry"]);
+            }
+            let output = Binary::output(&mut command).unwrap();
+            assert_eq!(output.status.code(), Some(1), "{case}: {output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let expected = match case {
+                "missing" => "validation.profile_not_found",
+                "implicit" => "profile.mainnet_requires_explicit_profile",
+                "disabled" => "mcp.disabled_per_profile",
+                "copied" => "profile.name_mismatch",
+                "overlay" => "profile.non_overlayable_field",
+                "key-scope" => "profile.key_scope_conflict",
+                _ => "validation.config_invalid",
+            };
+            let codes: Vec<_> = stderr
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter_map(|event| event["fields"]["code"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(codes, [expected], "{case}: {stderr}");
+            let trace = std::fs::read_to_string(binary.home.path().join("trace")).unwrap();
+            assert_eq!(
+                trace
+                    .lines()
+                    .filter(|line| *line == "startup:keyring-init")
+                    .count(),
+                0,
+                "{case}: {trace}"
+            );
+            for path in [
+                "headless-keyring",
+                "policy",
+                "approvals",
+                "operations",
+                "toolsets",
+                "spent",
+            ] {
+                assert!(!binary.home.path().join(path).exists(), "{case}: {path}");
+            }
+        }
+        let binary = Binary::new(executable);
+        let (responses, _) = super::unified_protocol::session_with_command(
+            binary.command(prefix),
+            "stellar_sep43_get_network",
+        );
+        assert_ne!(responses[2]["result"]["isError"], true);
+        let trace = std::fs::read_to_string(binary.home.path().join("trace")).unwrap();
+        assert_eq!(
+            trace
+                .lines()
+                .filter(|line| *line == "startup:keyring-init")
+                .count(),
+            1
+        );
+        let events: Vec<_> = trace.lines().collect();
+        assert!(
+            events
+                .iter()
+                .position(|event| *event == "startup:configuration-admitted")
+                .unwrap()
+                < events
+                    .iter()
+                    .position(|event| *event == "startup:keyring-init")
+                    .unwrap(),
+            "{trace}"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn unavailable_backend_preserves_noop_read_only_startup() {
+    for (executable, prefix) in [
+        ("stellar-agent-mcp", &[][..]),
+        ("wallet-x", &["mcp", "serve"][..]),
+    ] {
+        let binary = Binary::new(executable);
+        let mut command = binary.command(prefix);
+        command
+            .env("STELLAR_AGENT_KEYRING_BACKEND", "unavailable-backend")
+            .env("STELLAR_AGENT_LOG", "warn");
+        let (responses, stderr) =
+            super::unified_protocol::session_with_command(command, "stellar_sep43_get_network");
+        assert!(
+            stderr.contains("platform keyring store unavailable"),
+            "{stderr}"
+        );
+        assert_ne!(responses[2]["result"]["isError"], true);
+        assert!(responses[2].get("error").is_none());
+        let trace = std::fs::read_to_string(binary.home.path().join("trace")).unwrap();
+        // The process attempt fails, then Noop construction retries through
+        // ensure_platform_keyring_store. Both real attempts follow admission.
+        assert_eq!(
+            trace
+                .lines()
+                .filter(|line| *line == "startup:keyring-init")
+                .count(),
+            2
+        );
+        let events: Vec<_> = trace.lines().collect();
+        let admitted = events
+            .iter()
+            .position(|event| *event == "startup:configuration-admitted")
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| **event == "startup:keyring-init")
+                .all(|(index, _)| admitted < index)
+        );
+    }
+}
+
+#[test]
+#[serial]
 fn init_once_per_route() {
     // A newly added, uninstrumented boundary must not evade the runtime trace.
     let cli = include_str!("../../src/main.rs");
@@ -396,7 +581,7 @@ fn init_once_per_route() {
         assert_eq!(
             trace
                 .lines()
-                .filter(|line| !line.starts_with("tool:"))
+                .filter(|line| !line.starts_with("tool:") && !line.starts_with("startup:"))
                 .count(),
             4,
             "{trace}"

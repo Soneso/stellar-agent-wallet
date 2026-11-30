@@ -430,6 +430,9 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<X402AuthenticatedPaymentArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if let Some(result) = self.write_entry_refusal("stellar_x402_authenticated_payment", None) {
+            return Ok(result);
+        }
         use std::sync::Arc;
 
         use crate::tools::common::{
@@ -460,8 +463,8 @@ impl WalletServer {
             if self.mainnet_context.is_none() {
                 return Ok(crate::tools::common::x402_mainnet_signing_forbidden_result());
             }
-            // A build without the mainnet-write feature refuses a mainnet
-            // payment here.
+            // Feature-off mainnet calls already refused at entry, before halt
+            // and this context check. Enabled calls continue below.
             #[cfg(feature = "mainnet-write")]
             {
                 // A fixed test session would stand in for the authorized
@@ -482,7 +485,7 @@ impl WalletServer {
             return Ok(crate::tools::common::x402_mainnet_signing_forbidden_result());
         }
 
-        // ── Decode and validate payment_required FIRST ────────────────────────
+        // ── Decode and validate payment_required after entry admission ────────
         // The dispatch gate needs the value-carrying descriptor, which is
         // derived from this single decode. The requirements are validated in
         // full before the gate and the SEP-10 gate below, so invalid
@@ -1040,6 +1043,10 @@ impl WalletServer {
         args: X402AuthenticatedPaymentArgs,
         guard: crate::server::MainnetWriteGuard<'_>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        // Initial calls can open an operation before the later authority checkpoint.
+        if let Err(result) = self.verify_mainnet_freshness(&guard) {
+            return Ok(result);
+        }
         use crate::tools::common::{
             DispatchOutcome, GatedApprovalKind, SuppliedProof, approval_required_indistinguishable,
             authority_refusal_result, business_error_result, endpoint_refusal_result,
@@ -2039,10 +2046,7 @@ mod tests {
             code, "network.mainnet_write_forbidden",
             "mainnet refusal must carry the canonical wire code"
         );
-        assert!(
-            message.contains("network.mainnet_write_forbidden"),
-            "message must carry the canonical wire code; got: {message}"
-        );
+        assert_eq!(message, "this mainnet write is structurally refused");
         assert!(
             !text.contains("keyring") && !text.contains("unlock"),
             "refusal must fire before key access — envelope must not mention keyring/unlock: {text}"

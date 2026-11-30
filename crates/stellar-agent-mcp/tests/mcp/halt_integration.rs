@@ -73,7 +73,7 @@ const SIGNER_ACCOUNT: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGH
 const AUDIT_KEY: [u8; 32] = [0x5a; 32];
 
 /// A JSON-RPC client over the client half of a duplex stream.
-struct Client {
+pub(super) struct Client {
     write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
     next_id: u64,
@@ -82,7 +82,7 @@ struct Client {
 impl Client {
     /// Serves `server` on a fresh duplex stream and completes the MCP
     /// initialization handshake.
-    async fn connect(server: WalletServer) -> Self {
+    pub(super) async fn connect(server: WalletServer) -> Self {
         let (client_side, server_side) = tokio::io::duplex(1 << 20);
         let (server_read, server_write) = tokio::io::split(server_side);
         tokio::spawn(async move {
@@ -148,7 +148,7 @@ impl Client {
     }
 
     /// Calls `tool` with `arguments` and returns the JSON-RPC response.
-    async fn call(&mut self, tool: &str, arguments: Value) -> Value {
+    pub(super) async fn call(&mut self, tool: &str, arguments: Value) -> Value {
         self.request(
             "tools/call",
             json!({ "name": tool, "arguments": arguments }),

@@ -322,8 +322,8 @@ impl WalletServer {
     /// # Errors
     ///
     /// - `profile.halted` or `profile.halt_unreadable`: the action names a tool
-    ///   that is not read-only and the profile is halted, answered before any
-    ///   other step.
+    ///   that is not read-only and the profile is halted, after the two payment
+    ///   actions' applicable build refusal and before dispatch effects.
     /// - `network.mainnet_write_forbidden`: mainnet payment setup is incomplete,
     ///   or a mainnet action has no admitted route. Rule creation stays excluded.
     /// - `policy.engine_required` and the other dispatch-gate refusals: a non-signing
@@ -366,11 +366,11 @@ impl WalletServer {
         let toolset_name = args.toolset.clone();
         let action = args.action.clone();
 
-        // Halt check for the routed tool, repeated from the server's entry
+        // Build and halt checks, repeated from the server's entry
         // check: the action names the tool whose handler runs in this
         // process, and that tool's descriptor decides, before any gate,
         // store, keyring, or network access of the call.
-        if let Some(refusal) = self.halt_refusal_for_tool(&action) {
+        if let Some(refusal) = self.write_entry_refusal("stellar_toolset_invoke", Some(&action)) {
             return Ok(refusal);
         }
 

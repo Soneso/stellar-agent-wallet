@@ -146,32 +146,31 @@ On startup the process, in order:
    usable as a path component. An unrecognized argument or an unusable name is
    refused here, before any of the steps below run.
 3. Installs the redacting log subscriber on `stderr`.
-4. Initializes the platform keyring store. If the platform has no supported
-   keyring backend, it logs a warning and continues: the read-only and simulate
-   surface still works, and signing tools refuse at call time. A headless
-   backend that cannot be set up, such as an unknown
-   `STELLAR_AGENT_KEYRING_BACKEND` value or a missing, padded, or
-   standard-alphabet `STELLAR_AGENT_HEADLESS_KEYRING_KEY`, takes the same path:
-   the warning carries the `auth.keyring_config_invalid` cause, no keyring store
-   is registered, and the server serves without one.
-5. Loads the selected profile. When no profile was named (neither `--profile`
+4. Loads the selected profile. When no profile was named (neither `--profile`
    nor `STELLAR_AGENT_PROFILE`) and no profile file exists yet, it synthesizes
    a testnet fallback profile (the first-run case). A profile that was named but
    has no file is refused: the fallback is a testnet, `noop`-engine
    configuration, so substituting it would answer on the wrong network and
    downgrade the profile's policy engine.
-6. Refuses to start if the active profile sets `mcp_disabled = true` (the
+5. Refuses to start if the active profile sets `mcp_disabled = true` (the
    operator kill-switch), exiting 1 with `mcp.disabled_per_profile`.
-7. Refuses to start if the profile file's `policy_owner_key_id.service` names a
+6. Refuses to start if the profile file's `policy_owner_key_id.service` names a
    different profile than the one selected, the state a profile file renamed or
    copied from another profile is in. The server derives the name it uses for
    the signed policy file, the pending-approval store, and the policy-window
    state from that field, so a mismatch would read and write another profile's
    state.
-8. Refuses a mainnet profile whose keyring entries conflict with another
+7. Refuses a mainnet profile whose keyring entries conflict with another
    profile, with `profile.key_scope_conflict`. A testnet conflict logs a
    warning.
+8. Initializes the platform keyring store. An unavailable backend logs a
+   warning and leaves Noop read access available. Invalid headless settings
+   report `auth.keyring_config_invalid` and register no store.
 9. Builds the server and serves the MCP loop until the client disconnects.
+
+Selected Noop construction tolerates an unavailable owner namespace when
+unselected Noop does. V1 still requires namespace derivation and verification.
+Halted profiles can start for inspection; startup does not admit writes.
 
 You normally do not launch `stellar-agent-mcp` by hand. The MCP client spawns
 it. The command above is what the client is configured to run.
@@ -261,13 +260,15 @@ server, the operator runs `stellar-agent profile halt <name>` (see
 [`profile halt`](cli-reference/profile-and-governance.md#profile-halt-name---reason-reason)).
 The server reads the profile's halt marker at the start of every tool call
 that is not read-only, so the halt takes effect on the next call without a
-restart. A call that passed
-the check before the halt was written runs to completion.
+restart. Existing freshness checkpoints recheck halt before reading owner,
+policy, or enablement state. A call past its last check can finish.
 
-While the profile is halted, every tool whose descriptor is not read-only
-refuses with `profile.halted` before any keyring access, policy evaluation,
+After applicable build refusal, every halted tool whose descriptor is not read-only
+refuses with `profile.halted` before any call-time keyring access, policy evaluation,
 store reload, or network request. The refusal is a business error envelope; its
 message names the halt time, the operator's reason, and the resume command.
+An unresolved data root returns the business code `profile.halt_unreadable`
+at admission, before approval-directory resolution.
 Besides the signing and submitting tools, the refused set holds the simulate
 steps (`stellar_pay`, `stellar_create_account`, `stellar_trustline`,
 `stellar_claim`, `stellar_rule_create`), `stellar_mpp_charge_prepare`,
@@ -276,6 +277,12 @@ steps (`stellar_pay`, `stellar_create_account`, `stellar_trustline`,
 `stellar_sep24_interactive_url`. `stellar_toolset_invoke` applies the check to
 the tool its action routes to, so a signing action refuses and a read-only
 action answers.
+
+On actual mainnet without `mainnet-write`, the four classic prepare/commit
+pairs, both x402 payment tools, and the two toolset payment actions refuse
+before halt with `network.mainnet_write_forbidden`: `this mainnet write is structurally refused`.
+Other toolset actions keep descriptor-based halt precedence. Feature-on
+classic prepares need no enablement or write context at this entry check.
 
 These tools keep answering: `stellar_balances`, `stellar_fee_stats`,
 `stellar_dex_quote`, `stellar_approval_status`, `stellar_signed_intents_list`,
@@ -644,6 +651,11 @@ credentials, read-only use included, with `policy.mainnet_minimum_unmet` and
 table needs no approval credentials to start, and serves no mainnet write; see
 [Approval credentials](profiles.md#approval-credentials).
 Freshness compares current policy and enablement facts without advancing the pin.
+Admission and each freshness check apply build and halt refusal before verification
+reads. Settlement and current-policy queries preserve their missing-evidence fallbacks.
+Pay commit still parses asset and amount before its freshness check.
+Both x402 mainnet entries check freshness before opening an operation; their
+later approval and authority checkpoints remain in place.
 A changed binding reports `network.mainnet_write_forbidden` with
 `enablement or policy changed, restart the server`. Missing startup authority
 instead names the missing prerequisite.
@@ -1094,7 +1106,7 @@ envelope.
 | `stellar_claim_commit` | Recheck record, witness, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances for an account. | Read-only. |
 | `stellar_friendbot` | Fund a testnet account via Friendbot. HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, returns `network.friendbot_account_already_funded`. Check the balance of an account created by an earlier attempt. | Mutating, testnet-only; gated. |
-| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and update the wallet's record of it, by its receipt or, when the receipt is missing, by its reservation. The way out of `submission.tx_timeout`. A reported failure or missing transaction alone does not release possible spending. Reports `record.release_code` for an accounting disposition such as `submission.accounting_expired`, `record.settlement_evidence: "unavailable"` with an optional `record.settlement_decision_id`, and `reservation` for a hold that remains. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet the call reconciles only with the startup mainnet write context, verified policy, enablement record, profiles directory, and a successful freshness check, which refuses with `network.mainnet_write_forbidden`; without those startup prerequisites it answers from the stored state and the primary's lookup. | Reads the chain and writes the wallet's record; moves no value and never sends. Not annotated read-only. |
+| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and update the wallet's record of it, by its receipt or, when the receipt is missing, by its reservation. The way out of `submission.tx_timeout`. A reported failure or missing transaction alone does not release possible spending. Reports `record.release_code` for an accounting disposition such as `submission.accounting_expired`, `record.settlement_evidence: "unavailable"` with an optional `record.settlement_decision_id`, and `reservation` for a hold that remains. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet the call reconciles only with the startup mainnet write context, verified policy, enablement record, profiles directory, and a successful build, halt, and freshness check; without those startup prerequisites it answers from the stored state and the primary's lookup. | Reads the chain and writes the wallet's record; moves no value and never sends. Not annotated read-only. |
 
 `stellar_claim_commit` witnesses the source account and complete fresh
 claimable-balance record. It does not re-read the source trustline at commit.
@@ -1677,7 +1689,8 @@ only one approval argument returns `policy.approval_required`.
 Call 1 runs these checks. Under Allow it pays, and under RequireApproval it
 stores the pending approval:
 
-1. The entry and startup checks refuse with `network.mainnet_write_forbidden`.
+1. After build and halt admission, mainnet authority checks refuse with
+   `network.mainnet_write_forbidden`.
    They require the server's mainnet context, an admitted tool, the V1 engine,
    the verified policy and enablement, the enabled context, and the profiles
    directory.

@@ -209,6 +209,8 @@ pub fn map_keyring_operation_error(
 /// init_platform_keyring_store().expect("platform keyring unavailable");
 /// ```
 pub fn init_platform_keyring_store() -> Result<(), WalletError> {
+    // Observe the attempt here, including failures and already-installed stores.
+    stellar_agent_core::test_trace::record("startup:keyring-init");
     #[cfg(any(test, feature = "test-helpers"))]
     {
         if keyring_core::get_default_store().is_some() {

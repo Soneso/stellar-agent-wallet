@@ -273,6 +273,9 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<X402CreatePaymentArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if let Some(result) = self.write_entry_refusal("stellar_x402_create_payment", None) {
+            return Ok(result);
+        }
         use std::sync::Arc;
 
         use crate::tools::common::{
@@ -305,7 +308,7 @@ impl WalletServer {
             }
         }
 
-        // ── Decode and validate payment_required FIRST ────────────────────────
+        // ── Decode and validate payment_required after entry admission ────────
         // The dispatch gate needs the value-carrying descriptor, which is
         // derived from this single decode: the gate runs before any signing
         // and after the decode it sizes. The requirements are validated in
@@ -664,6 +667,10 @@ impl WalletServer {
         args: X402CreatePaymentArgs,
         guard: crate::server::MainnetWriteGuard<'_>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        // Initial calls can open an operation before the later authority checkpoint.
+        if let Err(result) = self.verify_mainnet_freshness(&guard) {
+            return Ok(result);
+        }
         use crate::tools::common::{DispatchOutcome, approval_required_indistinguishable};
         use stellar_agent_core::approval::subject::approval_subject_x402;
         use stellar_agent_network::mainnet::authority::{AuthorityRefusal, MainnetAuthority};
@@ -4316,9 +4323,13 @@ mod tests {
             code, "network.mainnet_write_forbidden",
             "mainnet refusal must carry the canonical wire code"
         );
-        assert!(
-            message.contains("network.mainnet_write_forbidden"),
-            "message must carry the canonical wire code; got: {message}"
+        assert_eq!(
+            message,
+            if stellar_agent_core::build_info::MAINNET_WRITE {
+                "network.mainnet_write_forbidden: mainnet writes require the V1 policy engine"
+            } else {
+                "this mainnet write is structurally refused"
+            }
         );
         assert!(
             !text.contains("keyring") && !text.contains("unlock"),

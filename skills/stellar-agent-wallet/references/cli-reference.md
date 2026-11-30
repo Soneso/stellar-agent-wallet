@@ -3,6 +3,15 @@
 See [Mainnet configurations and scope](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
 
+The four classic CLI writes reconcile the profile, check structural/build
+refusal, validate endpoint flags, then check disk halt and the loaded latch.
+Mainnet staged pay/claim refuses in both builds. Mainnet Friendbot creation returns
+`network.friendbot_mainnet_forbidden` before flags or halt in both builds.
+Without `mainnet-write`, full classic writes return `network.mainnet_write_forbidden`
+with `this mainnet write is structurally refused` before flags or halt.
+Network mismatch precedes protected endpoint-override refusal, including testnet build-only.
+Trustline has no endpoint flags. Testnet build-only keeps its halt exemption.
+
 Use MCP tools for agent payments, account creation, trustlines, and claims.
 Their paired commit tools carry the pending-store approval loop; see
 [MCP tools](mcp-tools.md). The CLI serves reads, setup, and operator ceremonies.
@@ -107,8 +116,8 @@ These recur with the same meaning across groups:
 |---|---|---|
 | `--profile <NAME>` | Selects the per-environment TOML profile (binds CAIP-2 chain, RPC, keyring entry references, thresholds, policy engine). Holds no keys; an endpoint URL can still embed a credential. | resolves `--profile` → `STELLAR_AGENT_PROFILE` → `"default"` on every command that loads a profile (`fees stats` loads only with `--profile`; `accounts deploy-c` opens its writer only with that flag) |
 | `--network <NETWORK>` | Optional assertion; must match the profile chain | profile chain |
-| `--rpc-url <URL>` | Testnet override; refused on mainnet; credentials refused; gets the keyring credential only when it equals the profile's `rpc_url` | profile endpoint |
-| `--secondary-rpc-url <URL>` | Testnet override; refused on mainnet; credentials refused; sends no keyring credential | profile secondary |
+| `--rpc-url <URL>` | Standard-testnet override; refused on protected profiles; credentials refused; gets the keyring credential only when it equals the profile's `rpc_url` | profile endpoint |
+| `--secondary-rpc-url <URL>` | Standard-testnet override; refused on protected profiles; credentials refused; sends no keyring credential | profile secondary |
 | `--timeout-seconds <SECONDS>` | Bounds submission and simulation. On `pay`, `claim`, sponsored `accounts create`, and `trustline`, it bounds the send and the confirmation poll; each CLI endpoint identity check and readiness check gets its own 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends that submission budget with `network.mainnet_authorization_refused` | `60`; on those four, the profile's `submit_timeout_seconds`, then `60` |
 | `--output <FORMAT>` | `json` (default) or `table`; not accepted on every command | `json` |
 | `--business-id <ID>` | Names one value operation on `pay`, `claim`, `trustline` and `accounts create`; required on mainnet, validated when supplied elsewhere | none |
@@ -590,12 +599,12 @@ Fee-statistics group. Subcommand: `stats`.
 
 ### `fees stats [flags]`
 
-Fetches RPC fee statistics for classic fee selection. Read-only; no mainnet gate. With `--profile`, the profile loads first and the shared endpoint rules apply: on testnet `--rpc-url` replaces the profile's endpoint, and mainnet refuses it with `profile.non_overlayable_field`. The profile's primary credential goes only to a URL equal to its `rpc_url`. Without `--profile`, use `--rpc-url`, else the testnet endpoint, with no credential. That `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`.
+Fetches RPC fee statistics for classic fee selection. Read-only; no mainnet gate. With `--profile`, the profile loads first and the shared endpoint rules apply: on standard testnet `--rpc-url` replaces the profile's endpoint, and protected profiles refuse it with `profile.non_overlayable_field`. The profile's primary credential goes only to a URL equal to its `rpc_url`. Without `--profile`, use `--rpc-url`, else the testnet endpoint, with no credential. That `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`.
 
 | Flag | Meaning | Default |
 |---|---|---|
 | `--profile <NAME>` | Profile whose RPC URL to use | none |
-| `--rpc-url <URL>` | Endpoint override. Replaces a testnet profile's endpoint and is refused with a mainnet profile; without `--profile`, an HTTPS URL without credentials | profile endpoint, or testnet without `--profile` |
+| `--rpc-url <URL>` | Endpoint override. Replaces a standard-testnet profile's endpoint and is refused with a protected profile; without `--profile`, an HTTPS URL without credentials | profile endpoint, or testnet without `--profile` |
 | `--output` | shared | `json` |
 
 ```bash
@@ -1229,7 +1238,7 @@ Missing pin uses `enroll_signer.repair_unpinned`; conflicts use
 
 `profile halt <NAME> [--reason <REASON>]` is the operator's emergency stop. It loads the profile, then writes `profiles/<name>.halt` in the data directory with `halted_at` and the reason, and records a `profile_halted` audit row. A profile that does not load is refused with the profile's load or reconciliation code and gets no marker; the reason is examined only after the profile loads. The marker is written before the row, so the halt holds even when the row cannot be written; `audit_row` in the result reports `written`, `queued`, or `not_written`. Halting again rewrites the marker. A blank `--reason` refuses with `validation.reason_empty`; one over 128 characters or with a control character refuses with `validation.reason_invalid`. A marker write or removal failure refuses with `io.halt_marker`.
 
-While the profile is halted, these refuse with `profile.halted` (exit `1`), before reading a signer or sending a request: `pay` and `claim` (each except `--build-only`), `accounts create` in both modes, `accounts deploy-c`, `trustline`, `trade`, `vault deposit` and `withdraw`, `mpp charge authorize`, `pool init`, `smart-account multicall` and `execute`, the `rules` and `signers` write verbs, `migrate-verifier` (except `--dry-run`), the four `deploy-*` commands, and `timelock schedule`, `cancel`, and `execute`. The MCP server refuses every tool that is not read-only from its next call. Read-only commands, `profile show`, `audit verify`, `profile sign-policy`, `profile policy add-counterparty`, the `enroll-*` and `rotate-*` subcommands, `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. An unreadable marker refuses the same actions with `profile.halt_unreadable`. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same set of verbs and tools after the halt check with `profile.protected_writes_unavailable`.
+After applicable structural, build, and endpoint refusals, these refuse with `profile.halted` (exit `1`), before reading a signer or sending a request: `pay` and `claim` (each except `--build-only`), `accounts create` in both modes, `accounts deploy-c`, `trustline`, `trade`, `vault deposit` and `withdraw`, `mpp charge authorize`, `pool init`, `smart-account multicall` and `execute`, the `rules` and `signers` write verbs, `migrate-verifier` (except `--dry-run`), the four `deploy-*` commands, and `timelock schedule`, `cancel`, and `execute`. The MCP server refuses every tool that is not read-only from its next call. Read-only commands, `profile show`, `audit verify`, `profile sign-policy`, `profile policy add-counterparty`, the `enroll-*` and `rotate-*` subcommands, `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. An unreadable marker refuses the same actions with `profile.halt_unreadable`. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same set of verbs and tools after the halt check with `profile.protected_writes_unavailable`.
 
 `profile resume <NAME>` loads the profile, reads the marker, appends a `profile_resumed` row, and removes the marker only after the row is written or queued in the audit outbox. A queued row is reported as `queued`, and a dropped tail of queued rows that carry no reference, such as halt and resume, is not detected before delivery. On a halted profile a marker that cannot be read, such as a directory at its path, refuses with `profile.halt_unreadable` and writes no row; the operator repairs the file or removes the path by hand. A row that cannot be appended refuses with its audit code and keeps the marker. A marker that cannot be removed after the row refuses with `io.halt_marker` and keeps the halt; fix the file and run `profile resume` again. A `profile_resumed` row records that the command ran; the marker file decides the state, and exit `1` means the profile is still halted. Resuming a profile that is not halted exits `0` with `halted: false` and `was_halted: false`.
 

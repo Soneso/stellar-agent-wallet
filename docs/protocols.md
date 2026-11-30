@@ -136,7 +136,8 @@ The scope table defines mainnet admission for each build configuration. Public S
     Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
     Mainnet Allow without proof pays in one call; a supplied proof must verify.
   - Both tools preserve the full G, C, M, or W payee, including mux ids. W requires protocol 30 or later and a facilitator that accepts W. The released `@x402/stellar` 2.30.0 facilitator accepts G, C, and M only.
-  - W eligibility runs before policy admission, operation records, approvals, and SEP-10. Endpoint identity and the mainnet supported-protocol range apply first; a supported endpoint below 30 returns `x402.muxed_contract_protocol_unsupported`.
+  - Mainnet entries verify startup freshness after write admission and before opening an operation. The later approval and authority checkpoints still recheck freshness.
+  - After entry admission, W eligibility runs before policy evaluation, operation records, approvals, and SEP-10. Endpoint identity and the mainnet supported-protocol range apply first; a supported endpoint below 30 returns `x402.muxed_contract_protocol_unsupported`.
     Before dispatch, a complete testnet approval pair maps this refusal to `policy.approval_required`.
     A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
   - Simulation decides whether the C asset accepts W. A transfer error identifies the W payee form and simulation phase under `x402.rpc_simulate_failed`.

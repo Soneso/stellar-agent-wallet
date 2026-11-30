@@ -17,7 +17,7 @@ crate = [
   {name = "stellar-agent-dex", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-headless-keyring", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-loopback-http", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-mcp", positive = 91, negative = 15, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
+  {name = "stellar-agent-mcp", positive = 91, negative = 11, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-network", positive = 222, negative = 63, mixed = 1, cfg_attr = 8, cfg_macro = 4, required_features = 2, doctest = 1, unassigned = 20},
@@ -102,5 +102,9 @@ ungated = [
   {crate = "stellar-agent-mcp", identity = "stellar-agent-mcp:tests/mcp/policy_advisory_discipline::fn selected_startup_verifies_the_installation_binding", change = "feature-independent-policy-verification"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_engine::fn build_policy_engine", change = "feature-independent-policy-verification"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:tests/network/policy_engine::fn enabled_mainnet_verifies_and_bad_binding_refuses", change = "feature-independent-policy-verification"},
+  {crate = "stellar-agent-mcp", identity = "stellar-agent-mcp:src/tools/claim::impl WalletServer::fn stellar_claim", change = "admission-before-effects"},
+  {crate = "stellar-agent-mcp", identity = "stellar-agent-mcp:src/tools/create_account::impl WalletServer::fn stellar_create_account", change = "admission-before-effects"},
+  {crate = "stellar-agent-mcp", identity = "stellar-agent-mcp:src/tools/pay::impl WalletServer::fn stellar_pay_impl", change = "admission-before-effects"},
+  {crate = "stellar-agent-mcp", identity = "stellar-agent-mcp:src/tools/trustline::impl WalletServer::fn stellar_trustline", change = "admission-before-effects"},
 ]
 moved = []

@@ -79,9 +79,11 @@ approval attestations) see `./approvals-and-audit.md` and `./security.md`.
   exiting 1 with `mcp.disabled_per_profile`.
 - The operator can halt a running server's profile with
   `stellar-agent profile halt <name>`. The server reads the halt marker at the
-  start of every tool call that is not read-only. While it exists, every tool that is not read-only
-  refuses with `profile.halted` before any keyring access, policy evaluation,
+  start of non-read-only calls after applicable build refusal. While it exists, a tool that is not read-only
+  refuses with `profile.halted` before any call-time keyring access, policy evaluation,
   store reload, or network request; the halt takes effect on the next call.
+  An unresolved data root returns the business code `profile.halt_unreadable`
+  at admission, before approval-directory resolution.
   The refused set includes the simulate steps (`stellar_pay`,
   `stellar_create_account`, `stellar_trustline`, `stellar_claim`,
   `stellar_rule_create`), `stellar_mpp_charge_prepare`,
@@ -104,6 +106,15 @@ approval attestations) see `./approvals-and-audit.md` and `./security.md`.
   same set of non-read-only tools refuses after the halt check with
   `profile.protected_writes_unavailable`, while the read-only tools and the
   resources keep answering. Stop and report the message to the operator.
+- Mainnet builds without `mainnet-write` refuse the four classic prepare/commit
+  pairs, both x402 payment tools, and both toolset payment actions before halt.
+  The code is `network.mainnet_write_forbidden`; the message is
+  `this mainnet write is structurally refused`. Other toolset actions retain halt precedence.
+  Feature-on classic prepares need no enablement or write context at entry.
+- Process startup loads and reconciles the profile, checks `mcp_disabled` and
+  key scope, then initializes the backend before policy construction.
+  Selected Noop tolerates an unavailable owner namespace whenever unselected Noop does.
+  V1 still requires namespace derivation and verification. Halted profiles can start for inspection.
 - The server refuses to start when a named profile has no profile file (it is
   never replaced by the first-run testnet fallback), when the profile name is
   not a safe path component, or when the profile file's keyring coordinates name
@@ -372,6 +383,11 @@ credentials, read-only use included, with `policy.mainnet_minimum_unmet` and
 table needs no approval credentials to start, and serves no mainnet write; see
 [Approval credentials](profiles-and-keys.md#approval-credentials).
 Freshness compares current policy and enablement facts without advancing the pin.
+Admission and freshness recheck build and halt before verification reads.
+Settlement and current-policy queries retain their missing-evidence fallbacks.
+Pay commit parses asset and amount before freshness.
+Both x402 mainnet entries check freshness before opening an operation and keep
+their later approval and authority checkpoints.
 A changed binding reports `network.mainnet_write_forbidden` with
 `enablement or policy changed, restart the server`. Missing startup authority
 instead names the missing prerequisite.
@@ -564,12 +580,12 @@ requests, key access, or state writes.
 | Tool | Purpose | Gating |
 | --- | --- | --- |
 | `stellar_pay` | Build a Payment envelope, run the SEP-29 memo-required check, mint a single-use nonce. | No signing; no submission. Mints the nonce the commit step consumes. An approval block includes `profile` and `chain_id`. A C contract or W muxed contract destination refuses with `validation.contract_payment_unavailable`, or `validation.contract_payment_memo_unsupported` with any memo argument, before any request, approval or nonce. |
-| `stellar_pay_commit` | Verify the nonce, re-check the envelope, sign from the keyring, submit. | Signs and submits. Two-phase; approval spine. On mainnet the admission and freshness refusals come first; then a contract transfer envelope refuses, then a C or W destination. The destination codes match `stellar_pay`. The envelope refuses with `validation.contract_payment_invalid` without a valid `asset`. Otherwise it refuses with `validation.contract_payment_memo_unsupported` for an envelope memo, `validation.contract_payment_unavailable` once proven, and `validation.contract_payment_invalid` when not proven. Both refuse before any decode, request or nonce use. |
+| `stellar_pay_commit` | Verify the nonce, re-check the envelope, sign from the keyring, submit. | Signs and submits. Two-phase; approval spine. On mainnet entry and admission precede asset/amount parsing, then freshness runs; then a contract transfer envelope refuses, then a C or W destination. The destination codes match `stellar_pay`. The envelope refuses with `validation.contract_payment_invalid` without a valid `asset`. Otherwise it refuses with `validation.contract_payment_memo_unsupported` for an envelope memo, `validation.contract_payment_unavailable` once proven, and `validation.contract_payment_invalid` when not proven. Both refuse before any decode, request or nonce use. |
 | `stellar_create_account` | Build the CreateAccount envelope, mint a single-use nonce. | No signing; no submission. Mints the nonce the commit step consumes. An approval block includes `profile` and `chain_id`. |
 | `stellar_create_account_commit` | Verify the nonce, re-check the envelope, sign, submit. | Signs and submits. Two-phase; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances. | Read-only. |
 | `stellar_friendbot` | Fund a testnet account via Friendbot. | Mutating, testnet-only; gated. |
-| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and, on testnet, record a reported success, by its receipt or, when the receipt is missing, by its reservation. Returns `record` (with `release_code`, `settlement_evidence: "unavailable"` and an optional `settlement_decision_id`) and `reservation`. `record` is display data and authenticates no settlement. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional transaction lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet it reconciles only with the startup mainnet write context, verified policy, enablement record, profiles directory, and a successful freshness check, which refuses with `network.mainnet_write_forbidden`; without those startup prerequisites it answers from the stored state and the primary's lookup. | Reads the chain, writes the wallet's record; moves no value and never sends. The way out of `submission.tx_timeout`. |
+| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and, on testnet, record a reported success, by its receipt or, when the receipt is missing, by its reservation. Returns `record` (with `release_code`, `settlement_evidence: "unavailable"` and an optional `settlement_decision_id`) and `reservation`. `record` is display data and authenticates no settlement. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional transaction lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet it reconciles only with the startup mainnet write context, verified policy, enablement record, profiles directory, and a successful build, halt, and freshness check; without those startup prerequisites it answers from the stored state and the primary's lookup. | Reads the chain, writes the wallet's record; moves no value and never sends. The way out of `submission.tx_timeout`. |
 
 `stellar_transaction_status` refuses with `submission.record_unavailable` when the spending-window file cannot be read.
 
@@ -1196,7 +1212,7 @@ signature and its exposure before the signed re-simulation. A returned payload
 ends it as `payload_released`; a failure before the exposure as `not_sent`,
 and a failure after it as `sent_outcome_unknown`.
 
-Call 1 omits both approval arguments. It runs the entry and startup checks, the
+Call 1 omits both approval arguments. It runs build and halt admission, mainnet authority checks, the
 requirements, `chain_id`, the approval pair, and, for the authenticated tool,
 `home_domain` validation. It then loads the enrolled signer, checks `address`,
 computes the payment digest, and evaluates local policy. A matching

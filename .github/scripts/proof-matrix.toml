@@ -369,7 +369,7 @@ builds = "feature-on"
 [[claim]]
 id = "halt.refuses_first"
 family = "halt"
-statement = "a halted profile refuses the call before any key access or request"
+statement = "after applicable structural/build and CLI endpoint refusals, a halted profile refuses before call-time key access or requests"
 applies = ["prepare", "commit", "single", "verb"]
 
 [[claim]]
@@ -1065,6 +1065,8 @@ tests = [
 claim = "halt.refuses_first"
 rows = ["mcp.pay", "mcp.pay_commit", "mcp.create_account", "mcp.create_account_commit", "mcp.claim", "mcp.claim_commit", "mcp.trustline", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence" },
   { package = "stellar-agent-mcp", target = "test:mcp", name = "halt_integration::every_tool_that_is_not_read_only_refuses_while_halted_without_signer_or_rpc" },
 ]
 
@@ -1072,6 +1074,7 @@ tests = [
 claim = "halt.refuses_first"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
+  { package = "stellar-agent-cli", target = "test:cli", name = "profile_halt::classic_structural_refusal_precedes_halt" },
   { package = "stellar-agent-cli", target = "test:cli", name = "profile_halt::every_check_site_refuses_while_halted_and_proceeds_after_resume" },
 ]
 
@@ -1081,6 +1084,8 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.pay"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence", builds = "feature-off" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "server::tests::selected_enabled_profiles_preserve_read_only_startup", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::pay_prepare_refuses_mainnet_at_entry", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::pay_v1_profile_refuses_mainnet_at_entry", builds = "feature-off" },
@@ -1090,6 +1095,8 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.create_account"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence", builds = "feature-off" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::create_account_prepare_refuses_mainnet_at_entry", builds = "feature-off" },
 ]
 
@@ -1097,6 +1104,8 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.claim"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence", builds = "feature-off" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::claim_prepare_refuses_mainnet_at_entry", builds = "feature-off" },
 ]
 
@@ -1104,6 +1113,8 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.trustline"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence", builds = "feature-off" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::trustline_prepare_refuses_mainnet_at_entry", builds = "feature-off" },
 ]
 
@@ -1111,6 +1122,8 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.pay_commit"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence", builds = "feature-off" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::pay_commit_refuses_mainnet_at_entry_on_noop_engine", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::pay_commit_refuses_mainnet_at_entry_under_allow_all_engine", builds = "feature-off" },
 ]
@@ -1119,6 +1132,8 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.create_account_commit"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence", builds = "feature-off" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::create_account_commit_refuses_mainnet_at_entry_on_noop_engine", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::create_account_commit_refuses_mainnet_at_entry_under_allow_all_engine", builds = "feature-off" },
 ]
@@ -1127,6 +1142,8 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.claim_commit"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence", builds = "feature-off" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::claim_commit_refuses_mainnet_at_entry_on_noop_engine", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::claim_commit_refuses_mainnet_at_entry_under_allow_all_engine", builds = "feature-off" },
 ]
@@ -1135,6 +1152,8 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.trustline_commit"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence", builds = "feature-off" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::trustline_commit_refuses_mainnet_at_entry_on_noop_engine", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::trustline_commit_refuses_mainnet_at_entry_under_allow_all_engine", builds = "feature-off" },
 ]
@@ -1143,6 +1162,8 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.x402_create_payment"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence", builds = "feature-off" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_create_payment::tests::mainnet_profile_refuses_before_signing_no_signature_produced", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "test:mcp", name = "proof_rows::every_single_call_row_refuses_mainnet_before_any_request", builds = "feature-off" },
 ]
@@ -1151,6 +1172,8 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.x402_authenticated_payment"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence", builds = "feature-off" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_payment::tests::mainnet_profile_refuses_before_signing_no_signature_produced", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "test:mcp", name = "proof_rows::every_single_call_row_refuses_mainnet_before_any_request", builds = "feature-off" },
 ]
@@ -1159,6 +1182,7 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
+  { package = "stellar-agent-cli", target = "test:cli", name = "profile_halt::classic_structural_refusal_precedes_halt", builds = "feature-off" },
   { package = "stellar-agent-cli", target = "test:cli", name = "profile_env_var_resolution::every_guarded_path_refuses_a_mainnet_profile_before_endpoint_contact", builds = "feature-off" },
 ]
 
@@ -1539,6 +1563,8 @@ tests = [
 claim = "halt.refuses_first"
 rows = ["mcp.toolset_pay"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence" },
   { package = "stellar-agent-mcp", target = "test:mcp", name = "halt_integration::every_tool_that_is_not_read_only_refuses_while_halted_without_signer_or_rpc" },
   { package = "stellar-agent-mcp", target = "test:mcp", name = "halt_integration::read_only_tools_and_the_profile_resource_answer_while_halted" },
 ]
@@ -1547,6 +1573,8 @@ tests = [
 claim = "halt.refuses_first"
 rows = ["mcp.toolset_pay_commit"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence" },
   { package = "stellar-agent-mcp", target = "test:mcp", name = "halt_integration::every_tool_that_is_not_read_only_refuses_while_halted_without_signer_or_rpc" },
   { package = "stellar-agent-mcp", target = "test:mcp", name = "halt_integration::read_only_tools_and_the_profile_resource_answer_while_halted" },
 ]
@@ -1555,6 +1583,8 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.toolset_pay"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence", builds = "feature-off" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "test:mcp", name = "toolset_sign_payment_gated_integration::mainnet_sign_payment_refuses_at_entry", builds = "feature-off" },
 ]
 
@@ -1562,6 +1592,8 @@ tests = [
 claim = "feature.off_build_refuses_mainnet"
 rows = ["mcp.toolset_pay_commit"]
 tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "server::tests::classic_x402_and_toolset_entries_share_build_halt_precedence", builds = "feature-off" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::mainnet_entry_refusal_tests::direct_entries_share_build_halt_precedence", builds = "feature-off" },
   { package = "stellar-agent-mcp", target = "test:mcp", name = "toolset_sign_payment_gated_integration::mainnet_sign_payment_refuses_at_entry", builds = "feature-off" },
 ]
 

@@ -1,7 +1,8 @@
 //! Source-scan pin: every CLI verb that builds a signer checks the profile's
 //! halt marker.
 //!
-//! The halt check sits in each verb, right after the profile load, because
+//! Each verb checks halt after loading the profile and applying its pure
+//! structural/build and endpoint checks, because
 //! the signer constructors are shared with the MCP server and several verbs
 //! make RPC requests before they build a signer. `profile_halt.rs` runs one
 //! invocation per existing check site and proves each refuses before any
@@ -10,7 +11,8 @@
 //! the subprocess suite does not name yet:
 //!
 //! - every production file under `src/` that calls a signer constructor also
-//!   calls `halt::ensure_not_halted(`, except the files that define those
+//!   calls `halt::ensure_not_halted(` or `ensure_cli_write_admitted(`,
+//!   except the files that define those
 //!   constructors;
 //! - in the multi-verb files `smart_account/rules.rs` and
 //!   `smart_account/signers.rs`, every function that loads the command
@@ -76,7 +78,10 @@ fn production_lines(source: &str) -> Vec<&str> {
     let all: Vec<&str> = source.lines().collect();
     let end = all
         .windows(2)
-        .position(|pair| pair[0] == "#[cfg(test)]" && pair[1].starts_with("mod "))
+        .position(|pair| {
+            pair[0] == "#[cfg(test)]"
+                && (pair[1].starts_with("mod ") || pair[1].starts_with("pub(crate) mod "))
+        })
         .unwrap_or(all.len());
     all[..end]
         .iter()
@@ -90,6 +95,47 @@ fn relative(path: &Path, root: &Path) -> String {
         .expect("path under src")
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+#[test]
+fn cli_admission_delegation_checks_disk_then_loaded_protection() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let source =
+        std::fs::read_to_string(root.join("common/profile_access.rs")).expect("helper source");
+    let lines = production_lines(&source);
+    let functions = top_level_functions(&lines);
+    let (_, body) = functions
+        .iter()
+        .find(|(name, _)| name == "ensure_cli_write_admitted")
+        .expect("production helper");
+    let body = body.join("\n");
+    let disk = body
+        .find("halt::ensure_not_halted(name)?")
+        .expect("disk halt propagates");
+    let loaded = body
+        .find("protections::runtime_write_latch(")
+        .expect("loaded latch");
+    assert!(disk < loaded);
+    assert!(body[loaded..].contains("profile.protection_requirements()"));
+    for (file, entry) in [
+        ("commands/pay.rs", "run_loaded"),
+        ("commands/claim.rs", "claim_outcome_loaded"),
+        ("commands/accounts/create.rs", "run_with_dependencies"),
+        ("commands/trustline.rs", "run_with_dependencies"),
+    ] {
+        let source = std::fs::read_to_string(root.join(file)).expect("caller source");
+        let lines = production_lines(&source);
+        let functions = top_level_functions(&lines);
+        let (_, body) = functions
+            .iter()
+            .find(|(name, _)| name == entry)
+            .expect("production caller");
+        assert!(
+            body.iter()
+                .any(|line| line.contains("ensure_cli_write_admitted(")),
+            "{file}::{entry}"
+        );
+    }
 }
 
 /// The top-level functions of `lines` as `(name, body lines)`, split at each
@@ -133,7 +179,10 @@ fn every_signer_building_file_checks_the_halt_marker() {
             continue;
         }
         signer_files.push(name.clone());
-        if !lines.iter().any(|line| line.contains(HALT_CHECK)) {
+        if !lines
+            .iter()
+            .any(|line| line.contains(HALT_CHECK) || line.contains("ensure_cli_write_admitted("))
+        {
             violations.push(format!(
                 "{name}: builds a signer and never checks the halt marker"
             ));
@@ -169,7 +218,9 @@ fn every_write_verb_in_the_multi_verb_files_checks_the_halt_marker() {
                 continue;
             }
             checked += 1;
-            if !body.iter().any(|line| line.contains(HALT_CHECK)) {
+            if !body.iter().any(|line| {
+                line.contains(HALT_CHECK) || line.contains("ensure_cli_write_admitted(")
+            }) {
                 violations.push(format!(
                     "{file}::{function} loads the profile and never checks the halt marker"
                 ));

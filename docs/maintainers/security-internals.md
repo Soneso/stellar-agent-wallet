@@ -1058,15 +1058,19 @@ marker or the new one.
   check. The server looks that name up exactly as sent, before dispatch. The
   handler repeats the check on the same unsanitized name before its gates. A
   dispatcher call without a string `action` is checked as the dispatcher. A
-  direct call that is not read-only reads the marker once; a routed one that
-  is not read-only reads it at both checks. The check runs before the policy gate, the window-store reload,
+  classic or x402 handler repeats the shared entry check. Payment toolsets
+  repeat it before routing. The check runs before the policy gate, the window-store reload,
   the reconcile pass, the keyring, and the network reads that some commit
   tools make before their gate. The marker is read on every such call and
   the profile is not reloaded, so a halt written while the server runs refuses the
-  next call, and a call that passed the check runs to completion.
-- **CLI.** Each verb that signs or submits checks the marker right after it
-  loads its profile, before its network context, keyring, policy engine,
-  signer, and first request. The check is not inside the signer constructors:
+  next call. Freshness checks repeat build and halt admission before owner,
+  policy, and enablement reads. A call past its last check can finish.
+  The eight classic entries, two x402 entries, and two toolset payment actions
+  refuse unsupported mainnet builds before halt. Other routed actions retain halt precedence.
+- **CLI.** The four classic writes check structural/build refusals, then endpoint
+  flags, then disk halt and the loaded latch after reconciliation. The checks
+  precede the keyring, policy engine, signer, and first request.
+  Other writes retain their existing halt checks. The check is not inside signer constructors:
   they are shared with the MCP server, which would then read the marker twice
   per call, and several verbs make RPC requests before they build a signer.
   `crates/stellar-agent-cli/tests/cli/profile_halt.rs` runs one invocation per check site on a halted
@@ -1099,7 +1103,9 @@ Any other lookup or read error refuses fail-closed, a directory without search
 permission and a dangling symlink included. In `stellar-agent-mcp`,
 `halt_refusal_for_tool` also runs `runtime_write_latch` against the profile the
 server's security checks read, so a protected testnet profile keeps refusing
-even if the file changes on disk.
+even if the file changes on disk. CLI `ensure_cli_write_admitted` checks disk
+halt first and then the loaded protections for pay, claim, creation, and trustline.
+Missing or downgraded files therefore cannot weaken either loaded snapshot.
 
 ### Audit rows
 
@@ -2992,8 +2998,10 @@ the record. A producer lock serializes that sequence; consent paths never take
 it. Acquisition uses the inbox's five attempts with 20 milliseconds between
 attempts. A preparation that still finds the lock held after those attempts
 refuses with `approval.writer_locked`; retry with the same business id. The
-approval directory and initial inbox-open failures use the MCP protocol error
-channel with `approval.store_error`, as inbox insertion failures do.
+approval directory and initial inbox-open failures after entry admission use
+the MCP protocol error channel with `approval.store_error`, as inbox insertion
+failures do. An unresolved data root refuses at admission with the business
+code `profile.halt_unreadable`, before approval-directory resolution.
 The open retains the prepare decision and the entry's signed interval as its rule
 lifetime. After an open error, authenticated status determines whether cleanup
 is safe. A committed record keeps its nonce; a competing record returns its

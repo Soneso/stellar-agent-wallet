@@ -345,8 +345,11 @@ commit actions. See `references/toolsets-feature.md`.
 ## 9. Safety model
 
 - The operator can halt a profile with `stellar-agent profile halt <name>`, the
-  emergency stop. While it is halted, every tool that is not read-only refuses
-  with `profile.halted`, and so does every CLI verb that signs or submits. The
+  emergency stop. Classic CLI mode and build refusals run first, then network
+  and endpoint flags, then the write halt check. Protected profiles refuse RPC
+  endpoint flags, including equal values. MCP classic, x402 and toolset payment
+  entries check build capability before halt. Calls that reach the halt check
+  refuse with `profile.halted` while halted. The
   halt takes effect on the next call of a running server. A halt marker that
   cannot be read refuses with `profile.halt_unreadable`. Read-only tools and
   the resources keep answering, and `mcp-resource://profiles/<name>` reports

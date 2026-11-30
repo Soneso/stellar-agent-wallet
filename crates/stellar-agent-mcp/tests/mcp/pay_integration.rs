@@ -5436,16 +5436,13 @@ async fn the_gate_reconcile_client_is_the_only_other_client_a_v1_round_trip_buil
     let mut server = WalletServer::new(profile.clone()).expect("WalletServer::new");
     let profile_name = server.profile_name_for_approval();
     let profiles = stellar_agent_core::profile::loader::default_profile_dir().unwrap();
-    std::fs::create_dir_all(&profiles).unwrap();
-    std::fs::write(
-        profiles.join(format!("{profile_name}.toml")),
-        format!(
-            "chain_id = \"stellar:testnet\"\nrpc_url = {:?}\nsecondary_rpc_url = {:?}\n",
-            stored_primary.uri(),
-            stellar_agent_test_support::second_loopback_host(&stored_secondary.uri()),
-        ),
-    )
-    .unwrap();
+    let mut stored_profile = profile.clone();
+    stored_profile.rpc_url = stored_primary.uri();
+    stored_profile.secondary_rpc_url = Some(stellar_agent_test_support::second_loopback_host(
+        &stored_secondary.uri(),
+    ));
+    stellar_agent_core::profile::loader::save_to_dir(&profile_name, &stored_profile, &profiles)
+        .unwrap();
     let window =
         stellar_agent_network::policy_state::PersistedWindowStore::for_profile(&profile_name);
     window.record_and_persist(&profile, &[]).unwrap();
@@ -5584,16 +5581,13 @@ async fn the_gate_reconcile_client_reads_the_primary_credential() {
     profile.secondary_rpc_url = Some(caller_secondary.uri());
     crate::common::bind_rpc_credential(&mut profile, ProviderRole::Secondary, true);
     let profiles = stellar_agent_core::profile::loader::default_profile_dir().unwrap();
-    std::fs::create_dir_all(&profiles).unwrap();
-    std::fs::write(
-        profiles.join(format!("{profile_name}.toml")),
-        format!(
-            "chain_id = \"stellar:testnet\"\nrpc_url = {:?}\nsecondary_rpc_url = {:?}\n",
-            stored_primary.uri(),
-            stellar_agent_test_support::second_loopback_host(&stored_secondary.uri()),
-        ),
-    )
-    .unwrap();
+    let mut stored_profile = profile.clone();
+    stored_profile.rpc_url = stored_primary.uri();
+    stored_profile.secondary_rpc_url = Some(stellar_agent_test_support::second_loopback_host(
+        &stored_secondary.uri(),
+    ));
+    stellar_agent_core::profile::loader::save_to_dir(&profile_name, &stored_profile, &profiles)
+        .unwrap();
     let mut server = WalletServer::new(profile.clone()).unwrap();
     server.set_policy_engine_for_test(Arc::new(per_period_cap_engine(
         &["stellar_pay", "stellar_pay_commit"],

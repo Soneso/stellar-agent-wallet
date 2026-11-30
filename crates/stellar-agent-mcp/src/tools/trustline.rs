@@ -632,12 +632,7 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<StellarTrustlineArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        #[cfg(not(feature = "mainnet-write"))]
-        if self.context.chain_id.is_mainnet()
-            && let Err(result) = self.mainnet_write_admission(
-                stellar_agent_network::mainnet::MainnetConsumer::McpTrustline,
-            )
-        {
+        if let Some(result) = self.write_entry_refusal("stellar_trustline", None) {
             return Ok(result);
         }
         let mut args_value = json!({
@@ -1338,6 +1333,9 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<StellarTrustlineCommitArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if let Some(result) = self.write_entry_refusal("stellar_trustline_commit", None) {
+            return Ok(result);
+        }
         let mainnet = if self.context.chain_id.is_mainnet() {
             let guard = match self.mainnet_write_admission(
                 stellar_agent_network::mainnet::MainnetConsumer::McpTrustline,

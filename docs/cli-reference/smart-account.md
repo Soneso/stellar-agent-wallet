@@ -4,7 +4,7 @@ See [Mainnet configurations and scope](../getting-started.md#mainnet-configurati
 for build configuration, admitted operations, and exclusions.
 
 The chain and endpoints come from the resolved profile. Optional `--network` must equal the profile's chain.
-Optional RPC flags override testnet endpoints; a mainnet profile refuses either RPC flag, including equal values.
+Optional RPC flags override standard-testnet endpoints; a protected profile refuses either RPC flag, including equal values.
 Without a secondary flag, the profile's `secondary_rpc_url` applies. RPC flags refuse URLs containing credentials.
 
 Only the endpoints stored in the profile authorize charge closure. Endpoint overrides can bound signatures but cannot close charges.
@@ -252,7 +252,7 @@ Flags:
 - `--account <C_STRKEY>` (required).
 - `--rule-id <U32>` (required): rule whose pins to verify.
 - `--source-account <G_STRKEY>` (optional): an existing account to use as the simulation source. A malformed value refuses with `validation.address_invalid` before the audit log opens and before any RPC.
-- `--rpc-url <URL>`: optional testnet override; absent uses the profile endpoint. Mainnet profiles refuse the flag.
+- `--rpc-url <URL>`: optional standard-testnet override; absent uses the profile endpoint. Protected profiles refuse the flag.
 - Shared: `--profile`, `--network`, `--secondary-rpc-url`, `--timeout-seconds`, `--output`.
 
 Envelope: `{ smart_account, rule_id, verifier_pin_status, policy_pin_status, pinned_verifier_hashes, pinned_policy_hashes, observed_verifier_hashes, observed_policy_hashes, observed_verifier_executable?, observed_policy_executable?, pinned_verifier_executable_refs?, pinned_policy_executable_refs?, mutable_override, unknown_override, unavailable_reason?, chain_id }`. Each hash is the full code hash as 64 lowercase hex characters. An `observed_*_hashes` entry is `null` for a contract with no Wasm code or an external reference with no live tag entry, which have no hash. `observed_*_executable` is aligned with `observed_*_hashes`: an entry is the bounded summary of an external-reference executable (owner, tag and resolved hash) or `no code`, and `null` for a plain WASM executable. `pinned_*_executable_refs` is aligned with `pinned_*_hashes`: an entry is the pinned external reference (`owner_redacted`, `tag`, `ref_key_hex`, `resolved_hash`) and `null` for a position pinned by its WASM hash. The four fields are omitted when empty.
@@ -765,7 +765,7 @@ Flags:
 - `--profile <NAME>`: see [Profile](index.md#profile).
 - `--account-index <INDEX>`: Ledger BIP-44 index. Default `0`.
 - `--network <NETWORK>`: optional assertion that must match the profile chain.
-- `--rpc-url <URL>`: optional testnet override; absent uses the profile endpoint. Mainnet profiles refuse the flag.
+- `--rpc-url <URL>`: optional standard-testnet override; absent uses the profile endpoint. Protected profiles refuse the flag.
 - `--fee <STROOPS|auto[:pNN]>` (optional): explicit per-op stroop fee, or `auto`
   (p95), or `auto:p50` / `auto:p75` / `auto:p95` / `auto:p99`.
   Absent uses the command default of 100 stroops; the profile fee is not read.
@@ -904,8 +904,8 @@ Flags:
 
 - `--account <C_STRKEY>` (required): smart-account to query.
 - `--source-account <G_STRKEY>` (optional): simulation source account. On testnet it defaults to a well-known funded interop deployer; on mainnet it is required, and its absence refuses with `validation.address_invalid`. The account is never debited.
-- `--rpc-url <URL>`: optional testnet override; absent uses the profile endpoint. Mainnet profiles refuse the flag.
-- `--secondary-rpc-url <URL>`: accepted, logged with a warning, and ignored; `list-rules` reads through the primary endpoint only. Mainnet profiles refuse the flag.
+- `--rpc-url <URL>`: optional standard-testnet override; absent uses the profile endpoint. Protected profiles refuse the flag.
+- `--secondary-rpc-url <URL>`: on standard testnet, accepted, logged with a warning, and ignored; `list-rules` reads through the primary endpoint only. Protected profiles refuse the flag.
 - `--network <NETWORK>`: optional assertion that must match the profile chain.
 - `--profile <NAME>`.
 - `--max-scan-id <N>`: override the scan upper bound. Must be in `1..=10000`; values outside that range are rejected at parse time. When unset, the profile value is used, else `50`.

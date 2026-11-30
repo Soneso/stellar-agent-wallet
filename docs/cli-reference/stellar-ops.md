@@ -3,6 +3,17 @@
 See [Mainnet configurations and scope](../getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
 
+For `pay`, `claim`, `accounts create`, and `trustline`, reconciled profile
+loading precedes pure structural and build refusals. These precede endpoint
+flags, then disk halt and the loaded profile's write latch.
+Mainnet staged pay/claim modes refuse in both builds. Mainnet Friendbot creation
+returns `network.friendbot_mainnet_forbidden` before flags or halt in both builds.
+Without `mainnet-write`, the four full sponsored write entries return
+`network.mainnet_write_forbidden`: `this mainnet write is structurally refused`.
+Network mismatch precedes endpoint-override refusal. Protected testnet and mainnet
+refuse RPC overrides with `profile.non_overlayable_field`, including testnet build-only.
+Trustline exposes no endpoint flags. Testnet build-only keeps its halt exemption.
+
 This page documents the everyday Stellar operations exposed by the `stellar-agent` CLI: creating and funding accounts, deploying a smart-account contract, sending payments, reading balances, managing trustlines, funding via Friendbot, reading fee statistics, and managing the counterparty resolution cache.
 
 The binary is `stellar-agent`. It is also discoverable as a `stellar-cli` plugin, so when `stellar` is installed the same command runs as `stellar agent <command> ...`. The examples here use the direct form.
@@ -114,7 +125,7 @@ Several flags recur across the commands on this page with the same meaning. Thei
 
 - `--profile <NAME>`: selects the [profile](../concepts.md). Every command on this page that loads a profile resolves it in the order the index documents: the flag, then `STELLAR_AGENT_PROFILE`, then `"default"`. For `accounts create`, `pay`, and `claim` a profile that resolves to no file is synthesized only when no name was given. For these commands, a name you supplied through the flag or the variable is refused if its file does not exist. `accounts deploy-c` resolves its network from the profile and opens its writer only with `--profile`. `fees stats` loads a profile only with `--profile`. Each command's table states its own default.
 - `--network <NETWORK>`: optional assertion of the loaded profile's chain; a mismatch refuses before signing.
-- `--rpc-url <URL>`: optional testnet endpoint override; mainnet profiles refuse its presence. Without it, the profile endpoint applies. Credentials are refused. An overriding URL gets the keyring credential only when it equals the profile's `rpc_url`.
+- `--rpc-url <URL>`: optional standard-testnet endpoint override; protected profiles refuse its presence. Without it, the profile endpoint applies. Credentials are refused. An overriding URL gets the keyring credential only when it equals the profile's `rpc_url`.
 - `--output <FORMAT>`: `json` (default) or `table`.
 - `--business-id <ID>`: names one value operation on `pay`, `claim`, `trustline` and `accounts create`. Required on mainnet; see [Mainnet actions](#mainnet-actions).
 - `--timeout-seconds <SECONDS>`: bounds submission. On sponsored `accounts create`, `pay`, `claim`, and `trustline`, it bounds the send and the confirmation poll. Default: the profile's `submit_timeout_seconds` on those four commands, then `60`.
@@ -186,7 +197,7 @@ Argument groups (enforced by the parser):
 | `--fee <STROOPS\|auto[:pNN]>` | Sponsored per-op fee | optional | command default (100) |
 | `--business-id <ID>` | Business id naming the operation; echoed on success on mainnet and testnet, including Friendbot mode on testnet | mainnet | none |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout (sponsored mode) | optional | profile `submit_timeout_seconds`, else `60` |
-| `--rpc-url <URL>` | Testnet RPC override; refused on mainnet | optional | profile endpoint |
+| `--rpc-url <URL>` | Standard-testnet RPC override; protected profiles refuse | optional | profile endpoint |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
 
 The sponsor's public key must match the signer. A mismatch fails before submission.
@@ -255,7 +266,7 @@ Argument groups (enforced by the parser):
 | `--salt-random` | Generate a fresh random 32-byte salt | one of the salt group | random when `--salt-hex` absent |
 | `--profile <NAME>` | Profile supplying the chain and endpoints; the explicit flag also opens the audit writer | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
-| `--rpc-url <URL>` | Testnet RPC override; refused on mainnet | optional | profile endpoint |
+| `--rpc-url <URL>` | Standard-testnet RPC override; protected profiles refuse | optional | profile endpoint |
 | `--fee <STROOPS\|auto[:pNN]>` | Classic per-op fee; see [Shared flags](#shared-flags) | optional | command default (100) |
 | `--timeout-seconds <SECONDS>` | Submission timeout | optional | `60` |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
@@ -401,7 +412,7 @@ Argument groups (enforced by the parser):
 | `--business-id <ID>` | Business id naming the operation; see [Mainnet actions](#mainnet-actions) | mainnet | none |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout | optional | profile `submit_timeout_seconds`, else `60` |
-| `--rpc-url <URL>` | Testnet RPC override; refused on mainnet | optional | profile endpoint |
+| `--rpc-url <URL>` | Standard-testnet RPC override; protected profiles refuse | optional | profile endpoint |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
 | `--use-oz-relayer` | Opt into the OZ Relayer path (not implemented; declines) | optional | `false` |
 
@@ -496,7 +507,7 @@ included: the balance was already claimed, or the id is wrong.
 | `--business-id <ID>` | Business id naming the operation; see [Mainnet actions](#mainnet-actions) | mainnet | none |
 | `--network <NETWORK>` | Must match the profile chain | optional | profile chain |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout | optional | profile `submit_timeout_seconds`, else `60` |
-| `--rpc-url <URL>` | Testnet RPC override; refused on mainnet | optional | profile endpoint |
+| `--rpc-url <URL>` | Standard-testnet RPC override; protected profiles refuse | optional | profile endpoint |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
 
 Example: claim a balance received from a payment sender. Run this line on its own, paste the claiming account's seed when prompted, and press Enter:
@@ -619,12 +630,12 @@ Fee-statistics group. Subcommand: `stats`.
 Fetches Stellar RPC fee statistics, the helper behind classic fee selection.
 
 - Signing: Read-only; no signing key access. With `--profile`, the client loads the profile's RPC provider credential from the keyring when one is configured and the URL it reads equals the profile's `rpc_url`.
-- Network: With `--profile`, load the profile and apply the [shared endpoint rules](index.md#rpc-endpoints). On testnet `--rpc-url` replaces the profile's endpoint; on mainnet it refuses with `profile.non_overlayable_field`. Without `--profile`, use `--rpc-url`, else the testnet endpoint. Without a profile, `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`.
+- Network: With `--profile`, load the profile and apply the [shared endpoint rules](index.md#rpc-endpoints). On standard testnet `--rpc-url` replaces the profile's endpoint; on protected profiles it refuses with `profile.non_overlayable_field`. Without `--profile`, use `--rpc-url`, else the testnet endpoint. Without a profile, `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
 | `--profile <NAME>` | Profile whose RPC URL to use | optional | none (falls back to testnet default) |
-| `--rpc-url <URL>` | Endpoint override. Replaces a testnet profile's endpoint and is refused with a mainnet profile; without `--profile`, an HTTPS URL without credentials | optional | profile endpoint, or testnet without `--profile` |
+| `--rpc-url <URL>` | Endpoint override. Replaces a standard-testnet profile's endpoint and is refused with a protected profile; without `--profile`, an HTTPS URL without credentials | optional | profile endpoint, or testnet without `--profile` |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
 
 Example: print fee stats as a table:

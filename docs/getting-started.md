@@ -856,8 +856,8 @@ Other common flags:
 - `--fee <STROOPS|auto[:pNN]>`: classic fee per operation.
 - `--timeout-seconds <SECONDS>`: the send and confirmation timeout; defaults
   to the profile's `submit_timeout_seconds`, then 60 seconds.
-- `--rpc-url <URL>`: overrides a testnet profile's endpoint; refused on a
-  mainnet profile. The endpoint comes from the profile when absent.
+- `--rpc-url <URL>`: overrides a standard-testnet profile's endpoint; refused on
+  a protected profile. The endpoint comes from the profile when absent.
 - `--output <FORMAT>`: `json` (default) or `table`.
 
 ### The unlock window

@@ -54,15 +54,15 @@ The selected name must also be the name the profile file carries. Every command 
 ### Network
 
 Transaction commands read the chain from the resolved profile. An unnamed, missing profile uses the zero-config testnet profile.
-`--network <NETWORK>` optionally asserts `testnet` or `mainnet`, case-insensitive. A value differing from the profile refuses with `profile.network_flag_mismatch` before the command's structural mainnet refusal.
+`--network <NETWORK>` optionally asserts `testnet` or `mainnet`, case-insensitive. A value differing from the profile refuses with `profile.network_flag_mismatch`. For `pay`, `claim` and `accounts create`, mode and build refusals precede network and endpoint flags, which precede the write halt check. Mainnet Friendbot refusal also precedes these flags. `trustline` checks the build before halt and has no endpoint flags.
 
 `balances` keeps its endpoint-based selection, standalone `friendbot` keeps its testnet-class network selector, and `profile init --network` selects the chain for a new file.
 `trustline` reads its chain from the profile.
 
 ### RPC endpoints
 
-`--rpc-url <URL>` and `--secondary-rpc-url <URL>` are optional. Without a flag, each endpoint comes from the profile.
-On testnet, a flag replaces its profile field. On mainnet, either flag refuses with `profile.non_overlayable_field`, including an equal value. The same code refuses environment and programmatic overlays outside their classes; see [Loader source order](../profiles.md#loader-source-order).
+`--rpc-url <URL>` and `--secondary-rpc-url <URL>` are optional on commands that expose them; `pay` exposes only `--rpc-url`. Without a flag, each endpoint comes from the profile.
+On standard testnet, a flag replaces its profile field. On protected profiles, either flag refuses with `profile.non_overlayable_field`, including an equal value. The same code refuses environment and programmatic overlays outside their classes; see [Loader source order](../profiles.md#loader-source-order).
 RPC URL flags refuse credentials. Configure credentialed endpoints in the profile.
 An overriding URL gets the keyring credential only when it equals the profile's `rpc_url`.
 Store a provider key with `profile enroll-rpc-credential` (see [Provider credentials](../profiles.md#provider-credentials)).
@@ -235,7 +235,7 @@ Authorized signing and submission independently check sealed authorization.
 
 ## Halted-profile refusal
 
-`stellar-agent profile halt <name>` stops the agent actions on a profile that sign or submit until `stellar-agent profile resume <name>` runs. While the profile is halted, every verb that signs or submits refuses with `profile.halted` and exits `1`. The refusal comes after the profile load and before the verb reads a signer or sends a request. The message names the halt time, the operator's reason, and the resume command. A halt marker that exists but cannot be read refuses the same verbs with `profile.halt_unreadable`.
+`stellar-agent profile halt <name>` stops the agent actions on a profile that sign or submit until `stellar-agent profile resume <name>` runs. After applicable structural, build, and endpoint refusals, every halted verb that signs or submits refuses with `profile.halted` and exits `1`. The refusal comes after the reconciled profile load and before the verb reads a signer or sends a request. The message names the halt time, the operator's reason, and the resume command. A halt marker that exists but cannot be read refuses the same verbs with `profile.halt_unreadable`.
 
 Read-only commands, `pay --build-only`, `claim --build-only`, `smart-account migrate-verifier --dry-run`, the operator ceremonies (`profile sign-policy`, `profile enroll-*`, `profile rotate-*`), `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. [`profile halt`](profile-and-governance.md#profile-halt-name---reason-reason) lists every refused verb. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same verbs after the halt check with `profile.protected_writes_unavailable`.
 

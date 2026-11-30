@@ -79,6 +79,146 @@ const UNSET_SECRET_ENV: &str = "STELLAR_AGENT_HALT_TEST_UNSET_SECRET";
 /// A 32-byte hex value for the hash and operation arguments.
 const HEX32: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 
+#[test]
+#[serial]
+fn classic_structural_refusal_precedes_halt() {
+    use stellar_agent_core::profile::halt;
+    for unreadable in [false, true] {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = Profile::builder_mainnet_named(
+            PROFILE,
+            "https://rpc.example.invalid",
+            "s",
+            "a",
+            "n",
+            "a",
+        )
+        .with_noop_engine()
+        .build();
+        save_new_to_dir(PROFILE, &profile, &home.path().join("profiles")).unwrap();
+        if unreadable {
+            std::fs::create_dir(halt::halt_path(home.path(), PROFILE).unwrap()).unwrap();
+        } else {
+            halt::write_halt(home.path(), PROFILE, &halt::HaltMarker::now(None).unwrap()).unwrap();
+        }
+        for verb in ["pay", "claim", "accounts", "trustline"] {
+            for stage in 0..if matches!(verb, "pay" | "claim") {
+                4
+            } else if verb == "accounts" {
+                2
+            } else {
+                1
+            } {
+                for flags in [false, true] {
+                    let mut args = match verb {
+                        "pay" => vec!["pay", NEW_ACCOUNT_G, "1 XLM"],
+                        "claim" => vec!["claim", HEX32, "--source", ACCOUNT_G],
+                        "accounts" if stage == 1 => vec!["accounts", "create", NEW_ACCOUNT_G],
+                        "accounts" => vec![
+                            "accounts",
+                            "create",
+                            NEW_ACCOUNT_G,
+                            "--sponsor",
+                            ACCOUNT_G,
+                            "--starting-balance",
+                            "1 XLM",
+                        ],
+                        _ => vec!["trustline", "--from", ACCOUNT_G, "--asset", "USDC"],
+                    };
+                    args.extend(["--profile", PROFILE]);
+                    if matches!(verb, "pay" | "claim") {
+                        match stage {
+                            1 => args.extend(["--sign-only", "invalid"]),
+                            2 => args.extend(["--submit-only", "invalid"]),
+                            3 => args.push("--build-only"),
+                            _ => {}
+                        }
+                    } else if verb == "accounts" && stage == 1 {
+                        args.push("--fund-with-friendbot");
+                    }
+                    if flags && verb != "trustline" {
+                        args.extend([
+                            "--network",
+                            "testnet",
+                            "--rpc-url",
+                            "http://override.invalid",
+                        ]);
+                    }
+                    let run = run_in(home.path(), &args);
+                    let expected = if verb == "accounts" && stage == 1 {
+                        "network.friendbot_mainnet_forbidden"
+                    } else if (matches!(verb, "pay" | "claim") && stage > 0)
+                        || !stellar_agent_core::build_info::MAINNET_WRITE
+                    {
+                        "network.mainnet_write_forbidden"
+                    } else if flags && verb != "trustline" {
+                        "profile.network_flag_mismatch"
+                    } else if unreadable {
+                        "profile.halt_unreadable"
+                    } else {
+                        "profile.halted"
+                    };
+                    assert_eq!(run.code, 1, "{}", run.describe());
+                    assert_eq!(
+                        run.error_code(),
+                        Some(expected),
+                        "{args:?}: {}",
+                        run.describe()
+                    );
+                    assert!(!home.path().join("headless-keyring").exists());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn protected_endpoint_overrides_refuse_before_build_only_effects() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let profile = Profile::builder_testnet_named(PROFILE, "s", "a", "n", "a")
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .rpc_url("https://rpc.example.invalid")
+        .with_noop_engine()
+        .build();
+    save_new_to_dir(PROFILE, &profile, &home.path().join("profiles")).unwrap();
+    for mut args in [
+        vec!["pay", NEW_ACCOUNT_G, "1 XLM", "--build-only"],
+        vec!["claim", HEX32, "--source", ACCOUNT_G, "--build-only"],
+        vec![
+            "accounts",
+            "create",
+            NEW_ACCOUNT_G,
+            "--sponsor",
+            ACCOUNT_G,
+            "--starting-balance",
+            "1 XLM",
+        ],
+        vec!["accounts", "create", NEW_ACCOUNT_G, "--fund-with-friendbot"],
+    ] {
+        args.extend(["--profile", PROFILE, "--rpc-url", "http://override.invalid"]);
+        let run = run_in(home.path(), &args);
+        assert_eq!(run.code, 1);
+        assert_eq!(
+            run.error_code(),
+            Some("profile.non_overlayable_field"),
+            "{args:?}: {}",
+            run.describe()
+        );
+        assert!(
+            run.envelope["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("rpc_url")
+        );
+        for directory in ["headless-keyring", "policies", "approvals", "operations"] {
+            assert!(!home.path().join(directory).exists());
+        }
+    }
+}
+
 /// Output of one child invocation.
 struct Run {
     code: i32,

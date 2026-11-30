@@ -290,7 +290,7 @@ secret.
 | `version` | integer | yes | none | Schema version. Must be `3` for a protected testnet profile (`protections = "mainnet-equivalent"`) and `2` for every other valid profile. |
 | `chain_id` | string (CAIP-2) | yes | none | `stellar:testnet` or `stellar:mainnet`. Drives passphrase resolution and the mainnet-write gate. |
 | `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and refuses signing and submission actions with `profile.protected_writes_unavailable`. Not overlayable. |
-| `rpc_url` | string (URL) | on mainnet | testnet endpoint | Profile endpoint used by transaction commands. Omitted testnet values use `https://soroban-testnet.stellar.org`. Mainnet has no default endpoint, so a mainnet profile must set this field. Follows the endpoint rule in [Loader source order](#loader-source-order): `http` or `https`, and on mainnet `https` with no username or password. Mainnet endpoint flags are refused, and overlays are refused on mainnet and protected testnet profiles. `[providers.primary]` names its operator and host and can name a keyring credential for this endpoint. |
+| `rpc_url` | string (URL) | on mainnet | testnet endpoint | Profile endpoint used by transaction commands. Omitted testnet values use `https://soroban-testnet.stellar.org`. Mainnet has no default endpoint, so a mainnet profile must set this field. Follows the endpoint rule in [Loader source order](#loader-source-order): `http` or `https`, and on mainnet `https` with no username or password. Mainnet and protected testnet profiles refuse endpoint flags and overlays. `[providers.primary]` names its operator and host and can name a keyring credential for this endpoint. |
 | `network_passphrase` | string | resolved | from `chain_id` | The Stellar network passphrase. Resolved from `chain_id`; **not overridable** from the TOML or overlays. Surfaced for callers. |
 
 ### Signer and nonce references
@@ -562,7 +562,7 @@ The host predicate is a naming convention, not a proof; the operator attestation
 On testnet, records may be absent or assert false; present records still need an operator and matching host.
 Environment and programmatic URL overlays are checked against a present file record.
 Changing such an overlay to another host requires updating the file record.
-CLI flags and the `stellar_fee_stats` `rpc_url` input override after loading, are not checked against these records, and get the primary credential only when the value equals the profile's `rpc_url`.
+CLI endpoint flags are available only on standard testnet profiles. Allowed CLI flags and the `stellar_fee_stats` `rpc_url` input override after loading, are not checked against these records, and get the primary credential only when the value equals the profile's `rpc_url`.
 The `--secondary-rpc-url` flag and the MCP secondary input send no credential.
 Remove a role's record when removing its URL; URLs absent together with their records remain allowed.
 Provider records are file-only on every chain and appear in `profile show` and `Debug` because operator and host are not secrets.
@@ -777,11 +777,15 @@ exists, from 1970 to 2099. `reason` is
 optional, at most 128 characters, with no control characters. No other key is
 accepted, and the file is at most 4096 bytes.
 
-While the file exists, every action that signs or submits refuses with
+After applicable structural, build, and endpoint refusals, every action that signs or submits refuses with
 `profile.halted`, and so does every MCP tool that is not read-only. A marker
 that cannot be read refuses the same actions with `profile.halt_unreadable`.
 On a protected testnet profile (`protections = "mainnet-equivalent"`), the same
 actions refuse after the halt check with `profile.protected_writes_unavailable`.
+CLI `pay`, `claim`, `accounts create`, and `trustline` also check the loaded
+profile's protections, so deleting or downgrading its file cannot remove the latch.
+Testnet `pay --build-only` and `claim --build-only` keep their halt exemption,
+but both endpoint override fields remain forbidden on protected profiles.
 `profile show` reports `halted`, `halted_at`, `halt_reason`, and the effective
 `protections` level. See
 [`profile resume`](cli-reference/profile-and-governance.md#profile-resume-name)
