@@ -14,8 +14,9 @@
 # against the fixture manifests with a TOML reader of their own. Execution
 # cases run preflight.sh on a PATH with only the driver's tools and logging shims
 # for python3, bash, cargo, actionlint, and shellcheck, and the scripts that
-# preflight.sh executes by path are logging stubs. No real gate, cargo,
-# actionlint, or shellcheck runs.
+# preflight.sh executes by path are logging stubs. Source-mode cases run the
+# real skill source and archive commands on isolated files. Cargo, actionlint,
+# and shellcheck do not run.
 #
 # The drift case checks the registry against the workflows. Every CI step
 # that a registry entry names exists exactly once in its job and runs a
@@ -69,7 +70,11 @@ install-hint coverage-suppression coverage-unavailable coverage-written coverage
 release-shape-libudev remote-web remote-web-deleted remote-non-web
 build-path build-workspace build-renamed target-build-path target-build-workspace target-build-renamed
 quick-clean quick-dirty quick-list quick-full-conflict quick-base-conflict quick-base-main-conflict quick-full-first-conflict
-feature-discipline-success feature-discipline-failure"
+feature-discipline-success feature-discipline-failure
+skill-plugin skill-deleted skill-plugin-deleted skill-plugin-rename
+skill-source-stale skill-source-cr skill-source-link skill-source-symlink skill-source-junk skill-source-dispatch
+skill-source-missing skill-source-file skill-source-thumbs skill-source-macosx
+skill-source-many-junk skill-archive-junk package-skill-script"
 
 ALWAYS=(docs-style install-surface gate-tool-versions docs-reads)
 RUST=(fmt clippy rustdoc)
@@ -132,6 +137,7 @@ self-test:test-welcome-workflow.py	python3 .github/scripts/test-welcome-workflow
 shellcheck-preflight	shellcheck -s bash .github/scripts/preflight.sh .github/scripts/test-preflight.sh
 deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh
 deploy-harness	bash scripts/deploy/test-deploy.sh
+skill-source	bash .github/scripts/package-skill.sh --check-source
 package-skill	.github/scripts/package-skill.sh --check
 vendored-tree-check	bash .github/scripts/rebuild-vendored-wasm.sh --check-tree --repo-root .
 publish-check	.github/scripts/publish-crates.sh --check
@@ -1337,7 +1343,206 @@ case_deploy_scripts_run() {
 case_skill() {
   start_case
   edit skills/stellar-agent-wallet/SKILL.md
-  expect_list "${ALWAYS[@]}" self-test:test-check-install-surface.py package-skill
+  expect_list "${ALWAYS[@]}" self-test:test-check-install-surface.py skill-source
+}
+
+# Directory scopes include deleted and renamed paths.
+case_skill_plugin() {
+  start_case
+  mkdir -p .claude-plugin
+  edit .claude-plugin/policy.txt
+  expect_list "${ALWAYS[@]}" skill-source
+}
+
+case_skill_deleted() {
+  start_case
+  git rm -q skills/stellar-agent-wallet/SKILL.md
+  expect_list "${ALWAYS[@]}" self-test:test-check-install-surface.py skill-source
+}
+
+case_skill_plugin_deleted() {
+  start_case
+  mkdir -p .claude-plugin
+  edit .claude-plugin/policy.txt
+  git add .claude-plugin/policy.txt
+  git commit -q -m plugin
+  git branch -f main HEAD
+  git rm -q .claude-plugin/policy.txt
+  expect_list "${ALWAYS[@]}" skill-source
+}
+
+case_skill_plugin_rename() {
+  start_case
+  mkdir -p .claude-plugin
+  edit .claude-plugin/policy.txt
+  git add .claude-plugin/policy.txt
+  git commit -q -m plugin
+  git branch -f main HEAD
+  git mv .claude-plugin/policy.txt policy.txt
+  expect_list "${ALWAYS[@]}" skill-source
+}
+
+# Execute the source gate on isolated source with no archive tools on PATH.
+# The full registry's archive command must still reject a stale archive.
+check_skill_source() {
+  start_case
+  "$REAL_PYTHON" - "$1" "$REAL_BASH" "$REAL_PYTHON" <<'PY'
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+case, bash, python = sys.argv[1:]
+with tempfile.TemporaryDirectory() as temporary:
+    root = Path(temporary)
+    scripts = root / '.github/scripts'
+    scripts.mkdir(parents=True)
+    script = scripts / 'package-skill.sh'
+    shutil.copyfile('.github/scripts/package-skill.sh', script)
+    source = root / 'skills/stellar-agent-wallet'
+    source.mkdir(parents=True)
+    document = source / 'SKILL.md'
+    document.write_text('# Skill\n')
+    archive = root / 'skills/stellar-agent-wallet.zip'
+    stale = b'stale archive\n'
+    archive.write_bytes(stale)
+    tools = root / 'bin'
+    tools.mkdir()
+    for name in ('dirname', 'find', 'grep'):
+        (tools / name).symlink_to(shutil.which(name))
+    (tools / 'python3').symlink_to(python)
+    scratch = root / 'scratch'
+    scratch.mkdir()
+    env = {**os.environ, 'PATH': str(tools), 'TMPDIR': str(scratch)}
+
+    def run(arguments, environment=env):
+        return subprocess.run([bash, str(script), *arguments], env=environment,
+                              capture_output=True, text=True, check=False)
+
+    if case in ('missing', 'file'):
+        source.rename(root / 'saved-source')
+        if case == 'file':
+            source.write_text('not a directory\n')
+        # No Python or find on PATH: the directory check must precede both.
+        (tools / 'python3').unlink()
+        (tools / 'find').unlink()
+        result = run(['--check-source'])
+        assert result.returncode == 1, result
+        assert result.stdout == '', result
+        assert result.stderr == f'skill source is not a directory: {source}\n', result
+        assert not list(scratch.iterdir()), 'invalid source created staging'
+    elif case == 'cr':
+        document.write_bytes(b'# Skill\r\n')
+    elif case == 'link':
+        document.write_text('[missing](missing.md)\n')
+    elif case == 'symlink':
+        (source / 'alias').symlink_to(document)
+    elif case == 'junk':
+        (source / '.DS_Store').write_bytes(b'junk')
+    elif case == 'thumbs':
+        (source / 'Thumbs.db').write_bytes(b'junk')
+    elif case == 'macosx':
+        (source / '__MACOSX').mkdir()
+    elif case == 'many-junk':
+        for index in range(4096):
+            (source / f'alias-{index}').symlink_to(document)
+    errors = {'cr': 'contains a CR byte', 'link': 'broken relative skill links',
+              'symlink': 'symlink or platform-junk', 'junk': 'symlink or platform-junk',
+              'thumbs': 'symlink or platform-junk', 'macosx': 'symlink or platform-junk',
+              'many-junk': 'symlink or platform-junk'}
+    if case in errors:
+        for arguments in (['--check-source'], ['--check'], []):
+            result = run(arguments)
+            assert result.returncode == 1 and errors[case] in result.stderr, (case, arguments, result)
+    elif case in ('missing', 'file'):
+        pass  # The missing-directory diagnostic was checked above.
+    elif case == 'dispatch':
+        for arguments in (['--unknown'], ['--check-source', '--check']):
+            result = run(arguments)
+            assert result.returncode == 2 and 'usage:' in result.stderr, result
+    elif case == 'archive-junk':
+        zipinfo = tools / 'zipinfo'
+        zipinfo.write_text('#!' + bash + '\nprintf "%s\\n" stellar-agent-wallet/.DS_Store\n')
+        zipinfo.chmod(0o755)
+        result = run(['--check'], {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH']})
+        assert result.returncode == 1 and result.stderr == 'skill archive contains platform junk\n', result
+    else:
+        registry = subprocess.run([bash, '-c', '. .github/scripts/preflight.sh; registry_records'],
+                                  capture_output=True, text=True, check=True).stdout
+        source_row = next(line.split('\t') for line in registry.splitlines() if line.startswith('skill-source\t'))
+        assert source_row[2:] == ['-', '-', '-', '-'], 'source gate requires archive tools or cites CI'
+        archive_row = next(line.split('\t') for line in registry.splitlines() if line.startswith('package-skill\t'))
+        assert archive_row[2:] == ['zip,unzip,zipinfo,shasum', 'ci.yml', 'release-contracts', 'Check the skill archive'], \
+            'archive gate tool requirements or CI mapping differ'
+        result = run(['--check-source'])
+        assert result.returncode == 0 and result.stdout == 'skill source checks pass\n', result
+        assert archive.read_bytes() == stale, 'source validation changed the archive'
+        assert not list(scratch.iterdir()), 'source mode created staging'
+        # Run the commands selected by the actual scoped and full registries.
+        scopes = ('skills/stellar-agent-wallet', '.claude-plugin')
+        tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', *scopes]).decode().split('\0')
+        originals = {name: subprocess.check_output(['git', 'show', ':' + name]) for name in tracked if name}
+        for scope in ('skills/stellar-agent-wallet/SKILL.md', '.claude-plugin/policy.txt'):
+            status = subprocess.check_output(['git', 'status', '--porcelain', '--', *scopes])
+            assert status == b'', f'source scopes differ from index before {scope}: {status!r}'
+            path = Path(scope)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('# changed\n')
+            plan = subprocess.run([bash, '.github/scripts/preflight.sh', '--base', 'main', '--list'],
+                                  capture_output=True, text=True, check=True).stdout
+            rows = dict(line.split('\t', 1) for line in plan.splitlines())
+            assert 'skill-source' in rows and 'package-skill' not in rows, rows
+            command = shlex.split(rows['skill-source'])
+            scoped = subprocess.run([bash, *command[1:]], cwd=root, env=env,
+                                    capture_output=True, text=True, check=False)
+            assert scoped.returncode == 0, scoped
+            assert archive.read_bytes() == stale, 'scoped source validation changed the archive'
+            if scope in originals:
+                path.write_bytes(originals[scope])
+            else:
+                path.unlink()
+        status = subprocess.check_output(['git', 'status', '--porcelain', '--', *scopes])
+        assert status == b'', f'source scopes differ from index after iterations: {status!r}'
+        plan = subprocess.run([bash, '.github/scripts/preflight.sh', '--full', '--base', 'main', '--list'],
+                              capture_output=True, text=True, check=True).stdout
+        rows = dict(line.split('\t', 1) for line in plan.splitlines())
+        assert 'skill-source' in rows and 'package-skill' in rows, rows
+        command = shlex.split(rows['package-skill'])
+        checked = subprocess.run([bash, *command], cwd=root,
+                                 capture_output=True, text=True, check=False)
+        assert checked.returncode == 1 and 'skill archive is stale' in checked.stderr, checked
+        assert archive.read_bytes() == stale, 'archive comparison changed the archive'
+        built = run([], os.environ)
+        assert built.returncode == 0, built
+        assert run(['--check'], os.environ).returncode == 0, 'fresh archive rejected'
+        archive.write_bytes(stale)
+    assert archive.read_bytes() == stale, 'source validation changed the archive'
+PY
+}
+
+case_skill_source_stale() { check_skill_source stale; }
+case_skill_source_cr() { check_skill_source cr; }
+case_skill_source_link() { check_skill_source link; }
+case_skill_source_symlink() { check_skill_source symlink; }
+case_skill_source_junk() { check_skill_source junk; }
+case_skill_source_dispatch() { check_skill_source dispatch; }
+case_skill_source_missing() { check_skill_source missing; }
+case_skill_source_file() { check_skill_source file; }
+case_skill_source_thumbs() { check_skill_source thumbs; }
+case_skill_source_macosx() { check_skill_source macosx; }
+case_skill_source_many_junk() { check_skill_source many-junk; }
+case_skill_archive_junk() { check_skill_source archive-junk; }
+
+case_package_skill_script() {
+  start_case
+  edit .github/scripts/package-skill.sh
+  expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py \
+    self-test:test-preflight.sh \
+    "shellcheck-changed=shellcheck -s bash .github/scripts/package-skill.sh"
 }
 
 case_inbox_web() {
@@ -1669,7 +1874,7 @@ case_committed_cross_scope_rename() {
   git mv skills/stellar-agent-wallet/SKILL.md docs/skill.md
   git commit -q -m "move the skill"
   assert_changed skills/stellar-agent-wallet/SKILL.md docs/skill.md
-  expect_list "${ALWAYS[@]}" self-test:test-check-install-surface.py package-skill
+  expect_list "${ALWAYS[@]}" self-test:test-check-install-surface.py skill-source
 }
 
 # The staged rename has two NUL-delimited paths outside the Rust scope.
@@ -1724,12 +1929,12 @@ case_full() {
   for id in "${ids[@]}"; do
     case "$id" in
       changelog | self-test:test-changelog.py | self-test:test-classify-self-tests.py | consolidation | \
-        self-test:test-check-consolidation.py) added=$((added + 1)) ;;
+        self-test:test-check-consolidation.py | skill-source) added=$((added + 1)) ;;
       *) original=$((original + 1)) ;;
     esac
   done
-  if [ "$original" -ne 69 ] || [ "$added" -ne 5 ]; then
-    fail "the expected registry requires 69 original rows, 2 changelog rows, 1 classifier row, and 2 consolidation rows"
+  if [ "$original" -ne 69 ] || [ "$added" -ne 6 ]; then
+    fail "the expected registry requires 69 original rows, 2 changelog rows, 1 classifier row, 2 consolidation rows, and 1 source row"
   fi
   expect_list --full "${ids[@]}"
 }
@@ -2404,6 +2609,7 @@ case_coverage_on_only_fails() {
 MUTATION_CONTROLS="nextest-config changelog-fragments changelog-workflow changelog-registry rename-source untracked-paths dev-dependencies target-dependencies unique-gates failed-gate unavailable-gate fresh-coverage next-before-main-base local-next-base missing-next-upstream-hint publish-evidence-workflow publish-evidence-provenance publish-evidence-sums publish-evidence-fixture publish-evidence-jq"
 MUTATION_CONTROLS+=" remote-web remote-web-deleted remote-non-web build-path build-workspace build-renamed target-build-path target-build-workspace target-build-renamed quick-selection quick-return quick-order quick-base quick-changed quick-full-conflict quick-base-conflict feature-discipline-fetch"
 MUTATION_CONTROLS+=" build-renamed-direct build-renamed-inherited target-build-renamed-direct target-build-renamed-inherited quick-stderr quick-base-main-conflict quick-full-first-conflict"
+MUTATION_CONTROLS+=" skill-source-selection skill-plugin-selection skill-archive-selection"
 
 # Prints the existing case that pins mutation control $1, then the message of
 # the assertion that must end the case log on the mutant.
@@ -2412,6 +2618,8 @@ mutation_case() {
   local end="the run exited 0, expected 1 with the last line 'preflight:" floors
   local end1="the run exited 1, expected 1 with the last line 'preflight:"
   case "$1" in
+    skill-source-selection | skill-archive-selection) echo "skill $differs" ;;
+    skill-plugin-selection) echo "skill-plugin $differs" ;;
     remote-web | remote-web-deleted | remote-non-web | build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed)
       echo "$1 $differs" ;;
     build-renamed-direct | build-renamed-inherited) echo "build-renamed $differs" ;;
@@ -2455,6 +2663,15 @@ mutation_case() {
 apply_mutation() {
   local file=$2
   case "$1" in
+    skill-source-selection)
+      replace_line "$file" '    skills/* | .claude-plugin/*) select_gate skill-source ;;' \
+        '    .claude-plugin/*) select_gate skill-source ;;' ;;
+    skill-plugin-selection)
+      replace_line "$file" '    skills/* | .claude-plugin/*) select_gate skill-source ;;' \
+        '    skills/*) select_gate skill-source ;;' ;;
+    skill-archive-selection)
+      replace_line "$file" '    skills/* | .claude-plugin/*) select_gate skill-source ;;' \
+        '    skills/* | .claude-plugin/*) select_gate package-skill ;;' ;;
     remote-web | remote-web-deleted)
       replace_line "$file" '    crates/stellar-agent-webauthn-bridge/src/web/* | crates/stellar-agent-approval-remote/src/web/*)' \
         '    crates/stellar-agent-webauthn-bridge/src/web/*)' ;;

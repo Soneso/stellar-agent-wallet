@@ -3,9 +3,10 @@ name: Coverage
 # The coverage workflow measures offline line coverage and enforces the per-crate
 # floors of .github/scripts/check-coverage.py. Measurement runs on pushes to
 # next (except proven docs-only changes) and main, weekly on main, on every
-# pull request into main and code pull request into next, and on demand.
+# pull request into main, pull requests into next with the coverage label,
+# and on demand.
 # Opening, pushing to, or reopening a pull request evaluates coverage.
-# The `coverage` label requires docs-only measurement on the next push or reopen.
+# The `coverage` label requires measurement on a next pull request's next push or reopen.
 # After retargeting, push or reopen the pull request to evaluate the new base.
 # Editing or labeling a pull request starts no Coverage run.
 #
@@ -16,8 +17,8 @@ name: Coverage
 # skipped measurement fails it.
 #
 # The workflow has no paths filter: the required check `coverage` reports on
-# every triggered event. The required job passes docs-only next changes without
-# measuring, unless a pull request carries the coverage label.
+# every triggered event. Unlabeled next pull requests defer measurement to the
+# push after merge. Skips require successful classification and two skipped jobs.
 
 on:
   pull_request:
@@ -71,9 +72,9 @@ jobs:
   coverage-off:
     name: coverage (feature-off)
     needs: changes
-    # Pull requests measure main, code or uncertain diffs, and the coverage label.
+    # Pull requests into next measure only with the coverage label.
     # Label changes take effect on the next push or reopen.
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main' || !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') || contains(github.event.pull_request.labels.*.name, 'coverage')) && !(github.event_name == 'push' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
+    if: ${{ !cancelled() && (!(github.event_name == 'pull_request' && github.base_ref == 'next') || contains(github.event.pull_request.labels.*.name, 'coverage')) && !(github.event_name == 'push' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -128,9 +129,9 @@ jobs:
   coverage-on:
     name: coverage (feature-on)
     needs: changes
-    # Pull requests measure main, code or uncertain diffs, and the coverage label.
+    # Pull requests into next measure only with the coverage label.
     # Label changes take effect on the next push or reopen.
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main' || !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') || contains(github.event.pull_request.labels.*.name, 'coverage')) && !(github.event_name == 'push' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
+    if: ${{ !cancelled() && (!(github.event_name == 'pull_request' && github.base_ref == 'next') || contains(github.event.pull_request.labels.*.name, 'coverage')) && !(github.event_name == 'push' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -183,8 +184,8 @@ jobs:
   coverage:
     name: coverage
     needs: [changes, coverage-off, coverage-on]
-    # Run on every triggered event so coverage passes docs-only next changes
-    # without measuring, unless a pull request carries the coverage label.
+    # Run on every triggered event, including deferred next pull requests
+    # and proven docs-only pushes to next.
     # Step 1 checks the results; steps 2 and 8 reject cancellation before and
     # after the measured floors.
     if: always()
@@ -195,7 +196,8 @@ jobs:
       - name: Check both measurements
         id: decision
         env:
-          MEASURE: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main' || !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') || contains(github.event.pull_request.labels.*.name, 'coverage')) && !(github.event_name == 'push' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
+          MEASURE: ${{ (!(github.event_name == 'pull_request' && github.base_ref == 'next') || contains(github.event.pull_request.labels.*.name, 'coverage')) && !(github.event_name == 'push' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
+          SKIP_MESSAGE: ${{ github.event_name == 'pull_request' && github.base_ref == 'next' && !contains(github.event.pull_request.labels.*.name, 'coverage') && 'Coverage for a pull request into next is measured after the merge by the push run on next.' || 'The change is docs-only; nothing was measured.' }}
           CHANGES: ${{ needs.changes.result }}
           "OFF": ${{ needs.coverage-off.result }}
           "ON": ${{ needs.coverage-on.result }}
@@ -204,7 +206,8 @@ jobs:
           if [ "$MEASURE" = false ]; then
             test "$OFF" = skipped
             test "$ON" = skipped
-            echo "The change is docs-only; nothing was measured."
+            echo "$SKIP_MESSAGE"
+            echo "$SKIP_MESSAGE" >> "$GITHUB_STEP_SUMMARY"
             echo "measured=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi

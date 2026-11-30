@@ -29,6 +29,11 @@ for the local reproduction command.
    python3 .github/scripts/changelog.py release --version VERSION
    ```
 
+   Rebuild `skills/stellar-agent-wallet.zip` with `bash .github/scripts/package-skill.sh`.
+   Verify it with `bash .github/scripts/package-skill.sh --check`.
+   Run `bash .github/scripts/preflight.sh --full` on the release candidate.
+   Pull requests into `next` validate source with `--check-source` and leave the archive for release preparation.
+
    Review the compiled entries and fragment deletions, then merge the
    preparation pull request.
    Rerun release mode when pending fragments remain, including fragments that
@@ -578,12 +583,38 @@ the `test` and `feature-on-test` shards, `test-extra`, and `feature-on-test-extr
 needs both coverage measurement jobs and enforces the floors of both feature
 configurations when measurement is required.
 Opening, pushing to, or reopening a pull request evaluates coverage.
-Coverage measures every pull request into `main` and code pull request into
-`next`.
-The required `coverage` job runs on every triggered event.
-It passes docs-only changes into `next` without measuring unless the pull request
-carries the `coverage` label.
-The `coverage` label requires measurement on the next push or reopen.
+The required `coverage` check stays on both branches and runs on every triggered event.
+An unlabeled pull request into `next` defers measurement to the push after merge.
+Deferral requires successful classification and both measurement jobs skipped.
+The `coverage` label requires both measurements and floors, including for docs-only pull requests.
+Adding or removing a label takes effect on the next push or reopen.
 Editing or labeling a pull request starts no Coverage run.
-A red coverage push on `next` blocks integration through the coverage run on
-the pull request into `main`, which measures the tree it brings.
+Pull requests into `main` always require both floors.
+Pushes to `main`, schedules, and `workflow_dispatch` measure as well.
+Pushes to `next` measure unless classification proves the change is docs-only.
+A known red coverage floor on a push to `next` stops further merges into `next`.
+The corrective fix may merge to restore the floors.
+Ordinary integration resumes when that fix's push coverage is green.
+Merges need not wait for every pending coverage push; the stop applies when a failure is known.
+
+An approved pull request whose current head passed every required check is not
+updated only because `next` moved.
+Before merging, a maintainer checks its merge with the latest locally available `next`.
+The maintainer runs local preflight on that candidate and the applicable changed-crate
+checks in both feature states, then records the result.
+A clean text merge alone does not prove compatibility.
+
+A full CI round on the updated head is required for merge conflicts, changes
+to the same dependency on both sides, or changes to the same source file under
+`crates/` on both sides.
+Full rounds retain every applicable named check and the coverage policy above.
+The `coverage` label remains the opt-in for measurement before merge.
+The second review for signing paths, key handling, or serialized state still applies.
+This policy requires no repository setting changes.
+
+Two review-ready pull requests may share one combined branch and one full CI round.
+Validate the final combined candidate and merge only that validated content.
+Any change to the candidate requires fresh validation.
+Record the combined round's run link in both pull requests, preserving review and attribution.
+If the combined round fails, split the changes and validate them one by one.
+This is a manual bundle policy.

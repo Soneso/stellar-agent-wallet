@@ -33,10 +33,17 @@ CI runs the offline gates on every pull request; a docs-only pull request into
 `next` runs the reduced set that `docs/maintainers/building.md`
 describes.
 Opening, pushing to, or reopening a pull request evaluates coverage.
-Coverage measures every pull request into `main` and code pull request into
-`next`.
-The `coverage` label requires docs-only measurement on the next push or reopen.
+The required `coverage` check stays on both branches and runs on every triggered event.
+An unlabeled pull request into `next` defers measurement to the push after merge.
+Deferral requires successful classification and both measurement jobs skipped.
+The `coverage` label requires both measurements and floors, including for docs-only pull requests.
+Adding or removing a label takes effect on the next push or reopen.
 Editing or labeling a pull request starts no Coverage run.
+Pull requests into `main` always require both floors.
+Pushes to `main`, schedules, and `workflow_dispatch` measure as well.
+Pushes to `next` measure unless classification proves the change is docs-only.
+Skill changes into `next` run `package-skill.sh --check-source`.
+The release pull request into `main` rebuilds the archive, runs `--check`, and runs `preflight.sh --full`.
 Live acceptance uses its separate workflow.
 -->
 

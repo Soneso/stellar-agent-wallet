@@ -14,7 +14,7 @@ Each named mutation of the check then must fail the entries it names, and
 the restored check must pass them. With --case LABEL, the run checks the
 unmodified copy and that one failing case or PASSING entry, and the
 mutations that name it.
-Use --decision-case docs|measured|invalid for one decision-shell branch, or
+Use --decision-case deferred|docs|measured|invalid for one decision-shell branch, or
 --coverage-behavior for the workflow expression event table alone.
 """
 
@@ -28,6 +28,7 @@ import os
 import pathlib
 import pickle
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -229,7 +230,7 @@ PUBLISH_SCRIPT = ".github/scripts/publish-crates.sh"
 # A full-length commit pin for the actions a case adds; the check matches the
 # action name and ignores the revision.
 PLACEHOLDER_REVISION = "0" * 40
-COVERAGE_LABEL = "github.event_name != 'pull_request' || github.base_ref == 'main' || !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') || contains(github.event.pull_request.labels.*.name, 'coverage')"
+COVERAGE_LABEL = "!(github.event_name == 'pull_request' && github.base_ref == 'next') || contains(github.event.pull_request.labels.*.name, 'coverage')"
 COVERAGE_DOCS_SKIP = ("github.event_name == 'push' && needs.changes.result == 'success' && "
                       "needs.changes.outputs.docs_only == 'true'")
 COVERAGE_CONDITION = f"!cancelled() && ({COVERAGE_LABEL}) && !({COVERAGE_DOCS_SKIP})"
@@ -251,7 +252,7 @@ COVERAGE_ON_BLOCK = (
 )
 COVERAGE_CANCEL_LINE = "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
 COVERAGE_LABEL_COMMENT = (
-    '    # Pull requests measure main, code or uncertain diffs, and the coverage label.\n'
+    '    # Pull requests into next measure only with the coverage label.\n'
     '    # Label changes take effect on the next push or reopen.\n'
 )
 COVERAGE_OFF_HEADER = "  coverage-off:\n    name: coverage (feature-off)\n    needs: changes\n" + COVERAGE_LABEL_COMMENT + COVERAGE_IF_LINE
@@ -262,8 +263,8 @@ COVERAGE_MEASURED_LINE = "        if: steps.decision.outputs.measured == 'true'\
 COVERAGE_GATE_START = "  coverage:\n    name: coverage\n"
 COVERAGE_GATE_NEEDS = "    needs: [changes, coverage-off, coverage-on]\n"
 COVERAGE_GATE_COMMENT = (
-    '    # Run on every triggered event so coverage passes docs-only next changes\n'
-    '    # without measuring, unless a pull request carries the coverage label.\n'
+    '    # Run on every triggered event, including deferred next pull requests\n'
+    '    # and proven docs-only pushes to next.\n'
     '    # Step 1 checks the results; steps 2 and 8 reject cancellation before and\n'
     '    # after the measured floors.\n'
 )
@@ -901,8 +902,6 @@ PASSING = [
     ("coverage gate cancel condition wrapped in ${{ }} passes", [
         (COVERAGE, COVERAGE_CANCEL_FINAL, COVERAGE_CANCEL_FINAL.replace("if: cancelled()", "if: ${{ cancelled() }}"), 1)]),
     ("coverage parts in another order pass", coverage_move(COVERAGE_OFF_JOB, COVERAGE_GATE_START)),
-    ("coverage seed branches in another order pass", [
-        (COVERAGE, COVERAGE_PUSH_BLOCK, "  push:\n    branches: [main, next]\n", 1)]),
     ("save-if as a quoted expression passes", [
         (CI, CACHE_SAVE_LINE, "          save-if: \"${{ github.event_name == 'push' }}\"\n", 4)]),
     ("save-if with inner spaces passes", [
@@ -2425,21 +2424,21 @@ CASES.extend([
             "&& github.ref", "&& github.event.action == 'opened' && github.ref"), 1)]),
     ("coverage changes with event condition", "docs-classifier", "changes must call the classifier", [
         (COVERAGE, "  changes:\n", "  changes:\n    if: github.event.action == 'opened'\n", 1)]),
-    ("S05 measure main", ("coverage-condition",) * 3,
+    ("S05 measure base", ("coverage-condition",) * 3,
      ("coverage-off job runs without the measure condition",
       "coverage-on job runs without the measure condition",
       "coverage gate decision must use the measure expression"), [
-        (".github/workflows/coverage.yml", "github.event_name != 'pull_request' || github.base_ref == 'main' || !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') || contains(github.event.pull_request.labels.*.name, 'coverage')", "github.event_name != 'pull_request' || !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') || contains(github.event.pull_request.labels.*.name, 'coverage')", 3)]),
-    ("S05 measure uncertain", ("coverage-condition",) * 3,
+        (".github/workflows/coverage.yml", "!(github.event_name == 'pull_request' && github.base_ref == 'next') || contains(github.event.pull_request.labels.*.name, 'coverage')", "!(github.event_name == 'pull_request') || contains(github.event.pull_request.labels.*.name, 'coverage')", 3)]),
+    ("S05 measure event", ("coverage-condition",) * 3,
      ("coverage-off job runs without the measure condition",
       "coverage-on job runs without the measure condition",
       "coverage gate decision must use the measure expression"), [
-        (".github/workflows/coverage.yml", "github.event_name != 'pull_request' || github.base_ref == 'main' || !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') || contains(github.event.pull_request.labels.*.name, 'coverage')", "github.event_name != 'pull_request' || github.base_ref == 'main' || contains(github.event.pull_request.labels.*.name, 'coverage')", 3)]),
+        (".github/workflows/coverage.yml", "!(github.event_name == 'pull_request' && github.base_ref == 'next') || contains(github.event.pull_request.labels.*.name, 'coverage')", "!(github.base_ref == 'next') || contains(github.event.pull_request.labels.*.name, 'coverage')", 3)]),
     ("S05 measure label", ("coverage-condition",) * 3,
      ("coverage-off job runs without the measure condition",
       "coverage-on job runs without the measure condition",
       "coverage gate decision must use the measure expression"), [
-        (".github/workflows/coverage.yml", "github.event_name != 'pull_request' || github.base_ref == 'main' || !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') || contains(github.event.pull_request.labels.*.name, 'coverage')", "github.event_name != 'pull_request' || github.base_ref == 'main' || !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true')", 3)]),
+        (".github/workflows/coverage.yml", "!(github.event_name == 'pull_request' && github.base_ref == 'next') || contains(github.event.pull_request.labels.*.name, 'coverage')", "!(github.event_name == 'pull_request' && github.base_ref == 'next')", 3)]),
     ("S06 condition ci.yml Self-test feature discipline and assertions", "selftest-selection", "self-test condition", [
         (".github/workflows/ci.yml", "      - name: Self-test feature discipline and assertions\n        if: needs.changes.outputs.selftest_rust != 'false'\n", "      - name: Self-test feature discipline and assertions\n", 1)]),
     ("S07 check feature-discipline", "selftest-checks", "check steps must be unconditional", [
@@ -2975,7 +2974,10 @@ MUTATIONS = {
     "coverage-gate-needs": (
         "if not isinstance(needs, list) or set(map(str, needs)) != {\"changes\", *COVERAGE_PARTS}:", "if False:",
         ["coverage gate needs one part"]),
-    "coverage-gate-env": ("if env != COVERAGE_RESULT_ENV:", "if False:", ["coverage gate result check reads one part twice"]),
+    "coverage-gate-env": ("if env != COVERAGE_RESULT_ENV:", "if False:", [
+        "coverage gate result check reads one part twice", "coverage skip message missing",
+        "coverage skip message deferred text", "coverage skip message docs text",
+        "coverage skip message event", "coverage skip message base", "coverage skip message label"]),
     "coverage-gate-env-keys": (
         '        env = first.get("env")\n',
         '        env = { {False: "OFF", True: "ON"}.get(key, key): value for key, value in (first.get("env") or {}).items()}\n',
@@ -3164,12 +3166,11 @@ MUTATIONS.update({
 })
 
 
-MEASURE = ("github.event_name != 'pull_request' || github.base_ref == 'main' || "
-           "!(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') || "
+MEASURE = ("!(github.event_name == 'pull_request' && github.base_ref == 'next') || "
            "contains(github.event.pull_request.labels.*.name, 'coverage')")
 for name, clause in (
-        ("main", "github.base_ref == 'main' || "),
-        ("uncertain", "!(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') || "),
+        ("base", " && github.base_ref == 'next'"),
+        ("event", "github.event_name == 'pull_request' && "),
         ("label", " || contains(github.event.pull_request.labels.*.name, 'coverage')")):
     MUTATIONS[f"S-measure-{name}"] = (
         f'COVERAGE_LABEL = "{MEASURE}"', f'COVERAGE_LABEL = "{MEASURE.replace(clause, "")}"',
@@ -3604,6 +3605,8 @@ CASES.append(("coverage conditional download", "coverage-gate", "coverage gate d
         COVERAGE_MEASURED_LINE, ""), 1)]))
 
 for name, line in (
+        ("skip log", '            echo "$SKIP_MESSAGE"\n'),
+        ("skip summary", '            echo "$SKIP_MESSAGE" >> "$GITHUB_STEP_SUMMARY"\n'),
         ("measured true output", '          echo "measured=true" >> "$GITHUB_OUTPUT"\n'),
         ("measured false output", '            echo "measured=false" >> "$GITHUB_OUTPUT"\n'),
         ("off skipped check", '            test "$OFF" = skipped\n'),
@@ -3617,6 +3620,17 @@ CASES.extend([
     ("coverage decision extra environment", "coverage-gate", "result check reads", [
         (COVERAGE, decision_env, decision_env + "          EXTRA: value\n", 1)]),
 ])
+skip_line = next(line + "\n" for line in decision_env.splitlines() if "SKIP_MESSAGE:" in line)
+for label, before, after in (
+        ("deferred text", "Coverage for a pull request into next is measured after the merge by the push run on next.", "Deferred."),
+        ("docs text", "The change is docs-only; nothing was measured.", "Docs."),
+        ("event", "github.event_name == 'pull_request'", "github.event_name == 'push'"),
+        ("base", "github.base_ref == 'next'", "github.base_ref == 'main'"),
+        ("label", "!contains(", "contains(")):
+    CASES.append(("coverage skip message " + label, "coverage-gate", "result check reads", [
+        (COVERAGE, skip_line, skip_line.replace(before, after), 1)]))
+CASES.append(("coverage skip message missing", "coverage-gate", "result check reads", [
+    (COVERAGE, skip_line, "", 1)]))
 PASSING.extend([
     ("coverage measure expression as written passes", []),
     ("coverage measured guards wrapped passes", [
@@ -3634,6 +3648,7 @@ MUTATIONS.update({
     "coverage-template-run": (
         'first.get("run") != COVERAGE_DECISION_RUN', 'False',
         ["coverage decision without measured true output", "coverage decision without measured false output",
+         "coverage decision without skip log", "coverage decision without skip summary",
          "coverage decision without off skipped check", "coverage decision without docs exit",
          "coverage decision without measure true check", "coverage decision extra line"]),
     "coverage-consumer-condition": (
@@ -4032,12 +4047,39 @@ def case_problems(output, case):
     return problems
 
 
+# Each edit changes one element of the complete coverage trigger mapping.
+COVERAGE_TRIGGER_EDITS = (
+    ("pull request without next", "    branches: [main, next]\n", "    branches: [main]\n"),
+    ("pull request without main", "    branches: [main, next]\n", "    branches: [next]\n"),
+    ("merge group", "  workflow_dispatch:\n", "  workflow_dispatch:\n  merge_group:\n"),
+    ("pull request target", "  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request_target:\n"),
+    ("without schedule", "  schedule:\n    # Weekly, Monday 04:41 UTC.\n    - cron: '41 4 * * 1'\n", ""),
+    ("without dispatch", "  workflow_dispatch:\n", ""),
+    ("push without next", "    branches: [next, main]\n", "    branches: [main]\n"),
+    ("push without main", "    branches: [next, main]\n", "    branches: [next]\n"),
+    ("extra push branch", "    branches: [next, main]\n", "    branches: [next, main, other]\n"),
+    ("changed schedule", "    - cron: '41 4 * * 1'\n", "    - cron: '42 4 * * 1'\n"),
+    ("configured dispatch", "  workflow_dispatch:\n", "  workflow_dispatch: {}\n"),
+    ("push branch order", "  push:\n    branches: [next, main]\n", "  push:\n    branches: [main, next]\n"),
+)
+for label, old, new in COVERAGE_TRIGGER_EDITS:
+    CASES.append(("coverage triggers " + label, "coverage-trigger", "complete coverage trigger mapping",
+                  [(COVERAGE, old, new, 1)]))
+MUTATIONS["coverage-complete-triggers"] = (
+    "if triggers != COVERAGE_TRIGGERS:", "if False:",
+    ["coverage triggers " + label for label, _, _ in COVERAGE_TRIGGER_EDITS])
+
+
 def coverage_behavior():
     """Evaluate the actual expressions against an independent event table."""
     import yaml
     doc = yaml.safe_load((ROOT / COVERAGE).read_text())
     problems = []
     compiled = {}
+
+    def contains(values, value):
+        assert values is not None, "non-PR labels must be short-circuited"
+        return value in values
 
     def evaluate(expression, values, cancelled):
         expression = expression.strip().removeprefix("${{").removesuffix("}}").strip()
@@ -4054,25 +4096,33 @@ def coverage_behavior():
             source = re.sub(r"'[^']*'|[\w.*]+|&&|\|\||!=|!", token, expression)
             compiled[expression] = compile(source.strip(), "<coverage expression>", "eval")
         return eval(compiled[expression], {"__builtins__": {}}, {"values": values, "cancelled": lambda: cancelled,
-                    "always": lambda: True, "contains": lambda values, value: value in values})
+                    "always": lambda: True, "contains": contains})
 
     def render(template, values, cancelled):
         return re.sub(r"\$\{\{(.*?)\}\}", lambda match: str(evaluate(match.group(1), values, cancelled)), template)
 
-    for event, action, base, docs, result, pr_labels, cancelled in itertools.product(
+    combinations = itertools.product(
             ("pull_request", "push", "schedule", "workflow_dispatch"),
             ("opened", "synchronize", "reopened"),
-            ("main", "next"), ("true", "false", ""), ("success", "failure", "skipped"),
-            ((), ("other",), ("coverage",), ("other", "coverage")), (False, True)):
-        if event != "pull_request" and base == "main" and docs == "true":
+            ("main", "next"), ("true", "false", ""), ("success", "failure", "skipped", "cancelled", ""),
+            ((), ("other",), ("coverage",), ("other", "coverage")), (False, True))
+    contexts = [(*row, "refs/pull/1/merge" if row[0] == "pull_request" else "refs/heads/" + row[2])
+                for row in combinations]
+    # Real non-PR events have no base ref or pull_request.labels object.
+    contexts.extend((event, "", "", docs, result, None, cancelled, "refs/heads/" + branch)
+                    for event, branch, docs, result, cancelled in itertools.product(
+                        ("push", "schedule", "workflow_dispatch"), ("main", "next"),
+                        ("true", "false", ""), ("success", "failure", "skipped", "cancelled", ""), (False, True)))
+    for event, action, base, docs, result, pr_labels, cancelled, ref in contexts:
+        if event != "pull_request" and ref == "refs/heads/main" and docs == "true":
             continue  # The classifier cannot prove main docs-only.
         proven = result == "success" and docs == "true"
-        measure = (event != "pull_request" or base == "main" or not proven or "coverage" in pr_labels)
+        measure = not (event == "pull_request" and base == "next" and "coverage" not in pr_labels)
         measure = measure and not (event == "push" and proven)
         values = {"github.event_name": event, "github.event.action": action, "github.base_ref": base,
                   "github.event.pull_request.labels.*.name": pr_labels, "needs.changes.result": result,
                   "needs.changes.outputs.docs_only": docs, "github.workflow": "Coverage",
-                  "github.ref": "refs/pull/1/merge", "github.run_id": 123}
+                  "github.ref": ref, "github.run_id": 123}
         for job_id, title in (("changes", "changes"), ("coverage-off", "coverage (feature-off)"),
                               ("coverage-on", "coverage (feature-on)"), ("coverage", "coverage")):
             job = doc["jobs"][job_id]
@@ -4088,8 +4138,14 @@ def coverage_behavior():
             if job["name"] != title:
                 problems.append(f"{job_id}: plain name differs: {values}")
         decision = doc["jobs"]["coverage"]["steps"][0]
-        if bool(evaluate(decision["env"]["MEASURE"], values, cancelled)) != measure:
+        # Only booleans render to the shell's exact true/false values.
+        if evaluate(decision["env"]["MEASURE"], values, cancelled) is not measure:
             problems.append(f"coverage decision measurement differs: {values}")
+        message = ("Coverage for a pull request into next is measured after the merge by the push run on next."
+                   if event == "pull_request" and base == "next" and "coverage" not in pr_labels
+                   else "The change is docs-only; nothing was measured.")
+        if evaluate(decision["env"]["SKIP_MESSAGE"], values, cancelled) != message:
+            problems.append(f"coverage skip message differs: {values}")
         group = "refs/pull/1/merge" if event == "pull_request" else "123"
         if render(doc["concurrency"]["group"], values, cancelled) != "Coverage-" + group:
             problems.append(f"coverage concurrency differs: {values}")
@@ -4100,28 +4156,51 @@ def coverage_decision(case=None, tmp=None):
     """Run the actual decision shell with every result tuple, without actions."""
     step = yaml.safe_load((ROOT / COVERAGE).read_text())["jobs"]["coverage"]["steps"][0]
     problems = []
-    modes = {"docs": "false", "measured": "true", "invalid": "unexpected"}
+    modes = {"deferred": "false", "docs": "false", "measured": "true", "invalid": "unexpected"}
     for label, measure in modes.items():
         if case and case != label:
             continue
+        skip_message = ("Coverage for a pull request into next is measured after the merge by the push run on next."
+                        if label == "deferred" else "The change is docs-only; nothing was measured.")
         for changes, off, on in itertools.product(("success", "skipped", "failure", "cancelled", ""), repeat=3):
-            with tempfile.NamedTemporaryFile(dir=tmp) as output:
+            with tempfile.NamedTemporaryFile(dir=tmp) as output, tempfile.NamedTemporaryFile(dir=tmp) as summary:
                 result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
                     env={**os.environ, "MEASURE": measure, "CHANGES": changes, "OFF": off, "ON": on,
+                         "SKIP_MESSAGE": skip_message, "GITHUB_STEP_SUMMARY": summary.name,
                          "GITHUB_OUTPUT": output.name}, capture_output=True, text=True, check=False)
                 measured_output = output.read().decode()
-            wanted = "skipped" if label == "docs" else "success"
+                summary_output = summary.read().decode()
+            wanted = "skipped" if measure == "false" else "success"
             success = label != "invalid" and changes == "success" and off == on == wanted
             identity = f"decision-{label} {changes}/{off}/{on}"
             if (result.returncode == 0) != success:
                 problems.append(f"{identity}: exit {result.returncode}, expected success={success}")
             if success:
-                message = ("The change is docs-only; nothing was measured.\n" if label == "docs"
+                message = (skip_message + "\n" if measure == "false"
                            else "feature-off: success, feature-on: success\n")
                 if result.stdout != message or measured_output != f"measured={measure}\n":
                     problems.append(f"{identity}: log/output differs: {result.stdout!r}, {measured_output!r}")
-            elif measured_output:
-                problems.append(f"{identity}: failed decision emitted measured output")
+                expected_summary = message if measure == "false" else ""
+                if summary_output != expected_summary:
+                    problems.append(f"{identity}: summary differs: {summary_output!r}")
+            else:
+                expected_stdout = (f"feature-off: {off}, feature-on: {on}\n"
+                                   if changes == "success" and measure == "true" else "")
+                if result.stdout != expected_stdout or measured_output or summary_output:
+                    problems.append(f"{identity}: failed decision log/output/summary differs: "
+                                    f"{result.stdout!r}, {measured_output!r}, {summary_output!r}")
+    if case in (None, "measured"):
+        steps = yaml.safe_load((ROOT / COVERAGE).read_text())["jobs"]["coverage"]["steps"]
+        with tempfile.TemporaryDirectory(dir=tmp) as directory:
+            for configuration in ("feature-off", "feature-on"):
+                command = next(shlex.split(step["run"]) for step in steps
+                               if step.get("run", "").endswith("--configuration " + configuration))
+                command[0] = sys.executable
+                command[1] = str(ROOT / command[1])
+                command[2] = str(pathlib.Path(directory) / command[2])
+                result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
+                if result.returncode == 0 or "No such file or directory" not in result.stderr:
+                    problems.append(f"{configuration}: missing required report did not fail: {result}")
     return problems
 
 
@@ -4288,7 +4367,7 @@ def initialize_worker():
 
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--decision-case":
-        if sys.argv[2] not in ("docs", "measured", "invalid"):
+        if sys.argv[2] not in ("deferred", "docs", "measured", "invalid"):
             print("unknown decision case", file=sys.stderr)
             return 2
         problems = coverage_decision(sys.argv[2])

@@ -251,13 +251,15 @@ resolving a merge base or selecting changed paths.
 
 CI runs the offline gates on every pull request to `main` or `next`.
 Opening, pushing to, or reopening a pull request evaluates coverage.
-Coverage measures every pull request into `main`.
-It measures every code pull request into `next`.
-The required `coverage` job runs on every triggered event.
-It passes docs-only changes into `next` without measuring unless the pull request
-carries the `coverage` label.
-The `coverage` label requires measurement on a docs-only pull request.
-Label changes take effect on the next push or reopen.
+The required `coverage` check stays on both branches and runs on every triggered event.
+An unlabeled pull request into `next` defers measurement to the push after merge.
+Deferral requires successful classification and both measurement jobs skipped.
+The `coverage` label requires both measurements and floors, including for docs-only pull requests.
+Adding or removing a label takes effect on the next push or reopen.
+Editing or labeling a pull request starts no Coverage run.
+Pull requests into `main` always require both floors.
+Pushes to `main`, schedules, and `workflow_dispatch` measure as well.
+Pushes to `next` measure unless classification proves the change is docs-only.
 Live acceptance uses its separate workflow. A pull request into `next` that changes only documentation,
 as `.github/scripts/classify-docs-only.py` decides, skips the `ci.yml` build
 and test jobs and runs `docs-tests`: the tests that `.github/docs-tests.tsv`
@@ -284,8 +286,10 @@ The full suite still covers them: every pull request into `main` and push to
 `main` runs the full `ci.yml` suite and coverage. A push to `next` skips the
 full build and test jobs and coverage measurement only for a proven
 documentation-only change; CI still runs the documentation tests and the
-required `coverage` job passes without measuring. Failed or uncertain coverage
-classification measures the change.
+required `coverage` job passes without measuring. On a pull request into `next`
+without the `coverage` label, an uncertain classification defers measurement to
+the merge, and a failed classification fails the `coverage` check. On a push to
+`next`, either a failed or uncertain classification measures the change.
 After retargeting a pull request, push or reopen it so CI and coverage run for
 the new base.
 For `main`, this runs the full CI set and install surface.
@@ -385,7 +389,10 @@ matches:
   `.github/labels.yml` also selects `actionlint`.
 - A file under `.github/scripts/` selects the self-test of the script it
   changes, and a changed shell script also selects shellcheck.
-- A file under `skills/` or `.claude-plugin/` selects the skill archive check.
+  A change to `package-skill.sh` selects `test-preflight.sh`, which exercises it.
+- A file under `skills/` or `.claude-plugin/`, including deletion or rename,
+  selects source validation with `package-skill.sh --check-source`.
+  Archive comparison is selected only by `--full`, which also validates source.
 - A file under `crates/`, `tests/`, or `examples/`, or a root `Cargo.toml`,
   `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, `Cross.toml`, or
   `deny.toml`, selects the Rust gates.
@@ -498,7 +505,7 @@ gate except `shellcheck-changed`, which needs a changed shell script.
      `docs_paths.py`
    - `test-classify-self-tests.py`: `classify-self-tests.py` or `changed_paths.py`
    - `test-compare-crate-sums.py`: `compare-crate-sums.py`
-   - `test-preflight.sh`: `preflight.sh`
+   - `test-preflight.sh`: `preflight.sh` or `package-skill.sh`
    - `test-publish-crates-check.sh`: `publish-crates.sh`
    - `test-publish-crates-verify.sh`: `publish-crates.sh`
    - `test-publish-release-evidence.py`: `.github/workflows/publish.yml`,
@@ -522,7 +529,11 @@ gate except `shellcheck-changed`, which needs a changed shell script.
    `.github/scripts/` or `.github/actions/` that still exists, under `--full`
    too.
    `deploy-shellcheck` and `deploy-harness`: a change under `scripts/deploy/`.
-9. `package-skill`: a change under `skills/` or `.claude-plugin/`.
+9. `skill-source`: a change under `skills/` or `.claude-plugin/`, including deletion or rename.
+   This local gate first requires the skill source directory, then validates symlinks,
+   platform junk, CR bytes, and relative links without archive tools or staging.
+   `package-skill`: archive comparison, selected only by `--full`.
+   The CI archive step checks the release pull request into `main` and skips `next`.
 10. `vendored-tree-check`: a change under `crates/stellar-agent-smart-account/`
     or `contracts/`, or to `rebuild-vendored-wasm.sh`.
 11. `publish-check` and `baseline-gate`: `--full` only.
@@ -553,8 +564,8 @@ gate except `shellcheck-changed`, which needs a changed shell script.
     Those two paths do not select `mainnet-presence-js`.
 20. `interop:mpp` and `interop:sdk-v17`: `--full` only.
 
-`package-skill.sh`, `release-preflight-version-check.sh`, and
-`run-docs-tests.py` have no self-test.
+`test-preflight.sh` exercises the source and archive modes of `package-skill.sh`.
+`release-preflight-version-check.sh` and `run-docs-tests.py` have no self-test.
 The preflight runs the workflow checks with `python3`, which needs PyYAML importable, for example from
 the `.venv` virtual environment of the PyYAML install command.
 
@@ -681,9 +692,9 @@ Friendbot access remain disabled.
 
 CI runs the required `coverage` job on every triggered event.
 All Coverage jobs have constant names.
-A proven docs-only pull request into `next` passes without measuring unless it
-carries the `coverage` label.
-The decision requires successful classification and both measuring jobs
+An unlabeled pull request into `next` defers measurement to its push after merge.
+The `coverage` label requires both measurements and floors, including docs-only changes.
+A skipped run requires successful classification and both measuring jobs
 skipped.
 Only a measured run checks out source, downloads reports and enforces floors.
 Pushes to `main` always measure.
@@ -692,8 +703,11 @@ Those docs-only pushes pass `coverage` without measuring.
 Measuring pushes seed the coverage caches.
 The gate also runs weekly on main and on demand through `workflow_dispatch`.
 A failed, canceled, or unexpectedly skipped measurement fails `coverage`.
-A red coverage push on `next` blocks integration through the required coverage
-run on the pull request into `main`, which measures the tree it brings.
+A known red coverage floor on a push to `next` stops further merges into `next`.
+The corrective fix may merge to restore the floors.
+Ordinary integration resumes when that fix's push coverage is green.
+Merges need not wait for every pending coverage push; the stop applies when a failure is known.
+The pull request into `main` still requires both coverage floors.
 Local reproduction is optional.
 
 Opening, pushing to, or reopening a pull request evaluates coverage.
@@ -894,10 +908,14 @@ cargo test -p stellar-agent-core -p stellar-agent-approval-ui \
 cargo test -p stellar-agent-cli -p stellar-agent-mcp
 bash .github/scripts/publish-crates.sh --check
 bash .github/scripts/test-publish-crates-check.sh
-bash .github/scripts/package-skill.sh --check
+bash .github/scripts/package-skill.sh --check-source
 bash .github/scripts/check-no-direct-sasignersetbaselined-emit.sh
 bash .github/scripts/test-check-no-direct-sasignersetbaselined-emit.sh
 ```
+
+Release preparation rebuilds the skill archive with `bash .github/scripts/package-skill.sh`,
+verifies it with `bash .github/scripts/package-skill.sh --check`, and runs `bash .github/scripts/preflight.sh --full`.
+A pull request into `next` leaves the archive for release preparation.
 
 Release preparation must bump the workspace and every internal dependency pin
 to the next unpublished version before verifying the packaged MPP crate with
