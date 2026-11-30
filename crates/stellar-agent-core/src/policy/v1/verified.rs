@@ -51,7 +51,7 @@ pub enum OwnerKeySource {
     /// The profile's owner entry in the keyring.
     Keyring,
     /// The test-only owner public-key file of a test build. A load refuses
-    /// this source for a policy that enables mainnet writes in this build.
+    /// this source whenever the protected-policy minimum applies, in both builds.
     TestFile,
 }
 
@@ -293,6 +293,8 @@ pub fn validate_provisioning_body(doc: &DocumentMut, profile: &Profile) -> Resul
 /// This operation constructs no runtime policy or proof.
 /// The supplied body comes through `read_signed`, whose provisioning path refuses
 /// non-v2 bodies and whose loader refuses nonpositive sequences.
+/// In both builds, a protected v2 body with either protections-table spelling
+/// refuses `TestFile` before minimum validation and before any pin access.
 ///
 /// # Errors
 /// Refuses invalid signatures, scopes, sequences, content, owner sources, locks,
@@ -476,6 +478,9 @@ fn advances(
 /// needs the policy at `load.path` to pass every check of a verified load
 /// under that key and to advance the pin, which takes the pinned owner's
 /// rotation statement. Nothing is written.
+/// For a different owner, protected v2 bodies with either protections-table
+/// spelling refuse `TestFile` before minimum validation in both builds and on
+/// both protected chains. The pinned-owner fast path does not read a policy.
 ///
 /// # Errors
 /// The errors of [`load_verified_policy`] in [`PinMode::CompareOnly`] against
@@ -544,7 +549,8 @@ fn read_signed(
 }
 
 /// Applies the owner-source refusal and the minimum restrictions under the
-/// mainnet condition, then parses the mainnet table and the sequence.
+/// shared protected-policy predicate in both builds, then parses the
+/// protections table and the sequence.
 fn check_body(load: &PolicyLoad<'_>, signed: &SignedPolicy) -> Result<CheckedBody, PolicyError> {
     if mainnet_minimum::required(&signed.doc, load.profile) {
         if load.owner_source == OwnerKeySource::TestFile {
@@ -595,7 +601,7 @@ fn into_verified(
     )
 }
 
-/// Verifies a policy, checks mainnet restrictions when enabled, and guards
+/// Verifies a policy, checks protected minimums in both builds, and guards
 /// its pin. The hydrated store moves into the engine after the pin lock is
 /// released.
 ///
@@ -603,8 +609,8 @@ fn into_verified(
 /// minimum restrictions, and the pin comparison all apply to those bytes.
 ///
 /// # Errors
-/// Refuses invalid signatures or bodies, a test owner-key source for an
-/// enabled mainnet policy, rollback, forks, lock failures, and an unusable
+/// Refuses invalid signatures or bodies, a test owner-key source for a
+/// protected v2 policy with a protections table, rollback, forks, lock failures, and an unusable
 /// pin. Owner changes require a valid rotation statement; an enabled
 /// installation also requires a present pin.
 pub fn load_verified_policy(
@@ -664,6 +670,8 @@ pub fn load_verified_policy(
 /// Runs the checks [`load_verified_policy`] runs before it takes the lock:
 /// the policy file's signature, the owner source, the minimum restrictions,
 /// and the body. Reads no pin and takes no lock.
+/// In both builds and on both protected chains, a v2 body with either
+/// protections-table spelling refuses `TestFile` before minimum validation.
 ///
 /// # Errors
 /// The read, signature and body errors of [`load_verified_policy`].
@@ -675,6 +683,9 @@ pub fn check_signed_policy(load: &PolicyLoad<'_>) -> Result<(), PolicyError> {
 /// Verifies a policy as [`load_verified_policy`] does in
 /// [`PinMode::CompareOnly`], against `pin`. The caller read `pin` under a
 /// policy-state guard it still holds, so this load takes no lock.
+/// Both protected chains enforce the owner-source refusal and minimum for v2
+/// bodies with either protections-table spelling in both builds, before the
+/// pin comparison. `TestFile` refuses before minimum validation.
 ///
 /// # Errors
 /// The errors of [`load_verified_policy`] in [`PinMode::CompareOnly`],
@@ -745,6 +756,9 @@ fn check_engine_selection(load: &PolicyLoad<'_>, doc: &DocumentMut) -> Result<()
 /// Runs a compare-only verified load and reports what it read: the verified
 /// document for a minimum report, the pin it compared against, and the
 /// outcome.
+/// For protected v2 bodies with either protections-table spelling, both builds
+/// refuse `TestFile` before minimum validation and before reading the pin, on
+/// mainnet and protected testnet alike.
 ///
 /// Writes nothing: neither the pin nor the lock file nor its directory.
 #[must_use]

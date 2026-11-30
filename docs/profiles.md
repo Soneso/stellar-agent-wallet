@@ -1093,7 +1093,7 @@ An absent statement refuses with `policy.owner_rotation_required`; an invalid
 one refuses with `policy.owner_rotation_invalid`.
 
 Engine `v1`, policy-body version 2, and profile-schema versions 2 and 3 are separate.
-The enabled-policy minimum applies to feature-on mainnet profiles with a
+The protected-policy minimum applies in both builds to protected profiles with a
 signed v2 body containing `[protections]` or `[mainnet]`. `profile enable-mainnet --check`
 evaluates the restrictions in either build. The `approval_credentials`
 requirement holds in either build for every policy with a `[protections]` or
@@ -1167,7 +1167,7 @@ reason = "review"
 | Root `contract_transfer_max_fee_stroops` | Optional signed total transaction fee cap in policy versions 1 and 2, from 0 through 4294967295. Zero permits no positive fee. It is not required for G/M payments. The SEP-43 transaction tools apply it to the full fee of a transaction with a resource fee. Testnet uses 1,000,000 stroops when it is absent. |
 | Sequence allocation | Signing assigns `max(pin, body) + 1`. Signing does not advance the pin. The first CLI value verb or MCP server start on the new body advances it; `profile enable-mainnet --check` does not. |
 | Pin comparison | A pin refuses v1 or a lower sequence. Equal sequence with another digest or owner is a fork. |
-| `[mainnet].chain` | Optional on mainnet, where an absent key or `"stellar:mainnet"` passes and any other value refuses with `policy.protections_chain_mismatch`. Required as `"stellar:testnet"` for a protected testnet profile, which refuses a policy without the table. Part of the signed canonical bytes when present. |
+| `[mainnet].chain` | Optional on mainnet, where an absent key or `"stellar:mainnet"` passes and any other value refuses with `policy.protections_chain_mismatch`. Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain. Part of the signed canonical bytes when present. |
 | `[mainnet].profile` | Dedicated profile name. |
 | `[mainnet].endpoint_host` | Ceremony-normalized endpoint host. This policy field remains named `endpoint_host`. |
 | `[mainnet].oracle_host` | Required. Ceremony-normalized host of `oracle_provider_url`: lowercase, with a nondefault port. The only host whose cross-check witness a mainnet signature accepts. |
@@ -1359,7 +1359,7 @@ for the refusals, Ledger signing, and the loopback binding rule.
 | `mainnet_table` | A `[protections]` or `[mainnet]` table exists. |
 | `rules_empty` | At least one rule exists. |
 | `scope` | Scope names this profile, optionally followed by project scope. Wildcard profile scope refuses. |
-| `chain` | Every rule names exactly `stellar:mainnet`. |
+| `chain` | Every rule names exactly the actual profile chain, `stellar:mainnet` or `stellar:testnet`. |
 | `tool` | Every rule names an admitted policy tool or an explicitly listed read/local tool. A rule does not itself admit a binary operation. |
 | `opaque` | `allow_opaque_signing` is absent or false. |
 | `rule_ttl` | Every RequireApproval rule supplies `ttl_secs` from 1 through 86400. |
@@ -1439,14 +1439,14 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | Code | Meaning or remedy |
 |---|---|
 | `policy.engine_required` | Noop refuses destructive mainnet policy decisions. Surface entry checks can refuse earlier. |
-| `policy.engine_unavailable` | The policy engine cannot be built. Enabled mainnet refuses `test_owner_key` before pin advancement. |
+| `policy.engine_unavailable` | The policy engine cannot be built. Both builds refuse `test_owner_key` before pin advancement when a protected v2 policy carries either protections table. |
 | `policy.mainnet_table_on_testnet` | The policy contains `[protections]` or `[mainnet]` on a standard testnet profile. |
-| `policy.protections_chain_mismatch` | The signed protections table is absent on a protected testnet profile, or its `chain` value disagrees with the profile's chain. |
+| `policy.protections_chain_mismatch` | Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain. |
 | `policy.sequence_rollback` | The policy is older than the installation pin, or uses v1 after a pin exists. |
 | `policy.sequence_fork` | The pinned sequence has a different digest or owner. |
 | `policy.state_lock_busy` | The state lock remains held through the bounded acquisition attempts. |
 | `policy.state_lock_io` | The lock cannot be opened. The detail identifies the I/O failure. |
-| `policy.mainnet_minimum_unmet` | The enabled policy fails a named minimum requirement. |
+| `policy.mainnet_minimum_unmet` | A protected version 2 policy with a protections table fails a named minimum requirement, in either build. |
 | `policy.pin_unusable` | The installation pin cannot be read or is malformed. |
 | `profile.mainnet_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, or `nonce_digest`. |
 | `profile.enable_mainnet_profile_flag_required` | Supply an explicit `--profile`. |

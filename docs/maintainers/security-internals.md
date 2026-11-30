@@ -2079,11 +2079,20 @@ Every build requires `mainnet.approval_credentials` with 1 to 16 credentials
 in any policy with a `[protections]` or `[mainnet]` table; the loader, the minimum evaluator, the
 profile-body validator, and the canonicalizer share one parser, and the
 canonical form sorts the entries by raw credential ID.
-A `mainnet-write` build enforces the minimum policy when a mainnet profile
-loads or signs a v2 body with `[protections]` or `[mainnet]`. It requires a positive sequence,
-a profile-specific scope, at least one rule, exact mainnet chain and tool
-matches, and no opaque signing or home-domain criteria.
+Both builds enforce the minimum policy when a protected profile loads or
+signs a v2 body with `[protections]` or `[mainnet]`. It requires a positive
+sequence, a profile-specific scope, at least one rule, exact actual-chain and
+tool matches, and no opaque signing or home-domain criteria.
 Approval rules require an explicit TTL of at most 86,400 seconds.
+
+Selected protected profiles with a verified table verify installation bindings
+in both builds. Stored and supplied chains must agree, and supplied requirements
+must be protected. This evidence checks neither stored protection/version drift
+nor secondary RPC configuration and grants no signing capability.
+MCP creates a mainnet write context only with the build capability, actual
+mainnet chain, and verified enablement. Signer-binding checks accompany that context.
+Protected testnet V1 initialization refuses because installation binding and
+approval-credential enrollment are unavailable.
 
 Non-deny value-out rules require one asset allowlist, a destination allowlist
 with `G_ACCOUNT` or `C_ACCOUNT`, per-transaction and per-period caps covering

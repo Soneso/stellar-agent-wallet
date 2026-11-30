@@ -450,11 +450,10 @@ and placeholder signer/nonce keyring coordinates. The full setup flow is:
    `profile sign-policy`. See [Opt in to V1](profiles.md#opt-in-to-v1).
 
 Pass `--profile <NAME>` for a non-default profile, `--rpc-url <URL>` to
-override the testnet default, and `--protections mainnet-equivalent` on testnet
-to author a protected schema version 3 profile. A protected testnet profile
-requires a version 2 policy body with a `[protections]` table carrying
-`chain = "stellar:testnet"`; a version 1 body or a body without the table
-refuses there. Pass `--network mainnet
+override the testnet default. Protected testnet initialization requires
+`--protections mainnet-equivalent --engine noop` and authors schema version 3.
+Protected testnet V1 initialization refuses because installation binding and
+approval-credential enrollment are unavailable. Pass `--network mainnet
 --rpc-url <URL>` for a mainnet profile. Mainnet has no default endpoint, so it
 requires an explicit `https://` `--rpc-url` with no username or password. Pass
 `--engine noop` to skip the V1 owner-key ceremony for now. See [`profile
@@ -567,7 +566,9 @@ This testnet example is a version 1 document for a standard testnet profile.
 Unlisted budgets, total budgets, balance floors, and memo bindings need
 `version = 2`; see [V1 engine](concepts.md#v1-engine). A protected testnet
 profile requires `version = 2` with a `[protections]` table carrying
-`chain = "stellar:testnet"`; see [Mainnet policy body](profiles.md#mainnet-policy-body).
+`chain = "stellar:testnet"`. Authoring this body does not provision an installation.
+Protected testnet V1 initialization refuses because installation binding and
+approval-credential enrollment are unavailable; see [Mainnet policy body](profiles.md#mainnet-policy-body).
 
 Before `profile sign-policy`, create `policies/<name>.toml` in the wallet's
 state directory. The default paths are:
@@ -946,8 +947,11 @@ payment tools pay in one call under Allow without proof. RequireApproval queues 
 A supplied proof verifies under either decision.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
 [x402](mcp.md#x402) describes the approval calls. The server
-loads the mainnet write context at startup when the selected profile has a
-verified enablement record. If enablement or policy fails startup checks, the
+loads the mainnet write context at startup only when the build enables
+`mainnet-write`, the selected profile targets mainnet, and verified enablement
+is present. Signer-binding verification runs only with that context. Verified
+policy and enablement remain available without it, so a permitted read works
+on feature-off mainnet and provisioned protected testnet. If enablement or policy fails startup checks, the
 server does not start.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.

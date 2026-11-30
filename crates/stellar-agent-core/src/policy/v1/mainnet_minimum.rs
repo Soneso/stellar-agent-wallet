@@ -1,4 +1,4 @@
-//! Minimum restrictions required by an enabled mainnet policy.
+//! Minimum restrictions for version 2 policies of protected profiles.
 
 use super::asset_equivalence::{assets_equivalent, pinned_asset};
 use crate::{policy::PolicyError, profile::schema::Profile};
@@ -204,11 +204,11 @@ impl Findings {
     }
 }
 
-/// Whether loading and signing must enforce mainnet restrictions in this build.
+/// Whether loading and signing enforce protected-policy minimums.
+/// Both builds require a protected profile, version 2, and either table name.
 #[must_use]
 pub fn required(doc: &DocumentMut, profile: &Profile) -> bool {
-    cfg!(feature = "mainnet-write")
-        && profile.chain_id.is_mainnet()
+    profile.protection_requirements().is_protected()
         && doc.get("version").and_then(Item::as_integer) == Some(2)
         && super::schema::has_protections_table(doc)
 }
@@ -363,7 +363,8 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
     findings.rule(
         Requirement::Chain,
         index,
-        matcher.and_then(|m| m.get("chain")).and_then(Item::as_str) == Some("stellar:mainnet"),
+        matcher.and_then(|m| m.get("chain")).and_then(Item::as_str)
+            == Some(profile.protection_requirements().chain().caip2_str()),
     );
     findings.rule(
         Requirement::Tool,

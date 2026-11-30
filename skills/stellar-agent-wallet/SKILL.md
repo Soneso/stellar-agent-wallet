@@ -358,6 +358,9 @@ commit actions. See `references/toolsets-feature.md`.
   tool that is not read-only, with `profile.protected_writes_unavailable`.
   Read-only tools and resources keep answering. Stop and report the message to
   the operator.
+- Protected testnet V1 initialization refuses because installation binding and
+  approval-credential enrollment are unavailable. Explicit `--engine noop`
+  authors a protected profile; its runtime write latch remains.
 - Builds with default features carry `mainnet-write`, and `--version` reports
   the compiled state. The four classic full-mode CLI operations sign `Allow` without
   a passkey ceremony; `RequireApproval` runs one. Setup and policy minimums remain required.

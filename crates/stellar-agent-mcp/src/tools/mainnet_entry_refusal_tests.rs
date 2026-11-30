@@ -89,6 +89,96 @@ fn payment_envelope() -> String {
     }))
 }
 
+/// Structurally valid requests shared by the selected-startup regression.
+pub(crate) fn startup_write_cases(chain: &str) -> Vec<(&'static str, serde_json::Value)> {
+    use serde_json::json;
+    let pay = json!({"chain_id": chain, "source": SOURCE_G, "destination": DEST_G, "amount": "10 XLM", "asset": "native"});
+    let create = json!({"chain_id": chain, "source": SOURCE_G, "destination": DEST_G, "starting_balance": "1 XLM"});
+    let claim = json!({"chain_id": chain, "source_account": SOURCE_G, "balance_id": format!("00000000{}", "07".repeat(32))});
+    let trust = json!({"chain_id": chain, "from": SOURCE_G, "asset": format!("USDC:{DEST_G}")});
+    let commit = |mut args: serde_json::Value, xdr: String| {
+        args["nonce"] = json!("dGVzdA");
+        args["expires_at_unix_ms"] = json!(u64::MAX);
+        args["envelope_xdr"] = json!(xdr);
+        args
+    };
+    let payment = commit(pay.clone(), payment_envelope());
+    let mut cases = vec![
+        ("stellar_pay", pay.clone()),
+        ("stellar_pay_commit", payment.clone()),
+        ("stellar_create_account", create.clone()),
+        (
+            "stellar_create_account_commit",
+            commit(
+                create,
+                envelope(OperationBody::CreateAccount(CreateAccountOp {
+                    destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(g_bytes(
+                        DEST_G,
+                    )))),
+                    starting_balance: 10_000_000,
+                })),
+            ),
+        ),
+        ("stellar_claim", claim.clone()),
+        (
+            "stellar_claim_commit",
+            commit(
+                claim,
+                envelope(OperationBody::ClaimClaimableBalance(
+                    ClaimClaimableBalanceOp {
+                        balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([7; 32])),
+                    },
+                )),
+            ),
+        ),
+        ("stellar_trustline", trust),
+        (
+            "stellar_trustline_commit",
+            commit(
+                json!({"chain_id": chain, "from": SOURCE_G}),
+                envelope(OperationBody::ChangeTrust(ChangeTrustOp {
+                    line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
+                        asset_code: AssetCode4(*b"USDC"),
+                        issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(g_bytes(
+                            DEST_G,
+                        )))),
+                    }),
+                    limit: i64::MAX,
+                })),
+            ),
+        ),
+        (
+            "stellar_rule_create_commit",
+            json!({"chain_id": chain, "approval_nonce": "any-nonce"}),
+        ),
+        (
+            "stellar_sep43_sign_and_submit_transaction",
+            json!({"chain_id": chain, "transaction_xdr": payment_envelope()}),
+        ),
+        (
+            "stellar_toolset_invoke",
+            json!({"toolset": "fixture", "action": "stellar_pay", "args": pay}),
+        ),
+        (
+            "stellar_toolset_invoke",
+            json!({"toolset": "fixture", "action": "stellar_pay_commit", "args": payment}),
+        ),
+    ];
+    let required = json!({
+        "scheme": "exact",
+        "network": if chain == "stellar:mainnet" { "stellar:pubnet" } else { chain },
+        "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+        "amount": "1000000", "payTo": DEST_G, "maxTimeoutSeconds": 300,
+        "extra": { "areFeesSponsored": true }
+    })
+    .to_string();
+    cases.extend([
+        ("stellar_x402_create_payment", json!({"chain_id": chain, "payment_required": required, "business_id": "startup"})),
+        ("stellar_x402_authenticated_payment", json!({"chain_id": chain, "payment_required": required, "business_id": "startup", "home_domain": "merchant.example.invalid"})),
+    ]);
+    cases
+}
+
 /// Asserts the canonical refusal and that `rpc` received no request.
 async fn assert_refused_without_requests(
     rpc: &wiremock::MockServer,
