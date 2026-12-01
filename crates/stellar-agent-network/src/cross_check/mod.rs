@@ -384,7 +384,7 @@ impl OracleEndpoint {
 
     /// Builds a write-evidence oracle client after enforcing the build guard,
     /// context agreement, and protected provider preflight before client effects.
-    fn from_context_for_write(
+    pub(crate) fn from_context_for_write(
         profile: &Profile,
         context: &NetworkContext,
     ) -> Result<Option<Self>, WalletError> {

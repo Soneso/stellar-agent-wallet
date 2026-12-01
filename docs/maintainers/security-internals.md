@@ -1627,11 +1627,15 @@ asset has no threshold and refuses. The oracle URL's scheme, path, and credentia
 the `providers.oracle` record stay unsigned profile fields. The oracle host
 enters the policy fact through the document digest, as the approval origin
 does, so neither the enablement nor the policy fact layout lists it.
-`MainnetWriteContext::oracle_client` takes the `EnablementRecord` and builds
-the post-send oracle client of a CLI or MCP mainnet write only when the
-snapshot's oracle URL normalizes to `EnablementRecord::oracle_host()`; another
-URL refuses with `network.mainnet_authorization_refused` and the precondition
-`witness_oracle_unbound`. On mainnet the reconcile pass, `tx status`,
+`CheckedWriteContext::oracle_client` first requires the `EnablementRecord`
+to name the selected profile. The snapshot's oracle URL must then normalize
+to `EnablementRecord::oracle_host()`. Another profile, absent URL or different
+host refuses before client or credential access with
+`network.mainnet_authorization_refused` and the precondition
+`witness_oracle_unbound`. After this binding check, the write-evidence constructor
+checks protected provider records before credential reads or client construction.
+Provider, URL and credential failures retain their runtime error codes.
+On mainnet the reconcile pass, `tx status`,
 `tx receipt clear`, and the recovery endpoint pair get their clients only
 after the enablement verifies, as the settlement paragraph below states.
 Identity and reads
@@ -1663,9 +1667,23 @@ snapshot clients. A mainnet profile without an enablement record runs no
 settlement step: `tx status` and the status tool call
 `transaction_status_unsettled`, the gate skips its pass, and `tx receipt
 clear` refuses with `profile.mainnet_enablement_invalid`.
-`MainnetWriteContext::build` refuses a merged `oracle_provider_url` that
-differs from the snapshot's with `disk_view_mismatch`, as it refuses a
-differing chain or `rpc_url`.
+`CheckedWriteContext<C>` retains one full validated disk snapshot over a sealed
+actual-chain marker. It compares the supplied chain, stored protection spelling,
+primary and secondary RPC strings, parsed oracle URL, and every role's active
+credential URL, coordinate and placement with that snapshot.
+The supplied passphrase must be canonical for its chain.
+Disagreement refuses with `disk_view_mismatch`; other fields retain disk values.
+
+`NetworkContext::testnet_write` accepts explicitly selected, nondefault protected
+Stellar Testnet profiles in both builds. Endpoint override flags refuse even
+when the supplied URL equals the stored URL. Standard Testnet uses ordinary
+`NetworkContext`. The mainnet entry delegates to the same implementation;
+its marker has no values without `mainnet-write`, and construction refuses.
+Construction reads configuration only. Consumers still probe endpoint identity
+before data requests. A snapshot grants no policy approval, current enablement,
+signer authority or write admission. Public protected-testnet writes remain
+latched. A second construction detects configuration drift; an existing context
+retains its original snapshot.
 
 An MCP commit's early check refuses without consuming the nonce. The commit reads the clock for the nonce's expiry after the check, so the check's time counts toward that expiry. A refusal by the submit layer's own check comes after the nonce is consumed.
 

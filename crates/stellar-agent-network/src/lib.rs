@@ -105,7 +105,10 @@ pub use builder::{Asset, ClassicOpBuilder};
 pub use client::{
     ObservedTransaction, PreparedSigningLedgerRead, StellarRpcClient, TransactionStatusView,
 };
-pub use context::{MainnetEndpointFlags, MainnetWriteContext, NetworkContext};
+pub use context::{
+    CheckedChain, CheckedWriteContext, Mainnet, MainnetEndpointFlags, MainnetWriteContext,
+    NetworkContext, Testnet,
+};
 pub use endpoint_identity::{
     EndpointIdentity, MUXED_CONTRACT_MIN_PROTOCOL, MainnetOracle, MuxedContractAdmission,
     SUPPORTED_PROTOCOL_VERSIONS, SigningLedgerObservation, check_protocol_version,
