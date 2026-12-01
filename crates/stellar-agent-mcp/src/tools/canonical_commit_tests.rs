@@ -438,7 +438,7 @@ async fn consecutive_canonical_commits_wait_for_the_sequence_floor() {
 /// moved mainnet clock. Its operations are the operations the stored intent
 /// builds.
 #[tokio::test]
-#[serial_test::serial(keyring)]
+#[serial_test::serial(keyring, mainnet_clock)]
 #[serial_test::serial]
 async fn a_late_canonical_commit_takes_a_fresh_sequence_and_deadline() {
     use std::sync::atomic::Ordering;
@@ -526,7 +526,7 @@ async fn transaction_status(run: &ClassicRun, tx_hash: &str) -> Value {
 /// writes the tombstone: the inbox approval is spent on the sent
 /// transaction's hash.
 #[tokio::test]
-#[serial_test::serial(keyring)]
+#[serial_test::serial(keyring, mainnet_clock)]
 #[serial_test::serial]
 async fn the_status_call_writes_the_owed_tombstone() {
     use super::common::tests::mainnet::{is_consumed, stored_approval};

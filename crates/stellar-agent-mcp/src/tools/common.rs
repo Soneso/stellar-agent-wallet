@@ -6186,6 +6186,7 @@ pub(crate) mod tests {
     /// commit refuses it terminally off mainnet, where an undecodable
     /// envelope would keep the Allow.
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn paired_commit_outcome_refuses_a_contract_transfer() {
         use stellar_xdr::WriteXdr as _;
@@ -10419,7 +10420,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring)]
+        #[serial_test::serial(keyring, mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_gate_checks_kind_age_terminal_states_and_keys() {
             use stellar_agent_core::approval::{ConsumedOutcome, PendingApprovalStore};
@@ -12504,6 +12505,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(keyring, mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_delivery_gate_precedes_seed() {
             use base64::Engine as _;
@@ -12875,6 +12877,7 @@ pub(crate) mod tests {
         /// delivered, and refuses `approval.consent_undelivered`, naming the
         /// row, before the seed read when the row is dropped.
         #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(keyring)]
         #[serial_test::serial]
         async fn mcp_canonical_delivery_gate_precedes_seed() {
             use stellar_agent_core::approval::witness::ApprovedKind;
@@ -14100,7 +14103,7 @@ pub(crate) mod tests {
         /// commit refuses with the uniform envelope, reads no seed and sends
         /// nothing.
         #[tokio::test]
-        #[serial_test::serial(keyring)]
+        #[serial_test::serial(keyring, mainnet_clock)]
         #[serial_test::serial]
         async fn payment_recovery_mainnet_witness_refuses_at_the_signed_expiry() {
             use base64::Engine as _;
@@ -14758,7 +14761,7 @@ pub(crate) mod tests {
         /// observed balance below a floor at that balance; a funded floor
         /// prepares. A preparation neither mints nor sends.
         #[tokio::test]
-        #[serial_test::serial(keyring)]
+        #[serial_test::serial(keyring, mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_preparations_read_the_floor_source() {
             preparation_floor_matrix(&[Tool::Claim, Tool::CreateAccount, Tool::Trustline]).await;
@@ -14816,7 +14819,7 @@ pub(crate) mod tests {
         /// the trustline: 1.6 XLM against a reserve of 1.5 XLM. Its removal
         /// prepares, commits and sends once.
         #[tokio::test]
-        #[serial_test::serial(keyring)]
+        #[serial_test::serial(keyring, mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_floored_removal_of_a_held_trustline_adds_no_reserve() {
             use stellar_agent_test_support::xdr_fixtures::{
@@ -15023,7 +15026,7 @@ pub(crate) mod tests {
         /// once for its gate and paired check: a low balance refuses
         /// `account.floor_refused`, and a funded one prepares.
         #[tokio::test]
-        #[serial_test::serial(keyring)]
+        #[serial_test::serial(keyring, mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_pay_preparation_reads_the_floor_source() {
             // The floor reads the source, not the payee: the payee holds
@@ -15140,7 +15143,7 @@ pub(crate) mod tests {
         /// first's debit and fee, which refuses `account.floor_refused`
         /// before signing.
         #[tokio::test]
-        #[serial_test::serial(keyring)]
+        #[serial_test::serial(keyring, mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_pay_commit_reads_its_own_floor_source() {
             // Balance, minus payments of 10 and 9 and their 100 fees, falls
@@ -15270,7 +15273,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring)]
+        #[serial_test::serial(keyring, mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_pay_commit_reads_prepare_floor_source_on_mainnet() {
             // Mainnet keeps reading floor facts when only the prepare rule carries balance_floor.
@@ -19185,14 +19188,14 @@ mod restricted_nonce_tests {
     /// fresh clock: the refusal records nothing and repeats, and a live grant
     /// records the nonce once.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(keyring, mainnet_clock)]
     #[serial_test::serial]
     async fn restricted_nonce_expiry_does_not_consume_replay_state() {
         nonce_wait_case(false).await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(keyring, mainnet_clock)]
     #[serial_test::serial]
     async fn restricted_nonce_expiry_during_hmac_does_not_consume_replay_state() {
         nonce_wait_case(true).await;

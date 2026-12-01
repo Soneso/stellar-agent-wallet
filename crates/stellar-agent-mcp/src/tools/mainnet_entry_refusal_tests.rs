@@ -180,6 +180,7 @@ pub(crate) async fn call_direct(
 }
 
 #[tokio::test]
+#[serial_test::serial(keyring)]
 #[serial_test::serial]
 async fn direct_entries_share_build_halt_precedence() {
     direct_entry_cases(None).await;
@@ -188,6 +189,7 @@ async fn direct_entries_share_build_halt_precedence() {
 macro_rules! direct_entry_test {
     ($name:ident, $tool:literal) => {
         #[tokio::test]
+        #[serial_test::serial(keyring)]
         #[serial_test::serial]
         async fn $name() {
             direct_entry_cases(Some($tool)).await;
@@ -361,6 +363,7 @@ async fn direct_entry_cases(only: Option<&str>) {
 }
 
 #[tokio::test]
+#[serial_test::serial(keyring)]
 #[serial_test::serial]
 async fn build_refusal_precedes_halt_and_freshness_reads() {
     use std::sync::atomic::Ordering;

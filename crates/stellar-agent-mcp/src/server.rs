@@ -2134,6 +2134,7 @@ pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn probe_write_endpoint_preserves_absolute_deadline() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2264,6 +2265,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn profile_endpoint_adapters_preserve_requirements_and_admission() {
         use ed25519_dalek::SigningKey;
@@ -2451,6 +2453,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     fn admission_refusal_records_its_own_entry_name() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -2476,6 +2479,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn ordinary_mainnet_context_retains_endpoint_refusal() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -2505,6 +2509,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     fn freshness_entry_retains_build_precedence() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -2538,6 +2543,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn internal_entry_names_keep_unknown_tool_transport_behavior() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -2569,6 +2575,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn classic_x402_and_toolset_entries_share_build_halt_precedence() {
         use crate::tools::mainnet_entry_refusal_tests::{
@@ -2671,6 +2678,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn transport_entry_precedes_deserialization() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -2712,6 +2720,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     fn settlement_and_current_policy_preserve_missing_evidence_fallbacks() {
         use crate::tools::mainnet_entry_refusal_tests::entry_read_hooks;
@@ -2758,6 +2767,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn entry_barrier_preserves_preparation_and_read_exceptions() {
         use stellar_agent_core::profile::halt;
@@ -2903,6 +2913,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn selected_noop_startup_tolerates_unavailable_owner_namespace() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -2993,24 +3004,28 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn selected_enabled_profiles_preserve_read_only_startup() {
         selected_profiles_startup(false, None).await;
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn selected_enabled_profiles_make_no_write_rpc() {
         selected_profiles_startup(true, None).await;
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn selected_mainnet_without_identity_checks_binding_only_with_write_context() {
         selected_profiles_startup(false, Some((true, false, true))).await;
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn selected_mainnet_without_enablement_has_no_write_context() {
         selected_profiles_startup(false, Some((true, false, false))).await;

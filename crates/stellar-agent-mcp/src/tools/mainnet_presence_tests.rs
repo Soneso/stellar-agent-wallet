@@ -465,7 +465,7 @@ mod producers {
     }
 
     #[tokio::test]
-    #[serial_test::serial(keyring)]
+    #[serial_test::serial(keyring, mainnet_clock)]
     #[serial_test::serial]
     async fn retried_preparation_reuses_the_linked_entry() {
         for tool in TOOLS {
@@ -2043,7 +2043,7 @@ mod producers {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring)]
+        #[serial_test::serial(keyring, mainnet_clock)]
         #[serial_test::serial]
         async fn payment_retry_checks_the_linked_entry() {
             let mut run = ClassicRun::new(Tool::Pay).await;
@@ -4344,7 +4344,7 @@ mod durable_gate {
     /// also after its lifetime ends, and names no nonce, proof or path. A
     /// corrupt window and another profile's proof stay uniform.
     #[tokio::test]
-    #[serial_test::serial(keyring)]
+    #[serial_test::serial(keyring, mainnet_clock)]
     #[serial_test::serial]
     async fn mcp_durable_state_envelopes() {
         for case in ["revoked", "revoked and expired"] {
