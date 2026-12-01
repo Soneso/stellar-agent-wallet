@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Self-test for check-install-surface.py.
 
-Usage: test-check-install-surface.py [ROOT]
+Usage: test-check-install-surface.py [ROOT] [--mutations [CONTROL]]
 
 Copies the files the check reads from ROOT (default: this repository) into a
 temporary git work tree. Three trees must pass: the clean copy, the clean copy
@@ -10,10 +10,15 @@ files the check excludes, each holding an unlocked install. Each named case then
 injects one violation into a fresh copy and requires the check to exit 1 with a
 violation of the expected rule on the expected file. Every injection asserts
 that it changed the copy, so a case cannot pass on an unmodified tree.
+
+With --mutations, run named controls instead of the default suite.
+A control mutates one checker copy, then requires its pinning case to break.
+An unknown control exits 2.
 """
 
 from __future__ import annotations
 
+import argparse
 import sys
 
 if sys.version_info < (3, 11):
@@ -37,6 +42,60 @@ HERE = pathlib.Path(__file__).resolve().parent
 CHECK = HERE / "check-install-surface.py"
 CLI_MANIFEST = "crates/stellar-agent-cli/Cargo.toml"
 MCP_MANIFEST = "crates/stellar-agent-mcp/Cargo.toml"
+
+# Each control replaces one needle in a temporary checker copy and pins the
+# named case. The original case must pass. The mutant must exit 0 so the case
+# refusal assertion fails.
+CONTROLS: dict[str, tuple[str, str, str]] = {
+    "library-package": (
+        "rule 1: install of the MCP package",
+        "if (CARGO_INSTALL.search(command) or CARGO_BINSTALL.search(command))"
+        " and LIBRARY_PACKAGE.search(command):",
+        "if False:",
+    ),
+    "install-locked": (
+        "rule 1: unlocked install",
+        "if CARGO_INSTALL.search(command) and not LOCKED.search(command):",
+        "if False:",
+    ),
+    "binstall-locked": (
+        "rule 1: unlocked binstall",
+        "if not LOCKED.search(command):\n"
+        '                message = f"`cargo binstall` of a wallet crate without --locked: {command}"',
+        "if False:\n"
+        '                message = f"`cargo binstall` of a wallet crate without --locked: {command}"',
+    ),
+    "binstall-strategies": (
+        "rule 1: binstall without --disable-strategies",
+        "if not REQUIRED_DISABLED_STRATEGIES <= disabled_strategies(command):",
+        "if False:",
+    ),
+    "build-locked": (
+        "rule 1: clone block cargo build without --locked",
+        "if CARGO_BUILD.search(command) and not LOCKED.search(command):",
+        "if False:",
+    ),
+    "version-pins": (
+        "rule 2: doc pin differs",
+        "        check_rule_2(document, version, report)\n",
+        "",
+    ),
+    "seed-literals": (
+        "rule 3: quoted export",
+        "        check_rule_3(document, report)\n",
+        "",
+    ),
+    "seed-unset": (
+        "rule 3b: missing unset",
+        "        check_rule_3b(document, report)\n",
+        "",
+    ),
+    "package-metadata": (
+        "rule 4: changed pkg-url",
+        "    check_rule_4(root, workspace, report)\n",
+        "",
+    ),
+}
 
 
 def load_check():
@@ -104,13 +163,51 @@ class Case:
     line: int | None = None
 
 
-def run_check(tree: pathlib.Path) -> subprocess.CompletedProcess[str]:
+def run_check(
+    tree: pathlib.Path, checker: pathlib.Path = CHECK
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(CHECK), str(tree)],
+        [sys.executable, str(checker), str(tree)],
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def evaluate_case(
+    checker: pathlib.Path, tree: pathlib.Path, case: Case
+) -> tuple[bool, list[str], subprocess.CompletedProcess[str] | None]:
+    """Run CASE against CHECKER and share the default-suite refusal assertion."""
+    result = None
+    try:
+        case.mutate(tree)
+    except (AssertionError, OSError) as error:
+        return False, [f"FAIL  {case.name}: {error}"], None
+    result = run_check(tree, checker)
+    prefix = f"{case.path}:{case.line}:" if case.line is not None else f"{case.path}:"
+    matched = [
+        line
+        for line in result.stdout.splitlines()
+        if line.startswith(prefix) and f": rule {case.rule}: " in line
+    ]
+    if result.returncode == 1 and matched:
+        return True, [f"ok    {case.name}: {matched[0]}"], result
+    return (
+        False,
+        [
+            f"FAIL  {case.name}: exit {result.returncode}, "
+            f"no rule {case.rule} violation on {prefix}\n{result.stdout}{result.stderr}"
+        ],
+        result,
+    )
+
+
+def mutant_source(source: str, control: str) -> str:
+    _, old, new = CONTROLS[control]
+    found = source.count(old)
+    if found != 1:
+        raise ValueError(f"pattern found {found} times, want 1")
+    return source.replace(old, new, 1)
 
 
 PAY_BLOCK_END = '  --memo-text "invoice-42"\nunset WALLET_SK\n'
@@ -978,24 +1075,76 @@ BASELINES = (
 )
 
 
-def main(argv: list[str]) -> int:
-    if len(argv) == 3 and argv[1] == "--case":
-        return (1 if scope_cases(load_check(), argv[2]) else 0) if argv[2] in ("I01", "I02") else 2
-    root = pathlib.Path(argv[1] if len(argv) > 1 else HERE.parent.parent).resolve()
+def prepare_pristine(root: pathlib.Path, check, scratch: str) -> pathlib.Path:
+    pristine = pathlib.Path(scratch) / "pristine"
+    for relative in check.scanned_files(root):
+        source = root / relative
+        if not source.is_file():
+            continue
+        target = pristine / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    subprocess.run(["git", "init", "-q"], cwd=pristine, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=pristine, check=True)
+    return pristine
+
+
+def run_control(name: str, pristine: pathlib.Path, scratch: str, version: str):
+    pin = CONTROLS[name][0]
+    case = next((item for item in cases(version) if item.name == pin), None)
+    if case is None:
+        return False, [f"FAIL  control {name}: pinning case {pin} is missing"]
+    original = pathlib.Path(scratch) / f"control-{name}-original"
+    shutil.copytree(pristine, original)
+    ok, lines, _ = evaluate_case(CHECK, original, case)
+    shutil.rmtree(original, ignore_errors=True)
+    if not ok:
+        return False, [f"FAIL  control {name}: pinning case fails on the original checker"] + lines
+    try:
+        source = CHECK.read_text(encoding="utf-8")
+        mutant_path = pathlib.Path(scratch) / f"check-{name}.py"
+        mutant_path.write_text(mutant_source(source, name), encoding="utf-8")
+    except (OSError, ValueError) as error:
+        return False, [f"FAIL  control {name}: {error}"]
+    tree = pathlib.Path(scratch) / f"control-{name}-mutant"
+    shutil.copytree(pristine, tree)
+    broke, lines, result = evaluate_case(mutant_path, tree, case)
+    shutil.rmtree(tree, ignore_errors=True)
+    if broke or result is None or result.returncode != 0:
+        return False, [f"FAIL  control {name}: mutant did not fail as predicted"] + lines
+    return True, [f"ok    control {name}: exit {result.returncode}; {pin} broke"]
+
+
+def run_mutations(root: pathlib.Path, selected: str | None) -> int:
+    if selected is not None and selected not in CONTROLS:
+        print(f"test-check-install-surface: unknown mutation control: {selected}", file=sys.stderr)
+        return 2
+    wanted = [selected] if selected is not None else list(CONTROLS)
+    failed: list[str] = []
+    version = workspace_version(root)
+    with tempfile.TemporaryDirectory(prefix="install-surface-mutations-") as scratch:
+        pristine = prepare_pristine(root, load_check(), scratch)
+        for name in wanted:
+            ok, lines = run_control(name, pristine, scratch, version)
+            for line in lines:
+                print(line)
+            if not ok:
+                failed.append(name)
+    print(
+        f"install surface mutation controls: {len(wanted) - len(failed)} of {len(wanted)} passed"
+    )
+    if failed:
+        print(f"failed controls: {', '.join(failed)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def run_default(root: pathlib.Path) -> int:
     check = load_check()
     version = workspace_version(root)
     failures = scope_cases(check)
     with tempfile.TemporaryDirectory(prefix="install-surface-") as scratch:
-        pristine = pathlib.Path(scratch) / "pristine"
-        for relative in check.scanned_files(root):
-            source = root / relative
-            if not source.is_file():
-                continue
-            target = pristine / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
-        subprocess.run(["git", "init", "-q"], cwd=pristine, check=True)
-        subprocess.run(["git", "add", "-A"], cwd=pristine, check=True)
+        pristine = prepare_pristine(root, check, scratch)
 
         def fresh(label: str) -> pathlib.Path:
             tree = pathlib.Path(scratch) / label
@@ -1020,30 +1169,30 @@ def main(argv: list[str]) -> int:
 
         for index, case in enumerate(cases(version)):
             tree = fresh(f"case-{index:02d}")
-            try:
-                case.mutate(tree)
-            except (AssertionError, OSError) as error:
-                failures += 1
-                print(f"FAIL  {case.name}: {error}")
-                continue
-            result = run_check(tree)
-            prefix = f"{case.path}:{case.line}:" if case.line is not None else f"{case.path}:"
-            matched = [
-                line
-                for line in result.stdout.splitlines()
-                if line.startswith(prefix) and f": rule {case.rule}: " in line
-            ]
-            if result.returncode == 1 and matched:
-                print(f"ok    {case.name}: {matched[0]}")
-            else:
-                failures += 1
-                print(
-                    f"FAIL  {case.name}: exit {result.returncode}, "
-                    f"no rule {case.rule} violation on {prefix}\n{result.stdout}{result.stderr}"
-                )
+            ok, lines, _ = evaluate_case(CHECK, tree, case)
+            for line in lines:
+                print(line)
+            failures += not ok
     total = len(BASELINES) + len(cases(version)) + 2
     print(f"install surface self-test: {total - failures} of {total} passed")
     return 1 if failures else 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) == 3 and argv[1] == "--case":
+        return (1 if scope_cases(load_check(), argv[2]) else 0) if argv[2] in ("I01", "I02") else 2
+    rest = argv[1:]
+    if rest and not rest[0].startswith("-"):
+        root = pathlib.Path(rest[0]).resolve()
+        rest = rest[1:]
+    else:
+        root = pathlib.Path(HERE.parent.parent).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mutations", nargs="?", const="all", default=None, metavar="CONTROL")
+    args = parser.parse_args(rest)
+    if args.mutations is not None:
+        return run_mutations(root, None if args.mutations == "all" else args.mutations)
+    return run_default(root)
 
 
 if __name__ == "__main__":

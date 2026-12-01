@@ -803,6 +803,7 @@ SELFTESTS = {
     },
     "install-surface.yml:install-surface": {
         "python3 .github/scripts/test-check-install-surface.py": "docs",
+        "python3 .github/scripts/test-check-install-surface.py --mutations": "docs",
         "python3 .github/scripts/test-check-docs-style.py": "docs",
         "python3 .github/scripts/test-check-docs-style.py --mutations": "docs",
         "bash .github/scripts/test-check-gate-tool-versions.sh": "docs",
