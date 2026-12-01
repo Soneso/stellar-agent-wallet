@@ -84,7 +84,7 @@ pub(super) fn for_id(wire: Option<&WireFile>, id: OperationId) -> Option<Operati
         .map(normalized)
 }
 
-pub(super) fn resolve(
+pub(in crate::policy_state) fn resolve(
     explicit: Option<OperationProvenance>,
     chain: Option<Caip2>,
     scope: Option<ChainScope>,

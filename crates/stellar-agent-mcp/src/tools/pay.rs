@@ -670,7 +670,7 @@ impl WalletServer {
     /// `payment_entry_interval` on a preparation, in the profile's approval
     /// store, under one lock and one clock observation.
     /// A verified policy binds the entry for recovery; without one, only the
-    /// toolset path queues, as an unbound entry. A new bound entry records
+    /// standard toolset path queues, as an unbound entry. A new bound entry records
     /// `subject_kind`, which is the intent digest for a canonical operation.
     ///
     /// # Errors
@@ -690,10 +690,16 @@ impl WalletServer {
         queue: PaymentQueue,
         subject_kind: SubjectKind,
     ) -> Result<PendingApproval, ApprovalError> {
+        let requirements = self.security_profile().protection_requirements();
+        if requirements.chain() != self.context.chain_id {
+            return Err(ApprovalError::InvalidEntry {
+                detail: "payment recovery chain disagrees with stored profile".to_owned(),
+            });
+        }
         let policy = match (self.verified_policy.as_deref(), queue) {
             (Some(policy), _) => Some(policy),
-            (None, PaymentQueue::Toolset(_)) => None,
-            (None, PaymentQueue::Direct(_)) => {
+            (None, PaymentQueue::Toolset(_)) if !requirements.is_protected() => None,
+            (None, _) => {
                 return Err(ApprovalError::InvalidEntry {
                     detail: "payment recovery requires a verified policy".to_owned(),
                 });
@@ -733,6 +739,7 @@ impl WalletServer {
             PaymentRecoveryContext {
                 profile: profile_name,
                 chain: self.context.chain_id,
+                requirements,
                 policy,
                 operation,
             },
@@ -1010,6 +1017,12 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
     }
 
     fn insert(self, entry: PendingApproval) -> Result<PendingApproval, ApprovalError> {
+        let requirements = self.server.security_profile().protection_requirements();
+        if requirements.chain() != self.server.context.chain_id {
+            return Err(ApprovalError::InvalidEntry {
+                detail: "payment recovery chain disagrees with stored profile".to_owned(),
+            });
+        }
         let policy =
             self.server
                 .verified_policy
@@ -1036,6 +1049,7 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
             PaymentRecoveryContext {
                 profile: self.profile_name,
                 chain: self.server.context.chain_id,
+                requirements,
                 policy,
                 operation: match self.queue {
                     PaymentQueue::Direct(operation) | PaymentQueue::Toolset(operation) => operation,
@@ -2736,6 +2750,126 @@ mod tests {
     use super::*;
     use stellar_xdr::{Hash, StringM};
 
+    #[tokio::test]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
+    async fn payment_recovery_producers_forward_stored_protection() {
+        use crate::tools::business_entry::InboxWrite;
+        use stellar_agent_core::approval::PendingApprovalStore;
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::{Profile, ProtectionSetting};
+        let fixture = MainnetConsentFixture::new("recovery");
+        let policy = fixture.current_policy();
+        let sample = fixture.payment(60_000);
+        let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
+            envelope_xdr_b64: envelope,
+            ..
+        } = &sample.kind
+        else {
+            panic!("payment");
+        };
+        let now = sample.created_at_unix_ms;
+        let end = sample.expires_at_unix_ms;
+        let request = stellar_agent_core::policy::ApprovalRequest::new("review".into(), 60);
+        for setting in [
+            ProtectionSetting::Standard,
+            ProtectionSetting::MainnetEquivalent,
+        ] {
+            for built in [false, true] {
+                for toolset in [false, true] {
+                    let profile = Profile::builder_testnet_named(
+                        "producer",
+                        "stellar-agent-signer-producer",
+                        "acct",
+                        "nonce",
+                        "acct",
+                    )
+                    .protections(setting)
+                    .with_noop_engine()
+                    .build();
+                    let mut server = WalletServer::new(profile).unwrap();
+                    server.set_payment_recovery_policy_for_test(policy.clone());
+                    let dir = fixture
+                        .home()
+                        .join(format!("producer-{setting}-{built}-{toolset}"));
+                    server.set_approval_dir_for_test(dir.clone());
+                    let queue = if toolset {
+                        PaymentQueue::Toolset(Some(([7; 16], end + 1_000)))
+                    } else {
+                        PaymentQueue::Direct(Some(([7; 16], end + 1_000)))
+                    };
+                    let write = || PaymentWrite {
+                        server: &server,
+                        envelope_xdr: envelope,
+                        interval: (now, end),
+                        profile_name: "producer",
+                        request: &request,
+                        queue,
+                    };
+                    let entry = if built {
+                        write().insert(sample.clone())
+                    } else {
+                        write().persist(None)
+                    }
+                    .unwrap();
+                    let path = dir.join("producer.toml");
+                    let bytes = std::fs::read_to_string(&path).unwrap();
+                    let wire: toml_edit::DocumentMut = bytes.parse().unwrap();
+                    let binding = &wire["payment_recovery"][0];
+                    assert_eq!(binding["key"]["version"].as_integer(), Some(1));
+                    assert_eq!(
+                        binding["key"]["protections"].as_str(),
+                        Some(setting.as_str())
+                    );
+                    assert_eq!(binding["key"]["chain"].as_str(), Some("stellar:testnet"));
+                    let store = PendingApprovalStore::open(path).unwrap();
+                    store.check_payment_recovery(&entry.approval_nonce).unwrap();
+                    drop(store);
+                    let mismatch = dir.join("mismatch");
+                    server.set_approval_dir_for_test(mismatch.clone());
+                    server.context.chain_id = stellar_agent_core::profile::caip2::Caip2::Mainnet;
+                    let write = PaymentWrite {
+                        server: &server,
+                        envelope_xdr: envelope,
+                        interval: (now, end),
+                        profile_name: "producer",
+                        request: &request,
+                        queue,
+                    };
+                    let result = if built {
+                        write.insert(sample.clone())
+                    } else {
+                        write.persist(None)
+                    };
+                    assert!(
+                        matches!(result, Err(ApprovalError::InvalidEntry { .. })),
+                        "chain mismatch"
+                    );
+                    assert!(!mismatch.exists(), "mismatch precedes directory creation");
+                    server.context.chain_id = stellar_agent_core::profile::caip2::Caip2::Testnet;
+                    server.verified_policy = None;
+                    let no_policy = dir.join("no-policy");
+                    server.set_approval_dir_for_test(no_policy.clone());
+                    let result = server.persist_pay_pending_approval(
+                        envelope,
+                        now,
+                        end,
+                        "producer",
+                        &request,
+                        PaymentQueue::Toolset(None),
+                        SubjectKind::EnvelopeText,
+                    );
+                    assert_eq!(
+                        result.is_ok(),
+                        setting == ProtectionSetting::Standard,
+                        "only standard toolset insertion may omit policy"
+                    );
+                    assert_eq!(no_policy.exists(), setting == ProtectionSetting::Standard);
+                }
+            }
+        }
+    }
+
     /// A full store keeps `approval.store_error` and names how retained
     /// payment bindings release their capacity.
     #[test]
@@ -2766,7 +2900,7 @@ mod tests {
         );
     }
 
-    /// A payment approval without an operation record, as off mainnet,
+    /// A standard payment approval without an operation record
     /// keeps the decision's captured interval.
     #[test]
     fn an_entry_without_an_operation_keeps_the_decision_interval() {
@@ -3460,5 +3594,84 @@ mod tests {
              lower fee or raise classic_max_fee_per_op_stroops."
         );
         assert!(!message.contains("--fee"), "{message}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "test fixtures and assertions"
+    )]
+    async fn classic_floor_refusals_preserve_effect_boundary() {
+        use crate::tools::common::tests::classic_floor_fixture::{
+            FloorCase, McpFloorFixture, extract_prepared,
+        };
+
+        let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x62; 32]);
+        for case in FloorCase::ALL {
+            // Prepare (`stellar_pay`) floor refusal
+            let f = McpFloorFixture::new(
+                format!("mcp-floor-pay-prepare-{}", case.label()),
+                [0x61; 32],
+                &[dest.as_str()],
+                vec![],
+            )
+            .await;
+            f.arm_refusal(case);
+            let before = f.snapshot().await;
+            let prepare_args: StellarPayArgs = serde_json::from_value(json!({
+                "chain_id": "stellar:testnet",
+                "source": f.source,
+                "destination": dest,
+                "asset": "native",
+                "amount": "1 XLM",
+                "fee": "100",
+            }))
+            .unwrap();
+            let result = f.server.call_stellar_pay(prepare_args).await.unwrap();
+            f.assert_zero_effects(&before).await;
+            let (code, _, text) = crate::tools::common::assert_business_envelope(&result);
+            assert_eq!(code, case.expected_code(), "prepare {case:?}: {text}");
+
+            // Commit (`stellar_pay_commit`) floor refusal
+            let f = McpFloorFixture::new(
+                format!("mcp-floor-pay-commit-{}", case.label()),
+                [0x61; 32],
+                &[dest.as_str()],
+                vec![],
+            )
+            .await;
+            let prepare_args: StellarPayArgs = serde_json::from_value(json!({
+                "chain_id": "stellar:testnet",
+                "source": f.source,
+                "destination": dest,
+                "asset": "native",
+                "amount": "1 XLM",
+                "fee": "100",
+            }))
+            .unwrap();
+            let prepared =
+                extract_prepared(&f.server.call_stellar_pay(prepare_args).await.unwrap());
+            f.arm_refusal(case);
+            let before = f.snapshot().await;
+            let commit_args: StellarPayCommitArgs = serde_json::from_value(json!({
+                "chain_id": "stellar:testnet",
+                "source": f.source,
+                "destination": dest,
+                "asset": "native",
+                "amount": "1 XLM",
+                "nonce": prepared.nonce,
+                "expires_at_unix_ms": prepared.expires_at_unix_ms,
+                "envelope_xdr": prepared.envelope_xdr,
+            }))
+            .unwrap();
+            let result = f.server.call_stellar_pay_commit(commit_args).await.unwrap();
+            f.assert_zero_effects(&before).await;
+            let (code, _, text) = crate::tools::common::assert_business_envelope(&result);
+            assert_eq!(code, case.expected_code(), "commit {case:?}: {text}");
+        }
     }
 }

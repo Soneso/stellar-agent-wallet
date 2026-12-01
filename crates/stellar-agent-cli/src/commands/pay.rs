@@ -11161,4 +11161,103 @@ pub(crate) mod tests {
             "policy.deny.rate_limit_exceeded"
         );
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn classic_floor_refusals_preserve_effect_boundary() {
+        use crate::test_rpc::EnvSigner;
+        use crate::test_rpc::classic_floor_fixture::{CliFloorFixture, FloorCase};
+        use stellar_xdr::{
+            Asset as XdrAsset, Limits, Memo, MuxedAccount as XdrMuxed, Operation as XdrOperation,
+            OperationBody as XdrBody, PaymentOp as XdrPaymentOp, Preconditions as XdrPreconditions,
+            SequenceNumber as XdrSeq, Transaction as XdrTransaction,
+            TransactionEnvelope as XdrEnvelope, TransactionExt as XdrTxExt,
+            TransactionV1Envelope as XdrV1, Uint256 as XdrUint256, VecM as XdrVecM, WriteXdr as _,
+        };
+
+        let seed = [0x9a; 32];
+        let signer = EnvSigner::new(seed, "CLI_FLOOR_PAY_EFFECT_SK");
+        let source_bytes = stellar_strkey::ed25519::PublicKey::from_string(&signer.g)
+            .unwrap()
+            .0;
+        let dest_bytes = stellar_strkey::ed25519::PublicKey::from_string(DEST_G)
+            .unwrap()
+            .0;
+        let unsigned_xdr = XdrEnvelope::Tx(XdrV1 {
+            tx: XdrTransaction {
+                source_account: XdrMuxed::Ed25519(XdrUint256(source_bytes)),
+                fee: 100,
+                seq_num: XdrSeq(101),
+                cond: XdrPreconditions::None,
+                memo: Memo::None,
+                operations: vec![XdrOperation {
+                    source_account: None,
+                    body: XdrBody::Payment(XdrPaymentOp {
+                        destination: XdrMuxed::Ed25519(XdrUint256(dest_bytes)),
+                        asset: XdrAsset::Native,
+                        amount: 10_000_000,
+                    }),
+                }]
+                .try_into()
+                .unwrap(),
+                ext: XdrTxExt::V0,
+            },
+            signatures: XdrVecM::default(),
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let signed_xdr = attach_signature(
+            &unsigned_xdr,
+            &stellar_agent_network::SoftwareSigningKey::new_from_bytes(seed),
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+        )
+        .await
+        .unwrap();
+
+        for stage in ["full", "sign-only", "submit-only"] {
+            for case in FloorCase::ALL {
+                let name = format!("cli-floor-pay-{stage}-{}", case.label());
+                let f =
+                    CliFloorFixture::new(name.clone(), &signer.g, &[DEST_G], vec![], case, None)
+                        .await;
+                let mut args = minimal_args();
+                args.profile = Some(name);
+                args.network = None;
+                args.rpc_url = None;
+                args.source = Some(signer.g.clone());
+                args.destination = DEST_G.to_owned();
+                args.amount = "1 XLM".to_owned();
+                args.asset = "native".to_owned();
+                args.fee = Some("100".to_owned());
+                match stage {
+                    "full" => {
+                        args.secret_env = Some(signer.var.to_owned());
+                    }
+                    "sign-only" => {
+                        args.secret_env = Some(signer.var.to_owned());
+                        args.sign_only = Some(unsigned_xdr.clone());
+                    }
+                    "submit-only" => {
+                        args.secret_env = None;
+                        args.submit_only = Some(signed_xdr.clone());
+                    }
+                    _ => unreachable!(),
+                }
+
+                let before = f.snapshot().await;
+                crate::common::render::take_rendered_for_test();
+                let rc = run_with_dependencies(&args, |_| Ok(f.profile.clone()), || Ok(())).await;
+                let rendered = crate::test_rpc::last_rendered();
+
+                f.assert_zero_effects(&before).await;
+                assert_eq!(rc, 1, "{stage} {case:?}: {rendered}");
+                assert_eq!(
+                    rendered["error"]["code"],
+                    case.expected_code(),
+                    "{stage} {case:?}: {rendered}"
+                );
+            }
+        }
+    }
 }

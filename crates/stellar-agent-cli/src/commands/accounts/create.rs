@@ -5201,4 +5201,39 @@ pub(crate) mod tests {
             assert!(rpc.received_requests().await.unwrap().is_empty());
         }
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn classic_floor_refusals_preserve_effect_boundary() {
+        use crate::test_rpc::EnvSigner;
+        use crate::test_rpc::classic_floor_fixture::{CliFloorFixture, FloorCase};
+
+        let sponsor = EnvSigner::new([0x9c; 32], "CLI_FLOOR_CREATE_EFFECT_SK");
+        for case in FloorCase::ALL {
+            let name = format!("cli-floor-create-{}", case.label());
+            let f = CliFloorFixture::new(name.clone(), &sponsor.g, &[], vec![], case, None).await;
+            let mut args = minimal_sponsored_args();
+            args.profile = Some(name);
+            args.network = None;
+            args.rpc_url = None;
+            args.sponsor = Some(sponsor.g.clone());
+            args.secret_env = Some(sponsor.var.to_owned());
+            args.starting_balance = Some("1 XLM".to_owned());
+            args.fee = Some("100".to_owned());
+
+            let before = f.snapshot().await;
+            crate::common::render::take_rendered_for_test();
+            let rc = run_with_dependencies(&args, |_| Ok(f.profile.clone()), || Ok(())).await;
+            let rendered = crate::test_rpc::last_rendered();
+
+            f.assert_zero_effects(&before).await;
+            assert_eq!(rc, 1, "{case:?}: {rendered}");
+            assert_eq!(
+                rendered["error"]["code"],
+                case.expected_code(),
+                "{case:?}: {rendered}"
+            );
+        }
+    }
 }

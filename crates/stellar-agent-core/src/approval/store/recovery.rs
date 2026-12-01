@@ -3,18 +3,25 @@
 use super::{ApprovalError, ApprovalKind, PendingApproval, PendingApprovalStore};
 use crate::mainnet::verified_policy::VerifiedPolicy;
 use crate::profile::caip2::Caip2;
+use crate::profile::{ProtectionRequirements, ProtectionSetting};
 use serde::{Deserialize, Serialize};
 
 /// Verified policy and retained operation facts for payment approval recovery.
+///
+/// Requirements come from the stored profile and must agree with `chain`.
+/// Protected profiles require an operation on either chain. These descriptive
+/// facts do not grant signing authority.
 #[derive(Clone, Copy)]
 pub struct PaymentRecoveryContext<'a> {
     /// Canonical profile name.
     pub profile: &'a str,
     /// The profile's chain.
     pub chain: Caip2,
+    /// Requirements derived from the stored profile, independently of operation presence.
+    pub requirements: ProtectionRequirements,
     /// The policy verified for this preparation.
     pub policy: &'a VerifiedPolicy,
-    /// Winning operation ID and waiting end; absent off mainnet.
+    /// Winning operation ID and waiting end; required for protected profiles on either chain.
     pub operation: Option<([u8; 16], u64)>,
 }
 
@@ -27,6 +34,10 @@ pub(super) struct RecoveryKey {
     subject: [u8; 32],
     policy_digest: [u8; 32],
     policy_sequence: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protections: Option<ProtectionSetting>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +71,67 @@ impl RecoveryKey {
             subject: super::super::subject::approval_subject_classic(envelope),
             policy_digest: context.policy.digest(),
             policy_sequence: context.policy.sequence(),
+            version: Some(1),
+            protections: Some(context.requirements.setting()),
         }
+    }
+
+    fn same_identity(&self, other: &Self) -> bool {
+        self.profile == other.profile
+            && self.chain == other.chain
+            && self.operation == other.operation
+            && self.subject == other.subject
+            && self.policy_digest == other.policy_digest
+            && self.policy_sequence == other.policy_sequence
+    }
+
+    fn requirements(&self) -> Result<ProtectionRequirements, ApprovalError> {
+        let setting = match (self.version, self.protections) {
+            (Some(1), Some(setting)) => setting,
+            (None, None) if self.chain.is_mainnet() && self.operation.is_some() => {
+                ProtectionSetting::MainnetEquivalent
+            }
+            (None, None) if !self.chain.is_mainnet() && self.operation.is_none() => {
+                ProtectionSetting::Standard
+            }
+            _ => return Err(malformed()),
+        };
+        ProtectionRequirements::derive(self.chain, Some(setting)).map_err(|_| malformed())
+    }
+
+    fn check_context(
+        &self,
+        context: &PaymentRecoveryContext<'_>,
+        created: u64,
+        expires: u64,
+    ) -> Result<(), ApprovalError> {
+        if context.chain != context.requirements.chain() {
+            return Err(malformed());
+        }
+        self.check_shape(
+            created,
+            expires,
+            context.operation.map_or(expires, |(_, end)| end),
+        )
+    }
+
+    fn check_shape(
+        &self,
+        created: u64,
+        expires: u64,
+        retain_until: u64,
+    ) -> Result<(), ApprovalError> {
+        let requirements = self.requirements()?;
+        if crate::profile::name::validate_path_component_ascii_safe(&self.profile).is_err()
+            || self.policy_sequence < 0
+            || (requirements.is_protected() && self.operation.is_none())
+            || created >= expires
+            || expires > retain_until
+            || (self.operation.is_none() && expires != retain_until)
+        {
+            return Err(malformed());
+        }
+        Ok(())
     }
 }
 
@@ -73,16 +144,8 @@ fn malformed() -> ApprovalError {
 impl Recovery {
     /// Checks the binding's own fields; a failure refuses the whole file.
     fn check_shape(&self) -> Result<(), ApprovalError> {
-        if crate::profile::name::validate_path_component_ascii_safe(&self.key.profile).is_err()
-            || self.key.policy_sequence < 0
-            || self.key.chain.is_mainnet() != self.key.operation.is_some()
-            || self.created >= self.expires
-            || self.expires > self.retain_until
-            || (self.key.operation.is_none() && self.expires != self.retain_until)
-        {
-            return Err(malformed());
-        }
-        Ok(())
+        self.key
+            .check_shape(self.created, self.expires, self.retain_until)
     }
 
     /// Checks the binding against its stored payload; a failure refuses only this payment.
@@ -140,7 +203,7 @@ impl PendingApprovalStore {
             binding.check_shape()?;
             if self.payment_recovery[..i]
                 .iter()
-                .any(|other| other.key == binding.key || other.nonce == binding.nonce)
+                .any(|other| other.key.same_identity(&binding.key) || other.nonce == binding.nonce)
             {
                 return Err(malformed());
             }
@@ -152,6 +215,16 @@ impl PendingApprovalStore {
         Ok(())
     }
 
+    pub(super) fn normalize_recovery(&mut self) -> Result<(), ApprovalError> {
+        self.validate_recovery()?;
+        for binding in &mut self.payment_recovery {
+            let requirements = binding.key.requirements()?;
+            binding.key.version = Some(1);
+            binding.key.protections = Some(requirements.setting());
+        }
+        Ok(())
+    }
+
     /// Refuses a recorded terminal recovery binding; unindexed legacy entries stay unchanged.
     ///
     /// This read does not observe or persist clock expiry. Callers still check the stored interval.
@@ -159,7 +232,9 @@ impl PendingApprovalStore {
     /// # Errors
     /// Returns the recorded expiry, rejection, or consumption, or
     /// [`ApprovalError::RecoveryInconsistent`] when the binding does not match its payload.
+    /// Malformed recovery metadata returns [`ApprovalError::InvalidEntry`].
     pub fn check_payment_recovery(&self, nonce: &str) -> Result<(), ApprovalError> {
+        self.validate_recovery()?;
         if let Some(binding) = self.payment_recovery.iter().find(|b| b.nonce == nonce) {
             binding.check_link(&self.entries)?;
             binding.status()?;
@@ -179,6 +254,7 @@ impl PendingApprovalStore {
         nonce: &str,
         now: u64,
     ) -> Result<(), ApprovalError> {
+        self.validate_recovery()?;
         let Some(index) = self.payment_recovery.iter().position(|b| b.nonce == nonce) else {
             return Ok(());
         };
@@ -260,6 +336,8 @@ impl PendingApprovalStore {
     /// # Errors
     /// Returns a terminal binding's status, inconsistent facts, an elapsed interval,
     /// capacity refusal, or a persistence error. No legacy entry is adopted.
+    /// Invalid context shape returns [`ApprovalError::InvalidEntry`] before lookup.
+    /// A retained identity under another setting returns [`ApprovalError::RecoveryInconsistent`].
     #[allow(
         clippy::too_many_arguments,
         reason = "captured interval and persistence time are distinct"
@@ -308,6 +386,9 @@ impl PendingApprovalStore {
         subject_kind: super::super::subject::SubjectKind,
         sac_context: Option<&crate::sac_payment::SacPaymentContext>,
     ) -> Result<PendingApproval, ApprovalError> {
+        let key = RecoveryKey::new(&context, envelope);
+        key.check_context(&context, created, expires)?;
+        self.validate_recovery()?;
         let payment = if let Some(sac) = sac_context {
             if sac.chain() != context.chain {
                 return Err(ApprovalError::RecoveryInconsistent);
@@ -319,14 +400,16 @@ impl PendingApprovalStore {
         } else {
             None
         };
-        let key = RecoveryKey::new(&context, envelope);
         // A binding whose retention has ended is absent; the insertion below
         // prunes it and its expired unconsumed payload.
         if let Some(index) = self
             .payment_recovery
             .iter()
-            .position(|b| b.key == key && now < b.retain_until)
+            .position(|b| b.key.same_identity(&key) && now < b.retain_until)
         {
+            if self.payment_recovery[index].key.requirements()? != context.requirements {
+                return Err(ApprovalError::RecoveryInconsistent);
+            }
             self.payment_recovery[index].check_link(&self.entries)?;
             let binding = &mut self.payment_recovery[index];
             if binding.disposition == Disposition::Active && now >= binding.expires {
@@ -400,6 +483,8 @@ impl PendingApprovalStore {
     /// key or an entry of another kind, [`ApprovalError::Expired`] when `now`
     /// lies outside the entry's signed interval, then the capacity, nonce and
     /// persistence refusals of [`Self::recover_payment`].
+    /// Invalid requirements or interval shape return [`ApprovalError::InvalidEntry`]
+    /// before retained-key lookup.
     #[doc(hidden)]
     pub fn bind_payment(
         &mut self,
@@ -414,14 +499,16 @@ impl PendingApprovalStore {
             return Err(ApprovalError::RecoveryInconsistent);
         };
         let key = RecoveryKey::new(&context, envelope_xdr_b64);
+        let interval = (entry.created_at_unix_ms, entry.expires_at_unix_ms);
+        key.check_context(&context, interval.0, interval.1)?;
+        self.validate_recovery()?;
         if self
             .payment_recovery
             .iter()
-            .any(|b| b.key == key && now < b.retain_until)
+            .any(|b| b.key.same_identity(&key) && now < b.retain_until)
         {
             return Err(ApprovalError::RecoveryInconsistent);
         }
-        let interval = (entry.created_at_unix_ms, entry.expires_at_unix_ms);
         if now < interval.0 || now >= interval.1 {
             return Err(ApprovalError::Expired);
         }

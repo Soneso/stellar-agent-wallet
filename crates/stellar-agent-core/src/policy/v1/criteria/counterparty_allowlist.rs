@@ -693,7 +693,7 @@ impl Criterion for CounterpartyAllowlistCriterion {
     /// Under `unlisted.mode = "approval"` an unlisted recipient returns the
     /// denial here; [`Criterion::evaluate_decision`] escalates it. Under
     /// `budget` an unlisted recipient passes within both bounds and returns
-    /// [`DenyReason::UnlistedBudgetExceeded`] beyond either. On a mainnet
+    /// [`DenyReason::UnlistedBudgetExceeded`] beyond either. On a protected
     /// profile [`Criterion::evaluate_decision`] escalates that excess.
     ///
     /// # Errors
@@ -707,7 +707,7 @@ impl Criterion for CounterpartyAllowlistCriterion {
         })
     }
 
-    /// Escalates an unlisted recipient under `approval`, and on a mainnet
+    /// Escalates an unlisted recipient under `approval`, and on a protected
     /// profile an unlisted payment beyond a budget bound, with the default
     /// approval lifetime and a fixed reason that names no address.
     fn evaluate_decision(&self, ctx: &EvalContext<'_>) -> Result<Decision, PolicyError> {
@@ -804,7 +804,8 @@ impl Criterion for CounterpartyAllowlistCriterion {
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] when the effects
     /// carry no recipient class, and [`PolicyError::AccountingOverflow`]
-    /// when the debit legs overflow their sum.
+    /// when the debit legs overflow their sum. A negative contributing debit
+    /// returns [`PolicyError::AccountingInvalid`].
     fn size(&self, ctx: &EvalContext<'_>, now_ms: u64) -> Result<Option<WindowEntry>, PolicyError> {
         let Some(budget) = self.budget() else {
             return Ok(None);
@@ -841,6 +842,9 @@ impl Criterion for CounterpartyAllowlistCriterion {
             let Some(amount) = leg.amount else {
                 continue;
             };
+            if amount < 0 {
+                return Err(PolicyError::AccountingInvalid);
+            }
             matched = true;
             sum = sum
                 .checked_add(amount)
@@ -906,8 +910,8 @@ impl CounterpartyAllowlistCriterion {
     /// another asset, or without an asset, keeps the criterion's denial. The
     /// recorded window, the bundle overlay, and the attempt sum without
     /// overflow before either bound applies. A call beyond a bound escalates
-    /// on a mainnet profile, whose locked mint admits a per-payment approval
-    /// over the allowance, and is denied on every other network.
+    /// when the profile's effective requirements are protected, and is denied
+    /// under standard requirements. This decision grants no signing authority.
     ///
     /// # Errors
     ///
@@ -940,6 +944,9 @@ impl CounterpartyAllowlistCriterion {
                         ctx.tool.name
                     ),
                 })?;
+            if amount < 0 {
+                return Err(PolicyError::AccountingInvalid);
+            }
             attempted_stroops = attempted_stroops
                 .checked_add(amount)
                 .ok_or(PolicyError::AccountingOverflow)?;
@@ -972,7 +979,7 @@ impl CounterpartyAllowlistCriterion {
                 max_stroops,
                 attempted_stroops,
             };
-            if ctx.profile.chain_id.is_mainnet() {
+            if ctx.profile.protection_requirements().is_protected() {
                 Outcome::Escalate(denial)
             } else {
                 Outcome::Deny(denial)

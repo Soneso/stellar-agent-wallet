@@ -2214,4 +2214,80 @@ mod tests {
         );
         assert!(!message.contains("--fee"), "{message}");
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "test fixtures and assertions"
+    )]
+    async fn classic_floor_refusals_preserve_effect_boundary() {
+        use crate::tools::common::tests::classic_floor_fixture::{
+            FloorCase, McpFloorFixture, extract_prepared,
+        };
+
+        let issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+        for case in FloorCase::ALL {
+            // Prepare (`stellar_trustline`) floor refusal
+            let f = McpFloorFixture::new(
+                format!("mcp-floor-trustline-prepare-{}", case.label()),
+                [0x66; 32],
+                &[issuer],
+                vec![],
+            )
+            .await;
+            f.arm_refusal(case);
+            let before = f.snapshot().await;
+            let prepare_args: StellarTrustlineArgs = serde_json::from_value(json!({
+                "chain_id": "stellar:testnet",
+                "from": f.source,
+                "asset": format!("USDC:{issuer}"),
+                "fee": "100",
+            }))
+            .unwrap();
+            let result = f.server.call_stellar_trustline(prepare_args).await.unwrap();
+            f.assert_zero_effects(&before).await;
+            let (code, _, text) = crate::tools::common::assert_business_envelope(&result);
+            assert_eq!(code, case.expected_code(), "prepare {case:?}: {text}");
+
+            // Commit (`stellar_trustline_commit`) floor refusal
+            let f = McpFloorFixture::new(
+                format!("mcp-floor-trustline-commit-{}", case.label()),
+                [0x66; 32],
+                &[issuer],
+                vec![],
+            )
+            .await;
+            let prepare_args: StellarTrustlineArgs = serde_json::from_value(json!({
+                "chain_id": "stellar:testnet",
+                "from": f.source,
+                "asset": format!("USDC:{issuer}"),
+                "fee": "100",
+            }))
+            .unwrap();
+            let prepared =
+                extract_prepared(&f.server.call_stellar_trustline(prepare_args).await.unwrap());
+            f.arm_refusal(case);
+            let before = f.snapshot().await;
+            let commit_args: StellarTrustlineCommitArgs = serde_json::from_value(json!({
+                "chain_id": "stellar:testnet",
+                "from": f.source,
+                "nonce": prepared.nonce,
+                "expires_at_unix_ms": prepared.expires_at_unix_ms,
+                "envelope_xdr": prepared.envelope_xdr,
+            }))
+            .unwrap();
+            let result = f
+                .server
+                .call_stellar_trustline_commit(commit_args)
+                .await
+                .unwrap();
+            f.assert_zero_effects(&before).await;
+            let (code, _, text) = crate::tools::common::assert_business_envelope(&result);
+            assert_eq!(code, case.expected_code(), "commit {case:?}: {text}");
+        }
+    }
 }

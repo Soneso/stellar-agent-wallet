@@ -31,6 +31,8 @@
 //! `changed = false` and writes nothing. Before the replace the policy file is
 //! unchanged; after it the change is complete. A stdout failure after the
 //! replace exits `1`, and the file then holds the change.
+//! The signed result recomputes its summary at verified authority from the
+//! previewed body, including the effective `contract_transfer_fee_cap`.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -48,7 +50,7 @@ use stellar_agent_core::policy::v1::mainnet_minimum::MAINNET_VALUE_OUT_TOOLS;
 use stellar_agent_core::policy::v1::presets::{
     AuthorityStatus, RecipientAddition, RecipientEdit, RecipientForm, RecipientListed,
     RecipientRefusal, RuleScope, SpendingSummary, add_payment_recipient, classify_recipient,
-    summarize,
+    summarize_for_profile,
 };
 use stellar_agent_core::policy::v1::signature::digest;
 use stellar_agent_core::policy::v1::validate_unsigned_policy;
@@ -516,14 +518,15 @@ where
                 None,
             );
         }
-        let mut summary = match first.raw.parse::<DocumentMut>() {
-            Ok(document) => summarize(
-                &document,
-                &start.profile.network_passphrase,
-                AuthorityStatus::RequiresSignature,
-            ),
+        let document = match first.raw.parse::<DocumentMut>() {
+            Ok(document) => document,
             Err(e) => return refuse("sign_policy.policy_body_invalid", e.to_string(), None),
         };
+        let summary = summarize_for_profile(
+            &document,
+            &start.profile,
+            AuthorityStatus::RequiresSignature,
+        );
         let shown = match preview(stderr, &summary, &edited.scope) {
             Ok(shown) => shown,
             Err((code, message)) => return refuse(code, message, None),
@@ -607,13 +610,9 @@ where
             "add-counterparty adds a payment recipient to the signed policy of profile '{}'",
             start.profile_name
         );
-        summary.authority_status = AuthorityStatus::Verified;
+        let summary = summarize_for_profile(&document, &start.profile, AuthorityStatus::Verified);
         let mut warnings = first.warnings;
-        if first
-            .raw
-            .parse::<DocumentMut>()
-            .is_ok_and(|document| has_total_budget(&document))
-        {
+        if has_total_budget(&document) {
             warnings
                 .push("The changed policy digest starts a new total_budget allocation.".to_owned());
         }
@@ -680,7 +679,11 @@ where
             .map_err(|refusal| raw_refusal(recipient_failure(&refusal, !tools.is_empty())))?
         {
             RecipientEdit::Listed(listed) => {
-                let summary = summarize(&start.document, passphrase, AuthorityStatus::Verified);
+                let summary = summarize_for_profile(
+                    &start.document,
+                    &start.profile,
+                    AuthorityStatus::Verified,
+                );
                 return Ok(SignedStep::Listed(Box::new(listed_data(
                     args, start, listed, summary, false,
                 ))));
@@ -735,7 +738,8 @@ where
         let edited = match add_payment_recipient(&start.raw, passphrase, &args.recipient, &tools) {
             Ok(RecipientEdit::Added(edited)) => edited,
             Ok(RecipientEdit::Listed(listed)) => {
-                let summary = summarize(&start.document, passphrase, AuthorityStatus::Draft);
+                let summary =
+                    summarize_for_profile(&start.document, &start.profile, AuthorityStatus::Draft);
                 return finish(stderr, &listed_data(args, start, listed, summary, true));
             }
             Err(refusal) => {
@@ -756,7 +760,9 @@ where
             );
         }
         let summary = match edited.body.parse::<DocumentMut>() {
-            Ok(document) => summarize(&document, passphrase, AuthorityStatus::Draft),
+            Ok(document) => {
+                summarize_for_profile(&document, &start.profile, AuthorityStatus::Draft)
+            }
             Err(e) => return refuse("sign_policy.policy_body_invalid", e.to_string(), None),
         };
         let shown = match preview(stderr, &summary, &edited.scope) {
@@ -1104,6 +1110,7 @@ mod tests {
         seed_material,
     };
     use super::*;
+    use stellar_agent_core::policy::v1::presets::summarize;
 
     const NAME: &str = "add-counterparty";
     const OWNER: [u8; 32] = [0x61; 32];
@@ -1842,13 +1849,96 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn envelope_summary_is_verified_preview() {
-        let fixture = Fixture::signed(&body());
+    async fn signed_counterparty_result_recomputes_authority_fields() {
+        let fixture = Fixture::signed(&format!(
+            "contract_transfer_max_fee_stroops = 500000\n{}",
+            body()
+        ));
         let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
         outcome.succeeded();
         let mut previewed = outcome.preview()["spending_summary"].clone();
+        assert_eq!(previewed["authority_status"], "requires_signature");
+        assert_eq!(
+            previewed["contract_transfer_fee_cap"]["status"],
+            "requires_signature"
+        );
+        assert_eq!(
+            previewed["contract_transfer_fee_cap"]["effective_stroops"],
+            Value::Null
+        );
+        let returned = &outcome.data()["spending_summary"];
+        assert_eq!(returned["contract_transfer_fee_cap"]["status"], "verified");
+        assert_eq!(
+            returned["contract_transfer_fee_cap"]["effective_stroops"],
+            500000
+        );
+        assert_eq!(
+            returned["contract_transfer_fee_cap"]["configured_stroops"],
+            500000
+        );
+        assert_eq!(
+            previewed["contract_transfer_fee_cap"]["configured_stroops"],
+            500000
+        );
         previewed["authority_status"] = Value::from("verified");
+        previewed["contract_transfer_fee_cap"]["status"] = Value::from("verified");
+        previewed["contract_transfer_fee_cap"]["effective_stroops"] = Value::from(500000);
         assert_eq!(outcome.data()["spending_summary"], previewed);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn protected_counterparty_previews_use_profile_requirements() {
+        use stellar_agent_core::profile::protections::ProtectionSetting;
+        let recipient = account(7);
+        for signed_body in [false, true] {
+            for listed in [false, true] {
+                let raw = rule_body(NAME, "stellar_pay", BOTH_KINDS, if listed { std::slice::from_ref(&recipient) } else { &[] })
+                    .replace("chain = \"*\"", "chain = \"stellar:testnet\"")
+                    .replace(" }]", ", unlisted = { mode = \"budget\", per_tx_stroops = 10, per_period_stroops = 20, window = \"1d\" } }]")
+                    .replace("criteria = [", "criteria = [{ kind = \"asset_allowlist\", assets = [\"native\"] }, ");
+                let raw = raw.replace("criteria = [", "criteria = [{ kind = \"per_tx_cap\", asset = \"native\", max_stroops = 100 }, { kind = \"per_period_cap\", asset = \"native\", window = \"1d\", max_stroops = 200 }, { kind = \"rate_limit\", window = \"1d\", max_calls = 10 }, ");
+                let mut document = raw.parse::<DocumentMut>().unwrap();
+                let mut base = super::super::sign_policy::tests::provisioning_body(false)
+                    .parse::<DocumentMut>()
+                    .unwrap();
+                let mut protections = base.remove("mainnet").unwrap();
+                protections["chain"] = toml_edit::value("stellar:testnet");
+                document.insert("protections", protections);
+                let raw = document.to_string();
+                let raw = if signed_body { signed(&raw) } else { raw };
+                let fixture = Fixture::with(
+                    || {
+                        let mut profile = Profile::builder_testnet(
+                            "stellar-agent-signer",
+                            "default",
+                            "stellar-agent-nonce",
+                            "default",
+                        )
+                        .with_profile_name(NAME)
+                        .protections(ProtectionSetting::MainnetEquivalent)
+                        .build();
+                        profile.wallet = profile_for(NAME).wallet;
+                        profile
+                    },
+                    &raw,
+                    signed_body,
+                );
+                let outcome = drive(&args(&recipient), Seams::new(&fixture)).await;
+                outcome.succeeded();
+                let summary = &outcome.data()["spending_summary"];
+                assert_eq!(summary["unlisted_exhaustion"]["uniform"], "approval");
+                assert_eq!(
+                    summary["authority_status"],
+                    if signed_body { "verified" } else { "draft" }
+                );
+                if !listed {
+                    let preview = &outcome.preview()["spending_summary"];
+                    assert_eq!(preview["unlisted_exhaustion"]["uniform"], "approval");
+                    assert_eq!(preview["limits"], summary["limits"]);
+                }
+            }
+        }
     }
 
     #[tokio::test]

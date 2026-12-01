@@ -597,6 +597,7 @@ The strict mainnet attester stores a sink handoff in the same inbox replacement 
 The handoff is an HMAC under the attestation key with domain `stellar-agent-consent-publication:v1`.
 Recovery takes the sink only from a verified handoff, and a `written` or `recovered` row never becomes direct anchoring.
 A repeated publication returns the committed consent only for an identical receipt, delivery, and reference, and refuses after payload release.
+First and repeated consent require a nonterminal linked operation and no approval closure marker.
 Queued success reports `audit.outbox_queued` at once and never waits for delivery.
 
 The CLI confirmation routes for payment, account creation, claim, and trustline use the shared kind capability.

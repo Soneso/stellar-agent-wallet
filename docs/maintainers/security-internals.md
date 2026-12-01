@@ -248,9 +248,10 @@ hash that any pending or confirmed record carries. Unlinked window entries leave
 through an accounting decision; total debits require their own release proof.
 Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
 Intents without an authenticated purpose or execution bound never close and count indefinitely.
-Without window entries, a byte-identical resend after a
+For ordinary submission without window entries, a byte-identical resend after a
 lost receipt can reach the chain, which does not apply the consumed sequence
-twice. After receipt loss, if an unexposed byte-identical resend is refused after its
+twice. Authorized recording checks existing reservations even with no recorder entries.
+After receipt loss, if an unexposed byte-identical resend is refused after its
 pending row for a reason other than duplicate reservation, the recorder
 attempts to close the row. The attempt is best-effort. If written, the
 settlement lookup reads that row for the original submission too, unless the
@@ -377,8 +378,16 @@ The first-invoke grant suppresses only its re-prompt. A toolset-routed payment n
 
 The approval file optionally stores `payment_recovery` beside its pending array.
 Each binding names a profile, chain, verified policy digest and sequence, exact
-envelope-text subject, and optional retained operation ID. It keeps the original
+envelope-text subject, explicit version-1 protection setting, and optional retained operation ID. It keeps the original
 nonce, creation time, expiry, retention end, and terminal disposition.
+
+`PaymentRecoveryContext` requires the stored profile's derived requirements.
+Its chain must match those requirements before lookup or insertion.
+Protected profiles require an operation and a waiting end at least as late as
+the signed expiry. Standard testnet may retain an operation too.
+Without an operation, retention equals the signed expiry.
+Retry validation checks incoming profile, policy sequence and interval before
+lookup. A changed setting for the same identity refuses before expiry writes.
 
 The existing sidecar lock covers lookup and insertion. Both sections share the
 synced temporary file and atomic replacement. Operation maintenance completes
@@ -397,9 +406,17 @@ collected. Proof consumers check recorded
 terminal state without writing; clock expiry still needs its ordinary interval
 check. Receipts and the authorization ledger enforce single use.
 
-Legacy files have no recovery section, and legacy entries gain no guessed policy
-binding. The metadata does not authenticate consent. Older executables may erase
-it when writing, so mixed-version writers cannot guarantee recovery.
+Files without a recovery section still load, and unindexed entries gain no
+guessed policy binding. Unversioned mainnet bindings with an operation normalize
+to protected mainnet; unversioned testnet bindings without one normalize to standard.
+Other legacy shapes, partial provenance and unsupported versions refuse.
+Duplicate identity excludes protection and version, including mixed encodings.
+Opening and read-only checks leave file bytes unchanged. The next ordinary write
+stores normalized provenance without resetting terminal disposition or consent.
+Both attestation writers check the payload link before persisting clock expiry.
+The metadata does not authenticate consent. Recovery-aware older readers reject
+the new fields inside the recovery key. Older executables without recovery support
+may erase the section, so mixed-version writers cannot guarantee recovery.
 
 ## Audit hash-chain
 
@@ -1947,8 +1964,10 @@ The operation transitions and recovery rules below describe those exits.
 For exposed intents, an endpoint-identity or signature-binding read refusal
 calls `pre_send_bound` when local identity facts decode, before returning the
 read error. Only a successful call leads to the `outcome` callback.
-A scope error, binding storage error or fact/plan mismatch returns before
+A boundary scope error, binding storage error or fact/plan mismatch returns before
 `pre_send_inner` and skips its receipt, row, reservation and approval writes.
+After binding records exposure, a repeated scope refusal retains existing charges.
+It attempts an unknown operation outcome and approval consumption without another receipt or accounting write.
 Inside `pre_send_inner`, a window precheck error skips the pending row and reservation write.
 Exposed refusal handling preserves existing records and attempts retention
 only at the stages it reaches.
@@ -2072,8 +2091,10 @@ classic asset and its asset contract share one counter. A bundle accumulates
 unlisted transfers in its overlay. The window, the overlay, and the attempt sum
 with checked arithmetic, and an overflow refuses with
 `policy.accounting_overflow`.
-Beyond either budget bound, a mainnet evaluation escalates and every other
-network denies with `policy.deny.unlisted_budget_exceeded`.
+Beyond either budget bound, effective protected requirements escalate;
+standard requirements deny with `policy.deny.unlisted_budget_exceeded`.
+Each contributing debit must be nonnegative before evaluation or sizing sums it.
+Protected-testnet public execution remains latched.
 The durable window maps a stored `unlisted:` bucket to the same identity when it
 compares, hydrates, and admits, so rows an earlier build wrote count in the
 same counter and keep their stored bytes. Unlisted sums there are checked: an
@@ -2228,7 +2249,7 @@ Stateful spending criteria read amounts and counts from `PolicyStateStore`. Conf
 `PersistedWindowStore` is one file per profile at `<canonical_data_root>/policy/<profile>.window`. It lives in `stellar-agent-network::policy_state`, not `stellar-agent-core`; see the crate-placement rationale in that module's rustdoc. The store needs the keyring primitives that live in `stellar-agent-network`, and `stellar-agent-core` must not depend on `stellar-agent-network`.
 
 - Format: `[32-byte HMAC-SHA256 tag] || [canonical JSON body]`, an embedded-tag layout mirroring the counterparty `stellar.toml` cache's v2 format. `i128` amounts serialize as decimal strings, never a bare JSON number.
-- Versions: Formats 1 through 20 decode, subject to their format invariants.
+- Versions: Formats 1 through 21 decode, subject to their format invariants.
   Version 5 carries the authenticated network scope. A snapshot
   carrying any signing claim uses version 6, including a consumed or expired
   claim. The reader accepts both for current and prepared snapshots. A
@@ -2246,6 +2267,7 @@ Stateful spending criteria read amounts and counts from `PolicyStateStore`. Conf
   The native coverage marker requires version 18 (`WIRE_VERSION_NATIVE_COVERAGE`). Builds capped at 17 refuse it, and a marker in a file below version 18 is invalid.
   Canonical C payment provenance requires version 19 (`WIRE_VERSION_CONTRACT_DESTINATION`). Readers capped at 18 or 16 refuse it before writing.
   Explicit operation provenance requires version 20 (`WIRE_VERSION_OPERATION_PROVENANCE`). Readers capped at 19 refuse it.
+  Explicit approval provenance requires version 21 (`WIRE_VERSION_APPROVAL_PROVENANCE`). Readers capped at 20 refuse it.
   Each committed version floor stays after its fields are removed.
 - Authorization ledger: open and claimed records hold window capacity outside the bucket records. Durable admission counts every total hold until a committed sweep removes it. Hydration counts total holds as an ordinary writer's sweep would leave them at its clock reading. Legacy reconciliation and confirmation operate on bucket records. Checked failure or non-inclusion can release an attempt's total holds; its other claimed holds remain charged. Expiry is measured on the store's own clock, and a transaction sweeps expired authorizations under the lock before it counts. Invalidation or expiry releases only unclaimed holds. A signing claim records its time before the signer runs. Expiry converts claimed holds to confirmed spend dated at the claim and bound to its chain. A consumed transaction authorization's holds become submission pending records; a consumed Soroban intent's become confirmed authorized spend. Settled history is pruned after the retention window once its approval ends; open and claimed records stay. A record of a value-holding or fee-holding domain without a release row also stays, whatever its link, age or the store clock. A window state reset refuses effective open or claimed authorizations first; after expiry, it keeps every record whose approval can still be presented and every such unreleased record, and settles already-expired records that held capacity.
 - Key: the profile's `policy_window_state_key_id` keyring coordinate (`stellar-agent-policy-window-<profile>` by convention), lazily minted on first write.
@@ -2299,10 +2321,12 @@ Canonical authorization intent digests and attempt predecessors require version 
 Every write carries the native coverage marker, so it selects at least version 18 and keeps that floor.
 Canonical C provenance in reservations, consumptions, or accounting expiries selects version 19.
 A committed version 19 floor remains after those records are collected.
-Explicit operation provenance in any record or tombstone selects version 20.
+Explicit operation provenance in any record or tombstone selects at least version 20.
 A committed version 20 floor remains after compaction, removal, reset, or prepared-successor writes.
+Explicit approval origin selects version 21. Its committed floor remains after
+payload release, empty sections, reset and prepared-successor recovery.
 Absent lineage and legacy mainnet operation provenance fields retain their legacy serialized form. Duplicate or unknown fields refuse the authenticated file.
-Builds capped at 12 refuse version 13, builds capped at 13 refuse version 14, builds capped at 14 refuse version 15, and builds capped at 19 refuse version 20 with `UnsupportedVersion`.
+Builds capped at 12 refuse version 13, builds capped at 13 refuse version 14, builds capped at 14 refuse version 15, builds capped at 19 refuse version 20, and builds capped at 20 refuse version 21 with `UnsupportedVersion`.
 
 A total row is final when no supported release can change it. Admitted authorized spend and a consumption without a transaction are final. So is a counted row of an authorization whose retained attempt holds a checked success, whatever status it reached. A success decided while its claim still holds keeps the hold charged; the conversion of the hold marks the row final while the decision is retained. Final means no later release applies, not that an external authorization executed.
 
@@ -2349,7 +2373,7 @@ Intents without an authenticated purpose remain open. Calls whose authorization 
 
 Timelock envelopes carry an exact maximum ledger before signing. The maximum ledger is exclusive.
 
-Snapshots containing signed intents or intent links need version 9 or later. Writes without C provenance, explicit operation provenance, or a committed higher floor use version 18. C provenance requires version 19. Explicit operation provenance requires version 20. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
+Snapshots containing signed intents or intent links need version 9 or later. Writes without C provenance, explicit operation or approval provenance, or a committed higher floor use version 18. C provenance requires version 19. Explicit operation provenance requires version 20; explicit approval provenance requires version 21. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
 
 An unavailable observation leaves retained charges unchanged while the policy check continues. Read only tools and preparation requests acquire no charge closure witnesses.
 
@@ -2391,10 +2415,26 @@ Inspection, hydration and budget projection also validate the profile, including
 an empty store or an absent policy pin.
 
 These storage records and accounting receipts grant no signing authority.
-Approval records remain mainnet-only. Protected-testnet CLI and MCP writes
+Approval storage supports protected profiles on both chains. Protected-testnet CLI and MCP writes
 remain behind the runtime latch. Memory-only operation minting and held-lock
 execution remain refused; checked ephemeral execution belongs to the generic
 authorization and execution-adapter deliveries.
+
+Every new durable approval retains its authenticated operation's opening chain
+and protected setting. Legacy mainnet origin remains supported; ambiguous testnet
+origin refuses. Full operations and tombstones must match intent and origin.
+Missing links require a closure marker and released consent payload, including
+historical Pending rows. Approval pruning runs before operation pruning.
+Profile-derived approval IDs are checked independently of operation retention,
+including prepared images and held transactions.
+
+Opening, consent, evidence reservation and approval use require agreement with
+current protected requirements. Standard-setting admission or a changed setting
+returns `BusinessIdConflict`; caller chain disagreement returns `ChainMismatch`.
+New and repeated consent require a nonterminal full operation and no closure marker.
+Status and retained revocation remain available after switching testnet to standard.
+Consent and revocation require existing authenticated state under the window lock;
+absent state creates no key, generation, window image or audit row.
 
 Minting allocates an authorization identity and reservation under the state lock.
 The proof binding includes that identity and reservation. A hold reduces
@@ -2511,7 +2551,7 @@ business id is reusable only after its tombstone leaves the window.
 Every new operation record carries explicit version-1 `OperationProvenance`
 naming its opening chain and effective `ProtectionSetting` derived by
 `ProtectionRequirements::derive`. Explicit provenance requires window wire
-version 20 and raises the committed floor to 20 permanently across
+version 20 or later and raises the committed floor to at least 20 permanently across
 compaction, removal, reset, and prepared successors. Older binaries capped
 at version 19 refuse newly written version-20 windows with
 `UnsupportedVersion`. Legacy mainnet records and tombstones without explicit
@@ -2557,9 +2597,13 @@ Validation returns `Invalid` for another name.
 Authenticated reads and writes for protected profiles translate that error into
 `MainnetStateUnverifiable { defect: Malformed }`
 (`policy.window_state_unverifiable`) in either build.
-Standard testnet profiles keep generic `Invalid`. Approval records exist only
-on mainnet: an approval write on any other chain refuses with
-`ChainNotMainnet` before the window lock, key, or audit row. Status
+Standard testnet profiles keep generic `Invalid`. Approval records retain
+their protected opening origin on either chain. New approvals and consent
+require a protected current profile; retained revocation also permits standard testnet.
+Approval transactions validate chain scope before creating a directory or lock.
+Under the held lock, they read and authenticate the existing image once,
+without retrying deletion. Evidence reservation validates scope before
+checking the current protection setting. Status
 projections carry the stored provenance to library callers only; the CLI and
 MCP status JSON has no provenance member.
 
@@ -2909,7 +2953,7 @@ Missing pre-exposure provenance or pruned history sets a persistent history-inco
 
 ### Approval records
 
-The window file authenticates one durable record per mainnet approval. Its
+The window file authenticates one durable record per protected approval on its actual chain. Its
 identity hashes a domain label, the length-prefixed profile and the nonce. The
 record links one operation and its intent digest, and names the approval kind
 and subject binding. Opening a pending record links its prepared operation and
@@ -2989,9 +3033,9 @@ the waiting window is open. After the waiting window closes, they refuse with
 Revocation records its time and refuses later first mints, unused-carrier
 remints, and child mints under used parents at the durable check with
 `approval_revoked`, before expiry refusal. A pending record is revoked at any
-time, also after its waiting expiry, because a receipt verified before that
-expiry can still commit consent until a revocation; a consent commit under a
-revoked record then refuses with `approval.revoked`. A consumed record is
+time, including after its waiting expiry or operation closure. New or repeated
+consent requires a nonterminal full operation and no approval closure marker.
+A consent commit under a revoked record refuses with `approval.revoked`. A consumed record is
 revoked only inside its window. Every approval
 authorization with a retained durable record, including a child, ends by the
 durable consent bound and any earlier signed envelope-approval expiry.
@@ -3103,7 +3147,8 @@ prepare decision. The open commit sets the operation's waiting expiry to the
 earlier of the signed waiting expiry and the envelope's end. A refused open
 removes the entry unless a record names it. A record that names an unattested
 entry runs the ceremony on that entry. A record that names an attested entry
-completes its consent from the stored receipt without a ceremony. After the
+attempts to complete consent from the stored receipt without a ceremony.
+Consent requires a nonterminal linked operation and no approval closure marker. After the
 attestation, the ceremony releases the inbox and commits the consent under the
 window lock alone. That commit appends no audit row and needs no audit writer.
 The witness returns only after it. A refused presence or consent keeps entry
@@ -3157,7 +3202,10 @@ or its separate approval identity when the link is absent. Supplying both
 refuses with `internal.unexpected_state` before any record read.
 
 The payment producer keeps its inbox recovery binding as the link between
-entry and record. An unlinked payment entry is recoverable work: the producer
+entry and record. Both MCP insertion paths forward stored security-profile
+requirements and refuse a chain mismatch before opening the inbox directory.
+Only standard toolset insertion permits a missing verified policy.
+An unlinked payment entry is recoverable work: the producer
 recovers it by its exact recovery identity and opens the record for that
 nonce. It removes no orphan, and it keeps the entry whenever the open's
 outcome is unresolved, so a retry recovers the same nonce and clocks. Entries
@@ -3192,9 +3240,10 @@ before recovery, and writes nothing. An expired record of an envelope entry,
 or of an intent entry not yet attested, also refuses with `approval.expired`
 before presence and before recovery, and writes nothing. For an attested
 intent entry of a canonical record the order is the reverse: the command first
-completes the missing consent from the stored receipt, then answers
-`approval.expired`. A consent received before the waiting expiry can therefore
-still commit after that expiry, until a revocation. After a revocation the command
+attempts to complete the missing consent from the stored receipt before answering
+`approval.expired`. The consent recorder requires a nonterminal full operation
+and no approval closure marker, even when the receipt predates waiting expiry.
+After a revocation the command
 refuses with `approval.revoked` and commits no consent. An already consented record
 writes nothing on this path and skips re-verification of its inbox attestation.
 After presence returns, the command rereads the durable record before writing
@@ -3215,7 +3264,8 @@ completes consent. The recording reads the record and commits
 under the window lock alone, appends no audit row, and names the row
 `written`. No consent path requests the window lock while it holds the inbox
 store. A failed commit answers unavailable and keeps the attested entry. The
-consent then completes from the stored receipt as `recovered` on every later
+consent can complete from the stored receipt as `recovered` while its full
+operation remains nonterminal and the approval has no closure marker. Recovery uses every later
 route: a repeated approve, an approve that finds the entry attested by
 another handle, an assertion retry whose challenge is consumed, and the
 stored page. Each keeps its existing answer, and the page shows the blob only

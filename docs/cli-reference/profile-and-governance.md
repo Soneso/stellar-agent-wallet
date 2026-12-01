@@ -75,9 +75,10 @@ At a terminal, where stdin and stderr are both terminals, `init` asks for each m
 Without a terminal, the total budget is chosen, and a missing XLM amount or a missing api answer refuses with `profile.preset_input_required`. The message names the flag that supplies the answer.
 
 The unlisted prompt's amounts bound unattended payments. The spending summary
-reports `unlisted_exhaustion = "approval"` on mainnet and `"deny"` on other
-networks. Its unattended bounds keep the allowance; its mainnet maximum for
-an approved payment remains subject to hard caps.
+reports `unlisted_exhaustion = "approval"` under effective protected requirements
+and `"deny"` under standard requirements. Its unattended bounds keep the allowance;
+its approved maximum remains subject to hard caps. Protected-testnet runtime writes
+remain unavailable, and preset initialization remains mainnet-only.
 
 Before any write, `init` writes the spending preview to stderr. It holds `phase = "before_write"`, the `spending_summary` of the body with `authority_status = "draft"`, and the funding `plan`. With `--output json` it is one JSON line; with `--output table` it is one `path: value` line per value. Its `bounds` count only payments the policy allows without approval; a payment that requests approval never counts. The policy file follows, then the profile, then the envelope, whose `data` adds `spending_summary` and `plan`.
 
@@ -552,7 +553,8 @@ A `[protections]` or `[mainnet]` table on a standard testnet profile exits 65 wi
 The `contract_transfer_fee_cap` object carries `configured_stroops`,
 `effective_stroops`, and `status`. A declared cap is `requires_signature`, even
 when input carries a signature table. An absent cap is `testnet_default` on
-testnet and `required` on mainnet. This status does not reject G/M-only policies.
+unprotected testnet and `required` with no effective cap on protected profiles on either chain.
+This status does not reject G/M-only policies.
 See [contract fee bounds](../maintainers/contract-payment-fees.md) for all statuses.
 
 ### `profile policy add-counterparty`
@@ -604,6 +606,8 @@ The prompt can wait for minutes, and a hand edit, a profile save, or a pin advan
 **Draft path.** An unsigned body carries no authority, so the command reads no keyring entry, pin, or seed, and needs no terminal. The edited draft must pass the loader's unsigned checks for the profile, or it refuses with `sign_policy.policy_body_invalid`. The draft keeps its own sequence and gains no `signature`. Both builds check the protected-policy minimum and the fields under either protections-table spelling when the owner signs the draft. After the preview, the command takes the guard, reads the file and the profile again, and replaces the file. A difference refuses with `profile.policy_changed_during_edit`. Every draft outcome writes `Next: stellar-agent profile sign-policy --profile <NAME> --secret-env <VAR>` to stderr.
 
 **Output.** Every success exits `0` with `profile`, `recipient`, `kind`, `changed`, `signed`, `policy_path`, `updated_rules`, `kinds_added`, `split_rules`, `edit_scope`, `ungated_tools`, `denied_tools`, `spending_summary`, and `warnings`. Rule indexes are zero-based. A signed change adds `owner_address`, `previous_sequence`, `sequence`, and `digest`, and its summary reads `authority_status = "verified"`. With a `total_budget` criterion, `warnings` adds `The changed policy digest starts a new total_budget allocation.` The allocation follows the signed body digest, and the new sequence changes that digest. A draft adds `next_steps` with the `profile sign-policy` command, and its summary reads `"draft"`. A note that cannot be written to stderr leaves the exit status `0`.
+
+The signed result recomputes `spending_summary` from the same body at verified authority. Its configured policy bounds match the preview. A configured `contract_transfer_fee_cap` changes from `requires_signature` with no effective cap in the preview to `verified` with the configured effective cap in the result.
 
 **Failure boundary.** Before the replace the policy file is unchanged; after it the change is complete, signed on the signed path and unsigned on the draft path. The pin, window counters, keyring, and audit log stay untouched; a verified load advances the pin later. In an existing window-state directory, the signed path can create the policy-state lock file. The lock file `<policy_path>.authoring.lock` remains once opened, and refusals before the guard create none. A stdout failure after the replace exits `1`, and the file then holds the change. The startup advisory does not run before this command.
 
@@ -983,7 +987,7 @@ and pending approvals with `reset.approvals_pending`. Once authorizations have
 expired, the successor keeps every authorization record whose approval can still
 be presented on the store clock and every unreleased obligation.
 It converts claimed total-budget holds once, preserves terminal operations,
-tombstones, provenance, and mainnet approval history, and settles already-expired records.
+tombstones, provenance, and protected approval history on either chain, and settles already-expired records.
 A reset preserves nonce reuse checks and prevents a completed continuation from
 being repeated. `wiped.retained_authorizations` counts the kept records and is
 absent when the reset keeps none.
@@ -1483,8 +1487,8 @@ stellar-agent approve revoke --id <nonce> --profile default --output table
 Revokes an existing authenticated durable approval selected by its inbox nonce.
 Mainnet approval preparation in the CLI and MCP opens a durable pending record.
 The command acts only on existing durable records.
-Testnet preparation opens none, so on a testnet profile every nonce returns
-`approval.not_found`.
+Public testnet preparation opens no durable record, so those nonces return `approval.not_found`.
+Retained protected-testnet records can be revoked.
 The profile owner can revoke a pending record at any time, also after its waiting expiry,
 and a consumed record inside its active window, also after inbox collection.
 The inbox's distinct "Revoke approval" action requires an eligible pending entry and a live, unconsented pending durable record.
@@ -1494,7 +1498,7 @@ Signed-origin actions also require a fresh assertion from a current-policy passk
 The result contains state, expiry, both window deadlines, consent time, revoked time and closed time.
 JSON uses the standard envelope; `--output table` prints escaped fields on separate lines.
 Unknown nonces return `approval.not_found` and exit 1. Other failures retain their mapped code.
-Success exits 0. A pending record is revoked also after its waiting expiry, because consent received before that expiry can still commit until a revocation.
+Success exits 0. A pending record can be revoked after its waiting expiry or operation closure. Consent requires a nonterminal linked operation and no approval closure marker.
 A consumed record is revoked inside its window whatever the state of its operation.
 Revoked records, and consumed records whose window ended, return their view without a write or audit row.
 Both windows exclude their expiry boundary. Revocation sets the record's closure time to the revocation time and preserves consent, every other clock, operation history and accounting.

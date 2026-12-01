@@ -150,6 +150,21 @@ The result includes the decision and sized value effects, which submission recor
 The profile selects Noop or the signature-verified V1 engine.
 See the [payment flow](../architecture.md#one-agent-payment-end-to-end) for the order of checks, approval, and submission.
 
+### Submission recording
+
+`WalletSubmissionRecorder::pre_send_inner` coordinates ordinary, exposed and authorized persistence before sending.
+It shares receipt claiming, pending append, accounting completion, submitted marking and refusal dispatch.
+Named accounting actions preserve reservation ownership and checked grant consumption.
+Only the authorized adapter returns a consumption proof, after completion.
+The forwarding recorders preserve exposed outcome translation and the authorized entry mark.
+
+Receipt, audit and ledger writes commit separately. Refusal prevents this call's send and attempts stage-specific cleanup or exposure retention.
+Early unexposed refusals attempt to end the attached operation without removing older records.
+A repeated scope refusal after exposure retains charges and attempts unknown-outcome and approval recording.
+A matching unsent proof releases grant-derived records even when recorder entries are empty.
+Mainnet receipt claiming nests writer, window and receipt locks. Operation-backed consumption holds writer before window through exposure audit.
+The guards end before cleanup, completion or asynchronous work.
+
 ### Account views
 
 `stellar-agent-network::policy_view::AccountViewAdapter` connects network account data to the policy engine's reserve and identity views.

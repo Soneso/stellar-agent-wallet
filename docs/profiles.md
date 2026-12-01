@@ -1243,9 +1243,10 @@ decides `allow`, and sets `allow_opaque_signing = false`.
 - A chosen unlisted budget writes the same `unlisted` table on every payment
   rule. Equal tables share one counter per asset, so one budget of `U` per
   rolling day, at most `P/2` per payment, bounds unattended use across the
-  four payment tools. On mainnet, a payment beyond either bound requests
+  four payment tools. Under protected requirements, a payment beyond either bound requests
   per-payment approval and counts in full when approved. Caps, rate limits,
-  and the total allocation still apply. Other networks deny the excess.
+  and the total allocation still apply. Standard requirements deny the excess.
+  Protected-testnet runtime writes remain unavailable.
 - The trustline tools of a USDC body allow USDC alone; the claim tools carry
   no asset allowlist. Both take 2 calls per 1m and 6 per 1h. An XLM body has
   no trustline rule.

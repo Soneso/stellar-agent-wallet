@@ -1160,7 +1160,7 @@ the payment. W requires protocol 30 or later and a facilitator that accepts it.
 The W endpoint check runs before policy, business records, approvals and SEP-10.
 Without a complete testnet proof, both tools preserve `x402.muxed_contract_protocol_unsupported` on refusal.
 The authenticated tool compares M anchoring by its base G; C and W remain
-`unknown`. Mainnet approval covers the full address and id. Testnet RequireApproval queues an intent for owner approval.
+`unknown`. Mainnet approval covers the full address and id. Standard-testnet RequireApproval queues an intent for owner approval. Protected-testnet runtime writes remain unavailable.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |

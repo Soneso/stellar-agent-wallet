@@ -3012,16 +3012,14 @@ mod tests {
         let server = f.server().await;
         let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
         let client = context.primary_client().unwrap();
-        f.clock.set(f.now + 600_000);
         f.envelope = changed_envelope(&f, |tx| {
             tx.tx.cond = Preconditions::Time(stellar_xdr::TimeBounds {
                 min_time: stellar_xdr::TimePoint(0),
-                max_time: stellar_xdr::TimePoint(
-                    super::super::clock::now_ms().unwrap() / 1000 + 120,
-                ),
+                max_time: stellar_xdr::TimePoint((f.now + 600_000) / 1000 + 120),
             });
         });
         let approval = f.approval(&f.envelope, f.now, 600_000);
+        f.clock.set(f.now + 600_000);
         let before = f.wire();
         assert_refused(
             resolve_tx_sign(request(
@@ -7742,7 +7740,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             f.wire()["version"],
-            crate::policy_state::store::WIRE_VERSION_OPERATION_PROVENANCE
+            crate::policy_state::store::WIRE_VERSION_APPROVAL_PROVENANCE
         );
         auth.check_not_expired(f.now).unwrap();
         auth.0.header.expires_at_ms = f.now + 30_001;
@@ -7794,7 +7792,7 @@ mod tests {
             let wire = f.wire();
             assert_eq!(
                 wire["version"],
-                crate::policy_state::store::WIRE_VERSION_OPERATION_PROVENANCE
+                crate::policy_state::store::WIRE_VERSION_APPROVAL_PROVENANCE
             );
             let record = wire["authorizations"]
                 .as_array()

@@ -1021,8 +1021,10 @@ Spending summaries and unsigned `profile policy-check` return
 `contract_transfer_fee_cap` with `configured_stroops`, `effective_stroops`, and
 `status`. An absent configured value is `null`. Status is `verified`,
 `requires_signature`, `testnet_default`, `required`, or `unavailable`.
-Only a verified policy supplies mainnet consent. Testnet lookup defaults to
-1,000,000 when verified metadata omits the field. A profile classic cap cannot
+Only a verified policy supplies contract fee consent on protected profiles on either chain.
+Unprotected testnet lookup defaults to 1,000,000 when verified metadata omits the field.
+An uncapped body reports `required` with no effective cap on protected profiles.
+A profile classic cap cannot
 supply contract fee consent. The resource-fee criterion remains unknown.
 
 The first enablement requires a signed v2 policy and pins its sequence, digest,

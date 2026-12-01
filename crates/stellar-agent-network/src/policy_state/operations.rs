@@ -79,7 +79,7 @@ use crate::mainnet::types::{AuthorizationId, hex32};
 
 mod ephemeral;
 mod projection;
-mod provenance;
+pub(super) mod provenance;
 pub use ephemeral::EphemeralOperations;
 pub use projection::{
     ApprovalLink, AttemptProjection, HoldProjection, OperationProjection, StatusSelectors,
@@ -4910,7 +4910,7 @@ impl<'a> OperationRecorder<'a> {
                     store.path(),
                     &self.profile.policy_window_state_key_id,
                 )?;
-                self.run_held(&lock, mint, step)
+                self.run_held(&lock, mint, None, step)
             }
             RecorderBackend::Ephemeral(memory) => run_ephemeral(
                 memory,
@@ -4926,6 +4926,7 @@ impl<'a> OperationRecorder<'a> {
 
     /// [`Self::run`] under `lock`, a guard the caller already holds and
     /// keeps after the step, so the lock is taken once per request.
+    /// `original`, when supplied, was authenticated under this same lock.
     ///
     /// # Errors
     ///
@@ -4936,6 +4937,7 @@ impl<'a> OperationRecorder<'a> {
         &mut self,
         lock: &WindowStoreLock,
         mint: Option<(&MintRequest, &OperationHandle)>,
+        original: Option<WireFile>,
         step: impl FnOnce(&mut Session<'_>) -> Result<T, WindowStoreError>,
     ) -> Result<T, WindowStoreError> {
         let RecorderBackend::Persisted(store) = self.backend else {
@@ -4965,8 +4967,12 @@ impl<'a> OperationRecorder<'a> {
         };
         let (key, _minted) = store.load_or_mint_key(profile)?;
         let gen_entry = generation_entry_ref(profile);
-        let original = store.read_verified(profile, &key, &gen_entry)?;
+        let original = match original {
+            Some(original) => original,
+            None => store.read_verified(profile, &key, &gen_entry)?,
+        };
         provenance::check_records_profile(&original, profile)?;
+        super::approvals::check_records_profile(&original, profile)?;
         let successor = store.retired_successor(lock, profile, &original)?;
         let (value, next, entries, committed) = Session::for_step(
             profile,

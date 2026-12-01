@@ -1,4 +1,4 @@
-//! The authenticated record of one mainnet approval.
+//! The authenticated record of one protected approval on its actual chain.
 //!
 //! Consent fixes an execution window. Minting consumes the record in the
 //! authorization's generation commit, and only its operation can reuse it.
@@ -37,9 +37,11 @@ use super::WindowStoreError;
 use super::notices::CommittedBatch;
 use super::operations::{
     APPROVAL_NONCE_MAX, CapacityDetail, FILE_THRESHOLD, OperationAudit, OperationId,
-    OperationRecorder, Session, WindowSection,
+    OperationProvenance, OperationRecorder, Session, WindowSection, provenance,
 };
-use super::store::{PersistedWindowStore, RETENTION_MS, WIRE_VERSION_OPERATIONS, WireFile, now_ms};
+use super::store::{
+    ChainScope, PersistedWindowStore, RETENTION_MS, WIRE_VERSION_OPERATIONS, WireFile, now_ms,
+};
 use crate::mainnet::{MainnetPrecondition, types::hex32};
 
 /// The longest execution window after consent, in milliseconds: the
@@ -281,6 +283,9 @@ pub struct WireApproval {
     pub intent_digest: [u8; 32],
     /// The only operation this approval authorizes.
     pub operation_id: OperationId,
+    /// Opening chain and protected setting, retained after operation collection; grants no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<OperationProvenance>,
     /// The stored disposition.
     pub state: ApprovalState,
     /// The signed inbox creation time.
@@ -450,20 +455,22 @@ impl WindowSection for Approvals {
 
     fn validate(wire: &WireFile) -> Result<(), WindowStoreError> {
         if has_content(wire)
-            && (wire.version < WIRE_VERSION_OPERATIONS
-                || wire.chain_scope.as_ref()
-                    != Some(&super::store::ChainScope::for_chain(
-                        stellar_agent_core::profile::caip2::Caip2::Mainnet,
-                    )))
+            && (wire.version < WIRE_VERSION_OPERATIONS || wire.chain_scope.is_none())
         {
             return Err(invalid(
-                "approval records require a scoped mainnet version 11 image",
+                "approval records require a scoped version 11 image",
             ));
+        }
+        if has_explicit_provenance(wire)
+            && wire.version < super::store::WIRE_VERSION_APPROVAL_PROVENANCE
+        {
+            return Err(invalid("approval provenance requires wire version 21"));
         }
         let mut ids = HashSet::new();
         let mut nonces = HashSet::new();
         let mut operations = HashSet::new();
         for record in records(wire) {
+            let origin = approval_origin(wire, record)?;
             if !ids.insert(record.id)
                 || !nonces.insert(&record.nonce)
                 || !operations.insert(record.operation_id)
@@ -483,15 +490,38 @@ impl WindowSection for Approvals {
                     "an approval has inconsistent identity, clocks or bounds",
                 ));
             }
-            if let Some(op) = wire
+            let operation = wire
                 .operations
                 .as_ref()
-                .and_then(|s| s.records.iter().find(|op| op.id == record.operation_id))
+                .and_then(|s| s.records.iter().find(|op| op.id == record.operation_id));
+            let tombstone = wire
+                .operations
+                .as_ref()
+                .and_then(|s| s.tombstones.iter().find(|op| op.id == record.operation_id));
+            if let Some(op) = operation
                 && (op.approval_record_id != Some(record.id)
                     || op.intent.intent_digest() != record.intent_digest
-                    || record.id != record_id(&op.profile, &record.nonce))
+                    || record.id != record_id(&op.profile, &record.nonce)
+                    || provenance::resolve(op.provenance, Some(op.chain_id), wire.chain_scope)?
+                        .requirements()?
+                        != origin.requirements()?)
             {
                 return Err(invalid("an approval does not match its operation"));
+            }
+            if let Some(op) = tombstone
+                && (op.intent_digest != record.intent_digest
+                    || provenance::resolve(op.provenance, None, wire.chain_scope)?
+                        .requirements()?
+                        != origin.requirements()?)
+            {
+                return Err(invalid("an approval does not match its tombstone"));
+            }
+            if operation.is_none()
+                && tombstone.is_none()
+                && (record.closed_at_ms.is_none()
+                    || record.consent.as_ref().is_some_and(|c| c.payload.is_some()))
+            {
+                return Err(invalid("a live approval requires its operation"));
             }
             if let Some(consent) = &record.consent {
                 if consent.consent_at_ms < record.created_at_ms
@@ -640,14 +670,77 @@ pub mod facade_calls {
     }
 }
 
-fn require_mainnet(profile: &Profile) -> Result<(), WindowStoreError> {
-    if profile.chain_id.is_mainnet() {
+fn require_protected(profile: &Profile) -> Result<(), WindowStoreError> {
+    if profile.protection_requirements().is_protected() {
         Ok(())
     } else {
-        Err(WindowStoreError::AuthorizationRefused {
-            precondition: MainnetPrecondition::ChainNotMainnet,
-        })
+        Err(WindowStoreError::BusinessIdConflict)
     }
+}
+
+pub(super) fn has_explicit_provenance(wire: &WireFile) -> bool {
+    records(wire).iter().any(|r| r.provenance.is_some())
+}
+
+fn approval_origin(
+    wire: &WireFile,
+    record: &WireApproval,
+) -> Result<OperationProvenance, WindowStoreError> {
+    let origin = provenance::resolve(record.provenance, None, wire.chain_scope)?;
+    if !origin.requirements()?.is_protected() {
+        return Err(invalid("approval origin must be protected"));
+    }
+    Ok(origin)
+}
+
+pub(super) fn check_records_profile(
+    wire: &WireFile,
+    profile: &Profile,
+) -> Result<(), WindowStoreError> {
+    let name = profile_name_for_approval(profile);
+    if records(wire)
+        .iter()
+        .any(|r| r.id != record_id(&name, &r.nonce))
+    {
+        return Err(invalid("approval record profile disagrees with caller"));
+    }
+    Ok(())
+}
+
+fn check_origin(
+    wire: &WireFile,
+    record: &WireApproval,
+    profile: &Profile,
+) -> Result<(), WindowStoreError> {
+    let origin = approval_origin(wire, record)?;
+    let current = profile.protection_requirements();
+    if origin.chain() != current.chain() {
+        return Err(WindowStoreError::ChainMismatch);
+    }
+    if origin.setting() != current.setting() {
+        return Err(WindowStoreError::BusinessIdConflict);
+    }
+    Ok(())
+}
+
+fn check_live(
+    wire: &WireFile,
+    record: &WireApproval,
+    profile: &Profile,
+) -> Result<(), WindowStoreError> {
+    check_origin(wire, record, profile)?;
+    if record.closed_at_ms.is_some()
+        || !wire.operations.as_ref().is_some_and(|s| {
+            s.records.iter().any(|op| {
+                op.id == record.operation_id
+                    && !op.state.is_terminal()
+                    && op.approval_record_id == Some(record.id)
+            })
+        })
+    {
+        return Err(unexpected("consent requires a live linked operation"));
+    }
+    Ok(())
 }
 
 /// Records approval changes under one window lock and one generation commit.
@@ -680,14 +773,18 @@ impl<'a> ApprovalRecorder<'a> {
         self.recorder.take_committed()
     }
 
-    /// [`OperationRecorder::run`] for approval records, which exist only on
-    /// mainnet: another chain refuses before the lock, the key and any audit row.
+    /// Approval changes require an existing authenticated operation store.
     fn run<T>(
         &mut self,
         step: impl FnOnce(&mut Session<'_>) -> Result<T, WindowStoreError>,
     ) -> Result<T, WindowStoreError> {
-        require_mainnet(self.profile)?;
-        self.recorder.run(None, step)
+        ChainScope::for_profile(self.profile)?;
+        self.store.ensure_parent_dir()?;
+        let lock = WindowStoreLock::acquire_for_with_retry(
+            self.store.path(),
+            &self.profile.policy_window_state_key_id,
+        )?;
+        self.run_held(&lock, step)
     }
 
     /// [`Self::run`] under `lock`; see [`OperationRecorder::run_held`].
@@ -696,8 +793,14 @@ impl<'a> ApprovalRecorder<'a> {
         lock: &WindowStoreLock,
         step: impl FnOnce(&mut Session<'_>) -> Result<T, WindowStoreError>,
     ) -> Result<T, WindowStoreError> {
-        require_mainnet(self.profile)?;
-        self.recorder.run_held(lock, None, step)
+        if !lock.guards(self.store.path(), &self.profile.policy_window_state_key_id) {
+            return Err(invalid("the held guard does not cover this window state"));
+        }
+        let original = self
+            .store
+            .read_for_inspection_once(self.profile)?
+            .ok_or_else(|| unexpected("the approval state is absent"))?;
+        self.recorder.run_held(lock, None, Some(original), step)
     }
 
     /// Notes one facade call for the test observer.
@@ -714,6 +817,10 @@ impl<'a> ApprovalRecorder<'a> {
     /// # Errors
     ///
     /// Refuses inconsistent facts, conflicting identities, capacity, audit failures and store errors.
+    /// Standard current requirements or a changed setting return `BusinessIdConflict`;
+    /// chain disagreement returns `ChainMismatch`. Malformed retained origin returns
+    /// `MainnetStateUnverifiable { Malformed }`.
+    /// An operation already linked to another approval returns `UnexpectedState`.
     pub fn open_pending(
         &mut self,
         operation_id: OperationId,
@@ -721,6 +828,7 @@ impl<'a> ApprovalRecorder<'a> {
         decision: PolicyDecision,
     ) -> Result<ApprovalView, WindowStoreError> {
         self.observed();
+        require_protected(self.profile)?;
         self.run(|session| {
             if !waiting_valid(
                 facts.created_at_ms,
@@ -735,10 +843,33 @@ impl<'a> ApprovalRecorder<'a> {
             }
             inbox_kind(facts.kind)?;
             let id = record_id(&profile_name_for_approval(session.profile), &facts.nonce);
+            let op = session
+                .wire
+                .operations
+                .as_ref()
+                .and_then(|s| s.records.iter().find(|op| op.id == operation_id))
+                .ok_or_else(|| unexpected("the approval operation is absent"))?;
+            let origin =
+                provenance::resolve(op.provenance, Some(op.chain_id), session.wire.chain_scope)?;
+            if origin.chain() != session.profile.chain_id {
+                return Err(WindowStoreError::ChainMismatch);
+            }
+            if origin.setting() != session.profile.protection_requirements().setting() {
+                return Err(WindowStoreError::BusinessIdConflict);
+            }
+            if op.profile != profile_name_for_approval(session.profile)
+                || op.intent.intent_digest() != facts.intent_digest
+            {
+                return Err(invalid("the approval opening does not match its operation"));
+            }
+            if op.approval_record_id.is_some_and(|linked| linked != id) {
+                return Err(unexpected("the operation already links another approval"));
+            }
             if let Some(existing) = records(&session.wire)
                 .iter()
                 .find(|r| r.nonce == facts.nonce || r.operation_id == operation_id)
             {
+                check_origin(&session.wire, existing, session.profile)?;
                 if existing.id == id
                     && existing.operation_id == operation_id
                     && existing.facts() == *facts
@@ -763,6 +894,9 @@ impl<'a> ApprovalRecorder<'a> {
                 subject: facts.subject,
                 intent_digest: facts.intent_digest,
                 operation_id,
+                provenance: Some(OperationProvenance::for_requirements(
+                    origin.requirements()?,
+                )),
                 state: ApprovalState::Pending,
                 created_at_ms: facts.created_at_ms,
                 waiting_expires_at_ms: facts.waiting_expires_at_ms,
@@ -791,6 +925,8 @@ impl<'a> ApprovalRecorder<'a> {
     /// Refuses a revoked record, also for a repeat of the receipt it holds,
     /// a mismatched witness, receipt or attestation, a second consent,
     /// invalid clocks and store errors.
+    /// Standard current requirements or changed protection return `BusinessIdConflict`.
+    /// A closed record or ended operation returns `UnexpectedState`, including on a repeat.
     pub fn record_consent(
         &mut self,
         id: [u8; 32],
@@ -838,6 +974,8 @@ impl<'a> ApprovalRecorder<'a> {
     /// failures, and the evidence refusals of
     /// [`AuditOutbox::reserve_evidence`], including
     /// `approval.evidence_capacity`.
+    /// Current requirements must match the protected opening origin;
+    /// standard or changed protection returns `operation.business_id_conflict`.
     pub fn reserve_consent_evidence(
         &mut self,
         operation: OperationId,
@@ -846,6 +984,8 @@ impl<'a> ApprovalRecorder<'a> {
     ) -> Result<EvidenceReservation, WalletError> {
         self.observed();
         let refusal = crate::operation_entry::operation_refusal;
+        ChainScope::for_profile(self.profile).map_err(refusal)?;
+        require_protected(self.profile).map_err(refusal)?;
         let name = profile_name_for_approval(self.profile);
         let id = record_id(&name, &facts.nonce);
         let wire = self
@@ -872,6 +1012,7 @@ impl<'a> ApprovalRecorder<'a> {
                     "the committed approval does not match the admitted facts",
                 ))
             })?;
+        check_live(&wire, record, self.profile).map_err(refusal)?;
         let deadline =
             EvidenceReservation::deadline(record.waiting_expires_at_ms, record.rule_ttl_ms)
                 .map_err(|error| audit_writer_refusal(&name, &error))?;
@@ -886,10 +1027,19 @@ impl<'a> ApprovalRecorder<'a> {
         delivery: Option<ConsentDeliveryV1>,
     ) -> Result<ApprovalView, WindowStoreError> {
         self.observed();
+        require_protected(self.profile)?;
         let integrated = delivery.is_some();
         let mut expected = None;
         let result = self.run(|session| {
             let profile = session.profile;
+            let selected = records(&session.wire)
+                .iter()
+                .find(|r| r.id == id)
+                .ok_or_else(|| unexpected("the approval record is absent"))?;
+            check_origin(&session.wire, selected, profile)?;
+            if selected.state != ApprovalState::Revoked {
+                check_live(&session.wire, selected, profile)?;
+            }
             let record = session
                 .wire
                 .approvals
@@ -990,6 +1140,8 @@ impl<'a> ApprovalRecorder<'a> {
     /// # Errors
     ///
     /// Refuses an absent record, a clock before creation and store errors.
+    /// Retained protected origin remains revocable after switching testnet to standard.
+    /// Absent state returns `UnexpectedState` without creating a key or generation.
     pub fn revoke(&mut self, id: [u8; 32]) -> Result<ApprovalView, WindowStoreError> {
         self.observed();
         self.run(|session| revoke_step(session, id))
@@ -1080,8 +1232,7 @@ pub fn seed_existing_consent_delivery_for_test(
 }
 
 /// Revokes the record `id` in `session`. A pending record is revoked at any
-/// time, also after its waiting expiry, because a receipt verified before
-/// that expiry can still commit consent until a revocation. A consumed
+/// time, including after its waiting expiry or operation closure. A consumed
 /// record is revoked inside its window whatever the state of its operation.
 /// A revoked record, and a consumed one whose window ended, return their view
 /// without a write.
@@ -1960,6 +2111,7 @@ fn cap_of(record: &WireApproval) -> Option<u64> {
 /// other state checks of [`check_record`].
 pub(super) fn continuation_cap(
     wire: &WireFile,
+    profile: &Profile,
     nonce: &str,
 ) -> Result<Option<u64>, WindowStoreError> {
     let refuse = |precondition| WindowStoreError::AuthorizationRefused { precondition };
@@ -1969,6 +2121,7 @@ pub(super) fn continuation_cap(
     if record.state == ApprovalState::Revoked {
         return Err(refuse(MainnetPrecondition::ApprovalRevoked));
     }
+    check_origin(wire, record, profile)?;
     Ok(cap_of(record))
 }
 
@@ -1977,6 +2130,7 @@ pub(super) fn continuation_cap(
 /// on inbox material alone.
 pub(super) fn check_record(
     wire: &WireFile,
+    profile: &Profile,
     nonce: &str,
     operation: Option<OperationId>,
     now: u64,
@@ -2014,17 +2168,19 @@ pub(super) fn check_record(
     ) {
         return Err(refuse(MainnetPrecondition::ApprovalNonceReused));
     }
+    check_origin(wire, record, profile)?;
     Ok(cap)
 }
 
 /// Consumes on the caller's successor image; its mint commits this change.
 pub(super) fn consume(
     wire: &mut WireFile,
+    profile: &Profile,
     nonce: &str,
     operation: Option<OperationId>,
     now: u64,
 ) -> Result<(), WindowStoreError> {
-    check_record(wire, nonce, operation, now)?;
+    check_record(wire, profile, nonce, operation, now)?;
     let Some(record) = wire
         .approvals
         .as_mut()
@@ -2085,6 +2241,10 @@ pub(in crate::policy_state) mod tests {
     pub(in crate::policy_state) struct Rows {
         pub(in crate::policy_state) entries: Vec<AuditEntry>,
         pub(in crate::policy_state) fail: bool,
+    }
+
+    pub(in crate::policy_state) fn history_id(profile: &str, nonce: &str) -> [u8; 32] {
+        record_id(profile, nonce)
     }
 
     impl OperationAudit for Rows {
@@ -4231,9 +4391,982 @@ pub(in crate::policy_state) mod tests {
         assert_eq!(fx.bytes(), before);
     }
 
-    /// Approval writes on a standard or protected testnet profile refuse with
-    /// `ChainNotMainnet` before a window file, window key, generation counter
-    /// or audit row exists.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn older_inbox_cannot_restore_consumed_window_authority() {
+        use stellar_agent_core::approval::store::{ConsumedOutcome, PaymentRecoveryContext};
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        fx.consent();
+        let policy = fx.fixture.current_policy();
+        let attested = {
+            let inbox = PendingApprovalStore::open(fx.fixture.home().join("first.toml")).unwrap();
+            inbox.get(&fx.facts.nonce).unwrap().clone()
+        };
+        let path = fx.fixture.home().join("rollback.toml");
+        let mut inbox = PendingApprovalStore::open(path.clone()).unwrap();
+        inbox
+            .bind_payment(
+                PaymentRecoveryContext {
+                    profile: fx.fixture.name(),
+                    chain: fx.fixture.profile().chain_id,
+                    requirements: fx.fixture.profile().protection_requirements(),
+                    policy: &policy,
+                    operation: Some((*fx.operation.as_bytes(), fx.facts.waiting_expires_at_ms)),
+                },
+                attested.clone(),
+                fx.witness.consent_at_ms(),
+            )
+            .unwrap();
+        let older = std::fs::read(&path).unwrap();
+        fx.store
+            .mint_authorization(fx.fixture.profile(), &fx.mint_request())
+            .unwrap();
+        assert_eq!(fx.view().record.state, ApprovalState::Consumed);
+        let window = fx.bytes();
+        inbox
+            .consume(&fx.facts.nonce, &"ab".repeat(32), ConsumedOutcome::Unknown)
+            .unwrap();
+        drop(inbox);
+        std::fs::write(&path, &older).unwrap();
+        let restored = PendingApprovalStore::open(path.clone()).unwrap();
+        restored.check_payment_recovery(&fx.facts.nonce).unwrap();
+        assert_eq!(
+            serde_json::to_value(restored.get(&fx.facts.nonce).unwrap()).unwrap(),
+            serde_json::to_value(&attested).unwrap(),
+            "the older inbox retains its original consent and clocks",
+        );
+        assert!(matches!(
+            check_record(
+                &fx.wire(),
+                fx.fixture.profile(),
+                &fx.facts.nonce,
+                Some(OperationId::random()),
+                fx.witness.consent_at_ms(),
+            ),
+            Err(WindowStoreError::AuthorizationRefused {
+                precondition: MainnetPrecondition::ApprovalNonceReused,
+            })
+        ));
+        assert_eq!(
+            fx.bytes(),
+            window,
+            "inbox rollback cannot rewrite window evidence"
+        );
+        assert_eq!(fx.view().record.state, ApprovalState::Consumed);
+        assert_eq!(std::fs::read(&path).unwrap(), older);
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn approval_scope_refuses_before_directory_and_lock() {
+        let fx = Fx::new(300_000);
+        let mut profile = fx.fixture.profile().clone();
+        profile.network_passphrase = "unsupported".into();
+        let parent = fx.fixture.home().join("scope-refusal");
+        let store = PersistedWindowStore::at_path(parent.join("window"));
+        let mut rows = Rows::default();
+        assert!(matches!(
+            ApprovalRecorder::new(&store, &profile, &mut rows, "scope").revoke([0; 32]),
+            Err(WindowStoreError::ChainUnverifiable)
+        ));
+        assert!(
+            !parent.exists(),
+            "scope refusal must precede directory and lock creation"
+        );
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn evidence_scope_precedes_standard_setting_admission() {
+        let fx = Fx::new(300_000);
+        let mut profile =
+            Profile::builder_testnet_named("scope-order", "signer", "acct", "nonce", "acct")
+                .build();
+        let (_writer, outbox) = super::lifecycle_tests::keyed_evidence(&profile, "scope-order");
+        let store = PersistedWindowStore::at_path(fx.fixture.home().join("scope-order/window"));
+        for passphrase in [
+            "unsupported",
+            stellar_agent_core::profile::caip2::Caip2::Mainnet.network_passphrase(),
+        ] {
+            profile.network_passphrase = passphrase.into();
+            let mut rows = Rows::default();
+            let mut recorder = ApprovalRecorder::new(&store, &profile, &mut rows, "scope");
+            let expected = || {
+                if passphrase == "unsupported" {
+                    WindowStoreError::ChainUnverifiable
+                } else {
+                    WindowStoreError::ChainMismatch
+                }
+            };
+            assert_eq!(
+                recorder
+                    .reserve_consent_evidence(fx.operation, &fx.facts, &outbox)
+                    .unwrap_err()
+                    .code(),
+                crate::operation_entry::operation_refusal(expected()).code()
+            );
+            assert!(!store.path().parent().unwrap().exists());
+        }
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn protected_approval_storage_admission_and_retained_revocation() {
+        use stellar_agent_core::profile::ProtectionSetting;
+        let fx = Fx::new(300_000);
+        for held in [false, true] {
+            let name = if held { "protected-held" } else { "protected" };
+            let mut profile = Profile::builder_testnet_named(
+                name,
+                &format!("stellar-agent-signer-{name}"),
+                "acct",
+                name,
+                "nonce",
+            )
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+            profile.audit_log_path = fx.fixture.home().join(format!("{name}.jsonl"));
+            let store =
+                PersistedWindowStore::at_path(fx.fixture.home().join(format!("{name}.window")));
+            let mut rows = Rows::default();
+            let request = OpenRequest {
+                business_id: Some(BusinessId::parse("order-1").unwrap()),
+                tool: OperationTool::CliPay,
+                kind: OperationKind::Pay,
+                intent: IntentSlot::Envelope {
+                    intent_digest: [1; 32],
+                    unsigned_envelope_sha256: [1; 32],
+                    max_time: 0,
+                },
+                envelope_xdr: Some("AAAA".into()),
+                prepared_decision: None,
+                rule_ttl_ms: Some(300_000),
+            };
+            let OpenOutcome::New(handle) =
+                OperationRecorder::new(&store, &profile, &mut rows, "open")
+                    .open(&request)
+                    .unwrap()
+            else {
+                panic!("new operation");
+            };
+            let opened = ApprovalRecorder::new(&store, &profile, &mut rows, "approval")
+                .open_pending(handle.id(), &fx.facts, PolicyDecision::RequireApproval)
+                .unwrap();
+            let id = opened.record.id;
+            let origin = opened.record.provenance.unwrap();
+            assert_eq!(origin.chain(), profile.chain_id);
+            assert_eq!(origin.setting(), ProtectionSetting::MainnetEquivalent);
+            assert_eq!(origin.version(), 1);
+            let bytes = std::fs::read(store.path()).unwrap();
+            let repeated = ApprovalRecorder::new(&store, &profile, &mut rows, "repeat")
+                .open_pending(handle.id(), &fx.facts, PolicyDecision::RequireApproval)
+                .unwrap();
+            assert_eq!(repeated.record, opened.record);
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+            assert_eq!(
+                store
+                    .read_for_inspection(&profile)
+                    .unwrap()
+                    .unwrap()
+                    .version,
+                21
+            );
+            let audit_path = profile.audit_log_path.clone();
+            let (_writer, outbox) = super::lifecycle_tests::keyed_evidence(&profile, name);
+            ApprovalRecorder::new(&store, &profile, &mut rows, "reserve")
+                .reserve_consent_evidence(handle.id(), &fx.facts, &outbox)
+                .unwrap();
+            assert!(outbox.evidence().unwrap().unwrap().holds_record(&id));
+            profile = Profile::builder_testnet_named(
+                name,
+                &format!("stellar-agent-signer-{name}"),
+                "acct",
+                name,
+                "nonce",
+            )
+            .protections(ProtectionSetting::Standard)
+            .build();
+            profile.audit_log_path = audit_path;
+            assert_eq!(
+                ApprovalStatus::new(&store, &profile)
+                    .view(id)
+                    .unwrap()
+                    .unwrap()
+                    .record,
+                opened.record
+            );
+            let mut recorder = ApprovalRecorder::new(&store, &profile, &mut rows, "changed");
+            let mut absent_facts = fx.facts.clone();
+            absent_facts.nonce = "absent".into();
+            let error = recorder
+                .reserve_consent_evidence(handle.id(), &absent_facts, &outbox)
+                .unwrap_err();
+            assert_eq!(
+                error.code(),
+                crate::operation_entry::operation_refusal(WindowStoreError::BusinessIdConflict)
+                    .code()
+            );
+            assert!(
+                !outbox
+                    .evidence()
+                    .unwrap()
+                    .unwrap()
+                    .holds_record(&record_id(name, "absent"))
+            );
+            assert!(matches!(
+                recorder.open_pending(handle.id(), &fx.facts, PolicyDecision::RequireApproval),
+                Err(WindowStoreError::BusinessIdConflict)
+            ));
+            assert!(matches!(
+                recorder.record_consent(id, &fx.witness, &fx.payload),
+                Err(WindowStoreError::BusinessIdConflict)
+            ));
+            assert!(matches!(
+                recorder.record_consent_with_delivery(
+                    id,
+                    &fx.witness,
+                    &fx.payload,
+                    ConsentDeliveryV1::direct_anchored(id)
+                ),
+                Err(WindowStoreError::BusinessIdConflict)
+            ));
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+            let revoked = if held {
+                let foreign_entry = stellar_agent_core::profile::schema::KeyringEntryRef::default_policy_window_state_key("foreign-approval-lock");
+                let foreign = WindowStoreLock::acquire_for(store.path(), &foreign_entry).unwrap();
+                assert!(matches!(
+                    recorder.revoke_held(&foreign, id),
+                    Err(WindowStoreError::Invalid { .. })
+                ));
+                assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+                drop(foreign);
+                let lock =
+                    WindowStoreLock::acquire_for(store.path(), &profile.policy_window_state_key_id)
+                        .unwrap();
+                recorder.revoke_held(&lock, id).unwrap()
+            } else {
+                recorder.revoke(id).unwrap()
+            };
+            assert_eq!(revoked.record.state, ApprovalState::Revoked);
+            assert_eq!(revoked.record.provenance, opened.record.provenance);
+            assert_eq!(
+                ApprovalStatus::new(&store, &profile)
+                    .view(id)
+                    .unwrap()
+                    .unwrap()
+                    .record,
+                revoked.record
+            );
+            assert_eq!(
+                store
+                    .read_for_inspection(&profile)
+                    .unwrap()
+                    .unwrap()
+                    .version,
+                21
+            );
+        }
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn durable_approval_origin_survives_version_and_link_migration() {
+        let mut fx = Fx::new(300_000);
+        let opened = fx.open();
+        let original = fx.wire();
+        for case in [
+            "legacy",
+            "unknown version",
+            "testnet legacy",
+            "wrong setting",
+            "intent",
+            "backlink",
+            "missing live",
+            "pending history",
+            "profile",
+            "version floor",
+        ] {
+            let mut wire = original.clone();
+            match case {
+                "legacy" => {
+                    wire.approvals.as_mut().unwrap().records[0].provenance = None;
+                    wire.version = 20;
+                }
+                "unknown version" => {
+                    let r = &mut wire.approvals.as_mut().unwrap().records[0];
+                    let mut raw = serde_json::to_value(r.provenance.unwrap()).unwrap();
+                    raw["version"] = 2.into();
+                    r.provenance = Some(serde_json::from_value(raw).unwrap());
+                }
+                "testnet legacy" => {
+                    wire.approvals.as_mut().unwrap().records[0].provenance = None;
+                    wire.chain_scope = Some(super::super::store::ChainScope::for_chain(
+                        stellar_agent_core::profile::caip2::Caip2::Testnet,
+                    ));
+                    let op = &mut wire.operations.as_mut().unwrap().records[0];
+                    op.chain_id = stellar_agent_core::profile::caip2::Caip2::Testnet;
+                    op.provenance = Some(OperationProvenance::for_requirements(
+                        stellar_agent_core::profile::ProtectionRequirements::derive(
+                            op.chain_id,
+                            Some(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent),
+                        )
+                        .unwrap(),
+                    ));
+                }
+                "wrong setting" => {
+                    wire.operations = None;
+                    wire.approvals.as_mut().unwrap().records[0].closed_at_ms =
+                        Some(opened.record.created_at_ms);
+                    wire.approvals.as_mut().unwrap().records[0].provenance =
+                        Some(OperationProvenance::for_requirements(
+                            stellar_agent_core::profile::ProtectionRequirements::derive(
+                                stellar_agent_core::profile::caip2::Caip2::Testnet,
+                                None,
+                            )
+                            .unwrap(),
+                        ));
+                    wire.chain_scope = Some(super::super::store::ChainScope::for_chain(
+                        stellar_agent_core::profile::caip2::Caip2::Testnet,
+                    ));
+                }
+                "intent" => wire.approvals.as_mut().unwrap().records[0].intent_digest = [2; 32],
+                "backlink" => {
+                    wire.operations.as_mut().unwrap().records[0].approval_record_id = None
+                }
+                "missing live" => wire.operations = None,
+                "pending history" => {
+                    wire.operations = None;
+                    wire.approvals.as_mut().unwrap().records[0].closed_at_ms =
+                        Some(opened.record.created_at_ms);
+                }
+                "profile" => {
+                    wire.approvals.as_mut().unwrap().records[0].id = [9; 32];
+                    wire.operations.as_mut().unwrap().records[0].approval_record_id = Some([9; 32]);
+                }
+                "version floor" => wire.version = 20,
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                Approvals::validate(&wire).is_ok(),
+                matches!(case, "legacy" | "pending history"),
+                "{case}"
+            );
+        }
+        let mut closed = original.clone();
+        let at = opened.record.created_at_ms;
+        let op = closed.operations.as_mut().unwrap().records.remove(0);
+        closed.operations.as_mut().unwrap().tombstones.push(
+            super::super::operations::WireTombstone {
+                id: op.id,
+                business_id: op.business_id,
+                provenance: op.provenance,
+                state: OperationState::NotSent,
+                result: None,
+                intent_digest: op.intent.intent_digest(),
+                slot_kind: op.intent.kind(),
+                closed_at_ms: at,
+            },
+        );
+        Approvals::validate(&closed).unwrap();
+        closed.operations.as_mut().unwrap().tombstones[0].intent_digest = [3; 32];
+        assert!(Approvals::validate(&closed).is_err(), "tombstone intent");
+        closed.operations.as_mut().unwrap().tombstones[0].intent_digest = op.intent.intent_digest();
+        let testnet_origin = |setting| {
+            OperationProvenance::for_requirements(
+                stellar_agent_core::profile::ProtectionRequirements::derive(
+                    stellar_agent_core::profile::caip2::Caip2::Testnet,
+                    Some(setting),
+                )
+                .unwrap(),
+            )
+        };
+        let protected =
+            testnet_origin(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent);
+        let standard = testnet_origin(stellar_agent_core::profile::ProtectionSetting::Standard);
+        closed.chain_scope = Some(super::super::store::ChainScope::for_chain(
+            protected.chain(),
+        ));
+        closed.approvals.as_mut().unwrap().records[0].provenance = Some(protected);
+        closed.operations.as_mut().unwrap().tombstones[0].provenance = Some(standard);
+        assert!(
+            Approvals::validate(&closed).is_err(),
+            "tombstone protection"
+        );
+        closed.operations.as_mut().unwrap().tombstones[0].provenance = Some(protected);
+        Approvals::validate(&closed).unwrap();
+        let mut linked = original.clone();
+        linked.chain_scope = closed.chain_scope;
+        linked.approvals.as_mut().unwrap().records[0].provenance = Some(protected);
+        let operation = &mut linked.operations.as_mut().unwrap().records[0];
+        operation.chain_id = protected.chain();
+        operation.provenance = Some(standard);
+        assert!(
+            Approvals::validate(&linked).is_err(),
+            "operation protection"
+        );
+        linked.operations.as_mut().unwrap().records[0].provenance = Some(protected);
+        Approvals::validate(&linked).unwrap();
+        Approvals::prune(&mut closed, at);
+        assert_eq!(
+            closed.approvals.as_ref().unwrap().records[0].closed_at_ms,
+            Some(at)
+        );
+        closed.operations = None;
+        Approvals::validate(&closed).unwrap();
+        assert!(check_records_profile(&closed, fx.fixture.profile()).is_ok());
+        closed.approvals.as_mut().unwrap().records[0].id = [8; 32];
+        assert!(matches!(
+            check_records_profile(&closed, fx.fixture.profile()),
+            Err(WindowStoreError::Invalid { .. })
+        ));
+        closed.approvals = None;
+        assert_eq!(
+            super::super::store::select_wire_version(&closed, Some(21)),
+            21
+        );
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn public_mint_retained_revoked_precedes_origin() {
+        assert_public_mint_retained_refusal("revoked");
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn public_mint_retained_consumed_precedes_origin() {
+        assert_public_mint_retained_refusal("consumed");
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn public_mint_retained_unconsented_precedes_origin() {
+        assert_public_mint_retained_refusal("missing consent");
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn public_mint_retained_waiting_expired_precedes_origin() {
+        assert_public_mint_retained_refusal("expired waiting");
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn public_mint_retained_released_precedes_origin() {
+        assert_public_mint_retained_refusal("released");
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn public_mint_retained_continuation_revoked_precedes_origin() {
+        assert_public_mint_retained_refusal("continuation revoked");
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn public_mint_pending_operation_mismatch_precedes_origin() {
+        let (fx, profile) = live_approval_with_changed_setting();
+        let mut request = fx.mint_request();
+        request.chain = profile.chain_id;
+        request.operation.as_mut().unwrap().operation_id = OperationId::random();
+        let before = fx.bytes();
+        let result = fx.store.mint_authorization(&profile, &request);
+        assert!(
+            matches!(
+                result,
+                Err(WindowStoreError::AuthorizationRefused {
+                    precondition: MainnetPrecondition::ApprovalNonceReused,
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(fx.bytes(), before);
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn public_mint_live_approval_refuses_changed_setting() {
+        let (fx, profile) = live_approval_with_changed_setting();
+        let mut request = fx.mint_request();
+        request.chain = profile.chain_id;
+        let before = fx.bytes();
+        let result = fx.store.mint_authorization(&profile, &request);
+        assert!(
+            matches!(result, Err(WindowStoreError::BusinessIdConflict)),
+            "{result:?}"
+        );
+        assert_eq!(fx.bytes(), before);
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn public_mint_live_continuation_refuses_changed_setting() {
+        let (fx, profile) = live_approval_with_changed_setting();
+        let mut request = fx.mint_request();
+        request.chain = profile.chain_id;
+        request.parent = Some(crate::mainnet::AuthorizationId::random());
+        let before = fx.bytes();
+        let result = fx.store.mint_authorization(&profile, &request);
+        assert!(
+            matches!(result, Err(WindowStoreError::BusinessIdConflict)),
+            "{result:?}"
+        );
+        assert_eq!(fx.bytes(), before);
+    }
+
+    fn live_approval_with_changed_setting() -> (Fx, Profile) {
+        use stellar_agent_core::profile::{
+            ProtectionRequirements, ProtectionSetting, caip2::Caip2,
+        };
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        fx.consent();
+        let mut profile = Profile::builder_testnet_named(
+            "approvals",
+            "stellar-agent-signer-approvals",
+            "acct",
+            "nonce",
+            "acct",
+        )
+        .build();
+        profile.policy_window_state_key_id =
+            fx.fixture.profile().policy_window_state_key_id.clone();
+        let origin = OperationProvenance::for_requirements(
+            ProtectionRequirements::derive(
+                Caip2::Testnet,
+                Some(ProtectionSetting::MainnetEquivalent),
+            )
+            .unwrap(),
+        );
+        let mut wire = fx.wire();
+        wire.chain_scope = Some(ChainScope::for_chain(Caip2::Testnet));
+        let record = &mut wire.approvals.as_mut().unwrap().records[0];
+        record.provenance = Some(origin);
+        assert_eq!(record.state, ApprovalState::Pending);
+        assert!(record.closed_at_ms.is_none());
+        assert!(record.consent.as_ref().unwrap().payload.is_some());
+        let operation = &mut wire.operations.as_mut().unwrap().records[0];
+        operation.chain_id = Caip2::Testnet;
+        operation.provenance = Some(origin);
+        assert!(!operation.state.is_terminal());
+        // This authenticated storage fixture retains a mainnet payload; it
+        // exercises mint admission without verifying a testnet witness.
+        fx.store.seal_unchecked_for_test(&profile, &wire);
+        fx.store.read_for_inspection(&profile).unwrap().unwrap();
+        fx.clock.set(fx.witness.consent_at_ms());
+        (fx, profile)
+    }
+
+    fn assert_public_mint_retained_refusal(selected: &str) {
+        use stellar_agent_core::profile::{
+            ProtectionRequirements, ProtectionSetting, caip2::Caip2,
+        };
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        fx.consent();
+        let original = fx.wire();
+        let mut profile = Profile::builder_testnet_named(
+            "approvals",
+            "stellar-agent-signer-approvals",
+            "acct",
+            "nonce",
+            "acct",
+        )
+        .build();
+        profile.policy_window_state_key_id =
+            fx.fixture.profile().policy_window_state_key_id.clone();
+        let origin = OperationProvenance::for_requirements(
+            ProtectionRequirements::derive(
+                Caip2::Testnet,
+                Some(ProtectionSetting::MainnetEquivalent),
+            )
+            .unwrap(),
+        );
+        for (case, expected) in [
+            ("revoked", MainnetPrecondition::ApprovalRevoked),
+            ("consumed", MainnetPrecondition::ApprovalNonceReused),
+            (
+                "missing consent",
+                MainnetPrecondition::ApprovalConsentMissing,
+            ),
+            ("expired waiting", MainnetPrecondition::ApprovalExpired),
+            ("released", MainnetPrecondition::ApprovalExpired),
+            ("continuation revoked", MainnetPrecondition::ApprovalRevoked),
+        ]
+        .into_iter()
+        .filter(|(case, _)| *case == selected)
+        {
+            let mut wire = original.clone();
+            wire.chain_scope = Some(ChainScope::for_chain(Caip2::Testnet));
+            wire.operations = None;
+            let r = &mut wire.approvals.as_mut().unwrap().records[0];
+            r.provenance = Some(origin);
+            r.closed_at_ms = Some(r.created_at_ms);
+            r.consent.as_mut().unwrap().payload = None;
+            let now = if case == "expired waiting" {
+                r.waiting_expires_at_ms
+            } else {
+                fx.witness.consent_at_ms()
+            };
+            match case {
+                "revoked" | "continuation revoked" => {
+                    r.state = ApprovalState::Revoked;
+                    r.revoked_at_ms = Some(now);
+                }
+                "consumed" => {
+                    r.state = ApprovalState::Consumed;
+                    r.consumed_at_ms = Some(now);
+                }
+                "missing consent" | "expired waiting" => r.consent = None,
+                "released" => (),
+                _ => unreachable!(),
+            }
+            fx.clock.set(now);
+            fx.store.seal_unchecked_for_test(&profile, &wire);
+            let mut request = fx.mint_request();
+            request.chain = Caip2::Testnet;
+            if case == "consumed" {
+                request.operation.as_mut().unwrap().operation_id = OperationId::random();
+            }
+            if case == "continuation revoked" {
+                request.parent = Some(crate::mainnet::AuthorizationId::random());
+            }
+            let before = fx.bytes();
+            let result = fx.store.mint_authorization(&profile, &request);
+            assert!(
+                matches!(result, Err(WindowStoreError::AuthorizationRefused { precondition }) if precondition == expected),
+                "{case}: {result:?}"
+            );
+            assert_eq!(fx.bytes(), before);
+        }
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn consent_requires_live_operation_and_use_requires_current_origin() {
+        use stellar_agent_core::profile::{
+            ProtectionRequirements, ProtectionSetting, caip2::Caip2,
+        };
+        for (repeated, ending) in [
+            (false, "closed"),
+            (true, "closed"),
+            (false, "terminal"),
+            (true, "terminal"),
+            (false, "missing"),
+            (true, "missing"),
+            (false, "tombstone"),
+            (true, "tombstone"),
+        ] {
+            let mut fx = Fx::new(300_000);
+            fx.open();
+            let (_writer, outbox) =
+                super::lifecycle_tests::keyed_evidence(fx.fixture.profile(), fx.fixture.name());
+            if repeated {
+                fx.consent();
+            }
+            let now = fx.witness.consent_at_ms();
+            if ending == "terminal" {
+                let id = fx.id();
+                let mut recorder =
+                    OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "decoy");
+                let OpenOutcome::New(decoy) = recorder
+                    .open(&OpenRequest {
+                        business_id: Some(BusinessId::parse("decoy").unwrap()),
+                        tool: OperationTool::CliPay,
+                        kind: OperationKind::Pay,
+                        intent: IntentSlot::Envelope {
+                            intent_digest: [1; 32],
+                            unsigned_envelope_sha256: [1; 32],
+                            max_time: 0,
+                        },
+                        envelope_xdr: Some("AAAA".into()),
+                        prepared_decision: None,
+                        rule_ttl_ms: Some(300_000),
+                    })
+                    .unwrap()
+                else {
+                    panic!("new decoy operation");
+                };
+                recorder.link_approval(decoy.id(), id).unwrap();
+            }
+            if matches!(ending, "terminal" | "tombstone") {
+                OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "end")
+                    .transition(
+                        fx.operation,
+                        None,
+                        OperationState::Expired,
+                        &super::super::operations::TransitionEvidence::default(),
+                    )
+                    .unwrap();
+                let mut wire = fx.wire();
+                wire.approvals.as_mut().unwrap().records[0].closed_at_ms = None;
+                if ending == "tombstone" {
+                    let section = wire.operations.as_mut().unwrap();
+                    let op = section.records.remove(0);
+                    section
+                        .tombstones
+                        .push(super::super::operations::WireTombstone {
+                            id: op.id,
+                            business_id: op.business_id,
+                            provenance: op.provenance,
+                            state: op.state,
+                            result: op.result,
+                            intent_digest: op.intent.intent_digest(),
+                            slot_kind: op.intent.kind(),
+                            closed_at_ms: op.closed_at_ms.unwrap(),
+                        });
+                }
+                fx.store
+                    .seal_unchecked_for_test(fx.fixture.profile(), &wire);
+                fx.wire();
+            } else {
+                fx.edit(|wire| {
+                    let record = &mut wire.approvals.as_mut().unwrap().records[0];
+                    record.closed_at_ms = Some(now);
+                    if ending == "missing" {
+                        if let Some(consent) = &mut record.consent {
+                            consent.payload = None;
+                        }
+                        wire.operations = None;
+                    }
+                });
+            }
+            let id = fx.id();
+            let before = fx.bytes();
+            let operation = fx.operation;
+            let facts = fx.facts.clone();
+            let error = fx
+                .recorder()
+                .reserve_consent_evidence(operation, &facts, &outbox)
+                .unwrap_err();
+            assert_eq!(
+                error.code(),
+                crate::operation_entry::operation_refusal(unexpected("ended")).code()
+            );
+            assert!(!outbox.evidence().unwrap().unwrap().holds_record(&id));
+            assert!(matches!(
+                ApprovalRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "ended")
+                    .record_consent(id, &fx.witness, &fx.payload),
+                Err(WindowStoreError::UnexpectedState { .. })
+            ));
+            assert!(matches!(
+                ApprovalRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "ended")
+                    .record_consent_with_delivery(
+                        id,
+                        &fx.witness,
+                        &fx.payload,
+                        ConsentDeliveryV1::direct_anchored(id)
+                    ),
+                Err(WindowStoreError::UnexpectedState { .. })
+            ));
+            assert_eq!(fx.bytes(), before);
+        }
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        fx.consent();
+        let mut wire = fx.wire();
+        wire.chain_scope = Some(super::super::store::ChainScope::for_chain(Caip2::Testnet));
+        wire.approvals.as_mut().unwrap().records[0].provenance =
+            Some(OperationProvenance::for_requirements(
+                ProtectionRequirements::derive(
+                    Caip2::Testnet,
+                    Some(ProtectionSetting::MainnetEquivalent),
+                )
+                .unwrap(),
+            ));
+        let origin = wire.approvals.as_ref().unwrap().records[0].provenance;
+        let operation = &mut wire.operations.as_mut().unwrap().records[0];
+        operation.chain_id = Caip2::Testnet;
+        operation.provenance = origin;
+        // Origin checks inspect stored facts; the genuine mainnet consent payload
+        // is not verified as a testnet witness here.
+        Approvals::validate(&wire).unwrap();
+        let profile = Profile::builder_testnet_named(
+            "approvals",
+            "stellar-agent-signer-approvals",
+            "acct",
+            "nonce",
+            "acct",
+        )
+        .build();
+        let nonce = fx.facts.nonce.clone();
+        let before = wire.clone();
+        assert!(matches!(
+            check_record(
+                &wire,
+                fx.fixture.profile(),
+                &nonce,
+                Some(fx.operation),
+                fx.witness.consent_at_ms()
+            ),
+            Err(WindowStoreError::ChainMismatch)
+        ));
+        assert!(matches!(
+            check_record(
+                &wire,
+                &profile,
+                &nonce,
+                Some(fx.operation),
+                fx.witness.consent_at_ms()
+            ),
+            Err(WindowStoreError::BusinessIdConflict)
+        ));
+        assert!(matches!(
+            continuation_cap(&wire, &profile, &nonce),
+            Err(WindowStoreError::BusinessIdConflict)
+        ));
+        assert!(matches!(
+            consume(
+                &mut wire,
+                &profile,
+                &nonce,
+                Some(fx.operation),
+                fx.witness.consent_at_ms()
+            ),
+            Err(WindowStoreError::BusinessIdConflict)
+        ));
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::to_value(&before).unwrap(),
+            "refused use changes no authority"
+        );
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn approval_pruning_precedes_final_operation_eviction() {
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        fx.consent();
+        let at = fx.witness.consent_at_ms();
+        fx.clock.set(at + RETENTION_MS + 1);
+        fx.edit(|wire| {
+            let section = wire.operations.as_mut().unwrap();
+            let op = section.records.remove(0);
+            section
+                .tombstones
+                .push(super::super::operations::WireTombstone {
+                    id: op.id,
+                    business_id: op.business_id,
+                    provenance: op.provenance,
+                    state: OperationState::NotSent,
+                    result: None,
+                    intent_digest: op.intent.intent_digest(),
+                    slot_kind: op.intent.kind(),
+                    closed_at_ms: at,
+                });
+            for index in 0..super::super::operations::TOMBSTONES_MAX {
+                let mut tombstone = section.tombstones[0].clone();
+                tombstone.id = OperationId::random();
+                tombstone.business_id = Some(BusinessId::parse(&format!("cap-{index}")).unwrap());
+                tombstone.closed_at_ms = at + 1;
+                section.tombstones.push(tombstone);
+            }
+        });
+        let wire = fx.wire();
+        assert!(
+            !wire
+                .operations
+                .as_ref()
+                .unwrap()
+                .tombstones
+                .iter()
+                .any(|op| op.id == fx.operation)
+        );
+        let record = &wire.approvals.as_ref().unwrap().records[0];
+        assert_eq!(
+            record.closed_at_ms,
+            Some(at),
+            "closure is copied before final tombstone eviction"
+        );
+        assert!(record.consent.as_ref().unwrap().payload.is_none());
+        assert!(record.provenance.is_some());
+        assert_eq!(wire.version, 21);
+        assert_eq!(fx.view().record, *record);
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn approval_opening_uses_authenticated_operation_origin() {
+        use stellar_agent_core::profile::ProtectionSetting;
+        let fx = Fx::new(300_000);
+        let make_profile = |setting| {
+            Profile::builder_testnet_named(
+                "origin",
+                "stellar-agent-signer-origin",
+                "acct",
+                "origin-nonce",
+                "acct",
+            )
+            .protections(setting)
+            .build()
+        };
+        let standard = make_profile(ProtectionSetting::Standard);
+        let protected = make_profile(ProtectionSetting::MainnetEquivalent);
+        let store = PersistedWindowStore::at_path(fx.fixture.home().join("origin.window"));
+        let mut rows = Rows::default();
+        let request = OpenRequest {
+            business_id: Some(BusinessId::parse("order-1").unwrap()),
+            tool: OperationTool::CliPay,
+            kind: OperationKind::Pay,
+            intent: IntentSlot::Envelope {
+                intent_digest: [1; 32],
+                unsigned_envelope_sha256: [1; 32],
+                max_time: 0,
+            },
+            envelope_xdr: Some("AAAA".into()),
+            prepared_decision: None,
+            rule_ttl_ms: Some(300_000),
+        };
+        let OpenOutcome::New(handle) = OperationRecorder::new(&store, &standard, &mut rows, "open")
+            .open(&request)
+            .unwrap()
+        else {
+            panic!("new operation");
+        };
+        let before = std::fs::read(store.path()).unwrap();
+        let count = rows.entries.len();
+        let absent = ApprovalRecorder::new(&store, &protected, &mut rows, "missing").open_pending(
+            OperationId::random(),
+            &fx.facts,
+            PolicyDecision::RequireApproval,
+        );
+        assert!(matches!(
+            absent,
+            Err(WindowStoreError::UnexpectedState { .. })
+        ));
+        let result = ApprovalRecorder::new(&store, &protected, &mut rows, "approval").open_pending(
+            handle.id(),
+            &fx.facts,
+            PolicyDecision::RequireApproval,
+        );
+        assert!(
+            matches!(result, Err(WindowStoreError::BusinessIdConflict)),
+            "standard operation cannot acquire protected origin: {result:?}"
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        assert_eq!(rows.entries.len(), count);
+    }
+
+    /// Absent approval state refuses without a key, generation or audit row.
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
@@ -4243,9 +5376,24 @@ pub(in crate::policy_state) mod tests {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
-        for (name, setting) in [
-            ("approval-standard", ProtectionSetting::Standard),
-            ("approval-protected", ProtectionSetting::MainnetEquivalent),
+        let proof = Fx::new(300_000);
+        use stellar_agent_core::profile::caip2::Caip2;
+        for (name, chain, setting) in [
+            (
+                "approval-standard",
+                Caip2::Testnet,
+                ProtectionSetting::Standard,
+            ),
+            (
+                "approval-protected",
+                Caip2::Testnet,
+                ProtectionSetting::MainnetEquivalent,
+            ),
+            (
+                "approval-mainnet",
+                Caip2::Mainnet,
+                ProtectionSetting::MainnetEquivalent,
+            ),
         ] {
             let dir = home.path().join(name);
             let mut profile = Profile::builder_testnet_named(
@@ -4257,6 +5405,11 @@ pub(in crate::policy_state) mod tests {
             )
             .protections(setting)
             .build();
+            profile.chain_id = chain;
+            if chain.is_mainnet() {
+                profile.network_passphrase =
+                    stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE.into();
+            }
             profile.audit_log_path = dir.join("audit.jsonl");
             let store = PersistedWindowStore::at_path(dir.join("ops.window"));
             let facts = PendingApprovalFacts {
@@ -4271,19 +5424,46 @@ pub(in crate::policy_state) mod tests {
             };
             let mut rows = Rows::default();
             let refused = |result: Result<ApprovalView, WindowStoreError>| {
-                matches!(
-                    result,
-                    Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ChainNotMainnet
-                    })
-                )
+                matches!(result, Err(WindowStoreError::UnexpectedState { .. }))
             };
             let mut recorder = ApprovalRecorder::new(&store, &profile, &mut rows, "request");
-            assert!(refused(recorder.open_pending(
+            let opening = recorder.open_pending(
                 OperationId::random(),
                 &facts,
                 PolicyDecision::RequireApproval,
-            )));
+            );
+            if setting == ProtectionSetting::Standard {
+                assert!(matches!(opening, Err(WindowStoreError::BusinessIdConflict)));
+                assert!(matches!(
+                    recorder.record_consent([1; 32], &proof.witness, &proof.payload),
+                    Err(WindowStoreError::BusinessIdConflict)
+                ));
+                assert!(matches!(
+                    recorder.record_consent_with_delivery(
+                        [1; 32],
+                        &proof.witness,
+                        &proof.payload,
+                        ConsentDeliveryV1::direct_anchored([1; 32])
+                    ),
+                    Err(WindowStoreError::BusinessIdConflict)
+                ));
+            } else {
+                assert!(matches!(
+                    opening,
+                    Err(WindowStoreError::UnexpectedState { .. })
+                ));
+                assert!(refused(recorder.record_consent(
+                    [1; 32],
+                    &proof.witness,
+                    &proof.payload
+                )));
+                assert!(refused(recorder.record_consent_with_delivery(
+                    [1; 32],
+                    &proof.witness,
+                    &proof.payload,
+                    ConsentDeliveryV1::direct_anchored([1; 32]),
+                )));
+            }
             assert!(refused(recorder.revoke([1; 32])));
             std::fs::create_dir_all(&dir).unwrap();
             let lock =
@@ -4310,5 +5490,44 @@ pub(in crate::policy_state) mod tests {
                 "{name}: no generation counter"
             );
         }
+        let mut fx = proof;
+        fx.open();
+        let id = fx.id();
+        let bytes = fx.bytes();
+        let audit_count = fx.rows.entries.len();
+        let moved = fx.fixture.home().join("deleted-window.backup");
+        std::fs::rename(fx.store.path(), &moved).unwrap();
+        let deleted = |result: Result<ApprovalView, WindowStoreError>| {
+            assert!(
+                matches!(
+                    result,
+                    Err(WindowStoreError::MainnetStateUnverifiable {
+                        defect: super::super::store::StateDefect::MissingFileWithGeneration,
+                    })
+                ),
+                "deletion preserves its integrity diagnostic: {result:?}"
+            );
+        };
+        let mut recorder =
+            ApprovalRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "deleted");
+        deleted(recorder.record_consent(id, &fx.witness, &fx.payload));
+        deleted(recorder.record_consent_with_delivery(
+            id,
+            &fx.witness,
+            &fx.payload,
+            ConsentDeliveryV1::direct_anchored(id),
+        ));
+        deleted(recorder.revoke(id));
+        let lock = WindowStoreLock::acquire_for(
+            fx.store.path(),
+            &fx.fixture.profile().policy_window_state_key_id,
+        )
+        .unwrap();
+        deleted(recorder.revoke_held(&lock, id));
+        assert!(recorder.take_committed().is_empty());
+        drop(recorder);
+        assert_eq!(fx.rows.entries.len(), audit_count);
+        assert!(!fx.store.path().exists());
+        assert_eq!(std::fs::read(moved).unwrap(), bytes);
     }
 }

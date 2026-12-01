@@ -2046,7 +2046,7 @@ pub(super) fn mint_into(
                     }),
                     P::ApprovalNonceReused,
                 )?;
-                super::approvals::consume(wire, nonce, approval_identity, now)?;
+                super::approvals::consume(wire, profile, nonce, approval_identity, now)?;
             }
         }
     }
@@ -2343,7 +2343,7 @@ impl PersistedWindowStore {
             return Err(refused(MainnetPrecondition::ApprovalNotFound));
         };
         if request.parent.is_some() {
-            let cap = super::approvals::continuation_cap(&wire, nonce)?;
+            let cap = super::approvals::continuation_cap(&wire, profile, nonce)?;
             let at = super::approvals::decision_time(&wire, profile, nonce, now)?;
             check(
                 cap.is_none_or(|end| at < end),
@@ -2352,7 +2352,7 @@ impl PersistedWindowStore {
             Ok(cap)
         } else {
             let at = super::approvals::decision_time(&wire, profile, nonce, now)?;
-            super::approvals::check_record(&wire, nonce, operation, at)
+            super::approvals::check_record(&wire, profile, nonce, operation, at)
         }
     }
 
@@ -2833,7 +2833,7 @@ impl PersistedWindowStore {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -2974,10 +2974,10 @@ mod tests {
     include!("ledger_floor_tests.rs");
     include!("ledger_chain_tests.rs");
 
-    struct Ledger {
+    pub(crate) struct Ledger {
         _dir: TempDir,
-        profile: Profile,
-        store: PersistedWindowStore,
+        pub(crate) profile: Profile,
+        pub(crate) store: PersistedWindowStore,
         clock: TestClockGuard,
         nonces: Cell<u32>,
         /// The consent fixture whose profile [`Self::approve`] records under.
@@ -3160,7 +3160,7 @@ mod tests {
             request
         }
 
-        fn pin(&self, sequence: i64, digest: [u8; 32]) {
+        pub(crate) fn pin(&self, sequence: i64, digest: [u8; 32]) {
             let lock = WindowStoreLock::acquire_for(
                 self.store.path(),
                 &self.profile.policy_window_state_key_id,
@@ -3178,7 +3178,11 @@ mod tests {
             profile_name_for_approval(&self.profile)
         }
 
-        fn request(&self, binding: DomainBinding, holds: Vec<WindowEntry>) -> MintRequest {
+        pub(crate) fn request(
+            &self,
+            binding: DomainBinding,
+            holds: Vec<WindowEntry>,
+        ) -> MintRequest {
             let n = self.nonces.get() + 1;
             self.nonces.set(n);
             MintRequest {
@@ -3228,7 +3232,7 @@ mod tests {
             }
         }
 
-        fn mint(&self, request: &MintRequest) -> Result<MintedRecord, WindowStoreError> {
+        pub(crate) fn mint(&self, request: &MintRequest) -> Result<MintedRecord, WindowStoreError> {
             self.store.mint_authorization(&self.profile, request)
         }
 
@@ -3297,6 +3301,14 @@ mod tests {
                 .read_for_inspection(&self.profile)
                 .unwrap()
                 .unwrap()
+        }
+
+        pub(crate) fn consumed_record(
+            &self,
+            id: AuthorizationId,
+        ) -> (AuthorizationState, Option<ConsumptionBinding>) {
+            let record = self.record(id);
+            (record.state, record.consumption)
         }
 
         fn record(&self, id: AuthorizationId) -> WireAuthorization {
@@ -4513,7 +4525,7 @@ mod tests {
         let wire = l.wire();
         assert_eq!(
             wire.version,
-            super::super::store::WIRE_VERSION_OPERATION_PROVENANCE
+            super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE
         );
         let record = l.record(minted.id);
         assert_eq!(record.state, AuthorizationState::Open);
@@ -6154,7 +6166,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             l.wire().version,
-            super::super::store::WIRE_VERSION_OPERATION_PROVENANCE,
+            super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE,
             "settled history retains its scope"
         );
 
@@ -6175,8 +6187,8 @@ mod tests {
         assert!(wire.authorizations.is_empty());
         assert_eq!(
             wire.version,
-            super::super::store::WIRE_VERSION_OPERATION_PROVENANCE,
-            "pruning retains authenticated network scope and version 20 floor"
+            super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE,
+            "pruning retains authenticated network scope and the approval provenance floor"
         );
         let body: serde_json::Value = serde_json::from_slice(&l.bytes()[32..]).unwrap();
         assert!(body.get("authorizations").is_none());
@@ -8444,7 +8456,7 @@ mod tests {
         let version = l.wire().version;
         assert_eq!(
             version,
-            super::super::store::WIRE_VERSION_OPERATION_PROVENANCE,
+            super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE,
             "{version}"
         );
         let policy = under_policy(l.request(tx(2), vec![hold(5)]), T0 + APPROVAL_MS);
@@ -8452,7 +8464,7 @@ mod tests {
         let wire = l.wire();
         assert_eq!(
             wire.version,
-            super::super::store::WIRE_VERSION_OPERATION_PROVENANCE
+            super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE
         );
         let record = l.record(minted.id);
         assert_eq!(record.approval_nonce, None);
@@ -8477,13 +8489,21 @@ mod tests {
         );
 
         let mut lowered = wire;
-        lowered.version = WIRE_VERSION_POLICY_AUTHORITY - 1;
+        lowered.version = WIRE_VERSION_POLICY_AUTHORITY;
         super::super::store::strip_native_coverage_for_test(&mut lowered);
-        if let Some(section) = lowered.operations.as_mut() {
-            for record in &mut section.records {
-                record.provenance = None;
-            }
-        }
+        lowered.operations = None;
+        lowered.approvals = None;
+        l.store.seal_unchecked_for_test(&l.profile, &lowered);
+        assert_eq!(
+            l.store
+                .read_for_inspection(&l.profile)
+                .unwrap()
+                .unwrap()
+                .version,
+            WIRE_VERSION_POLICY_AUTHORITY,
+            "the historical policy-authority image is valid at its introduced version"
+        );
+        lowered.version = WIRE_VERSION_POLICY_AUTHORITY - 1;
         l.store.seal_unchecked_for_test(&l.profile, &lowered);
         let result = l.store.read_for_inspection(&l.profile);
         assert!(

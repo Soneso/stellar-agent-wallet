@@ -88,8 +88,8 @@ use stellar_agent_core::{
             PolicyStateStore,
             mainnet_minimum::{self, RequirementStatus},
             presets::{
-                AuthorityStatus, PRESET_FEE_PER_OPERATION_STROOPS, TotalBound, summarize,
-                total_bounds,
+                AuthorityStatus, PRESET_FEE_PER_OPERATION_STROOPS, SpendingSummary, TotalBound,
+                summarize_for_profile, total_bounds,
             },
             schema::{
                 DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS, LEGACY_PROTECTIONS_TABLE,
@@ -503,16 +503,7 @@ pub(super) fn execute(
         });
         // The installed body's bounds, labeled by the outcome of its
         // verified load; `null` when no signed body was read.
-        let spending_summary = inspection.as_ref().ok().and_then(|inspection| {
-            inspection.document.as_ref().map(|document| {
-                let status = if inspection.verified.is_ok() {
-                    AuthorityStatus::Verified
-                } else {
-                    AuthorityStatus::Unavailable
-                };
-                summarize(document, &profile.network_passphrase, status)
-            })
-        });
+        let spending_summary = inspected_summary(&inspection, profile);
         checks.extend(inspection_checks(&inspection, name, profile, profile_dir));
         checks.push(oracle_check(profile));
         let (total_budget_usage, usage_check) = total_budget_usage(window, profile, &inspection);
@@ -607,14 +598,7 @@ pub(super) fn execute(
         .as_ref()
         .map(|_| signing_pin(name, profile, window.path(), &body))
         .transpose()?;
-    let spending_summary = match preview_pin {
-        Some(pin) => Some(summarize(
-            &parse_policy_body(&signing_body(&rewritten, pin)?)?,
-            &profile.network_passphrase,
-            AuthorityStatus::RequiresSignature,
-        )),
-        None => None,
-    };
+    let spending_summary = signing_summary(&rewritten, preview_pin, profile)?;
     preview.show(spending_summary.as_ref(), None, OutputFormat::Json)?;
     let _authoring = acquire(policy_path)?;
     let current = std::fs::read_to_string(policy_path)
@@ -802,6 +786,39 @@ fn signing_body(rewritten: &str, pin: Option<i64>) -> Result<String, Failure> {
         Err(SequenceRefusal::Exhausted) => Err(precondition(
             "policy_file: the sequence cannot advance past i64::MAX",
         )),
+    }
+}
+
+/// The inspected body's bounds with its verified-load authority status.
+fn inspected_summary(
+    inspection: &Result<PolicyInspection, String>,
+    profile: &Profile,
+) -> Option<SpendingSummary> {
+    inspection.as_ref().ok().and_then(|inspection| {
+        inspection.document.as_ref().map(|document| {
+            let status = if inspection.verified.is_ok() {
+                AuthorityStatus::Verified
+            } else {
+                AuthorityStatus::Unavailable
+            };
+            summarize_for_profile(document, profile, status)
+        })
+    })
+}
+
+/// The rebound signing body's bounds before publication, when a body was read.
+fn signing_summary(
+    rewritten: &str,
+    preview_pin: Option<Option<i64>>,
+    profile: &Profile,
+) -> Result<Option<SpendingSummary>, Failure> {
+    match preview_pin {
+        Some(pin) => Ok(Some(summarize_for_profile(
+            &parse_policy_body(&signing_body(rewritten, pin)?)?,
+            profile,
+            AuthorityStatus::RequiresSignature,
+        ))),
+        None => Ok(None),
     }
 }
 
@@ -1231,6 +1248,7 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
     use stellar_agent_core::error::MainnetOracleGap;
+    use stellar_agent_core::policy::v1::presets::summarize;
     use stellar_agent_core::{
         mainnet::verified_policy::VerifiedPolicy,
         policy::{
@@ -1247,6 +1265,126 @@ mod tests {
     const FULL: &str = include_str!("../../../../stellar-agent-core/tests/fixtures/policy-v2.toml");
     /// The oracle host of the fixture profile's oracle URL.
     const ORACLE: &str = "oracle.example.invalid";
+
+    #[test]
+    #[serial]
+    fn protected_enablement_summary_uses_profile_requirements() {
+        use stellar_agent_core::policy::v1::{PolicyDocument, PolicyEngineV1, ScopeId};
+        use stellar_agent_core::profile::protections::ProtectionSetting;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile = Profile::builder_testnet_named("operator", "s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+        let raw = "version = 2\nscope = \"profile:operator\"\nsequence = 1\n[[rules]]\nmatch = { tool = \"stellar_pay\", chain = \"stellar:testnet\" }\ncriteria = [{ kind = \"asset_allowlist\", assets = [\"native\"] }, { kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [], unlisted = { mode = \"budget\", per_tx_stroops = 10, per_period_stroops = 20, window = \"1d\" } }]\ndecision = \"allow\"\n";
+        let verified = || {
+            VerifiedPolicy::for_test(
+                [5; 32],
+                Arc::new(PolicyEngineV1::new(
+                    PolicyDocument {
+                        version: 2,
+                        scope: ScopeId::AllProfiles,
+                        rules: vec![],
+                        signature: None,
+                    },
+                    "operator".to_owned(),
+                )),
+            )
+        };
+        for valid in [false, true] {
+            let inspection = Ok(PolicyInspection {
+                document: Some(parse_policy_body(raw).unwrap()),
+                pin: None,
+                verified: if valid {
+                    Ok(verified())
+                } else {
+                    Err(PolicyError::AccountingInvalid)
+                },
+            });
+            let summary = inspected_summary(&inspection, &profile).unwrap();
+            assert_eq!(
+                summary.authority_status,
+                if valid {
+                    AuthorityStatus::Verified
+                } else {
+                    AuthorityStatus::Unavailable
+                }
+            );
+            assert_eq!(
+                serde_json::to_value(summary).unwrap()["unlisted_exhaustion"]["uniform"],
+                "approval"
+            );
+        }
+        assert!(inspected_summary(&Err("owner unavailable".to_owned()), &profile).is_none());
+        assert!(
+            inspected_summary(
+                &Ok(PolicyInspection {
+                    document: None,
+                    pin: None,
+                    verified: Err(PolicyError::AccountingInvalid)
+                }),
+                &profile
+            )
+            .is_none()
+        );
+        for pin in [Some(None), Some(Some(3))] {
+            let summary = signing_summary(raw, pin, &profile).unwrap().unwrap();
+            assert_eq!(summary.authority_status, AuthorityStatus::RequiresSignature);
+            let summary = serde_json::to_value(summary).unwrap();
+            assert_eq!(summary["unlisted_exhaustion"]["uniform"], "approval");
+            assert_eq!(summary["sequence"], if pin == Some(None) { 2 } else { 4 });
+        }
+        assert!(signing_summary(raw, None, &profile).unwrap().is_none());
+        assert!(signing_summary("invalid = [", Some(None), &profile).is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn protected_testnet_enablement_refuses_before_keyring() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use stellar_agent_core::profile::protections::ProtectionSetting;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile = Profile::builder_testnet_named("protected-op", "s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+        loader::save_to_dir("protected-op", &profile, &sandbox.path().join("profiles")).unwrap();
+        for (check, state, rotate) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            render::take_rendered_for_test();
+            let result = run_with_keyring(
+                &EnableMainnetArgs {
+                    profile: Some("protected-op".to_owned()),
+                    check,
+                    state,
+                    rotate,
+                },
+                move || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            );
+            let output = render::take_rendered_for_test();
+            assert_eq!(result, 1);
+            assert_eq!(
+                output[0]["error"]["code"],
+                "profile.enable_mainnet_not_mainnet"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                loader::load_from_dir("protected-op", &sandbox.path().join("profiles"), None)
+                    .unwrap()
+                    .stored_protections(),
+                profile.stored_protections()
+            );
+        }
+    }
 
     /// A policy body whose malformed line holds a credential is refused by the
     /// position of the failure; the line is not repeated.

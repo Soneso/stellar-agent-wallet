@@ -5599,7 +5599,11 @@ impl PendingApprovalStore {
     /// - [`ApprovalError::WriterLocked`] if the lock file is held by another process.
     /// - [`ApprovalError::Io`] on I/O failure.
     /// - [`ApprovalError::Toml`] if the existing file cannot be parsed.
-    /// - [`ApprovalError::InvalidEntry`] if any entry fails nonce/uid validation.
+    /// - [`ApprovalError::InvalidEntry`] if any entry fails nonce/uid validation,
+    ///   recovery shape validation, or duplicate recovery identity checks.
+    ///   Unversioned mainnet with an operation normalizes to protected mainnet;
+    ///   unversioned testnet without an operation normalizes to standard testnet.
+    ///   Other unversioned recovery shapes refuse. Opening never rewrites the file.
     ///
     /// # Examples
     ///
@@ -5678,14 +5682,14 @@ impl PendingApprovalStore {
             (Vec::new(), Vec::new())
         };
 
-        let store = Self {
+        let mut store = Self {
             path,
             entries,
             payment_recovery,
             collection_evidence: std::collections::BTreeMap::new(),
             _lock: lock,
         };
-        store.validate_recovery()?;
+        store.normalize_recovery()?;
         Ok(store)
     }
 
@@ -5951,8 +5955,7 @@ impl PendingApprovalStore {
         now_ms: u64,
     ) -> Result<(), ApprovalError> {
         refuse_version_4_approver(&approver)?;
-        self.observe_recovery_expiry(approval_nonce, now_ms)?;
-        self.check_payment_recovery(approval_nonce)?;
+        self.check_payment_recovery_at(approval_nonce, now_ms)?;
         self.refuse_destination(approval_nonce)?;
         let entry = self
             .entries
@@ -6669,8 +6672,7 @@ impl PendingApprovalStore {
         publication: Option<super::publication::ConsentPublicationV1>,
         now_ms: u64,
     ) -> Result<(), ApprovalError> {
-        self.observe_recovery_expiry(approval_nonce, now_ms)?;
-        self.check_payment_recovery(approval_nonce)?;
+        self.check_payment_recovery_at(approval_nonce, now_ms)?;
         self.refuse_destination(approval_nonce)?;
         let AttestedApprover::MainnetPasskey {
             credential_id_b64url,

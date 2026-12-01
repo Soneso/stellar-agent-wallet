@@ -267,10 +267,11 @@ Protected testnet enforces the range in both builds; mainnet write probes
 require `mainnet-write` before any request. Simulation decides whether the
 asset accepts a muxed contract payee.
 Mainnet M and eligible W follow Allow or the two-call RequireApproval flow.
-Testnet RequireApproval queues every supported address form. An unlisted
-`budget` admits unattended payments within both allowance bounds. Mainnet
+Standard-testnet RequireApproval queues every supported address form. An unlisted
+`budget` admits unattended payments within both allowance bounds. Protected
 excess requests per-payment approval and counts in full when approved;
-testnet excess denies. Hard caps, rate limits, and total allocations still
+standard-testnet excess denies. Protected-testnet runtime writes remain unavailable.
+Hard caps, rate limits, and total allocations still
 apply. M anchoring compares its base G with
 SEP-1 `ACCOUNTS`; C, W, and empty account lists give `unknown`.
 

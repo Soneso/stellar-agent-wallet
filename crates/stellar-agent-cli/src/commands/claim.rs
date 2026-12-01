@@ -6774,4 +6774,126 @@ pub(crate) mod tests {
             "{message}"
         );
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn classic_floor_refusals_preserve_effect_boundary() {
+        use crate::test_rpc::classic_floor_fixture::{CliFloorFixture, FloorCase};
+        use stellar_xdr::{
+            ClaimClaimableBalanceOp, ClaimPredicate, ClaimableBalanceEntry,
+            ClaimableBalanceEntryExt, Claimant, ClaimantV0, LedgerEntryData, LedgerKey,
+            LedgerKeyClaimableBalance, Memo, PublicKey,
+        };
+
+        let seed = [0x9b; 32];
+        let claimant = EnvSigner::new(seed, "CLI_FLOOR_CLAIM_EFFECT_SK");
+        let balance_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([0xab; 32]));
+        let cb_key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
+            balance_id: balance_id.clone(),
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let cb_entry = LedgerEntryData::ClaimableBalance(ClaimableBalanceEntry {
+            balance_id: balance_id.clone(),
+            claimants: vec![Claimant::ClaimantTypeV0(ClaimantV0 {
+                destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    stellar_strkey::ed25519::PublicKey::from_string(&claimant.g)
+                        .unwrap()
+                        .0,
+                ))),
+                predicate: ClaimPredicate::Unconditional,
+            })]
+            .try_into()
+            .unwrap(),
+            asset: stellar_xdr::Asset::Native,
+            amount: 100_000_000,
+            ext: ClaimableBalanceEntryExt::V0,
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let source_bytes = stellar_strkey::ed25519::PublicKey::from_string(&claimant.g)
+            .unwrap()
+            .0;
+        let unsigned_xdr = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx: Transaction {
+                source_account: MuxedAccount::Ed25519(Uint256(source_bytes)),
+                fee: 100,
+                seq_num: SequenceNumber(101),
+                cond: Preconditions::None,
+                memo: Memo::None,
+                operations: vec![Operation {
+                    source_account: None,
+                    body: OperationBody::ClaimClaimableBalance(ClaimClaimableBalanceOp {
+                        balance_id,
+                    }),
+                }]
+                .try_into()
+                .unwrap(),
+                ext: TransactionExt::V0,
+            },
+            signatures: VecM::default(),
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let signed_xdr = attach_signature(
+            &unsigned_xdr,
+            &stellar_agent_network::SoftwareSigningKey::new_from_bytes(seed),
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+        )
+        .await
+        .unwrap();
+        let balance_id_hex72 = format!("00000000{}", "ab".repeat(32));
+
+        for stage in ["full", "sign-only", "submit-only"] {
+            for case in FloorCase::ALL {
+                let name = format!("cli-floor-claim-{stage}-{}", case.label());
+                let f = CliFloorFixture::new(
+                    name.clone(),
+                    &claimant.g,
+                    &[],
+                    vec![(cb_key.clone(), cb_entry.clone())],
+                    case,
+                    None,
+                )
+                .await;
+                let mut args = minimal_args();
+                args.profile = Some(name);
+                args.network = None;
+                args.rpc_url = None;
+                args.balance_id = balance_id_hex72.clone();
+                args.source = claimant.g.clone();
+                args.fee = Some("100".to_owned());
+                match stage {
+                    "full" => {
+                        args.secret_env = Some(claimant.var.to_owned());
+                    }
+                    "sign-only" => {
+                        args.secret_env = Some(claimant.var.to_owned());
+                        args.sign_only = Some(unsigned_xdr.clone());
+                    }
+                    "submit-only" => {
+                        args.secret_env = None;
+                        args.submit_only = Some(signed_xdr.clone());
+                    }
+                    _ => unreachable!(),
+                }
+
+                let before = f.snapshot().await;
+                let mut out = Vec::new();
+                let rc =
+                    run_with_dependencies(&args, |_| Ok(f.profile.clone()), || Ok(()), &mut out)
+                        .await;
+                let rendered = crate::common::render::single_json_document(&out);
+
+                f.assert_zero_effects(&before).await;
+                assert_eq!(rc, 1, "{stage} {case:?}: {rendered}");
+                assert_eq!(
+                    rendered["error"]["code"],
+                    case.expected_code(),
+                    "{stage} {case:?}: {rendered}"
+                );
+            }
+        }
+    }
 }

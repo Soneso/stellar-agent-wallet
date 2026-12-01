@@ -1435,9 +1435,9 @@ pub enum AuthorityStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeeCapStatus {
-    /// The body has no `[mainnet]` table; enablement writes the preset cap.
+    /// The body has no `[protections]` or `[mainnet]` table; enablement writes the preset cap.
     Planned,
-    /// The body's `[mainnet]` table holds the cap.
+    /// The body's `[protections]` or legacy `[mainnet]` table holds the cap.
     Signed,
 }
 
@@ -1449,9 +1449,9 @@ pub enum ContractTransferFeeCapStatus {
     Verified,
     /// The body declares a cap that needs owner signing and verification.
     RequiresSignature,
-    /// No cap is declared; testnet uses its default.
+    /// No cap is declared; unprotected testnet uses its default.
     TestnetDefault,
-    /// Mainnet contract fee consent is absent.
+    /// Required contract fee consent is absent, including on protected testnet.
     Required,
     /// The body or its authority could not be verified.
     Unavailable,
@@ -1476,6 +1476,7 @@ pub fn contract_transfer_fee_report(
     body: &DocumentMut,
     network_passphrase: &str,
     authority: AuthorityStatus,
+    protected: bool,
 ) -> ContractTransferFeeReport {
     use ContractTransferFeeCapStatus as Status;
     let parsed = super::schema::contract_transfer_max_fee_stroops(body);
@@ -1488,10 +1489,14 @@ pub fn contract_transfer_fee_report(
         match configured_stroops {
             Some(cap) if authority == AuthorityStatus::Verified => (Some(cap), Status::Verified),
             Some(_) => (None, Status::RequiresSignature),
-            None if Caip2::from_passphrase(network_passphrase) == Some(Caip2::Testnet) => (
-                Some(super::schema::DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS),
-                Status::TestnetDefault,
-            ),
+            None if !protected
+                && Caip2::from_passphrase(network_passphrase) == Some(Caip2::Testnet) =>
+            {
+                (
+                    Some(super::schema::DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS),
+                    Status::TestnetDefault,
+                )
+            }
             None => (None, Status::Required),
         }
     };
@@ -1645,8 +1650,7 @@ pub struct ToolLimits {
     /// The rule's unlisted budget per window. `null` without a budget.
     pub unlisted_period_cap: Option<PeriodCap>,
     /// The decision for a payment beyond the rule's unlisted budget:
-    /// `approval` on a mainnet profile, whose locked mint admits a
-    /// per-payment approval over the budget, `deny` on every other network,
+    /// `approval` under effective protected requirements, `deny` under standard requirements,
     /// and `unbudgeted` without a budget.
     pub unlisted_exhaustion: &'static str,
     /// Every recipient a payment rule lists, with this tool's treatment.
@@ -2161,7 +2165,7 @@ struct ToolView {
     /// one for the asset.
     budget: Option<(Option<i128>, Option<PeriodCap>)>,
     /// A payment beyond the budget requests approval, as the evaluation on
-    /// a mainnet profile decides, rather than being denied.
+    /// a protected profile decides.
     budget_escalates: bool,
     /// An x402 rule with a floor denies every call off mainnet.
     blocked: bool,
@@ -2289,7 +2293,7 @@ impl ToolView {
     /// without approval: the largest admitted payment, at most the approval
     /// threshold, the budget's per-payment bound, and the limit of every
     /// unlisted allowance counter the class pays through, which the
-    /// approved maximum omits on a network that escalates. `0` when the
+    /// approved maximum omits when the budget escalates. `0` when the
     /// tool pays no recipient of the class with `allow`.
     fn unattended_largest(&self, class: Class) -> Option<i128> {
         if !self.pays_unattended(class) {
@@ -2759,6 +2763,7 @@ fn tool_view(
     asset: &str,
     passphrase: &str,
     named: &[String],
+    protected: bool,
 ) -> Option<ToolView> {
     let same = |c: &InlineTable| {
         c.get("asset")
@@ -2945,7 +2950,7 @@ fn tool_view(
         caps,
         unmodeled,
         budget,
-        budget_escalates: Caip2::from_passphrase(passphrase).is_some_and(Caip2::is_mainnet),
+        budget_escalates: protected,
         blocked,
         unlisted: treatment(None),
         recipients: named
@@ -3134,6 +3139,9 @@ pub fn total_bounds(body: &DocumentMut, network_passphrase: &str) -> Option<Vec<
 
 /// Summarizes the spending bounds of a policy body.
 ///
+/// Uses chain-default protections: mainnet is protected and testnet is standard.
+/// Callers with a profile use [`summarize_for_profile`] for its effective requirements.
+///
 /// Reads only `body`. For each tool the first matching rule counts, as in
 /// the engine, and a `deny` rule contributes nothing. Every statement holds
 /// for the evaluation: each tool's limits, recipient treatments, and floor
@@ -3166,6 +3174,39 @@ pub fn summarize(
     network_passphrase: &str,
     authority: AuthorityStatus,
 ) -> SpendingSummary {
+    summarize_with_protection(
+        body,
+        network_passphrase,
+        authority,
+        Caip2::from_passphrase(network_passphrase).is_some_and(Caip2::is_mainnet),
+    )
+}
+
+/// Summarizes policy bounds using the profile's actual network and effective protections.
+///
+/// Protected profiles require approval beyond an unlisted budget. This describes
+/// policy requirements; runtime admission still determines which operations can run.
+/// Other fields follow [`summarize`], including network-specific x402 availability.
+#[must_use]
+pub fn summarize_for_profile(
+    body: &DocumentMut,
+    profile: &crate::profile::schema::Profile,
+    authority: AuthorityStatus,
+) -> SpendingSummary {
+    summarize_with_protection(
+        body,
+        &profile.network_passphrase,
+        authority,
+        profile.protection_requirements().is_protected(),
+    )
+}
+
+fn summarize_with_protection(
+    body: &DocumentMut,
+    network_passphrase: &str,
+    authority: AuthorityStatus,
+    protected: bool,
+) -> SpendingSummary {
     let network = Caip2::from_passphrase(network_passphrase);
     let chain = network.map_or("", Caip2::caip2_str);
     let mainnet_chain = network.is_some_and(Caip2::is_mainnet);
@@ -3189,7 +3230,9 @@ pub fn summarize(
     for asset in named_assets(&payment_rules, network_passphrase) {
         let views: Vec<ToolView> = payment
             .iter()
-            .filter_map(|(tool, rule)| tool_view(tool, rule, &asset, network_passphrase, &named))
+            .filter_map(|(tool, rule)| {
+                tool_view(tool, rule, &asset, network_passphrase, &named, protected)
+            })
             .collect();
         // Every window any counter of a tool keeps, shortest first.
         let mut windows: Vec<(u64, &'static str)> = Vec::new();
@@ -3479,7 +3522,7 @@ pub fn summarize(
         "Caps use rolling windows: 1d covers the last 86,400 seconds and 1w the last 604,800 seconds."
             .to_owned(),
         "Rate limits count every tool in one shared bucket per window.".to_owned(),
-        if mainnet_chain {
+        if protected {
             "A payment beyond an exhausted cap or total budget is denied; one beyond the \
              unlisted budget needs a per-payment approval."
         } else {
@@ -3539,6 +3582,7 @@ pub fn summarize(
             body,
             network_passphrase,
             authority,
+            protected,
         ),
         balance_floor_xlm: Agreed::of(
             payment
@@ -6034,6 +6078,76 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn contract_fee_summary_protected_requires_cap() {
+        use crate::profile::ProtectionSetting;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let body = DocumentMut::new();
+        let testnet =
+            crate::profile::schema::Profile::builder_testnet_named("fee", "s", "a", "n", "b")
+                .protections(ProtectionSetting::MainnetEquivalent)
+                .build();
+        let mainnet = crate::profile::schema::Profile::builder_mainnet(
+            "https://rpc.example",
+            "s",
+            "a",
+            "n",
+            "b",
+        )
+        .build();
+        for profile in [testnet, mainnet] {
+            for authority in [AuthorityStatus::Draft, AuthorityStatus::Verified] {
+                assert_eq!(
+                    summarize_for_profile(&body, &profile, authority).contract_transfer_fee_cap,
+                    ContractTransferFeeReport {
+                        configured_stroops: None,
+                        effective_stroops: None,
+                        status: ContractTransferFeeCapStatus::Required,
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn contract_fee_summary_standard_testnet_default() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile =
+            crate::profile::schema::Profile::builder_testnet_named("fee", "s", "a", "n", "b")
+                .build();
+        assert_eq!(
+            summarize_for_profile(&DocumentMut::new(), &profile, AuthorityStatus::Draft)
+                .contract_transfer_fee_cap,
+            ContractTransferFeeReport {
+                configured_stroops: None,
+                effective_stroops: Some(1_000_000),
+                status: ContractTransferFeeCapStatus::TestnetDefault,
+            }
+        );
+    }
+
+    #[test]
+    fn contract_fee_report_non_testnet_requires_cap() {
+        assert_eq!(
+            contract_transfer_fee_report(
+                &DocumentMut::new(),
+                "unknown network",
+                AuthorityStatus::Draft,
+                false
+            ),
+            ContractTransferFeeReport {
+                configured_stroops: None,
+                effective_stroops: None,
+                status: ContractTransferFeeCapStatus::Required,
+            }
+        );
+    }
+
+    #[test]
     fn summary_fee_is_max_per_classic_operation() {
         let body = policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", false, true));
         let planned = summary_of(&body);
@@ -6096,7 +6210,7 @@ mod tests {
     }
 
     /// A mainnet evaluation escalates a payment beyond the unlisted budget,
-    /// and every other network denies it.
+    /// and the compatibility summary uses standard testnet's denial.
     #[test]
     fn summary_states_exhaustion_by_network() {
         let body = policy_body(PROFILE, Caip2::Mainnet, &derived("api-week", true, true));
@@ -6157,6 +6271,245 @@ mod tests {
                 .iter()
                 .any(|n| n.as_str().unwrap().contains("unlisted budget is denied"))
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_summary_matches_unlisted_decisions() {
+        use crate::profile::protections::ProtectionSetting;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for net in [Net::Testnet, Net::Mainnet] {
+            for setting in [
+                None,
+                Some(ProtectionSetting::Standard),
+                Some(ProtectionSetting::MainnetEquivalent),
+            ] {
+                let mut profile = net.profile();
+                profile.protections = setting;
+                let protected =
+                    net == Net::Mainnet || setting == Some(ProtectionSetting::MainnetEquivalent);
+                for preset in ["api-week", "api-day"] {
+                    let mut native_input = xlm_input(preset, "100", "1");
+                    native_input.unlisted_budget = true;
+                    for (native, spending) in [
+                        (false, derived(preset, true, true)),
+                        (true, derive(&native_input).unwrap()),
+                    ] {
+                        let body = doc(&net.body(&policy_body(PROFILE, Caip2::Mainnet, &spending)));
+                        for authority in [
+                            AuthorityStatus::Draft,
+                            AuthorityStatus::Verified,
+                            AuthorityStatus::RequiresSignature,
+                        ] {
+                            let summary = summarize_for_profile(&body, &profile, authority);
+                            assert!(
+                                !summary.limits.is_empty(),
+                                "actual-chain rules must contribute limits"
+                            );
+                            let compatible = summarize(&body, net.passphrase(), authority);
+                            let engine = verified_engine_on(&body.to_string(), net);
+                            let cap = parse_amount(
+                                tool_limits(&summary, "stellar_pay")
+                                    .unlisted_per_tx_cap
+                                    .as_deref()
+                                    .unwrap(),
+                            )
+                            .unwrap();
+                            let observed =
+                                ObservedAccount::new(Balance(10_000_000_000), 1, T0, T0 - 5_000);
+                            let floor = FloorInput {
+                                observed: &observed,
+                                effective_reservations_stroops: 0,
+                            };
+                            let assets = if native {
+                                [
+                                    "native".to_owned(),
+                                    CanonicalAsset::Native
+                                        .sac_contract_id(net.passphrase())
+                                        .unwrap(),
+                                ]
+                            } else {
+                                [format!("USDC:{ISSUER}"), usdc_sac(net)]
+                            };
+                            for asset in assets {
+                                for amount in [cap, cap + 1] {
+                                    let mut args = pay_args(&account(9), amount);
+                                    args["asset"] = serde_json::Value::String(asset.clone());
+                                    let decision = engine
+                                        .evaluate(
+                                            &tool_on("stellar_pay", net),
+                                            &args,
+                                            &profile,
+                                            Some(&floor),
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            T0,
+                                        )
+                                        .unwrap();
+                                    assert_eq!(
+                                        label(&decision),
+                                        if amount == cap {
+                                            "allow"
+                                        } else if protected {
+                                            "approval"
+                                        } else {
+                                            "deny"
+                                        }
+                                    );
+                                }
+                            }
+                            let limits = tool_limits(&summary, CREATE_TOOL);
+                            assert_eq!(
+                                limits.unlisted_exhaustion,
+                                if protected { "approval" } else { "deny" }
+                            );
+                            assert_eq!(
+                                summary.unlisted_exhaustion,
+                                Agreed::Uniform(Some(if protected { "approval" } else { "deny" }))
+                            );
+                            let default_limits = tool_limits(&compatible, CREATE_TOOL);
+                            assert_eq!(limits.unlisted_bounds, default_limits.unlisted_bounds);
+                            assert_eq!(
+                                limits.unlisted_per_tx_cap,
+                                default_limits.unlisted_per_tx_cap
+                            );
+                            assert_eq!(
+                                limits.unlisted_period_cap,
+                                default_limits.unlisted_period_cap
+                            );
+                            assert_eq!(
+                                limits.unlisted_largest_payment,
+                                if protected {
+                                    tool_limits(
+                                        &summarize(
+                                            &doc(&policy_body(PROFILE, Caip2::Mainnet, &spending)),
+                                            MAINNET_PASSPHRASE,
+                                            authority,
+                                        ),
+                                        CREATE_TOOL,
+                                    )
+                                    .unlisted_largest_payment
+                                    .clone()
+                                } else {
+                                    default_limits.unlisted_largest_payment.clone()
+                                }
+                            );
+                            assert_eq!(summary.authority_status, authority);
+                            assert_eq!(
+                                summary.notes.iter().any(|note| note
+                                    .contains("unlisted budget needs a per-payment approval")),
+                                protected
+                            );
+                            for tool in X402_TOOLS {
+                                assert_eq!(
+                                    tool_limits(&summary, tool).denies_every_call,
+                                    tool_limits(&compatible, tool).denies_every_call
+                                );
+                            }
+                            let x402_notes = |summary: &SpendingSummary| {
+                                summary
+                                    .notes
+                                    .iter()
+                                    .filter(|note| note.contains("x402"))
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            };
+                            assert_eq!(x402_notes(&summary), x402_notes(&compatible));
+                            if protected == (net == Net::Mainnet) {
+                                assert_eq!(summary, compatible);
+                            }
+                        }
+                    }
+                }
+                // These clauses describe actual x402 runtime wiring, including
+                // on protected Testnet, independently of budget escalation.
+                for clause in ["balance_floor", "approval_above", "require_approval"] {
+                    let base = listed_body(&derived("shop-week", false, true), &account(7));
+                    let mut body = doc(&net.body(&edit_rules(&base, &X402_TOOLS, |criteria| {
+                        criteria.retain(|c| {
+                            clause == "approval_above"
+                                || c.as_inline_table().unwrap()["kind"].as_str()
+                                    != Some("approval_above")
+                        });
+                        if clause == "balance_floor" {
+                            criteria.push(criterion(
+                                "{ kind = \"balance_floor\", min_stroops = \"100000000\" }",
+                            ));
+                        }
+                    })));
+                    if clause == "require_approval" {
+                        for rule in body["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+                            if X402_TOOLS.contains(&rule["match"]["tool"].as_str().unwrap()) {
+                                rule["decision"] = toml_edit::value("require_approval");
+                            }
+                        }
+                    }
+                    let summary = summarize_for_profile(&body, &profile, AuthorityStatus::Draft);
+                    for tool in X402_TOOLS {
+                        assert_eq!(
+                            tool_limits(&summary, tool).denies_every_call,
+                            clause == "balance_floor" && net == Net::Testnet,
+                            "{net:?} {setting:?} {clause} {tool}"
+                        );
+                    }
+                    if clause == "balance_floor" {
+                        for tool in X402_TOOLS {
+                            let expected = if net == Net::Mainnet {
+                                format!(
+                                    "{tool} pays only while the payer's native balance, less retained native reservations and the payment's native debit, stays at or above its balance floor. Below it a call refuses account.floor_refused, and without the window's native coverage marker account.unread."
+                                )
+                            } else {
+                                format!(
+                                    "{tool} denies every call: its rule carries a balance floor, and x402 tools evaluate without an account view off mainnet."
+                                )
+                            };
+                            assert!(summary.notes.contains(&expected), "{summary:?}");
+                        }
+                    } else {
+                        let runtime = match (net, crate::build_info::MAINNET_WRITE, clause) {
+                            (Net::Mainnet, false, _) => {
+                                "this build has no mainnet writes and refuses every mainnet payment"
+                            }
+                            (Net::Mainnet, true, "approval_above") => {
+                                "without an approval proof, a call above it returns a pending approval"
+                            }
+                            (Net::Mainnet, true, _) => {
+                                "without an approval proof, a call returns a pending approval"
+                            }
+                            (Net::Testnet, _, "approval_above") => {
+                                "on this network a call above it is refused"
+                            }
+                            (Net::Testnet, _, _) => "on this network such a call is refused",
+                        };
+                        let requirement = if clause == "approval_above" {
+                            "approval above 70 USDC"
+                        } else {
+                            "approval for every payment of USDC"
+                        };
+                        assert!(
+                            summary.notes.contains(&format!(
+                                "{} require {requirement}: {runtime}.",
+                                X402_TOOLS.join(" and ")
+                            )),
+                            "{summary:?}"
+                        );
+                    }
+                }
+                let no_budget = doc(&net.body(&policy_body(
+                    PROFILE,
+                    Caip2::Mainnet,
+                    &derived("api-week", false, true),
+                )));
+                assert_eq!(
+                    summarize_for_profile(&no_budget, &profile, AuthorityStatus::Draft)
+                        .unlisted_exhaustion,
+                    Agreed::Uniform(None)
+                );
+            }
+        }
     }
 
     /// An unrestricted pay rule beside budgeted rules: the unlisted caps and
@@ -6739,7 +7092,7 @@ mod tests {
     /// api-day with its unlisted budget: payments to an address in no list
     /// fit the budget's counter, at most 0.1 each and 0.5 per day without
     /// approval. Beyond the budget a mainnet payment needs approval up to the
-    /// 0.2 per-payment cap, and every other network denies it. With no
+    /// 0.2 per-payment cap, and standard testnet denies it. With no
     /// listed recipient the listed class pays 0; with one, 0.2 and 2.
     #[test]
     #[serial_test::serial]
@@ -7134,7 +7487,7 @@ mod tests {
             let summary = net.summary(&body);
             let pay = tool_limits(&summary, "stellar_pay");
             // Beyond the budget a mainnet payment needs approval up to the
-            // per-payment cap of 1; every other network denies it.
+            // per-payment cap of 1; the compatibility summary denies on testnet.
             let (largest, beyond) = match net {
                 Net::Mainnet => ("1", "approval"),
                 Net::Testnet => ("0.5", "deny"),

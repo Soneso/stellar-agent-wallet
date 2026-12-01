@@ -111,6 +111,7 @@ fn report(body: &str, args: &PolicyCheckArgs, profile: &Profile) -> i32 {
                         &doc,
                         &profile.network_passphrase,
                         AuthorityStatus::Draft,
+                        profile.protection_requirements().is_protected(),
                     )
                 });
             render_json(&Envelope::ok(
@@ -195,6 +196,32 @@ pub(crate) mod tests {
             .unwrap()
             .remove("approval_credentials");
         doc.to_string()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn contract_fee_policy_check_protected_testnet_requires_cap() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile = Profile::builder_testnet_named("fee-test", "s", "a", "n", "b")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .build();
+        take_rendered_for_test();
+        assert_eq!(
+            report(
+                "version = 2\nscope = \"profile:fee-test\"\nsequence = 1\n",
+                &PolicyCheckArgs {
+                    profile: "fee-test".into(),
+                    origin: false
+                },
+                &profile,
+            ),
+            0
+        );
+        assert_eq!(
+            take_rendered_for_test()[0]["data"]["contract_transfer_fee_cap"],
+            serde_json::json!({"configured_stroops": null, "effective_stroops": null, "status": "required"})
+        );
     }
 
     #[test]

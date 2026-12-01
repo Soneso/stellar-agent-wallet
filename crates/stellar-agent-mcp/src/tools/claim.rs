@@ -1495,4 +1495,110 @@ mod tests {
         absent.approval_attestation = None;
         assert!(format!("{absent:?}").contains("approval_attestation: None"));
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "test fixtures and assertions"
+    )]
+    async fn classic_floor_refusals_preserve_effect_boundary() {
+        use crate::tools::common::tests::classic_floor_fixture::{
+            FloorCase, McpFloorFixture, extract_prepared,
+        };
+        use stellar_xdr::{
+            AccountId, Asset, ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt,
+            ClaimableBalanceId, Claimant, ClaimantV0, Hash, LedgerEntryData, LedgerKey,
+            LedgerKeyClaimableBalance, Limits, PublicKey, Uint256, WriteXdr as _,
+        };
+
+        let seed = [0x63; 32];
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+        let source_pk = stellar_strkey::ed25519::PublicKey::from_string(&source)
+            .unwrap()
+            .0;
+        let balance_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([0xcd; 32]));
+        let cb_key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
+            balance_id: balance_id.clone(),
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let cb_entry = LedgerEntryData::ClaimableBalance(ClaimableBalanceEntry {
+            balance_id,
+            claimants: vec![Claimant::ClaimantTypeV0(ClaimantV0 {
+                destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(source_pk))),
+                predicate: ClaimPredicate::Unconditional,
+            })]
+            .try_into()
+            .unwrap(),
+            asset: Asset::Native,
+            amount: 100_000_000,
+            ext: ClaimableBalanceEntryExt::V0,
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let balance_id_hex72 = format!("00000000{}", "cd".repeat(32));
+
+        for case in FloorCase::ALL {
+            // Prepare (`stellar_claim`) floor refusal
+            let f = McpFloorFixture::new(
+                format!("mcp-floor-claim-prepare-{}", case.label()),
+                seed,
+                &[],
+                vec![(cb_key.clone(), cb_entry.clone())],
+            )
+            .await;
+            f.arm_refusal(case);
+            let before = f.snapshot().await;
+            let prepare_args: StellarClaimArgs = serde_json::from_value(json!({
+                "chain_id": "stellar:testnet",
+                "balance_id": balance_id_hex72,
+                "source_account": f.source,
+            }))
+            .unwrap();
+            let result = f.server.call_stellar_claim(prepare_args).await.unwrap();
+            f.assert_zero_effects(&before).await;
+            let (code, _, text) = crate::tools::common::assert_business_envelope(&result);
+            assert_eq!(code, case.expected_code(), "prepare {case:?}: {text}");
+
+            // Commit (`stellar_claim_commit`) floor refusal
+            let f = McpFloorFixture::new(
+                format!("mcp-floor-claim-commit-{}", case.label()),
+                seed,
+                &[],
+                vec![(cb_key.clone(), cb_entry.clone())],
+            )
+            .await;
+            let prepare_args: StellarClaimArgs = serde_json::from_value(json!({
+                "chain_id": "stellar:testnet",
+                "balance_id": balance_id_hex72,
+                "source_account": f.source,
+            }))
+            .unwrap();
+            let prepared =
+                extract_prepared(&f.server.call_stellar_claim(prepare_args).await.unwrap());
+            f.arm_refusal(case);
+            let before = f.snapshot().await;
+            let commit_args: StellarClaimCommitArgs = serde_json::from_value(json!({
+                "chain_id": "stellar:testnet",
+                "balance_id": balance_id_hex72,
+                "source_account": f.source,
+                "nonce": prepared.nonce,
+                "expires_at_unix_ms": prepared.expires_at_unix_ms,
+                "envelope_xdr": prepared.envelope_xdr,
+            }))
+            .unwrap();
+            let result = f
+                .server
+                .call_stellar_claim_commit(commit_args)
+                .await
+                .unwrap();
+            f.assert_zero_effects(&before).await;
+            let (code, _, text) = crate::tools::common::assert_business_envelope(&result);
+            assert_eq!(code, case.expected_code(), "commit {case:?}: {text}");
+        }
+    }
 }
