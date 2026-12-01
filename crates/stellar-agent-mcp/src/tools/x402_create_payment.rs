@@ -3056,6 +3056,7 @@ pub(super) mod approval_tests {
     }
 
     #[test]
+    #[serial_test::serial(keyring)]
     #[ignore = "child helper requires an isolated approval fixture"]
     fn x402_spend_child() {
         let server = child_server().expect("child fixture");
@@ -3066,6 +3067,7 @@ pub(super) mod approval_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[ignore = "child helper requires an isolated approval fixture"]
     async fn x402_crash_child() {
         let server = child_server().expect("child fixture");
@@ -3283,6 +3285,7 @@ pub(super) mod approval_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     #[ignore = "child helper requires an isolated approval fixture"]
     async fn x402_private_directory_child() {
@@ -4853,7 +4856,7 @@ mod tests {
     /// pending approval.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(keyring)]
+    #[serial_test::serial(keyring, mainnet_clock)]
     #[serial_test::serial]
     async fn x402_preparation_reserve_and_floor_matrix() {
         use crate::tools::common::tests::mainnet::{
@@ -4916,7 +4919,7 @@ mod tests {
     /// records the native debit.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(keyring)]
+    #[serial_test::serial(keyring, mainnet_clock)]
     #[serial_test::serial]
     async fn x402_native_sac_floor_and_allow_rows() {
         use crate::tools::common::tests::mainnet::{
@@ -5100,7 +5103,7 @@ mod tests {
     }
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(keyring)]
+    #[serial_test::serial(keyring, mainnet_clock)]
     #[serial_test::serial]
     async fn mainnet_x402_gate_refuses_changed_intents_and_authenticated_subjects() {
         use crate::tools::common::{

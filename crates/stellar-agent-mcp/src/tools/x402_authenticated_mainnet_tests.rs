@@ -1338,7 +1338,7 @@ async fn call_one_reads_the_payer_under_a_minimum_reserve_rule() {
 /// `account.floor_refused` and consumes nothing: the approval stays, and no
 /// message or payment is minted or signed.
 #[tokio::test]
-#[serial_test::serial(keyring)]
+#[serial_test::serial(keyring, mainnet_clock)]
 #[serial_test::serial]
 async fn authenticated_floor_reads_the_payer_at_both_calls() {
     const BALANCE: i64 = 100_000_000_000;

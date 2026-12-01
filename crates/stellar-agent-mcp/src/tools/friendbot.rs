@@ -260,6 +260,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn stellar_friendbot_forwards_arguments_and_renders_success_envelope() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
@@ -324,6 +325,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn stellar_friendbot_reports_an_account_created_by_an_earlier_attempt() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
@@ -380,6 +382,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn stellar_friendbot_refuses_loopback_url_before_funding_operation() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
