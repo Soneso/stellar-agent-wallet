@@ -255,7 +255,7 @@ See "Unresolved submissions" below.
 The four classic MCP commits obtain a witness after their policy and fee checks
 and before the audit pre-flight, nonce consumption, and signer load.
 Results include `cross_check`; the pending row carries a passed witness.
-Trustline and claim commits are unvalued. Testnet without an oracle reports
+Trustline and claim commits are unvalued. Standard testnet without an oracle reports
 `skipped`; a configured but unavailable oracle refuses `network.witness_unavailable`.
 Disagreements refuse `simulation.divergence`. Credential failures keep
 `network.rpc_credential_refused` or the keyring code of the oracle credential
@@ -270,7 +270,7 @@ comparison supplies an oracle witness.
 
 | Status | Reason | Meaning |
 | --- | --- | --- |
-| `skipped` | `oracle_not_configured` | A required comparison can be skipped on testnet when no oracle is configured. No oracle comparison takes place. No oracle witness is supplied. |
+| `skipped` | `oracle_not_configured` | A required comparison can be skipped on standard testnet when no oracle is configured. No oracle comparison takes place. No oracle witness is supplied. |
 | `not_required` | `below_threshold` | The amount is below its effective threshold and no memo observation or unvalued operation independently requires a comparison. No oracle witness is supplied; amount thresholds do not override memo or unvalued requirements. |
 
 `stellar_trustline_commit` reads the issuer again and verifies the stored
@@ -466,8 +466,10 @@ In builds without `mainnet-write`, the four classic preparations refuse a mainne
 profile at entry with `network.mainnet_write_forbidden`, before any endpoint request.
 On testnet and in builds with `mainnet-write`, they probe endpoint identity before
 action reads. Commits probe after admission and before consuming the envelope
-nonce. Both use the smaller
-signed/profile fee cap, or the one available cap. A higher profile value warns.
+nonce. On protected profiles, commits require a signed classic fee cap even when
+the profile sets one, using the smaller value when both exist. Unsigned
+preparation checks the stored cap when no signed policy is loaded, and standard
+profiles keep stored-only or absent fallback. A higher profile value warns.
 The enabled-policy minimum requires the signed field. The resolver independently
 evaluates effective fees and thresholds for the bound action.
 See [fee precedence](profiles-and-keys.md#thresholds-and-fees).
@@ -665,14 +667,15 @@ Example simulate then commit:
 ```
 
 The classic prepare tools check the per-operation fee against the effective
-signed/profile `classic_max_fee_per_op_stroops`. They use the smaller value,
-or the one available value. The commit tools `stellar_pay_commit`,
+signed/profile `classic_max_fee_per_op_stroops`. Unsigned preparation checks
+the stored cap when no signed policy is loaded. The commit tools `stellar_pay_commit`,
 `stellar_create_account_commit`, `stellar_trustline_commit`, and
-`stellar_claim_commit` check the fee of the presented envelope the same way,
-before anything is signed or sent. A mainnet commit of a stored intent checks
+`stellar_claim_commit` check the fee of the presented envelope before anything
+is signed or sent; on protected profiles they require a signed cap even when the
+profile sets one. A mainnet commit of a stored intent checks
 the fee of the envelope its preparation returned. A fee above the cap returns
 `fees.percentile_exceeds_cap`, and the message names the fee's source. On
-mainnet a missing effective cap returns `validation.mainnet_fee_cap_required`. `stellar_pay_commit` also
+protected profiles, a missing required cap returns `validation.mainnet_fee_cap_required`. `stellar_pay_commit` also
 witnesses the source trustline of an issued send asset, and refuses a failed
 destination read with that read's own code.
 
@@ -1035,8 +1038,10 @@ pool deposits, sponsorship, wallet clawbacks and contract calls the wallet
 cannot value need `allow_opaque_signing = true` on the tool's own rule. Account
 merges and signer or threshold changes always refuse with
 `policy.deny.unsizable_value_effect`. A wallet-paid fee passes the classic
-per-operation cap. A resource transaction's full fee must not exceed the signed
-contract transfer fee cap, or 1,000,000 stroops without one. A larger fee
+per-operation cap, and protected profiles require a signed cap even for wide fees.
+A resource transaction's full fee passes the contract transfer fee cap: standard
+testnet defaults to 1,000,000 stroops without a signed cap, and protected profiles
+refuse with `validation.contract_transfer_fee_cap_required`. A larger fee
 refuses with `validation.contract_transfer_fee_exceeded`. The usage is charged before the signer loads and stays
 charged through a signer, signing or send failure; each sign-only call charges
 again.

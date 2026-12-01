@@ -318,8 +318,9 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   with `--no-default-features` omit it. These builds admit configured mainnet writes in
   full mode. Staged modes refuse with `network.mainnet_write_forbidden`.
   Endpoint identity and signature-network checks apply before sending. This
-  release supports protocols 29 and 30. Outside them, testnet and other networks
-  log a warning; mainnet refuses with `network.unsupported_protocol_version`.
+  release supports protocols 29 and 30. Protected profile probes refuse other
+  versions with `network.unsupported_protocol_version`. Standard testnet and
+  matching custom-passphrase probes log a warning instead.
   See [Submit-layer network binding](index.md#submit-layer-network-binding).
 - Submission record: Before the transaction is sent, the command records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. A submission that ends without a confirmed outcome exits 1 with `submission.tx_timeout` and keeps that record: the confirmation deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. The transaction may still apply, and the message says to settle it by its transaction hash and not to resubmit. Resolve it with `stellar-agent tx status <HASH>`, never by rebuilding and re-sending: a second submission for the same source account and sequence is refused with `submission.tx_already_submitted` while the first stands, and so is a resend of the same signed bytes that the spending window already holds. `error.details` carries the full transaction hash and the envelope hash the operator verbs take. See [`stellar-agent tx`](#stellar-agent-tx).
 - Fee cap: After the policy gate, every stage checks the per-operation fee
@@ -328,8 +329,8 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   auto[:pNN]`, explicit with `--fee <STROOPS>`, otherwise the command's default
   of 100. `--sign-only` and `--submit-only` check the fee of the envelope they
   decoded. A fee above the cap exits 1 with `fees.percentile_exceeds_cap`, and
-  the message names the fee's source and the remedy. A mainnet profile without
-  the cap refuses with `validation.mainnet_fee_cap_required`. An envelope the
+  the message names the fee's source and the remedy. A protected profile without
+  the required cap refuses with `validation.mainnet_fee_cap_required`. An envelope the
   decoder cannot classify is not checked.
 - Cross-check witness: The full pipeline, `--sign-only`, and `--submit-only`
   obtain a cross-check witness after the fee check and before the audit
@@ -341,7 +342,7 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   disagreement exits 1 with `simulation.divergence`, or `network.rpc_divergence`
   for the SEP-29 flag. An oracle that cannot be built, identified, or read
   refuses with `network.witness_unavailable`. A credential refusal keeps
-  `network.rpc_credential_refused`. On testnet without an oracle the
+  `network.rpc_credential_refused`. On standard testnet without an oracle the
   stage continues and reports the skip. The staged stages witness the entries
   they re-read for the decoded envelope; a muxed source or destination is
   witnessed on its G account. `--build-only` obtains no witness.
@@ -470,7 +471,7 @@ included: the balance was already claimed, or the id is wrong.
   It checks the selected fee in full mode and `--build-only`.
   It checks the decoded envelope fee in `--sign-only` and `--submit-only`.
   A fee above the cap exits 1 with `fees.percentile_exceeds_cap`.
-  A mainnet action without an effective cap refuses with
+  A protected action without the required cap refuses with
   `validation.mainnet_fee_cap_required`.
 - Cross-check witness: The full pipeline, `--sign-only`, and
   `--submit-only` obtain a cross-check witness after the fee check and before

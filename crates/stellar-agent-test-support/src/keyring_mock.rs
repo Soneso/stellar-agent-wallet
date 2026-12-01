@@ -142,6 +142,63 @@ impl Drop for DefaultStoreGuard {
     }
 }
 
+/// Counts construction of one entry while preserving the installed store.
+/// Install after fixture writes and retain the guard across the operation.
+///
+/// # Panics
+///
+/// Panics if the fixture has not installed a store.
+#[allow(
+    clippy::expect_used,
+    reason = "a missing fixture store fails the calling test"
+)]
+pub fn count_entry_constructions(
+    service: &str,
+    account: &str,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+) -> DefaultStoreGuard {
+    DefaultStoreGuard::install(Arc::new(ConstructionStore {
+        inner: keyring_core::get_default_store().expect("fixture store installed"),
+        service: service.to_owned(),
+        account: account.to_owned(),
+        count,
+    }))
+}
+
+#[derive(Debug)]
+struct ConstructionStore {
+    inner: Arc<keyring_core::CredentialStore>,
+    service: String,
+    account: String,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl keyring_core::api::CredentialStoreApi for ConstructionStore {
+    fn vendor(&self) -> String {
+        self.inner.vendor()
+    }
+
+    fn id(&self) -> String {
+        self.inner.id()
+    }
+
+    fn build(
+        &self,
+        service: &str,
+        user: &str,
+        modifiers: Option<&std::collections::HashMap<&str, &str>>,
+    ) -> keyring_core::Result<keyring_core::Entry> {
+        if service == self.service && user == self.account {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inner.build(service, user, modifiers)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 /// A callback the hooked mock store runs before a secret read at one keyring
 /// coordinate.
 ///

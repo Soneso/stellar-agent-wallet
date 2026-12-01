@@ -1,11 +1,12 @@
 //! What an RPC endpoint reports about itself, and the protocol rule the wallet
 //! applies to that report.
 //!
-//! [`StellarRpcClient::endpoint_identity`](crate::StellarRpcClient::endpoint_identity)
-//! asks the endpoint `getNetwork` and returns an [`EndpointIdentity`] only
-//! after the network checks and [`check_protocol_version`] pass. No other code
-//! builds one. Holding a value then means those checks passed against the
-//! endpoint it names, through the client whose identity it carries.
+//! Client probes ask the endpoint `getNetwork` and return an [`EndpointIdentity`]
+//! after shared passphrase and protocol validation. The requirements-aware
+//! [`StellarRpcClient::probe_endpoint`](crate::StellarRpcClient::probe_endpoint)
+//! enforces the supported range on protected testnet and mainnet.
+//! The legacy passphrase probe warns outside the range on matching non-mainnet networks.
+//! Holding a value means its probe's checks passed through the client it names.
 
 use std::ops::RangeInclusive;
 
@@ -17,7 +18,7 @@ use stellar_agent_core::profile::caip2::Caip2;
 /// A release adds a version to this range only after its testnet acceptance
 /// tests ran against that version. [`check_protocol_version`] refuses a
 /// mainnet endpoint outside the range and logs a warning for any other
-/// network.
+/// network. Profile-aware probes enforce the range on protected testnet too.
 pub const SUPPORTED_PROTOCOL_VERSIONS: RangeInclusive<u32> = 29..=30;
 
 /// The first protocol version that admits CAP-84 muxed contract addresses.
@@ -367,6 +368,9 @@ impl std::fmt::Debug for MainnetOracle<'_> {
 /// passphrase names no known chain, passes with one warning that carries the
 /// version and the range. Testnet upgrades ahead of mainnet, and a test
 /// network stays usable through that window.
+/// This chain-only compatibility entry cannot infer profile protection.
+/// [`StellarRpcClient::probe_endpoint`](crate::StellarRpcClient::probe_endpoint)
+/// enforces the same range on protected testnet.
 ///
 /// # Errors
 ///
@@ -385,12 +389,21 @@ impl std::fmt::Debug for MainnetOracle<'_> {
 /// assert!(check_protocol_version(Some(Caip2::Testnet), supported + 1).is_ok());
 /// ```
 pub fn check_protocol_version(chain: Option<Caip2>, version: u32) -> Result<(), NetworkError> {
+    check_protocol_version_for_protection(chain, version, chain.is_some_and(Caip2::is_mainnet))
+}
+
+/// Applies the same protocol verdict to actual-chain evidence and profile protection.
+pub(crate) fn check_protocol_version_for_protection(
+    chain: Option<Caip2>,
+    version: u32,
+    protected: bool,
+) -> Result<(), NetworkError> {
     if SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
         return Ok(());
     }
     let supported_min = *SUPPORTED_PROTOCOL_VERSIONS.start();
     let supported_max = *SUPPORTED_PROTOCOL_VERSIONS.end();
-    if chain.is_some_and(Caip2::is_mainnet) {
+    if protected {
         return Err(NetworkError::UnsupportedProtocolVersion {
             protocol_version: version,
             supported_min,
@@ -403,7 +416,7 @@ pub fn check_protocol_version(chain: Option<Caip2>, version: u32) -> Result<(), 
         supported_max,
         chain = chain.map_or("other", Caip2::caip2_str),
         "the RPC endpoint runs a protocol version outside the supported range; \
-         continuing because the network is not mainnet"
+         continuing because the probe uses standard protections"
     );
     Ok(())
 }
@@ -418,6 +431,30 @@ mod tests {
     )]
 
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn oracle_verify_once_issues_one_identity_request() {
+        use super::MainnetOracle;
+        for status in [200, 500] {
+            let rpc = wiremock::MockServer::start().await;
+            let mock = wiremock::Mock::given(wiremock::matchers::method("POST"));
+            if status == 200 {
+                mock.respond_with(stellar_agent_test_support::EchoIdResponder::new(serde_json::json!({"passphrase":stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,"protocolVersion":30}))).mount(&rpc).await;
+            } else {
+                mock.respond_with(wiremock::ResponseTemplate::new(status))
+                    .mount(&rpc)
+                    .await;
+            }
+            let client = crate::StellarRpcClient::new(&rpc.uri()).unwrap();
+            let result = MainnetOracle::verify_once(
+                &client,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .await;
+            assert_eq!(result.is_ok(), status == 200);
+            assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+        }
+    }
 
     use stellar_agent_test_support::WarningCapture;
 
@@ -506,6 +543,12 @@ mod tests {
         );
         assert_eq!(warning.get("supported_min").map(String::as_str), Some("29"));
         assert_eq!(warning.get("supported_max").map(String::as_str), Some("30"));
+        assert!(
+            warning
+                .get("message")
+                .is_some_and(|message| message.contains("the probe uses standard protections")),
+            "{warning:?}"
+        );
     }
 
     /// A mainnet endpoint at protocol 29 or 30 passes silently.

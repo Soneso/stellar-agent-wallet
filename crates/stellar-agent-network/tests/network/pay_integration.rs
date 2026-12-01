@@ -85,6 +85,11 @@ async fn sac_public_prepare_and_retained_rebuild() {
     let request = SacPaymentBuildRequest {
         intent: &intent,
         context: &context,
+        requirements: stellar_agent_core::profile::ProtectionRequirements::derive(
+            Caip2::Testnet,
+            None,
+        )
+        .unwrap(),
         sequence: 77,
         conditions: Preconditions::None,
         fee_choice: ClassicFeeChoice::Explicit(100),

@@ -404,8 +404,8 @@ commit actions. See `references/toolsets-feature.md`.
     nothing was sent.
   - `network.rpc_credential_refused`: the endpoint answered a
     request with HTTP 401 or 403, or the stored RPC credential is unusable.
-  - `network.unsupported_protocol_version`: a mainnet endpoint reports a version
-    outside the supported range. Authorized mainnet paths enforce this check.
+  - `network.unsupported_protocol_version`: a protected profile probe reports a
+    version outside the supported range on its actual chain.
   - `network.envelope_signed_for_mainnet`: a signature fails under the endpoint
     network but verifies under mainnet.
   - `network.envelope_signature_unverifiable`: a signature does not verify.
@@ -539,7 +539,9 @@ The mainnet authorization resolver maps failed floor readiness or account reads
 to `network.mainnet_authorization_refused`. A prepare refuses an endpoint that is
 not healthy or not current with `network.endpoint_not_ready`, and its result
 names the observed ledger as `operational`. Credential refusals use
-`network.rpc_credential_refused`. Authorized mainnet operations require protocol 29 or 30.
+`network.rpc_credential_refused`. Protected profile probes require protocol 29 or 30.
+Standard testnet and matching custom-passphrase probes warn outside this range.
+Protected-testnet runtime writes remain latched.
 Signatures must verify under the endpoint network. See
 [network-binding codes](references/troubleshooting.md#network-binding-codes-submit-layer).
 A submission timeout requires reconciliation, not a new payment attempt.

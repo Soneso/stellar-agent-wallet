@@ -1020,19 +1020,30 @@ impl WalletServer {
             .checked_sub(resource)
             .ok_or_else(|| invalid_xdr("the resource fee exceeds the transaction fee"))?;
         let per_op = inclusion.div_ceil(u64::from(fee.operation_count));
-        match u32::try_from(per_op) {
-            Ok(per_op) => self
-                .check_write_fee(per_op, FeeSource::Envelope)
-                .map_err(|error| refusal(ledger_err_result(&error)))?,
-            Err(_) => {
-                let profile = self.security_profile();
-                let cap = match self.signed_classic_fee_cap() {
-                    Some(signed) => Some(stellar_agent_network::fees::effective_classic_fee_cap(
-                        profile, signed,
-                    )),
-                    None => profile.classic_max_fee_per_op_stroops,
-                };
-                if let Some(cap) = cap {
+        let cap = stellar_agent_network::fees::select_signed_classic_fee_cap(
+            self.security_profile(),
+            self.signed_classic_fee_cap(),
+        )
+        .map_err(|error| refusal(ledger_err_result(&error)))?;
+        if let Some(cap) = cap
+            && per_op > u64::from(cap)
+        {
+            match u32::try_from(per_op) {
+                Ok(per_op) => {
+                    return Err(refusal(ledger_err_result(
+                        &stellar_agent_core::WalletError::Validation(
+                            stellar_agent_core::error::ValidationError::FeeAboveCap {
+                                per_op: stellar_agent_core::error::DerivedFee::new(
+                                    per_op,
+                                    &FeeSource::Envelope,
+                                ),
+                                cap,
+                                fee_source: FeeSource::Envelope,
+                            },
+                        ),
+                    )));
+                }
+                Err(_) => {
                     return Err(refusal(business_error_result(
                         "fees.percentile_exceeds_cap",
                         format!(
@@ -1045,8 +1056,8 @@ impl WalletServer {
             }
         }
         if fee.resource_fee_stroops.is_some() {
-            let cap = stellar_agent_network::contract_transfer_fee_cap(
-                self.context.chain_id,
+            let cap = stellar_agent_network::contract_transfer_fee_cap_for_requirements(
+                self.security_profile().protection_requirements(),
                 self.verified_policy.as_deref(),
             )
             .and_then(|cap| {

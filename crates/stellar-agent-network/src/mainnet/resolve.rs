@@ -771,7 +771,7 @@ mod enabled {
         asset_id::CanonicalAsset,
         cross_check::{
             CrossCheckRequirement, CrossCheckSkip, CrossCheckValue, ThresholdSet,
-            cross_check_requirement,
+            cross_check_requirement_for_requirements,
         },
         envelope_decode::{MemoKind, decode_authoritative_args, payment_memo_shape},
         error::{FeeSource, NetworkError, WalletError, WitnessUnavailableReason},
@@ -1040,8 +1040,8 @@ mod enabled {
             context.profile(),
             body.cross_check_thresholds.as_ref(),
         );
-        let requirement = cross_check_requirement(
-            context.chain(),
+        let requirement = cross_check_requirement_for_requirements(
+            context.profile().protection_requirements(),
             value,
             &thresholds,
             context.profile().oracle_provider_url.is_some(),
@@ -3727,7 +3727,17 @@ mod tests {
         context: &MainnetWriteContext,
         envelope: &str,
         host: &str,
-    ) -> CrossCheckWitness {
+    ) -> Result<CrossCheckWitness, stellar_agent_core::WalletError> {
+        witness_for_with_primary(f, context, envelope, host, None).await
+    }
+
+    async fn witness_for_with_primary(
+        f: &ResolverFixture,
+        context: &MainnetWriteContext,
+        envelope: &str,
+        host: &str,
+        primary_host: Option<&str>,
+    ) -> Result<CrossCheckWitness, stellar_agent_core::WalletError> {
         use crate::cross_check::{
             AccountObservation, CrossCheckOutcome, DestinationObservation, MemoObservation,
             PayWitnessInputs, obtain_classic_witness_bound,
@@ -3737,6 +3747,21 @@ mod tests {
             cross_check::{CrossCheckValue, ThresholdSet},
         };
         let mut profile = context.profile().clone();
+        let mut network = context.network_context();
+        if let Some(primary_host) = primary_host {
+            let primary_url = format!("https://{primary_host}");
+            profile.rpc_url = primary_url.clone();
+            profile
+                .providers
+                .get_or_insert_with(Default::default)
+                .primary = Some(
+                stellar_agent_core::profile::schema::PrimaryProviderRecord::new(
+                    "primary",
+                    primary_host,
+                ),
+            );
+            network.rpc_url = primary_url;
+        }
         profile.oracle_provider_url = Some(format!("https://{host}").parse().unwrap());
         profile
             .providers
@@ -3744,7 +3769,6 @@ mod tests {
             .oracle = Some(stellar_agent_core::profile::schema::ProviderRecord::new(
             "oracle", host, true,
         ));
-        let network = context.network_context();
         let data = f.source.ledger_entries_result();
         let stellar_xdr::LedgerEntryData::Account(account) =
             stellar_xdr::LedgerEntryData::from_xdr_base64(
@@ -3781,12 +3805,28 @@ mod tests {
             &thresholds,
             "stellar_pay",
         )
-        .await
-        .unwrap();
+        .await?;
         let CrossCheckOutcome::Passed(witness) = outcome else {
             panic!("bound witness required")
         };
-        witness
+        Ok(witness)
+    }
+
+    fn assert_same_host_provider_refusal(error: stellar_agent_core::WalletError) {
+        use stellar_agent_core::{
+            error::{ValidationError, WalletError},
+            profile::schema::ProviderAttestationRejection,
+        };
+        assert_eq!(error.code(), "validation.provider_attestation_invalid");
+        assert!(matches!(
+            error,
+            WalletError::Validation(ValidationError::ProviderAttestationInvalid { name, source })
+                if name == "operator"
+                    && source.field == "oracle_provider_url"
+                    && source.reason == ProviderAttestationRejection::SamePrimaryHost {
+                        record_field: "providers.oracle",
+                    }
+        ));
     }
 
     async fn witness_case(case: &str, expected: Option<P>) {
@@ -3821,6 +3861,7 @@ mod tests {
             "third_host" | "profile_oracle" => "third.example.invalid",
             _ => "oracle.example.invalid",
         };
+        let before = f.wire();
         let witness = witness_for(
             &f,
             &context,
@@ -3832,7 +3873,30 @@ mod tests {
             host,
         )
         .await;
-        let before = f.wire();
+        let witness = if case == "same_host" {
+            assert_same_host_provider_refusal(witness.unwrap_err());
+            assert!(primary.received_requests().await.unwrap().is_empty());
+            assert!(oracle.received_requests().await.unwrap().is_empty());
+            assert_eq!(f.wire(), before);
+            let witness = witness_for_with_primary(
+                &f,
+                &context,
+                &f.envelope,
+                host,
+                Some("other-primary.example.invalid"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(witness.authority(), "https://rpc.example.invalid");
+            assert_eq!(context.authority(), "https://rpc.example.invalid");
+            assert_ne!(
+                f.policy.mainnet().unwrap().oracle_host,
+                "rpc.example.invalid"
+            );
+            witness
+        } else {
+            witness.unwrap()
+        };
         let authority = f.approval_authority(&approval);
         let mut req = request(&f, &context, &client, &authority);
         req.witness = Some(&witness);
@@ -3924,7 +3988,9 @@ mod tests {
         ]);
         let client = context.primary_client().unwrap();
         assert_eq!(client.url(), "https://rpc.example.invalid");
-        let witness = witness_for(&f, &context, &f.envelope, "oracle.example.invalid").await;
+        let witness = witness_for(&f, &context, &f.envelope, "oracle.example.invalid")
+            .await
+            .unwrap();
         assert_eq!(witness.authority(), "https://oracle.example.invalid");
         let approval = f.approval(&f.envelope, f.now, 600_000);
         let authority = f.approval_authority(&approval);
@@ -5020,7 +5086,9 @@ mod tests {
         let f = large_payment_fixture(true);
         let server = f.server().await;
         let context = f.context_with_routes(&[("oracle.example.invalid", &server.uri())]);
-        let witness = witness_for(&f, &context, &f.envelope, "oracle.example.invalid").await;
+        let witness = witness_for(&f, &context, &f.envelope, "oracle.example.invalid")
+            .await
+            .unwrap();
         assert!(witness.subject().is_some());
         assert_eq!(witness.authority(), "https://oracle.example.invalid");
     }
@@ -5818,25 +5886,74 @@ mod tests {
             &profile,
             f.policy.mainnet().unwrap().cross_check_thresholds.as_ref(),
         );
+        let asset = CanonicalAsset::contract(&token).unwrap();
+        let bound = BoundSorobanInputs {
+            inputs: &inputs,
+            expected_root: &approved,
+            payer: f.source.source(),
+        };
+        let before = f.wire();
         let witness = obtain_soroban_witness_bound(
             &profile,
             &context.network_context(),
             CrossCheckValue::Amount {
-                asset: &CanonicalAsset::contract(&token).unwrap(),
+                asset: &asset,
                 base_units: 10,
             },
             &thresholds,
-            &BoundSorobanInputs {
-                inputs: &inputs,
-                expected_root: &approved,
-                payer: f.source.source(),
-            },
+            &bound,
             "stellar_x402_create_payment",
         )
-        .await
-        .unwrap();
-        let CrossCheckOutcome::Passed(witness) = witness else {
-            panic!("bound witness required")
+        .await;
+        let witness = if case == "same_host" {
+            assert_same_host_provider_refusal(witness.unwrap_err());
+            assert!(primary_server.received_requests().await.unwrap().is_empty());
+            assert!(oracle_server.received_requests().await.unwrap().is_empty());
+            assert_eq!(f.wire(), before);
+            let mut acquired_profile = profile.clone();
+            let primary_host = "other-primary.example.invalid";
+            let primary_url = format!("https://{primary_host}");
+            acquired_profile.rpc_url = primary_url.clone();
+            acquired_profile.providers.as_mut().unwrap().primary = Some(
+                stellar_agent_core::profile::schema::PrimaryProviderRecord::new(
+                    "primary",
+                    primary_host,
+                ),
+            );
+            let mut acquired_network = context.network_context();
+            acquired_network.rpc_url = primary_url;
+            let acquired_thresholds = ThresholdSet::from_profile_and_signed(
+                &acquired_profile,
+                f.policy.mainnet().unwrap().cross_check_thresholds.as_ref(),
+            );
+            let outcome = obtain_soroban_witness_bound(
+                &acquired_profile,
+                &acquired_network,
+                CrossCheckValue::Amount {
+                    asset: &asset,
+                    base_units: 10,
+                },
+                &acquired_thresholds,
+                &bound,
+                "stellar_x402_create_payment",
+            )
+            .await
+            .unwrap();
+            let CrossCheckOutcome::Passed(witness) = outcome else {
+                panic!("bound witness required")
+            };
+            assert_eq!(witness.authority(), "https://rpc.example.invalid");
+            assert_eq!(context.authority(), "https://rpc.example.invalid");
+            assert_ne!(
+                f.policy.mainnet().unwrap().oracle_host,
+                "rpc.example.invalid"
+            );
+            witness
+        } else {
+            let CrossCheckOutcome::Passed(witness) = witness.unwrap() else {
+                panic!("bound witness required")
+            };
+            witness
         };
         let payment = intent(&root);
         let authority = f.approval_authority(&approval);

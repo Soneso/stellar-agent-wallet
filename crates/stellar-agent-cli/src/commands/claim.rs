@@ -156,7 +156,6 @@ use stellar_agent_network::fees::{check_classic_fee_cap_signed, classic_fee_sour
 use stellar_agent_network::operational::OperationalReport;
 use stellar_agent_network::signing::Signer;
 use stellar_agent_network::signing::envelope_signing::attach_signature;
-use stellar_agent_network::signing::source::signer_from_ledger;
 use stellar_agent_network::{
     BASE_RESERVE_STROOPS, CLASSIC_SINGLE_OPERATION_COUNT, ClassicFeeChoice, ClassicFeeSelection,
     StellarRpcClient, SubmissionResult, SubmissionSignerKind, check_built_fee_cap,
@@ -189,8 +188,8 @@ use crate::common::render::{
     WithPreview, exit_code_after_output, sanitize_for_table, with_preview_detail, write_envelope,
 };
 use crate::common::signer_ceremony::{
-    MainnetSignerChoice, SignerCeremonyOutcome, require_enrolled_signer,
-    resolve_software_signer_from_env,
+    MainnetSignerChoice, SignerCeremonyOutcome, ledger_signer_after_preflight,
+    require_enrolled_signer, runtime_signer_preflight, software_signer_after_preflight,
 };
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 use stellar_agent_network::operational::read_within_readiness_deadline;
@@ -645,7 +644,15 @@ where
         Ok(client) => client,
         Err(e) => return ClaimOutcome::failed(Envelope::<()>::err(&e)),
     };
-    let built = match build_unsigned_envelope(&client, context, args, id).await {
+    let built = match build_unsigned_envelope(
+        &client,
+        context,
+        profile.protection_requirements(),
+        args,
+        id,
+    )
+    .await
+    {
         Ok(built) => built,
         Err(failure) => return ClaimOutcome::from_build_failure(failure),
     };
@@ -789,7 +796,7 @@ where
     // from `--network`, so that flag has to describe the endpoint the
     // envelope will reach. The check makes it so, and a mismatch refuses here
     // rather than after a policy decision taken for the wrong chain.
-    let client = match checked_client(context).await {
+    let client = match checked_client(context, profile.protection_requirements()).await {
         Ok(client) => client,
         Err(e) => return ClaimOutcome::failed(Envelope::<()>::err(&e)),
     };
@@ -1010,7 +1017,7 @@ async fn evaluate_staged_claim_policy(
         let client = match sending_client {
             Some(client) => client,
             None => checked_client_holder.insert(
-                checked_client(context)
+                checked_client(context, profile.protection_requirements())
                     .await
                     .map_err(|e| Envelope::<()>::err(&e))?,
             ),
@@ -1314,7 +1321,15 @@ where
     };
 
     // 1. Build (endpoint check, fetch entry, preview, guards).
-    let built = match build_unsigned_envelope(&client, context, args, id).await {
+    let built = match build_unsigned_envelope(
+        &client,
+        context,
+        profile.protection_requirements(),
+        args,
+        id,
+    )
+    .await
+    {
         Ok(built) => built,
         Err(failure) => return ClaimOutcome::from_build_failure(failure),
     };
@@ -1486,10 +1501,11 @@ where
 async fn build_unsigned_envelope(
     client: &StellarRpcClient,
     context: &NetworkContext,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
     args: &ClaimArgs,
     id: BalanceId,
 ) -> Result<BuiltClaimEnvelope, ClaimBuildFailure> {
-    let checked = check_claim_endpoint(client, context)
+    let checked = check_claim_endpoint(client, context, requirements)
         .await
         .map_err(|error| ClaimBuildFailure {
             error,
@@ -1580,8 +1596,15 @@ struct CheckedEndpoint {
 async fn check_claim_endpoint(
     client: &StellarRpcClient,
     context: &NetworkContext,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
 ) -> Result<CheckedEndpoint, ClaimError> {
-    check_endpoint_identity(client, context, stellar_agent_network::PRE_SEND_BUDGET).await?;
+    check_endpoint_identity(
+        client,
+        context,
+        requirements,
+        stellar_agent_network::PRE_SEND_BUDGET,
+    )
+    .await?;
     let readiness_deadline = stellar_agent_network::operational::readiness_deadline();
     let operational = check_endpoint_ready(client, readiness_deadline).await?;
     Ok(CheckedEndpoint {
@@ -1826,13 +1849,27 @@ async fn sign_envelope(
     let signer: Box<dyn Signer + Send + Sync> =
         match (args.sign_with_ledger, args.secret_env.as_deref()) {
             (true, _) => {
-                Box::new(signer_from_ledger(args.account_index, source, "--source").await?)
+                let identity = runtime_signer_preflight(
+                    profile_name,
+                    profile,
+                    stellar_agent_network::keyring::EnrolledRole::Agent,
+                    Some((source, "--source")),
+                )?;
+                ledger_signer_after_preflight(&identity, args.account_index, source, "--source")
+                    .await?
             }
             (false, Some(var_name)) => {
+                let identity = runtime_signer_preflight(
+                    profile_name,
+                    profile,
+                    stellar_agent_network::keyring::EnrolledRole::Agent,
+                    Some((source, "--source")),
+                )?;
                 let SignerCeremonyOutcome {
                     signer,
                     mlock_degradation: _,
-                } = resolve_software_signer_from_env(var_name, "claim-commit", profile).await?;
+                } = software_signer_after_preflight(&identity, var_name, "claim-commit", profile)
+                    .await?;
                 let derived = signer.public_key().await?.to_string().to_string();
                 if derived != source {
                     return Err(AuthError::SignerKeyMismatch {
@@ -1870,10 +1907,13 @@ async fn sign_envelope(
 ///
 /// Returns the construction failure or the refusal of
 /// [`check_endpoint_identity`] or [`check_endpoint_ready`].
-async fn checked_client(context: &NetworkContext) -> Result<StellarRpcClient, WalletError> {
+async fn checked_client(
+    context: &NetworkContext,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
+) -> Result<StellarRpcClient, WalletError> {
     let client = context.primary_client()?;
     let budget = stellar_agent_network::PRE_SEND_BUDGET;
-    check_endpoint_identity(&client, context, budget).await?;
+    check_endpoint_identity(&client, context, requirements, budget).await?;
     check_endpoint_ready(
         &client,
         stellar_agent_network::operational::readiness_deadline(),
@@ -2135,7 +2175,13 @@ where
         Err(e) => return ClaimOutcome::failed(Envelope::<()>::err(&e)),
     };
     // Reconciliation runs only after the endpoint passes readiness.
-    if let Err(error) = check_claim_endpoint(&client, &net_context).await {
+    if let Err(error) = check_claim_endpoint(
+        &client,
+        &net_context,
+        context.profile().protection_requirements(),
+    )
+    .await
+    {
         return ClaimOutcome::failed(claim_error_envelope(&error));
     }
     let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
@@ -2524,6 +2570,207 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn protected_claim_helpers_require_supported_endpoint_protocol() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let resolved = ResolvedProfileName::from_flag("claim-probe");
+        let args = minimal_args();
+        let envelope =
+            stellar_agent_test_support::signed_envelope::SignedTestEnvelope::builder([0x61; 32])
+                .claim_claimable_balance([0xab; 32])
+                .build();
+        let claim_xdr = envelope.envelope_xdr();
+
+        for version in [29u32, 30, 31] {
+            let rpc = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({"method": "getNetwork"}),
+                ))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({"method": "getHealth"}),
+                ))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "status": "unhealthy",
+                        "latestLedger": 1,
+                        "oldestLedger": 1,
+                        "ledgerRetentionWindow": 1,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let profile = Profile::builder_testnet_named("claim-probe", "s", "a", "n", "a")
+                .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+                .rpc_url("https://rpc.example")
+                .with_noop_engine()
+                .build();
+            let context = NetworkContext::from_profile(&profile)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let requirements = profile.protection_requirements();
+
+            let checked = checked_client(&context, requirements).await;
+            let client = context.primary_client().unwrap();
+            let claim_checked = check_claim_endpoint(&client, &context, requirements).await;
+            if version == 31 {
+                assert_eq!(
+                    checked.err().unwrap().code(),
+                    "network.unsupported_protocol_version"
+                );
+                assert_eq!(
+                    claim_checked.err().unwrap().code(),
+                    "network.unsupported_protocol_version"
+                );
+                assert_eq!(
+                    crate::test_rpc::methods(&rpc).await,
+                    vec!["getNetwork", "getNetwork"]
+                );
+
+                for stage in 0..4 {
+                    let before = rpc.received_requests().await.unwrap().len();
+                    let outcome = match stage {
+                        0 => {
+                            run_build_only(&context, &args, &resolved, &profile, || {
+                                panic!("Noop build must not initialize a keyring")
+                            })
+                            .await
+                        }
+                        1 => {
+                            run_full_pipeline(
+                                &context,
+                                &args,
+                                &resolved,
+                                &profile,
+                                ProfileOrigin::Persisted,
+                                || Ok(()),
+                            )
+                            .await
+                        }
+                        2 => {
+                            run_sign_only(
+                                &context,
+                                &args,
+                                &resolved,
+                                claim_xdr,
+                                &profile,
+                                ProfileOrigin::Persisted,
+                                || Ok(()),
+                            )
+                            .await
+                        }
+                        _ => {
+                            run_submit_only(
+                                &context,
+                                &args,
+                                &resolved,
+                                claim_xdr,
+                                &profile,
+                                ProfileOrigin::Persisted,
+                                || Ok(()),
+                            )
+                            .await
+                        }
+                    };
+                    let ClaimEnd::Stage(Err(refusal)) = outcome.result else {
+                        panic!("stage {stage} must refuse");
+                    };
+                    assert_eq!(
+                        refusal.error.unwrap().code,
+                        "network.unsupported_protocol_version",
+                        "stage {stage}"
+                    );
+                    let all = crate::test_rpc::methods(&rpc).await;
+                    assert_eq!(&all[before..], &["getNetwork"], "stage {stage}");
+                }
+            } else {
+                assert_eq!(
+                    checked.err().unwrap().code(),
+                    "network.endpoint_not_ready",
+                    "version {version}"
+                );
+                assert_eq!(
+                    claim_checked.err().unwrap().code(),
+                    "network.endpoint_not_ready",
+                    "version {version}"
+                );
+                let methods = crate::test_rpc::methods(&rpc).await;
+                assert!(
+                    methods.iter().any(|m| m == "getHealth"),
+                    "version {version}: {methods:?}"
+                );
+                let build_before = rpc.received_requests().await.unwrap().len();
+                let _ = run_build_only(&context, &args, &resolved, &profile, || {
+                    panic!("Noop build must not initialize a keyring")
+                })
+                .await;
+                let build_methods = crate::test_rpc::methods(&rpc).await;
+                assert!(
+                    build_methods[build_before..]
+                        .iter()
+                        .any(|m| m == "getHealth"),
+                    "version {version}: {build_methods:?}"
+                );
+            }
+        }
+
+        let rpc = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"method": "getNetwork"}),
+            ))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({
+                    "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                    "protocolVersion": 31,
+                }),
+            ))
+            .mount(&rpc)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"method": "getHealth"}),
+            ))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({
+                    "status": "unhealthy",
+                    "latestLedger": 1,
+                    "oldestLedger": 1,
+                    "ledgerRetentionWindow": 1,
+                }),
+            ))
+            .mount(&rpc)
+            .await;
+        let standard = Profile::builder_testnet_named("claim-standard", "s", "a", "n", "a")
+            .rpc_url("https://rpc.example")
+            .with_noop_engine()
+            .build();
+        let context = NetworkContext::from_profile(&standard)
+            .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+        assert_eq!(
+            checked_client(&context, standard.protection_requirements())
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            "network.endpoint_not_ready"
+        );
+        assert_eq!(
+            crate::test_rpc::methods(&rpc).await,
+            vec!["getNetwork", "getHealth"]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn testnet_build_only_keeps_halt_exemption() {
         use stellar_agent_core::profile::{ProtectionSetting, halt};
         for protected in [false, true] {
@@ -2672,6 +2919,34 @@ pub(crate) mod tests {
             args: ClaimArgs,
         }
         TestClaim::try_parse_from(args).map(|t| t.args)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_resolvers_preflight_before_env_or_device() {
+        crate::common::signer_ceremony::test_fixtures::assert_runtime_preflight(
+            |profile, hardware, variable, source| {
+                Box::pin(async move {
+                    let mut args = minimal_args();
+                    args.sign_with_ledger = hardware;
+                    args.secret_env = variable.map(str::to_owned);
+                    args.source = source.into();
+                    sign_envelope(
+                        &NetworkContext::new(profile.chain_id, profile.rpc_url.clone()),
+                        &args,
+                        "",
+                        profile,
+                        "enrolled",
+                    )
+                    .await
+                    .map(|_| ())
+                })
+            },
+            true,
+            Some("--source"),
+            true,
+        )
+        .await;
     }
 
     fn minimal_args() -> ClaimArgs {
@@ -3661,10 +3936,10 @@ pub(crate) mod tests {
         unsafe {
             std::env::set_var(var, enrolled_test_secret());
         }
-        let mut profile = enrolled_mainnet_profile(pin);
+        let profile = enrolled_mainnet_profile(pin);
         let server = mount_claim_rpc(&g).await;
-        profile.rpc_url = server.uri();
-        let context = NetworkContext::from_profile(&profile);
+        let context = NetworkContext::from_profile(&profile)
+            .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
         let mut args = minimal_args();
         args.source = g;
         args.secret_env = Some(var.into());
@@ -3679,9 +3954,19 @@ pub(crate) mod tests {
         );
         let client = StellarRpcClient::new(&build_context.rpc_url).expect("mock client");
         let id = claim_inputs(&args).expect("valid claim arguments");
-        let built = build_unsigned_envelope(&client, &build_context, &args, id)
-            .await
-            .expect("build against mock");
+        let built = build_unsigned_envelope(
+            &client,
+            &build_context,
+            stellar_agent_core::profile::ProtectionRequirements::derive(
+                build_context.chain_id,
+                None,
+            )
+            .unwrap(),
+            &args,
+            id,
+        )
+        .await
+        .expect("build against mock");
         let result =
             sign_envelope(&context, &args, &built.envelope_xdr, &profile, "enrolled").await;
         unsafe {
@@ -3717,12 +4002,15 @@ pub(crate) mod tests {
         enrolled_signing_case(EnrolledPin::Other).await;
     }
 
-    /// A `--secret-env` seed for another account is refused before signing,
+    /// A source that disagrees with public enrollment refuses before key access,
     /// and the message names `--source`.
     #[allow(unsafe_code, reason = "serialized test seed variable")]
     #[tokio::test]
     #[serial_test::serial]
     async fn signer_key_mismatch_names_source() {
+        use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
+
+        let resolutions = signer_resolutions_on_this_thread();
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3734,10 +4022,10 @@ pub(crate) mod tests {
         unsafe {
             std::env::set_var(var, enrolled_test_secret());
         }
-        let mut profile = enrolled_mainnet_profile(EnrolledPin::Derived);
+        let profile = enrolled_mainnet_profile(EnrolledPin::Derived);
         let server = mount_claim_rpc(&g).await;
-        profile.rpc_url = server.uri();
-        let context = NetworkContext::from_profile(&profile);
+        let context = NetworkContext::from_profile(&profile)
+            .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
         let mut args = minimal_args();
         args.source = g.clone();
         args.secret_env = Some(var.into());
@@ -3749,21 +4037,35 @@ pub(crate) mod tests {
         );
         let client = StellarRpcClient::new(&build_context.rpc_url).expect("mock client");
         let id = claim_inputs(&args).expect("valid claim arguments");
-        let built = build_unsigned_envelope(&client, &build_context, &args, id)
-            .await
-            .expect("build against mock");
+        let built = build_unsigned_envelope(
+            &client,
+            &build_context,
+            stellar_agent_core::profile::ProtectionRequirements::derive(
+                build_context.chain_id,
+                None,
+            )
+            .unwrap(),
+            &args,
+            id,
+        )
+        .await
+        .expect("build against mock");
         args.source = other.clone();
         let result =
             sign_envelope(&context, &args, &built.envelope_xdr, &profile, "enrolled").await;
         unsafe {
             std::env::remove_var(var);
         }
-        let err = result.expect_err("a seed for another account must be refused");
-        assert_eq!(err.code(), "auth.signer_key_mismatch");
-        assert_eq!(
-            err.message(),
-            format!("signing key public key '{g}' does not match --source '{other}'")
-        );
+        let err = result.expect_err("a source outside the enrolled evidence must be refused");
+        assert_eq!(signer_resolutions_on_this_thread(), resolutions);
+        assert!(matches!(
+            err,
+            WalletError::Auth(AuthError::EnrolledIdentityUnusable {
+                reason: "public_key_mismatch",
+                source_flag: Some("--source"),
+                ..
+            })
+        ));
     }
 
     /// The 64-hex hash of the claimable balance [`mount_claim_rpc`] serves.

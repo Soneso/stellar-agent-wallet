@@ -69,7 +69,7 @@ Store a provider key with `profile enroll-rpc-credential` (see [Provider credent
 
 Smart-account writes require a secondary endpoint on the same network and on a host other than the primary's; see [Pre-submission checks](smart-account.md#pre-submission-checks).
 Read-only smart-account commands use the primary when no secondary is configured.
-A configured mainnet secondary requires `providers.secondary`, a host distinct from the primary, and a `[providers.primary]` record; the fallback provides no independent provider.
+A configured protected-profile secondary requires `providers.secondary`, a host distinct from the primary, and a `[providers.primary]` record; the fallback provides no independent provider.
 `balances` keeps its testnet endpoint default. Standalone `friendbot` derives its endpoint from its network selector.
 `fees stats --profile` applies the endpoint rules above. Without `--profile`, it reads `--rpc-url`, else the testnet endpoint, and sends no credential. That `--rpc-url` must be an HTTPS URL; another scheme refuses with `validation.config_invalid`.
 
@@ -261,13 +261,13 @@ The submit layer does not take the declared network on trust. Before sending, it
 - the endpoint's identity cannot be established: `network.endpoint_identity_unavailable`;
 - the identity probe or the signer-set read does not answer within the 30-second pre-send budget: `network.pre_send_timeout`, whose message names the read; nothing is sent;
 - the endpoint answers the identity request with HTTP 401 or 403: `network.rpc_credential_refused`, which is not retried;
-- a mainnet endpoint runs a protocol version outside the supported range: `network.unsupported_protocol_version`.
+- a protected profile probe reports a protocol version outside the supported range: `network.unsupported_protocol_version`.
 
 The probe is retried with bounded exponential backoff inside the pre-send budget and is fail-closed: it never falls back to the declared network. An answer that does not parse, for example one without `protocolVersion`, is not retried and reports `network.endpoint_identity_unavailable`. The endpoint check uses an RPC round trip. Authorized paths verify mainnet identity against their bound context. [Retries, deadlines, and failover](../maintainers/security-internals.md#retries-deadlines-and-failover) gives the retry numbers and the deadlines.
 
 After the identity check, `pay`, `claim`, sponsored `accounts create`, and `trustline` check that the endpoint reports a healthy status and that its latest ledger closed within 60 seconds of the host clock. An endpoint that fails the check is refused with `network.endpoint_not_ready`, and the message names the reason. The check runs before the first account read. Mainnet `pay` and `claim` repeat it with a fresh deadline after reservation reconciliation, policy reload, and operation start. The source account read shares that fresh deadline. On testnet and mainnet, a matched floor on these four verbs adds a readiness check and observed source read under a separate readiness deadline. The mainnet summary of a canonical record renders the stored intent and has no ledger line. The summary of an envelope record names the ledger of the last check before the build.
 
-This release supports protocol versions 29 and 30. A release adds a version only after its testnet acceptance tests ran against it. On testnet and on any other network that matches the declaration, a version outside the range is logged as a warning and the submission continues. On mainnet the same version is refused with `network.unsupported_protocol_version`. Ordinary submission refuses a mainnet endpoint before this rule. Authorized submission enforces the mainnet protocol range.
+This release supports protocol versions 29 and 30. Profile-aware probes enforce this range on protected testnet and mainnet, returning `network.unsupported_protocol_version` outside it. Standard testnet and matching custom-passphrase probes log a warning instead. Ordinary submission refuses mainnet before this rule. Without `mainnet-write`, public mainnet write probes refuse before a request. Protected-testnet runtime writes remain latched.
 
 The layer then verifies the envelope's signatures against that network. It fetches the ed25519 signer sets of the transaction source account and of every distinct operation-level source account in one `getLedgerEntries` call (for a fee-bump, the fee source answers for the outer signatures and the inner transaction's sources for the inner ones); an account absent from the ledger is refused with `network.account_not_found` before anything is sent, unless the transaction itself creates it, in which case its own master key is the signer it will have at apply time and no ledger entry is needed. Every decorated signature must then verify: the SEP-23 signing payload is rebuilt under the network id the endpoint reported and checked against the gathered signers whose key hint matches.
 

@@ -47,25 +47,20 @@ use super::protections::{ProtectionRequirements, ProtectionSetting, STANDARD_SCH
 // MINIMUM_FLOOR
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Minimum effective cross-check threshold, expressed in stroops.
+/// Native profile-threshold floor and unsigned protected fallback, in stroops.
 ///
 /// Represents 1 000 XLM × 10 000 000 stroops/XLM = 10 000 000 000 stroops.
 ///
-/// The resolver caps the effective threshold at
-/// `max(profile.cross_check_threshold_stroops, MINIMUM_FLOOR)` regardless of
-/// the profile value.  A profile with `cross_check_threshold_stroops = 0`
-/// therefore behaves as if it had `cross_check_threshold_stroops =
-/// MINIMUM_FLOOR`.
-///
-/// The floor ensures an agent cannot be configured to permit all operations
-/// without a meaningful threshold check.  1 000 XLM is a conservative
-/// constant.
+/// The profile accessor returns `max(profile.cross_check_threshold_stroops, MINIMUM_FLOOR)`.
+/// Witness selection also applies signed thresholds and effective protections.
+/// A protected native threshold cannot exceed its signed value, or this fallback
+/// when no signed value exists. A signed value below this floor still governs.
 ///
 /// # Security note
 ///
-/// The high-value independent-RPC cross-check fires when
-/// `value_stroops >= effective_cross_check_threshold_stroops()`.  The
-/// constant is `10_000_000_000` (10^10 stroops = 1 000 XLM).
+/// Amount equality with the composed threshold requires an independent witness.
+/// Memo checks and unvalued operations also require one.
+/// The constant is `10_000_000_000` (10^10 stroops = 1 000 XLM).
 pub const MINIMUM_FLOOR: u64 = 10_000_000_000; // 1 000 XLM in stroops
 
 /// The submit timeout, in seconds, of a profile whose
@@ -722,7 +717,7 @@ pub struct Profile {
     /// file without `rpc_url` refuses to load with
     /// [`ProfileLoadError::MainnetRpcUrlRequired`](crate::profile::loader::ProfileLoadError::MainnetRpcUrlRequired).
     ///
-    /// The loader checks the value with [`check_endpoint_url`] and refuses a
+    /// The loader checks the value with [`check_endpoint_url_for_requirements`] and refuses a
     /// value that breaks the endpoint rule with
     /// [`ProfileLoadError::InvalidEndpointUrl`](crate::profile::loader::ProfileLoadError::InvalidEndpointUrl).
     pub rpc_url: String,
@@ -750,17 +745,18 @@ pub struct Profile {
 
     /// Native cross-check threshold in stroops; the witness runs at or above the effective value.
     ///
-    /// The effective threshold is `max(cross_check_threshold_stroops,
-    /// MINIMUM_FLOOR)` — callers MUST call
-    /// [`Profile::effective_cross_check_threshold_stroops`] rather than
-    /// reading this field directly.
+    /// [`Profile::effective_cross_check_threshold_stroops`] supplies the profile
+    /// threshold as `max(cross_check_threshold_stroops, MINIMUM_FLOOR)`.
+    /// Witness selection uses [`crate::cross_check::ThresholdSet::threshold_for_requirements`]
+    /// to combine it with signed thresholds and effective protections.
     ///
-    /// The floor ([`MINIMUM_FLOOR`]) is 1 000 XLM (10^10 stroops)
-    /// and cannot be configured below this value. MCP payment and account-creation
-    /// commits at or above the threshold require a witness. Memo-less payments
-    /// with an oracle require one at any value. Testnet warns when the oracle is absent.
-    /// A required missing oracle refuses on mainnet, which also requires its
-    /// provider attestation and a `[providers.primary]` record.
+    /// The profile floor ([`MINIMUM_FLOOR`]) is 1 000 XLM (10^10 stroops).
+    /// A lower signed threshold still governs. MCP payment and account-creation
+    /// commits at or above the composed threshold require a witness.
+    /// Memo-less payments with an oracle require one at any value.
+    /// Standard testnet warns when a required oracle is absent.
+    /// Protected profiles refuse a required missing oracle and require its
+    /// provider attestation and a `[providers.primary]` record when consumed.
     #[serde(alias = "usd_threshold")]
     pub cross_check_threshold_stroops: u64,
 
@@ -861,7 +857,7 @@ pub struct Profile {
     pub counterparty_cache_key_id: KeyringEntryRef,
 
     /// Oracle RPC endpoint for high-value native-XLM rebuilds and MCP SEP-29 reads.
-    /// Mainnet requires a matching `providers.oracle` record asserting independent
+    /// Protected profiles require a matching `providers.oracle` record asserting independent
     /// administration and a host distinct from the primary, and a
     /// `[providers.primary]` record.
     /// An absent URL skips these second-endpoint checks at load. Mainnet
@@ -870,8 +866,9 @@ pub struct Profile {
     /// [`require_mainnet_oracle`](crate::mainnet::oracle::require_mainnet_oracle).
     /// A high-value rebuild mismatch reports `simulation.divergence`.
     ///
-    /// The loader checks a configured value with [`check_endpoint_url`].
-    /// Mainnet reads it from the profile file only. Debug redacts the URL.
+    /// The loader checks a configured value with [`check_endpoint_url_for_requirements`].
+    /// Protected testnet and mainnet require HTTPS without userinfo in both builds.
+    /// Both read it from the profile file only. Debug redacts the URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oracle_provider_url: Option<Url>,
 
@@ -940,10 +937,10 @@ pub struct Profile {
     /// the profile's network; absence returns
     /// [`crate::profile::loader::ProfileLoadError::MulticallRequiresSecondaryRpc`].
     ///
-    /// Mainnet requires `providers.secondary`, its independence assertion,
+    /// Protected profiles require `providers.secondary`, its independence assertion,
     /// and a host distinct from the primary, and a `[providers.primary]` record.
     /// Host difference is a naming convention; the operator attests separate administration.
-    /// The loader applies [`check_endpoint_url`] and reads mainnet URLs from the file only.
+    /// The loader applies [`check_endpoint_url_for_requirements`]. Protected URLs are file-only.
     /// Debug redacts the URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_rpc_url: Option<String>,
@@ -1700,7 +1697,7 @@ impl Profile {
     }
 
     /// Checks the three endpoint fields against the endpoint rule of
-    /// [`check_endpoint_url`] for this profile's chain: `rpc_url`, then
+    /// [`check_endpoint_url_for_requirements`] for this profile: `rpc_url`, then
     /// `secondary_rpc_url` and `oracle_provider_url` when present.
     ///
     /// `profile init` and `profile migrate` apply this check before they write
@@ -1731,12 +1728,17 @@ impl Profile {
     /// # }
     /// ```
     pub fn validate_endpoint_urls(&self) -> Result<(), EndpointUrlError> {
-        check_endpoint_url("rpc_url", &self.rpc_url, self.chain_id)?;
+        let requirements = self.protection_requirements();
+        check_endpoint_url_for_requirements("rpc_url", &self.rpc_url, requirements)?;
         if let Some(secondary) = self.secondary_rpc_url.as_deref() {
-            check_endpoint_url("secondary_rpc_url", secondary, self.chain_id)?;
+            check_endpoint_url_for_requirements("secondary_rpc_url", secondary, requirements)?;
         }
         if let Some(oracle) = &self.oracle_provider_url {
-            check_endpoint_url("oracle_provider_url", oracle.as_str(), self.chain_id)?;
+            check_endpoint_url_for_requirements(
+                "oracle_provider_url",
+                oracle.as_str(),
+                requirements,
+            )?;
         }
         Ok(())
     }
@@ -1888,9 +1890,10 @@ impl Profile {
 ///
 /// No separate host check exists: the `url` crate refuses an `http` or
 /// `https` URL with an empty host at parse time, so every URL that passes the
-/// first two checks has a host.  Mainnet has no plaintext exception, loopback
-/// included; a local development endpoint belongs on a testnet profile.  A
-/// testnet endpoint may use `http` and may carry userinfo.
+/// first two checks has a host. Mainnet has no plaintext exception, loopback
+/// included. This chain-only compatibility API uses standard protections for
+/// testnet, allowing HTTP and userinfo. Profile callers use
+/// [`check_endpoint_url_for_requirements`] to enforce effective protections.
 ///
 /// `field` names the profile field in the error.  The error never carries the
 /// URL or any part of it, because the URL may hold a credential.
@@ -1917,12 +1920,27 @@ pub fn check_endpoint_url(
     raw: &str,
     chain: Caip2,
 ) -> Result<Url, EndpointUrlError> {
+    check_endpoint_url_for_requirements(field, raw, ProtectionRequirements::effective(chain, None))
+}
+
+/// Checks a profile endpoint against its effective protection requirements.
+///
+/// Protected profiles require HTTPS without userinfo. All profiles require
+/// an absolute HTTP or HTTPS URL. Errors contain no part of the URL.
+///
+/// # Errors
+/// Returns the first parse, scheme, HTTPS, or userinfo refusal, in that order.
+pub fn check_endpoint_url_for_requirements(
+    field: &'static str,
+    raw: &str,
+    requirements: ProtectionRequirements,
+) -> Result<Url, EndpointUrlError> {
     let reject = |reason| EndpointUrlError { field, reason };
     let url = Url::parse(raw).map_err(|error| reject(EndpointUrlRejection::Unparseable(error)))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(reject(EndpointUrlRejection::UnsupportedScheme));
     }
-    if chain.is_mainnet() {
+    if requirements.is_protected() {
         if url.scheme() != "https" {
             return Err(reject(EndpointUrlRejection::MainnetRequiresHttps));
         }
@@ -2297,6 +2315,171 @@ pub fn same_provider_operator(left: &str, right: &str) -> bool {
 #[must_use]
 pub fn provider_operator_fold(name: &str) -> String {
     name.trim().to_uppercase().to_lowercase()
+}
+
+/// Normalizes a provider record `host` string with one trailing dot removed.
+pub(crate) fn normalized_record_host(raw: &str) -> Option<String> {
+    let host = url::Host::parse(raw).ok()?.to_string();
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+const fn attestation_err(
+    field: &'static str,
+    reason: ProviderAttestationRejection,
+) -> ProviderAttestationError {
+    ProviderAttestationError { field, reason }
+}
+
+/// Checks a provider record's operator and host against its endpoint URL.
+pub(crate) fn check_provider_record_operator_and_host(
+    role: ProviderRole,
+    operator: &str,
+    host: &str,
+    url: &str,
+) -> Result<(), ProviderAttestationError> {
+    if operator.trim().is_empty() {
+        return Err(attestation_err(
+            role.operator_field(),
+            ProviderAttestationRejection::EmptyOperator,
+        ));
+    }
+    if !matches!(
+        (normalized_record_host(host), provider_host(url)),
+        (Some(record_host), Some(url_host)) if record_host == url_host
+    ) {
+        return Err(attestation_err(
+            role.host_field(),
+            ProviderAttestationRejection::HostMismatch {
+                url_field: role.url_field(),
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Checks independence and distinct primary host for a secondary or oracle record.
+pub(crate) fn check_provider_record_independence(
+    role: ProviderRole,
+    independent_of_primary: bool,
+    url: &str,
+    primary_url: &str,
+    requirements: ProtectionRequirements,
+) -> Result<(), ProviderAttestationError> {
+    if requirements.is_protected() && !independent_of_primary {
+        return Err(attestation_err(
+            role.independence_field(),
+            ProviderAttestationRejection::IndependenceRequired,
+        ));
+    }
+    if independent_of_primary && same_provider_host(url, primary_url) {
+        return Err(attestation_err(
+            role.url_field(),
+            ProviderAttestationRejection::SamePrimaryHost {
+                record_field: role.record_field(),
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that a secondary or oracle record names an operator distinct from primary.
+pub(crate) fn check_provider_operator_distinct(
+    role: ProviderRole,
+    operator: &str,
+    primary_operator: &str,
+) -> Result<(), ProviderAttestationError> {
+    if same_provider_operator(operator, primary_operator) {
+        return Err(attestation_err(
+            role.operator_field(),
+            ProviderAttestationRejection::SharedOperator,
+        ));
+    }
+    Ok(())
+}
+
+/// Refusal from validating a profile's URLs and provider records for one role.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RoleProviderValidationError {
+    /// An endpoint URL breaks the profile's endpoint rule.
+    #[error(transparent)]
+    EndpointUrl(#[from] EndpointUrlError),
+    /// A provider record breaks the protected provider rules.
+    #[error(transparent)]
+    ProviderAttestation(#[from] ProviderAttestationError),
+}
+
+impl RoleProviderValidationError {
+    /// Maps this refusal to its operator-facing [`crate::error::ValidationError`].
+    #[must_use]
+    pub fn to_validation_error(&self, profile_name: &str) -> crate::error::ValidationError {
+        match self {
+            Self::EndpointUrl(error) => error.to_validation_error(),
+            Self::ProviderAttestation(source) => {
+                crate::error::ValidationError::ProviderAttestationInvalid {
+                    name: profile_name.to_owned(),
+                    source: source.clone(),
+                }
+            }
+        }
+    }
+}
+
+/// Validates endpoint URLs and protected provider records for one consumed role.
+///
+/// # Errors
+/// Returns [`RoleProviderValidationError::EndpointUrl`] or
+/// [`RoleProviderValidationError::ProviderAttestation`] on the first violation.
+pub fn check_profile_role_provider(
+    profile: &Profile,
+    role: ProviderRole,
+    role_url: &str,
+) -> Result<(), RoleProviderValidationError> {
+    use ProviderAttestationRejection as Reason;
+    let requirements = profile.protection_requirements();
+    check_endpoint_url_for_requirements("rpc_url", &profile.rpc_url, requirements)?;
+    if role != ProviderRole::Primary {
+        check_endpoint_url_for_requirements(role.url_field(), role_url, requirements)?;
+    }
+    if !requirements.is_protected() {
+        return Ok(());
+    }
+    let providers = profile.providers.as_ref();
+    let primary = providers.and_then(|p| p.primary.as_ref());
+    if let Some(p) = primary {
+        check_provider_record_operator_and_host(
+            ProviderRole::Primary,
+            &p.operator,
+            &p.host,
+            &profile.rpc_url,
+        )?;
+    }
+    let record = match role {
+        ProviderRole::Primary => return Ok(()),
+        ProviderRole::Secondary => providers.and_then(|p| p.secondary.as_ref()),
+        ProviderRole::Oracle => providers.and_then(|p| p.oracle.as_ref()),
+    };
+    let record = record.ok_or_else(|| {
+        attestation_err(
+            role.record_field(),
+            Reason::MissingRecord {
+                url_field: role.url_field(),
+            },
+        )
+    })?;
+    check_provider_record_operator_and_host(role, &record.operator, &record.host, role_url)?;
+    check_provider_record_independence(
+        role,
+        record.independent_of_primary,
+        role_url,
+        &profile.rpc_url,
+        requirements,
+    )?;
+    let primary = primary
+        .ok_or_else(|| attestation_err("providers.primary", Reason::PrimaryRecordRequired))?;
+    check_provider_operator_distinct(role, &record.operator, &primary.operator)?;
+    Ok(())
 }
 
 /// The most bytes an RPC credential value may hold.
@@ -2799,9 +2982,9 @@ pub enum ProviderAttestationRejection {
         /// Static name of the endpoint field.
         url_field: &'static str,
     },
-    /// A mainnet endpoint has no corresponding record.
+    /// A protected profile endpoint has no corresponding record.
     #[error(
-        "is required on mainnet while `{url_field}` is set; add this table with \
+        "is required on a protected profile while `{url_field}` is set; add this table with \
          operator, host, and independent_of_primary = true in the profile file"
     )]
     MissingRecord {
@@ -2835,9 +3018,9 @@ pub enum ProviderAttestationRejection {
          use http); correct the URL in the profile file or the environment overlay"
     )]
     InsecureCredentialEndpoint,
-    /// A mainnet record does not attest independence.
+    /// A protected profile record does not attest independence.
     #[error(
-        "must be true on mainnet; confirm separate administration from the primary, \
+        "must be true on a protected profile; confirm separate administration from the primary, \
          then set this field in the profile file"
     )]
     IndependenceRequired,
@@ -2850,22 +3033,22 @@ pub enum ProviderAttestationRejection {
         /// Static name of the provider table.
         record_field: &'static str,
     },
-    /// A mainnet profile with a second endpoint has no primary record.
+    /// A protected profile with a second endpoint has no primary record.
     #[error(
-        "is required on mainnet while `secondary_rpc_url` or `oracle_provider_url` is set; \
+        "is required on a protected profile while `secondary_rpc_url` or `oracle_provider_url` is set; \
          add this table with operator and host in the profile file"
     )]
     PrimaryRecordRequired,
-    /// A mainnet secondary or oracle record names the primary's operator.
+    /// A protected profile secondary or oracle record names the primary's operator.
     #[error(
-        "names the operator of the primary endpoint; on mainnet this endpoint needs another \
+        "names the operator of the primary endpoint; on a protected profile this endpoint needs another \
          operator: choose such an endpoint, or correct the operator, in the profile file"
     )]
     SharedOperator,
 }
 
 /// A profile endpoint field that breaks the endpoint rule of
-/// [`check_endpoint_url`].
+/// [`check_endpoint_url_for_requirements`].
 ///
 /// Names the field and the check it failed.  Neither `Display` nor `Debug`
 /// echoes the URL or any part of it: the URL may carry a credential.
@@ -2878,7 +3061,29 @@ pub struct EndpointUrlError {
     pub reason: EndpointUrlRejection,
 }
 
-/// The check an endpoint URL failed; see [`check_endpoint_url`].
+impl EndpointUrlError {
+    /// Maps this URL error to `validation.config_invalid` with fixed field and
+    /// rule text, omitting the URL, userinfo, query, and parser diagnostic.
+    #[must_use]
+    pub fn to_validation_error(&self) -> crate::error::ValidationError {
+        let summary = match self.reason {
+            EndpointUrlRejection::Unparseable(_) => "is not a valid URL",
+            EndpointUrlRejection::UnsupportedScheme => "must be an http or https URL",
+            EndpointUrlRejection::MainnetRequiresHttps => {
+                "must be an https URL on a protected profile"
+            }
+            EndpointUrlRejection::MainnetCredentialInUrl => {
+                "carries a username or password, which a protected profile does not accept"
+            }
+        };
+        crate::error::ValidationError::ConfigInvalid {
+            component: "profile",
+            reason: format!("profile field `{}` {summary}", self.field),
+        }
+    }
+}
+
+/// The check an endpoint URL failed; see [`check_endpoint_url_for_requirements`].
 ///
 /// No variant holds any part of the refused URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -2891,12 +3096,12 @@ pub enum EndpointUrlRejection {
     /// The scheme is neither `http` nor `https`.
     #[error("must be an http or https URL")]
     UnsupportedScheme,
-    /// A mainnet endpoint uses a scheme other than `https`.
-    #[error("must be an https URL on a mainnet profile")]
+    /// A protected profile endpoint uses a scheme other than `https`.
+    #[error("must be an https URL on a protected profile")]
     MainnetRequiresHttps,
-    /// A mainnet endpoint carries a username or a password.
+    /// A protected profile endpoint carries a username or a password.
     #[error(
-        "carries a username or password, which a mainnet profile does not accept; \
+        "carries a username or password, which a protected profile does not accept; \
          remove the userinfo from the URL in the profile file"
     )]
     MainnetCredentialInUrl,
@@ -4231,6 +4436,26 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let p = make_testnet_profile();
         assert_eq!(p.validate_endpoint_urls(), Ok(()));
+    }
+
+    #[test]
+    fn chain_only_endpoint_url_keeps_default_requirements() {
+        assert!(check_endpoint_url("rpc_url", "http://user@example.com", Caip2::Testnet).is_ok());
+        assert_eq!(
+            check_endpoint_url("rpc_url", "http://user@example.com", Caip2::Mainnet)
+                .unwrap_err()
+                .reason,
+            EndpointUrlRejection::MainnetRequiresHttps
+        );
+        assert_eq!(
+            check_endpoint_url("rpc_url", "https://user@example.com", Caip2::Mainnet)
+                .unwrap_err()
+                .reason,
+            EndpointUrlRejection::MainnetCredentialInUrl
+        );
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            assert!(check_endpoint_url("rpc_url", "https://example.com", chain).is_ok());
+        }
     }
 
     #[test]
@@ -6223,6 +6448,312 @@ mod tests {
         assert_eq!(
             mainnet.redacted().protections,
             ProtectionSetting::MainnetEquivalent
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_role_provider_validation_matrix() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let valid_profile = |chain: Caip2| {
+            let mut p = if chain == Caip2::Mainnet {
+                Profile::builder_mainnet_named(
+                    "prot",
+                    "https://PRIMARY.example:8443/v1/rpc",
+                    "s",
+                    "a",
+                    "n",
+                    "a",
+                )
+                .build()
+            } else {
+                Profile::builder_testnet_named("prot", "s", "a", "n", "a")
+                    .protections(ProtectionSetting::MainnetEquivalent)
+                    .rpc_url("https://PRIMARY.example:8443/v1/rpc")
+                    .build()
+            };
+            p.secondary_rpc_url = Some("https://shared.example./rpc".to_owned());
+            p.oracle_provider_url = Some("https://shared.example/oracle".parse().unwrap());
+            p.providers = Some(Providers {
+                primary: Some(PrimaryProviderRecord::new("Primary Op", "primary.example.")),
+                secondary: Some(ProviderRecord::new("Shared Op", "SHARED.EXAMPLE", true)),
+                oracle: Some(ProviderRecord::new("Shared Op", "shared.example.", true)),
+            });
+            p
+        };
+
+        // Positive controls: case, trailing dot, port, path, and secondary/oracle sharing pass.
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            let profile = valid_profile(chain);
+            assert!(
+                check_profile_role_provider(
+                    &profile,
+                    ProviderRole::Secondary,
+                    profile.secondary_rpc_url.as_deref().unwrap()
+                )
+                .is_ok()
+            );
+            assert!(
+                check_profile_role_provider(
+                    &profile,
+                    ProviderRole::Oracle,
+                    profile.oracle_provider_url.as_ref().unwrap().as_str()
+                )
+                .is_ok()
+            );
+        }
+
+        // URL rule checks with secret sentinel scrubbed from Display and Debug.
+        let sentinel = "SECRET_SENTINEL_77";
+        let url_cases = [
+            (
+                format!("not a url {sentinel}"),
+                EndpointUrlRejection::Unparseable(url::ParseError::RelativeUrlWithoutBase),
+            ),
+            (
+                format!("ftp://host.example/{sentinel}"),
+                EndpointUrlRejection::UnsupportedScheme,
+            ),
+            (
+                format!("http://host.example/{sentinel}"),
+                EndpointUrlRejection::MainnetRequiresHttps,
+            ),
+            (
+                format!("https://{sentinel}:pw@host.example/rpc?k={sentinel}"),
+                EndpointUrlRejection::MainnetCredentialInUrl,
+            ),
+        ];
+        for (bad_url, expected) in &url_cases {
+            for role in [ProviderRole::Secondary, ProviderRole::Oracle] {
+                let profile = valid_profile(Caip2::Testnet);
+                let err = check_profile_role_provider(&profile, role, bad_url).unwrap_err();
+                assert!(
+                    matches!(
+                        (&err, expected),
+                        (
+                            RoleProviderValidationError::EndpointUrl(EndpointUrlError {
+                                field,
+                                reason: EndpointUrlRejection::Unparseable(_),
+                            }),
+                            EndpointUrlRejection::Unparseable(_),
+                        ) if *field == role.url_field()
+                    ) || matches!(
+                        &err,
+                        RoleProviderValidationError::EndpointUrl(EndpointUrlError {
+                            field,
+                            reason,
+                        }) if *field == role.url_field() && reason == expected
+                    ),
+                    "unexpected {err:?}"
+                );
+                let validation = err.to_validation_error("prot");
+                assert_eq!(validation.code(), "validation.config_invalid");
+                assert!(!validation.to_string().contains(sentinel));
+                assert!(!format!("{validation:?}").contains(sentinel));
+            }
+            // Primary URL is also validated before provider records.
+            let mut primary_bad = valid_profile(Caip2::Testnet);
+            primary_bad.rpc_url = bad_url.clone();
+            let err = check_profile_role_provider(
+                &primary_bad,
+                ProviderRole::Oracle,
+                "https://shared.example/oracle",
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                RoleProviderValidationError::EndpointUrl(EndpointUrlError {
+                    field: "rpc_url",
+                    ..
+                })
+            ));
+        }
+
+        // Provider attestation matrix on protected testnet and mainnet.
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            for role in [ProviderRole::Secondary, ProviderRole::Oracle] {
+                let url = if role == ProviderRole::Secondary {
+                    "https://shared.example/rpc"
+                } else {
+                    "https://shared.example/oracle"
+                };
+
+                // Missing consumed role record.
+                let mut p = valid_profile(chain);
+                if role == ProviderRole::Secondary {
+                    p.providers.as_mut().unwrap().secondary = None;
+                } else {
+                    p.providers.as_mut().unwrap().oracle = None;
+                }
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: role.record_field(),
+                        reason: ProviderAttestationRejection::MissingRecord {
+                            url_field: role.url_field(),
+                        },
+                    })
+                );
+                let val = err.to_validation_error("prot");
+                assert_eq!(val.code(), "validation.provider_attestation_invalid");
+
+                // Empty operator on primary and on consumed role.
+                let mut p = valid_profile(chain);
+                p.providers
+                    .as_mut()
+                    .unwrap()
+                    .primary
+                    .as_mut()
+                    .unwrap()
+                    .operator = " \t ".into();
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: "providers.primary.operator",
+                        reason: ProviderAttestationRejection::EmptyOperator,
+                    })
+                );
+
+                let mut p = valid_profile(chain);
+                let rec = if role == ProviderRole::Secondary {
+                    p.providers.as_mut().unwrap().secondary.as_mut().unwrap()
+                } else {
+                    p.providers.as_mut().unwrap().oracle.as_mut().unwrap()
+                };
+                rec.operator = "   ".into();
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: role.operator_field(),
+                        reason: ProviderAttestationRejection::EmptyOperator,
+                    })
+                );
+
+                // Host mismatch on consumed role and on primary.
+                let mut p = valid_profile(chain);
+                let rec = if role == ProviderRole::Secondary {
+                    p.providers.as_mut().unwrap().secondary.as_mut().unwrap()
+                } else {
+                    p.providers.as_mut().unwrap().oracle.as_mut().unwrap()
+                };
+                rec.host = "other.example".into();
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: role.host_field(),
+                        reason: ProviderAttestationRejection::HostMismatch {
+                            url_field: role.url_field(),
+                        },
+                    })
+                );
+
+                let mut p = valid_profile(chain);
+                p.providers.as_mut().unwrap().primary.as_mut().unwrap().host =
+                    "other.example".into();
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: "providers.primary.host",
+                        reason: ProviderAttestationRejection::HostMismatch {
+                            url_field: "rpc_url",
+                        },
+                    })
+                );
+
+                // IndependenceRequired.
+                let mut p = valid_profile(chain);
+                let rec = if role == ProviderRole::Secondary {
+                    p.providers.as_mut().unwrap().secondary.as_mut().unwrap()
+                } else {
+                    p.providers.as_mut().unwrap().oracle.as_mut().unwrap()
+                };
+                rec.independent_of_primary = false;
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: role.independence_field(),
+                        reason: ProviderAttestationRejection::IndependenceRequired,
+                    })
+                );
+
+                // SamePrimaryHost (with case + trailing dot normalization).
+                let mut p = valid_profile(chain);
+                let rec = if role == ProviderRole::Secondary {
+                    p.providers.as_mut().unwrap().secondary.as_mut().unwrap()
+                } else {
+                    p.providers.as_mut().unwrap().oracle.as_mut().unwrap()
+                };
+                rec.host = "primary.example".into();
+                let err = check_profile_role_provider(&p, role, "https://primary.example/alt")
+                    .unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: role.url_field(),
+                        reason: ProviderAttestationRejection::SamePrimaryHost {
+                            record_field: role.record_field(),
+                        },
+                    })
+                );
+
+                // PrimaryRecordRequired.
+                let mut p = valid_profile(chain);
+                p.providers.as_mut().unwrap().primary = None;
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: "providers.primary",
+                        reason: ProviderAttestationRejection::PrimaryRecordRequired,
+                    })
+                );
+
+                // SharedOperator (with whitespace and case/sharp-s folding).
+                let mut p = valid_profile(chain);
+                p.providers
+                    .as_mut()
+                    .unwrap()
+                    .primary
+                    .as_mut()
+                    .unwrap()
+                    .operator = "Straße Ops".into();
+                let rec = if role == ProviderRole::Secondary {
+                    p.providers.as_mut().unwrap().secondary.as_mut().unwrap()
+                } else {
+                    p.providers.as_mut().unwrap().oracle.as_mut().unwrap()
+                };
+                rec.operator = "  STRASSE OPS  ".into();
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: role.operator_field(),
+                        reason: ProviderAttestationRejection::SharedOperator,
+                    })
+                );
+            }
+        }
+
+        // Standard testnet control permits HTTP/userinfo and omits provider records.
+        let std_profile = Profile::builder_testnet_named("std", "s", "a", "n", "a")
+            .rpc_url("http://user:pw@127.0.0.1:8000")
+            .build();
+        assert!(
+            check_profile_role_provider(
+                &std_profile,
+                ProviderRole::Oracle,
+                "http://user:pw@127.0.0.1:8000"
+            )
+            .is_ok()
         );
     }
 }

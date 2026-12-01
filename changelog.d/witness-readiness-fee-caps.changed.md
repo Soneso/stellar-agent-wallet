@@ -1,0 +1,7 @@
+- Select witness and fee-cap obligations from `ProtectionRequirements` so protected profiles enforce non-skippable evidence on their actual chain in both builds. Preserve the shared readiness and freshness limits.
+- Check the oracle identity and ledger bound for protected bound Soroban payments below threshold, while returning `not_required` without a full witness comparison.
+- Require a signed classic per-operation fee cap on protected profiles in `select_signed_classic_fee_cap`, `check_classic_fee_cap_signed`, and MCP SEP-43 fee checks, including fees above `u32::MAX`, while keeping stored-cap validation for unsigned MCP preparation.
+- Require verified signed contract transfer fee consent on protected profiles in `contract_transfer_fee_cap_for_requirements`, `sep43_fee_check`, and `sac_payment`.
+- Add `requirements: ProtectionRequirements` to `SacPaymentBuildRequest` (source-breaking change for struct literals; pass the profile's `ProtectionRequirements` whose chain matches `context.chain()`).
+- Enforce protected URL, provider attestation, and context bindings before credential, client, or RPC effects in `check_profile_role_provider`, `OracleEndpoint::from_profile`, witness producers, and `LedgerWitnessCapability::acquire_for_profile`.
+- Refuse feature-off mainnet write-evidence witness and ledger-witness entries before credential, client, or RPC effects while keeping internal read-only oracle recovery available.

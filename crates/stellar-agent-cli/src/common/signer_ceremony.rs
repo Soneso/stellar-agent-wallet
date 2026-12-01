@@ -22,10 +22,10 @@
 //! enrollment use this ceremony. Policy signing, signer binding and
 //! window-state resets read owner seeds through `commands::profile::owner_seed`.
 //!
-//! [`resolve_software_signer_from_env`] is the single call site for this
-//! ceremony. Every CLI verb that resolves a signer from an env var routes
-//! through it, so the `[wallet]` profile controls and the zeroization
-//! discipline cannot drift between call sites.
+//! [`resolve_software_signer_from_env`] reads the environment and delegates to
+//! [`resolve_software_signer_from_snapshot`]. Signer enrollment passes its one
+//! acquired snapshot directly to the latter. Both entries share the `[wallet]`
+//! profile controls and zeroization discipline.
 //!
 //! # `WalletMlockFailed` audit recording
 //!
@@ -40,22 +40,22 @@
 //!
 //! # Enrolled signer identity
 //!
-//! Every function that resolves a seed or Ledger signer calls
-//! [`require_enrolled_signer`] once on the resolved signer, so on a mainnet
-//! profile the signer must be the profile's enrolled identity. The enrollment
-//! ceremonies are exempt because they establish that identity.
+//! Runtime seed and Ledger resolvers validate protected identity evidence
+//! before construction and compare the resolved key with the enrolled pin.
+//! Both protected chains require this evidence in both feature states.
+//! Enrollment ceremonies establish identity and use the raw derivation path.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::writer::AuditWriter;
-use stellar_agent_core::error::{ValidationError, WalletError, WalletStateError};
+use stellar_agent_core::error::{AuthError, ValidationError, WalletError, WalletStateError};
 use stellar_agent_core::profile::Profile;
 #[cfg(test)]
 use stellar_agent_core::wallet::{DEFAULT_TTL_SECONDS, MlockRequired};
 use stellar_agent_core::wallet::{MlockDegradation, Wallet};
-use stellar_agent_network::keyring::{EnrolledSigner, lazy_signer_from_keyring};
+use stellar_agent_network::keyring::{EnrolledRole, EnrolledSigner, lazy_signer_from_keyring};
 use stellar_agent_network::signing::hardware::HardwareSigningKey;
 use stellar_agent_network::signing::source::require_signer_key;
 use stellar_agent_network::signing::wallet::signer_from_wallet;
@@ -127,10 +127,10 @@ thread_local! {
 }
 
 /// Restores the previous Ledger signer factory when dropped.
-#[cfg(all(test, feature = "mainnet-write"))]
+#[cfg(test)]
 pub(crate) struct LedgerSignerFactoryGuard(Option<LedgerSignerFactory>);
 
-#[cfg(all(test, feature = "mainnet-write"))]
+#[cfg(test)]
 impl Drop for LedgerSignerFactoryGuard {
     fn drop(&mut self) {
         let previous = self.0.take();
@@ -138,9 +138,8 @@ impl Drop for LedgerSignerFactoryGuard {
     }
 }
 
-/// Makes the mainnet Ledger signer on this thread come from `factory` until
-/// the guard drops.
-#[cfg(all(test, feature = "mainnet-write"))]
+/// Makes Ledger signers on this thread come from `factory` until the guard drops.
+#[cfg(test)]
 pub(crate) fn set_ledger_signer_factory(factory: LedgerSignerFactory) -> LedgerSignerFactoryGuard {
     LedgerSignerFactoryGuard(LEDGER_SIGNER_FACTORY.with(|slot| slot.replace(Some(factory))))
 }
@@ -156,19 +155,28 @@ pub(crate) async fn resolve_software_signer_from_env(
 ) -> Result<SignerCeremonyOutcome, WalletError> {
     #[cfg(test)]
     SIGNER_RESOLUTIONS.with(|count| count.set(count.get() + 1));
-    let mlock_required = profile.wallet.mlock_required;
-    let ttl_seconds = profile.wallet.unlock_ttl_seconds;
-
     let s_strkey: Zeroizing<String> = Zeroizing::new(
         std::env::var(var_name)
             .map_err(|_| WalletError::Validation(ValidationError::SecretEnvNotSet))?,
     );
+    resolve_software_signer_from_snapshot(&s_strkey, wallet_label, profile).await
+}
 
-    let mut private_key = stellar_strkey::ed25519::PrivateKey::from_string(&s_strkey)
+/// Derives a signer from the zeroizing input that enrollment persists.
+///
+/// # Errors
+/// Refuses an invalid seed, an invalid TTL, or an unsuccessful unlock.
+pub(crate) async fn resolve_software_signer_from_snapshot(
+    s_strkey: &Zeroizing<String>,
+    wallet_label: &str,
+    profile: &Profile,
+) -> Result<SignerCeremonyOutcome, WalletError> {
+    let mlock_required = profile.wallet.mlock_required;
+    let ttl_seconds = profile.wallet.unlock_ttl_seconds;
+    let mut private_key = stellar_strkey::ed25519::PrivateKey::from_string(s_strkey)
         .map_err(|_| WalletError::Validation(ValidationError::SecretEnvInvalid))?;
     let seed: Zeroizing<[u8; 32]> = Zeroizing::new(private_key.0);
     zeroize::Zeroize::zeroize(&mut private_key.0);
-    drop(s_strkey);
 
     let wallet = Wallet::unlock(wallet_label.to_owned(), &seed, ttl_seconds, mlock_required)
         .map_err(|e| {
@@ -185,11 +193,11 @@ pub(crate) async fn resolve_software_signer_from_env(
     })
 }
 
-/// Checks the resolved signer's identity on a mainnet profile.
+/// Checks the resolved signer's identity on a protected profile.
 ///
-/// On a testnet profile it returns `Ok` without touching the signer, so a
-/// Ledger signer makes no device round trip. On a mainnet profile it fetches
-/// the signer's public key and compares it with the profile's enrolled pin.
+/// Standard testnet returns without touching the signer. Both protected chains
+/// validate the pin before fetching the signer's public key, then compare it
+/// with that pin. This check grants no write authority.
 ///
 /// # Errors
 ///
@@ -203,12 +211,118 @@ pub(crate) async fn require_enrolled_signer(
     profile: &Profile,
     signer: &dyn Signer,
 ) -> Result<(), WalletError> {
-    if !profile.chain_id.is_mainnet() {
+    if stellar_agent_core::profile::enrolled_signer_pin(profile_name, profile)?.is_none() {
         return Ok(());
     }
     let derived = signer.public_key().await?.to_string().to_string();
     stellar_agent_core::profile::check_enrolled_signer(profile_name, profile, &derived)?;
     Ok(())
+}
+
+/// Identity evidence permitting signer construction, without write authority.
+pub(crate) struct SignerPreflight {
+    _enrolled: Option<EnrolledSigner>,
+}
+
+/// Validates pure identity inputs before resolving the protected profile directory.
+pub(crate) fn runtime_signer_preflight(
+    name: &str,
+    profile: &Profile,
+    role: EnrolledRole,
+    expected: Option<(&str, &'static str)>,
+) -> Result<SignerPreflight, WalletError> {
+    let Some(pin) = stellar_agent_core::profile::enrolled_signer_pin(name, profile)? else {
+        return Ok(SignerPreflight { _enrolled: None });
+    };
+    let (source, flag) = expected.unwrap_or((&pin, "mcp_signer_default.account"));
+    let expected_key = stellar_strkey::ed25519::PublicKey::from_string(source)
+        .map_err(|_| ValidationError::address_argument(flag))?;
+    let directory = super::mainnet_write::mainnet_profiles_dir()?;
+    protected_signer_preflight(
+        name,
+        profile,
+        &directory,
+        role,
+        &expected_key.0,
+        expected.map(|(_, flag)| flag),
+    )
+}
+
+/// Acquires owner and identity evidence only, using the concrete stored-profile directory.
+fn protected_signer_preflight(
+    name: &str,
+    profile: &Profile,
+    directory: &std::path::Path,
+    role: EnrolledRole,
+    expected_key: &[u8; 32],
+    source_flag: Option<&'static str>,
+) -> Result<SignerPreflight, WalletError> {
+    stellar_agent_network::keyring::init_platform_keyring_store()?;
+    let owner =
+        stellar_agent_core::profile::owner_key::read_enrolled_owner(profile)?.ok_or_else(|| {
+            AuthError::EnrolledIdentityUnusable {
+                profile: name.to_owned(),
+                reason: "owner_required",
+                enrolled: None,
+                source_flag: None,
+            }
+        })?;
+    let enrolled = stellar_agent_network::keyring::enrolled_signer(
+        name,
+        directory,
+        profile,
+        role,
+        expected_key,
+        &owner,
+    )
+    .map_err(|mut error| {
+        if let WalletError::Auth(AuthError::EnrolledIdentityUnusable {
+            reason: "public_key_mismatch" | "fee_source_mismatch",
+            source_flag: flag,
+            ..
+        }) = &mut error
+        {
+            *flag = source_flag;
+        }
+        error
+    })?;
+    Ok(SignerPreflight {
+        _enrolled: Some(enrolled),
+    })
+}
+
+/// Unlocks the runtime environment signer only after identity preflight.
+pub(crate) async fn software_signer_after_preflight(
+    _identity: &SignerPreflight,
+    variable: &str,
+    label: &str,
+    profile: &Profile,
+) -> Result<SignerCeremonyOutcome, WalletError> {
+    resolve_software_signer_from_env(variable, label, profile).await
+}
+
+/// Opens hardware only after profile identity has passed.
+pub(crate) fn hardware_signer_after_preflight(
+    _identity: &SignerPreflight,
+    account_index: u32,
+) -> Result<Box<dyn Signer + Send + Sync>, WalletError> {
+    #[cfg(test)]
+    if let Some(factory) = LEDGER_SIGNER_FACTORY.with(|slot| slot.borrow().clone()) {
+        return factory(account_index, "").map(|(_, signer)| signer);
+    }
+    Ok(Box::new(
+        HardwareSigningKey::native()?.with_account_index(account_index),
+    ))
+}
+
+/// Opens and compares the Ledger only after profile identity has passed.
+pub(crate) async fn ledger_signer_after_preflight(
+    _identity: &SignerPreflight,
+    account_index: u32,
+    source: &str,
+    flag: &'static str,
+) -> Result<Box<dyn Signer + Send + Sync>, WalletError> {
+    ledger_signer(account_index, source, flag).await
 }
 
 /// Resolves a deployer from `--deployer-secret-env` or `--sign-with-ledger`
@@ -236,8 +350,9 @@ pub(crate) async fn resolve_deployer_keypair(
 ) -> Result<(DeployerKeypair, Option<MlockDegradation>), WalletError> {
     let (signer, var_name, degradation): (Box<dyn Signer + Send + Sync>, _, _) = if sign_with_ledger
     {
-        let signer = HardwareSigningKey::native()?.with_account_index(account_index);
-        (Box::new(signer), None, None)
+        let identity = runtime_signer_preflight(profile_name, profile, EnrolledRole::Agent, None)?;
+        let signer = hardware_signer_after_preflight(&identity, account_index)?;
+        (signer, None, None)
     } else {
         let var_name = deployer_secret_env.ok_or_else(|| {
             WalletError::Validation(ValidationError::SignerSourceRequired {
@@ -246,10 +361,11 @@ pub(crate) async fn resolve_deployer_keypair(
                     .to_owned(),
             })
         })?;
+        let identity = runtime_signer_preflight(profile_name, profile, EnrolledRole::Agent, None)?;
         let SignerCeremonyOutcome {
             signer,
             mlock_degradation,
-        } = resolve_software_signer_from_env(var_name, wallet_label, profile).await?;
+        } = software_signer_after_preflight(&identity, var_name, wallet_label, profile).await?;
         (Box::new(signer), Some(var_name), mlock_degradation)
     };
     require_enrolled_signer(profile_name, profile, signer.as_ref()).await?;
@@ -374,23 +490,47 @@ impl MainnetSigner {
     }
 }
 
-/// Constructs the signer `choice` names for the enrolled agent `enrolled`.
+/// Constructs the signer `choice` names for the enrolled Agent or FeePayer identity.
 ///
-/// Runs after the authorization is minted. The Ledger is opened here and its
-/// key compared with `source`. The keyring seed is not read here: it is read
+/// Runs after the authorization is minted. The source must first match the
+/// enrolled evidence. The Ledger is then opened and its key compared with
+/// `source`. The keyring seed is not read here: it is read
 /// inside the signing call, after the authorized attach checked the
 /// authorization.
 ///
 /// # Errors
 ///
-/// The device errors and `auth.signer_key_mismatch` for the Ledger, and the
-/// refusal of [`lazy_signer_from_keyring`] for the keyring.
+/// Refuses a malformed source address or a source that differs from the enrolled
+/// evidence (`auth.enrolled_identity_unusable`) before constructing a signer.
+/// Also returns device errors and `auth.signer_key_mismatch` for the Ledger,
+/// and the refusal of [`lazy_signer_from_keyring`] for the keyring.
 pub(crate) async fn mainnet_signer(
+    profile_name: &str,
     choice: &MainnetSignerChoice,
     enrolled: &EnrolledSigner,
     source: &str,
     source_flag: &'static str,
 ) -> Result<MainnetSigner, WalletError> {
+    let key = stellar_strkey::ed25519::PublicKey::from_string(source)
+        .map_err(|_| ValidationError::address_argument(source_flag))?;
+    if key.0 != enrolled.public_key() {
+        return Err(
+            stellar_agent_core::error::AuthError::EnrolledIdentityUnusable {
+                profile: profile_name.to_owned(),
+                reason: match enrolled.role() {
+                    stellar_agent_network::keyring::EnrolledRole::Agent => "public_key_mismatch",
+                    stellar_agent_network::keyring::EnrolledRole::FeePayer => "fee_source_mismatch",
+                },
+                enrolled: Some(
+                    stellar_strkey::ed25519::PublicKey(enrolled.public_key())
+                        .to_string()
+                        .to_string(),
+                ),
+                source_flag: Some(source_flag),
+            }
+            .into(),
+        );
+    }
     #[cfg(test)]
     MAINNET_SIGNERS.with(|count| count.set(count.get() + 1));
     match choice {
@@ -498,7 +638,11 @@ impl Signer for KeyringHandleSigner {
 /// Enrolled-identity fixtures shared by the signing tests of the CLI verbs.
 #[cfg(test)]
 pub(crate) mod test_fixtures {
-    #![allow(clippy::expect_used, reason = "test fixture assertions")]
+    #![allow(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "test fixture assertions"
+    )]
 
     use stellar_agent_core::error::WalletError;
     use stellar_agent_core::profile::Profile;
@@ -570,11 +714,303 @@ pub(crate) mod test_fixtures {
         )
         .build();
         profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::False;
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        persist_enrollment(&profile);
         profile
     }
 
-    /// Asserts the outcome `pin` predicts for a signer derived from the test
-    /// seed.
+    /// Persists independently enrolled owner evidence and an actual-chain signed record.
+    pub(crate) fn persist_enrollment(profile: &Profile) {
+        use stellar_agent_core::profile::{loader, schema, signer_identity::SignerIdentityRecord};
+        let directory = schema::default_profile_dir().unwrap();
+        loader::save_to_dir("enrolled", profile, &directory).unwrap();
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[19; 32]);
+        stellar_agent_network::keyring::write_keyring_string(
+            &profile.policy_owner_key_id,
+            &stellar_agent_core::profile::owner_key::encode_owner_public_key(
+                &owner.verifying_key().to_bytes(),
+            ),
+        )
+        .unwrap();
+        if let Ok(key) =
+            stellar_strkey::ed25519::PublicKey::from_string(&profile.mcp_signer_default.account)
+        {
+            let record = SignerIdentityRecord::signed_for_test(key.0, "enrolled", profile, &owner);
+            stellar_agent_network::keyring::write_keyring_string(
+                &schema::signer_identity_entry_ref(&profile.mcp_signer_default),
+                &record.render().unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    /// Traps evidence, seed, and device access at every resolver boundary.
+    pub(crate) async fn assert_runtime_preflight(
+        resolve: impl for<'a> Fn(
+            &'a Profile,
+            bool,
+            Option<&'a str>,
+            &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), WalletError>> + 'a>,
+        >,
+        ledger: bool,
+        source_flag: Option<&'static str>,
+        missing_flag: bool,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use stellar_agent_core::profile::{
+            ProtectionSetting, caip2::Caip2, schema::signer_identity_entry_ref,
+            signer_identity::SignerIdentityRecord,
+        };
+        use stellar_agent_test_support::keyring_mock::{self, ReadHook};
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let source = enrolled_test_g();
+        let public = stellar_strkey::ed25519::PublicKey::from_string(&source)
+            .unwrap()
+            .0;
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[19; 32]);
+        let device_calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = device_calls.clone();
+        let _device = super::set_ledger_signer_factory(std::rc::Rc::new(move |_, _| {
+            observed.set(observed.get() + 1);
+            Err(stellar_agent_core::error::ValidationError::SecretEnvInvalid.into())
+        }));
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            for case in [
+                "placeholder",
+                "malformed_pin",
+                "missing_owner",
+                "malformed_owner",
+                "unbound",
+                "wrong_owner",
+                "disk_disagrees",
+                "valid",
+            ] {
+                let mut profile =
+                    Profile::builder_testnet_named("enrolled", "s", &source, "n", "a")
+                        .protections(ProtectionSetting::MainnetEquivalent)
+                        .build();
+                profile.chain_id = chain;
+                profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::False;
+                let owner_reads = Arc::new(AtomicUsize::new(0));
+                let identity_reads = Arc::new(AtomicUsize::new(0));
+                let seed_reads = Arc::new(AtomicUsize::new(0));
+                let identity = signer_identity_entry_ref(&profile.mcp_signer_default);
+                let hooks = [
+                    (&profile.policy_owner_key_id, &owner_reads),
+                    (&identity, &identity_reads),
+                    (&profile.mcp_signer_default, &seed_reads),
+                ]
+                .into_iter()
+                .map(|(entry, count)| {
+                    let count = count.clone();
+                    ReadHook::new(
+                        &entry.service,
+                        &entry.account,
+                        Arc::new(move || {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    )
+                })
+                .collect();
+                keyring_mock::install_with_read_hooks(hooks).unwrap();
+                persist_enrollment(&profile);
+                match case {
+                    "placeholder" => profile.mcp_signer_default.account = "default".into(),
+                    "malformed_pin" => profile.mcp_signer_default.account = "malformed".into(),
+                    "missing_owner" => {
+                        keyring_core::Entry::new(
+                            &profile.policy_owner_key_id.service,
+                            &profile.policy_owner_key_id.account,
+                        )
+                        .unwrap()
+                        .delete_credential()
+                        .unwrap();
+                    }
+                    "unbound" => {
+                        let record =
+                            SignerIdentityRecord::agent(public, "enrolled", profile.chain_id);
+                        stellar_agent_network::keyring::write_keyring_string(
+                            &identity,
+                            &record.render().unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    "malformed_owner" => {
+                        stellar_agent_network::keyring::write_keyring_string(
+                            &profile.policy_owner_key_id,
+                            "synthetic unusable owner value",
+                        )
+                        .unwrap();
+                    }
+                    "wrong_owner" => {
+                        stellar_agent_network::keyring::write_keyring_string(
+                            &profile.policy_owner_key_id,
+                            &stellar_agent_core::profile::owner_key::encode_owner_public_key(
+                                &[20; 32],
+                            ),
+                        )
+                        .unwrap();
+                    }
+                    "disk_disagrees" => profile.mcp_signer_default.service = "different".into(),
+                    _ => {}
+                }
+                let constructions = Arc::new(AtomicUsize::new(0));
+                let _construction_guard = keyring_mock::count_entry_constructions(
+                    &profile.mcp_signer_default.service,
+                    &profile.mcp_signer_default.account,
+                    constructions.clone(),
+                );
+                for hardware in [false, true]
+                    .into_iter()
+                    .filter(|hardware| !*hardware || ledger)
+                {
+                    let before = super::signer_resolutions_on_this_thread();
+                    let devices = device_calls.get();
+                    owner_reads.store(0, Ordering::SeqCst);
+                    identity_reads.store(0, Ordering::SeqCst);
+                    let error = resolve(
+                        &profile,
+                        hardware,
+                        Some("__ENROLLMENT_ABSENT_SEED"),
+                        &source,
+                    )
+                    .await
+                    .unwrap_err();
+                    let expected = match case {
+                        "placeholder" | "malformed_pin" => "auth.enrolled_signer_unpinned",
+                        "malformed_owner" => "wallet_state.keyring_corrupted",
+                        "valid" if hardware => "validation.secret_env_invalid",
+                        "valid" => "validation.secret_env_not_set",
+                        _ => "auth.enrolled_identity_unusable",
+                    };
+                    assert_eq!(
+                        error.code(),
+                        expected,
+                        "{chain:?} {case} ledger={hardware}: {error}"
+                    );
+                    assert_eq!(
+                        super::signer_resolutions_on_this_thread() - before,
+                        usize::from(case == "valid" && !hardware)
+                    );
+                    assert_eq!(
+                        device_calls.get() - devices,
+                        usize::from(case == "valid" && hardware)
+                    );
+                    assert_eq!(
+                        owner_reads.load(Ordering::SeqCst),
+                        usize::from(!matches!(case, "placeholder" | "malformed_pin"))
+                    );
+                    assert_eq!(
+                        identity_reads.load(Ordering::SeqCst),
+                        usize::from(matches!(case, "unbound" | "wrong_owner" | "valid"))
+                    );
+                    assert_eq!(seed_reads.load(Ordering::SeqCst), 0);
+                    assert_eq!(constructions.load(Ordering::SeqCst), 0);
+                }
+                if missing_flag {
+                    let _directory_trap = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+                        "STELLAR_AGENT_HOME",
+                        Some(std::ffi::OsStr::new("relative-profile-home")),
+                    );
+                    assert!(stellar_agent_core::profile::schema::default_profile_dir().is_err());
+                    let before = owner_reads.load(Ordering::SeqCst);
+                    assert_eq!(
+                        resolve(&profile, false, None, &source)
+                            .await
+                            .unwrap_err()
+                            .code(),
+                        "validation.signer_source_required"
+                    );
+                    assert_eq!(owner_reads.load(Ordering::SeqCst), before);
+                }
+                if case == "valid" {
+                    if let Some(flag) = source_flag {
+                        let other = stellar_strkey::ed25519::PublicKey([21; 32])
+                            .to_string()
+                            .to_string();
+                        for hardware in [false, true] {
+                            let before = super::signer_resolutions_on_this_thread();
+                            let error = resolve(
+                                &profile,
+                                hardware,
+                                Some("__ENROLLMENT_ABSENT_SEED"),
+                                &other,
+                            )
+                            .await
+                            .unwrap_err();
+                            assert!(
+                                matches!(error, WalletError::Auth(stellar_agent_core::error::AuthError::EnrolledIdentityUnusable { reason: "public_key_mismatch", source_flag: Some(actual), .. }) if actual == flag)
+                            );
+                            assert_eq!(super::signer_resolutions_on_this_thread(), before);
+                            let metadata = owner_reads.load(Ordering::SeqCst);
+                            assert_eq!(
+                                resolve(
+                                    &profile,
+                                    hardware,
+                                    Some("__ENROLLMENT_ABSENT_SEED"),
+                                    "bad"
+                                )
+                                .await
+                                .unwrap_err()
+                                .code(),
+                                stellar_agent_core::error::ValidationError::address_argument(flag)
+                                    .code()
+                            );
+                            assert_eq!(owner_reads.load(Ordering::SeqCst), metadata);
+                        }
+                    }
+                    assert_ne!(owner.verifying_key().to_bytes(), public);
+                    let wrong =
+                        crate::test_rpc::EnvSigner::new([43; 32], "__ENROLLMENT_WRONG_SEED");
+                    let wrong_public =
+                        stellar_strkey::ed25519::PublicKey::from_string(&wrong.g).unwrap();
+                    let _wrong_device =
+                        super::set_ledger_signer_factory(std::rc::Rc::new(move |_, _| {
+                            Ok((
+                                wrong_public,
+                                Box::new(
+                                    stellar_agent_network::SoftwareSigningKey::new_from_bytes(
+                                        [43; 32],
+                                    ),
+                                ),
+                            ))
+                        }));
+                    for hardware in [false, true]
+                        .into_iter()
+                        .filter(|hardware| !*hardware || ledger)
+                    {
+                        let error = resolve(&profile, hardware, Some(wrong.var), &source)
+                            .await
+                            .unwrap_err();
+                        assert_eq!(
+                            error.code(),
+                            if source_flag.is_some() {
+                                "auth.signer_key_mismatch"
+                            } else {
+                                "auth.enrolled_signer_mismatch"
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        let profile = Profile::builder_testnet_named("enrolled", "s", "default", "n", "a").build();
+        keyring_mock::install().unwrap();
+        assert_eq!(
+            resolve(&profile, false, Some("__ENROLLMENT_ABSENT_SEED"), &source)
+                .await
+                .unwrap_err()
+                .code(),
+            "validation.secret_env_not_set"
+        );
+    }
+
     pub(crate) fn assert_enrolled_outcome<T: std::fmt::Debug>(
         pin: EnrolledPin,
         result: Result<T, WalletError>,
@@ -600,9 +1036,12 @@ pub(crate) mod test_fixtures {
         pin: EnrolledPin,
         result: Result<T, WalletError>,
     ) {
-        let expected = pin
-            .expected_refusal()
-            .unwrap_or("network.mainnet_write_forbidden");
+        let expected = match pin {
+            EnrolledPin::Other => "auth.enrolled_identity_unusable",
+            _ => pin
+                .expected_refusal()
+                .unwrap_or("network.mainnet_write_forbidden"),
+        };
         assert_eq!(
             result.expect_err("mainnet signing is refused").code(),
             expected
@@ -625,6 +1064,50 @@ mod tests {
     use stellar_agent_network::WebAuthnAssertion;
 
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_directory_failure_precedes_evidence() {
+        use stellar_agent_core::profile::{ProtectionSetting, caip2::Caip2};
+        use stellar_agent_test_support::keyring_mock::{self, ReadHook};
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let source = test_fixtures::enrolled_test_g();
+        let mut profile = Profile::builder_testnet_named("enrolled", "s", &source, "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+        let standard = Profile::builder_testnet_named("enrolled", "s", "default", "n", "a").build();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = reads.clone();
+        keyring_mock::install_with_read_hooks(vec![ReadHook::new(
+            &profile.policy_owner_key_id.service,
+            &profile.policy_owner_key_id.account,
+            Arc::new(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }),
+        )])
+        .unwrap();
+        let _directory_trap = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+            "STELLAR_AGENT_HOME",
+            Some(std::ffi::OsStr::new("relative-profile-home")),
+        );
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            profile.chain_id = chain;
+            for expected in [None, Some((source.as_str(), "--source"))] {
+                let error =
+                    runtime_signer_preflight("enrolled", &profile, EnrolledRole::Agent, expected)
+                        .err()
+                        .expect("an invalid directory refuses before evidence");
+                assert!(matches!(error, WalletError::Internal(
+                    stellar_agent_core::error::InternalError::UnexpectedState { detail }
+                ) if detail.starts_with("could not determine profile directory:")));
+                assert_eq!(reads.load(Ordering::SeqCst), 0);
+            }
+        }
+        assert!(runtime_signer_preflight("enrolled", &standard, EnrolledRole::Agent, None).is_ok());
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
 
     /// The CLI wrapper preserves the binding when a callback forwards a mainnet payload.
     #[cfg(feature = "mainnet-write")]
@@ -1207,6 +1690,140 @@ mod tests {
             "a",
         )
         .build()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_pin_refuses_before_signer_public_key() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        for chain in [
+            stellar_agent_core::profile::caip2::Caip2::Mainnet,
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        ] {
+            for (pin, reason) in [("default", "placeholder"), ("bad", "malformed")] {
+                let mut profile = Profile::builder_testnet_named("enrolled", "s", pin, "n", "a")
+                    .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+                    .build();
+                profile.chain_id = chain;
+                profile.mcp_signer_default.account = pin.into();
+                let signer = CountingKeyFetchSigner::default();
+                let error = require_enrolled_signer("enrolled", &profile, &signer)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(error, WalletError::Auth(AuthError::EnrolledSignerUnpinned { reason: actual, .. }) if actual == reason)
+                );
+                assert_eq!(signer.key_fetches.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_resolvers_preflight_before_env_or_device() {
+        test_fixtures::assert_runtime_preflight(
+            |profile, hardware, variable, _| {
+                Box::pin(async move {
+                    resolve_deployer_keypair(variable, hardware, 0, "boundary", profile, "enrolled")
+                        .await
+                        .map(|_| ())
+                })
+            },
+            true,
+            None,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn enrolled_source_mismatch_precedes_signer_factory() {
+        use super::test_fixtures::{EnrolledPin, enrolled_mainnet_profile};
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = enrolled_mainnet_profile(EnrolledPin::Derived);
+        let key =
+            stellar_strkey::ed25519::PublicKey::from_string(&profile.mcp_signer_default.account)
+                .unwrap();
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[19; 32])
+            .verifying_key()
+            .to_bytes();
+        let directory = stellar_agent_core::profile::schema::default_profile_dir().unwrap();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = calls.clone();
+        let _device = set_ledger_signer_factory(std::rc::Rc::new(move |_, _| {
+            observed.set(observed.get() + 1);
+            Ok((key, Box::new(SoftwareSigningKey::new_from_bytes([42; 32]))))
+        }));
+        for role in [EnrolledRole::Agent, EnrolledRole::FeePayer] {
+            let proof = stellar_agent_network::keyring::enrolled_signer(
+                "enrolled", &directory, &profile, role, &key.0, &owner,
+            )
+            .unwrap();
+            for choice in [
+                MainnetSignerChoice::Keyring,
+                MainnetSignerChoice::Ledger { account_index: 0 },
+            ] {
+                for source in [
+                    stellar_strkey::ed25519::PublicKey([21; 32])
+                        .to_string()
+                        .to_string(),
+                    "malformed".into(),
+                ] {
+                    let before = signer_resolutions_on_this_thread();
+                    let factories = calls.get();
+                    let error = mainnet_signer("enrolled", &choice, &proof, &source, "--source")
+                        .await
+                        .err()
+                        .unwrap();
+                    if source == "malformed" {
+                        assert!(error.to_string().contains("--source"));
+                        assert_eq!(
+                            error.code(),
+                            ValidationError::address_argument("--source").code()
+                        );
+                    } else {
+                        let WalletError::Auth(AuthError::EnrolledIdentityUnusable {
+                            profile: name,
+                            reason,
+                            enrolled,
+                            source_flag,
+                        }) = error
+                        else {
+                            panic!("identity refusal");
+                        };
+                        assert_eq!(name, "enrolled");
+                        assert_eq!(
+                            reason,
+                            if role == EnrolledRole::Agent {
+                                "public_key_mismatch"
+                            } else {
+                                "fee_source_mismatch"
+                            }
+                        );
+                        assert_eq!(
+                            enrolled.as_deref(),
+                            Some(profile.mcp_signer_default.account.as_str())
+                        );
+                        assert_eq!(source_flag, Some("--source"));
+                    }
+                    assert_eq!(calls.get(), factories);
+                    assert_eq!(signer_resolutions_on_this_thread(), before);
+                }
+                mainnet_signer(
+                    "enrolled",
+                    &choice,
+                    &proof,
+                    &profile.mcp_signer_default.account,
+                    "--source",
+                )
+                .await
+                .unwrap();
+            }
+        }
+        assert_eq!(calls.get(), 2);
     }
 
     #[tokio::test]

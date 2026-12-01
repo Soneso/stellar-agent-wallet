@@ -65,8 +65,8 @@
 //! `--rpc-url` takes the built-in testnet endpoint.
 //!
 //! The resolved `rpc_url` must pass the endpoint rule the profile loader
-//! applies ([`stellar_agent_core::profile::schema::check_endpoint_url`]): an
-//! `http` or `https` URL on every chain, and on mainnet an `https` URL with no
+//! applies ([`stellar_agent_core::profile::schema::check_endpoint_url_for_requirements`]): an
+//! `http` or `https` URL on every chain, and on protected profiles an `https` URL with no
 //! username or password. `init` therefore never writes a file the loader
 //! would refuse.
 //!
@@ -271,8 +271,8 @@ pub(crate) struct InitArgs {
     /// Soroban RPC endpoint for the new profile.
     ///
     /// Optional for testnet (defaults to the built-in testnet endpoint).
-    /// Required for `--network mainnet`, which has no default endpoint, and
-    /// required there to be an `https://` URL. Every chain accepts only
+    /// Required for `--network mainnet`, which has no default endpoint.
+    /// Protected profiles require an `https://` URL. Every chain accepts only
     /// `http` and `https` URLs. URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     pub(crate) rpc_url: Option<String>,
@@ -1310,7 +1310,7 @@ mod tests {
         assert_eq!(err.code(), "validation.config_invalid");
         assert!(
             err.to_string()
-                .contains("must be an https URL on a mainnet profile"),
+                .contains("must be an https URL on a protected profile"),
             "{err}"
         );
     }
@@ -1361,13 +1361,23 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut a = args("pin-userinfo");
-        a.network = TargetNetwork::Mainnet;
-        a.rpc_url = Some(SENTINEL_HTTPS.to_owned());
-        let err = build_profile(&a, &resolved_name(&a)).expect_err("must refuse");
-        assert_eq!(err.code(), "validation.config_invalid");
-        assert!(err.to_string().contains("username or password"), "{err}");
-        assert_refusal_omits_the_url(&err);
+        for (network, protections) in [
+            (TargetNetwork::Mainnet, None),
+            (
+                TargetNetwork::Testnet,
+                Some(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent),
+            ),
+        ] {
+            let mut a = args("pin-userinfo");
+            a.network = network;
+            a.protections = protections;
+            a.rpc_url = Some(SENTINEL_HTTPS.to_owned());
+            let err = build_profile(&a, &resolved_name(&a)).expect_err("must refuse");
+            assert_eq!(err.code(), "validation.config_invalid", "{network}");
+            assert!(err.to_string().contains("username or password"), "{err}");
+            assert!(err.to_string().contains("protected profile"), "{err}");
+            assert_refusal_omits_the_url(&err);
+        }
     }
 
     /// `build_profile` refuses mainnet without a URL on its own, with the
@@ -1601,8 +1611,7 @@ mod tests {
         assert_eq!(loaded.rpc_url, "https://custom-testnet-rpc.example.com");
     }
 
-    /// Testnet accepts a plaintext endpoint: the HTTPS requirement is
-    /// mainnet-only.
+    /// Standard testnet accepts a plaintext endpoint; protected profiles require HTTPS.
     #[test]
     #[serial_test::serial]
     fn init_testnet_plaintext_rpc_url_is_accepted() {

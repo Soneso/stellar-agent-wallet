@@ -194,14 +194,12 @@ pub(crate) fn mainnet_mode_refusal(chain: Caip2, full_mode: bool) -> Option<Wall
 /// `--timeout-seconds` bounds only the send and the confirmation poll; `pool
 /// init` passes its own flag.
 ///
-/// On mainnet the check is the mainnet probe, which requires the mainnet
-/// passphrase and a supported protocol; on every other chain it is the
-/// endpoint identity of the context's passphrase.
+/// The probe requires the profile's actual chain and enforces the supported
+/// protocol range when its effective requirements are protected.
 ///
 /// # Errors
 ///
-/// Returns the refusal of [`StellarRpcClient::endpoint_identity`] or, on
-/// mainnet, of [`StellarRpcClient::check_mainnet_endpoint`]:
+/// Returns the refusal of [`StellarRpcClient::probe_endpoint`]:
 /// `network.endpoint_network_mismatch`, `network.mainnet_write_forbidden`,
 /// `network.endpoint_identity_unavailable`,
 /// `network.unsupported_protocol_version`, or
@@ -209,15 +207,12 @@ pub(crate) fn mainnet_mode_refusal(chain: Caip2, full_mode: bool) -> Option<Wall
 pub(crate) async fn check_endpoint_identity(
     client: &StellarRpcClient,
     context: &stellar_agent_network::NetworkContext,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
     timeout: std::time::Duration,
 ) -> Result<(), WalletError> {
+    debug_assert_eq!(context.chain_id, requirements.chain());
     let deadline = tokio::time::Instant::now() + timeout;
-    if context.chain_id.is_mainnet() {
-        return client.check_mainnet_endpoint(deadline).await;
-    }
-    client
-        .endpoint_identity(context.network_passphrase(), deadline)
-        .await?;
+    client.probe_endpoint(requirements, deadline).await?;
     Ok(())
 }
 
@@ -690,6 +685,99 @@ mod flag_rules_tests {
             assert!(!error.contains("loginsentinel"));
             assert!(!error.contains("secret"));
             assert!(error.contains("`--rpc-url` never carries credentials"));
+        }
+    }
+
+    #[tokio::test]
+    async fn check_endpoint_identity_preserves_protection_requirements() {
+        use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting};
+        use wiremock::{Mock, MockServer, matchers::method};
+
+        let protected_testnet = ProtectionRequirements::derive(
+            Caip2::Testnet,
+            Some(ProtectionSetting::MainnetEquivalent),
+        )
+        .unwrap();
+        let standard_testnet =
+            ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::Standard))
+                .unwrap();
+        let mainnet = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
+
+        for (requirements, version, expect_ok) in [
+            (protected_testnet, 28u32, false),
+            (protected_testnet, 29, true),
+            (protected_testnet, 30, true),
+            (protected_testnet, 31, false),
+            (standard_testnet, 31, true),
+        ] {
+            let rpc = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let context = NetworkContext::new(Caip2::Testnet, "https://rpc.example".to_owned())
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let client = context.primary_client().unwrap();
+            let result = check_endpoint_identity(
+                &client,
+                &context,
+                requirements,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            if expect_ok {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "network.unsupported_protocol_version"
+                );
+            }
+            assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+        }
+
+        for version in [30u32, 31] {
+            let rpc = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let context = NetworkContext::new(Caip2::Mainnet, "https://rpc.example".to_owned())
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let client = context.primary_client().unwrap();
+            let result = check_endpoint_identity(
+                &client,
+                &context,
+                mainnet,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            if !stellar_agent_core::build_info::MAINNET_WRITE {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "network.mainnet_write_forbidden"
+                );
+                assert_eq!(rpc.received_requests().await.unwrap().len(), 0);
+            } else if version == 30 {
+                result.unwrap();
+                assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "network.unsupported_protocol_version"
+                );
+                assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+            }
         }
     }
 }

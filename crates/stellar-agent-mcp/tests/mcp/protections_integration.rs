@@ -164,7 +164,11 @@ impl Fixture {
             Profile::builder_testnet(SIGNER_SERVICE, SIGNER_ACCOUNT, "prot-e2e-nonce", "default")
                 .with_profile_name(PROFILE)
                 .protections(setting)
-                .rpc_url(rpc.uri())
+                .rpc_url(if setting == ProtectionSetting::MainnetEquivalent {
+                    rpc.uri().replacen("http://", "https://", 1)
+                } else {
+                    rpc.uri()
+                })
                 .audit_log_path(root.path().join("audit").join(format!("{PROFILE}.jsonl")))
                 .with_noop_engine()
                 .build();

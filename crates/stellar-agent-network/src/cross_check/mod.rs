@@ -22,12 +22,17 @@ use stellar_agent_core::{
     audit_log::CrossCheckRecord,
     cross_check::{
         CrossCheckRequirement, CrossCheckSkip, CrossCheckValue, ThresholdSet, WitnessEntry,
-        cross_check_requirement,
+        cross_check_requirement_for_requirements,
     },
-    error::{NetworkError, WalletError, WitnessUnavailableReason as Reason},
+    error::{NetworkError, ValidationError, WalletError, WitnessUnavailableReason as Reason},
     profile::{
+        ProtectionRequirements,
         caip2::Caip2,
-        schema::{Profile, ProviderRole, same_provider_host, same_provider_operator},
+        name::profile_name_for_approval,
+        schema::{
+            Profile, ProviderRole, check_profile_role_provider, same_provider_host,
+            same_provider_operator,
+        },
     },
 };
 use stellar_rpc_client::SimulateTransactionResponse;
@@ -208,7 +213,7 @@ impl CrossCheckWitness {
 pub enum CrossCheckOutcome {
     /// The oracle agrees with all supplied observations.
     Passed(CrossCheckWitness),
-    /// Testnet continues without a comparison for this reason.
+    /// Standard testnet continues without a comparison for this reason.
     Skipped(CrossCheckSkip),
     /// The value is below threshold and no memo observation requires comparison.
     NotRequired,
@@ -294,64 +299,176 @@ impl CrossCheckView {
     }
 }
 
-/// One oracle client and its safe endpoint authority.
+/// One oracle client, its safe endpoint authority, and its retained profile requirements.
 pub struct OracleEndpoint {
     client: StellarRpcClient,
     authority: String,
+    requirements: ProtectionRequirements,
+    primary_rpc_url: String,
 }
 
 impl OracleEndpoint {
     /// Builds a credential-bound oracle client without sending a request.
     ///
+    /// Protected profiles validate primary and oracle URLs and provider records
+    /// before reading credentials or building the client. Actual mainnet refuses
+    /// before any effect when the `mainnet-write` feature is disabled.
+    ///
     /// # Errors
-    /// Preserves credential refusals; classifies other construction failures as unavailable.
+    /// Refuses feature-off mainnet, invalid profile context, protected URL or
+    /// provider attestation failures, credential failures, and client construction failures.
     pub fn from_profile(profile: &Profile) -> Result<Option<Self>, WalletError> {
+        let requirements = profile.protection_requirements();
+        guard_mainnet_write_evidence(requirements)?;
+        if profile.network_passphrase != profile.chain_id.network_passphrase() {
+            return Err(invalid_context(
+                "profile network passphrase does not match profile chain_id",
+            ));
+        }
         let Some(url) = &profile.oracle_provider_url else {
             return Ok(None);
         };
-        let authority = redact_url_authority(url.as_str());
-        let client =
-            profile_rpc_client(profile, ProviderRole::Oracle, url.as_str()).map_err(|error| {
-                if is_credential_error(&error) {
-                    error
-                } else {
-                    unavailable(Reason::ClientConstruction {
-                        authority: authority.clone(),
-                    })
-                }
-            })?;
-        Ok(Some(Self { client, authority }))
+        check_oracle_provider(profile, url.as_str())?;
+        Self::build_from_profile(profile, url.as_str(), requirements).map(Some)
     }
 
-    /// Builds the oracle of `profile` as `context` builds its clients: a host
-    /// with a test transport route gets the routed client, and every other
-    /// oracle the client [`Self::from_profile`] builds.
+    fn build_from_profile(
+        profile: &Profile,
+        url: &str,
+        requirements: ProtectionRequirements,
+    ) -> Result<Self, WalletError> {
+        let authority = redact_url_authority(url);
+        let client = profile_rpc_client(profile, ProviderRole::Oracle, url).map_err(|error| {
+            if is_credential_error(&error) {
+                error
+            } else {
+                unavailable(Reason::ClientConstruction {
+                    authority: authority.clone(),
+                })
+            }
+        })?;
+        Ok(Self {
+            client,
+            authority,
+            requirements,
+            primary_rpc_url: profile.rpc_url.clone(),
+        })
+    }
+
+    /// Builds the oracle of `profile` as `context` builds its clients for
+    /// read-only outcome recovery without applying write-evidence build guards.
     ///
     /// # Errors
-    /// The refusals of [`Self::from_profile`], and the routed client's
-    /// construction error.
+    /// Credential refusals and client construction failures.
     pub(crate) fn from_context(
         profile: &Profile,
         context: &NetworkContext,
     ) -> Result<Option<Self>, WalletError> {
+        let Some(url) = &profile.oracle_provider_url else {
+            return Ok(None);
+        };
+        let requirements = profile.protection_requirements();
         #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(url) = &profile.oracle_provider_url
-            && let Some(client) = context.test_transport_routes().client(url.as_str())
-        {
+        if let Some(client) = context.test_transport_routes().client(url.as_str()) {
             return Ok(Some(Self {
                 client: client?,
                 authority: redact_url_authority(url.as_str()),
+                requirements,
+                primary_rpc_url: profile.rpc_url.clone(),
             }));
         }
         #[cfg(not(any(test, feature = "test-hooks")))]
         let _ = context;
-        Self::from_profile(profile)
+        Self::build_from_profile(profile, url.as_str(), requirements).map(Some)
+    }
+
+    /// Builds a write-evidence oracle client after enforcing the build guard,
+    /// context agreement, and protected provider preflight before client effects.
+    fn from_context_for_write(
+        profile: &Profile,
+        context: &NetworkContext,
+    ) -> Result<Option<Self>, WalletError> {
+        let requirements = profile.protection_requirements();
+        guard_mainnet_write_evidence(requirements)?;
+        check_profile_context(profile, context)?;
+        let Some(url) = &profile.oracle_provider_url else {
+            return Ok(None);
+        };
+        check_oracle_provider(profile, url.as_str())?;
+        Self::from_context(profile, context)
     }
 
     /// The oracle's client, for a caller that reads the oracle directly.
     pub(crate) fn into_client(self) -> StellarRpcClient {
         self.client
     }
+}
+
+pub(super) fn guard_mainnet_write_evidence(
+    requirements: ProtectionRequirements,
+) -> Result<(), WalletError> {
+    if requirements.chain().is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
+        return Err(NetworkError::MainnetWriteForbidden.into());
+    }
+    Ok(())
+}
+
+pub(super) fn invalid_context(reason: &'static str) -> WalletError {
+    ValidationError::ConfigInvalid {
+        component: "network_context",
+        reason: reason.to_owned(),
+    }
+    .into()
+}
+
+fn check_context_binding(
+    requirements: ProtectionRequirements,
+    primary_rpc_url: &str,
+    context: &NetworkContext,
+) -> Result<(), WalletError> {
+    if context.chain_id != requirements.chain()
+        || context.network_passphrase() != requirements.chain().network_passphrase()
+    {
+        return Err(invalid_context(
+            "network context does not match the profile chain or passphrase",
+        ));
+    }
+    if requirements.is_protected() && context.rpc_url != primary_rpc_url {
+        return Err(invalid_context(
+            "network context primary RPC URL does not match the protected profile",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_profile_context(
+    profile: &Profile,
+    context: &NetworkContext,
+) -> Result<(), WalletError> {
+    if profile.network_passphrase != profile.chain_id.network_passphrase() {
+        return Err(invalid_context(
+            "profile network passphrase does not match profile chain_id",
+        ));
+    }
+    check_context_binding(profile.protection_requirements(), &profile.rpc_url, context)
+}
+
+fn check_oracle_context(
+    oracle: &OracleEndpoint,
+    context: &NetworkContext,
+) -> Result<(), WalletError> {
+    check_context_binding(oracle.requirements, &oracle.primary_rpc_url, context)
+}
+
+fn check_oracle_provider(profile: &Profile, oracle_url: &str) -> Result<(), WalletError> {
+    if !profile.protection_requirements().is_protected() {
+        return Ok(());
+    }
+    check_profile_role_provider(profile, ProviderRole::Oracle, oracle_url).map_err(|error| {
+        error
+            .to_validation_error(&profile_name_for_approval(profile))
+            .into()
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -500,8 +617,11 @@ async fn classic_witness(
     tool: &'static str,
     timing: WitnessTiming,
 ) -> Result<CrossCheckOutcome, WalletError> {
-    match cross_check_requirement(
-        context.chain_id,
+    let requirements = profile.protection_requirements();
+    guard_mainnet_write_evidence(requirements)?;
+    check_profile_context(profile, context)?;
+    match cross_check_requirement_for_requirements(
+        requirements,
         value,
         thresholds,
         profile.oracle_provider_url.is_some(),
@@ -519,17 +639,10 @@ async fn classic_witness(
     let keys = classic::keys(&observations);
     let client = &oracle.client;
     let keys = keys.as_slice();
-    let answer = if subject.is_some() && context.chain_id.is_mainnet() {
-        read_with_mainnet_identity(&oracle, context, timing, tool, || {
-            client.witness_ledger_entries(keys)
-        })
-        .await?
-    } else {
-        read_with_retries(&oracle, context, timing, tool, || {
-            client.witness_ledger_entries(keys)
-        })
-        .await?
-    };
+    let answer = read_with_identity(&oracle, context, timing, tool, subject.is_some(), || {
+        client.witness_ledger_entries(keys)
+    })
+    .await?;
     let ledger = classic::compare_answer(&observations, keys, answer, &oracle.authority)?;
     let mut kinds: Vec<_> = observations.iter().map(|o| o.kind).collect();
     kinds.dedup();
@@ -549,109 +662,80 @@ fn warn_skipped(tool: &'static str, reason: CrossCheckSkip) {
         "cross-check skipped; configure the oracle and asset threshold in the profile");
 }
 
-/// Builds the oracle of a required witness and logs a shared provider.
-///
-/// The oracle shares the primary's provider host, or its provider record names
-/// the primary's operator: the witness still runs on a second client, and the
-/// WARN on the `policy.cross_check` target says that it is degraded to
-/// single-RPC verification.
+/// Builds the oracle of a required witness, enforcing protected provider rules
+/// before client effects and warning on degraded standard-testnet configurations.
 ///
 /// # Errors
-/// [`OracleEndpoint::from_context`]'s refusal, or
-/// `network.witness_unavailable` when the profile names no oracle.
+/// Protected build/context/URL/provider preflight refusals, credential refusals,
+/// client construction failures, or `network.witness_unavailable` when absent.
 fn required_oracle(
     profile: &Profile,
     context: &NetworkContext,
     tool: &'static str,
 ) -> Result<OracleEndpoint, WalletError> {
-    let oracle = OracleEndpoint::from_context(profile, context)?
+    let oracle = OracleEndpoint::from_context_for_write(profile, context)?
         .ok_or_else(|| unavailable(Reason::OracleNotConfigured))?;
-    if same_provider_host(
-        profile
-            .oracle_provider_url
-            .as_ref()
-            .map_or("", |url| url.as_str()),
-        &context.rpc_url,
-    ) {
-        tracing::warn!(target: "policy.cross_check", tool,
-            "oracle_provider_url shares the provider host of rpc_url; \
-             cross-check is degraded to single-RPC verification");
-    }
-    if let Some(providers) = &profile.providers
-        && let (Some(primary), Some(oracle)) = (&providers.primary, &providers.oracle)
-        && same_provider_operator(&oracle.operator, &primary.operator)
-    {
-        tracing::warn!(target: "policy.cross_check", tool,
-            "oracle provider record names the primary's operator; cross-check is degraded \
-             to single-RPC verification");
+    if !oracle.requirements.is_protected() {
+        if same_provider_host(
+            profile
+                .oracle_provider_url
+                .as_ref()
+                .map_or("", |url| url.as_str()),
+            &context.rpc_url,
+        ) {
+            tracing::warn!(target: "policy.cross_check", tool,
+                "oracle_provider_url shares the provider host of rpc_url; \
+                 cross-check is degraded to single-RPC verification");
+        }
+        if let Some(providers) = &profile.providers
+            && let (Some(primary), Some(oracle_record)) = (&providers.primary, &providers.oracle)
+            && same_provider_operator(&oracle_record.operator, &primary.operator)
+        {
+            tracing::warn!(target: "policy.cross_check", tool,
+                "oracle provider record names the primary's operator; cross-check is degraded \
+                 to single-RPC verification");
+        }
     }
     Ok(oracle)
 }
 
-/// Identifies the oracle, then runs `read` on it under the witness attempt
-/// policy, and returns the first answer.
+/// Identifies the oracle using its retained protection requirements, then runs
+/// `read` under the witness attempt policy.
 ///
-/// The identity check runs once, before the first read, inside the first
-/// attempt's budget. Each attempt has its own deadline. A transport fault is
-/// retried up to the attempt limit after the backoff; a credential refusal
-/// and an unusable answer end the loop at once, and an elapsed deadline
-/// refuses. The answer is returned unjudged: a comparison that disagrees
-/// never repeats the read.
-///
-/// # Errors
-/// `network.witness_unavailable` with the identity, deadline, transport, or
-/// answer reason; `network.rpc_credential_refused` for HTTP 401 or 403;
-/// the identity check's mainnet refusal on a mainnet profile.
-async fn read_with_retries<T, F, Fut>(
-    oracle: &OracleEndpoint,
-    context: &NetworkContext,
-    timing: WitnessTiming,
-    tool: &'static str,
-    read: F,
-) -> Result<T, WalletError>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, stellar_rpc_client::Error>>,
-{
-    read_with_identity(oracle, context, timing, tool, false, read).await
-}
-
-async fn read_with_mainnet_identity<T, F, Fut>(
-    oracle: &OracleEndpoint,
-    context: &NetworkContext,
-    timing: WitnessTiming,
-    tool: &'static str,
-    read: F,
-) -> Result<T, WalletError>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, stellar_rpc_client::Error>>,
-{
-    read_with_identity(oracle, context, timing, tool, true, read).await
-}
-
+/// The identity check runs once before the first read inside the first attempt's
+/// budget. Protected testnet (bound or unbound) and admitted bound mainnet use
+/// the strict requirements-aware probe. Feature-on unbound mainnet retains its
+/// ordinary probe and refuses a mainnet answer with no data read.
 async fn read_with_identity<T, F, Fut>(
     oracle: &OracleEndpoint,
     context: &NetworkContext,
     timing: WitnessTiming,
     tool: &'static str,
-    mainnet: bool,
+    admitted_bound: bool,
     mut read: F,
 ) -> Result<T, WalletError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, stellar_rpc_client::Error>>,
 {
+    guard_mainnet_write_evidence(oracle.requirements)?;
+    check_oracle_context(oracle, context)?;
     let mut deadline = Instant::now() + timing.attempt_budget;
-    let identity = if mainnet {
-        oracle.client.mainnet_endpoint_identity(deadline).await
+    let identity = if oracle.requirements.is_protected()
+        && (!oracle.requirements.chain().is_mainnet() || admitted_bound)
+    {
+        oracle
+            .client
+            .probe_endpoint(oracle.requirements, deadline)
+            .await
     } else {
         oracle
             .client
             .endpoint_identity(context.network_passphrase(), deadline)
             .await
     };
-    identity.map_err(|error| identity_error(error, &oracle.authority, context.chain_id))?;
+    identity
+        .map_err(|error| identity_error(error, &oracle.authority, oracle.requirements.chain()))?;
     let mut attempt = 1;
     loop {
         let response = timeout_at(deadline, read()).await.map_err(|_| {
@@ -695,13 +779,11 @@ where
     }
 }
 
-/// Reads the oracle's latest ledger on mainnet and bounds the primary's
-/// simulation ledger and the signature expiration with it, as checks 5 and 6
-/// of the Soroban comparison do.
+/// Reads the oracle's latest ledger on a protected profile and bounds the
+/// primary's simulation ledger and the signature expiration with it.
 ///
-/// The read runs under [`read_with_mainnet_identity`]: the oracle must answer
-/// the mainnet identity first, and the retry policy and refusals are the
-/// witness simulation's. No answer of the primary stands in for the oracle's.
+/// The read verifies the oracle's actual-chain identity and supported protocol
+/// first, then queries `getLatestLedger` and applies [`soroban::compare_ledger`].
 ///
 /// # Errors
 /// `simulation.divergence` with `LedgerSkew` or `Expiration`;
@@ -715,7 +797,7 @@ async fn oracle_ledger_bound(
     tool: &'static str,
 ) -> Result<(), WalletError> {
     let client = &oracle.client;
-    let answer = read_with_mainnet_identity(oracle, context, timing, tool, move || {
+    let answer = read_with_identity(oracle, context, timing, tool, true, move || {
         client.witness_latest_ledger()
     })
     .await?;
@@ -740,7 +822,7 @@ async fn oracle_ledger_bound(
 pub enum SorobanCrossCheck {
     /// The value is below its threshold.
     NotRequired,
-    /// Testnet continues without a comparison for this reason.
+    /// Standard testnet continues without a comparison for this reason.
     Skipped(CrossCheckSkip),
     /// The oracle simulates the payment before it is signed.
     Required {
@@ -773,21 +855,28 @@ impl SorobanCrossCheck {
     /// Applies the requirement rule to `value` and builds the oracle client
     /// when the witness is required, without sending a request.
     ///
-    /// A skipped witness logs its reason, and a required one logs an oracle
-    /// that shares the primary's provider, on the `policy.cross_check` target.
+    /// A skipped witness logs its reason on the `policy.cross_check` target.
+    /// Standard profiles log a warning there when a required oracle shares the
+    /// primary's host or operator. Protected profiles refuse shared providers.
     ///
     /// # Errors
-    /// The rule's mainnet refusals; `network.witness_unavailable` with
-    /// `ClientConstruction` for an oracle client that cannot be built; a
-    /// credential error of the oracle's provider record with its own code.
+    /// Mainnet without `mainnet-write` refuses before credential or client effects.
+    /// Mainnet and protected testnet refuse missing required oracles or asset thresholds.
+    /// Context chain or passphrase mismatches refuse, as does a protected primary URL mismatch.
+    /// A required protected oracle also refuses invalid URLs or provider attestations.
+    /// An oracle client construction failure returns `network.witness_unavailable`
+    /// with `ClientConstruction`. Oracle credential errors retain their own codes.
     pub fn prepare(
         profile: &Profile,
         context: &NetworkContext,
         value: CrossCheckValue<'_>,
         tool: &'static str,
     ) -> Result<Self, WalletError> {
-        match cross_check_requirement(
-            context.chain_id,
+        let requirements = profile.protection_requirements();
+        guard_mainnet_write_evidence(requirements)?;
+        check_profile_context(profile, context)?;
+        match cross_check_requirement_for_requirements(
+            requirements,
             value,
             &ThresholdSet::from_profile(profile),
             profile.oracle_provider_url.is_some(),
@@ -855,20 +944,20 @@ impl SorobanCrossCheck {
                 tool,
             } => (oracle, context, *tool),
         };
+        guard_mainnet_write_evidence(oracle.requirements)?;
+        check_oracle_context(oracle, context)?;
         let primary = soroban::Primary::decode(&inputs)?;
         let client = &oracle.client;
         let envelope = inputs.envelope;
-        let answer = if subject.is_some() && context.chain_id.is_mainnet() {
-            read_with_mainnet_identity(oracle, context, timing, tool, move || {
-                client.witness_simulate(envelope)
-            })
-            .await?
-        } else {
-            read_with_retries(oracle, context, timing, tool, move || {
-                client.witness_simulate(envelope)
-            })
-            .await?
-        };
+        let answer = read_with_identity(
+            oracle,
+            context,
+            timing,
+            tool,
+            subject.is_some(),
+            move || client.witness_simulate(envelope),
+        )
+        .await?;
         soroban::compare(&primary, &inputs, &answer, &oracle.authority)?;
         Ok(CrossCheckOutcome::Passed(CrossCheckWitness {
             authority: oracle.authority.clone(),

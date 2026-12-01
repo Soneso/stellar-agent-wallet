@@ -1845,7 +1845,7 @@ async fn seed_observable_intent(
     std::fs::write(
         directory.join(format!("{PROFILE}.toml")),
         format!(
-            "chain_id = \"stellar:testnet\"\nrpc_url = {:?}\nsecondary_rpc_url = {:?}\n",
+            "version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = {:?}\nsecondary_rpc_url = {:?}\n",
             endpoint.uri(),
             second_loopback_host(&endpoint.uri()),
         ),

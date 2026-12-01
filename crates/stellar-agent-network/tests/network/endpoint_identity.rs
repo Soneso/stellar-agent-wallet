@@ -1,11 +1,11 @@
-//! `StellarRpcClient::endpoint_identity` against a mocked Stellar RPC
-//! endpoint.
+//! Profile-aware and compatibility endpoint probes against a mocked Stellar RPC.
 //!
-//! The check asks `getNetwork` once per attempt and decides, in order: an
+//! The legacy check asks `getNetwork` once per attempt and decides, in order: an
 //! endpoint reporting mainnet, a passphrase other than the expected one, and
 //! the protocol rule. These tests pin each outcome, the request count behind
-//! it, the authority the identity carries, and the warning a test network
-//! outside the supported protocol range produces.
+//! it, the authority the identity carries, and warning-only standard testnet
+//! protocol handling. Profile-aware protected probes enforce the actual chain
+//! and the supported protocol range.
 
 #![allow(
     clippy::unwrap_used,
@@ -30,6 +30,235 @@ use stellar_agent_test_support::signed_envelope::{
 use stellar_agent_test_support::{EchoIdResponder, WarningCapture, rpc_request_count};
 use wiremock::matchers::{body_partial_json, method};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+/// A standard-protection testnet probe outside the supported protocol range
+/// yields the testnet identity with one warning and no refusal.
+#[tokio::test]
+async fn standard_probe_on_testnet_warns_outside_supported_protocol_range() {
+    use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting};
+    let requirements =
+        ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::Standard)).unwrap();
+    for (version, warns) in [(28, true), (29, false), (30, false), (31, true)] {
+        let server = serve_get_network(network(TESTNET_PASSPHRASE, version)).await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let (warnings, guard) = WarningCapture::capture(Some("stellar_agent_network"));
+        let found = client
+            .probe_endpoint(
+                requirements,
+                tokio::time::Instant::now() + GENEROUS_DEADLINE,
+            )
+            .await
+            .unwrap();
+        drop(guard);
+
+        assert_eq!(found.chain_id(), Some(Caip2::Testnet));
+        assert_eq!(found.protocol_version(), version);
+        assert_eq!(found.client_id(), client.id());
+        assert_eq!(found.authority(), server.uri());
+        if warns {
+            assert_one_protocol_warning(&warnings.seen(), version);
+        } else {
+            assert!(warnings.seen().is_empty(), "{:?}", warnings.seen());
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn protected_probe_uses_actual_chain_and_strict_protocol() {
+    use stellar_agent_core::mainnet::fact::{FACT_LABEL_ENDPOINT, FactDigest};
+    for chain in [Caip2::Testnet, Caip2::Mainnet] {
+        for version in [28, 29, 30, 31] {
+            let server = serve_get_network(network(chain.network_passphrase(), version)).await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let requirements = stellar_agent_core::profile::ProtectionRequirements::derive(
+                chain,
+                Some(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent),
+            )
+            .unwrap();
+            let result = client
+                .probe_endpoint(
+                    requirements,
+                    tokio::time::Instant::now() + GENEROUS_DEADLINE,
+                )
+                .await;
+            if chain.is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "network.mainnet_write_forbidden"
+                );
+                assert_eq!(server.received_requests().await.unwrap().len(), 0);
+                continue;
+            }
+            if [29, 30].contains(&version) {
+                let identity = result.unwrap();
+                assert_eq!(identity.chain_id(), Some(chain));
+                assert_eq!(identity.protocol_version(), version);
+                assert_eq!(identity.client_id(), client.id());
+                assert_eq!(identity.authority(), server.uri());
+                let mut digest = FactDigest::new(FACT_LABEL_ENDPOINT);
+                digest
+                    .present(true)
+                    .bytes(chain.caip2_str().as_bytes())
+                    .u32(version)
+                    .bytes(server.uri().as_bytes())
+                    .u64(client.id());
+                assert_eq!(identity.fact_digest(), digest.finish());
+
+                let second = StellarRpcClient::new(&server.uri()).unwrap();
+                assert_ne!(client.id(), second.id());
+                let second_identity = second
+                    .probe_endpoint(
+                        requirements,
+                        tokio::time::Instant::now() + GENEROUS_DEADLINE,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(second_identity.client_id(), second.id());
+                assert_ne!(second_identity.client_id(), identity.client_id());
+                assert_ne!(second_identity.fact_digest(), identity.fact_digest());
+                assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            } else {
+                assert!(
+                    matches!(result, Err(WalletError::Network(NetworkError::UnsupportedProtocolVersion { protocol_version, supported_min: 29, supported_max: 30 })) if protocol_version == version)
+                );
+                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn requirements_probe_preserves_passphrase_and_transport_refusals() {
+    use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting};
+    {
+        let server = serve_get_network(network(MAINNET_PASSPHRASE, 31)).await;
+        let (warnings, guard) = WarningCapture::capture(Some("stellar_agent_network"));
+        let result = identity(&server, TESTNET_PASSPHRASE).await;
+        drop(guard);
+        assert!(
+            matches!(
+                result,
+                Err(WalletError::Network(NetworkError::MainnetWriteForbidden))
+            ),
+            "{result:?}"
+        );
+        assert!(warnings.seen().is_empty(), "{:?}", warnings.seen());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+    for setting in [
+        ProtectionSetting::Standard,
+        ProtectionSetting::MainnetEquivalent,
+    ] {
+        let requirements = ProtectionRequirements::derive(Caip2::Testnet, Some(setting)).unwrap();
+        for (passphrase, code) in [
+            (MAINNET_PASSPHRASE, "network.mainnet_write_forbidden"),
+            ("UNKNOWN_SENTINEL", "network.endpoint_network_mismatch"),
+        ] {
+            let server = serve_get_network(network(passphrase, 31)).await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let error = client
+                .probe_endpoint(
+                    requirements,
+                    tokio::time::Instant::now() + GENEROUS_DEADLINE,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), code);
+            assert!(!format!("{error:?} {error}").contains("UNKNOWN_SENTINEL"));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+        for status in [401, 403] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("SECRET_SENTINEL"))
+                .mount(&server)
+                .await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let error = client
+                .probe_endpoint(
+                    requirements,
+                    tokio::time::Instant::now() + GENEROUS_DEADLINE,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, WalletError::Network(NetworkError::RpcCredentialRejected { status: actual, .. }) if actual == status)
+            );
+            assert!(!format!("{error:?} {error}").contains("SECRET_SENTINEL"));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+        for result in [
+            json!({"passphrase":TESTNET_PASSPHRASE}),
+            json!({"passphrase":TESTNET_PASSPHRASE, "protocolVersion":"SECRET_SENTINEL"}),
+        ] {
+            let server = serve_get_network(result).await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            assert_eq!(
+                client
+                    .probe_endpoint(
+                        requirements,
+                        tokio::time::Instant::now() + GENEROUS_DEADLINE
+                    )
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "network.endpoint_identity_unavailable"
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
+    let protected =
+        ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::MainnetEquivalent))
+            .unwrap();
+    for status in [429u16, 500] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "getNetwork"})))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let result = client
+            .probe_endpoint(protected, tokio::time::Instant::now() + GENEROUS_DEADLINE)
+            .await;
+        expect_unavailable(result, &server);
+        assert_eq!(
+            rpc_request_count(&server, "getNetwork").await,
+            5,
+            "{status}"
+        );
+    }
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": "getNetwork"})))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let client = StellarRpcClient::new(&server.uri()).unwrap();
+    let result = client
+        .probe_endpoint(
+            protected,
+            tokio::time::Instant::now() - Duration::from_secs(1),
+        )
+        .await;
+    expect_unavailable(result, &server);
+    assert!(rpc_request_count(&server, "getNetwork").await <= 1);
+}
+
+#[tokio::test]
+async fn oracle_read_identity_remains_available_without_write_capability() {
+    let server = serve_get_network(network(MAINNET_PASSPHRASE, 30)).await;
+    let client = StellarRpcClient::new(&server.uri()).unwrap();
+    stellar_agent_network::MainnetOracle::verify(
+        &client,
+        tokio::time::Instant::now() + GENEROUS_DEADLINE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
 
 /// A network whose passphrase names neither testnet nor mainnet.
 const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
@@ -343,7 +572,7 @@ async fn a_matching_custom_network_yields_no_chain_and_warns_only_outside_the_ra
     }
 }
 
-/// A testnet endpoint outside the supported range passes with exactly one
+/// A legacy testnet probe outside the supported range passes with exactly one
 /// warning carrying the version and the range; inside the range it emits
 /// none.
 #[tokio::test]

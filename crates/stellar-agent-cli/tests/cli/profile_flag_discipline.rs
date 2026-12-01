@@ -767,32 +767,18 @@ fn identifier_call(line: &str, needle: &str) -> bool {
     })
 }
 
-/// Every seed and Ledger resolver holds its signer to the enrolled identity.
-///
-/// The testnet-shaped resolvers call `require_enrolled_signer` after
-/// selecting the signer. The mainnet ceremony is held to the key the
-/// enrolled proof read before the confirmation: `ledger_signer` opens the
-/// Ledger against the enrolled source, and is the only resolver without the
-/// call. Mainnet reads no seed from the environment, so no mainnet resolver
-/// calls `resolve_software_signer_from_env`.
+/// Exact call census, not a control-flow proof. Private tokens and the
+/// per-resolver boundary tests prove ordering; enrollment exemptions are
+/// limited to their named functions.
 #[test]
 fn every_seed_and_ledger_resolver_checks_enrollment() {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&root, &mut files);
-    let mut resolvers = BTreeSet::new();
-    let mut checks = BTreeSet::new();
+    let mut actual = BTreeMap::<(String, String), [usize; 4]>::new();
     for path in files {
         let relative = relative_path(&path, &root);
-        if [
-            "commands/profile/enroll_signer.rs",
-            "commands/profile/enroll_owner_key.rs",
-        ]
-        .contains(&relative.as_str())
-        {
-            continue;
-        }
         let source = std::fs::read_to_string(&path).expect("source");
         let production = strip_test_modules(&clean_source(&source));
         let mut function = "";
@@ -801,36 +787,110 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
                 function = rest.split(['(', '<', ' ']).next().expect("function name");
                 continue;
             }
-            let key = (relative.clone(), function.to_owned());
-            if [
-                "resolve_software_signer_from_env(",
-                "signer_from_ledger(",
-                "HardwareSigningKey::native(",
+            for (index, calls) in [
+                &[
+                    "resolve_software_signer_from_env(",
+                    "resolve_software_signer_from_snapshot(",
+                    "signer_from_ledger(",
+                    "HardwareSigningKey::native(",
+                    "ledger_signer(",
+                ][..],
+                &[
+                    "software_signer_after_preflight(",
+                    "hardware_signer_after_preflight(",
+                    "ledger_signer_after_preflight(",
+                ],
+                &["runtime_signer_preflight("],
+                &["require_enrolled_signer("],
             ]
             .iter()
-            .any(|needle| identifier_call(line, needle))
+            .enumerate()
             {
-                resolvers.insert(key.clone());
-            }
-            if identifier_call(line, "require_enrolled_signer(") {
-                checks.insert(key);
+                for call in *calls {
+                    if identifier_call(line, call) {
+                        actual
+                            .entry((relative.clone(), function.to_owned()))
+                            .or_default()[index] += 1;
+                    }
+                }
             }
         }
     }
-    let held_to_the_enrolled_proof = BTreeSet::from([(
-        "common/signer_ceremony.rs".to_owned(),
-        "ledger_signer".to_owned(),
-    )]);
-    assert!(
-        checks.is_disjoint(&held_to_the_enrolled_proof),
-        "the mainnet ceremony compares with the enrolled proof, not with a second fetch"
-    );
-    let expected: BTreeSet<_> = checks.union(&held_to_the_enrolled_proof).cloned().collect();
+    let expected = [
+        (
+            "commands/profile/enroll_signer.rs",
+            "run_with_dependencies",
+            [1, 0, 0, 0],
+        ),
+        (
+            "commands/profile/enroll_owner_key.rs",
+            "run_with_dependencies",
+            [1, 0, 0, 0],
+        ),
+        (
+            "common/signer_ceremony.rs",
+            "resolve_software_signer_from_env",
+            [1, 0, 0, 0],
+        ),
+        (
+            "common/signer_ceremony.rs",
+            "software_signer_after_preflight",
+            [1, 0, 0, 0],
+        ),
+        (
+            "common/signer_ceremony.rs",
+            "hardware_signer_after_preflight",
+            [1, 0, 0, 0],
+        ),
+        (
+            "common/signer_ceremony.rs",
+            "ledger_signer_after_preflight",
+            [1, 0, 0, 0],
+        ),
+        ("common/signer_ceremony.rs", "ledger_signer", [1, 0, 0, 0]),
+        ("common/signer_ceremony.rs", "mainnet_signer", [1, 0, 0, 0]),
+        (
+            "common/signer_ceremony.rs",
+            "resolve_deployer_keypair",
+            [0, 2, 2, 1],
+        ),
+        ("commands/pay.rs", "sign_envelope", [0, 2, 2, 1]),
+        ("commands/claim.rs", "sign_envelope", [0, 2, 2, 1]),
+        ("commands/accounts/create.rs", "sign_envelope", [0, 2, 2, 1]),
+        (
+            "commands/smart_account/common.rs",
+            "resolve_signer_for_role",
+            [0, 2, 2, 1],
+        ),
+        (
+            "commands/smart_account/execute.rs",
+            "resolve_rule_signer",
+            [0, 1, 1, 1],
+        ),
+    ]
+    .into_iter()
+    .map(|(file, function, counts)| ((file.to_owned(), function.to_owned()), counts))
+    .collect();
     assert_eq!(
-        resolvers, expected,
-        "each seed and Ledger resolver must check enrollment once after selecting the signer"
+        actual, expected,
+        "every resolver and enrollment exception has an exact file/function census"
     );
-    assert_eq!(resolvers.len(), 7, "exact resolver inventory");
+    let file = "commands/smart_account/execute.rs";
+    let source = std::fs::read_to_string(root.join(file)).expect("execute source");
+    stellar_agent_test_support::source_order::assert_calls_in_order(
+        file,
+        &source,
+        "pub async fn run(",
+        &[
+            "ensure_not_halted(",
+            "network_context_for_command(",
+            "validate_execute_inputs(",
+            "open_audit_writer(",
+            "resolve_rule_signer(",
+            "resolve_signer_for_role(",
+            "EnrolledRole::FeePayer",
+        ],
+    );
 }
 
 #[test]

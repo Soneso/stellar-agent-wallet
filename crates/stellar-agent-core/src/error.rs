@@ -2100,19 +2100,17 @@ pub enum ValidationError {
     )]
     MainnetSecretEnvRefused,
 
-    /// A mainnet profile sets no per-operation classic fee cap.
+    /// A protected profile lacks the required per-operation classic fee cap.
     ///
-    /// A classic stage on a mainnet profile checks its per-operation fee
-    /// against `classic_max_fee_per_op_stroops` before it signs or sends, and
-    /// refuses when the profile sets no cap, so no fee reaches the network
-    /// unbounded.
+    /// Protected classic preparation checks `classic_max_fee_per_op_stroops`,
+    /// and signed protected classic writes require a signed policy fee cap.
     ///
     /// # Wire code
     ///
     /// `"validation.mainnet_fee_cap_required"`.
     #[error(
-        "the mainnet profile sets no classic_max_fee_per_op_stroops; set the per-operation fee \
-         cap in the profile file"
+        "the protected profile lacks a required classic per-operation fee cap; set \
+         classic_max_fee_per_op_stroops in the profile file and in the signed policy"
     )]
     MainnetFeeCapRequired,
 
@@ -2996,13 +2994,13 @@ pub enum NetworkError {
         reason: String,
     },
 
-    /// A mainnet RPC endpoint reports a protocol version outside the range
+    /// A protected profile probe reports a protocol version outside the range
     /// this release supports.
     ///
     /// A release adds a protocol version to its supported range only after
-    /// its testnet acceptance tests ran against that version. On testnet and
-    /// on any other network, a version outside the range is logged as a
-    /// warning instead. Ordinary submission refuses an endpoint reporting
+    /// its testnet acceptance tests ran against that version. Standard testnet
+    /// and matching custom-passphrase probes log a warning outside the range.
+    /// Ordinary submission refuses an endpoint reporting
     /// mainnet with [`NetworkError::MainnetWriteForbidden`] before this check
     /// runs; authorized mainnet submission refuses a version outside the
     /// range.
@@ -3126,8 +3124,8 @@ pub enum WitnessUnavailableReason {
     OracleNotConfigured,
     /// The asset has no threshold.
     ///
-    /// On mainnet a token threshold applies only from the signed policy, so
-    /// the remedy names both tables.
+    /// Protected profiles require a signed token threshold; standard profiles
+    /// may use the profile threshold table.
     #[error(
         "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; on \
          mainnet add it to [mainnet.cross_check_thresholds] of the signed policy, on other \
@@ -3458,7 +3456,7 @@ pub enum AuthError {
     #[error("the user refused the signing request on the hardware device")]
     HardwareUserRefused,
 
-    /// The mainnet profile has no valid enrolled signer pin.
+    /// The protected profile has no valid enrolled signer pin.
     #[error("{}", if *reason == "malformed" {
         format!("profile `{profile}` has a malformed `mcp_signer_default.account`; correct the profile file, then run `stellar-agent profile enroll-signer --profile {profile}`")
     } else {
@@ -3471,7 +3469,7 @@ pub enum AuthError {
         reason: &'static str,
     },
 
-    /// The enrolled signer identity cannot serve as a mainnet signer: the
+    /// The enrolled signer identity cannot serve as a protected signer: the
     /// stored profile disagrees with the loaded one, or the identity record
     /// is absent, unreadable, or names another key, role, profile, chain or owner.
     ///
@@ -3507,7 +3505,7 @@ pub enum AuthError {
         source_flag: Option<&'static str>,
     },
 
-    /// The resolved signer differs from the mainnet profile's enrolled key.
+    /// The resolved signer differs from the protected profile's enrolled key.
     #[error("signer `{derived}` is not the enrolled signer `{enrolled}` of profile `{profile}`")]
     EnrolledSignerMismatch {
         /// The selected profile name.
@@ -3592,7 +3590,8 @@ fn format_enrolled_identity_unusable(
         }
         "unbound" | "owner_mismatch" | "binding_signature_invalid" => format!(
             "the enrolled signer identity of profile `{profile}` cannot be used ({reason}); \
-             run `stellar-agent profile bind-signer --profile {profile} --owner-secret-env <VAR>`"
+             on mainnet, run `stellar-agent profile bind-signer --profile {profile} --owner-secret-env <VAR>`; \
+             protected-testnet binding is unavailable until its ceremony is delivered"
         ),
         _ => {
             format!("the enrolled signer identity of profile `{profile}` cannot be used ({reason})")
@@ -5536,8 +5535,8 @@ mod tests {
         );
         assert_eq!(
             ValidationError::MainnetFeeCapRequired.to_string(),
-            "the mainnet profile sets no classic_max_fee_per_op_stroops; set the per-operation \
-             fee cap in the profile file"
+            "the protected profile lacks a required classic per-operation fee cap; set \
+             classic_max_fee_per_op_stroops in the profile file and in the signed policy"
         );
         assert_eq!(
             ValidationError::FeeTotalOverflow { op_count: 57 }.to_string(),
@@ -5975,6 +5974,11 @@ mod tests {
             };
             let msg = err.to_string();
             assert!(msg.contains(reason), "{msg}");
+            assert!(msg.contains("on mainnet, run"), "{msg}");
+            assert!(
+                msg.contains("protected-testnet binding is unavailable"),
+                "{msg}"
+            );
             assert!(
                 msg.contains(
                     "stellar-agent profile bind-signer --profile ops --owner-secret-env <VAR>"

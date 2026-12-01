@@ -1527,6 +1527,366 @@ async fn the_contract_transfer_fee_cap_bounds_a_soroban_fee() {
     );
 }
 
+fn signed_protected_policy(
+    fx: &Fixture,
+    profile: &Profile,
+    classic_cap: u32,
+    contract_cap: Option<u32>,
+) -> stellar_agent_core::mainnet::verified_policy::VerifiedPolicy {
+    use stellar_agent_core::policy::v1::canonical::canonical_bytes;
+    use stellar_agent_core::policy::v1::signature::{digest, sign};
+    use stellar_agent_core::policy::v1::verified::{
+        OwnerKeySource, PinMode, PolicyLoad, load_verified_policy,
+    };
+    let profile_name = stellar_agent_core::profile::name::profile_name_for_approval(profile);
+    let contract_line = contract_cap.map_or_else(String::new, |cap| {
+        format!("contract_transfer_max_fee_stroops = {cap}\n")
+    });
+    let chain = profile.chain_id.caip2_str();
+    let body = format!(
+        "version = 2\n\
+         scope = \"profile:{profile_name}\"\n\
+         sequence = 1\n\
+         {contract_line}\
+         [mainnet]\n\
+         chain = \"{chain}\"\n\
+         endpoint_host = \"primary.example\"\n\
+         oracle_host = \"oracle.example\"\n\
+         profile = \"{profile_name}\"\n\
+         installation_nonce_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n\
+         classic_max_fee_per_op_stroops = {classic_cap}\n\
+         authorization_ttl_seconds = 60\n\
+         approval_credentials = [\n\
+           {{ credential_id_b64url = \"WlpaWlpaWlpaWlpaWlpaWg\", public_key_sec1_b64url = \"BEYtuhrk_BqWi02s8gzdbb4frjSqlxUUpj00BcPRz9ODtYu7CMEzg0KMWFPHHEyFHhNLBWgh5Gj-Cpd6v0MT3eE\" }}\n\
+         ]\n\
+         [mainnet.cross_check_thresholds]\n\
+         native = \"10000000000\"\n\
+         [[rules]]\n\
+         match = {{ tool = \"stellar_pay\", chain = \"{chain}\" }}\n\
+         criteria = [\n\
+           {{ kind = \"asset_allowlist\", assets = [\"native\"] }},\n\
+           {{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [\"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"] }},\n\
+           {{ kind = \"per_tx_cap\", asset = \"native\", max_stroops = \"100\" }},\n\
+           {{ kind = \"per_period_cap\", window = \"1d\", asset = \"native\", max_stroops = \"200\" }},\n\
+           {{ kind = \"rate_limit\", window = \"1d\", max_calls = 10 }},\n\
+         ]\n\
+         decision = \"require_approval\"\n\
+         allow_opaque_signing = false\n\
+         ttl_secs = 3600\n\
+         reason = \"review\"\n"
+    );
+    let key = ed25519_dalek::SigningKey::from_bytes(&[31; 32]);
+    let public = key.verifying_key().to_bytes();
+    let path = fx.dir.path().join("protected-policy.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+            g(public),
+            stellar_agent_core::hex::encode(&sign(&digest(&canonical_bytes(&body).unwrap()), &key))
+        ),
+    )
+    .unwrap();
+    let mut load_profile = profile.clone();
+    load_profile.policy.engine = stellar_agent_core::profile::schema::PolicyEngineKind::V1;
+    load_verified_policy(
+        &PolicyLoad {
+            path: &path,
+            profile: &load_profile,
+            profile_name: &profile_name,
+            owner_pubkey: &public,
+            owner_source: OwnerKeySource::Keyring,
+            window_path: &fx.dir.path().join("protected-state.window"),
+        },
+        PolicyStateStore::new(),
+        PinMode::CompareOnly,
+    )
+    .unwrap()
+}
+
+fn protected_fee_profile(key: [u8; 32], mainnet: bool, stored_cap: Option<u32>) -> Profile {
+    use stellar_agent_core::profile::{
+        ProtectionSetting,
+        schema::{PrimaryProviderRecord, ProviderRecord},
+    };
+    let mut profile = if mainnet {
+        Profile::builder_mainnet_named(
+            "prot-fee",
+            "https://primary.example/rpc",
+            "svc-s43fx",
+            &g(key),
+            "n-svc",
+            "n-acct",
+        )
+        .primary_provider(PrimaryProviderRecord::new("Primary Op", "primary.example"))
+        .oracle_provider_url("https://oracle.example/rpc".parse::<url::Url>().unwrap())
+        .oracle_provider(ProviderRecord::new("Oracle Op", "oracle.example", true))
+        .build()
+    } else {
+        Profile::builder_testnet_named("prot-fee", "svc-s43fx", &g(key), "n-svc", "n-acct")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .rpc_url("https://primary.example/rpc")
+            .primary_provider(PrimaryProviderRecord::new("Primary Op", "primary.example"))
+            .oracle_provider_url("https://oracle.example/rpc".parse::<url::Url>().unwrap())
+            .oracle_provider(ProviderRecord::new("Oracle Op", "oracle.example", true))
+            .build()
+    };
+    profile.classic_max_fee_per_op_stroops = stored_cap;
+    profile
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn sep43_wide_fee_requires_cap() {
+    use stellar_agent_core::policy::transaction_effects::FeeEffect;
+
+    let mut fx = Fixture::new(tools(false)).await;
+    // Total 8,589,934,592 stroops over 2 fee operations => per_op = 4,294,967,296 (u32::MAX + 1).
+    let wide = FeeEffect {
+        total_stroops: 8_589_934_592,
+        operation_count: 2,
+        resource_fee_stroops: None,
+    };
+
+    // Standard testnet without cap permits the wide fee.
+    Arc::make_mut(&mut fx.server.profile).classic_max_fee_per_op_stroops = None;
+    assert!(fx.server.sep43_fee_check(&wide).is_ok());
+
+    // Standard testnet with a stored cap refuses with full u64 per_op.
+    Arc::make_mut(&mut fx.server.profile).classic_max_fee_per_op_stroops = Some(500);
+    let err = fx.server.sep43_fee_check(&wide).unwrap_err();
+    let (code, message) = refused(&err.into_result().unwrap());
+    assert_eq!(code, "fees.percentile_exceeds_cap");
+    assert!(message.contains("4294967296"), "{message}");
+
+    // Protected testnet and mainnet refuse missing/stored-only signed caps BEFORE wide comparison,
+    // and enforce narrow/wide/ceil bounds when a verified signed cap exists.
+    for is_mainnet in [false, true] {
+        let base_profile = protected_fee_profile(fx.key, is_mainnet, None);
+        fx.server.context.chain_id = base_profile.chain_id;
+        fx.server.verified_policy = None;
+        for stored in [None, Some(500)] {
+            let mut profile = base_profile.clone();
+            profile.classic_max_fee_per_op_stroops = stored;
+            fx.server.profile = Arc::new(profile);
+            let err = fx.server.sep43_fee_check(&wide).unwrap_err();
+            let (code, _) = refused(&err.into_result().unwrap());
+            assert_eq!(
+                code, "validation.mainnet_fee_cap_required",
+                "mainnet={is_mainnet} stored={stored:?}"
+            );
+        }
+
+        // With a verified signed classic cap of 500, wide refuses with full u64 per_op,
+        // and narrow/ceil boundaries compare exact per-op stroops.
+        let profile = protected_fee_profile(fx.key, is_mainnet, Some(1_000));
+        let policy = signed_protected_policy(&fx, &profile, 500, None);
+        fx.server.profile = Arc::new(profile);
+        fx.server.verified_policy = Some(Arc::new(policy));
+
+        let err = fx.server.sep43_fee_check(&wide).unwrap_err();
+        let (code, message) = refused(&err.into_result().unwrap());
+        assert_eq!(code, "fees.percentile_exceeds_cap");
+        assert!(message.contains("4294967296"), "{message}");
+        assert!(message.contains("500"), "{message}");
+
+        // Ceiling division: 1000 / 2 = 500 passes; 1001 / 2 = 501 refuses.
+        let ceil_ok = FeeEffect {
+            total_stroops: 1_000,
+            operation_count: 2,
+            resource_fee_stroops: None,
+        };
+        let ceil_over = FeeEffect {
+            total_stroops: 1_001,
+            operation_count: 2,
+            resource_fee_stroops: None,
+        };
+        assert!(fx.server.sep43_fee_check(&ceil_ok).is_ok());
+        let err = fx.server.sep43_fee_check(&ceil_over).unwrap_err();
+        let (code, _) = refused(&err.into_result().unwrap());
+        assert_eq!(code, "fees.percentile_exceeds_cap");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn unsigned_preparation_keeps_stored_cap_check() {
+    use stellar_agent_core::error::FeeSource;
+
+    let mut fx = Fixture::new(tools(false)).await;
+    let client =
+        stellar_agent_network::StellarRpcClient::new("https://primary.example/rpc").unwrap();
+
+    for is_mainnet in [false, true] {
+        // Without signed policy: unsigned preparation requires and enforces stored cap,
+        // while signed commit check_write_fee requires a signed cap on protected profiles.
+        let profile_stored = protected_fee_profile(fx.key, is_mainnet, Some(500));
+        fx.server.context.chain_id = profile_stored.chain_id;
+        fx.server.profile = Arc::new(profile_stored.clone());
+        fx.server.verified_policy = None;
+
+        let ok = fx
+            .server
+            .resolve_classic_policy_fee(&client, Some("500"))
+            .await
+            .unwrap();
+        assert_eq!(ok.per_op_stroops, 500);
+        let over = fx
+            .server
+            .resolve_classic_policy_fee(&client, Some("501"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused(&over.into_result().unwrap()).0,
+            "fees.percentile_exceeds_cap"
+        );
+        assert_eq!(
+            fx.server
+                .check_write_fee(500, FeeSource::Envelope)
+                .unwrap_err()
+                .code(),
+            "validation.mainnet_fee_cap_required"
+        );
+
+        // Missing stored cap refuses unsigned preparation on protected profiles.
+        let profile_none = protected_fee_profile(fx.key, is_mainnet, None);
+        fx.server.profile = Arc::new(profile_none);
+        let missing = fx
+            .server
+            .resolve_classic_policy_fee(&client, Some("100"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused(&missing.into_result().unwrap()).0,
+            "validation.mainnet_fee_cap_required"
+        );
+
+        // With signed cap tighter than stored (300 vs 500), both preparation and commit enforce 300.
+        let policy = signed_protected_policy(&fx, &profile_stored, 300, None);
+        fx.server.profile = Arc::new(profile_stored);
+        fx.server.verified_policy = Some(Arc::new(policy));
+        let ok = fx
+            .server
+            .resolve_classic_policy_fee(&client, Some("300"))
+            .await
+            .unwrap();
+        assert_eq!(ok.per_op_stroops, 300);
+        let over = fx
+            .server
+            .resolve_classic_policy_fee(&client, Some("301"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused(&over.into_result().unwrap()).0,
+            "fees.percentile_exceeds_cap"
+        );
+        assert!(fx.server.check_write_fee(300, FeeSource::Envelope).is_ok());
+        assert_eq!(
+            fx.server
+                .check_write_fee(301, FeeSource::Envelope)
+                .unwrap_err()
+                .code(),
+            "fees.percentile_exceeds_cap"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn sep43_protected_contract_cap_and_latch() {
+    use stellar_agent_core::policy::transaction_effects::FeeEffect;
+
+    let mut fx = Fixture::new(tools(false)).await;
+    let soroban_fee = FeeEffect {
+        total_stroops: 500_100,
+        operation_count: 1,
+        resource_fee_stroops: Some(500_000),
+    };
+
+    // Production sep43_fee_check isolates the protected contract fee cap when classic cap passes.
+    for is_mainnet in [false, true] {
+        let profile = protected_fee_profile(fx.key, is_mainnet, Some(1_000));
+        fx.server.context.chain_id = profile.chain_id;
+        fx.server.profile = Arc::new(profile.clone());
+
+        // Signed classic cap present, signed contract cap absent -> refuses contract cap required.
+        let no_contract_cap = signed_protected_policy(&fx, &profile, 1_000, None);
+        fx.server.verified_policy = Some(Arc::new(no_contract_cap));
+        let err = fx.server.sep43_fee_check(&soroban_fee).unwrap_err();
+        assert_eq!(
+            refused(&err.into_result().unwrap()).0,
+            "validation.contract_transfer_fee_cap_required"
+        );
+
+        // Signed contract cap at exact total (500_100) passes; 1 stroop above refuses.
+        let exact_contract_cap = signed_protected_policy(&fx, &profile, 1_000, Some(500_100));
+        fx.server.verified_policy = Some(Arc::new(exact_contract_cap));
+        assert!(fx.server.sep43_fee_check(&soroban_fee).is_ok());
+
+        let over_contract = FeeEffect {
+            total_stroops: 500_101,
+            operation_count: 1,
+            resource_fee_stroops: Some(500_000),
+        };
+        let err = fx.server.sep43_fee_check(&over_contract).unwrap_err();
+        assert_eq!(
+            refused(&err.into_result().unwrap()).0,
+            "validation.contract_transfer_fee_exceeded"
+        );
+    }
+
+    let protected = protected_fee_profile(fx.key, false, Some(1_000));
+    let no_contract_cap = signed_protected_policy(&fx, &protected, 1_000, None);
+    let full_policy = signed_protected_policy(&fx, &protected, 1_000, Some(1_000_000));
+    fx.server.context.chain_id = protected.chain_id;
+    fx.server.profile = Arc::new(protected);
+    let env = encode(soroban(fx.key, 100, 50, op(invoke(vec![]))));
+    let before_reads = fx.seed_reads.load(Ordering::SeqCst);
+    let before_state = crate::tools::mainnet_entry_refusal_tests::entry_state(fx._sandbox.path());
+    let before_dir = crate::tools::mainnet_entry_refusal_tests::entry_state(fx.dir.path());
+    let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
+
+    for policy in [no_contract_cap, full_policy] {
+        fx.server.verified_policy = Some(Arc::new(policy));
+        for tool in [SIGN, SUBMIT] {
+            let response = crate::server::tests::call_over_transport(
+                fx.server.clone(),
+                tool,
+                json!({
+                    "chain_id": "stellar:testnet",
+                    "transaction_xdr": env,
+                }),
+            )
+            .await;
+            let result: CallToolResult =
+                serde_json::from_value(response["result"].clone()).unwrap();
+            assert_eq!(
+                refused(&result).0,
+                "profile.protected_writes_unavailable",
+                "{tool}: {response}"
+            );
+            assert_eq!(fx.seed_reads.load(Ordering::SeqCst), before_reads, "{tool}");
+            assert_eq!(fx.requests().await, 0, "{tool}");
+            assert_eq!(fx.ledger.sends.load(Ordering::SeqCst), 0, "{tool}");
+            assert_eq!(
+                crate::tools::mainnet_entry_refusal_tests::entry_state(fx._sandbox.path()),
+                before_state,
+                "{tool}"
+            );
+            assert_eq!(
+                crate::tools::mainnet_entry_refusal_tests::entry_state(fx.dir.path()),
+                before_dir,
+                "{tool}"
+            );
+            assert!(mutations.mutations().is_empty(), "{tool}");
+            assert!(fx.rows("opaque_payload_signed").is_empty(), "{tool}");
+        }
+    }
+}
+
 /// A fee bump is decided by its outer fee alone: an inner token transfer over
 /// the pay cap adds no leg, while the outer fee still passes the classic cap.
 #[tokio::test]

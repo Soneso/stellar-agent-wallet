@@ -11,7 +11,30 @@
 
 #![allow(clippy::expect_used, clippy::panic, reason = "test-only")]
 
-use stellar_agent_test_support::source_order::production_half;
+use stellar_agent_test_support::source_order::{function_body, production_half};
+
+fn call_indices(hay: &str, needles: &[&str]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for needle in needles {
+        let mut at = 0;
+        while let Some(rel) = hay[at..].find(needle) {
+            let i = at + rel;
+            // Exclude fn definitions and rustdoc mentions.
+            let prefix = &hay[..i];
+            if !prefix.ends_with("fn ") && !prefix.ends_with("async fn ") {
+                let line_start = prefix.rfind('\n').map_or(0, |p| p + 1);
+                if !hay[line_start..i].trim_start().starts_with("///")
+                    && !hay[line_start..i].trim_start().starts_with("//")
+                {
+                    out.push(i);
+                }
+            }
+            at = i + needle.len();
+        }
+    }
+    out.sort_unstable();
+    out
+}
 
 fn walk(dir: &std::path::Path, needle: &str, hits: &mut Vec<(String, String)>) {
     for entry in std::fs::read_dir(dir).expect("read_dir") {
@@ -75,6 +98,10 @@ fn no_production_code_derives_the_default_audit_path() {
 /// The two on-chain smart-account signing verbs acquire the audit writer as
 /// a fail-closed PRE-FLIGHT: the acquisition must appear before the signing
 /// key is loaded and before the submit call in each source file.
+/// Execute has at least one rule-signer call, and every such call follows
+/// the first audit acquisition and precedes the first submission.
+/// Its rule-signer helper loads the software signer through the shared ceremony.
+/// Signer-call scans exclude definitions and lines starting with `//` or `///`.
 #[test]
 fn signing_verbs_acquire_the_writer_before_submit() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -82,7 +109,7 @@ fn signing_verbs_acquire_the_writer_before_submit() {
     for (file, signer_load, submit_call) in [
         (
             "commands/smart_account/execute.rs",
-            "resolve_software_signer_from_env(",
+            "resolve_rule_signer(",
             "submit_signed_invoke(",
         ),
         (
@@ -96,8 +123,9 @@ fn signing_verbs_acquire_the_writer_before_submit() {
         let acquire = production
             .find("open_audit_writer(")
             .unwrap_or_else(|| panic!("{file}: missing the audit pre-flight"));
-        let signer = production
-            .find(signer_load)
+        let signers = call_indices(production, &[signer_load]);
+        let signer = *signers
+            .first()
             .unwrap_or_else(|| panic!("{file}: missing the signer load"));
         let submit = production
             .find(submit_call)
@@ -112,6 +140,22 @@ fn signing_verbs_acquire_the_writer_before_submit() {
             "{file}: the audit writer must be acquired BEFORE the submit call \
              (fail-closed pre-flight), not after"
         );
+        if file == "commands/smart_account/execute.rs" {
+            assert!(
+                signers
+                    .iter()
+                    .all(|&signer| acquire < signer && signer < submit),
+                "{file}: every rule signer call must follow the first audit acquisition \
+                 and precede the first submit call"
+            );
+            let production = production.replace("\r\n", "\n");
+            let helper = function_body(file, &production, "async fn resolve_rule_signer(");
+            assert!(
+                !call_indices(helper, &["software_signer_after_preflight("]).is_empty(),
+                "{file}: resolve_rule_signer must load the software signer through \
+                 software_signer_after_preflight"
+            );
+        }
     }
 }
 
@@ -127,29 +171,6 @@ fn signing_verbs_acquire_the_writer_before_submit() {
 /// pre-flight.
 #[test]
 fn value_verbs_evaluate_policy_before_the_audit_preflight() {
-    fn call_indices(hay: &str, needles: &[&str]) -> Vec<usize> {
-        let mut out = Vec::new();
-        for needle in needles {
-            let mut at = 0;
-            while let Some(rel) = hay[at..].find(needle) {
-                let i = at + rel;
-                // Exclude fn definitions and rustdoc mentions.
-                let prefix = &hay[..i];
-                if !prefix.ends_with("fn ") && !prefix.ends_with("async fn ") {
-                    let line_start = prefix.rfind('\n').map_or(0, |p| p + 1);
-                    if !hay[line_start..i].trim_start().starts_with("///")
-                        && !hay[line_start..i].trim_start().starts_with("//")
-                    {
-                        out.push(i);
-                    }
-                }
-                at = i + needle.len();
-            }
-        }
-        out.sort_unstable();
-        out
-    }
-
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
 
     for (file, policy_calls, preflight_calls, sign_calls, witness_calls) in [

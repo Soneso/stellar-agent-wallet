@@ -2966,7 +2966,7 @@ mod tests {
         let profile =
             Profile::builder_testnet_named("intent", "entryless", "account", "nonce", "account")
                 .build();
-        std::fs::write(dir.path().join("intent.toml"), "chain_id = \"stellar:testnet\"\nrpc_url = \"https://primary.example/rpc\"\nsecondary_rpc_url = \"https://secondary.example/rpc\"\n").unwrap();
+        std::fs::write(dir.path().join("intent.toml"), "version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = \"https://primary.example/rpc\"\nsecondary_rpc_url = \"https://secondary.example/rpc\"\n").unwrap();
         let window = PersistedWindowStore::at_path(dir.path().join("intent.window"))
             .with_profile_directory("intent", dir.path().to_owned());
         let receipts = ReceiptStore::open_at(dir.path(), "intent").unwrap();
@@ -3322,7 +3322,7 @@ mod tests {
             "account",
         )
         .build();
-        std::fs::write(dir.path().join("intent.toml"), "chain_id = \"stellar:testnet\"\nrpc_url = \"https://primary.example/rpc\"\nsecondary_rpc_url = \"https://secondary.example/rpc\"\n").unwrap();
+        std::fs::write(dir.path().join("intent.toml"), "version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = \"https://primary.example/rpc\"\nsecondary_rpc_url = \"https://secondary.example/rpc\"\n").unwrap();
         let window = PersistedWindowStore::at_path(dir.path().join("intent.window"))
             .with_profile_directory("intent", dir.path().to_owned());
         let receipts = ReceiptStore::open_at(dir.path(), "intent").unwrap();

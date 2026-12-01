@@ -399,9 +399,10 @@ pub(crate) fn submit_timeout(profile: &Profile) -> std::time::Duration {
 /// so the caller can correct the endpoint and retry with the same approval.
 ///
 /// The submit layer runs the same check on the same client before the send;
-/// a refusal there comes after the nonce is consumed. This check runs under
-/// its own deadline, `timeout` from now. `stellar_pay` is the exception: it
-/// calls the identity check directly under the shared pay deadline.
+/// a refusal there comes after the nonce is consumed. This adapter preserves
+/// the absolute deadline from Server. `stellar_pay` reaches it through Server
+/// under its shared pay deadline. An ordinary mainnet context retains the
+/// legacy mainnet endpoint refusal; protected testnet enforces the protocol range.
 ///
 /// # Errors
 ///
@@ -413,12 +414,17 @@ pub(crate) fn submit_timeout(profile: &Profile) -> std::time::Duration {
 pub(crate) async fn probe_endpoint_network(
     client: &stellar_agent_network::StellarRpcClient,
     context: &stellar_agent_network::NetworkContext,
-    timeout: std::time::Duration,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
+    deadline: tokio::time::Instant,
 ) -> Result<(), stellar_agent_core::error::WalletError> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    client
-        .endpoint_identity(context.network_passphrase(), deadline)
-        .await?;
+    debug_assert_eq!(context.chain_id, requirements.chain());
+    if requirements.chain().is_mainnet() {
+        client
+            .endpoint_identity(context.network_passphrase(), deadline)
+            .await?;
+    } else {
+        client.probe_endpoint(requirements, deadline).await?;
+    }
     Ok(())
 }
 
@@ -440,14 +446,10 @@ pub(crate) async fn check_x402_payee_protocol(
     }
     let client = primary_client().map_err(|error| endpoint_refusal_result(&error))?;
     let deadline = tokio::time::Instant::now() + submit_timeout(profile);
-    let identity = if profile.chain_id.is_mainnet() {
-        client.mainnet_endpoint(deadline).await
-    } else {
-        client
-            .endpoint_identity(profile.chain_id.network_passphrase(), deadline)
-            .await
-    }
-    .map_err(|error| endpoint_refusal_result(&error))?;
+    let identity = client
+        .probe_endpoint(profile.protection_requirements(), deadline)
+        .await
+        .map_err(|error| endpoint_refusal_result(&error))?;
     stellar_agent_x402::exact::check_payee_protocol(pay_to, &identity)
         .map_err(|error| x402_error_to_tool_result(&error))
 }
@@ -3986,15 +3988,25 @@ impl WalletServer {
             }
             _ => invalid(error),
         })?;
-        self.check_write_fee(
-            selection.per_op_stroops,
-            stellar_agent_network::classic_fee_source_for_argument(
-                choice,
-                stellar_agent_core::error::FeeSource::ProfileDefault,
-                "fee",
+        let source = stellar_agent_network::classic_fee_source_for_argument(
+            choice,
+            stellar_agent_core::error::FeeSource::ProfileDefault,
+            "fee",
+        );
+        let cap_check = match self.signed_classic_fee_cap() {
+            Some(signed) => stellar_agent_network::fees::check_classic_fee_cap_signed(
+                selection.per_op_stroops,
+                source,
+                self.security_profile(),
+                Some(signed),
             ),
-        )
-        .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
+            None => stellar_agent_network::fees::check_classic_fee_cap(
+                selection.per_op_stroops,
+                source,
+                self.security_profile(),
+            ),
+        };
+        cap_check.map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
         Ok(selection)
     }
 
@@ -4511,7 +4523,7 @@ mod signed_intent_observation_tests {
             std::fs::write(
                 profiles.join("intent.toml"),
                 format!(
-                    "chain_id = \"stellar:testnet\"\nrpc_url = {:?}\n{stored_secondary}",
+                    "version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = {:?}\n{stored_secondary}",
                     rpc.uri()
                 ),
             )
@@ -4740,6 +4752,120 @@ pub(crate) mod tests {
         atomic::{AtomicBool, AtomicU32, Ordering},
     };
     use stellar_agent_core::AuthError;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_w_payee_protocol_uses_profile_requirements() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let payee = stellar_strkey::MuxedContract {
+            contract_id: [3; 32],
+            id: 7,
+        }
+        .to_string();
+        let protected = Profile::builder_testnet_named("muxed", "s", "a", "n", "a")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .rpc_url("https://rpc.example")
+            .with_noop_engine()
+            .build();
+        for version in [29, 30, 31] {
+            let rpc = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(serde_json::json!({"passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE, "protocolVersion": version})))
+                .mount(&rpc).await;
+            let context = stellar_agent_network::NetworkContext::from_profile(&protected)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let result =
+                check_x402_payee_protocol(&payee, &protected, || context.primary_client()).await;
+            match version {
+                29 => {
+                    assert_eq!(
+                        assert_business_envelope(&result.unwrap_err()).0,
+                        "x402.muxed_contract_protocol_unsupported"
+                    );
+                }
+                30 => result.unwrap(),
+                _ => {
+                    assert_eq!(
+                        assert_business_envelope(&result.unwrap_err()).0,
+                        "network.unsupported_protocol_version"
+                    );
+                }
+            }
+            assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+        }
+
+        let standard = Profile::builder_testnet_named("muxed-std", "s", "a", "n", "a")
+            .rpc_url("https://rpc.example")
+            .with_noop_engine()
+            .build();
+        for version in [29, 31] {
+            let rpc = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let context = stellar_agent_network::NetworkContext::from_profile(&standard)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let result =
+                check_x402_payee_protocol(&payee, &standard, || context.primary_client()).await;
+            if version == 29 {
+                assert_eq!(
+                    assert_business_envelope(&result.unwrap_err()).0,
+                    "x402.muxed_contract_protocol_unsupported"
+                );
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+        }
+
+        let mainnet =
+            Profile::builder_mainnet_named("muxed-main", "https://rpc.example", "s", "a", "n", "a")
+                .with_noop_engine()
+                .build();
+        for version in [29, 30, 31] {
+            let rpc = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let context = stellar_agent_network::NetworkContext::from_profile(&mainnet)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let result =
+                check_x402_payee_protocol(&payee, &mainnet, || context.primary_client()).await;
+            if !stellar_agent_core::build_info::MAINNET_WRITE {
+                assert_eq!(
+                    assert_business_envelope(&result.unwrap_err()).0,
+                    "network.mainnet_write_forbidden"
+                );
+                assert_eq!(rpc.received_requests().await.unwrap().len(), 0);
+            } else {
+                match version {
+                    29 => assert_eq!(
+                        assert_business_envelope(&result.unwrap_err()).0,
+                        "x402.muxed_contract_protocol_unsupported"
+                    ),
+                    30 => result.unwrap(),
+                    _ => assert_eq!(
+                        assert_business_envelope(&result.unwrap_err()).0,
+                        "network.unsupported_protocol_version"
+                    ),
+                }
+                assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+            }
+        }
+    }
 
     #[tokio::test]
     #[serial_test::serial]

@@ -328,6 +328,20 @@ where
         return run_mainnet_pipeline(args, &resolved, &profile, init_keyring, out).await;
     }
 
+    run_non_mainnet(context, args, profile_name, profile, init_keyring, out).await
+}
+
+async fn run_non_mainnet<InitKeyring>(
+    context: NetworkContext,
+    args: &TrustlineArgs,
+    profile_name: String,
+    profile: Profile,
+    init_keyring: InitKeyring,
+    out: &mut dyn Write,
+) -> i32
+where
+    InitKeyring: Fn() -> Result<(), WalletError>,
+{
     // ── Initialise platform keyring store ─────────────────────────────────────
     // The keyring signer loaded before signing requires the process-global
     // default store.  Ordered after the profile load so a missing profile never
@@ -397,7 +411,14 @@ where
     // identity check and the readiness check each get their own pre-send
     // budget.
     let budget = stellar_agent_network::PRE_SEND_BUDGET;
-    if let Err(e) = check_endpoint_identity(&rpc_client, &context, budget).await {
+    if let Err(e) = check_endpoint_identity(
+        &rpc_client,
+        &context,
+        profile.protection_requirements(),
+        budget,
+    )
+    .await
+    {
         return write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
     if let Err(e) = check_endpoint_ready(
@@ -1357,7 +1378,14 @@ where
         }
     };
     let budget = stellar_agent_network::PRE_SEND_BUDGET;
-    if let Err(e) = check_endpoint_identity(&client, &net_context, budget).await {
+    if let Err(e) = check_endpoint_identity(
+        &client,
+        &net_context,
+        context.profile().protection_requirements(),
+        budget,
+    )
+    .await
+    {
         return write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
     // The check precedes the issuer and source reads, and the source read
@@ -4251,6 +4279,49 @@ pub(crate) mod tests {
                 run.envelope
             );
         }
+
+        /// Mainnet `trustline` refuses an unsupported endpoint protocol before readiness reads.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn mainnet_trustline_rejects_unsupported_endpoint_protocol() {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicU32, Ordering},
+            };
+            let version = Arc::new(AtomicU32::new(30));
+            let reported = Arc::clone(&version);
+            let fixture = spec("mainnet-trustline-proto-31")
+                .primary(ledger(true, 0).with_script(move |method, _, _| {
+                    (method == "getNetwork").then(|| {
+                        serde_json::json!({
+                            "passphrase": stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+                            "protocolVersion": reported.load(Ordering::Relaxed),
+                        })
+                    })
+                }))
+                .build()
+                .await;
+            let args = mainnet_args(&fixture);
+
+            version.store(31, Ordering::Relaxed);
+            let before = fixture.primary.received_requests().await.unwrap().len();
+            let refused = run(&fixture, &args).await;
+            assert_eq!(refused.code, 1, "{}", refused.envelope);
+            assert_eq!(
+                refused.code(),
+                "network.unsupported_protocol_version",
+                "{}",
+                refused.envelope
+            );
+            let methods = crate::test_rpc::methods(&fixture.primary).await;
+            assert_eq!(&methods[before..], &["getNetwork"]);
+            assert!(fixture.sent_envelopes().await.is_empty());
+            fixture.assert_no_consent_ceremony();
+
+            version.store(30, Ordering::Relaxed);
+            let allowed = run(&fixture, &args).await;
+            assert_eq!(allowed.code, 0, "{}", allowed.envelope);
+        }
     }
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(mainnet_clock)]
@@ -4386,5 +4457,125 @@ pub(crate) mod tests {
             message.contains("trustline") && message.contains("fail closed"),
             "{message}"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_trustline_rejects_unsupported_endpoint_protocol() {
+        use wiremock::{Mock, MockServer, matchers::method};
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let source = stellar_strkey::ed25519::PublicKey([1; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+        let issuer = stellar_strkey::ed25519::PublicKey([2; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+        for (protected, version) in [(true, 29u32), (true, 30), (true, 31), (false, 31)] {
+            let rpc = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({"method": "getNetwork"}),
+                ))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({"method": "getHealth"}),
+                ))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "status": "unhealthy",
+                        "latestLedger": 1,
+                        "oldestLedger": 1,
+                        "ledgerRetentionWindow": 1,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let mut builder =
+                Profile::builder_testnet_named("tl-probe", "signer", &source, "nonce", "tl-probe")
+                    .rpc_url("https://rpc.example")
+                    .with_noop_engine();
+            if protected {
+                builder = builder
+                    .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent);
+            }
+            let profile = builder.build();
+            let context = NetworkContext::from_profile(&profile)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let args = TrustlineArgs {
+                profile: Some("tl-probe".into()),
+                from: source.clone(),
+                asset: format!("USD:{issuer}"),
+                limit_stroops: None,
+                classic_base: Some("100".into()),
+                timeout_seconds: None,
+                business_id: Some("tl-probe-bid".into()),
+            };
+            let mut out = Vec::new();
+            let exit = run_non_mainnet(
+                context,
+                &args,
+                "tl-probe".to_owned(),
+                profile,
+                || Ok(()),
+                &mut out,
+            )
+            .await;
+            assert_eq!(exit, 1);
+            let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            let methods = crate::test_rpc::methods(&rpc).await;
+            if protected && version == 31 {
+                assert_eq!(
+                    value["error"]["code"], "network.unsupported_protocol_version",
+                    "{value}"
+                );
+                assert_eq!(methods, vec!["getNetwork"]);
+            } else {
+                assert!(
+                    methods.iter().any(|m| m == "getHealth"),
+                    "protected={protected} version={version}: {methods:?}"
+                );
+            }
+        }
+
+        if !stellar_agent_core::build_info::MAINNET_WRITE {
+            let profile = Profile::builder_mainnet_named(
+                "tl-mainnet-off",
+                "https://rpc.example",
+                "signer",
+                &source,
+                "nonce",
+                "tl-mainnet-off",
+            )
+            .build();
+            let args = TrustlineArgs {
+                profile: Some("tl-mainnet-off".into()),
+                from: source,
+                asset: format!("USD:{issuer}"),
+                limit_stroops: None,
+                classic_base: Some("100".into()),
+                timeout_seconds: None,
+                business_id: None,
+            };
+            let mut out = Vec::new();
+            let exit =
+                run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(()), &mut out).await;
+            assert_eq!(exit, 1);
+            let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(
+                value["error"]["code"], "network.mainnet_write_forbidden",
+                "{value}"
+            );
+        }
     }
 }

@@ -12,8 +12,10 @@ The CLI and MCP server share attestation, audit, nonce, policy, and auth-digest 
 
 ## Offline contract payment API
 
-The network crate's `contract_transfer_fee_cap` selects a full transaction
-bound from verified signed metadata, with a testnet default.
+The network crate's `contract_transfer_fee_cap_for_requirements` selects a full transaction
+bound from verified signed metadata, with a standard-testnet default.
+Protected profiles refuse missing signed metadata with `validation.contract_transfer_fee_cap_required`.
+`contract_transfer_fee_cap` delegates with default protections for `chain`.
 `check_contract_transfer_fee_cap` compares the full u64 total against that cap.
 See [contract fee bounds](contract-payment-fees.md) for signatures, authority,
 reporting, and the default's measurement basis.
@@ -802,7 +804,7 @@ Every request of the payment goes to the primary client, and `getNetwork` is its
 
 On the ordinary path, the tool prepares the cross-check witness before the signer load when the payment's amount reaches the asset's threshold. Its oracle client is the only other client of the payment; `create_payment` builds none. Between the first simulation and the health read, the oracle simulates the same unsigned envelope. Its answer must carry no error and no restore preamble and hold exactly one result. Its authorization entries match the primary's in count, `Address` credentials, address, and root invocation, with a `Void` signature. Its `minResourceFee` lies between 1 stroop and the ceiling. Its ledger trails the primary's by at most two and lies before the signature expiration. Nonce and expiration are not compared. A disagreement returns `CrossCheck` with `simulation.divergence` before a signing primitive runs. That comparison is the independent evidence that the transfer simulates and that the ledger the expiration derives from is current. The oracle's answer is never signed and never replaces the primary's: the nonce, the resource data, and the fee still come from the primary RPC. The health read keeps the identity deadline, so a witness that runs past it refuses at the health read, before signing.
 
-On mainnet the oracle bounds the ledger of every payment, not only of a payment that requires the witness. Below the threshold, `obtain_soroban_witness_bound` has the oracle answer the mainnet identity and then `getLatestLedger`. The answer goes through the witness read's retry policy and refusals and the same two ledger checks: it trails the primary's simulation ledger by at most two and lies before the signature expiration. The outcome stays `not_required`. The independent ledger bound limits the expiration window despite an inflated primary answer. A mainnet profile without `oracle_provider_url` refuses every x402 payment with `network.witness_unavailable` (`OracleNotConfigured`) before signing. The expiration still derives from the primary's simulation ledger.
+On protected profiles, bound Soroban checks require the oracle to bound every payment's ledger, including below threshold. Below the threshold, `obtain_soroban_witness_bound` has the oracle answer the strict actual-chain identity and then `getLatestLedger`. The answer goes through the witness read's retry policy and refusals and the same two ledger checks: it trails the primary's simulation ledger by at most two and lies before the signature expiration. The outcome stays `not_required`. The independent ledger bound limits the expiration window despite an inflated primary answer. A protected profile without `oracle_provider_url` refuses every bound x402 payment with `network.witness_unavailable` (`OracleNotConfigured`) before signing. The expiration still derives from the primary's simulation ledger.
 
 The transmit gate writes the row under the writer guard and requires a current anchor before and after it. The `x402_payment_authorized` rows record the governing Allow or RequireApproval decision, the payment value leg, network, scheme, any required witness, and `signature_expiration_ledger`.
 That ledger bounds the signed authorization's validity. Every mainnet x402 error reply after the transmit gate passes appends a sentence that names that ledger. The signed authorization may have reached the configured RPC, and the host accepts it through that ledger whatever the wallet does next. A failure withholds the authorization with the mapped audit refusal. A failure after the row adds an `x402_authorization_withheld` row with the same `request_id` and a `failure_stage` label. The labels are `anchor_unavailable`, `resimulation`, `response_processing`, `encoding`, `payload_release`, and `terminal_approval`. On testnet, the anchor stage precedes transmission and keeps admitted spend. On mainnet, it precedes intent consumption, and the claimed intent keeps its spend counted. A missing or undecodable re-simulation result is stage `resimulation`. The same stage covers restoration requests and results outside the fee or ledger bounds. Re-simulated entries other than the signed entries are stage `response_processing`. On mainnet, a refused intent consumption after the gate is also stage `response_processing`; the signed authorization has not reached the RPC then. `payload_release` marks a refused release consumption, and `terminal_approval` a pending approval that could not be consumed after it. That row is best-effort, and a failure to write it is logged at `error`.
@@ -1743,9 +1745,17 @@ and SEP-29 inputs before signing. A matched balance floor supplies a separate
 observed source read with retained reservations for policy evaluation.
 Warnings for unexpected SEP-29 `config.memo_required` values report the value length and entry kind without including the returned bytes.
 
-A skipped or not-required outcome makes no oracle comparison of any kind.
+A skipped or not-required outcome supplies no full oracle witness comparison.
+On protected profiles, bound Soroban checks still verify the oracle identity and
+compare its latest ledger with the primary ledger and signature expiration before
+returning `not_required` below threshold.
 With an oracle configured, a memo-less payment requires a comparison even below
-threshold. Mainnet missing asset thresholds refuse before this memo rule.
+threshold. Protected missing asset thresholds refuse before this memo rule.
+`OracleEndpoint::from_profile` and write-evidence witness producers enforce protected URL,
+provider attestation, and context bindings before credential reads, client creation, or RPC requests.
+Without `mainnet-write`, mainnet write-evidence entries refuse before any effect;
+`OracleEndpoint::from_context` stays available for internal read-only outcome recovery.
+On protected profiles, bound Soroban checks also require an oracle ledger bound below threshold.
 Testnet reservation reconciliation reads the primary alone. The legacy reconciliation pass sends no chain request for a mainnet reservation. Mainnet outcome recovery uses checked evidence from the primary RPC and settlement oracle through the committed recovery driver. Accounting expiry remains a separate step.
 
 ### Classic fee cap
@@ -1763,8 +1773,8 @@ effects gate.
 The checked fee is the resolved auto-selected, explicit, profile, or command
 fee, or the fee decoded from a presented or staged envelope. A fee equal to the cap
 passes. A fee above it refuses with `fees.percentile_exceeds_cap`, whose text
-names the fee's source. On a mainnet profile the cap is required at action
-time, refusing with `validation.mainnet_fee_cap_required` when unset;
+names the fee's source. On a protected profile, `check_classic_fee_cap` requires
+a stored cap, refusing with `validation.mainnet_fee_cap_required` when unset;
 `profile init --network mainnet` writes `10000`. The fee is not witnessed: the
 chain charges at most the bid.
 
@@ -1774,10 +1784,16 @@ transaction's fee field refuses with `validation.fee_total_overflow` before the
 fresh checkpoint or signer load. The pool crate checks the same total before
 building the sandwich. A sending resume checks its fee before retiring an attempt.
 
-The classic callers and resolver check the effective signed/profile cap.
-MCP preparation uses the same precedence. The smaller value applies, or the
-one available value; a higher profile value warns. The enabled-policy minimum
-requires its signed field. The resolver independently evaluates the bound action.
+Signed write, commit, and SEP-43 fee checks call `select_signed_classic_fee_cap`
+or `check_classic_fee_cap_signed`. On protected profiles, they require a signed
+classic cap even when the profile sets `classic_max_fee_per_op_stroops`, refusing
+with `validation.mainnet_fee_cap_required` when absent. When both exist, the
+smaller value applies and a higher profile value warns. Unsigned MCP preparation
+uses the signed cap when loaded and falls back to `check_classic_fee_cap` when
+no signed policy is loaded. Standard profiles keep stored-only or absent fallback.
+`sep43_fee_check` calls `select_signed_classic_fee_cap` before narrowing `per_op`
+to `u32`, so wide fees cannot bypass a missing protected cap.
+The enabled-policy minimum requires its signed field. The resolver independently evaluates the bound action.
 Its fee-check failure becomes `network.mainnet_authorization_refused`.
 All four full-mode CLI verbs pass numeric `total_fee_stroops`, equal to unsigned
 `tx.fee`, to policy evaluation on both networks. `pay --build-only` and
@@ -1794,9 +1810,11 @@ The outcomes, in the order the check reaches them:
 - identity not established within the check's deadline, or an answer that does not deserialize: `network.endpoint_identity_unavailable`; inside a submission, a probe the pre-send budget cuts reports `network.pre_send_timeout` instead
 - ordinary submission sees the mainnet passphrase: `network.mainnet_write_forbidden`
 - endpoint reports a different network than the caller declared: `network.endpoint_network_mismatch`
-- protocol version outside the supported range on mainnet: `network.unsupported_protocol_version`
+- protocol version outside the supported range on a protected profile probe: `network.unsupported_protocol_version`
 
-The same answer carries the endpoint's protocol version, which the protocol rule checks against `SUPPORTED_PROTOCOL_VERSIONS`, protocols 29 and 30 in this release. A release adds a version to the range only after its testnet acceptance tests ran against that version. On testnet, and on any other network whose passphrase matches the declaration, a version outside the range passes with one logged warning that carries the version and the range. On mainnet the same version is refused. Ordinary submission refuses mainnet before the protocol check. Authorized submission enforces the mainnet protocol range.
+The same answer carries the endpoint's protocol version, checked against `SUPPORTED_PROTOCOL_VERSIONS`, protocols 29 and 30. Protected profile probes refuse versions outside this range on the actual chain. Standard testnet and matching custom-passphrase probes log a warning instead. Ordinary submission refuses mainnet before the protocol check. Public mainnet write probes without `mainnet-write` refuse before any request, even with an expired deadline. Internal mainnet identity reads remain available for recovery in both builds.
+
+CLI and MCP profile-aware probes carry effective requirements to the shared client validator. MCP preserves the caller's absolute deadline through its adapters, including an expired deadline. An ordinary MCP context still refuses a mainnet endpoint after its answer. Endpoint evidence grants no signing authority; protected-testnet writes remain latched.
 
 The probe runs on the client instance that will carry `sendTransaction`, not on a fresh one, so the identity that was established is the identity of the connection the transaction goes out on.
 
@@ -2156,13 +2174,17 @@ The signed mainnet table requires a classic per-operation fee cap. Optional
 cross-check thresholds are positive i128 values with pinned keys; the native
 threshold respects `MINIMUM_FLOOR`. Native SAC aliases and duplicate classic/SAC
 keys refuse. The optional authorization TTL is 1 to 120 seconds.
-`ThresholdSet::from_profile_and_signed` and `check_classic_fee_cap_signed`
+`ThresholdSet::from_profile_and_signed`, `select_signed_classic_fee_cap`, and `check_classic_fee_cap_signed`
 combine a signed value with the profile's: the effective threshold and fee cap
 are the per-asset minimum, and a profile value above a signed one emits a
-warning; without a signed value nothing warns. On mainnet
-`ThresholdSet::threshold_for` also bounds each threshold by the value without a
-profile value: the signed threshold, else `MINIMUM_FLOOR` for XLM and its SAC,
-else none, which refuses. A profile value above that bound, or for a token
+warning; without a signed value nothing warns. On protected profiles,
+`select_signed_classic_fee_cap` requires the signed classic cap even when a
+profile cap exists. `ThresholdSet::threshold_for_requirements` and
+`cross_check_requirement_for_requirements` enforce the upper bound and refusal
+rules on protected profiles: each threshold never exceeds the signed threshold,
+else `MINIMUM_FLOOR` for XLM and its actual-chain SAC, else none, which refuses.
+`ThresholdSet::threshold_for` and `cross_check_requirement` delegate with default
+protections for `chain`. A profile value above that bound, or for a token
 without a signed value, is not applied and logs nothing. An unsigned profile
 edit therefore cannot remove the witness requirement. Admitted classic callers
 use effective signed/profile values, and the resolver independently
@@ -3493,6 +3515,8 @@ or an operation state.
 Every accepted sub-invocation is a leaf. The wallet then signs its own root with the accepted subtree. Any other tree refuses with `simulation.divergence.auth_contexts` before a signing primitive runs; the message names the differing part or the index of the refused sub-invocation and the reason, never a value. The divergence check of the auth-entry builder then compares one fingerprint per node of the simulated tree (`node:` plus the SHA-256 of the node's function XDR and its child count) with one per node of the signed tree, as a second check behind those two.
 
 Both submit paths validate the operational simulated ledger height against independent observations from the primary and secondary endpoints. Endpoint skew is at most two ledgers. Observations expire after ten seconds, and witness acquisition permits three pair attempts. The inclusive simulation range is `[lower.saturating_sub(2), higher.saturating_add(2)]`.
+`LedgerWitnessCapability::acquire_for_profile` enforces mainnet build support, exact client-to-profile URL binding, and protected URL and provider attestation checks before any RPC request.
+It probes both endpoints once through `prepare_signing_ledger_observation_for_requirements` under the profile's `ProtectionRequirements`, preserving the same height, skew, age, retry, and deadline rules.
 
 An operational simulated ledger height below that range permits exactly one unsigned re-simulation on the same primary endpoint. Recovery acquires no replacement pair. An initial height above the range refuses immediately. A replacement outside either bound refuses with `simulation.divergence.ledger_skew` before signing or sending.
 
@@ -3564,3 +3588,26 @@ On mainnet, this hashes the final envelope's base64 text.
 On testnet, this hashes the XDR vector of signed authorization entries.
 Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
 Mainnet retains consumption in authorization state after releasing the consent payload.
+
+## Signer identity before key access
+
+Protected signer checks apply on actual mainnet and protected Stellar Testnet in
+both builds. A valid loaded pin and any required source flags precede keyring
+initialization or device access. Runtime CLI resolver stages read independent
+owner evidence and the identity record for the persisted profile directory before
+unlocking an environment seed or opening a Ledger. Public evidence reads are
+permitted; historical owner-entry buffers can contain legacy secrets and are
+zeroized without rendering them. Record-key/pin and expected-source/pin checks
+precede eager keyring seed access, and the derived key is still checked afterward.
+The source passed to final signer construction must match enrolled Agent or
+FeePayer evidence. These checks grant no write authority. Protected-testnet
+binding and runtime writes remain unavailable.
+
+Enrollment is an explicit operator ceremony. Signer enrollment derives and
+persists one zeroizing environment snapshot. Repair validates the raw pin and
+expected address before keyring initialization, classifies one stored identity
+snapshot before seed access, and writes only a missing record after the seed
+matches. Owner enrollment zeroizes historical existence-probe bytes, including
+the owned string's spare capacity, on normal
+and force paths. Enrollment does not establish an owner binding or remove the
+protected-testnet write latch.

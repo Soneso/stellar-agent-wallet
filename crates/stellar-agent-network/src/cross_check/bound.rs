@@ -23,7 +23,7 @@
 //! which signatures do not change, or the Soroban intent digest of a payment.
 
 use stellar_agent_core::cross_check::{
-    CrossCheckRequirement, CrossCheckValue, ThresholdSet, cross_check_requirement,
+    CrossCheckRequirement, CrossCheckValue, ThresholdSet, cross_check_requirement_for_requirements,
 };
 use stellar_agent_core::error::{NetworkError, WalletError, WitnessUnavailableReason};
 use stellar_agent_core::profile::schema::Profile;
@@ -422,26 +422,24 @@ pub(super) fn soroban_subject(
 /// The check runs first, so a mismatch refuses even where no comparison is
 /// required.
 ///
-/// On mainnet the oracle bounds the ledger of every payment. A payment whose
-/// value requires the witness has it from the oracle's simulation. A payment
-/// below its threshold has it from the oracle's latest ledger: the oracle
-/// answers the mainnet identity, then `getLatestLedger`, and its ledger must
-/// trail the primary's simulation ledger by at most two ledgers and lie
-/// before the signature expiration ledger. The outcome stays
-/// [`CrossCheckOutcome::NotRequired`]. A mainnet profile without
-/// `oracle_provider_url` refuses every payment, so a primary alone never
-/// decides the ledger a mainnet signature's window derives from. On testnet a
-/// payment below its threshold sends no oracle request.
+/// On protected profiles (mainnet and protected testnet) the oracle bounds the
+/// ledger of every payment. A payment whose value requires the witness gets it
+/// from the oracle's simulation. A payment below its threshold gets it from the
+/// oracle's latest ledger: the oracle answers its strict actual-chain identity,
+/// then `getLatestLedger`, and its ledger must trail the primary's simulation
+/// ledger by at most two ledgers and lie before the signature expiration
+/// ledger. The outcome stays [`CrossCheckOutcome::NotRequired`]. A protected
+/// profile without `oracle_provider_url` refuses every payment. On standard
+/// testnet a payment below its threshold sends no oracle request.
 ///
 /// # Errors
 ///
 /// `network.witness_unavailable` naming the part that does not match, and
 /// every refusal of [`SorobanCrossCheck::prepare`] and
-/// [`SorobanCrossCheck::witness`]. On mainnet below the threshold:
-/// `network.witness_unavailable` with `OracleNotConfigured` when the profile
-/// names no oracle, `simulation.divergence` with `LedgerSkew` or `Expiration`
-/// when the oracle's ledger is out of bounds, and the oracle read's
-/// refusals.
+/// [`SorobanCrossCheck::witness`]. On protected profiles below threshold:
+/// `network.witness_unavailable` with `OracleNotConfigured` when no oracle is
+/// configured, `simulation.divergence` with `LedgerSkew` or `Expiration` when
+/// the oracle's ledger is out of bounds, and the oracle read's refusals.
 pub async fn obtain_soroban_witness_bound(
     profile: &Profile,
     context: &NetworkContext,
@@ -476,15 +474,18 @@ pub(crate) async fn obtain_soroban_witness_bound_with_timing(
     timing: WitnessTiming,
 ) -> Result<CrossCheckOutcome, WalletError> {
     let subject = soroban_subject(bound, context.network_passphrase())?;
-    let prepared = match cross_check_requirement(
-        context.chain_id,
+    let requirements = profile.protection_requirements();
+    super::guard_mainnet_write_evidence(requirements)?;
+    super::check_profile_context(profile, context)?;
+    let prepared = match cross_check_requirement_for_requirements(
+        requirements,
         value,
         thresholds,
         profile.oracle_provider_url.is_some(),
         false,
     )? {
         CrossCheckRequirement::NotRequired => {
-            if context.chain_id.is_mainnet() {
+            if requirements.is_protected() {
                 let oracle = super::required_oracle(profile, context, tool)?;
                 super::oracle_ledger_bound(&oracle, context, bound.inputs, timing, tool).await?;
             }
@@ -1479,5 +1480,1144 @@ mod tests {
             part(soroban_part(&envelope, &bad, &root(10), &address(5))),
             "authorization"
         );
+    }
+
+    fn protected_profile(
+        chain: stellar_agent_core::profile::caip2::Caip2,
+        with_oracle: bool,
+    ) -> Profile {
+        use stellar_agent_core::profile::{
+            ProtectionSetting,
+            schema::{PrimaryProviderRecord, ProviderRecord, Providers},
+        };
+        let mut p = if chain.is_mainnet() {
+            Profile::builder_mainnet_named(
+                "prot",
+                "https://primary.example/rpc",
+                "s",
+                "a",
+                "n",
+                "a",
+            )
+            .build()
+        } else {
+            Profile::builder_testnet_named("prot", "s", "a", "n", "a")
+                .protections(ProtectionSetting::MainnetEquivalent)
+                .rpc_url("https://primary.example/rpc")
+                .build()
+        };
+        if with_oracle {
+            p.oracle_provider_url = Some("https://oracle.example/rpc".parse().unwrap());
+            let mut providers = Providers::default();
+            providers.primary = Some(PrimaryProviderRecord::new("Primary Op", "primary.example"));
+            providers.oracle = Some(ProviderRecord::new("Oracle Op", "oracle.example", true));
+            p.providers = Some(providers);
+        }
+        p
+    }
+
+    fn network_json(passphrase: &str, protocol: u32) -> serde_json::Value {
+        json!({
+            "friendbotUrl": "",
+            "passphrase": passphrase,
+            "protocolVersion": protocol,
+        })
+    }
+
+    fn account_entry_xdr(n: u8) -> String {
+        LedgerEntryData::Account(account(n))
+            .to_xdr_base64(Limits::none())
+            .unwrap()
+    }
+
+    fn ledger_entries_json(n: u8) -> serde_json::Value {
+        let key = LedgerKey::Account(LedgerKeyAccount {
+            account_id: account_id(n),
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        json!({
+            "entries": [{"key": key, "xdr": account_entry_xdr(n), "lastModifiedLedgerSeq": 1000}],
+            "latestLedger": 1000,
+        })
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_witness_entries_do_not_skip() {
+        use stellar_agent_core::cross_check::CrossCheckSkip;
+        use stellar_agent_core::profile::caip2::Caip2;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let prot_no_oracle = protected_profile(Caip2::Testnet, false);
+        let prot_ctx = NetworkContext::from_profile(&prot_no_oracle);
+        let prot_thresholds = ThresholdSet::from_profile(&prot_no_oracle);
+
+        let create_tx = transaction(7, 43, vec![create_account_with(8, 10_000_000_000)]);
+        let create_env = envelope_of(&create_tx, false);
+        let create_inputs = CreateAccountWitnessInputs { source: source(7) };
+        let high_xlm = CrossCheckValue::Amount {
+            asset: &CanonicalAsset::Native,
+            base_units: 10_000_000_000,
+        };
+
+        let usdc_tx = transaction(7, 43, vec![payment(8, usdc_xdr())]);
+        let usdc_env = envelope_of(&usdc_tx, false);
+        let usdc_val = CrossCheckValue::Amount {
+            asset: &usdc(),
+            base_units: 10,
+        };
+
+        let soroban_env = soroban_envelope(10);
+        let soroban_pri = primary(&[auth_entry(5, 10)]);
+        let soroban_in = SorobanWitnessInputs {
+            envelope: &soroban_env,
+            primary: &soroban_pri,
+            expiration_ledger: 1060,
+            resource_fee_ceiling: 10_000_000,
+        };
+        let expected_root = root(10);
+        let payer = address(5);
+        let bound_soroban = BoundSorobanInputs {
+            inputs: &soroban_in,
+            expected_root: &expected_root,
+            payer: &payer,
+        };
+        let below_xlm = CrossCheckValue::Amount {
+            asset: &CanonicalAsset::Native,
+            base_units: 1,
+        };
+
+        // Protected testnet refuses missing oracle across all four witness entry families.
+        let err = super::super::obtain_classic_witness(
+            &prot_no_oracle,
+            &prot_ctx,
+            CrossCheckValue::Unvalued,
+            create_inputs.clone(),
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            WalletError::Network(NetworkError::WitnessUnavailable {
+                reason: WitnessUnavailableReason::OracleNotConfigured
+            })
+        ));
+        let err = obtain_classic_witness_bound(
+            &prot_no_oracle,
+            &prot_ctx,
+            high_xlm,
+            create_inputs.clone(),
+            &create_env,
+            &prot_thresholds,
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            WalletError::Network(NetworkError::WitnessUnavailable {
+                reason: WitnessUnavailableReason::OracleNotConfigured
+            })
+        ));
+        let err = SorobanCrossCheck::prepare(
+            &prot_no_oracle,
+            &prot_ctx,
+            CrossCheckValue::Unvalued,
+            "test",
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            err,
+            WalletError::Network(NetworkError::WitnessUnavailable {
+                reason: WitnessUnavailableReason::OracleNotConfigured
+            })
+        ));
+        // Bound Soroban refuses missing oracle both above and below threshold on protected testnet.
+        for val in [CrossCheckValue::Unvalued, below_xlm] {
+            let err = obtain_soroban_witness_bound(
+                &prot_no_oracle,
+                &prot_ctx,
+                val,
+                &prot_thresholds,
+                &bound_soroban,
+                "test",
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                WalletError::Network(NetworkError::WitnessUnavailable {
+                    reason: WitnessUnavailableReason::OracleNotConfigured
+                })
+            ));
+        }
+
+        // Protected testnet refuses missing issued-asset threshold across all four entries.
+        let prot_with_oracle = protected_profile(Caip2::Testnet, true);
+        let prot_with_ctx = NetworkContext::from_profile(&prot_with_oracle);
+        let prot_with_thresholds = ThresholdSet::from_profile(&prot_with_oracle);
+        let err = super::super::obtain_classic_witness(
+            &prot_with_oracle,
+            &prot_with_ctx,
+            usdc_val,
+            pay_inputs(true),
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            WalletError::Network(NetworkError::WitnessUnavailable {
+                reason: WitnessUnavailableReason::NoThresholdForAsset { .. }
+            })
+        ));
+        let err = obtain_classic_witness_bound(
+            &prot_with_oracle,
+            &prot_with_ctx,
+            usdc_val,
+            pay_inputs(true),
+            &usdc_env,
+            &prot_with_thresholds,
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            WalletError::Network(NetworkError::WitnessUnavailable {
+                reason: WitnessUnavailableReason::NoThresholdForAsset { .. }
+            })
+        ));
+        let err = SorobanCrossCheck::prepare(&prot_with_oracle, &prot_with_ctx, usdc_val, "test")
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            WalletError::Network(NetworkError::WitnessUnavailable {
+                reason: WitnessUnavailableReason::NoThresholdForAsset { .. }
+            })
+        ));
+        let err = obtain_soroban_witness_bound(
+            &prot_with_oracle,
+            &prot_with_ctx,
+            usdc_val,
+            &prot_with_thresholds,
+            &bound_soroban,
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            WalletError::Network(NetworkError::WitnessUnavailable {
+                reason: WitnessUnavailableReason::NoThresholdForAsset { .. }
+            })
+        ));
+
+        // Standard testnet controls continue to skip missing oracle and missing threshold.
+        let std_profile = testnet_profile(None);
+        let std_ctx = NetworkContext::from_profile(&std_profile);
+        let std_thresholds = ThresholdSet::from_profile(&std_profile);
+        assert!(matches!(
+            super::super::obtain_classic_witness(
+                &std_profile,
+                &std_ctx,
+                CrossCheckValue::Unvalued,
+                create_inputs.clone(),
+                "test",
+            )
+            .await
+            .unwrap(),
+            CrossCheckOutcome::Skipped(CrossCheckSkip::OracleNotConfigured)
+        ));
+        assert!(matches!(
+            obtain_classic_witness_bound(
+                &std_profile,
+                &std_ctx,
+                high_xlm,
+                create_inputs,
+                &create_env,
+                &std_thresholds,
+                "test",
+            )
+            .await
+            .unwrap(),
+            CrossCheckOutcome::Skipped(CrossCheckSkip::OracleNotConfigured)
+        ));
+        assert!(matches!(
+            SorobanCrossCheck::prepare(&std_profile, &std_ctx, CrossCheckValue::Unvalued, "test")
+                .unwrap(),
+            SorobanCrossCheck::Skipped(CrossCheckSkip::OracleNotConfigured)
+        ));
+        assert!(matches!(
+            obtain_soroban_witness_bound(
+                &std_profile,
+                &std_ctx,
+                below_xlm,
+                &std_thresholds,
+                &bound_soroban,
+                "test",
+            )
+            .await
+            .unwrap(),
+            CrossCheckOutcome::NotRequired
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_bound_subject_precedes_requirement() {
+        use stellar_agent_core::profile::caip2::Caip2;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let profile = protected_profile(Caip2::Testnet, false);
+        let context = NetworkContext::from_profile(&profile);
+        let thresholds = ThresholdSet::from_profile(&profile);
+
+        // Classic bound subject mismatch precedes missing oracle / missing threshold.
+        let wrong_tx = transaction(8, 43, vec![create_account(9)]);
+        let wrong_env = envelope_of(&wrong_tx, false);
+        let err = obtain_classic_witness_bound(
+            &profile,
+            &context,
+            CrossCheckValue::Amount {
+                asset: &usdc(),
+                base_units: 10,
+            },
+            CreateAccountWitnessInputs { source: source(7) },
+            &wrong_env,
+            &thresholds,
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            WalletError::Network(NetworkError::WitnessUnavailable {
+                reason: WitnessUnavailableReason::EnvelopeMismatch { part: "source" }
+            })
+        ));
+
+        // Soroban bound subject mismatch precedes missing oracle / missing threshold.
+        let soroban_env = soroban_envelope(10);
+        let soroban_pri = primary(&[auth_entry(5, 10)]);
+        let soroban_in = SorobanWitnessInputs {
+            envelope: &soroban_env,
+            primary: &soroban_pri,
+            expiration_ledger: 1060,
+            resource_fee_ceiling: 10_000_000,
+        };
+        let expected_root = root(10);
+        let wrong_payer = address(6);
+        let err = obtain_soroban_witness_bound(
+            &profile,
+            &context,
+            CrossCheckValue::Amount {
+                asset: &usdc(),
+                base_units: 10,
+            },
+            &thresholds,
+            &BoundSorobanInputs {
+                inputs: &soroban_in,
+                expected_root: &expected_root,
+                payer: &wrong_payer,
+            },
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            WalletError::Network(NetworkError::WitnessUnavailable {
+                reason: WitnessUnavailableReason::EnvelopeMismatch {
+                    part: "authorization"
+                }
+            })
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn protected_witness_provider_preflight_precedes_effects() {
+        use stellar_agent_core::error::ValidationError;
+        use stellar_agent_core::profile::{
+            caip2::Caip2,
+            schema::{
+                KeyringEntryRef, PrimaryProviderRecord, ProviderAttestationRejection,
+                ProviderRecord, Providers, RpcCredentialPlacement,
+            },
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(json!({})))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let soroban_env = soroban_envelope(10);
+        let soroban_pri = primary(&[auth_entry(5, 10)]);
+        let soroban_in = SorobanWitnessInputs {
+            envelope: &soroban_env,
+            primary: &soroban_pri,
+            expiration_ledger: 1060,
+            resource_fee_ceiling: 10_000_000,
+        };
+        let expected_root = root(10);
+        let payer = address(5);
+        let bound_soroban = BoundSorobanInputs {
+            inputs: &soroban_in,
+            expected_root: &expected_root,
+            payer: &payer,
+        };
+        let below_xlm = CrossCheckValue::Amount {
+            asset: &CanonicalAsset::Native,
+            base_units: 1,
+        };
+
+        // Secret sentinel in credentialed URL must never appear in Display, Debug, or logs.
+        let sentinel = "SECRET_ORACLE_CRED_88";
+        let mut cred_url_profile = protected_profile(Caip2::Testnet, true);
+        cred_url_profile.oracle_provider_url = Some(
+            format!("https://{sentinel}:pw@oracle.example/rpc?k={sentinel}")
+                .parse()
+                .unwrap(),
+        );
+        cred_url_profile
+            .providers
+            .as_mut()
+            .unwrap()
+            .oracle
+            .as_mut()
+            .unwrap()
+            .credential = Some(KeyringEntryRef::new("missing-svc", "missing-acct"));
+        cred_url_profile
+            .providers
+            .as_mut()
+            .unwrap()
+            .oracle
+            .as_mut()
+            .unwrap()
+            .placement = Some(RpcCredentialPlacement::Header {
+            name: "X-API-Key".into(),
+        });
+        let ctx_no_route = NetworkContext::from_profile(&cred_url_profile);
+        let (res, logs) = super::super::log_capture::capture_logs(tracing::Level::DEBUG, async {
+            super::super::OracleEndpoint::from_profile(&cred_url_profile)
+        })
+        .await;
+        let err = res.err().unwrap();
+        assert_eq!(err.code(), "validation.config_invalid");
+        assert!(!err.to_string().contains(sentinel));
+        assert!(!format!("{err:?}").contains(sentinel));
+        assert!(!logs.contains(sentinel));
+
+        // Same operator across distinct hosts refuses with typed ProviderAttestationInvalid
+        // BEFORE reading the missing keyring credential and with zero RPC requests.
+        let mut same_op = protected_profile(Caip2::Testnet, true);
+        same_op
+            .providers
+            .as_mut()
+            .unwrap()
+            .oracle
+            .as_mut()
+            .unwrap()
+            .operator = "  PRIMARY OP ".into();
+        same_op
+            .providers
+            .as_mut()
+            .unwrap()
+            .oracle
+            .as_mut()
+            .unwrap()
+            .credential = Some(KeyringEntryRef::new("missing-svc", "missing-acct"));
+        same_op
+            .providers
+            .as_mut()
+            .unwrap()
+            .oracle
+            .as_mut()
+            .unwrap()
+            .placement = Some(RpcCredentialPlacement::Header {
+            name: "X-API-Key".into(),
+        });
+        let err = super::super::OracleEndpoint::from_profile(&same_op)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            WalletError::Validation(ValidationError::ProviderAttestationInvalid { ref source, .. })
+                if source.field == "providers.oracle.operator"
+                    && source.reason == ProviderAttestationRejection::SharedOperator
+        ));
+
+        let same_op_ctx = NetworkContext::from_profile(&same_op);
+        let same_op_routed = same_op_ctx
+            .clone()
+            .with_test_transport_routes(&[("oracle.example", &server.uri())]);
+        let same_op_thresholds = ThresholdSet::from_profile(&same_op);
+        for ctx in [&same_op_ctx, &same_op_routed] {
+            let err = super::super::obtain_classic_witness(
+                &same_op,
+                ctx,
+                CrossCheckValue::Unvalued,
+                CreateAccountWitnessInputs { source: source(7) },
+                "test",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), "validation.provider_attestation_invalid");
+
+            let err = SorobanCrossCheck::prepare(&same_op, ctx, CrossCheckValue::Unvalued, "test")
+                .err()
+                .unwrap();
+            assert_eq!(err.code(), "validation.provider_attestation_invalid");
+
+            let err = obtain_soroban_witness_bound(
+                &same_op,
+                ctx,
+                below_xlm,
+                &same_op_thresholds,
+                &bound_soroban,
+                "test",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), "validation.provider_attestation_invalid");
+        }
+
+        // Mismatched NetworkContext (wrong chain or wrong primary rpc_url) refuses preflight.
+        let good = protected_profile(Caip2::Testnet, true);
+        let good_thresholds = ThresholdSet::from_profile(&good);
+        let wrong_rpc_ctx = NetworkContext::new(Caip2::Testnet, "https://other.example/rpc".into())
+            .with_test_transport_routes(&[("oracle.example", &server.uri())]);
+        let wrong_chain_ctx = NetworkContext::new(Caip2::Mainnet, good.rpc_url.clone())
+            .with_test_transport_routes(&[("oracle.example", &server.uri())]);
+        for bad_ctx in [&wrong_rpc_ctx, &wrong_chain_ctx] {
+            assert_eq!(
+                super::super::obtain_classic_witness(
+                    &good,
+                    bad_ctx,
+                    CrossCheckValue::Unvalued,
+                    CreateAccountWitnessInputs { source: source(7) },
+                    "test",
+                )
+                .await
+                .unwrap_err()
+                .code(),
+                "validation.config_invalid"
+            );
+            assert_eq!(
+                SorobanCrossCheck::prepare(&good, bad_ctx, CrossCheckValue::Unvalued, "test")
+                    .err()
+                    .unwrap()
+                    .code(),
+                "validation.config_invalid"
+            );
+            assert_eq!(
+                obtain_soroban_witness_bound(
+                    &good,
+                    bad_ctx,
+                    below_xlm,
+                    &good_thresholds,
+                    &bound_soroban,
+                    "test",
+                )
+                .await
+                .unwrap_err()
+                .code(),
+                "validation.config_invalid"
+            );
+        }
+        server.verify().await;
+
+        // Standard testnet control: same host & same operator warns and succeeds.
+        let std_srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "getNetwork"})))
+            .respond_with(EchoIdResponder::new(network_json(TESTNET_PASSPHRASE, 28)))
+            .expect(1)
+            .mount(&std_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "getLedgerEntries"})))
+            .respond_with(EchoIdResponder::new(ledger_entries_json(7)))
+            .expect(1)
+            .mount(&std_srv)
+            .await;
+        let mut std_profile = Profile::builder_testnet_named("std", "s", "a", "n", "a")
+            .rpc_url(std_srv.uri())
+            .oracle_provider_url(std_srv.uri().parse::<url::Url>().unwrap())
+            .build();
+        let mut std_providers = Providers::default();
+        std_providers.primary = Some(PrimaryProviderRecord::new("Same Op", "127.0.0.1"));
+        std_providers.oracle = Some(ProviderRecord::new("Same Op", "127.0.0.1", false));
+        std_profile.providers = Some(std_providers);
+        let std_ctx = NetworkContext::from_profile(&std_profile);
+        let (outcome, logs) =
+            super::super::log_capture::capture_logs(tracing::Level::WARN, async {
+                super::super::obtain_classic_witness(
+                    &std_profile,
+                    &std_ctx,
+                    CrossCheckValue::Unvalued,
+                    CreateAccountWitnessInputs { source: source(7) },
+                    "test",
+                )
+                .await
+            })
+            .await;
+        assert!(matches!(outcome.unwrap(), CrossCheckOutcome::Passed(_)));
+        assert!(logs.contains("shares the provider host"), "{logs}");
+        assert!(logs.contains("names the primary's operator"), "{logs}");
+        std_srv.verify().await;
+        let _ = ctx_no_route;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_oracle_probe_and_height_bound() {
+        use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let profile = protected_profile(Caip2::Testnet, true);
+        let thresholds = ThresholdSet::from_profile(&profile);
+        let soroban_env = soroban_envelope(10);
+        let soroban_pri = primary(&[auth_entry(5, 10)]);
+        let expected_root = root(10);
+        let payer = address(5);
+        let below_xlm = CrossCheckValue::Amount {
+            asset: &CanonicalAsset::Native,
+            base_units: 1,
+        };
+
+        // Unsupported protocols 28 and 31 refuse on protected testnet with zero data reads
+        // across classic, required Soroban, and below-threshold bound Soroban.
+        for protocol in [28, 31] {
+            let srv = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getNetwork"})))
+                .respond_with(EchoIdResponder::new(network_json(
+                    TESTNET_PASSPHRASE,
+                    protocol,
+                )))
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLedgerEntries"})))
+                .respond_with(EchoIdResponder::new(ledger_entries_json(7)))
+                .expect(0)
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "simulateTransaction"})))
+                .respond_with(EchoIdResponder::new(simulation(&[auth_entry(5, 10)])))
+                .expect(0)
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLatestLedger"})))
+                .respond_with(EchoIdResponder::new(json!({
+                    "id": "ledger-hash",
+                    "protocolVersion": 29,
+                    "sequence": 1000,
+                })))
+                .expect(0)
+                .mount(&srv)
+                .await;
+            let ctx = NetworkContext::from_profile(&profile)
+                .with_test_transport_routes(&[("oracle.example", &srv.uri())]);
+            let err = super::super::obtain_classic_witness(
+                &profile,
+                &ctx,
+                CrossCheckValue::Unvalued,
+                CreateAccountWitnessInputs { source: source(7) },
+                "test",
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                WalletError::Network(NetworkError::WitnessUnavailable {
+                    reason: WitnessUnavailableReason::IdentityProtocolUnsupported { .. }
+                })
+            ));
+            let soroban_in = SorobanWitnessInputs {
+                envelope: &soroban_env,
+                primary: &soroban_pri,
+                expiration_ledger: 1060,
+                resource_fee_ceiling: 10_000_000,
+            };
+            let bound = BoundSorobanInputs {
+                inputs: &soroban_in,
+                expected_root: &expected_root,
+                payer: &payer,
+            };
+            for val in [CrossCheckValue::Unvalued, below_xlm] {
+                let err =
+                    obtain_soroban_witness_bound(&profile, &ctx, val, &thresholds, &bound, "test")
+                        .await
+                        .unwrap_err();
+                assert!(matches!(
+                    err,
+                    WalletError::Network(NetworkError::WitnessUnavailable {
+                        reason: WitnessUnavailableReason::IdentityProtocolUnsupported { .. }
+                    })
+                ));
+            }
+            srv.verify().await;
+        }
+
+        // Wrong chain (mainnet reported on protected testnet) refuses with IdentityNetworkMismatch
+        // and zero data reads.
+        {
+            let srv = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getNetwork"})))
+                .respond_with(EchoIdResponder::new(network_json(MAINNET_PASSPHRASE, 29)))
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLatestLedger"})))
+                .respond_with(EchoIdResponder::new(json!({
+                    "id": "ledger-hash",
+                    "protocolVersion": 29,
+                    "sequence": 1000,
+                })))
+                .expect(0)
+                .mount(&srv)
+                .await;
+            let ctx = NetworkContext::from_profile(&profile)
+                .with_test_transport_routes(&[("oracle.example", &srv.uri())]);
+            let soroban_in = SorobanWitnessInputs {
+                envelope: &soroban_env,
+                primary: &soroban_pri,
+                expiration_ledger: 1060,
+                resource_fee_ceiling: 10_000_000,
+            };
+            let err = obtain_soroban_witness_bound(
+                &profile,
+                &ctx,
+                below_xlm,
+                &thresholds,
+                &BoundSorobanInputs {
+                    inputs: &soroban_in,
+                    expected_root: &expected_root,
+                    payer: &payer,
+                },
+                "test",
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                WalletError::Network(NetworkError::WitnessUnavailable {
+                    reason: WitnessUnavailableReason::IdentityNetworkMismatch { .. }
+                })
+            ));
+            srv.verify().await;
+        }
+
+        // Supported protocols 29 and 30 pass classic witness on protected testnet.
+        for protocol in [29, 30] {
+            let srv = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getNetwork"})))
+                .respond_with(EchoIdResponder::new(network_json(
+                    TESTNET_PASSPHRASE,
+                    protocol,
+                )))
+                .expect(1)
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLedgerEntries"})))
+                .respond_with(EchoIdResponder::new(ledger_entries_json(7)))
+                .expect(1)
+                .mount(&srv)
+                .await;
+            let ctx = NetworkContext::from_profile(&profile)
+                .with_test_transport_routes(&[("oracle.example", &srv.uri())]);
+            let outcome = super::super::obtain_classic_witness(
+                &profile,
+                &ctx,
+                CrossCheckValue::Unvalued,
+                CreateAccountWitnessInputs { source: source(7) },
+                "test",
+            )
+            .await
+            .unwrap();
+            assert!(matches!(outcome, CrossCheckOutcome::Passed(_)));
+            srv.verify().await;
+        }
+
+        // Asymmetric Soroban height bounds on protected testnet (primary=1000, expiration=1060):
+        // oracle 998 (lag 2) passes; 997 (lag 3) refuses; 1059 (ahead < exp) passes;
+        // 1060 (== exp) and 1061 (> exp) refuse — both below-threshold and required simulation.
+        let height_cases = [
+            (998u32, true),
+            (997, false),
+            (1059, true),
+            (1060, false),
+            (1061, false),
+        ];
+        for (oracle_ledger, expect_ok) in height_cases {
+            let srv = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getNetwork"})))
+                .respond_with(EchoIdResponder::new(network_json(TESTNET_PASSPHRASE, 29)))
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLatestLedger"})))
+                .respond_with(EchoIdResponder::new(json!({
+                    "id": "ledger-hash",
+                    "protocolVersion": 29,
+                    "sequence": oracle_ledger,
+                })))
+                .mount(&srv)
+                .await;
+            let mut sim_val = simulation(&[auth_entry(5, 10)]);
+            sim_val["latestLedger"] = json!(oracle_ledger);
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "simulateTransaction"})))
+                .respond_with(EchoIdResponder::new(sim_val))
+                .mount(&srv)
+                .await;
+            let ctx = NetworkContext::from_profile(&profile)
+                .with_test_transport_routes(&[("oracle.example", &srv.uri())]);
+            let soroban_in = SorobanWitnessInputs {
+                envelope: &soroban_env,
+                primary: &soroban_pri,
+                expiration_ledger: 1060,
+                resource_fee_ceiling: 10_000_000,
+            };
+            let bound = BoundSorobanInputs {
+                inputs: &soroban_in,
+                expected_root: &expected_root,
+                payer: &payer,
+            };
+            let below = obtain_soroban_witness_bound(
+                &profile,
+                &ctx,
+                below_xlm,
+                &thresholds,
+                &bound,
+                "test",
+            )
+            .await;
+            let above = obtain_soroban_witness_bound(
+                &profile,
+                &ctx,
+                CrossCheckValue::Unvalued,
+                &thresholds,
+                &bound,
+                "test",
+            )
+            .await;
+            if expect_ok {
+                assert!(matches!(below.unwrap(), CrossCheckOutcome::NotRequired));
+                assert!(matches!(above.unwrap(), CrossCheckOutcome::Passed(_)));
+            } else {
+                assert_eq!(below.unwrap_err().code(), "simulation.divergence");
+                assert_eq!(above.unwrap_err().code(), "simulation.divergence");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn witness_mainnet_entry_barriers_preserved() {
+        use stellar_agent_core::profile::{
+            caip2::{Caip2, MAINNET_PASSPHRASE},
+            schema::{KeyringEntryRef, RpcCredentialPlacement},
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let srv = MockServer::start().await;
+        let mut profile = protected_profile(Caip2::Mainnet, true);
+        if !stellar_agent_core::build_info::MAINNET_WRITE {
+            // Attach a missing credential so any client build before the feature-off guard
+            // would fail with a keyring error instead of MainnetWriteForbidden.
+            profile
+                .providers
+                .as_mut()
+                .unwrap()
+                .oracle
+                .as_mut()
+                .unwrap()
+                .credential = Some(KeyringEntryRef::new("missing-svc", "missing-acct"));
+            profile
+                .providers
+                .as_mut()
+                .unwrap()
+                .oracle
+                .as_mut()
+                .unwrap()
+                .placement = Some(RpcCredentialPlacement::Header {
+                name: "X-API-Key".into(),
+            });
+            Mock::given(method("POST"))
+                .respond_with(EchoIdResponder::new(json!({})))
+                .expect(0)
+                .mount(&srv)
+                .await;
+        } else {
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getNetwork"})))
+                .respond_with(EchoIdResponder::new(network_json(MAINNET_PASSPHRASE, 29)))
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLedgerEntries"})))
+                .respond_with(EchoIdResponder::new(ledger_entries_json(7)))
+                .expect(1)
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "simulateTransaction"})))
+                .respond_with(EchoIdResponder::new(simulation(&[auth_entry(5, 10)])))
+                .expect(1)
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLatestLedger"})))
+                .respond_with(EchoIdResponder::new(json!({
+                    "id": "ledger-hash",
+                    "protocolVersion": 29,
+                    "sequence": 1000,
+                })))
+                .expect(1)
+                .mount(&srv)
+                .await;
+        }
+
+        let ctx = NetworkContext::from_profile(&profile)
+            .with_test_transport_routes(&[("oracle.example", &srv.uri())]);
+        let thresholds = ThresholdSet::from_profile(&profile);
+        let create_tx = transaction(7, 43, vec![create_account_with(8, 10_000_000_000)]);
+        let create_env = envelope_of(&create_tx, false);
+        let create_inputs = CreateAccountWitnessInputs { source: source(7) };
+        let high_xlm = CrossCheckValue::Amount {
+            asset: &CanonicalAsset::Native,
+            base_units: 10_000_000_000,
+        };
+        let soroban_env = soroban_envelope(10);
+        let soroban_pri = primary(&[auth_entry(5, 10)]);
+        let soroban_in = SorobanWitnessInputs {
+            envelope: &soroban_env,
+            primary: &soroban_pri,
+            expiration_ledger: 1060,
+            resource_fee_ceiling: 10_000_000,
+        };
+        let expected_root = root(10);
+        let payer = address(5);
+        let bound_soroban = BoundSorobanInputs {
+            inputs: &soroban_in,
+            expected_root: &expected_root,
+            payer: &payer,
+        };
+        let below_xlm = CrossCheckValue::Amount {
+            asset: &CanonicalAsset::Native,
+            base_units: 1,
+        };
+
+        if !stellar_agent_core::build_info::MAINNET_WRITE {
+            assert!(matches!(
+                super::super::OracleEndpoint::from_profile(&profile),
+                Err(WalletError::Network(NetworkError::MainnetWriteForbidden))
+            ));
+            assert!(matches!(
+                super::super::obtain_classic_witness(
+                    &profile,
+                    &ctx,
+                    CrossCheckValue::Unvalued,
+                    create_inputs.clone(),
+                    "test",
+                )
+                .await,
+                Err(WalletError::Network(NetworkError::MainnetWriteForbidden))
+            ));
+            assert!(matches!(
+                obtain_classic_witness_bound(
+                    &profile,
+                    &ctx,
+                    high_xlm,
+                    create_inputs,
+                    &create_env,
+                    &thresholds,
+                    "test",
+                )
+                .await,
+                Err(WalletError::Network(NetworkError::MainnetWriteForbidden))
+            ));
+            assert!(matches!(
+                SorobanCrossCheck::prepare(&profile, &ctx, CrossCheckValue::Unvalued, "test"),
+                Err(WalletError::Network(NetworkError::MainnetWriteForbidden))
+            ));
+            for val in [CrossCheckValue::Unvalued, below_xlm] {
+                assert!(matches!(
+                    obtain_soroban_witness_bound(
+                        &profile,
+                        &ctx,
+                        val,
+                        &thresholds,
+                        &bound_soroban,
+                        "test",
+                    )
+                    .await,
+                    Err(WalletError::Network(NetworkError::MainnetWriteForbidden))
+                ));
+            }
+        } else {
+            assert!(
+                super::super::OracleEndpoint::from_profile(&profile)
+                    .unwrap()
+                    .is_some()
+            );
+            // Bound entries succeed on feature-on mainnet (each makes exactly 1 data call).
+            assert!(matches!(
+                obtain_classic_witness_bound(
+                    &profile,
+                    &ctx,
+                    high_xlm,
+                    create_inputs.clone(),
+                    &create_env,
+                    &thresholds,
+                    "test",
+                )
+                .await
+                .unwrap(),
+                CrossCheckOutcome::Passed(_)
+            ));
+            assert!(matches!(
+                obtain_soroban_witness_bound(
+                    &profile,
+                    &ctx,
+                    CrossCheckValue::Unvalued,
+                    &thresholds,
+                    &bound_soroban,
+                    "test",
+                )
+                .await
+                .unwrap(),
+                CrossCheckOutcome::Passed(_)
+            ));
+            assert!(matches!(
+                obtain_soroban_witness_bound(
+                    &profile,
+                    &ctx,
+                    below_xlm,
+                    &thresholds,
+                    &bound_soroban,
+                    "test",
+                )
+                .await
+                .unwrap(),
+                CrossCheckOutcome::NotRequired
+            ));
+            // Unbound entries send getNetwork then refuse MainnetWriteForbidden with 0 extra data calls.
+            assert!(matches!(
+                super::super::obtain_classic_witness(
+                    &profile,
+                    &ctx,
+                    CrossCheckValue::Unvalued,
+                    create_inputs,
+                    "test",
+                )
+                .await,
+                Err(WalletError::Network(NetworkError::MainnetWriteForbidden))
+            ));
+            let prepared =
+                SorobanCrossCheck::prepare(&profile, &ctx, CrossCheckValue::Unvalued, "test")
+                    .unwrap();
+            assert!(matches!(
+                prepared.witness(soroban_in).await,
+                Err(WalletError::Network(NetworkError::MainnetWriteForbidden))
+            ));
+        }
+        srv.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn prepared_oracle_retains_protection() {
+        use stellar_agent_core::profile::caip2::Caip2;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "getNetwork"})))
+            .respond_with(EchoIdResponder::new(network_json(TESTNET_PASSPHRASE, 28)))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "simulateTransaction"})))
+            .respond_with(EchoIdResponder::new(simulation(&[auth_entry(5, 10)])))
+            .expect(0)
+            .mount(&srv)
+            .await;
+
+        let profile = protected_profile(Caip2::Testnet, true);
+        let ctx = NetworkContext::from_profile(&profile)
+            .with_test_transport_routes(&[("oracle.example", &srv.uri())]);
+        let prepared =
+            SorobanCrossCheck::prepare(&profile, &ctx, CrossCheckValue::Unvalued, "test").unwrap();
+
+        let soroban_env = soroban_envelope(10);
+        let soroban_pri = primary(&[auth_entry(5, 10)]);
+        let soroban_in = SorobanWitnessInputs {
+            envelope: &soroban_env,
+            primary: &soroban_pri,
+            expiration_ledger: 1060,
+            resource_fee_ceiling: 10_000_000,
+        };
+
+        // Prepared oracle retains protected protocol check (protocol 28 refuses, 0 simulate calls).
+        let err = prepared.witness(soroban_in).await.unwrap_err();
+        assert!(matches!(
+            err,
+            WalletError::Network(NetworkError::WitnessUnavailable {
+                reason: WitnessUnavailableReason::IdentityProtocolUnsupported { .. }
+            })
+        ));
+        srv.verify().await;
+
+        // Mutating the public SorobanCrossCheck::Required context cannot downgrade protection.
+        if let SorobanCrossCheck::Required {
+            oracle,
+            mut context,
+            tool,
+        } = prepared
+        {
+            context.rpc_url = "http://127.0.0.1:8000".into();
+            let tampered = SorobanCrossCheck::Required {
+                oracle,
+                context,
+                tool,
+            };
+            let err = tampered.witness(soroban_in).await.unwrap_err();
+            assert_eq!(err.code(), "validation.config_invalid");
+        } else {
+            panic!("expected Required");
+        }
     }
 }

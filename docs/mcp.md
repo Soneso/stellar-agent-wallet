@@ -786,9 +786,12 @@ A mainnet authorization resolver probe timeout returns
 `network.mainnet_authorization_refused`. These checks have no overall timer
 covering every read before signing.
 [Retries, deadlines, and failover](maintainers/security-internals.md#retries-deadlines-and-failover)
-gives the numbers. This release supports protocol versions 29 and 30. On testnet and
-other networks, a version outside that range is logged as a warning. On mainnet
-authorized submission refuses with `network.unsupported_protocol_version`.
+gives the numbers. This release supports protocol versions 29 and 30.
+Profile-aware probes enforce this range on protected testnet and mainnet.
+Standard testnet and matching custom-passphrase probes warn outside it.
+Protected-testnet runtime writes remain latched. Ordinary mainnet contexts
+retain their endpoint refusal; endpoint evidence grants no write authority.
+The shared probe keeps the caller's absolute deadline, even when expired.
 The network layer then fetches the relevant accounts' ed25519 signer sets.
 It verifies every decorated signature on the envelope against the network id
 the endpoint reports. An account absent from the ledger is
@@ -817,19 +820,22 @@ consumed. A commit reads the clock for the nonce's expiry after its check, so
 the check's time counts toward that expiry.
 
 The classic prepare tools check the per-operation fee against the effective
-signed/profile `classic_max_fee_per_op_stroops`. They use the smaller value,
-or the one available value. A higher profile value warns. The enabled-policy
+signed/profile `classic_max_fee_per_op_stroops`. On protected profiles, commit
+and SEP-43 checks require a signed cap even when the profile sets one, using
+the smaller value when both exist. Unsigned preparation checks the stored cap
+when no signed policy is loaded, and standard profiles keep stored-only or
+absent fallback. A higher profile value warns. The enabled-policy
 minimum separately requires the signed field. The resolver independently
 checks effective fees and thresholds when authorizing the action. The commit tools
 `stellar_pay_commit`, `stellar_create_account_commit`,
 `stellar_trustline_commit`, and `stellar_claim_commit` check the fee of the
-presented envelope the same way, before anything is signed or sent; a
+presented envelope before anything is signed or sent; a
 mainnet commit of a stored intent checks the fee of the envelope its
 preparation returned. A fee
 above the cap returns `fees.percentile_exceeds_cap`. The message names where
 the fee came from: an auto-selected fee and its percentile, an explicit
 `fee` argument, the profile's `classic_fee_per_op_stroops`, or the envelope.
-On mainnet a missing effective cap returns `validation.mainnet_fee_cap_required`.
+On protected profiles, a missing required cap returns `validation.mainnet_fee_cap_required`.
 Resolver fee failures become `network.mainnet_authorization_refused`.
 
 An endpoint refusal precedes a missing account or claim entry, a policy
@@ -1052,7 +1058,7 @@ against the profile; it selects the router from it.
 The four classic MCP commits obtain a witness after their policy and fee checks
 and before the audit pre-flight, nonce consumption, and signer load.
 Results include `cross_check`; the pending row carries a passed witness.
-Trustline and claim commits are unvalued. Testnet without an oracle reports
+Trustline and claim commits are unvalued. Standard testnet without an oracle reports
 `skipped`; a configured but unavailable oracle refuses `network.witness_unavailable`.
 Disagreements refuse `simulation.divergence`. Credential failures keep
 `network.rpc_credential_refused` or the keyring code of the oracle credential
@@ -1067,7 +1073,7 @@ comparison supplies an oracle witness.
 
 | Status | Reason | Meaning |
 | --- | --- | --- |
-| `skipped` | `oracle_not_configured` | A required comparison can be skipped on testnet when no oracle is configured. No oracle comparison takes place. No oracle witness is supplied. |
+| `skipped` | `oracle_not_configured` | A required comparison can be skipped on standard testnet when no oracle is configured. No oracle comparison takes place. No oracle witness is supplied. |
 | `not_required` | `below_threshold` | The amount is below its effective threshold and no memo observation or unvalued operation independently requires a comparison. No oracle witness is supplied; amount thresholds do not override memo or unvalued requirements. |
 
 ### Payments and accounts
@@ -1413,9 +1419,12 @@ effects decision, audit pre-flight, admission, signer, signature.
   `ChangeTrust` makes a transaction valued, as a credit `ChangeTrust` does, so
   that memo refuses both.
 - A fee the wallet account pays passes the classic per-operation cap, rounded
-  up. A transaction with a resource fee also passes its full total through the
-  contract transfer fee cap. Without a signed cap, testnet bounds the total at
-  1,000,000 stroops. A larger total refuses with
+  up. Protected profiles require a signed classic cap even for wide fees,
+  refusing with `validation.mainnet_fee_cap_required` when absent. A transaction
+  with a resource fee also passes its full total through the contract transfer
+  fee cap. Without a signed cap, standard testnet bounds the total at
+  1,000,000 stroops; protected profiles refuse with
+  `validation.contract_transfer_fee_cap_required`. A larger total refuses with
   `validation.contract_transfer_fee_exceeded`.
 - A transaction with a payment reads the wallet account and each recipient
   account over RPC. Each muxed recipient is read once per call at its base
@@ -1649,15 +1658,15 @@ Results include `cross_check`, and the `x402_payment_authorized` row carries a
 passed witness when the payment required one. The row also records
 `signature_expiration_ledger`, the last ledger at which the signed
 authorization is valid. Below the asset's threshold, the result reports
-`not_required`. On mainnet the oracle still bounds the ledger of such a
+`not_required`. On protected profiles the oracle still bounds the ledger of such a
 payment: it answers `getNetwork` and `getLatestLedger`, and its ledger must
 trail the primary's simulation by at most two ledgers and lie before the
 expiration ledger, or the payment refuses with `simulation.divergence`. A
-mainnet profile without `oracle_provider_url` refuses every x402 payment with
-`network.witness_unavailable` before the payer signs. On testnet, a payment
+protected profile without `oracle_provider_url` refuses every bound x402 payment with
+`network.witness_unavailable` before the payer signs. On standard testnet, a payment
 below the threshold sends no oracle request, with or without an oracle, and a
 payment at or above the threshold without an oracle reports `skipped`.
-An asset without a threshold reports `skipped` on testnet, with or without
+An asset without a threshold reports `skipped` on standard testnet, with or without
 an oracle.
 
 #### Mainnet x402 calls

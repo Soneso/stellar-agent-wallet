@@ -137,6 +137,96 @@ fn init_authors_a_protected_testnet_profile() {
 }
 
 #[test]
+fn protected_noop_init_refuses_insecure_endpoints() {
+    for (url, expect_protected_text) in [
+        ("http://SECRET_SENTINEL.example", true),
+        ("http://127.0.0.1:8000", true),
+        ("ftp://SECRET_SENTINEL.example", false),
+    ] {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let run = run_in(
+            home.path(),
+            &[
+                "profile",
+                "init",
+                "--profile",
+                "p",
+                "--network",
+                "testnet",
+                "--protections",
+                "mainnet-equivalent",
+                "--engine",
+                "noop",
+                "--rpc-url",
+                url,
+            ],
+        );
+        assert_eq!(run.code, 1, "{url}");
+        assert_eq!(run.error_code(), Some("validation.config_invalid"), "{url}");
+        if expect_protected_text {
+            assert!(run.stdout.contains("protected profile"), "{url}");
+        }
+        assert!(!run.stdout.contains("SECRET_SENTINEL"), "{url}");
+        assert!(!run.stderr.contains("SECRET_SENTINEL"), "{url}");
+        assert!(!home.path().join("profiles/p.toml").exists(), "{url}");
+        assert!(!home.path().join("policies/p.toml").exists(), "{url}");
+    }
+    for url in [
+        "https://user:SECRET_SENTINEL@rpc.example",
+        "https://SECRET_SENTINEL@rpc.example",
+    ] {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let run = run_in(
+            home.path(),
+            &[
+                "profile",
+                "init",
+                "--profile",
+                "p",
+                "--network",
+                "testnet",
+                "--protections",
+                "mainnet-equivalent",
+                "--engine",
+                "noop",
+                "--rpc-url",
+                url,
+            ],
+        );
+        assert_ne!(run.code, 0, "{url}");
+        assert!(!run.stdout.contains("SECRET_SENTINEL"), "{url}");
+        assert!(!run.stderr.contains("SECRET_SENTINEL"), "{url}");
+        assert!(!home.path().join("profiles/p.toml").exists(), "{url}");
+        assert!(!home.path().join("policies/p.toml").exists(), "{url}");
+    }
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let ok = run_in(
+        home.path(),
+        &[
+            "profile",
+            "init",
+            "--profile",
+            "p",
+            "--network",
+            "testnet",
+            "--protections",
+            "mainnet-equivalent",
+            "--engine",
+            "noop",
+            "--rpc-url",
+            "https://rpc.example",
+        ],
+    );
+    assert_eq!(ok.code, 0, "stdout={} stderr={}", ok.stdout, ok.stderr);
+    let raw = std::fs::read_to_string(home.path().join("profiles/p.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&raw).unwrap();
+    assert_eq!(doc["version"].as_integer(), Some(3));
+    assert_eq!(doc["protections"].as_str(), Some("mainnet-equivalent"));
+    assert_eq!(doc["rpc_url"].as_str(), Some("https://rpc.example"));
+    assert!(!home.path().join("policies/p.toml").exists());
+}
+
+#[test]
 fn init_refuses_unprovisionable_protected_v1_without_effects() {
     for (name, network, protection, endpoint, existing, code, detail) in [
         (
@@ -443,7 +533,7 @@ fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
 
     let protected = Profile::builder_testnet_named("prot", "s", "a", "n", "a")
         .protections(ProtectionSetting::MainnetEquivalent)
-        .rpc_url(&rpc_url)
+        .rpc_url(counter.https_uri())
         .audit_log_path(home.path().join("audit/prot.jsonl"))
         .with_noop_engine()
         .build();
