@@ -181,6 +181,17 @@ def cases(version: str) -> list[Case]:
             ),
         ),
         Case(
+            "rule 1: binstall with compile alone",
+            "1",
+            "docs/mcp.md",
+            lambda tree: replace(
+                tree,
+                "docs/mcp.md",
+                "--disable-strategies quick-install,compile stellar-agent-cli@",
+                "--disable-strategies compile stellar-agent-cli@",
+            ),
+        ),
+        Case(
             "rule 1: --git form",
             "1",
             "docs/onboarding.md",
