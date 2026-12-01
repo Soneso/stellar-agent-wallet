@@ -478,9 +478,9 @@ pub enum WindowStoreError {
     /// a deleted-and-recreated file, a restored older snapshot, or a deleted
     /// generation counter. See the module docs' "Anti-rollback" section.
     ///
-    /// For a mainnet profile in a build with mainnet writes, this condition,
+    /// For a profile with mainnet protections in either build, this condition,
     /// like every other unverifiable state, refuses as
-    /// `MainnetStateUnverifiable` naming its defect instead.
+    /// [`Self::MainnetStateUnverifiable`] naming its defect instead.
     #[error(
         "policy window-state store generation mismatch, possible deletion or rollback. \
          No verb recovers such state; create a profile under a new name."
@@ -621,14 +621,14 @@ pub enum WindowStoreError {
         precondition: crate::mainnet::MainnetPrecondition,
     },
 
-    /// The store of a mainnet profile cannot be verified, so neither its
+    /// The store of a protected profile cannot be verified, so neither its
     /// spend history nor its authorizations are known.
     ///
-    /// Produced in place of the generic integrity errors for a mainnet
-    /// profile in a build with mainnet writes. No verb recovers such state; create a profile under a new name.
-    #[cfg(feature = "mainnet-write")]
+    /// Produced in place of the generic integrity errors for a profile with
+    /// mainnet protections in either build. No verb recovers such state; create
+    /// a profile under a new name.
     #[error(
-        "policy.window_state_unverifiable: the policy window-state of this mainnet profile \
+        "policy.window_state_unverifiable: the policy window-state of this protected profile \
          cannot be verified ({defect}). No verb recovers such state; create a profile under a new name."
     )]
     MainnetStateUnverifiable {
@@ -709,7 +709,7 @@ pub enum WindowStoreError {
     #[error("the unlisted-recipient allowance is spent; this payment needs a per-payment approval")]
     UnlistedApprovalRequired,
 
-    /// An unlisted or native accounting sum exceeds its representation.
+    /// An accounting sum, count, time conversion, or horizon exceeds its representation.
     /// Nothing is written.
     #[error("the policy accounting sum overflows; nothing was recorded")]
     AccountingOverflow,
@@ -748,11 +748,10 @@ pub enum WindowStoreError {
         detail: String,
     },
 
-    /// The reset of a mainnet profile's verifiable store refuses because a
-    /// mainnet authorization is still open. The reset changes no window state.
-    #[cfg(feature = "mainnet-write")]
+    /// The reset of a verifiable store refuses because an authorization is
+    /// still open. The reset changes no window state.
     #[error(
-        "the policy window-state holds {open} open mainnet authorization(s); the reset refuses \
+        "the policy window-state holds {open} open authorization(s); the reset refuses \
          until each is used or expires"
     )]
     OpenAuthorizations {

@@ -50,7 +50,7 @@
 //! `profile.reset_window_state_newer_version` and changes nothing; the build
 //! that wrote it reads it.
 //!
-//! # Mainnet profiles
+//! # Protected profiles and retained obligations
 //!
 //! An enablement nonce requires `--owner-secret-env VAR` holding the pinned
 //! owner's seed in every build. The store reads the nonce and pin under its lock
@@ -63,10 +63,12 @@
 //! chain, store digest, generation pair, reason bounded to 50 Unicode
 //! characters, request id and the store's challenge.
 //!
-//! In a build with mainnet writes, unverifiable mainnet state refuses with
-//! `policy.window_state_unverifiable`. A verifiable store that still holds
-//! an open mainnet authorization refuses the reset with
-//! `profile.reset_window_state_open_authorizations` and changes nothing.
+//! In either build, unverifiable state of a protected profile refuses with
+//! `policy.window_state_unverifiable`. A verifiable store on any network that
+//! still holds an effective open or claimed authorization refuses the reset
+//! with `profile.reset_window_state_open_authorizations` and changes nothing.
+//! Nonterminal operations refuse with `reset.operations_open` and pending
+//! approvals with `reset.approvals_pending`.
 //!
 //! # Output (JSON envelope)
 //!
@@ -478,9 +480,11 @@ fn reset_refusal(name: &str, error: WindowStoreError) -> ResetRefusal {
 
 /// Maps a store failure of the reset to its agent-facing error.
 ///
-/// A store written by a newer build, the mainnet refusals, and the
+/// A store written by a newer build, protected integrity refusals, open
+/// authorization/operation/approval refusals, chain refusals, and
 /// total-budget epoch refusals carry their own validation codes; every other
-/// store failure is a wallet defect.
+/// store failure is a wallet defect, with the recovery notice attached once
+/// for generic integrity failures.
 fn store_refusal(name: &str, error: WindowStoreError) -> WalletError {
     if let Some(refusal) = error
         .chain_validation_error()
@@ -488,20 +492,25 @@ fn store_refusal(name: &str, error: WindowStoreError) -> WalletError {
     {
         return WalletError::Validation(refusal);
     }
+    if matches!(
+        error,
+        WindowStoreError::OperationsOpen { .. } | WindowStoreError::ApprovalsPending { .. }
+    ) && let Some(refusal) = error.operation_error()
+    {
+        return refusal;
+    }
     match error {
         WindowStoreError::UnsupportedVersion => {
             WalletError::Validation(ValidationError::ResetWindowStateNewerVersion {
                 profile: name.to_owned(),
             })
         }
-        #[cfg(feature = "mainnet-write")]
         WindowStoreError::MainnetStateUnverifiable { defect } => {
             WalletError::Validation(ValidationError::WindowStateUnverifiable {
                 profile: name.to_owned(),
                 defect: defect.label(),
             })
         }
-        #[cfg(feature = "mainnet-write")]
         WindowStoreError::OpenAuthorizations { open } => {
             WalletError::Validation(ValidationError::ResetWindowStateOpenAuthorizations {
                 profile: name.to_owned(),
@@ -515,7 +524,8 @@ fn store_refusal(name: &str, error: WindowStoreError) -> WalletError {
             })
         }
         error => WalletError::Internal(InternalError::UnexpectedState {
-            detail: format!("policy_window_state.reset_failed: {error}"),
+            detail: error
+                .with_recovery_notice(format!("policy_window_state.reset_failed: {error}")),
         }),
     }
 }
@@ -1089,6 +1099,17 @@ mod tests {
     fn an_ordinary_store_failure_is_a_wallet_defect() {
         let error = store_refusal("acme", WindowStoreError::HmacMismatch);
         assert_eq!(error.code(), "internal.unexpected_state");
+        assert_eq!(
+            error.category(),
+            stellar_agent_core::error::ErrorCategory::Internal
+        );
+        assert_eq!(
+            error
+                .to_string()
+                .matches("No verb recovers such state; create a profile under a new name.")
+                .count(),
+            1,
+        );
         assert!(
             error
                 .to_string()
@@ -1111,7 +1132,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "mainnet-write")]
     #[test]
     fn the_mainnet_store_refusals_keep_their_codes() {
         let unverifiable = store_refusal(
@@ -1121,18 +1141,86 @@ mod tests {
             },
         );
         assert_eq!(unverifiable.code(), "policy.window_state_unverifiable");
+        assert_eq!(
+            unverifiable.category(),
+            stellar_agent_core::error::ErrorCategory::Validation
+        );
         let text = unverifiable.to_string();
+        assert!(text.contains("acme"), "{text}");
         assert!(text.contains("generation_mismatch"), "{text}");
         assert!(
             text.contains("No verb recovers such state; create a profile under a new name."),
             "{text}"
+        );
+        assert!(
+            !text.to_ascii_lowercase().contains("mainnet"),
+            "display must be chain-neutral: {text}"
         );
         let open = store_refusal("acme", WindowStoreError::OpenAuthorizations { open: 2 });
         assert_eq!(
             open.code(),
             "profile.reset_window_state_open_authorizations"
         );
-        assert!(open.to_string().contains('2'), "{open}");
+        assert_eq!(
+            open.category(),
+            stellar_agent_core::error::ErrorCategory::Validation
+        );
+        let open_text = open.to_string();
+        assert!(open_text.contains('2'), "{open_text}");
+        assert!(
+            !open_text.to_ascii_lowercase().contains("mainnet"),
+            "display must be chain-neutral: {open_text}"
+        );
+    }
+
+    #[test]
+    fn reset_open_authorization_mapping_preserves_fields() {
+        let error = store_refusal(
+            "retained",
+            WindowStoreError::OpenAuthorizations { open: 37 },
+        );
+        assert_eq!(
+            error.code(),
+            "profile.reset_window_state_open_authorizations"
+        );
+        assert_eq!(
+            error.category(),
+            stellar_agent_core::error::ErrorCategory::Validation
+        );
+        assert!(matches!(error, WalletError::Validation(
+            ValidationError::ResetWindowStateOpenAuthorizations { profile, open: 37 }
+        ) if profile == "retained"));
+    }
+
+    #[test]
+    fn reset_operation_mapping_preserves_count() {
+        let error = store_refusal("retained", WindowStoreError::OperationsOpen { open: 37 });
+        assert_eq!(error.code(), "reset.operations_open");
+        assert_eq!(
+            error.category(),
+            stellar_agent_core::error::ErrorCategory::Validation
+        );
+        assert!(matches!(
+            error,
+            WalletError::Validation(ValidationError::ResetOperationsOpen { open: 37 })
+        ));
+    }
+
+    #[test]
+    fn reset_approval_mapping_preserves_count() {
+        let error = store_refusal(
+            "retained",
+            WindowStoreError::ApprovalsPending { pending: 37 },
+        );
+        assert_eq!(error.code(), "reset.approvals_pending");
+        assert_eq!(
+            error.category(),
+            stellar_agent_core::error::ErrorCategory::Validation
+        );
+        assert!(matches!(
+            error,
+            WalletError::Validation(ValidationError::ResetApprovalsPending { pending: 37 })
+        ));
     }
 
     /// Window reset refuses installation coordinates before opening keys.
@@ -1152,5 +1240,583 @@ mod tests {
             },
         )
         .await;
+    }
+
+    /// Reset mappings preserve categories, diagnostic codes and recovery notices.
+    #[test]
+    fn reset_mappings_preserve_integrity_and_obligation_codes() {
+        use stellar_agent_core::error::ErrorCategory;
+        use stellar_agent_network::policy_state::StateDefect;
+        const NO_RECOVERY_NOTICE: &str =
+            "No verb recovers such state; create a profile under a new name.";
+
+        let count_notice = |text: &str| text.matches(NO_RECOVERY_NOTICE).count();
+        for defect in [
+            StateDefect::MissingFileWithGeneration,
+            StateDefect::MissingKey,
+            StateDefect::BadKey,
+            StateDefect::Malformed,
+            StateDefect::HmacInvalid,
+            StateDefect::GenerationMismatch,
+        ] {
+            let err = store_refusal(
+                "prot",
+                WindowStoreError::MainnetStateUnverifiable { defect },
+            );
+            assert_eq!(err.code(), "policy.window_state_unverifiable");
+            assert_eq!(err.category(), ErrorCategory::Validation);
+            let msg = err.to_string();
+            assert!(msg.contains("prot"), "{msg}");
+            assert!(msg.contains(defect.label()), "{msg}");
+            assert_eq!(count_notice(&msg), 1, "{msg}");
+            assert!(!msg.to_ascii_lowercase().contains("mainnet"), "{msg}");
+            let ResetRefusal::Wallet(wrapped) = reset_refusal(
+                "prot",
+                WindowStoreError::MainnetStateUnverifiable { defect },
+            ) else {
+                panic!("expected Wallet refusal");
+            };
+            assert_eq!(wrapped.category(), ErrorCategory::Validation);
+        }
+
+        let open_auth = store_refusal("prot", WindowStoreError::OpenAuthorizations { open: 3 });
+        assert_eq!(
+            open_auth.code(),
+            "profile.reset_window_state_open_authorizations"
+        );
+        assert_eq!(open_auth.category(), ErrorCategory::Validation);
+        let open_auth_msg = open_auth.to_string();
+        assert!(open_auth_msg.contains("prot"), "{open_auth_msg}");
+        assert!(open_auth_msg.contains('3'), "{open_auth_msg}");
+        assert_eq!(count_notice(&open_auth_msg), 0, "{open_auth_msg}");
+        assert!(
+            !open_auth_msg.to_ascii_lowercase().contains("mainnet"),
+            "{open_auth_msg}"
+        );
+
+        let open_ops = store_refusal("prot", WindowStoreError::OperationsOpen { open: 2 });
+        assert_eq!(open_ops.code(), "reset.operations_open");
+        assert_eq!(open_ops.category(), ErrorCategory::Validation);
+        assert!(open_ops.to_string().contains('2'), "{open_ops}");
+        let ResetRefusal::Wallet(ops_wrapped) =
+            reset_refusal("prot", WindowStoreError::OperationsOpen { open: 2 })
+        else {
+            panic!("expected Wallet refusal");
+        };
+        assert_eq!(ops_wrapped.category(), ErrorCategory::Validation);
+
+        let pending_appr = store_refusal("prot", WindowStoreError::ApprovalsPending { pending: 4 });
+        assert_eq!(pending_appr.code(), "reset.approvals_pending");
+        assert_eq!(pending_appr.category(), ErrorCategory::Validation);
+        assert!(pending_appr.to_string().contains('4'), "{pending_appr}");
+        let ResetRefusal::Wallet(appr_wrapped) =
+            reset_refusal("prot", WindowStoreError::ApprovalsPending { pending: 4 })
+        else {
+            panic!("expected Wallet refusal");
+        };
+        assert_eq!(appr_wrapped.category(), ErrorCategory::Validation);
+
+        // Generic standard fallback adds recovery notice once for HMAC/Invalid,
+        // keeps GenerationMismatch at one notice, and adds none for I/O/keyring.
+        for generic in [
+            WindowStoreError::HmacMismatch,
+            WindowStoreError::Invalid {
+                detail: "malformed".to_owned(),
+            },
+            WindowStoreError::GenerationMismatch,
+        ] {
+            let err = store_refusal("std", generic);
+            assert_eq!(err.code(), "internal.unexpected_state");
+            assert_eq!(err.category(), ErrorCategory::Internal);
+            let msg = err.to_string();
+            assert!(msg.contains("policy_window_state.reset_failed"), "{msg}");
+            assert_eq!(count_notice(&msg), 1, "{msg}");
+        }
+        for transient in [
+            WindowStoreError::Io {
+                kind: std::io::ErrorKind::PermissionDenied,
+            },
+            WindowStoreError::Keyring {
+                detail: "locked".to_owned(),
+            },
+        ] {
+            let err = store_refusal("std", transient);
+            assert_eq!(err.code(), "internal.unexpected_state");
+            assert_eq!(err.category(), ErrorCategory::Internal);
+            assert_eq!(count_notice(&err.to_string()), 0, "{err}");
+        }
+        assert!(matches!(
+            reset_refusal("prot", WindowStoreError::ResetOwnerRequired),
+            ResetRefusal::Validation(ValidationError::ResetWindowStateOwnerRequired { .. })
+        ));
+        let ResetRefusal::Wallet(newer_wrapped) =
+            reset_refusal("prot", WindowStoreError::UnsupportedVersion)
+        else {
+            panic!("expected Wallet refusal");
+        };
+        assert_eq!(newer_wrapped.category(), ErrorCategory::Validation);
+    }
+
+    /// CLI reset renders integrity and obligation codes in either build.
+    /// Corrupt protected and standard testnet stores receive one recovery notice.
+    /// Refusals preserve file bytes and generation and append no reset row.
+    /// A successful reset renders its data, records a row, and advances generation.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn reset_command_preserves_integrity_and_obligation_codes() {
+        use base64::Engine as _;
+        use hmac::{Hmac, KeyInit as _, Mac as _};
+        use sha2::Sha256;
+        use stellar_agent_core::approval::subject::SubjectKind;
+        use stellar_agent_core::approval::witness::ApprovedKind;
+        use stellar_agent_core::audit_log::{AuditEntry, PolicyDecision};
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::ProtectionSetting;
+        use stellar_agent_core::profile::schema::generation_account;
+        use stellar_agent_network::policy_state::approvals::{
+            ApprovalRecorder, PendingApprovalFacts,
+        };
+        use stellar_agent_network::policy_state::ledger::DomainBinding;
+        use stellar_agent_network::policy_state::operations::{
+            BusinessId, IntentSlot, OpenOutcome, OpenRequest, OperationAudit, OperationKind,
+            OperationRecorder, OperationState, OperationTool, TransitionEvidence,
+        };
+
+        const NO_RECOVERY_NOTICE: &str =
+            "No verb recovers such state; create a profile under a new name.";
+
+        let count_notice = |text: &str| text.matches(NO_RECOVERY_NOTICE).count();
+
+        // Reset uses local storage and audit dependencies only.
+        fn reset_fixture() -> (
+            stellar_agent_test_support::sandbox::StateSandbox,
+            stellar_agent_test_support::StellarAgentHomeGuard,
+        ) {
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            crate::common::render::take_rendered_for_test();
+            (sandbox, home)
+        }
+        struct NoopAudit;
+        impl OperationAudit for NoopAudit {
+            fn append(&mut self, _: AuditEntry) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now_ms);
+
+        let seal_mutated_json =
+            |store: &PersistedWindowStore,
+             profile: &Profile,
+             mutate: &dyn Fn(&mut serde_json::Value)| {
+                let raw = std::fs::read(store.path()).unwrap();
+                let mut value: serde_json::Value = serde_json::from_slice(&raw[32..]).unwrap();
+                mutate(&mut value);
+                let body = serde_json::to_vec(&value).unwrap();
+                let key_ref = &profile.policy_window_state_key_id;
+                let key_b64 = keyring_core::Entry::new(&key_ref.service, &key_ref.account)
+                    .unwrap()
+                    .get_password()
+                    .unwrap();
+                let key_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(key_b64.as_bytes())
+                    .unwrap();
+                let mut mac = Hmac::<Sha256>::new_from_slice(&key_bytes).unwrap();
+                mac.update(b"stellar-agent-policy-window/v1/body\x00");
+                mac.update(&body);
+                let tag = mac.finalize().into_bytes();
+                let mut out = Vec::with_capacity(32 + body.len());
+                out.extend_from_slice(&tag);
+                out.extend_from_slice(&body);
+                std::fs::write(store.path(), &out).unwrap();
+                let generation = value["generation"].as_u64().unwrap_or(1);
+                let gen_entry = keyring_core::Entry::new(
+                    &key_ref.service,
+                    &generation_account(&key_ref.account),
+                )
+                .unwrap();
+                gen_entry.set_password(&generation.to_string()).unwrap();
+            };
+
+        let install_audit_key = |profile: &Profile| {
+            let audit_key = &profile.audit_log_hash_chain_key_id;
+            keyring_core::Entry::new(&audit_key.service, &audit_key.account)
+                .unwrap()
+                .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x3c; 32]))
+                .unwrap();
+        };
+
+        let make_testnet = |fixture: &stellar_agent_test_support::sandbox::StateSandbox,
+                            name: &str,
+                            setting: ProtectionSetting| {
+            Profile::builder_testnet_named(name, "signer", "account", "nonce", "account")
+                .with_noop_engine()
+                .protections(setting)
+                .audit_log_path(fixture.path().join(format!("{name}-audit.jsonl")))
+                .build()
+        };
+
+        let seed_windowed = |store: &PersistedWindowStore, profile: &Profile, name: &str| {
+            store
+                .record_and_persist(
+                    profile,
+                    &[WindowEntry::new(
+                        StateKey::new(name, 1, "native", 86_400),
+                        now_ms,
+                        50,
+                        WindowLimit::Amount {
+                            asset: "native".to_owned(),
+                            window: "1d".to_owned(),
+                            max_stroops: 1_000,
+                        },
+                    )],
+                )
+                .unwrap();
+        };
+
+        let generation_of = |profile: &Profile| {
+            let key_ref = &profile.policy_window_state_key_id;
+            keyring_core::Entry::new(&key_ref.service, &generation_account(&key_ref.account))
+                .unwrap()
+                .get_password()
+                .ok()
+        };
+
+        let has_reset_row = |profile: &Profile| {
+            std::fs::read_to_string(&profile.audit_log_path)
+                .unwrap_or_default()
+                .contains("policy_window_state_reset")
+        };
+
+        async fn run_reset(name: &str, profile: Profile) -> i32 {
+            let args = ResetWindowStateArgs {
+                name: Some(name.to_owned()),
+                profile: None,
+                reason: "repair".to_owned(),
+                owner_secret_env: None,
+            };
+            run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())).await
+        }
+
+        // Corrupt testnet stores retain their protected or standard error code.
+        for (name, setting, code, detail) in [
+            (
+                "cli-reset-corrupt",
+                ProtectionSetting::MainnetEquivalent,
+                "policy.window_state_unverifiable",
+                "hmac_invalid",
+            ),
+            (
+                "cli-reset-corrupt-standard",
+                ProtectionSetting::Standard,
+                "internal.unexpected_state",
+                "policy_window_state.reset_failed",
+            ),
+        ] {
+            let (fixture, _home) = reset_fixture();
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let profile = make_testnet(&fixture, name, setting);
+            install_audit_key(&profile);
+            let store = PersistedWindowStore::for_profile(name);
+            seed_windowed(&store, &profile, name);
+            let mut tampered = std::fs::read(store.path()).unwrap();
+            let idx = tampered.len() - 2;
+            tampered[idx] ^= 0x01;
+            std::fs::write(store.path(), &tampered).unwrap();
+            let gen_before = generation_of(&profile);
+
+            let exit = run_reset(name, profile.clone()).await;
+            assert_eq!(exit, 1);
+            let envelopes = crate::common::render::take_rendered_for_test();
+            crate::common::refusal_fixture::assert_refusal_envelopes(
+                &envelopes,
+                Some(code),
+                &[detail, NO_RECOVERY_NOTICE],
+            );
+            let msg = envelopes[0]["error"]["message"].as_str().unwrap();
+            assert_eq!(count_notice(msg), 1, "{msg}");
+            if setting == ProtectionSetting::MainnetEquivalent {
+                assert!(msg.contains(name), "{msg}");
+            }
+            assert!(!msg.to_ascii_lowercase().contains("mainnet"), "{msg}");
+            assert!(!has_reset_row(&profile));
+            assert_eq!(std::fs::read(store.path()).unwrap(), tampered);
+            assert_eq!(generation_of(&profile), gen_before);
+        }
+
+        // (b) Effective open authorization: refuses on protected testnet AND
+        // after switching the profile to Standard.
+        for (name, switched_standard) in
+            [("cli-reset-open-prot", false), ("cli-reset-open-std", true)]
+        {
+            let (fixture, _home) = reset_fixture();
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let protected = make_testnet(&fixture, name, ProtectionSetting::MainnetEquivalent);
+            install_audit_key(&protected);
+            let store = PersistedWindowStore::for_profile(name);
+            seed_windowed(&store, &protected, name);
+            let binding = DomainBinding::Transaction {
+                unsigned_envelope_sha256: [1; 32],
+                tx_hash: [2; 32],
+                source: "GAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPSABGM".to_owned(),
+                sequence: 7,
+            };
+            let auth_json = serde_json::json!({
+                "id": hex::encode([0x44u8; 32]),
+                "profile": name,
+                "chain": "stellar:testnet",
+                "domain": "transaction",
+                "consumer": "cli_pay",
+                "content_digest": hex::encode(binding.content_digest()),
+                "binding": binding,
+                "state": "open",
+                "minted_ms": now_ms,
+                "expires_ms": now_ms + 60_000,
+                "policy_sequence": 1,
+                "policy_digest": hex::encode([7u8; 32]),
+                "approval_nonce": "nonce-open",
+                "approval_expires_ms": now_ms + 300_000,
+                "bindings_digest": hex::encode([8u8; 32]),
+                "entries_digest": hex::encode([9u8; 32]),
+            });
+            seal_mutated_json(&store, &protected, &|value| {
+                value["authorizations"] = serde_json::json!([auth_json]);
+            });
+            let active = if switched_standard {
+                let mut std_p = make_testnet(&fixture, name, ProtectionSetting::Standard);
+                std_p.policy_window_state_key_id = protected.policy_window_state_key_id.clone();
+                std_p
+            } else {
+                protected.clone()
+            };
+            let bytes_before = std::fs::read(store.path()).unwrap();
+            let gen_before = generation_of(&active);
+
+            let exit = run_reset(name, active.clone()).await;
+            assert_eq!(exit, 1, "{name}");
+            let envelopes = crate::common::render::take_rendered_for_test();
+            crate::common::refusal_fixture::assert_refusal_envelopes(
+                &envelopes,
+                Some("profile.reset_window_state_open_authorizations"),
+                &[name, "1"],
+            );
+            let msg = envelopes[0]["error"]["message"].as_str().unwrap();
+            assert!(!msg.to_ascii_lowercase().contains("mainnet"), "{msg}");
+            assert!(!has_reset_row(&active));
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes_before);
+            assert_eq!(generation_of(&active), gen_before);
+        }
+
+        // (c) Open operation -> reset.operations_open.
+        {
+            let (fixture, _home) = reset_fixture();
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let name = "cli-reset-open-op";
+            let profile = make_testnet(&fixture, name, ProtectionSetting::MainnetEquivalent);
+            install_audit_key(&profile);
+            let store = PersistedWindowStore::for_profile(name);
+            let mut audit = NoopAudit;
+            let open_req = OpenRequest {
+                business_id: Some(BusinessId::parse("cli-op-1").unwrap()),
+                tool: OperationTool::CliPay,
+                kind: OperationKind::Pay,
+                envelope_xdr: Some("AAAACLI".to_owned()),
+                intent: IntentSlot::Canonical {
+                    intent_digest: [0x12; 32],
+                    intent: serde_json::json!({ "op": 1 }),
+                },
+                prepared_decision: Some(serde_json::json!({ "decision": "allow" })),
+                rule_ttl_ms: None,
+            };
+            let OpenOutcome::New(_) =
+                OperationRecorder::new(&store, &profile, &mut audit, "req-op")
+                    .open(&open_req)
+                    .unwrap()
+            else {
+                panic!("expected New");
+            };
+            let bytes_before = std::fs::read(store.path()).unwrap();
+            let gen_before = generation_of(&profile);
+
+            let exit = run_reset(name, profile.clone()).await;
+            assert_eq!(exit, 1);
+            let envelopes = crate::common::render::take_rendered_for_test();
+            crate::common::refusal_fixture::assert_refusal_envelopes(
+                &envelopes,
+                Some("reset.operations_open"),
+                &["1"],
+            );
+            assert!(!has_reset_row(&profile));
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes_before);
+            assert_eq!(generation_of(&profile), gen_before);
+        }
+
+        // (d) Pending mainnet approval -> reset.approvals_pending.
+        {
+            let (fixture, _home) = reset_fixture();
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let name = "cli-reset-pending-appr";
+            let profile = Profile::builder_mainnet_named(
+                name,
+                "https://rpc.example",
+                "signer",
+                "account",
+                "nonce",
+                "account",
+            )
+            .with_noop_engine()
+            .audit_log_path(fixture.path().join(format!("{name}-audit.jsonl")))
+            .build();
+            install_audit_key(&profile);
+            let store = PersistedWindowStore::for_profile(name);
+            let mut audit = NoopAudit;
+            let open_req = OpenRequest {
+                business_id: Some(BusinessId::parse("cli-appr-op").unwrap()),
+                tool: OperationTool::CliPay,
+                kind: OperationKind::Pay,
+                envelope_xdr: Some("AAAAAPPR".to_owned()),
+                intent: IntentSlot::Canonical {
+                    intent_digest: [0x34; 32],
+                    intent: serde_json::json!({ "op": 2 }),
+                },
+                prepared_decision: Some(serde_json::json!({ "decision": "require_approval" })),
+                rule_ttl_ms: Some(600_000),
+            };
+            let OpenOutcome::New(handle) =
+                OperationRecorder::new(&store, &profile, &mut audit, "req-appr-open")
+                    .open(&open_req)
+                    .unwrap()
+            else {
+                panic!("expected New");
+            };
+            ApprovalRecorder::new(&store, &profile, &mut audit, "req-appr-pending")
+                .open_pending(
+                    handle.id(),
+                    &PendingApprovalFacts {
+                        nonce: "cli-pending-nonce".to_owned(),
+                        kind: ApprovedKind::Payment,
+                        subject_kind: SubjectKind::IntentDigest,
+                        subject: [0x34; 32],
+                        intent_digest: [0x34; 32],
+                        created_at_ms: now_ms,
+                        waiting_expires_at_ms: now_ms + 600_000,
+                        rule_ttl_ms: 600_000,
+                    },
+                    PolicyDecision::RequireApproval,
+                )
+                .unwrap();
+            OperationRecorder::new(&store, &profile, &mut audit, "req-appr-expire")
+                .transition(
+                    handle.id(),
+                    None,
+                    OperationState::Expired,
+                    &TransitionEvidence::default(),
+                )
+                .unwrap();
+            let bytes_before = std::fs::read(store.path()).unwrap();
+            let gen_before = generation_of(&profile);
+
+            let exit = run_reset(name, profile.clone()).await;
+            assert_eq!(exit, 1);
+            let envelopes = crate::common::render::take_rendered_for_test();
+            crate::common::refusal_fixture::assert_refusal_envelopes(
+                &envelopes,
+                Some("reset.approvals_pending"),
+                &["1"],
+            );
+            assert!(!has_reset_row(&profile));
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes_before);
+            assert_eq!(generation_of(&profile), gen_before);
+        }
+
+        // (e) Consent control -> profile.reset_window_state_owner_required.
+        {
+            let (fixture, _home) = reset_fixture();
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let name = "cli-reset-consent";
+            let profile = make_testnet(&fixture, name, ProtectionSetting::MainnetEquivalent);
+            install_audit_key(&profile);
+            let owner = ed25519_dalek::SigningKey::from_bytes(&[0x61; 32]);
+            let owner_ref = &profile.policy_owner_key_id;
+            keyring_core::Entry::new(&owner_ref.service, &owner_ref.account)
+                .unwrap()
+                .set_password(&encode_owner_public_key(&owner.verifying_key().to_bytes()))
+                .unwrap();
+            let store = PersistedWindowStore::for_profile(name);
+            seed_windowed(&store, &profile, name);
+            let bytes_before = std::fs::read(store.path()).unwrap();
+            let gen_before = generation_of(&profile);
+
+            let exit = run_reset(name, profile.clone()).await;
+            assert_eq!(exit, 1);
+            let envelopes = crate::common::render::take_rendered_for_test();
+            crate::common::refusal_fixture::assert_refusal_envelopes(
+                &envelopes,
+                Some("profile.reset_window_state_owner_required"),
+                &["owner's signature"],
+            );
+            assert!(!has_reset_row(&profile));
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes_before);
+            assert_eq!(generation_of(&profile), gen_before);
+        }
+
+        // (f) Newer-version control -> profile.reset_window_state_newer_version.
+        {
+            let (fixture, _home) = reset_fixture();
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let name = "cli-reset-newer";
+            let profile = make_testnet(&fixture, name, ProtectionSetting::MainnetEquivalent);
+            install_audit_key(&profile);
+            let store = PersistedWindowStore::for_profile(name);
+            seed_windowed(&store, &profile, name);
+            seal_mutated_json(&store, &profile, &|value| {
+                *value = serde_json::json!({
+                    "version": 999,
+                    "future_field": true,
+                });
+            });
+            let bytes_before = std::fs::read(store.path()).unwrap();
+            let gen_before = generation_of(&profile);
+
+            let exit = run_reset(name, profile.clone()).await;
+            assert_eq!(exit, 1);
+            let envelopes = crate::common::render::take_rendered_for_test();
+            crate::common::refusal_fixture::assert_refusal_envelopes(
+                &envelopes,
+                Some("profile.reset_window_state_newer_version"),
+                &[name, "supported by this build"],
+            );
+            assert!(!has_reset_row(&profile));
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes_before);
+            assert_eq!(generation_of(&profile), gen_before);
+        }
+
+        // (g) Positive reset control -> exit 0, success envelope, audit row, advanced generation.
+        {
+            let (fixture, _home) = reset_fixture();
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let name = "cli-reset-ok";
+            let profile = make_testnet(&fixture, name, ProtectionSetting::MainnetEquivalent);
+            install_audit_key(&profile);
+            let store = PersistedWindowStore::for_profile(name);
+            seed_windowed(&store, &profile, name);
+            let gen_before = generation_of(&profile);
+
+            let exit = run_reset(name, profile.clone()).await;
+            assert_eq!(exit, 0);
+            let envelopes = crate::common::render::take_rendered_for_test();
+            assert_eq!(envelopes.len(), 1, "{envelopes:?}");
+            assert_eq!(envelopes[0]["ok"], true, "{}", envelopes[0]);
+            assert_eq!(envelopes[0]["data"]["profile"], name);
+            assert_eq!(envelopes[0]["data"]["reset"], true);
+            assert_eq!(envelopes[0]["data"]["reason"], "repair");
+            assert!(has_reset_row(&profile));
+            assert_ne!(generation_of(&profile), gen_before);
+        }
     }
 }

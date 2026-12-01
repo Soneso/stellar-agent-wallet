@@ -90,19 +90,12 @@ fn canonical_wire_compatibility_and_lifecycle() {
     let encoded = serde_json::to_string(auth).unwrap();
     assert!(!encoded.contains("predecessor"));
     let malformed = |error: WindowStoreError| {
-        #[cfg(feature = "mainnet-write")]
-        {
-            matches!(
-                error,
-                WindowStoreError::MainnetStateUnverifiable {
-                    defect: StateDefect::Malformed
-                }
-            )
-        }
-        #[cfg(not(feature = "mainnet-write"))]
-        {
-            matches!(error, WindowStoreError::Invalid { .. })
-        }
+        matches!(
+            error,
+            WindowStoreError::MainnetStateUnverifiable {
+                defect: StateDefect::Malformed
+            }
+        )
     };
     for field in ["intent_digest", "predecessor"] {
         let mut earlier = wire.clone();

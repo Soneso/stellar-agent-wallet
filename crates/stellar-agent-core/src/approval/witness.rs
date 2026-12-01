@@ -112,7 +112,8 @@ use crate::profile::owner_key::OwnerKeyContext;
 use crate::profile::schema::Profile;
 pub use durable::{
     ApprovalConsentFacts, ApprovalDisposition, ApprovalFacts, ApprovalPayloadFacts,
-    ApprovalRecordFacts, verify_durable_approval, verify_durable_intent_approval,
+    ApprovalRecordFacts, approval_operation_matches, verify_durable_approval,
+    verify_durable_intent_approval,
 };
 
 /// The approval kinds a mainnet proof accepts, each a classic transaction

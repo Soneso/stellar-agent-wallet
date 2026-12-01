@@ -382,13 +382,21 @@ is Authorized, AuthorizedWithheld, ReceiptObserved or Settled.
 Off mainnet, it is also the protected time floor at or past the expiry of a
 consumed x402 payment, rule, payment or trustline approval. Every off-mainnet
 consumer of those kinds refuses a payload whose expiry lies at or below that floor.
-Insertion pruning accepts only the receipt evidence.
+Insertion pruning accepts receipt evidence and matching session grants.
+A library caller supplies a session grant only for an already consumed row.
+The grant binds every retained field and lasts until removal, collection,
+replacement, or closing the store. Reinserting the nonce requires fresh evidence.
+Bound recovery insertion uses the same eligibility for capacity and pruning.
 Expired pending, attested and rejected payloads are collected without evidence.
 Receipt evidence comes from the approval store's own state root, under
 `receipts/<profile>.json`. Collection reads it without creating files or directories.
 Missing, unreadable or invalid receipts supply no evidence. Consumed payloads remain until eligible
 collection, and retained bindings can keep their slots occupied after collection.
 Rejected, consumed and retained-expired consent cannot authorize another send.
+Rejecting a consumed inbox row leaves it unchanged, at every age.
+Repeated consumption preserves the first digest, outcome, signed fields and clocks.
+An exact digest and outcome replay writes nothing. A different digest or outcome,
+or consumption of a rejected row, refuses without changing the row.
 Replay and revocation protection survive payload collection, deletion and
 restoration of an older pending file. Retry with the same
 business ID to recover the stored result; an uncertain submission needs status

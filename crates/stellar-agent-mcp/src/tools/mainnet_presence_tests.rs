@@ -4492,6 +4492,70 @@ mod durable_gate {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn durable_operation_binding_reaches_both_surfaces() {
+        use base64::Engine as _;
+        use stellar_agent_network::policy_state::LookupOutcome;
+        for envelope in [false, true] {
+            let run = ClassicRun::new(Tool::Pay).await;
+            let run = if envelope { run.envelope_route() } else { run };
+            let server = &run.f.server;
+            let policy = server.current_mainnet_policy().unwrap();
+            let decision = pay_decision(&run).await;
+            let business = BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap();
+            let Some(LookupOutcome::Resumable(handle)) = server
+                .operation_step(|recorder| {
+                    recorder
+                        .lookup(&business)
+                        .map_err(stellar_agent_network::operation_entry::operation_refusal)
+                })
+                .unwrap()
+            else {
+                panic!("resumable operation")
+            };
+            let intent = stellar_agent_network::operation_entry::preparation_intent(
+                &handle,
+                server.security_profile(),
+                policy,
+            )
+            .unwrap();
+            let presented: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(run.args["approval_attestation"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let expected = GatedApprovalKind::Payment.expectation(approval_subject_classic(
+                run.args["envelope_xdr"].as_str().unwrap(),
+            ));
+            for operation in [
+                Some(run.operation_id()),
+                Some(OperationId::from_bytes([0xee; 16])),
+                None,
+            ] {
+                let result = crate::tools::common::durable_proof_witness(
+                    server,
+                    &run.entry.approval_nonce,
+                    &presented,
+                    &expected,
+                    intent
+                        .as_ref()
+                        .map(|intent| (intent, decision.mainnet_decision().unwrap())),
+                    policy,
+                    operation,
+                );
+                match operation {
+                    Some(id) if id == run.operation_id() => {
+                        assert!(result.is_ok(), "own operation: {result:?}")
+                    }
+                    Some(_) => assert_eq!(result.unwrap_err().code(), "approval.consumed"),
+                    None => assert_eq!(result.unwrap_err().code(), "approval.binding_mismatch"),
+                }
+            }
+        }
+    }
+
     /// The commit's early lookup returns the continuing operation from a
     /// read that writes nothing, also while the window holds another
     /// operation whose waiting time has ended, which a recorder lookup

@@ -54,13 +54,15 @@ fn mainnet_profile_sharing_keys(dir: &TempDir, base: &Profile) -> Profile {
 }
 
 fn assert_malformed(profile: &Profile, error: &WindowStoreError, context: &str) {
-    // The mainnet refusal variant exists only with mainnet writes, so the
-    // branch compares its derived `Debug` text instead of naming it.
-    if stellar_agent_core::build_info::MAINNET_WRITE && profile.chain_id.is_mainnet() {
-        assert_eq!(
-            format!("{error:?}"),
-            "MainnetStateUnverifiable { defect: Malformed }",
-            "{context}: expected mainnet malformed refusal"
+    if profile.protection_requirements().is_protected() {
+        assert!(
+            matches!(
+                error,
+                WindowStoreError::MainnetStateUnverifiable {
+                    defect: crate::policy_state::StateDefect::Malformed
+                }
+            ),
+            "{context}: expected protected malformed refusal, got {error:?}"
         );
         return;
     }
@@ -70,11 +72,278 @@ fn assert_malformed(profile: &Profile, error: &WindowStoreError, context: &str) 
     );
 }
 
-fn testnet_fx(setting: ProtectionSetting) -> Fx {
+pub(super) fn testnet_fx(setting: ProtectionSetting) -> Fx {
     keyring_mock::install().unwrap();
     let dir = TempDir::new().unwrap();
     let profile = testnet_profile(&dir, "ops", setting);
     Fx::with_profile(dir, profile, None)
+}
+
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn testnet_accounting_refusals_preserve_committed_state() {
+    use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+    use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
+    for setting in [
+        ProtectionSetting::Standard,
+        ProtectionSetting::MainnetEquivalent,
+    ] {
+        for linked in [false, true] {
+            let (_guard, _home) = homed();
+            let mut fx = testnet_fx(setting);
+            let open = request(
+                "chain-accounting",
+                if linked { linkable(1) } else { canonical(1) },
+            );
+            let mut handle = fx.open_new(&open);
+            let mint = fx.operation_mint_request(&handle, tx(1), fx.policy(), vec![hold(70)]);
+            let (started, minted) = if linked {
+                let minted = fx.store.mint_authorization(&fx.profile, &mint).unwrap();
+                handle = match fx.open(&open).unwrap() {
+                    OpenOutcome::Resumable(handle) => handle,
+                    other => panic!("{other:?}"),
+                };
+                let started = fx
+                    .recorder()
+                    .begin_attempt(
+                        &handle,
+                        &AttemptRequest {
+                            envelope: Some(AttemptEnvelope {
+                                xdr: "AAAAENVELOPE".into(),
+                                unsigned_envelope_sha256: [1; 32],
+                            }),
+                            authorization: AttemptAuthorization::Linked,
+                            send_by_ms: u64::MAX,
+                        },
+                    )
+                    .unwrap();
+                (started, minted)
+            } else {
+                let before = file_bytes(&fx);
+                let mut wrong = mint.clone();
+                wrong.chain = Caip2::Mainnet;
+                assert!(matches!(
+                    fx.begin_mint(&handle, &wrong),
+                    Err(WindowStoreError::AuthorizationRefused {
+                        precondition: MainnetPrecondition::ChainMismatch
+                    })
+                ));
+                assert_eq!(file_bytes(&fx), before);
+                let mut started = fx.begin_mint(&handle, &mint).unwrap();
+                let minted = started.minted.take().unwrap();
+                (started, minted)
+            };
+            assert_eq!(fx.wire().holds.len(), 1);
+            assert_eq!(fx.wire().holds[0].amount, 70);
+            fx.claim(&mint, &minted);
+            assert_eq!(fx.wire().holds.len(), 1);
+            let auth = fx.auth(minted.id);
+            let audit = AuditFacts {
+                segment: [0; 32],
+                log_path_digest: [5; 32],
+                anchored_count: 0,
+            };
+            let expect = ConsumeExpect::new(
+                auth.profile.clone(),
+                auth.chain,
+                auth.consumer,
+                auth.binding.clone(),
+                auth.policy_sequence,
+                auth.policy_digest,
+                mint.authority.clone(),
+                auth.reservation,
+                auth.bindings_digest,
+                audit,
+                &RecomputedFacts {
+                    content_digest: auth.content_digest,
+                    entries_digest: auth.entries_digest,
+                    audit,
+                },
+            );
+            let envelope_sha256 = Sha256::digest(envelope_text(1)).into();
+            let binding = ConsumptionBinding::Transaction(SubmissionBinding {
+                destinations: Default::default(),
+                chain_scope: Some(ChainScope::for_chain(Caip2::Testnet)),
+                fee_bump: None,
+                envelope_hash: envelope_sha256,
+                tx_hash: [0x81; 32],
+                source: SOURCE.into(),
+                sequence: 101,
+                max_time: T0 / 1000 + 60,
+                pending_since_ms: T0,
+                submission_ledger: 512,
+                submission_anchor: None,
+            });
+            let identity = ExposureIdentity::Classic {
+                envelope_sha256,
+                tx_hash: [0x81; 32],
+                sequence: 101,
+                max_time: T0 / 1000 + 60,
+                receipt: envelope_id(1),
+            };
+            let before = file_bytes(&fx);
+            let generation = fx.generation();
+            let committed_before = serde_json::to_value(fx.wire()).unwrap();
+            let mut sink = Sink {
+                fail: true,
+                ..Sink::default()
+            };
+            for fail in [true, false] {
+                sink.fail = fail;
+                let result = fx.store.consume_authorization_exposing(
+                    &fx.profile,
+                    minted.id,
+                    &expect,
+                    &binding,
+                    ConsumptionExposure {
+                        operation_id: handle.id(),
+                        attempt_index: started.attempt_index,
+                        identity: identity.clone(),
+                        pre_exposure_ledger: Some(10),
+                        source: Some(SOURCE.into()),
+                        submission_ledger: Some(512),
+                        audit: &mut sink,
+                        request_id: "chain-exposure",
+                    },
+                );
+                if fail {
+                    assert!(matches!(
+                        result,
+                        Err(WindowStoreError::AuditAppendFailed { .. })
+                    ));
+                    assert_eq!(file_bytes(&fx), before);
+                    assert_eq!(fx.generation(), generation);
+                    let reopened = PersistedWindowStore::at_path(fx.store.path().to_owned());
+                    let selected = reopened.read_for_inspection(&fx.profile).unwrap().unwrap();
+                    assert_eq!(selected.generation, generation);
+                    assert_eq!(serde_json::to_value(selected).unwrap(), committed_before);
+                    assert!(fx.record(handle.id()).attempts[0].exposure.is_none());
+                    assert_eq!(fx.wire().holds.len(), 1);
+                } else {
+                    result.unwrap();
+                }
+            }
+            assert_eq!(fx.generation(), generation + 1);
+            assert!(fx.wire().holds.is_empty());
+            assert_eq!(fx.wire().entries[0].records[0].amount, 70);
+            assert_eq!(fx.auth(minted.id).consumption, Some(binding));
+            assert_eq!(sink.entries.len(), 1);
+            assert_eq!(sink.entries[0].chain_id.as_deref(), Some("stellar:testnet"));
+            assert_eq!(fx.record(handle.id()).provenance, Some(handle.provenance()));
+            fx.clock.set(T0 + TTL_MS + 1);
+            fx.recorder().expire_due(u64::MAX).unwrap();
+            assert!(fx.record(handle.id()).attempts[0].exposure.is_some());
+            assert_eq!(
+                fx.wire().entries[0].records[0].amount,
+                70,
+                "exposed expiry cannot free spend"
+            );
+        }
+    }
+}
+
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn testnet_attempt_faults_preserve_committed_state() {
+    use crate::policy_state::store::{COMMIT_FAULT_AFTER_PREPARED, COMMIT_FAULT_COMPACTION};
+    for setting in [
+        ProtectionSetting::Standard,
+        ProtectionSetting::MainnetEquivalent,
+    ] {
+        for failure in [
+            "chain",
+            "epoch",
+            "audit",
+            "prepared",
+            "counter",
+            "compaction",
+        ] {
+            let (_guard, _home) = homed();
+            let mut fx = testnet_fx(setting);
+            let handle = fx.open_new(&request("fault-attempt", canonical(1)));
+            let mut mint = fx.operation_mint_request(&handle, tx(1), fx.policy(), vec![hold(70)]);
+            let before_bytes = file_bytes(&fx);
+            let before = fx.wire();
+            if failure == "chain" {
+                mint.chain = Caip2::Mainnet;
+            }
+            if failure == "epoch" {
+                repin_policy(&fx, 7, [0xee; 32]);
+            }
+            fx.sink.fail = failure == "audit";
+            let seam = match failure {
+                "prepared" => Some(COMMIT_FAULT_AFTER_PREPARED),
+                "counter" => Some(COMMIT_FAULT_AFTER_COUNTER),
+                "compaction" => Some(COMMIT_FAULT_COMPACTION),
+                _ => None,
+            };
+            let fault = seam.map(arm_accounting_fault);
+            let (result, committed) = drained(&mut fx, |recorder| {
+                recorder.begin_attempt(&handle, &mint_attempt(&handle, &mint))
+            });
+            drop(fault);
+            assert_eq!(
+                result.is_ok(),
+                failure == "compaction",
+                "{failure}: {result:?}"
+            );
+            if matches!(failure, "prepared" | "counter") {
+                assert!(matches!(
+                    result,
+                    Err(WindowStoreError::Io {
+                        kind: std::io::ErrorKind::Interrupted
+                    })
+                ));
+            }
+            if failure == "chain" {
+                assert!(matches!(
+                    result,
+                    Err(WindowStoreError::AuthorizationRefused {
+                        precondition: MainnetPrecondition::ChainMismatch
+                    })
+                ));
+            }
+            if failure == "epoch" {
+                assert!(matches!(
+                    result,
+                    Err(WindowStoreError::AuthorizationRefused {
+                        precondition: MainnetPrecondition::PolicyPinMismatch
+                    })
+                ));
+            }
+            if failure == "audit" {
+                assert!(matches!(
+                    result,
+                    Err(WindowStoreError::AuditAppendFailed { .. })
+                ));
+            }
+            let reopened = PersistedWindowStore::at_path(fx.store.path().to_owned());
+            let after = reopened.read_for_inspection(&fx.profile).unwrap().unwrap();
+            let durable = matches!(failure, "counter" | "compaction");
+            assert_eq!(
+                after.generation,
+                before.generation + u64::from(durable),
+                "{failure}"
+            );
+            if durable {
+                assert_eq!(after.holds.len(), 1);
+                assert_eq!(after.holds[0].amount, 70);
+                assert_eq!(after.authorizations.len(), 1);
+            } else {
+                assert_eq!(
+                    serde_json::to_value(&after).unwrap(),
+                    serde_json::to_value(&before).unwrap(),
+                    "{failure}"
+                );
+            }
+            if matches!(failure, "chain" | "epoch" | "audit") {
+                assert_eq!(file_bytes(&fx), before_bytes, "{failure}");
+            }
+            assert_eq!(committed.is_empty(), failure != "compaction", "{failure}");
+        }
+    }
 }
 
 fn open_linked_auth(op: OperationId, attempt_index: u32, now: u64) -> WireAuthorization {
@@ -477,15 +746,21 @@ fn operation_scope_refuses_substitution() {
     ));
     assert_unchanged(&fx);
 
-    // 4. Different profile name -> Invalid.
-    assert!(matches!(
-        OperationRecorder::new(&fx.store, &other_name, &mut fx.sink, REQUEST_ID).open(&open_req),
-        Err(WindowStoreError::Invalid { .. })
-    ));
-    assert!(matches!(
-        OperationStatus::new(&fx.store, &other_name).view(&bid),
-        Err(WindowStoreError::Invalid { .. })
-    ));
+    // 4. Different profile name on a protected profile -> typed Malformed refusal.
+    assert_malformed(
+        &other_name,
+        &OperationRecorder::new(&fx.store, &other_name, &mut fx.sink, REQUEST_ID)
+            .open(&open_req)
+            .unwrap_err(),
+        "different protected profile name write",
+    );
+    assert_malformed(
+        &other_name,
+        &OperationStatus::new(&fx.store, &other_name)
+            .view(&bid)
+            .unwrap_err(),
+        "different protected profile name read",
+    );
     assert_unchanged(&fx);
 
     // 5. Cross-chain handle passed to begin_attempt refuses with ChainMismatch;
@@ -605,16 +880,18 @@ fn operation_scope_refuses_substitution() {
                 bad_side
             };
             fx.store.seal_unchecked_for_test(&fx.profile, &sealed);
-            assert!(
-                matches!(
-                    OperationStatus::new(&fx.store, &fx.profile).view(&bid),
-                    Err(WindowStoreError::Invalid { .. })
-                ),
-                "prepared={prepared} kind={kind} must refuse"
+            assert_malformed(
+                &fx.profile,
+                &OperationStatus::new(&fx.store, &fx.profile)
+                    .view(&bid)
+                    .unwrap_err(),
+                &format!("prepared={prepared} kind={kind} read"),
             );
-            assert!(
-                matches!(fx.open(&open_req), Err(WindowStoreError::Invalid { .. })),
-                "prepared={prepared} kind={kind} write must refuse"
+            let write_err = fx.open(&open_req).unwrap_err();
+            assert_malformed(
+                &fx.profile,
+                &write_err,
+                &format!("prepared={prepared} kind={kind} write"),
             );
         }
     }

@@ -1584,8 +1584,15 @@ mod tests {
                 std::fs::write(f.server.window_store.path(), "invalid window state").unwrap();
             }
             if defect == "window_chain" {
-                let mut foreign = profile.clone();
-                foreign.chain_id = stellar_agent_core::profile::caip2::Caip2::Testnet;
+                let mut foreign = Profile::builder_testnet(
+                    &profile.mcp_signer_default.service,
+                    &profile.mcp_signer_default.account,
+                    &profile.mcp_nonce_key_alias.service,
+                    &profile.mcp_nonce_key_alias.account,
+                )
+                .with_noop_engine()
+                .build();
+                foreign.policy_window_state_key_id = profile.policy_window_state_key_id.clone();
                 f.server
                     .window_store
                     .record_and_persist(&foreign, &[])

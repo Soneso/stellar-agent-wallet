@@ -628,8 +628,9 @@ Restart MCP after the reset. Missing consent reports
 signature before mutation. One latest consent record survives pruning and
 refuses a request id matching that record.
 Reset preserves stored total-budget entries exactly and creates no epoch.
-Wiped-accrual reporting excludes preserved totals. Protected open work still refuses;
-terminal history and unreleased reservations survive.
+Wiped-accrual reporting excludes preserved totals. Open authorizations,
+nonterminal operations, and pending approvals still refuse; terminal history
+and unreleased reservations survive.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|

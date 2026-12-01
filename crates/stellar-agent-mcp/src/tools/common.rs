@@ -3897,7 +3897,6 @@ pub(crate) fn durable_proof_witness(
     operation: Option<stellar_agent_network::policy_state::OperationId>,
 ) -> Result<stellar_agent_core::approval::witness::ApprovalWitness, stellar_agent_core::WalletError>
 {
-    use stellar_agent_core::ApprovalFailure;
     use stellar_agent_network::policy_state::approvals::{
         ApprovalStatus, consent_evidence_time_floor, delivery_enforced,
     };
@@ -3913,10 +3912,11 @@ pub(crate) fn durable_proof_witness(
         }
         _ => wall,
     };
-    let witness = match intent {
+    match intent {
         Some((intent, decision)) => {
             stellar_agent_core::approval::witness::verify_durable_intent_approval(
                 facts.as_ref(),
+                operation.as_ref().map(|id| id.as_bytes()),
                 presented,
                 profile,
                 &profile_name,
@@ -3924,31 +3924,18 @@ pub(crate) fn durable_proof_witness(
                 decision,
                 policy,
                 now,
-            )?
+            )
         }
         None => stellar_agent_core::approval::witness::verify_durable_approval(
             facts.as_ref(),
+            operation.as_ref().map(|id| id.as_bytes()),
             presented,
             profile,
             &profile_name,
             expected,
             policy,
             now,
-        )?,
-    };
-    let recorded = facts.as_ref().map(|facts| facts.record().operation_id);
-    match operation {
-        None => Err(stellar_agent_core::WalletError::Approval(
-            ApprovalFailure::BindingMismatch {
-                detail: "the call names no admitted operation".to_owned(),
-            },
-        )),
-        Some(operation) if recorded == Some(*operation.as_bytes()) => Ok(witness),
-        Some(_) => Err(stellar_agent_core::WalletError::Approval(
-            ApprovalFailure::Consumed {
-                detail: "this approval belongs to another operation".to_owned(),
-            },
-        )),
+        ),
     }
 }
 

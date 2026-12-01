@@ -960,9 +960,10 @@ fn verify_committed(
     if delivery_enforced(name, check.expected.kind) {
         now = now.max(consent_evidence_time_floor(profile, name)?);
     }
-    let witness = match check.intent {
+    match check.intent {
         Some((intent, decision)) => verify_durable_intent_approval(
             facts.as_ref(),
+            Some(check.operation.id().as_bytes()),
             presented,
             profile,
             name,
@@ -973,6 +974,7 @@ fn verify_committed(
         ),
         None => verify_durable_approval(
             facts.as_ref(),
+            Some(check.operation.id().as_bytes()),
             presented,
             profile,
             name,
@@ -980,13 +982,7 @@ fn verify_committed(
             policy,
             now,
         ),
-    }?;
-    if facts.map(|facts| facts.record().operation_id) != Some(*check.operation.id().as_bytes()) {
-        return Err(WalletError::Approval(ApprovalFailure::Consumed {
-            detail: "this approval belongs to another operation".to_owned(),
-        }));
     }
-    Ok(witness)
 }
 
 /// Runs a test's action between the consent commit and [`verify_committed`].

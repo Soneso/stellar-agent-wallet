@@ -19,6 +19,7 @@ fn observed_floor_sum(fx: &Fx) -> Result<u64, WindowStoreError> {
 #[test]
 #[serial]
 fn floor_non_native_zero_requires_bound_provenance() {
+    use super::super::budget::BudgetProjection;
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
     let mut fx = Fx::new();
@@ -39,12 +40,27 @@ fn floor_non_native_zero_requires_bound_provenance() {
     let mut mint = fx.mint_request(soroban(6), fx.fresh_policy(), vec![]);
     mint.native_reservation = Some(super::super::ledger::NativeReservation::default());
     fx.begin_mint(&handle, &mint).unwrap();
+    let mut real = fx.mint_request(tx(9), fx.fresh_policy(), vec![hold(3), hold(4)]);
+    real.native_reservation = Some(super::super::ledger::NativeReservation {
+        debit_stroops: 11, fee_stroops: 2,
+    });
+    fx.store.mint_authorization(&fx.profile, &real).unwrap();
+    fx.rewrite(|wire| wire.last_observation = Some(WindowObservation {
+        ledger: 100, close_time_floor_ms: T0 - 5_000, observed_at_ms: T0,
+    }));
+    let policy = budget::policy(Vec::new());
     let before = fs::read(fx.store.path()).unwrap();
+    let floor = observed_floor_sum(&fx);
+    assert!(floor.is_ok(), "bound non-native zero is quantifiable: {floor:?}");
     assert_eq!(
-        observed_floor_sum(&fx).unwrap(),
-        0,
+        floor.unwrap(),
+        13,
         "bound non-native zero is quantifiable"
     );
+    assert_eq!(OperationStatus::new(&fx.store, &fx.profile).native_reserved_stroops(None).unwrap(), 13);
+    let projection = BudgetProjection::for_profile("ops", &fx.profile, &fx.store, &policy, T0).unwrap();
+    assert_eq!(projection.native.counted, Ok(13));
+    assert!(projection.native.unreserved_legacy.is_empty());
     assert_eq!(fs::read(fx.store.path()).unwrap(), before);
     fx.rewrite(|wire| {
         let IntentSlot::X402 { intent, .. } =
@@ -61,6 +77,8 @@ fn floor_non_native_zero_requires_bound_provenance() {
         if matches!(*reason, stellar_agent_core::policy::DenyReason::AccountUnread)),
         "native SAC zero remains ambiguous"
     );
+    assert_eq!(OperationStatus::new(&fx.store, &fx.profile).native_reserved_stroops(None).unwrap(), 13);
+    assert_eq!(BudgetProjection::for_profile("ops", &fx.profile, &fx.store, &policy, T0).unwrap().native.counted, Ok(13));
 }
 
 #[test]
@@ -220,15 +238,12 @@ fn floor_duplicate_operation_identity_refuses() {
         observed_floor_sum(&fx).unwrap_err(),
         fx.open(&open).unwrap_err(),
     ] {
-        #[cfg(feature = "mainnet-write")]
         let malformed = matches!(
             error,
             WindowStoreError::MainnetStateUnverifiable {
                 defect: super::super::store::StateDefect::Malformed
             }
         );
-        #[cfg(not(feature = "mainnet-write"))]
-        let malformed = matches!(error, WindowStoreError::Invalid { .. });
         assert!(
             malformed,
             "duplicate operation id refuses every lookup: {error:?}"

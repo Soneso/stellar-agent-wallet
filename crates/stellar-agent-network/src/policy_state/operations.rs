@@ -1688,21 +1688,21 @@ pub(super) fn row_releases(row: &ReleaseRow, observation: Option<&WindowObservat
     }
 }
 
-/// The native stroops `wire` still reserves at `observation`. Each
-/// authorization's amounts count once, whatever its buckets and epochs. A
-/// reservation without a release row counts, a `used` disposition alone
-/// releases nothing, and a row releases only as [`row_releases`] states.
-pub(super) fn native_reserved(wire: &WireFile, observation: Option<&WindowObservation>) -> i128 {
+/// Counts each authorization's native amounts once at `observation`.
+/// NoHolds domains and proved releases contribute nothing. A used disposition
+/// alone releases nothing; missing amounts add no invented charge.
+pub(super) fn native_reserved(
+    wire: &WireFile,
+    observation: Option<&WindowObservation>,
+) -> Result<i128, WindowStoreError> {
     wire.authorizations
         .iter()
-        .filter_map(|auth| {
-            let amounts = auth.native_reservation?;
-            let released = auth
-                .native_release
-                .is_some_and(|row| row_releases(&row, observation));
-            (!released).then(|| amounts.total_stroops())
+        .filter(|auth| super::accounting::native_counts(auth, observation))
+        .filter_map(|auth| auth.native_reservation)
+        .try_fold(0, |mut sum, amounts| {
+            super::accounting::add_native(&mut sum, amounts)?;
+            Ok(sum)
         })
-        .sum()
 }
 
 /// Releases an unused authorization: it becomes invalidated with disposition
@@ -5379,6 +5379,30 @@ impl<'a> OperationRecorder<'a> {
         })
     }
 
+    /// Fills an operation's retained commit identifiers to their admitted limit.
+    ///
+    /// Test fixtures use this valid capacity boundary to refuse the next
+    /// transition without introducing unrepresentable accounting inputs.
+    ///
+    /// # Errors
+    ///
+    /// Every integrity, keyring, lock and I/O error of the store, or an unknown operation.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn fill_commit_ids_for_test(
+        &mut self,
+        operation_id: OperationId,
+    ) -> Result<(), WindowStoreError> {
+        self.run(None, |session| {
+            let index = record_index(&session.wire, operation_id)?;
+            let record = &mut section_mut(&mut session.wire).records[index];
+            while record.commit_ids.len() < COMMIT_IDS_MAX {
+                record.note_commit(CommitId::random())?;
+            }
+            session.changed = true;
+            Ok(())
+        })
+    }
+
     /// Compacts the window at the store clock and stores `slot_kind` on the
     /// tombstone `business_id` names, keeping its intent digest. Returns
     /// whether such a tombstone exists.
@@ -6493,11 +6517,11 @@ impl<'a> OperationStatus<'a> {
 
     /// The native stroops the verified window still reserves at
     /// `observation`, the stored observation when `None` is passed. Each
-    /// authorization counts once; see the release rules of its row.
+    /// authorization counts once, except NoHolds domains; release evidence governs it.
     ///
     /// # Errors
     ///
-    /// Every integrity, keyring and I/O error of the verified window read.
+    /// Read errors, or [`WindowStoreError::AccountingOverflow`] for an unrepresentable sum.
     pub fn native_reserved_stroops(
         &self,
         observation: Option<WindowObservation>,
@@ -6506,7 +6530,7 @@ impl<'a> OperationStatus<'a> {
             return Ok(0);
         };
         let observation = observation.or(wire.last_observation);
-        Ok(native_reserved(&wire, observation.as_ref()))
+        native_reserved(&wire, observation.as_ref())
     }
 
     /// The retained native exposure usable with this exact balance observation.
@@ -7349,7 +7373,7 @@ pub(crate) mod tests {
                 intent_digest: None,
                 predecessor: None,
                 approval_operation: None,
-                chain: Caip2::Mainnet,
+                chain: self.profile.chain_id,
                 consumer: match binding.domain() {
                     AuthorizationDomain::Soroban => MainnetConsumer::X402Create,
                     _ => MainnetConsumer::CliPay,
@@ -8007,13 +8031,11 @@ pub(crate) mod tests {
         let error = OperationStatus::new(&fx.store, &fx.profile)
             .outcome_snapshot(None)
             .unwrap_err();
-        // Mainnet builds report the authentication mismatch as an unverifiable state.
-        let expected = if cfg!(feature = "mainnet-write") {
+        // Protected profiles report the authentication mismatch as an unverifiable state in either build.
+        assert_eq!(
+            format!("{error:?}"),
             "MainnetStateUnverifiable { defect: HmacInvalid }"
-        } else {
-            "HmacMismatch"
-        };
-        assert_eq!(format!("{error:?}"), expected);
+        );
     }
 
     #[test]
@@ -12119,19 +12141,8 @@ pub(crate) mod tests {
         assert_eq!(code(&mismatch), "internal.unexpected_state");
 
         // Full commit_ids refuses without writing.
-        fx.rewrite(|wire| {
-            let rec = wire
-                .operations
-                .as_mut()
-                .unwrap()
-                .records
-                .iter_mut()
-                .find(|r| r.id == timed.id())
-                .unwrap();
-            while rec.commit_ids.len() < COMMIT_IDS_MAX {
-                rec.commit_ids.push(CommitId::random());
-            }
-        });
+        fx.recorder().fill_commit_ids_for_test(timed.id()).unwrap();
+        assert_eq!(fx.record(timed.id()).commit_ids.len(), COMMIT_IDS_MAX);
         let full_gen = fx.generation();
         let full_bytes = file_bytes(&fx);
         let full_err = OperationStatus::new(&fx.store, &fx.profile)
@@ -12217,6 +12228,12 @@ pub(crate) mod tests {
     #[serial(mainnet_clock)]
     #[serial]
     fn session_construction_carries_request_id_chain_id_and_clock() {
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            session_construction_on_chain(chain);
+        }
+    }
+
+    fn session_construction_on_chain(chain: Caip2) {
         use crate::mainnet::types::{AuditFacts, RecomputedFacts};
         use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
 
@@ -12229,7 +12246,13 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut fx = Fx::new();
+        let mut fx = if chain == Caip2::Mainnet {
+            Fx::new()
+        } else {
+            provenance::testnet_fx(
+                stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent,
+            )
+        };
         let handle = fx.open_new(&request("order-session-audit", canonical(7)));
         let binding = DomainBinding::Transaction {
             unsigned_envelope_sha256: [7; 32],
@@ -12242,7 +12265,7 @@ pub(crate) mod tests {
         assert!(!fx.sink.entries.is_empty());
         for entry in &fx.sink.entries {
             assert_eq!(entry.request_id, REQUEST_ID);
-            assert_eq!(entry.chain_id.as_deref(), Some("stellar:mainnet"));
+            assert_eq!(entry.chain_id.as_deref(), Some(chain.caip2_str()));
         }
 
         let minted = started.minted.as_ref().unwrap();
@@ -12282,7 +12305,7 @@ pub(crate) mod tests {
                 ),
                 &ConsumptionBinding::Transaction(SubmissionBinding {
                     destinations: Default::default(),
-                    chain_scope: Some(ChainScope::for_chain(Caip2::Mainnet)),
+                    chain_scope: Some(ChainScope::for_chain(chain)),
                     fee_bump: None,
                     envelope_hash: envelope_sha256,
                     tx_hash: [7 ^ 0x80; 32],
@@ -12312,12 +12335,117 @@ pub(crate) mod tests {
         );
         assert_eq!(
             consume_sink.entries[0].chain_id.as_deref(),
-            Some("stellar:mainnet")
+            Some(chain.caip2_str())
         );
         let record = fx.record(handle.id());
         let stored_exposure = record.attempts[0].exposure.as_ref().unwrap();
         assert_eq!(stored_exposure.exposed_at_ms, expose_time);
         assert_eq!(stored_exposure.identity, exposure_identity);
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn exposing_consumption_overflow_appends_no_audit() {
+        use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+        use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for holds in [vec![], vec![hold(5)]] {
+            let mut fx = Fx::new();
+            let handle = fx.open_new(&request("overflow-exposure", canonical(7)));
+            let mint = fx.operation_mint_request(&handle, tx(7), fx.policy(), holds);
+            let started = fx.begin_mint(&handle, &mint).unwrap();
+            let minted = started.minted.as_ref().unwrap();
+            fx.claim(&mint, minted);
+            let auth = fx.auth(minted.id);
+            let audit = AuditFacts {
+                segment: [0; 32],
+                log_path_digest: [5; 32],
+                anchored_count: 0,
+            };
+            let expect = ConsumeExpect::new(
+                auth.profile.clone(),
+                auth.chain,
+                auth.consumer,
+                auth.binding.clone(),
+                auth.policy_sequence,
+                auth.policy_digest,
+                mint.authority.clone(),
+                auth.reservation,
+                auth.bindings_digest,
+                audit,
+                &RecomputedFacts {
+                    content_digest: auth.content_digest,
+                    entries_digest: auth.entries_digest,
+                    audit,
+                },
+            );
+            let envelope_sha256: [u8; 32] = Sha256::digest(envelope_text(7)).into();
+            let binding = ConsumptionBinding::Transaction(SubmissionBinding {
+                destinations: Default::default(),
+                chain_scope: Some(ChainScope::for_chain(Caip2::Mainnet)),
+                fee_bump: None,
+                envelope_hash: envelope_sha256,
+                tx_hash: [7 ^ 0x80; 32],
+                source: SOURCE.to_owned(),
+                sequence: 107,
+                max_time: u64::MAX,
+                pending_since_ms: T0,
+                submission_ledger: 10,
+                submission_anchor: None,
+            });
+            let before = file_bytes(&fx);
+            let generation = fx.generation();
+            let mut sink = Sink::default();
+            for unsent in [false, true] {
+                let exposure = ConsumptionExposure {
+                    operation_id: handle.id(),
+                    attempt_index: started.attempt_index,
+                    identity: ExposureIdentity::Classic {
+                        envelope_sha256,
+                        tx_hash: [7 ^ 0x80; 32],
+                        sequence: 107,
+                        max_time: u64::MAX,
+                        receipt: envelope_id(7),
+                    },
+                    pre_exposure_ledger: Some(10),
+                    source: Some(SOURCE.to_owned()),
+                    submission_ledger: Some(10),
+                    audit: &mut sink,
+                    request_id: "overflow",
+                };
+                let result = if unsent {
+                    fx.store
+                        .consume_authorization_unsent(
+                            &fx.profile,
+                            minted.id,
+                            &expect,
+                            &binding,
+                            Some(exposure),
+                        )
+                        .map(|_| ())
+                } else {
+                    fx.store
+                        .consume_authorization_exposing(
+                            &fx.profile,
+                            minted.id,
+                            &expect,
+                            &binding,
+                            exposure,
+                        )
+                        .map(|_| ())
+                };
+                assert!(
+                    matches!(result, Err(WindowStoreError::AccountingOverflow)),
+                    "{result:?}"
+                );
+                assert_eq!(file_bytes(&fx), before);
+                assert_eq!(fx.generation(), generation);
+                assert!(sink.entries.is_empty());
+                assert!(fx.record(handle.id()).attempts[0].exposure.is_none());
+            }
+        }
     }
 
     /// `OperationStatus::check_transition` passes the store clock into its session so live authorization adoption reflects current time.
@@ -15847,7 +15975,7 @@ pub(crate) mod tests {
             );
             let binding = ConsumptionBinding::Transaction(SubmissionBinding {
                 destinations: Default::default(),
-                chain_scope: Some(ChainScope::for_chain(Caip2::Mainnet)),
+                chain_scope: Some(ChainScope::for_chain(fx.profile.chain_id)),
                 fee_bump: None,
                 envelope_hash,
                 tx_hash: [n ^ 0x80; 32],
@@ -16187,6 +16315,49 @@ pub(crate) mod tests {
             }
         }
 
+        #[test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        fn failed_close_time_overflow_keeps_accounting() {
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            for shape in ["consumed", "held", "empty"] {
+                let mut fx = Fx::new();
+                let (handle, _, _) = decided_total_attempt(&mut fx, 1, shape);
+                if shape == "empty" {
+                    fx.rewrite(|wire| {
+                        wire.entries.clear();
+                        wire.holds.clear();
+                    });
+                }
+                let attempt = snapshot(&fx, 1);
+                let mut outcome = agreed(1, "FAILED");
+                outcome.created_at = u64::MAX;
+                let decision = decide(
+                    &attempt,
+                    DecidedTransition::Failed {
+                        outcome,
+                        fee_charged: 100,
+                    },
+                );
+                let before = file_bytes(&fx);
+                let generation = fx.generation();
+                let rows = fx.sink.entries.len();
+                let result = fx.recorder().commit_decision(&decision);
+                assert!(
+                    matches!(result, Err(WindowStoreError::AccountingOverflow)),
+                    "{shape}: {result:?}"
+                );
+                assert_eq!(file_bytes(&fx), before);
+                assert_eq!(fx.generation(), generation);
+                assert_eq!(fx.sink.entries.len(), rows);
+                assert_eq!(
+                    fx.record(handle.id()).state,
+                    OperationState::SentOutcomeUnknown
+                );
+            }
+        }
+
         /// A checked failure and a checked non-inclusion release exactly the
         /// attempt's total debit: zero use, then the full allocation admits.
         /// The failure keeps its charged fee and its settled native release.
@@ -16239,6 +16410,70 @@ pub(crate) mod tests {
                     .record_authorized(&fx.profile, &[total(10)])
                     .unwrap();
                 assert_eq!(sum(&fx), 10, "{transition:?}");
+            }
+        }
+
+        #[test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        fn testnet_release_replay_preserves_other_epochs() {
+            for setting in [
+                stellar_agent_core::profile::ProtectionSetting::Standard,
+                stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent,
+            ] {
+                for shape in ["held", "consumed", "expired"] {
+                    let (_guard, _home) = progress::homed();
+                    let mut fx = provenance::testnet_fx(setting);
+                    let (_, _, auth_id) = decided_total_attempt(&mut fx, 1, shape);
+                    assert_eq!(total_of(&fx, [7; 32]), 6);
+                    repin(&fx, [8; 32]);
+                    fx.store
+                        .record_authorized(&fx.profile, &[total_in(10, [8; 32])])
+                        .unwrap();
+                    let decision = decide(&snapshot(&fx, 1), failed());
+                    let commit = fx.recorder().commit_decision(&decision).unwrap();
+                    assert_eq!(total_of(&fx, [7; 32]), 0);
+                    assert_eq!(total_of(&fx, [8; 32]), 10);
+                    assert_eq!(
+                        fx.auth(auth_id).native_release.unwrap().class,
+                        ReleaseClass::Settled
+                    );
+                    let before = file_bytes(&fx);
+                    assert_eq!(fx.recorder().commit_decision(&decision).unwrap(), commit);
+                    assert_eq!(
+                        file_bytes(&fx),
+                        before,
+                        "a replay cannot subtract a second time"
+                    );
+                    assert_eq!(total_of(&fx, [8; 32]), 10);
+                    let reopened = PersistedWindowStore::at_path(fx.store.path().to_owned());
+                    let mut replay = fx.wire();
+                    let committed = serde_json::to_value(&replay).unwrap();
+                    crate::policy_state::ledger::release_total_debits(
+                        &mut replay,
+                        auth_id,
+                        fx.now(),
+                    );
+                    assert_eq!(
+                        replay
+                            .entries
+                            .iter()
+                            .flat_map(|bucket| &bucket.records)
+                            .filter(|row| row.epoch == Some([8; 32]))
+                            .map(|row| row.amount)
+                            .sum::<i128>(),
+                        10,
+                        "repeat release cannot subtract epoch B"
+                    );
+                    assert!(
+                        serde_json::to_value(&replay).unwrap() == committed,
+                        "repeating total debit release preserves every row"
+                    );
+                    assert_eq!(
+                        reopened.total_usage(&fx.profile, [8; 32]).unwrap()[0].used_stroops,
+                        10
+                    );
+                }
             }
         }
 

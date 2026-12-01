@@ -29,6 +29,35 @@ fn unread() -> WindowStoreError {
     }
 }
 
+/// Whether this authorization retains a native obligation at the observation.
+pub(super) fn native_counts(
+    auth: &ledger::WireAuthorization,
+    observation: Option<&operations::WindowObservation>,
+) -> bool {
+    auth.domain.hold_owner() != crate::mainnet::HoldOwner::NoHolds
+        && !auth
+            .native_release
+            .is_some_and(|row| operations::row_releases(&row, observation))
+}
+
+/// Adds one authorization's native amounts without changing the sum on error.
+pub(super) fn add_native(
+    sum: &mut i128,
+    amounts: ledger::NativeReservation,
+) -> Result<(), WindowStoreError> {
+    *sum = sum
+        .checked_add(amounts.total_stroops())
+        .ok_or(WindowStoreError::AccountingOverflow)?;
+    Ok(())
+}
+
+/// Counts shares exactly, including totals and batches.
+pub(super) fn add_count(count: u32, additional: u32) -> Result<u32, WindowStoreError> {
+    count
+        .checked_add(additional)
+        .ok_or(WindowStoreError::AccountingOverflow)
+}
+
 /// Counts retained native obligations at the balance read's observation.
 /// Release evidence is applied before requiring amounts. Neither a used
 /// disposition nor a later reconciliation observation releases this balance.
@@ -50,11 +79,7 @@ pub(super) fn floor_reserved(
     }
     let mut sum = 0_i128;
     for auth in &wire.authorizations {
-        if auth
-            .native_release
-            .is_some_and(|row| operations::row_releases(&row, Some(observation)))
-            || auth.domain.hold_owner() == crate::mainnet::HoldOwner::NoHolds
-        {
+        if !native_counts(auth, Some(observation)) {
             continue;
         }
         let amounts = auth.native_reservation.ok_or_else(unread)?;
@@ -67,9 +92,7 @@ pub(super) fn floor_reserved(
         {
             return Err(unread());
         }
-        sum = sum
-            .checked_add(amounts.total_stroops())
-            .ok_or(WindowStoreError::AccountingOverflow)?;
+        add_native(&mut sum, amounts)?;
     }
     u64::try_from(sum).map_err(|_| WindowStoreError::AccountingOverflow)
 }
@@ -650,6 +673,7 @@ fn is_unlisted(bucket: &str) -> bool {
 /// [`WindowStoreError::AccountingInvalid`] and an overflow with
 /// [`WindowStoreError::AccountingOverflow`]. Other sums also check overflow;
 /// admission maps that failure to the entry's governing limit.
+/// Count addition is checked too. A refused addition changes neither field.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Tally {
     pub(super) sum: i128,
@@ -673,19 +697,16 @@ impl Tally {
 
     /// Adds `count` entries summing to `amount`.
     pub(super) fn add_all(&mut self, amount: i128, count: u32) -> Result<(), WindowStoreError> {
-        self.sum = if self.checked {
-            if amount < 0 {
-                return Err(WindowStoreError::AccountingInvalid);
-            }
-            self.sum
-                .checked_add(amount)
-                .ok_or(WindowStoreError::AccountingOverflow)?
-        } else {
-            self.sum
-                .checked_add(amount)
-                .ok_or(WindowStoreError::AccountingOverflow)?
-        };
-        self.count = self.count.saturating_add(count);
+        if self.checked && amount < 0 {
+            return Err(WindowStoreError::AccountingInvalid);
+        }
+        let sum = self
+            .sum
+            .checked_add(amount)
+            .ok_or(WindowStoreError::AccountingOverflow)?;
+        let count = add_count(self.count, count)?;
+        self.sum = sum;
+        self.count = count;
         Ok(())
     }
 }
@@ -714,6 +735,69 @@ mod floor_tests;
 mod floor_source_tests {
     use super::*;
     use crate::account::{AssetView, BalanceView, ThresholdsView};
+
+    #[test]
+    fn tally_count_overflow_is_atomic() {
+        for bucket in ["native", "unlisted:native", "total:native"] {
+            let mut tally = Tally::for_bucket(bucket);
+            assert!(tally.add_all(7, u32::MAX - 1).is_ok());
+            assert!(tally.add(2).is_ok());
+            assert_eq!((tally.sum, tally.count), (9, u32::MAX));
+            assert!(matches!(
+                tally.add(3),
+                Err(WindowStoreError::AccountingOverflow)
+            ));
+            assert_eq!((tally.sum, tally.count), (9, u32::MAX));
+            assert!(tally.add_all(0, 0).is_ok());
+            assert_eq!((tally.sum, tally.count), (9, u32::MAX));
+        }
+        assert!(matches!(
+            add_count(u32::MAX, 1),
+            Err(WindowStoreError::AccountingOverflow)
+        ));
+        assert!(matches!(add_count(u32::MAX - 2, 2), Ok(u32::MAX)));
+    }
+
+    #[test]
+    fn tally_amount_overflow_is_atomic() {
+        let mut tally = Tally::for_bucket("native");
+        assert!(tally.add(i128::MAX).is_ok());
+        assert!(matches!(
+            tally.add(1),
+            Err(WindowStoreError::AccountingOverflow)
+        ));
+        assert_eq!((tally.sum, tally.count), (i128::MAX, 1));
+        assert!(tally.add(-2).is_ok());
+        assert_eq!((tally.sum, tally.count), (i128::MAX - 2, 2));
+        let mut unlisted = Tally::for_bucket("unlisted:native");
+        assert!(unlisted.add(4).is_ok());
+        assert!(matches!(
+            unlisted.add(-1),
+            Err(WindowStoreError::AccountingInvalid)
+        ));
+        assert_eq!((unlisted.sum, unlisted.count), (4, 1));
+        assert!(matches!(
+            unlisted.add(i128::MAX),
+            Err(WindowStoreError::AccountingOverflow)
+        ));
+        assert_eq!((unlisted.sum, unlisted.count), (4, 1));
+    }
+
+    #[test]
+    fn native_accumulation_overflow_is_atomic() {
+        let amounts = ledger::NativeReservation {
+            debit_stroops: 3,
+            fee_stroops: 2,
+        };
+        let mut sum = i128::MAX - 5;
+        assert!(add_native(&mut sum, amounts).is_ok());
+        assert_eq!(sum, i128::MAX);
+        assert!(matches!(
+            add_native(&mut sum, amounts),
+            Err(WindowStoreError::AccountingOverflow)
+        ));
+        assert_eq!(sum, i128::MAX);
+    }
 
     /// The floor source answers the trustline question of the account it read.
     #[test]
