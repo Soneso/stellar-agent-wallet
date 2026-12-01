@@ -14,6 +14,11 @@ EXPECTED_JOBS = {
     "feature-on-test-extra",
 }
 DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts"}
+RUST_JOBS = {
+    "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
+    "feature-on-doc", "feature-on-test", "feature-on-test-extra",
+    "windows-storage", "platform-keyring", "machete",
+}
 
 
 def main():
@@ -25,10 +30,13 @@ def main():
         print(f"FAIL: invalid NEEDS_JSON: {error}")
         return 1
     docs_only = os.environ.get("DOCS_ONLY", "")
-    valid_mode = docs_only in ("true", "false")
+    rust_inputs = os.environ.get("RUST_INPUTS", "")
+    valid_mode = docs_only in ("true", "false") and rust_inputs in ("true", "false")
     failed = not valid_mode
-    if not valid_mode:
+    if docs_only not in ("true", "false"):
         print(f"FAIL: DOCS_ONLY must be true or false, got {docs_only!r}")
+    if rust_inputs not in ("true", "false"):
+        print(f"FAIL: RUST_INPUTS must be true or false, got {rust_inputs!r}")
     for job in sorted(EXPECTED_JOBS | needs.keys()):
         entry = needs.get(job)
         result = entry.get("result") if isinstance(entry, dict) else None
@@ -41,12 +49,18 @@ def main():
         elif job == "changes":
             ok, rule = result == "success", "changes must succeed"
         elif not valid_mode:
-            ok, rule = False, "cannot select a rule with invalid DOCS_ONLY"
+            ok, rule = False, "cannot select a rule with invalid DOCS_ONLY or RUST_INPUTS"
+        elif docs_only == "false" and rust_inputs == "false" and job in RUST_JOBS:
+            ok, rule = result == "skipped", "no Rust input in this change"
         else:
-            required = job in DOCS_REQUIRED if docs_only == "true" else job != "docs-tests"
+            required = (job in DOCS_REQUIRED if docs_only == "true"
+                        else rust_inputs == "false" or job != "docs-tests")
             expected = "success" if required else "skipped"
             ok = result == expected
-            rule = f"docs_only={docs_only} requires {expected}"
+            rule = f"docs_only={docs_only}"
+            if docs_only == "false":
+                rule += f", rust_inputs={rust_inputs}"
+            rule += f" requires {expected}"
         print(f"{job}: {result or '(missing)'}: {'ok' if ok else 'FAIL'}: {rule}")
         failed |= not ok
     return int(failed)

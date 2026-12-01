@@ -35,6 +35,11 @@ the review approves with no blocking findings.
 
 ### 3. Tests and coverage
 
+- CI selects documentation-only, no Rust input, or full results.
+  Only pull requests and unforced pushes into `next` qualify for either reduced class.
+  Both reduced classes run documentation tests and skip the twelve Rust jobs.
+  The `ci-result` check validates each class; unknown paths and uncertain diffs require the full set.
+  Review script exceptions against skipped jobs and crate reads when changing the allowlist.
 - Opening, pushing to, or reopening a pull request evaluates coverage.
   The required `coverage` check stays on both branches and runs on every triggered event.
   An unlabeled pull request into `next` defers measurement to the push after merge.

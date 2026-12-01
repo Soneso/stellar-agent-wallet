@@ -249,7 +249,8 @@ runs the complete local registry, including coverage.
 `bash .github/scripts/preflight.sh --quick` runs ten workspace checks without
 resolving a merge base or selecting changed paths.
 
-CI runs the offline gates on every pull request to `main` or `next`.
+CI classifies changes as documentation-only, no Rust input, or full.
+The `ci-result` check validates the required results for each class.
 Opening, pushing to, or reopening a pull request evaluates coverage.
 The required `coverage` check stays on both branches and runs on every triggered event.
 An unlabeled pull request into `next` defers measurement to the push after merge.
@@ -260,13 +261,13 @@ Editing or labeling a pull request starts no Coverage run.
 Pull requests into `main` always require both floors.
 Pushes to `main`, schedules, and `workflow_dispatch` measure as well.
 Pushes to `next` measure unless classification proves the change is docs-only.
-Live acceptance uses its separate workflow. A pull request into `next` that changes only documentation,
+Live acceptance uses its separate workflow. A pull request or unforced push into `next` that changes only documentation,
 as `.github/scripts/classify-docs-only.py` decides, skips the `ci.yml` build
 and test jobs and runs `docs-tests`: the tests that `.github/docs-tests.tsv`
 lists, which `.github/scripts/check-docs-reads.py` keeps complete.
 The classifier accepts `docs/**/*.md`, root `*.md`, `changelog.d/*.md`,
 `skills/stellar-agent-wallet/**/*.md`, and exactly `.github/PULL_REQUEST_TEMPLATE.md`.
-No other `.github/` path qualifies. The read checker covers the first four
+No other `.github/` path qualifies as documentation-only. The read checker covers the first four
 path patterns; the template exception applies only to classification.
 The check counts as a documentation read an `include_str!` or `include_bytes!`
 of a documentation path, in an attribute too, and a crate-level inner
@@ -283,23 +284,41 @@ another package that holds the documentation path, an include whose file name
 arrives as a macro argument, a proc macro that reads a documentation file, or
 an embedding crate that takes a directory; review such code by hand.
 The full suite still covers them: every pull request into `main` and push to
-`main` runs the full `ci.yml` suite and coverage. A push to `next` skips the
-full build and test jobs and coverage measurement only for a proven
-documentation-only change; CI still runs the documentation tests and the
+`main` runs the full `ci.yml` suite and coverage. A push to `next` skips
+coverage measurement only for a proven documentation-only change;
+CI still runs the documentation tests and the
 required `coverage` job passes without measuring. On a pull request into `next`
 without the `coverage` label, an uncertain classification defers measurement to
 the merge, and a failed classification fails the `coverage` check. On a push to
 `next`, either a failed or uncertain classification measures the change.
+
+For pull requests and unforced pushes into `next`, the classifier also emits `rust_inputs` from the same changed paths.
+Documentation paths, every `changelog.d/` path, and `.github/scripts/` paths outside `RUST_INPUT_SCRIPTS` qualify as having no Rust input.
+The exceptions name scripts and data consumed by the skipped jobs or crates, plus the classifier, its helpers, and `ci-result.py`.
+Renames count both paths, and deletions count as changes.
+Unknown paths, empty or unreadable diffs, forced pushes, `main`, schedules, and dispatches require Rust jobs.
+Documentation-only events also have `rust_inputs=false` and retain their documentation tests.
+Otherwise, `rust_inputs=false` skips `fmt`, `clippy`, `doc`, `test`, `test-extra`, `feature-on-clippy`, `feature-on-doc`, `feature-on-test`, `feature-on-test-extra`, `windows-storage`, `platform-keyring`, and `machete`.
+The `docs-tests` job runs unless cancelled when `docs_only=true` or `rust_inputs=false`.
+This covers mixed documentation and script changes. Every other job keeps its existing condition.
+Outside documentation-only mode, missing or malformed `rust_inputs` runs the twelve jobs.
+The `ci-result` check rejects either classifier output unless it is `true` or `false`.
+In the no-Rust class, the aggregate requires those twelve jobs to skip and every other job, including `docs-tests`, to succeed.
+Each accepted Rust job skip prints `skipped: ok: no Rust input in this change`.
+The workflow invariant check pins the job conditions, the classifier output, and the aggregate environment.
+Every CI job whose condition reads a `changes` output must need `changes`.
+These CI classes do not change Coverage rules or branch protection.
+
 After retargeting a pull request, push or reopen it so CI and coverage run for
 the new base.
 For `main`, this runs the full CI set and install surface.
 It also produces the required `ci-result (main)` check.
 
 `ci.yml` also runs on `workflow_dispatch`, which takes no inputs. A dispatched
-run is a full run. For any event other than a pull request or a push into
-`next`, `classify-docs-only.py` prints `docs_only=false` and
+run is a full run. For any event other than a pull request or an unforced push into
+`next`, `classify-docs-only.py` prints `docs_only=false`, `rust_inputs=true`, and
 `classify-self-tests.py` selects every self-test group. Every job then runs
-except `docs-tests`, which runs only for a docs-only change. A dispatch on `main` or
+except `docs-tests`, which runs for either reduced class. A dispatch on `main` or
 on a tag also checks the skill archive, as a push to `main` does. Its result
 check is `ci-result (<ref name>)`.
 The `ci-triggers` rule of `check-workflow-invariants.py` requires this trigger

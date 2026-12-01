@@ -5,6 +5,8 @@ name: CI
 # skips the jobs that read no documentation path and the workspace build and
 # test jobs; the docs-tests job runs the tests that read documentation in
 # their place. The changes job decides.
+# Known changes without Rust inputs also skip the Rust build and test jobs.
+# Docs-only, no Rust input, and full runs share the ci-result verdict.
 # Pushes into next use the same classifier; main always runs the full suite.
 # A manual dispatch runs the full suite on the ref it names; the release
 # preflight accepts one on main or on the tag in place of a missing or failed
@@ -60,6 +62,7 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          RUST_INPUTS: ${{ needs.changes.outputs.rust_inputs }}
         run: python3 .github/scripts/ci-result.py
       - name: Reject a run cancelled during result checks
         if: always() && cancelled()
@@ -67,12 +70,14 @@ jobs:
 
   # Prints docs_only=true for a pull request or unforced push into next that changes
   # only documentation paths, and docs_only=false for every other event.
+  # rust_inputs=false also accepts known tooling paths; uncertainty runs Rust jobs.
   changes:
     name: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
+      rust_inputs: ${{ steps.classify.outputs.rust_inputs }}
       selftest_scripts: ${{ steps.classify.outputs.selftest_scripts }}
       selftest_rust: ${{ steps.classify.outputs.selftest_rust }}
       selftest_docs: ${{ steps.classify.outputs.selftest_docs }}
@@ -97,12 +102,12 @@ jobs:
           python3 .github/scripts/classify-docs-only.py >> "$GITHUB_OUTPUT"
           python3 .github/scripts/classify-self-tests.py >> "$GITHUB_OUTPUT"
 
-  # A job that reads no documentation path skips a docs-only change.
+  # Rust jobs skip documentation-only changes and changes with no Rust input.
   # !cancelled() keeps it running when the changes job fails.
   fmt:
     name: fmt
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -119,7 +124,7 @@ jobs:
   clippy:
     name: clippy
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -149,7 +154,7 @@ jobs:
   doc:
     name: rustdoc
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -181,7 +186,7 @@ jobs:
           - shard: 2
           - shard: 3
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     # Dropping test-profile debuginfo roughly halves target/ size and link time,
@@ -227,7 +232,7 @@ jobs:
   test-extra:
     name: test-extra
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     # Dropping test-profile debuginfo roughly halves target/ size and link time,
@@ -281,7 +286,7 @@ jobs:
   feature-on-clippy:
     name: feature-on-clippy
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -311,7 +316,7 @@ jobs:
   feature-on-doc:
     name: feature-on-doc
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -342,7 +347,7 @@ jobs:
           - shard: 2
           - shard: 3
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     # Dropping test-profile debuginfo roughly halves target/ size and link
@@ -381,7 +386,7 @@ jobs:
   feature-on-test-extra:
     name: feature-on-test-extra
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     # Dropping test-profile debuginfo roughly halves target/ size and link
@@ -418,17 +423,16 @@ jobs:
       - name: Check the proof matrix
         run: python3 .github/scripts/check-proof-matrix.py --configuration feature-on --workspace
 
-  # Runs on a docs-only pull request or push into next, where clippy,
-  # test, test-extra, feature-on-clippy, feature-on-test,
-  # feature-on-test-extra, and windows-storage skip. It
-  # builds and runs the tests that .github/docs-tests.tsv lists, the tests
+  # Runs unless cancelled when docs_only is true or rust_inputs is false.
+  # Pull requests and unforced pushes into next can qualify for these classes.
+  # It builds and runs the tests that .github/docs-tests.tsv lists, the tests
   # that read a documentation path, in both feature states of the test jobs.
   # cargo check --all-targets of each listed package fails on a renamed or
   # deleted file that an include_str! names.
   docs-tests:
     name: docs-tests
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only == 'true' }}
+    if: ${{ !cancelled() && (needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.rust_inputs == 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -681,7 +685,7 @@ jobs:
   windows-storage:
     name: windows-storage
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: windows-2025
     timeout-minutes: 90
     # Targeted regression coverage for Windows-only local-storage bugs that
@@ -840,7 +844,7 @@ jobs:
   platform-keyring:
     name: platform-keyring
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # Mainnet wallet processes store their keys in the platform keyring, so
@@ -906,7 +910,7 @@ jobs:
   machete:
     name: unused-deps
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

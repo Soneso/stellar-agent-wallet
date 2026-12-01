@@ -139,6 +139,8 @@ The check fails when any of these holds:
   Feature-on clippy and rustdoc jobs must only restore the shared feature-on cache.
 - ``ci-result``: the aggregate lacks its base-specific name, complete dependencies,
   matching script job set, cancellation guard, always-run result check, or exact environment.
+  Every CI job whose condition reads a changes output must need ``changes``.
+  A wrong Rust gate produces one condition error for that job under this rule.
 - ``docs-classifier``: CI or coverage filters push paths, changes its classifier
   inputs or full-history checkout, or docs-tests saves its partial cache.
 - ``push-concurrency``: CI, coverage, or install-surface shares groups between push runs.
@@ -300,7 +302,8 @@ runs the function.
   it does not run each of its commands. The ``feature-discipline`` job needs
   changes, runs unless cancelled, and selects its self-tests by their inputs.
   A job of ``DOCS_ONLY_SKIPPED_JOBS`` instead
-  needs exactly ``changes`` and sets ``if`` to ``DOCS_ONLY_CONDITION`` within
+  needs exactly ``changes`` and sets ``if`` to ``DOCS_ONLY_CONDITION`` plus the Rust input condition
+  for members of ``RUST_JOBS``, within
   at most one enclosing ``${{ }}``. The ``docs-tests`` job is missing, does
   not need exactly ``changes``, sets ``if`` to anything but
   ``DOCS_TESTS_CONDITION``, it or one of its steps sets ``continue-on-error``
@@ -812,7 +815,7 @@ SELFTESTS = {
 CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
           'strategy': {'fail-fast': False, 'matrix': {'include': [{'shard': 1}, {'shard': 2}, {'shard': 3}]}},
           'needs': 'changes',
-          'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}",
+          'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}",
           'runs-on': 'ubuntu-24.04',
           'timeout-minutes': 90,
           'env': {'CARGO_PROFILE_TEST_DEBUG': '0'},
@@ -840,7 +843,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                             'matrix.shard }}/3 --profile ci'}]},
  'test-extra': {'name': 'test-extra',
                 'needs': 'changes',
-                'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}",
+                'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}",
                 'runs-on': 'ubuntu-24.04',
                 'timeout-minutes': 90,
                 'env': {'CARGO_PROFILE_TEST_DEBUG': '0'},
@@ -884,7 +887,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                      'strategy': {'fail-fast': False,
                                   'matrix': {'include': [{'shard': 1}, {'shard': 2}, {'shard': 3}]}},
                      'needs': 'changes',
-                     'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}",
+                     'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}",
                      'runs-on': 'ubuntu-24.04',
                      'timeout-minutes': 90,
                      'env': {'CARGO_PROFILE_TEST_DEBUG': '0'},
@@ -913,7 +916,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                                        '--partition count:${{ matrix.shard }}/3 --profile ci'}]},
  'feature-on-test-extra': {'name': 'feature-on-test-extra',
                            'needs': 'changes',
-                           'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}",
+                           'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}",
                            'runs-on': 'ubuntu-24.04',
                            'timeout-minutes': 90,
                            'env': {'CARGO_PROFILE_TEST_DEBUG': '0'},
@@ -965,17 +968,25 @@ CI_FEATURE_JOBS = {
         '"$RUNNER_TEMP/feature-check/bin/python" .github/scripts/test-check-provenance.py --mutations'),
     "release-shape": ("bash .github/scripts/release/check-host.sh",),
 }
-# The feature jobs of ci.yml that skip a pull request into next that
+# The feature jobs of ci.yml that skip a pull request or unforced push into next that
 # changes only documentation. Each needs only the changes job and runs under
-# DOCS_ONLY_CONDITION. On such a pull request the docs-tests job runs under
-# DOCS_TESTS_CONDITION instead and runs DOCS_TESTS_COMMANDS: the documentation
+# DOCS_ONLY_CONDITION, with RUST_INPUT_CONDITION for RUST_JOBS.
+# The docs-tests job runs for either reduced class under
+# DOCS_TESTS_CONDITION and runs DOCS_TESTS_COMMANDS: the documentation
 # read check and the registry tests in the feature states of test and
 # feature-on-test.
 DOCS_ONLY_SKIPPED_JOBS = ("clippy", "doc", "feature-on-clippy", "feature-on-doc",
                           "release-shape")
 DOCS_ONLY_CONDITION = "!cancelled() && needs.changes.outputs.docs_only != 'true'"
+RUST_JOBS = {
+    "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
+    "feature-on-doc", "feature-on-test", "feature-on-test-extra",
+    "windows-storage", "platform-keyring", "machete",
+}
+RUST_INPUT_CONDITION = " && needs.changes.outputs.rust_inputs != 'false'"
 DOCS_TESTS_JOB = "docs-tests"
-DOCS_TESTS_CONDITION = "!cancelled() && needs.changes.outputs.docs_only == 'true'"
+DOCS_TESTS_CONDITION = ("!cancelled() && (needs.changes.outputs.docs_only == 'true'"
+                        " || needs.changes.outputs.rust_inputs == 'false')")
 DOCS_TESTS_COMMANDS = (
     "python3 .github/scripts/check-docs-reads.py",
     "python3 .github/scripts/run-docs-tests.py --no-default-features "
@@ -2498,7 +2509,8 @@ class Checker:
             if name in DOCS_ONLY_SKIPPED_JOBS:
                 needs = job.get("needs")
                 documented = (isinstance(job.get("if"), str)
-                              and self.unwrap_expression(job["if"]) == DOCS_ONLY_CONDITION
+                              and self.unwrap_expression(job["if"]) == (DOCS_ONLY_CONDITION
+                                  + (RUST_INPUT_CONDITION if name in RUST_JOBS else ""))
                               and needs in ("changes", ["changes"]))
                 if not documented or "continue-on-error" in job:
                     self.report("ci.yml", "ci-feature-jobs", f"{name} can be bypassed")
@@ -2616,10 +2628,23 @@ class Checker:
         needs = job.get("needs")
         if not isinstance(needs, list) or set(needs) != expected:
             self.report(workflow, rule, "needs must include every other CI job")
+        for name, dependent in jobs.items():
+            dependencies = dependent.get("needs")
+            if ("needs.changes.outputs." in str(dependent.get("if", ""))
+                    and not (dependencies == "changes"
+                             or isinstance(dependencies, list) and "changes" in dependencies)):
+                self.report(workflow, rule, f"{name} must need changes to read its outputs")
         script = self.read_script(pathlib.PurePosixPath(".github/scripts/ci-result.py"), rule)
         docs_required = set()
         for name in sorted(expected):
             condition = self.unwrap_expression(str(jobs[name].get("if", "")))
+            if name in RUST_JOBS:
+                if condition != DOCS_ONLY_CONDITION + RUST_INPUT_CONDITION:
+                    self.report(workflow, rule, f"{name} must gate Rust inputs")
+                continue
+            if name != DOCS_TESTS_JOB and "rust_inputs" in condition:
+                self.report(workflow, rule, f"{name} must not gate Rust inputs")
+                continue
             if ((name == DOCS_TESTS_JOB and condition == DOCS_TESTS_CONDITION)
                     or (name != DOCS_TESTS_JOB and "if" not in jobs[name])
                     or (name in ("feature-discipline", "release-contracts") and condition == "!cancelled()")):
@@ -2628,6 +2653,7 @@ class Checker:
                 self.report(workflow, rule, f"{name} has an unsupported docs-only job condition")
         for constant, wanted, message in (
                 ("EXPECTED_JOBS", expected, "job set must equal every other CI job"),
+                ("RUST_JOBS", RUST_JOBS, "RUST_JOBS must match CI Rust input conditions"),
                 ("DOCS_REQUIRED", docs_required, "DOCS_REQUIRED must match CI docs-only job conditions")):
             try:
                 assignments = [node for node in ast.parse(script or "").body
@@ -2660,7 +2686,8 @@ class Checker:
                   if self.run_text(step).strip() == "python3 .github/scripts/ci-result.py"]
         if (len(checks) != 1 or len(checkouts) != 1 or not 0 < checkouts[0] < checks[0][0]
                 or checks[0][1].get("env") != {"NEEDS_JSON": "${{ toJSON(needs) }}",
-                                              "DOCS_ONLY": "${{ needs.changes.outputs.docs_only }}"}):
+                                              "DOCS_ONLY": "${{ needs.changes.outputs.docs_only }}",
+                                              "RUST_INPUTS": "${{ needs.changes.outputs.rust_inputs }}"}):
             self.report(workflow, rule, "checkout must precede the result script with its exact environment")
 
     def check_docs_classifier(self):
@@ -2683,6 +2710,7 @@ class Checker:
             command = 'python3 .github/scripts/classify-docs-only.py >> "$GITHUB_OUTPUT"'
             outputs = {"docs_only": "${{ steps.classify.outputs.docs_only }}"}
             if workflow == "ci.yml":
+                outputs["rust_inputs"] = "${{ steps.classify.outputs.rust_inputs }}"
                 command += '\npython3 .github/scripts/classify-self-tests.py >> "$GITHUB_OUTPUT"'
                 outputs.update({f"selftest_{group}": "${{ steps.classify.outputs.selftest_" + group + " }}"
                                 for group in SELFTEST_GROUPS})
