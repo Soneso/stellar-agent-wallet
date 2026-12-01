@@ -1,3 +1,5 @@
+<!-- Open this pull request against `next`, the integration branch; `main` receives `next` for each release. -->
+
 ## What this changes
 
 <!--
