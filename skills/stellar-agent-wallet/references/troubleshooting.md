@@ -48,7 +48,12 @@ Tool and command results use a uniform envelope:
   enablement is absent. An argument the parser refuses (an unknown flag,
   a missing required flag, a malformed value) returns `validation.usage_error`.
   The message names the error class and the schema-defined argument, never the
-  rejected text; correct the invocation and retry. `--help` and
+  rejected text or the parser's own diagnostic; correct the invocation and
+  retry. A name the schema does not define is not presented as one, so an
+  unknown flag or subcommand returns the fixed message
+  `command-line arguments are not valid; run the command with --help for the accepted arguments`.
+  Every usage refusal ends with
+  `run the command with --help for the accepted arguments`. `--help` and
   `--version` print text, not an envelope.
 
 At the MCP boundary, account, strkey, and contract-id fields inside an error are
