@@ -4,6 +4,7 @@ about: Describe a scoped task that an outside contributor can pick up.
 ---
 
 To claim this task, comment "I'll take this". The [contributing guide](https://github.com/Soneso/stellar-agent-wallet/blob/main/CONTRIBUTING.md) describes how claiming and review work.
+Start your branch from `next` and open the pull request against `next`.
 A maintainer adds the `agent-ready` label when Where and Acceptance are stated as commands. The issue states Gates only when it needs a check beyond `bash .github/scripts/preflight.sh`.
 
 ## Problem
