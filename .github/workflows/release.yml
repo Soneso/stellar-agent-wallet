@@ -6,9 +6,10 @@ name: Release
 # SHA256SUMS, cosign keyless signatures, SLSA provenance, and a GitHub
 # Release. The release restores and saves no cache, so every build compiles
 # from the locked sources. The vendored-wasm job rebuilds the vendored
-# contract Wasm files of the tagged commit. sign-macos, hashes, and publish
-# need it, so Apple signing and notarization, hashing, cosign signatures,
-# provenance, and publication wait for that rebuild to pass.
+# contract Wasm files of the tagged commit. It also runs the rebuild script's
+# self-test with Bash 3.2 and BSD tools on macOS.
+# sign-macos, hashes, and publish need it, so Apple signing and notarization, hashing, cosign signatures,
+# provenance, and publication wait for both checks to pass.
 # Signing requires five manifest-listed archives and SHA256SUMS. Before
 # publication, verify-provenance verifies all six bundles without signing
 # credentials.
@@ -183,10 +184,12 @@ jobs:
           fi
 
   # Rebuilds every vendored contract Wasm file of the tagged commit from its
-  # pinned source and compares the bytes. On a tag the called workflow's gate
-  # passes only after that rebuild. sign-macos, hashes, and publish need this
-  # job, so Apple signing and notarization, hashing, cosign signing,
-  # provenance, and publication wait for the rebuild.
+  # pinned source and compares the bytes. It also runs the rebuild script's
+  # self-test with Bash 3.2 and BSD tools on macOS.
+  # On a tag the called workflow's gate requires both checks to pass.
+  # sign-macos, hashes, and publish need this job, so Apple signing and
+  # notarization, hashing, cosign signing,
+  # provenance, and publication wait for both checks.
   vendored-wasm:
     name: vendored-wasm
     needs: preflight

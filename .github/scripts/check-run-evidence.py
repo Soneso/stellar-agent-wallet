@@ -25,7 +25,7 @@ attempt where one exists. Uses the standard library only.
 With --mode release, require exactly one release.yml push run on the tag
 and commit. Its latest attempt and every vendored-wasm and verify-provenance
 job must succeed. Require the tree check, both stellar-cli builds, rebuild,
-and gate by name. Each job belongs to this run and an attempt no later than
+macOS portability, and gate by name. Each job belongs to this run and an attempt no later than
 the latest. Write run_id and run_attempt to GITHUB_OUTPUT.
 """
 
@@ -51,7 +51,8 @@ REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 SHA = re.compile(r"[0-9a-f]{40}")
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?")
 RELEASE_WASM_JOBS = {"vendored-wasm / " + name for name in (
-    "tree check", "stellar-cli 25.2.0", "stellar-cli 28.1.0", "rebuild", "vendored-wasm")}
+    "tree check", "stellar-cli 25.2.0", "stellar-cli 28.1.0", "rebuild", "vendored-wasm",
+    "macOS portability (Bash 3.2, BSD tools)")}
 RELEASE_RUN_FIELDS = ("id", "path", "event", "head_branch", "head_sha", "run_attempt", "status", "conclusion")
 
 

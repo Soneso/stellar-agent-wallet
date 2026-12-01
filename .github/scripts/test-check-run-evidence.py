@@ -715,7 +715,8 @@ def release_world(change=lambda world, run: None):
         run = world.add("release.yml", head_branch=TAG)
         world.jobs[(run["id"], 1)] = [
             {"name": "vendored-wasm / " + name, "conclusion": "success"}
-            for name in ("tree check", "stellar-cli 25.2.0", "stellar-cli 28.1.0", "rebuild", "vendored-wasm")]
+            for name in ("tree check", "stellar-cli 25.2.0", "stellar-cli 28.1.0", "rebuild", "vendored-wasm",
+                         "macOS portability (Bash 3.2, BSD tools)")]
         world.jobs[(run["id"], 1)].append({"name": "verify-provenance", "conclusion": "success"})
         change(world, run)
         world.expect = {"release.yml": (run["id"], run["run_attempt"], "push")}
@@ -816,11 +817,17 @@ def release_refetch(fields, final=False, one=False):
     return release_world(change)
 
 
-for index, name in enumerate(("tree check", "stellar-cli 25.2.0", "stellar-cli 28.1.0", "rebuild", "vendored-wasm")):
+for index, name in enumerate(("tree check", "stellar-cli 25.2.0", "stellar-cli 28.1.0", "rebuild", "vendored-wasm",
+                             "macOS portability (Bash 3.2, BSD tools)")):
     label = "release missing " + name
     CASES.append((label, release_world(lambda w, r, i=index: w.jobs[(r["id"], 1)].pop(i)),
                   "release.yml: run 1006 attempt 1: missing Release jobs: vendored-wasm / " + name))
     MUTATIONS[label] = ('if missing:', 'if False:', [label])
+
+MUTATIONS["release-portability-required"] = (
+    '    "macOS portability (Bash 3.2, BSD tools)")}', '    )}',
+    ["release missing macOS portability (Bash 3.2, BSD tools)"])
+
 
 def release_job_field(world, run, index, field, value):
     if field == "run_id" and value is True:
