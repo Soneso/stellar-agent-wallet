@@ -404,4 +404,283 @@ mod tests {
         );
         assert_eq!(ids(boundary + 1), all(vec![open.id()]));
     }
+
+    /// Protected testnet records and tombstones stay classified across
+    /// protection setting toggles without mutating the file, and image
+    /// corruption surfaces the typed protected integrity refusal instead of
+    /// returning an empty or partial watch list.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn watch_integrity_and_notices_follow_retained_state() {
+        use OperationState as S;
+        use stellar_agent_core::profile::{Profile, ProtectionSetting};
+        use stellar_agent_test_support::keyring_mock;
+        use tempfile::TempDir;
+
+        use super::super::operations::tests::Sink;
+        use super::super::operations::{
+            IntentSlot, OpenOutcome, OpenRequest, OperationKind, OperationProvenance,
+            OperationRecorder, OperationTool, TERMINAL_RETENTION_MS, TransitionEvidence,
+        };
+        use super::super::{PersistedWindowStore, StateDefect};
+        use crate::mainnet::clock::set_now_ms_for_test;
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+
+        let t0: u64 = 1_800_000_000_000;
+        let boundary = t0 + 10;
+        let clock = set_now_ms_for_test(t0);
+        let dir = TempDir::new().unwrap();
+        let make_profile = |setting: ProtectionSetting| {
+            let mut profile = Profile::builder_testnet_named(
+                "watch-protected",
+                "stellar-agent-signer-watch-protected",
+                "acct",
+                "n-svc",
+                "n-acct",
+            )
+            .protections(setting)
+            .build();
+            profile.audit_log_path = dir.path().join("audit.jsonl");
+            profile
+        };
+        let protected = make_profile(ProtectionSetting::MainnetEquivalent);
+        let mut standard = make_profile(ProtectionSetting::Standard);
+        standard.policy_window_state_key_id = protected.policy_window_state_key_id.clone();
+        let store = PersistedWindowStore::at_path(dir.path().join("watch-protected.window"));
+        let mut sink = Sink::default();
+        let request_id = "6f9619ff-8b86-4d11-b42d-00c04fc964ff";
+        let open_req = |name: &str, seed: u8| OpenRequest {
+            business_id: Some(BusinessId::parse(name).unwrap()),
+            tool: OperationTool::CliPay,
+            kind: OperationKind::Pay,
+            envelope_xdr: Some("AAAAWATCH".to_owned()),
+            intent: IntentSlot::Canonical {
+                intent_digest: [seed; 32],
+                intent: serde_json::json!({ "seed": seed }),
+            },
+            prepared_decision: Some(serde_json::json!({ "decision": "allow" })),
+            rule_ttl_ms: None,
+        };
+        let expected_prov =
+            OperationProvenance::for_requirements(protected.protection_requirements());
+
+        // Create two protected-testnet records that compact into tombstones:
+        // one Expired before `boundary` and one Expired at `boundary`.
+        let (tomb_before, tomb_at) = {
+            let mut recorder = OperationRecorder::new(&store, &protected, &mut sink, request_id);
+            let OpenOutcome::New(first) = recorder.open(&open_req("tomb-before", 1)).unwrap()
+            else {
+                panic!("expected New");
+            };
+            assert_eq!(first.provenance(), expected_prov);
+            recorder
+                .transition(first.id(), None, S::Expired, &TransitionEvidence::default())
+                .unwrap();
+
+            clock.set(boundary);
+            let OpenOutcome::New(second) = recorder.open(&open_req("tomb-at", 2)).unwrap() else {
+                panic!("expected New");
+            };
+            assert_eq!(second.provenance(), expected_prov);
+            recorder
+                .transition(
+                    second.id(),
+                    None,
+                    S::Expired,
+                    &TransitionEvidence::default(),
+                )
+                .unwrap();
+
+            let batch: Vec<_> = recorder.take_committed().into_iter().collect();
+            assert_eq!(batch.len(), 4);
+            assert!(recorder.take_committed().is_empty());
+            assert_eq!(
+                batch[0].business_id().map(BusinessId::as_str),
+                Some("tomb-before")
+            );
+            assert_eq!(batch[3].state(), S::Expired);
+            (first.id(), second.id())
+        };
+
+        // Compact the first two records into tombstones, then add a live open
+        // record and a closed full record after the compaction point.
+        let later = boundary + TERMINAL_RETENTION_MS + 100;
+        clock.set(later);
+        let (open_id, closed_id) = {
+            let mut recorder = OperationRecorder::new(&store, &protected, &mut sink, request_id);
+            recorder.expire_due(later).unwrap();
+            let OpenOutcome::New(open) = recorder.open(&open_req("live-open", 3)).unwrap() else {
+                panic!("expected New");
+            };
+            let OpenOutcome::New(closed) = recorder.open(&open_req("closed-rec", 4)).unwrap()
+            else {
+                panic!("expected New");
+            };
+            recorder
+                .transition(
+                    closed.id(),
+                    None,
+                    S::Expired,
+                    &TransitionEvidence::default(),
+                )
+                .unwrap();
+            (open.id(), closed.id())
+        };
+
+        // Add an Attention (Cancelled) tombstone carrying explicit protected
+        // provenance at `boundary` so both Pending and Attention classes are
+        // verified across setting toggles.
+        let attn_tomb = OperationId::from_bytes([0x61; 16]);
+        {
+            let mut wire = store.read_for_inspection(&protected).unwrap().unwrap();
+            wire.operations
+                .as_mut()
+                .unwrap()
+                .tombstones
+                .push(WireTombstone {
+                    id: attn_tomb,
+                    business_id: Some(BusinessId::parse("attn-tomb").unwrap()),
+                    provenance: Some(expected_prov),
+                    state: S::Cancelled,
+                    result: None,
+                    intent_digest: [0x61; 32],
+                    slot_kind: SlotKind::Canonical,
+                    closed_at_ms: boundary,
+                });
+            store.seal_unchecked_for_test(&protected, &wire);
+        }
+
+        let clean_bytes = std::fs::read(store.path()).unwrap();
+        let all_expected = sorted(vec![
+            WatchedOperation {
+                operation_id: tomb_before,
+                class: WatchClass::Pending,
+            },
+            WatchedOperation {
+                operation_id: tomb_at,
+                class: WatchClass::Pending,
+            },
+            WatchedOperation {
+                operation_id: attn_tomb,
+                class: WatchClass::Attention,
+            },
+            WatchedOperation {
+                operation_id: open_id,
+                class: WatchClass::Pending,
+            },
+            WatchedOperation {
+                operation_id: closed_id,
+                class: WatchClass::Pending,
+            },
+        ]);
+        let since_boundary = sorted(vec![
+            WatchedOperation {
+                operation_id: tomb_at,
+                class: WatchClass::Pending,
+            },
+            WatchedOperation {
+                operation_id: attn_tomb,
+                class: WatchClass::Attention,
+            },
+            WatchedOperation {
+                operation_id: open_id,
+                class: WatchClass::Pending,
+            },
+            WatchedOperation {
+                operation_id: closed_id,
+                class: WatchClass::Pending,
+            },
+        ]);
+        let after_closed = vec![WatchedOperation {
+            operation_id: open_id,
+            class: WatchClass::Pending,
+        }];
+
+        // Switching protected -> standard -> protected preserves every watch
+        // classification, since boundary, and stored byte sequence.
+        for (phase, profile) in [
+            ("initial protected", &protected),
+            ("disabled standard", &standard),
+            ("re-enabled protected", &protected),
+        ] {
+            let status = OperationStatus::new(&store, profile);
+            assert_eq!(
+                sorted(status.watch_classes(0).unwrap()),
+                all_expected,
+                "{phase}: since 0"
+            );
+            assert_eq!(
+                sorted(status.watch_classes(boundary).unwrap()),
+                since_boundary,
+                "{phase}: since boundary"
+            );
+            assert_eq!(
+                sorted(status.watch_classes(later + 1).unwrap()),
+                after_closed,
+                "{phase}: after closed"
+            );
+            assert_eq!(
+                std::fs::read(store.path()).unwrap(),
+                clean_bytes,
+                "{phase}: watch read must not mutate the file"
+            );
+        }
+
+        // Tampered HMAC refuses with typed HmacInvalid on protected testnet and
+        // generic HmacMismatch on standard testnet, never an empty or partial list.
+        let mut tampered = clean_bytes.clone();
+        let idx = tampered.len() - 2;
+        tampered[idx] ^= 0x01;
+        std::fs::write(store.path(), &tampered).unwrap();
+        let prot_hmac = OperationStatus::new(&store, &protected)
+            .watch_classes(0)
+            .unwrap_err();
+        assert!(
+            matches!(
+                prot_hmac,
+                WindowStoreError::MainnetStateUnverifiable {
+                    defect: StateDefect::HmacInvalid
+                }
+            ),
+            "protected HMAC tamper must return typed HmacInvalid: {prot_hmac:?}"
+        );
+        let std_hmac = OperationStatus::new(&store, &standard)
+            .watch_classes(0)
+            .unwrap_err();
+        assert!(
+            matches!(std_hmac, WindowStoreError::HmacMismatch),
+            "standard HMAC tamper must return generic HmacMismatch: {std_hmac:?}"
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), tampered);
+
+        // Malformed file bytes refuse with typed Malformed on protected testnet
+        // and generic Invalid on standard testnet.
+        let malformed = b"{not a signed window file";
+        std::fs::write(store.path(), malformed).unwrap();
+        let prot_malformed = OperationStatus::new(&store, &protected)
+            .watch_classes(0)
+            .unwrap_err();
+        assert!(
+            matches!(
+                prot_malformed,
+                WindowStoreError::MainnetStateUnverifiable {
+                    defect: StateDefect::Malformed
+                }
+            ),
+            "protected malformed file must return typed Malformed: {prot_malformed:?}"
+        );
+        let std_malformed = OperationStatus::new(&store, &standard)
+            .watch_classes(0)
+            .unwrap_err();
+        assert!(
+            matches!(std_malformed, WindowStoreError::Invalid { .. }),
+            "standard malformed file must return generic Invalid: {std_malformed:?}"
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), malformed);
+    }
 }

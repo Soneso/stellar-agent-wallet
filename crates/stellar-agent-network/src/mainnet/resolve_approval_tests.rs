@@ -232,7 +232,7 @@ async fn consumed_resolver_refusals_precede_expiry_for_another_operation() {
 fn durable_envelope_authority_keeps_signed_expiry() {
     let f = current_record_fixture(false);
     let witness = f.approval(&f.envelope, f.now - 60_000, 300_000);
-    durable_record(&f, &witness, true);
+    let operation = durable_record(&f, &witness, true);
     let facts = record_facts(&f, &witness);
     let payload = facts
         .record()
@@ -244,6 +244,7 @@ fn durable_envelope_authority_keeps_signed_expiry() {
         .unwrap();
     let durable = stellar_agent_core::approval::witness::verify_durable_approval(
         Some(&facts),
+        Some(operation.operation_id.as_bytes()),
         &payload.attestation,
         &f.profile,
         f.context.profile_name(),

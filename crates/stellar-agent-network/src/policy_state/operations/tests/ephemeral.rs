@@ -6,6 +6,14 @@ use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use super::progress::homed;
 use super::*;
 
+struct SharedSink(std::rc::Rc<std::cell::RefCell<Sink>>);
+
+impl OperationAudit for SharedSink {
+    fn append(&mut self, entry: AuditEntry) -> Result<(), String> {
+        self.0.borrow_mut().append(entry)
+    }
+}
+
 fn testnet_profile(dir: &TempDir, name: &str, setting: ProtectionSetting) -> Profile {
     let mut profile = Profile::builder_testnet_named(
         name,
@@ -622,33 +630,107 @@ fn ephemeral_audit_failure_commits_nothing() {
 }
 
 /// A memory step whose successor gives an operation a business id refuses
-/// after the step and before its audit rows: the image, its revision and the
-/// committed batch stay unchanged.
+/// after the step and before its audit rows or committed edges: the image, its
+/// revision, the audit log, and any undrained prior batch stay unchanged.
 #[test]
 #[serial(mainnet_clock)]
 #[serial]
 fn ephemeral_invalid_successor_commits_nothing() {
     let (_guard, _home) = homed();
     keyring_mock::install().unwrap();
-    let _clock = set_now_ms_for_test(T0);
+    let clock = set_now_ms_for_test(T0);
     let dir = TempDir::new().unwrap();
     let profile = testnet_profile(&dir, "ephem-invalid", ProtectionSetting::Standard);
     let mut ephemeral = EphemeralOperations::new(&profile).unwrap();
-    let mut sink = Sink::default();
-    {
-        let mut recorder =
-            OperationRecorder::ephemeral(&mut ephemeral, &profile, &mut sink, REQUEST_ID).unwrap();
-        recorder.open(&no_id_request(canonical(1))).unwrap();
-    }
+    let audit = std::rc::Rc::new(std::cell::RefCell::new(Sink::default()));
+    let mut sink = SharedSink(audit.clone());
+
+    // Nonempty undrained prior batch: open on the same recorder without
+    // draining, then run a real session transition that queues an audit row
+    // and a committed edge before making the successor invalid.
+    let mut recorder =
+        OperationRecorder::ephemeral(&mut ephemeral, &profile, &mut sink, REQUEST_ID).unwrap();
+    let OpenOutcome::New(handle) = recorder.open(&no_id_request(canonical(1))).unwrap() else {
+        panic!("ephemeral open must return New");
+    };
+    let RecorderBackend::Ephemeral(memory) = &recorder.backend else {
+        panic!("expected memory backend");
+    };
+    let original = serde_json::to_vec(memory.snapshot()).unwrap();
+    let original_audit = serde_json::to_vec(&audit.borrow().entries).unwrap();
+    let expected_prior = vec![CommittedTransition::for_test(
+        handle.id(),
+        None,
+        OperationState::Prepared,
+        None,
+        T0,
+        None,
+    )];
+    clock.set(T0 + 1);
+    let error = recorder
+        .run(None, |session| {
+            session.transition(
+                handle.id(),
+                None,
+                OperationState::Expired,
+                &TransitionEvidence::default(),
+            )?;
+            section_mut(&mut session.wire).records[0].business_id =
+                Some(BusinessId::parse("smuggled").unwrap());
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        matches!(&error, WindowStoreError::Invalid { detail }
+            if detail == "an ephemeral operation cannot retain a business id"),
+        "{error:?}"
+    );
+    let surviving_batch: Vec<_> = recorder.take_committed().into_iter().collect();
+    assert_eq!(
+        surviving_batch, expected_prior,
+        "failed validation must neither publish the queued edge nor drop the prior batch"
+    );
+    drop(recorder);
+    assert_eq!(serde_json::to_vec(ephemeral.snapshot()).unwrap(), original);
+    assert_eq!(
+        serde_json::to_vec(&audit.borrow().entries).unwrap(),
+        original_audit
+    );
+    assert_eq!(ephemeral.revision(), 1);
+    assert_eq!(
+        audit.borrow().entries.len(),
+        1,
+        "failed validation must not append the queued transition audit row"
+    );
+    let after_first = ephemeral.snapshot().clone();
+    assert_eq!(
+        after_first.operations.as_ref().unwrap().records[0].state,
+        OperationState::Prepared
+    );
+    assert!(
+        after_first.operations.as_ref().unwrap().records[0]
+            .business_id
+            .is_none()
+    );
+    assert_keyring_absent(&profile);
+
+    // Fresh empty-batch control: the same real transition + invalid successor
+    // leaves the batch empty and the image, revision and audit unchanged.
     let before = ephemeral.snapshot().clone();
-    let audit_before = sink.entries.len();
+    let audit_before = audit.borrow().entries.len();
+    clock.set(T0 + 2);
     let mut recorder =
         OperationRecorder::ephemeral(&mut ephemeral, &profile, &mut sink, REQUEST_ID).unwrap();
     let error = recorder
         .run(None, |session| {
+            session.transition(
+                handle.id(),
+                None,
+                OperationState::Expired,
+                &TransitionEvidence::default(),
+            )?;
             section_mut(&mut session.wire).records[0].business_id =
                 Some(BusinessId::parse("smuggled").unwrap());
-            session.changed = true;
             Ok(())
         })
         .unwrap_err();
@@ -664,7 +746,112 @@ fn ephemeral_invalid_successor_commits_nothing() {
         serde_json::to_vec(&before).unwrap()
     );
     assert_eq!(ephemeral.revision(), before.generation);
-    assert_eq!(sink.entries.len(), audit_before);
+    assert_eq!(audit.borrow().entries.len(), audit_before);
+}
+
+/// An ephemeral revision counter at `u64::MAX` refuses any changed step with
+/// `ephemeral operation revision counter overflow` and publishes nothing:
+/// image, revision, audit log and any undrained prior batch stay unchanged,
+/// with no disk or keyring effects.
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn ephemeral_revision_overflow_commits_nothing() {
+    let (_guard, _home) = homed();
+    keyring_mock::install().unwrap();
+    let clock = set_now_ms_for_test(T0);
+    let dir = TempDir::new().unwrap();
+    let profile = testnet_profile(&dir, "ephem-overflow", ProtectionSetting::Standard);
+    let mut ephemeral = EphemeralOperations::new(&profile).unwrap();
+    let audit = std::rc::Rc::new(std::cell::RefCell::new(Sink::default()));
+    let mut sink = SharedSink(audit.clone());
+
+    // Keep the open edge undrained while the private seam seeds overflow.
+    let mut recorder =
+        OperationRecorder::ephemeral(&mut ephemeral, &profile, &mut sink, REQUEST_ID).unwrap();
+    let OpenOutcome::New(handle) = recorder.open(&no_id_request(canonical(1))).unwrap() else {
+        panic!("ephemeral open must succeed");
+    };
+    let RecorderBackend::Ephemeral(memory) = &mut recorder.backend else {
+        panic!("expected memory backend");
+    };
+    let mut at_max = memory.snapshot().clone();
+    at_max.generation = u64::MAX;
+    memory.commit(at_max);
+    let original = serde_json::to_vec(memory.snapshot()).unwrap();
+    let original_audit = serde_json::to_vec(&audit.borrow().entries).unwrap();
+    let expected_prior = vec![CommittedTransition::for_test(
+        handle.id(),
+        None,
+        OperationState::Prepared,
+        None,
+        T0,
+        None,
+    )];
+    clock.set(T0 + 1);
+    let error = recorder
+        .transition(
+            handle.id(),
+            None,
+            OperationState::Expired,
+            &TransitionEvidence::default(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, WindowStoreError::Invalid { detail }
+            if detail == "ephemeral operation revision counter overflow"),
+        "{error:?}"
+    );
+    let surviving_batch: Vec<_> = recorder.take_committed().into_iter().collect();
+    assert_eq!(
+        surviving_batch, expected_prior,
+        "overflow must neither publish the new edge nor lose the prior batch"
+    );
+    drop(recorder);
+    assert_eq!(serde_json::to_vec(ephemeral.snapshot()).unwrap(), original);
+    assert_eq!(
+        serde_json::to_vec(&audit.borrow().entries).unwrap(),
+        original_audit
+    );
+    assert_eq!(ephemeral.revision(), u64::MAX);
+    assert_eq!(audit.borrow().entries.len(), 1);
+    let before = ephemeral.snapshot().clone();
+    assert_eq!(
+        before.operations.as_ref().unwrap().records[0].state,
+        OperationState::Prepared
+    );
+
+    // Direct `u64::MAX` open on a fresh recorder with an empty batch also
+    // refuses cleanly and leaves the snapshot byte-for-byte identical.
+    let audit_before = audit.borrow().entries.len();
+    clock.set(T0 + 2);
+    let mut recorder =
+        OperationRecorder::ephemeral(&mut ephemeral, &profile, &mut sink, REQUEST_ID).unwrap();
+    let error = recorder.open(&no_id_request(canonical(2))).unwrap_err();
+    assert!(
+        matches!(&error, WindowStoreError::Invalid { detail }
+            if detail == "ephemeral operation revision counter overflow"),
+        "{error:?}"
+    );
+    assert!(recorder.take_committed().is_empty());
+    drop(recorder);
+    assert_eq!(
+        serde_json::to_vec(ephemeral.snapshot()).unwrap(),
+        serde_json::to_vec(&before).unwrap()
+    );
+    assert_eq!(ephemeral.revision(), u64::MAX);
+    assert_eq!(audit.borrow().entries.len(), audit_before);
+    assert_keyring_absent(&profile);
+    assert!(
+        fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "ephemeral overflow must never write files under the profile directory"
+    );
+    assert!(
+        !PersistedWindowStore::for_profile("ephem-overflow")
+            .path()
+            .exists(),
+        "ephemeral overflow must never create a persisted window file"
+    );
 }
 
 /// A long-lived memory owner compacts finished operations under the durable

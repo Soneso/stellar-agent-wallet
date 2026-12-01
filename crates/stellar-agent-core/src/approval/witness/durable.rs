@@ -136,8 +136,9 @@ fn expired(detail: &str) -> WalletError {
 }
 
 /// Verifies retained envelope consent using the presented proof and current policy.
-/// No inbox read is performed. Consumed records can verify retained consent;
-/// the caller must compare the admitted operation identity separately.
+/// No inbox read is performed. `operation` names the caller's admitted operation.
+/// Consumed records can verify retained consent only for that operation.
+/// A witness proves consent; the locked authorization transaction decides reuse.
 ///
 /// # Errors
 ///
@@ -145,8 +146,12 @@ fn expired(detail: &str) -> WalletError {
 /// for scope mismatches, and `approval.revoked` for revoked records.
 /// Missing consent, released payloads, clocks, proof and policy failures refuse
 /// with the corresponding approval error, as in [`verify_approval`].
+/// After those checks, an absent operation returns `approval.binding_mismatch`;
+/// another operation returns `approval.consumed`.
+#[allow(clippy::too_many_arguments, reason = "explicit verification boundary")]
 pub fn verify_durable_approval(
     facts: Option<&ApprovalFacts>,
+    operation: Option<&[u8; 16]>,
     presented: &[u8; 32],
     profile: &Profile,
     profile_name: &str,
@@ -156,6 +161,7 @@ pub fn verify_durable_approval(
 ) -> Result<ApprovalWitness, WalletError> {
     verify(
         facts,
+        operation,
         presented,
         profile,
         profile_name,
@@ -169,6 +175,8 @@ pub fn verify_durable_approval(
 /// Verifies retained canonical intent consent under a fresh classic decision.
 /// Allow preserves the signed lifetime; RequireApproval must match that lifetime.
 /// The resulting witness keeps the original signed times and consent clock.
+/// `operation` names the caller's admitted operation, including for consumed facts.
+/// Consent verification grants no new authorization outside the locked transaction.
 ///
 /// # Errors
 ///
@@ -181,6 +189,7 @@ pub fn verify_durable_approval(
 )]
 pub fn verify_durable_intent_approval(
     facts: Option<&ApprovalFacts>,
+    operation: Option<&[u8; 16]>,
     presented: &[u8; 32],
     profile: &Profile,
     profile_name: &str,
@@ -191,6 +200,7 @@ pub fn verify_durable_intent_approval(
 ) -> Result<ApprovalWitness, WalletError> {
     verify(
         facts,
+        operation,
         presented,
         profile,
         profile_name,
@@ -234,6 +244,7 @@ fn consent(
 )]
 fn verify(
     facts: Option<&ApprovalFacts>,
+    operation: Option<&[u8; 16]>,
     presented: &[u8; 32],
     profile: &Profile,
     profile_name: &str,
@@ -344,6 +355,16 @@ fn verify(
         intent.map(|(intent, _)| intent),
         now,
     )?;
+    let operation = operation.ok_or_else(|| {
+        WalletError::Approval(ApprovalFailure::BindingMismatch {
+            detail: "the call names no admitted operation".to_owned(),
+        })
+    })?;
+    if !approval_operation_matches(&record.operation_id, Some(operation)) {
+        return Err(WalletError::Approval(ApprovalFailure::Consumed {
+            detail: "this approval belongs to another operation".to_owned(),
+        }));
+    }
     Ok(ApprovalWitness {
         profile: facts.profile.clone(),
         chain: facts.chain,
@@ -359,4 +380,11 @@ fn verify(
         execution_expires_at_ms: execution.min(consent.execution_expires_at_ms),
         challenge_subject: payload.challenge_subject,
     })
+}
+
+/// Whether an admitted operation equals the approval's retained operation.
+/// This predicate grants no authority; each caller preserves its refusal order.
+#[must_use]
+pub fn approval_operation_matches(recorded: &[u8; 16], admitted: Option<&[u8; 16]>) -> bool {
+    admitted == Some(recorded)
 }

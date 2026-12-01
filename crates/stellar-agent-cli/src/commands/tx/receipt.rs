@@ -6417,6 +6417,19 @@ mod tests {
             }
         }
 
+        /// Keeps the operation readable at its commit limit, so cancellation preflight refuses.
+        fn fill_operation_commits(fixture: &MainnetFixture, seeded: &SeededOperation) {
+            let profile = fixture.profile();
+            let window = PersistedWindowStore::for_profile(fixture.name);
+            let writer =
+                crate::commands::value_audit::require_value_audit_writer(&profile, fixture.name)
+                    .expect("audit writer");
+            let mut guard = writer.lock().expect("writer lock");
+            OperationRecorder::new(&window, &profile, &mut *guard, "req-fill-commits")
+                .fill_commit_ids_for_test(seeded.operation_id)
+                .expect("fill operation commits");
+        }
+
         /// Returns the `native_release` JSON field stored on authorization `auth_id`.
         fn auth_release_row(
             fixture: &MainnetFixture,
@@ -6948,17 +6961,12 @@ mod tests {
                 .oracle(answering("NOT_FOUND"))
                 .build()
                 .await;
-            // Exposure max_time overflows max_time * 1000 in clear_release, while the receipt
-            // and hold are past their bound and would otherwise clear.
-            let seeded = seed_exposed_operation(
-                &fixture,
-                "op-overflow-bound",
-                u64::MAX,
-                now_secs() - 10,
-                true,
-                true,
-                true,
-            );
+            // The exposure, receipt and hold have representable expired bounds.
+            // A full operation commit history refuses cancellation before any clear effects.
+            let bound = now_secs() - 10;
+            let seeded =
+                seed_exposed_operation(&fixture, "op-full-commits", bound, bound, true, true, true);
+            fill_operation_commits(&fixture, &seeded);
             let window_before = window_bytes(&fixture);
             let log_before = audit_log(&fixture);
 
@@ -7292,12 +7300,13 @@ mod tests {
             let seeded_refused = seed_exposed_operation(
                 &refused,
                 "op-resume-premark-refused",
-                u64::MAX,
+                0,
                 0,
                 false,
                 true,
                 true,
             );
+            fill_operation_commits(&refused, &seeded_refused);
             record_receipt_status(&refused, ReceiptStatus::Success);
             {
                 let profile = refused.profile();
@@ -7385,12 +7394,13 @@ mod tests {
             let seeded = seed_exposed_operation(
                 &fixture,
                 "op-resume-cleared-queued",
-                u64::MAX,
+                0,
                 0,
                 false,
                 true,
                 true,
             );
+            fill_operation_commits(&fixture, &seeded);
             {
                 let profile = fixture.profile();
                 let writer = crate::commands::value_audit::require_value_audit_writer(
@@ -7468,12 +7478,13 @@ mod tests {
             let seeded = seed_exposed_operation(
                 &fixture,
                 "op-resume-terminal-queued",
-                u64::MAX,
+                0,
                 0,
                 false,
                 true,
                 true,
             );
+            fill_operation_commits(&fixture, &seeded);
             record_receipt_status(&fixture, ReceiptStatus::Success);
             {
                 let profile = fixture.profile();

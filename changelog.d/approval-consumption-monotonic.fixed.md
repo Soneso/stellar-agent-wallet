@@ -1,0 +1,4 @@
+- Require the caller's admitted operation ID in both durable approval library verifiers, after proof verification.
+- Preserve consumed inbox identity through rejection and repeated consumption, including the first outcome.
+- Bind session collection evidence to the consumed snapshot and invalidate it on removal, collection or replacement.
+- Require insertion pruning to match session grants to the consumed snapshot while continuing to accept receipt evidence.

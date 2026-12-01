@@ -1035,9 +1035,16 @@ async fn chain_flip_refuses_status_without_rpc_or_state_changes() {
     let edited = status_profile(&primary.uri(), "acct-status-chain-scope");
     let mut server = WalletServer::new(edited.clone()).unwrap();
     let name = server.profile_name_for_approval();
-    let mut original = edited.clone();
-    original.chain_id = stellar_agent_core::profile::caip2::Caip2::Mainnet;
-    original.rpc_url = "https://primary.example".to_owned();
+    let mut original = Profile::builder_mainnet(
+        "https://primary.example",
+        &edited.mcp_signer_default.service,
+        &edited.mcp_signer_default.account,
+        &edited.mcp_nonce_key_alias.service,
+        &edited.mcp_nonce_key_alias.account,
+    )
+    .with_noop_engine()
+    .build();
+    original.policy_window_state_key_id = edited.policy_window_state_key_id.clone();
     let window = seed_reservation(&original, &name, ACCOUNT_SEQUENCE + 1);
     seed_receipt(&name, ACCOUNT_SEQUENCE + 1, 0);
     let receipts = ReceiptStore::open(&name).unwrap();

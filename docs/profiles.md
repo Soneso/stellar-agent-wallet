@@ -973,7 +973,7 @@ on error.
 | `stellar-agent profile rotate-counterparty-key <name>` | `counterparty_cache_key_id` | Fresh 32-byte HMAC key. Cached `stellar.toml` entries read as absent until a refresh rewrites them. `counterparty refresh <domain>` rewrites the entry for that domain. `counterparty warm-up` refreshes only the `HOME_DOMAIN` entries of the policy allowlist. |
 | `stellar-agent profile rotate-nonce-key <name>` | `mcp_nonce_key_alias` | Fresh 32-byte HMAC key. Outstanding nonces minted with the old key are invalidated. |
 | `stellar-agent profile rotate-policy-state-key <name>` | `policy_window_state_key_id` | Fresh 32-byte HMAC key. Unlike the other rotations, the accumulated window-state store is re-signed under the new key, so `per_period_cap` / `rate_limit` history and unlisted and total-budget usage are preserved. |
-| `stellar-agent profile reset-window-state <name> --reason <reason>` | `policy_window_state_key_id` (mints if absent) | Clears verified ordinary accrual and preserves stored total-budget entries exactly. Reset creates no epoch. A pin or enrolled owner requires `--owner-secret-env VAR`, including without mainnet enablement. The pin takes precedence; absent pins use the enrolled owner. Only genuine ownerless state permits unsigned reset. Unreadable authority and unverifiable state refuse. Stop MCP before reset. The audit row records authorization before mutation. Terminal history and unreleased reservations survive; protected open work still refuses. |
+| `stellar-agent profile reset-window-state <name> --reason <reason>` | `policy_window_state_key_id` (mints if absent) | Clears verified ordinary accrual and preserves stored total-budget entries exactly. Reset creates no epoch. A pin or enrolled owner requires `--owner-secret-env VAR`, including without mainnet enablement. The pin takes precedence; absent pins use the enrolled owner. Only genuine ownerless state permits unsigned reset. Unreadable authority and unverifiable state refuse. Stop MCP before reset. The audit row records authorization before mutation. Terminal history and unreleased reservations survive; open authorizations, nonterminal operations, and pending approvals still refuse. |
 
 ### Enroll the MCP signer
 
@@ -1469,10 +1469,12 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `profile.reset_window_state_signature_invalid` | The owner's signature must verify over this reset's statement. |
 | `sign_policy.owner_key_older_form` | Enroll the owner public key again with `profile enroll-owner-key --force`. |
 | `profile.reset_window_state_newer_version` | This build cannot reset an unsupported newer state format. |
-| `policy.window_state_unverifiable` | Enabled-mainnet state cannot be verified. No verb recovers such state; create a profile under a new name. |
+| `policy.window_state_unverifiable` | Protected profile state (mainnet or protected testnet) cannot be verified in either build. No verb recovers such state; create a profile under a new name. |
 | `policy.window_chain_mismatch` | The profile network disagrees with authenticated spending state. Restore the profile's network, or create a profile under a new name. |
 | `policy.window_chain_unverifiable` | Spending state lacks complete authenticated network provenance. No verb recovers such state; create a profile under a new name. |
-| `profile.reset_window_state_open_authorizations` | Effective open authorizations prevent reset. |
+| `profile.reset_window_state_open_authorizations` | Effective open or claimed authorizations prevent reset on any network in either build, including after disabling protections. |
+| `reset.operations_open` | Nonterminal operations prevent reset until each ends. |
+| `reset.approvals_pending` | Pending approvals prevent reset until each ends. |
 | `approval.consent_undelivered` | Exact Delivered evidence is missing for this approval's queued row. Preserve the grant and evidence; repair delivery, then retry the existing grant within its lifetime. |
 | `approval.evidence_capacity` | All 4,096 evidence slots are occupied. Retry after an existing approval ends; capacity refusal evicts no live grant. |
 | `audit.outbox_evidence_unusable` | The authenticated evidence image cannot be selected or used. Preserve both images and keyring state; repair the named condition, then retry the existing grant. |

@@ -36,7 +36,7 @@ pub(crate) mod budget {
         policy_as([7; 32], criteria)
     }
 
-    fn policy_as(digest: [u8; 32], criteria: Vec<Box<dyn Criterion>>) -> VerifiedPolicy {
+    pub(crate) fn policy_as(digest: [u8; 32], criteria: Vec<Box<dyn Criterion>>) -> VerifiedPolicy {
         let rule = PolicyRule {
             r#match: RuleMatch {
                 tool: "*".to_owned(),
@@ -154,15 +154,32 @@ pub(crate) mod budget {
     #[serial(mainnet_clock)]
     #[serial]
     fn budget_bucket_breakdown_and_dedup() {
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            bucket_breakdown_on_chain(chain);
+        }
+    }
+
+    fn bucket_breakdown_on_chain(chain: Caip2) {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fx = Fx::new();
+        let fx = if chain == Caip2::Mainnet {
+            Fx::new()
+        } else {
+            provenance::testnet_fx(
+                stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent,
+            )
+        };
+        let row = |id: &str, amount, status, at| {
+            let mut row = row(id, amount, status, at);
+            row.chain_scope = Some(ChainScope::for_chain(chain));
+            row
+        };
         let mut plan = crate::signed_intent::test_helpers::with_legs(
             &crate::signed_intent::test_helpers::intent_fixture_plan(1, 60).0,
             &[hold(40)],
         );
-        plan.facts.chain_scope = ChainScope::for_chain(Caip2::Mainnet);
+        plan.facts.chain_scope = ChainScope::for_chain(chain);
         let _proof = fx.store.admit_signed_intent(&fx.profile, &plan).unwrap();
         let total_hold = WindowEntry::new(
             StateKey::new("ops", 1, "total:native", 0),
@@ -298,6 +315,112 @@ pub(crate) mod budget {
             "{error:?}"
         );
         assert_eq!(error.code(), "policy.window_state_unverifiable");
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn total_intent_receipt_and_sum_overflow() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for setting in [
+            stellar_agent_core::profile::ProtectionSetting::Standard,
+            stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent,
+        ] {
+            let fx = provenance::testnet_fx(setting);
+            let total = WindowEntry::new(
+                StateKey::new("ops", 1, "total:native", 0),
+                T0,
+                6,
+                WindowLimit::Total {
+                    asset: "native".into(),
+                    max_stroops: 10,
+                },
+            )
+            .with_epoch(Some([7; 32]));
+            let (base, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 6);
+            let plan = crate::signed_intent::test_helpers::with_legs(&base, &[total]);
+            let proof = fx.store.admit_signed_intent(&fx.profile, &plan).unwrap();
+            let id = proof.intent_id.as_deref().unwrap();
+            let policy = policy(vec![Box::new(TotalBudgetCriterion::new(
+                "native".into(),
+                10,
+            ))]);
+            assert_eq!(
+                figures(&project(&fx, &policy).unwrap())[0].2,
+                usage(0, 6, 4)
+            );
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, &fx.profile.network_passphrase).unwrap();
+            fx.store
+                .bind_signed_intent(&fx.profile, id, &facts, plan.legs())
+                .unwrap();
+            let pending = crate::policy_state::SubmissionHold {
+                destinations: Default::default(),
+                chain_scope: plan.chain_scope(),
+                id: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source: plan.facts.envelope_source.clone(),
+                sequence: 1,
+                max_time: 0,
+                pending_since_ms: T0,
+                submission_ledger: 1,
+                submission_anchor: None,
+                operator_required: false,
+            };
+            fx.store
+                .record_pending_linked(&fx.profile, plan.legs(), &pending, id)
+                .unwrap();
+            let reopened = PersistedWindowStore::at_path(fx.store.path().to_owned());
+            let projection =
+                BudgetProjection::for_profile("ops", &fx.profile, &reopened, &policy, T0).unwrap();
+            assert_eq!(
+                figures(&projection)[0].2,
+                usage(0, 6, 4),
+                "receipt adds nothing"
+            );
+            assert_eq!(
+                reopened.total_usage(&fx.profile, [7; 32]).unwrap()[0].used_stroops,
+                6
+            );
+            let memory =
+                stellar_agent_core::policy::v1::criteria::state_store::PolicyStateStore::new();
+            reopened
+                .load_into_at("ops", &fx.profile, &memory, T0)
+                .unwrap();
+            let bucket = stellar_agent_core::policy::v1::asset_equivalence::total_budget_identity(
+                "native",
+                &fx.profile.network_passphrase,
+            );
+            assert_eq!(
+                memory
+                    .query_epoch(
+                        &StateKey::new("ops", 1, &format!("total:{bucket}"), 0),
+                        [7; 32]
+                    )
+                    .unwrap(),
+                (6, 1)
+            );
+            let mut wire = fx.wire();
+            wire.total_sums.push(WireTotalSum {
+                scope_specificity: 1,
+                bucket: "total:native".into(),
+                epoch: [7; 32],
+                amount: i128::MAX,
+                settled_until_ms: T0,
+            });
+            seal(&fx, wire);
+            assert!(matches!(
+                project(&fx, &policy),
+                Err(BudgetError::State(WindowStoreError::Invalid { .. }))
+            ));
+            assert!(matches!(
+                reopened.total_usage(&fx.profile, [7; 32]),
+                Err(crate::policy_state::store::TotalUsageError::Unavailable(
+                    WindowStoreError::Invalid { .. }
+                ))
+            ));
+        }
     }
 
     /// The projection reads the generation counter once, holding the shared
@@ -924,6 +1047,7 @@ pub(crate) mod budget {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let fx = Fx::new();
+        cover(&fx);
         let ids: Vec<AuthorizationId> = (1..=7_u8)
             .map(|n| {
                 let mut request = fx.mint_request(tx(n), fx.fresh_policy(), vec![]);
@@ -998,8 +1122,48 @@ pub(crate) mod budget {
                 wire.admissible_floor_ledger,
                 wire.admissible_floor_close_time_ms,
             ) = floors;
+            let observation = wire.last_observation;
+            seal(&fx, wire.clone());
+            let status = OperationStatus::new(&fx.store, &fx.profile);
+            let diagnostic = 101
+                + 606
+                + if ledger < 500 { 404 } else { 0 }
+                + if close_time_floor_ms < 9_000 { 505 } else { 0 };
+            assert_eq!(
+                status.native_reserved_stroops(observation).unwrap(),
+                diagnostic
+            );
+            assert!(matches!(status.floor_reserved_stroops(observation),
+                Err(WindowStoreError::PolicyDenied { reason })
+                    if matches!(*reason, stellar_agent_core::policy::DenyReason::AccountUnread)));
+            let projection = project(&fx, &policy).unwrap();
+            // Release only the unknown legacy obligation to compare a passing
+            // floor with the same known diagnostic and budget amounts.
+            wire.authorizations
+                .iter_mut()
+                .find(|auth| auth.id == ids[6])
+                .unwrap()
+                .native_release = release(ReleaseClass::ProvedUnspent, ReleaseBound::Always);
             seal(&fx, wire);
-            project(&fx, &policy).unwrap()
+            let complete = project(&fx, &policy).unwrap();
+            assert!(complete.native.unreserved_legacy.is_empty());
+            let floor = status.floor_reserved_stroops(observation);
+            if floors.0.is_some_and(|floor| ledger < floor)
+                || floors.1.is_some_and(|floor| close_time_floor_ms < floor)
+            {
+                assert!(
+                    matches!(floor, Err(WindowStoreError::PolicyDenied { reason })
+                    if matches!(*reason, stellar_agent_core::policy::DenyReason::AccountUnread))
+                );
+            } else {
+                assert_eq!(floor.unwrap(), diagnostic as u64);
+                assert_eq!(complete.native.counted, Ok(diagnostic));
+            }
+            assert_eq!(
+                status.native_reserved_stroops(observation).unwrap(),
+                diagnostic
+            );
+            projection
         };
         let tracked = &ids[..6];
 
@@ -1024,6 +1188,15 @@ pub(crate) mod budget {
         );
         assert_eq!(absent.native.unreserved_legacy, vec![ids[6]]);
         assert_eq!(obligation(&absent, ids[6]), None);
+        let status = OperationStatus::new(&fx.store, &fx.profile);
+        assert_eq!(
+            status.native_reserved_stroops(None).unwrap(),
+            101 + 404 + 505 + 606
+        );
+        assert!(
+            matches!(status.floor_reserved_stroops(None), Err(WindowStoreError::PolicyDenied { reason })
+            if matches!(*reason, stellar_agent_core::policy::DenyReason::AccountUnread))
+        );
 
         let below = Err(Undecided::ObservationBelowFloor);
         for floors in [(Some(501), None), (None, Some(9_001))] {
@@ -1053,6 +1226,9 @@ pub(crate) mod budget {
         );
         assert_eq!(equal.native.counted, Ok(101 + 606));
         assert_eq!(equal.native.observation_age_ms, Some(250));
+        let later = at(501, 9_001, (Some(500), Some(9_000)));
+        assert_eq!(counted(&later, tracked), counted(&equal, tracked));
+        assert_eq!(later.native.counted, equal.native.counted);
 
         let mut epoch = wire.clone();
         let live = epoch
@@ -1070,6 +1246,12 @@ pub(crate) mod budget {
             epoch.admissible_floor_ledger,
             epoch.admissible_floor_close_time_ms,
         ) = (Some(500), Some(9_000));
+        epoch
+            .authorizations
+            .iter_mut()
+            .find(|auth| auth.id == ids[6])
+            .unwrap()
+            .native_release = release(ReleaseClass::ProvedUnspent, ReleaseBound::Always);
         seal(&fx, epoch);
         let earlier_epoch = project(&fx, &policy).unwrap();
         assert_eq!(
@@ -1081,6 +1263,19 @@ pub(crate) mod budget {
             earlier_epoch.native.counted,
             Ok(101 + 606),
             "counted once across epochs"
+        );
+        let status = OperationStatus::new(&fx.store, &fx.profile);
+        assert_eq!(
+            status
+                .native_reserved_stroops(equal.native.observation)
+                .unwrap(),
+            101 + 606
+        );
+        assert_eq!(
+            status
+                .floor_reserved_stroops(equal.native.observation)
+                .unwrap(),
+            101 + 606
         );
 
         let earlier = at(499, 8_999, (None, None));
@@ -1132,6 +1327,74 @@ pub(crate) mod budget {
         let error = project(&fx, &policy).unwrap_err();
         assert!(matches!(error, BudgetError::Clock { .. }), "{error:?}");
         assert_eq!(error.code(), "wallet.clock_error");
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn classic_release_bound_preserves_accounting_overflow() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let mut fx = Fx::new();
+        cover(&fx);
+        let handle = fx.open_new(&request("budget-horizon", canonical(1)));
+        let mut mint = fx.operation_mint_request(&handle, tx(1), fx.policy(), vec![]);
+        mint.native_reservation = Some(NativeReservation {
+            debit_stroops: 40,
+            fee_stroops: 2,
+        });
+        let started = fx.begin_mint(&handle, &mint).unwrap();
+        fx.claim(&mint, started.minted.as_ref().unwrap());
+        fx.recorder()
+            .expose(
+                handle.id(),
+                started.attempt_index,
+                &ExposureIdentity::Classic {
+                    envelope_sha256: [0x5b; 32],
+                    tx_hash: [0x81; 32],
+                    sequence: 101,
+                    max_time: T0 / 1000 + 60,
+                    receipt: stellar_agent_core::hex::encode(&[0x5b; 32]),
+                },
+                Some(10),
+            )
+            .unwrap();
+        for max_time in [0, 1, u64::MAX / 1000, u64::MAX] {
+            fx.rewrite(|wire| {
+                let exposure = section_mut(wire).records[0].attempts[0]
+                    .exposure
+                    .as_mut()
+                    .unwrap();
+                let ExposureIdentity::Classic {
+                    max_time: bound, ..
+                } = &mut exposure.identity
+                else {
+                    panic!("classic exposure")
+                };
+                *bound = max_time;
+            });
+            let before = fs::read(fx.store.path()).unwrap();
+            let result = project(&fx, &policy(Vec::new()));
+            if max_time == u64::MAX {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        BudgetError::State(WindowStoreError::AccountingOverflow)
+                    ),
+                    "{error:?}"
+                );
+                assert_eq!(error.code(), "policy.window_state_unverifiable");
+            } else {
+                assert_eq!(
+                    obligation(&result.unwrap(), started.authorization_id)
+                        .unwrap()
+                        .release_bound,
+                    (max_time > 0).then_some(InformationalBound::AfterMs(max_time * 1000))
+                );
+            }
+            assert_eq!(fs::read(fx.store.path()).unwrap(), before);
+        }
     }
 
     /// An exposed, timed classic attempt's reservation is live while its

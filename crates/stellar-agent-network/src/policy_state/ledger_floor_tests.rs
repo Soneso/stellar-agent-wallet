@@ -38,29 +38,28 @@ fn seal_floor(l: &Ledger, mut wire: WireFile) {
 }
 
 fn malformed_floor(error: &WindowStoreError) -> bool {
-    #[cfg(feature = "mainnet-write")]
-    {
-        matches!(
-            error,
-            WindowStoreError::MainnetStateUnverifiable {
-                defect: super::super::store::StateDefect::Malformed
-            }
-        )
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        matches!(error, WindowStoreError::Invalid { .. })
-    }
+    matches!(
+        error,
+        WindowStoreError::MainnetStateUnverifiable {
+            defect: super::super::store::StateDefect::Malformed
+        }
+    )
 }
 
 #[test]
 #[serial]
 fn floor_projection_release_and_legacy_matrix() {
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        floor_release_on_chain(chain);
+    }
+}
+
+fn floor_release_on_chain(chain: Caip2) {
     use super::super::operations::{CommitId, ReleaseBound, ReleaseClass, ReleaseRow};
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let l = Ledger::new();
+    let l = Ledger::on_chain(chain, false);
     cover(&l);
     let mut request = l.request(
         tx(1),
@@ -69,7 +68,7 @@ fn floor_projection_release_and_legacy_matrix() {
     request.native_reservation = Some(NATIVE);
     let minted = l.mint(&request).unwrap();
     l.claim(&request, &minted).unwrap();
-    l.consume(&request, &minted, &consumption_of(&request.binding))
+    l.consume(&request, &minted, &l.consumption(&request.binding))
         .unwrap();
     l.pin(8, [8; 32]);
     assert_eq!(
@@ -97,8 +96,10 @@ fn floor_projection_release_and_legacy_matrix() {
     );
     let baseline = l.wire();
     for (bound, released) in [
+        (ReleaseBound::Ledger(99), true),
         (ReleaseBound::Ledger(100), true),
         (ReleaseBound::Ledger(101), false),
+        (ReleaseBound::CloseTime(T0 - 5_001), true),
         (ReleaseBound::CloseTime(T0 - 5_000), true),
         (ReleaseBound::CloseTime(T0 - 4_999), false),
         (ReleaseBound::Always, true),
@@ -136,7 +137,7 @@ fn floor_projection_release_and_legacy_matrix() {
             "pruned release coverage"
         );
     }
-    let l = Ledger::new();
+    let l = Ledger::on_chain(chain, false);
     cover(&l);
     l.mint(&l.request(message(1), vec![])).unwrap();
     assert_eq!(
@@ -471,15 +472,12 @@ fn floor_first_image_failure_never_reads_empty() {
         floor_sum(&l, Some(floor_seen())).unwrap_err(),
         l.mint(&request).unwrap_err(),
     ] {
-        #[cfg(feature = "mainnet-write")]
         let missing = matches!(
             error,
             WindowStoreError::MainnetStateUnverifiable {
                 defect: super::super::store::StateDefect::MissingFileWithGeneration
             }
         );
-        #[cfg(not(feature = "mainnet-write"))]
-        let missing = matches!(error, WindowStoreError::GenerationMismatch);
         assert!(
             missing,
             "a committed generation without its first image is not zero exposure: {error:?}"

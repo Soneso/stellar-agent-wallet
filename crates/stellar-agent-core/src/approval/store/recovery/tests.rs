@@ -912,6 +912,198 @@ fn recovery_capacity_prunes_expired_payloads_without_evidence() {
     assert_eq!(PendingApprovalStore::open(path).unwrap().len(), 1);
 }
 
+#[test]
+#[serial_test::serial]
+fn recovery_collection_grants_bind_the_consumed_snapshot() {
+    let fixture = MainnetConsentFixture::new("recovery-grants");
+    let policy = fixture.current_policy();
+    for full in [false, true] {
+        let mut store =
+            PendingApprovalStore::open(fixture.home().join(format!("grants-{full}.toml"))).unwrap();
+        let first = queue_with(
+            &mut store,
+            &policy,
+            Caip2::Testnet,
+            None,
+            (START, END, START),
+        )
+        .unwrap();
+        store.allow_collection_with(|_| true);
+        store
+            .consume(
+                &first.approval_nonce,
+                &"ab".repeat(32),
+                ConsumedOutcome::Unknown,
+            )
+            .unwrap();
+        if full {
+            while store.entries.len() < super::super::MAX_PENDING_APPROVALS {
+                let mut row = store.entries[0].clone();
+                row.approval_nonce = format!("capacity{:014}", store.entries.len());
+                store.entries.push(row);
+            }
+            store.persist().unwrap();
+        }
+        let before = std::fs::read(&store.path).unwrap();
+        let result = queue_with(
+            &mut store,
+            &policy,
+            Caip2::Testnet,
+            None,
+            (END, END + 1000, END),
+        );
+        if full {
+            assert!(
+                matches!(result, Err(ApprovalError::PendingStoreFull { .. })),
+                "pre-consume grants cannot project capacity"
+            );
+            assert_eq!(std::fs::read(&store.path).unwrap(), before);
+        } else {
+            assert!(result.is_ok());
+            assert_eq!(store.len(), 2, "bound insertion retains the spent payload");
+        }
+        assert!(store.get(&first.approval_nonce).is_some());
+        store.allow_collection_with(|_| true);
+        if full {
+            queue_with(
+                &mut store,
+                &policy,
+                Caip2::Testnet,
+                None,
+                (END, END + 1000, END),
+            )
+            .unwrap();
+            assert_eq!(
+                store.len(),
+                1,
+                "fresh evidence projects and prunes the same rows"
+            );
+        } else {
+            assert_eq!(store.gc_expired(END).unwrap(), 1);
+        }
+        assert!(
+            !store
+                .collection_evidence
+                .contains_key(&first.approval_nonce)
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn terminal_refusals_keep_recovery_disposition() {
+    let fixture = MainnetConsentFixture::new("terminal-recovery");
+    let policy = fixture.current_policy();
+    for first_outcome in [
+        Some(ConsumedOutcome::Unknown),
+        Some(ConsumedOutcome::Confirmed),
+        None,
+    ] {
+        let consumed = first_outcome.is_some();
+        let path = fixture
+            .home()
+            .join(format!("terminal-{first_outcome:?}.toml"));
+        let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+        let first = queue(&mut store, &policy, START).unwrap();
+        let nonce = &first.approval_nonce;
+        if let Some(outcome) = first_outcome {
+            store.consume(nonce, &"ab".repeat(32), outcome).unwrap();
+        } else {
+            store.reject(nonce, START + 1, 300).unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        if let Some(outcome) = first_outcome {
+            assert!(!store.reject(nonce, END + 1, 300).unwrap());
+            assert!(!store.consume(nonce, &"ab".repeat(32), outcome).unwrap());
+            assert!(matches!(
+                store.consume(nonce, &"cd".repeat(32), ConsumedOutcome::Unknown),
+                Err(ApprovalError::InvalidEntry { .. })
+            ));
+            let changed = match outcome {
+                ConsumedOutcome::Unknown => ConsumedOutcome::Confirmed,
+                ConsumedOutcome::Confirmed => ConsumedOutcome::Unknown,
+            };
+            for call in [
+                PendingApprovalStore::consume,
+                PendingApprovalStore::record_sent_consumption,
+            ] {
+                assert!(matches!(
+                    call(&mut store, nonce, &"ab".repeat(32), changed),
+                    Err(ApprovalError::InvalidEntry { .. })
+                ));
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                assert_eq!(store.payment_recovery[0].disposition, Disposition::Consumed);
+            }
+        } else {
+            for call in [
+                PendingApprovalStore::consume,
+                PendingApprovalStore::record_sent_consumption,
+            ] {
+                assert!(matches!(
+                    call(
+                        &mut store,
+                        nonce,
+                        &"ab".repeat(32),
+                        ConsumedOutcome::Unknown
+                    ),
+                    Err(ApprovalError::InvalidEntry { .. })
+                ));
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(store);
+        let store = PendingApprovalStore::open(path).unwrap();
+        assert_eq!(
+            store.payment_recovery[0].disposition,
+            if consumed {
+                Disposition::Consumed
+            } else {
+                Disposition::Rejected
+            }
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn bound_recovery_does_not_transfer_collection_grants() {
+    let fixture = MainnetConsentFixture::new("bound-invalidation");
+    let policy = fixture.current_policy();
+    let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+    let entry = PendingApproval::new_payment_pending_until(
+        envelope(),
+        "1000".to_owned(),
+        START,
+        END,
+        START,
+        None,
+    )
+    .unwrap();
+    let nonce = entry.approval_nonce.clone();
+    // An absent payload leaves this seeded stale grant outside the pruning loop.
+    store
+        .collection_evidence
+        .insert(nonce.clone(), toml::to_string(&entry).unwrap());
+    assert!(store.get(&nonce).is_none());
+    assert!(store.collection_evidence.contains_key(&nonce));
+    let bound = store
+        .bind_payment(
+            PaymentRecoveryContext {
+                profile: "recovery",
+                chain: Caip2::Testnet,
+                policy: &policy,
+                operation: None,
+            },
+            entry,
+            START,
+        )
+        .unwrap();
+    assert_eq!(bound.approval_nonce, nonce);
+    assert!(store.get(&nonce).is_some());
+    assert!(store.binds_nonce(&nonce));
+    assert!(!store.collection_evidence.contains_key(&nonce));
+}
+
 /// A rejected off-mainnet binding whose tombstone outlives its retention meets
 /// a retry at the retention end. A full store refuses the retry without a write,
 /// so the old binding stays; with one free slot, a process exit after the

@@ -29,6 +29,16 @@
 # test's path in that target's list, and the builds that hold it: both (the
 # default), feature-off or feature-on.
 
+# D11b library evidence, separate from the public-route cells below:
+# Rule 1: policy_state::ledger::tests::chain_tests::ledger_accounting_uses_actual_chain (both builds).
+# Rule 2: policy_state::ledger::tests::chain_tests::each_chain_claims_and_consumes_holds_once (both builds).
+# Rule 3: policy_state::ledger::tests::chain_tests::each_chain_releases_only_the_proved_obligation (both builds).
+# Rule 6: policy_state::ledger::tests::total_budget::testnet_total_epochs_survive_every_transition (both builds, Testnet only).
+# Rule 3 invalidation: policy_state::ledger::tests::chain_tests::each_chain_invalidation_releases_only_its_holds (both builds).
+# Rule 6 aliases: policy_state::ledger::tests::total_budget::testnet_native_and_classic_contract_total_identity (both builds).
+# Rule 6 hydration: policy_state::ledger::tests::total_budget::testnet_hydration_excludes_only_expired_unclaimed_total_holds (both builds).
+# Rule 6 receipt/overflow: policy_state::operations::tests::budget::total_intent_receipt_and_sum_overflow (both builds).
+
 # Rows: MCP.
 
 [[row]]
@@ -931,6 +941,7 @@ claim = "sizing.accounting_inputs_mainnet"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
 tests = [
   { package = "stellar-agent-mcp", target = "lib", name = "tools::proof_row_status_tests::every_mcp_row_sizes_its_second_call_from_persisted_accounting", builds = "feature-on" },
+  { package = "stellar-agent-network", target = "lib", name = "policy_state::ledger::tests::testnet_native_views_count_authorizations_once", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -938,6 +949,7 @@ claim = "sizing.accounting_inputs_mainnet"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::proof_row_status_tests::every_cli_row_sizes_its_second_call_from_persisted_accounting", builds = "feature-on" },
+  { package = "stellar-agent-network", target = "lib", name = "policy_state::ledger::tests::testnet_native_views_count_authorizations_once", builds = "feature-on" },
 ]
 
 [[cell]]
@@ -2033,6 +2045,7 @@ tests = [
   { package = "stellar-agent-mcp", target = "test:mcp", name = "approval_cap_integration::payment_approval_delay_keeps_the_captured_end", builds = "feature-on" },
   { package = "stellar-agent-network", target = "lib", name = "policy_state::store::tests::total_budget::a_row_sum_overflow_refuses", builds = "feature-on" },
   { package = "stellar-agent-network", target = "lib", name = "policy_state::store::tests::total_budget::a_hold_sum_overflow_refuses", builds = "feature-on" },
+  { package = "stellar-agent-network", target = "lib", name = "policy_state::ledger::tests::consumption_overflow_commits_no_accounting", builds = "feature-on" },
 ]
 
 [[cell]]

@@ -70,7 +70,7 @@ fn mint_refusals_follow_the_record_order() {
         request.chain = stellar_agent_core::profile::caip2::Caip2::Testnet;
         mint_refusal(
             &fx.store.mint_authorization(fx.fixture.profile(), &request),
-            MainnetPrecondition::ChainNotMainnet,
+            MainnetPrecondition::ChainMismatch,
         );
         request.chain = fx.fixture.profile().chain_id;
         request.authority = MintAuthority::Policy(super::super::ledger::PolicyAuthorityBinding {
@@ -158,6 +158,79 @@ fn consumed_mint_refusals_precede_expiry_for_another_operation() {
         assert_eq!(fx.bytes(), before, "refused reuse writes nothing: {case}");
     }
 }
+
+fn locked_mint_order(consumed: bool, case: &str, operation: Option<OperationId>) {
+    let mut fx = Fx::new(300_000);
+    fx.open();
+    if case != "waiting" {
+        fx.consent();
+    }
+    if consumed {
+        fx.store
+            .mint_authorization(fx.fixture.profile(), &fx.mint_request())
+            .unwrap();
+    }
+    let at = fx.payload.receipt.verified_at_unix_ms();
+    match case {
+        "waiting" => {}
+        "expired" => fx.clock.set(at + 400_000),
+        "early" => fx.clock.set(at - 1),
+        "released" => {
+            OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "close")
+                .transition(
+                    fx.operation,
+                    None,
+                    OperationState::Expired,
+                    &super::super::operations::TransitionEvidence::default(),
+                )
+                .unwrap();
+            assert!(fx.view().record.consent.unwrap().payload.is_none());
+        }
+        _ => unreachable!(),
+    }
+    let mut request = fx.mint_request();
+    request.operation = operation.map(|operation_id| OperationLink {
+        operation_id,
+        attempt_index: 1,
+    });
+    let before = fx.bytes();
+    let generation = fx.wire().generation;
+    let expected = if consumed {
+        MainnetPrecondition::ApprovalNonceReused
+    } else if case == "waiting" {
+        MainnetPrecondition::ApprovalConsentMissing
+    } else {
+        MainnetPrecondition::ApprovalExpired
+    };
+    mint_refusal(
+        &fx.store.mint_authorization(fx.fixture.profile(), &request),
+        expected,
+    );
+    assert_eq!(fx.bytes(), before, "refused mint preserves the authenticated bytes");
+    assert_eq!(fx.wire().generation, generation);
+}
+
+macro_rules! locked_mint_order_test {
+    ($name:ident, $consumed:expr, $case:literal, $operation:expr) => {
+        #[test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        fn $name() {
+            locked_mint_order($consumed, $case, $operation);
+        }
+    };
+}
+
+locked_mint_order_test!(locked_consumed_other_expired, true, "expired", Some(OperationId::from_bytes([0xee; 16])));
+locked_mint_order_test!(locked_consumed_other_released, true, "released", Some(OperationId::from_bytes([0xee; 16])));
+locked_mint_order_test!(locked_consumed_other_early, true, "early", Some(OperationId::from_bytes([0xee; 16])));
+locked_mint_order_test!(locked_consumed_none_expired, true, "expired", None);
+locked_mint_order_test!(locked_consumed_none_released, true, "released", None);
+locked_mint_order_test!(locked_consumed_none_early, true, "early", None);
+locked_mint_order_test!(locked_pending_none_waiting, false, "waiting", None);
+locked_mint_order_test!(locked_pending_none_expired, false, "expired", None);
+locked_mint_order_test!(locked_pending_none_released, false, "released", None);
+locked_mint_order_test!(locked_pending_none_early, false, "early", None);
 
 #[test]
 #[serial]
@@ -742,7 +815,6 @@ fn malformed_approval_images_refuse_inspection_and_mint() {
             .store
             .mint_authorization(fx.fixture.profile(), &fx.mint_request())
             .unwrap_err();
-        #[cfg(feature = "mainnet-write")]
         assert!(
             matches!(
                 read,
@@ -750,11 +822,6 @@ fn malformed_approval_images_refuse_inspection_and_mint() {
                     defect: super::super::store::StateDefect::Malformed
                 }
             ),
-            "malformed approval image: {read:?}"
-        );
-        #[cfg(not(feature = "mainnet-write"))]
-        assert!(
-            matches!(read, WindowStoreError::Invalid { .. }),
             "malformed approval image: {read:?}"
         );
         assert_eq!(

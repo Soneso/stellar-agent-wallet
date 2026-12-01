@@ -1332,21 +1332,33 @@ age. At most eight buckets appear, with bounded identifiers and a truncation fla
 the entry count covers all live records. An absent file with no protected
 generation establishes a new empty store and reports no totals.
 
-The successor keeps every authorization record whose approval can still be
-presented on the store clock. A reset preserves nonce reuse checks and prevents
-a completed continuation from being repeated. A kept record holds no window
-capacity, and a record that holds capacity becomes expired.
-`wiped.retained_authorizations` counts the kept records and is absent when the
-reset keeps none.
+In either build, any verifiable store on mainnet or testnet (including after
+disabling protections) that holds an effective open or claimed authorization
+refuses reset with `profile.reset_window_state_open_authorizations` before any
+sweep or mutation. Nonterminal operations refuse with `reset.operations_open`
+and pending approvals with `reset.approvals_pending`. Once authorizations have
+expired, the successor keeps every authorization record whose approval can still
+be presented on the store clock and every unreleased obligation.
+It converts claimed total-budget holds once, preserves terminal operations,
+tombstones, provenance, and mainnet approval history, and settles already-expired records.
+A reset preserves nonce reuse checks and prevents a completed continuation from
+being repeated. `wiped.retained_authorizations` counts the kept records and is
+absent when the reset keeps none.
 
 A missing file with protected history, an unusable key, an integrity failure,
 or a generation mismatch refuses before the reset row and changes no file, key,
-or generation. No verb recovers such state; create a profile under a new name. A different authenticated network refuses with
+or generation. In either build, protected profiles (mainnet or protected testnet)
+report these defects with `policy.window_state_unverifiable`.
+These checks grant no signing capability. Standard testnet profiles keep generic
+integrity errors carrying the no-recovery
+notice once. No verb recovers such state; create a profile under a new name. A different authenticated network refuses with
 `policy.window_chain_mismatch`. Restore the profile's network, or create a
 profile under a new name. Incomplete authenticated network provenance
 refuses with `policy.window_chain_unverifiable`, including decoded versions 1 to 4.
 No verb recovers missing provenance; create a profile under a new name.
-File I/O failures refuse without changing state; retry after access is restored.
+Precommit refusals preserve the committed state. A persistence failure can leave
+a prepared image; readers accept only an image matching the committed counter.
+Retry after access is restored.
 An authenticated newer format version refuses on every chain with
 `profile.reset_window_state_newer_version` and changes nothing; use the build
 that wrote it. The reset releases expired authorizations in memory before it

@@ -724,7 +724,7 @@ fn an_expiry_keeps_its_destination_across_clock_moves() {
         let before = fs::read(&store.path).unwrap();
         let snapshot = store.read_for_inspection(&profile).unwrap().unwrap();
         assert!(
-            !accounting_expired(&snapshot, &hold.id, 61_001),
+            !accounting_expired(&snapshot, &hold.id, 61_001).unwrap(),
             "an execution deadline is not an accounting horizon"
         );
         clock.set(500);

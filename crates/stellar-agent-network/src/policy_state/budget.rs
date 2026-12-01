@@ -8,12 +8,12 @@
 //! reads no network, sweeps nothing, and writes no policy, budget, approval
 //! or audit state.
 //!
-//! The figures are recorded amounts. An authorization minted without native
-//! amounts counts zero and is listed as an unreserved legacy obligation, and
-//! an x402 authorization records a zero native debit. Earlier-epoch total
-//! figures and the unlisted allowance are deferred pending the accounting
-//! integration; live account figures and a reconciliation timestamp are not
-//! supplied by this snapshot.
+//! The figures are recorded amounts. NoHolds domains have no native obligation.
+//! Other authorizations without amounts contribute no invented amount and
+//! enter the unreserved legacy list while outstanding. Soroban records can
+//! carry a native debit or an explicitly recorded zero for another asset.
+//! Earlier-epoch total figures, unlisted allowances, live account figures,
+//! and reconciliation timestamps are not supplied by this snapshot.
 
 use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::policy::pin::PinState;
@@ -107,8 +107,8 @@ pub struct AuthorizationView {
     pub state: AuthorizationState,
     /// The stored disposition, never derived from the state.
     pub disposition: Option<Disposition>,
-    /// The native obligation; `None` for an authorization minted without
-    /// native amounts.
+    /// The native obligation; `None` for NoHolds domains or an authorization
+    /// minted without native amounts.
     pub native_obligation: Option<NativeObligation>,
 }
 
@@ -172,6 +172,7 @@ pub struct NativeTotal {
     pub observation_age_ms: Option<u64>,
     /// The authorizations minted without native amounts whose release is
     /// not proved by the stored observation or an `Always` row. Each counts zero.
+    /// NoHolds domains never enter this list.
     pub unreserved_legacy: Vec<AuthorizationId>,
 }
 
@@ -258,6 +259,8 @@ impl BudgetProjection {
         policy: &VerifiedPolicy,
         now_ms: u64,
     ) -> Result<Self, BudgetError> {
+        // Profile identity errors retain their type even without a policy pin.
+        super::store::ChainScope::for_profile(profile).map_err(BudgetError::State)?;
         let snapshot = with_pin_without_creating(store.path(), profile, |pin| match pin {
             PinState::Present(pin) if pin.digest() != policy.digest() => {
                 Err(BudgetError::State(WindowStoreError::TotalEpochStale))
@@ -381,17 +384,20 @@ fn rule_budget(
                 Ok(tally.usage(descriptor.cap_stroops, "a total-budget sum")?)
             }
             _ => {
-                store::window_shares(wire, &key, now_ms, |share, amount, _| {
-                    tally.add(share, amount);
-                })
-                .map_err(|error| match error {
+                let sum_error = |error| match error {
                     WindowStoreError::AccountingOverflow
                         if !key.bucket().starts_with("unlisted:") =>
                     {
-                        BudgetError::State(WindowStoreError::Invalid {
+                        WindowStoreError::Invalid {
                             detail: StateStoreError::SumOverflow.to_string(),
-                        })
+                        }
                     }
+                    other => other,
+                };
+                store::window_shares(wire, &key, now_ms, sum_error, |share, amount, _| {
+                    tally.add(share, amount);
+                })
+                .map_err(|error| match error {
                     WindowStoreError::PolicyDenied { reason } => BudgetError::Clock {
                         detail: match *reason {
                             DenyReason::EvaluationError { detail } => detail,
@@ -440,6 +446,7 @@ fn native(
     let mut views = Vec::with_capacity(wire.authorizations.len());
     for auth in &wire.authorizations {
         let native_obligation = match auth.native_reservation {
+            _ if auth.domain.hold_owner() == crate::mainnet::HoldOwner::NoHolds => None,
             Some(amounts) => {
                 let obligation = NativeObligation {
                     counted: reservation_counts(auth.native_release.as_ref(), seen),
@@ -449,9 +456,7 @@ fn native(
                 if obligation.counted == Ok(true)
                     && let Ok(sum) = &mut counted
                 {
-                    *sum = sum
-                        .checked_add(amounts.total_stroops())
-                        .ok_or_else(overflow)?;
+                    add_native(sum, amounts)?;
                 }
                 Some(obligation)
             }
@@ -476,6 +481,13 @@ fn native(
         unreserved_legacy,
     };
     Ok((views, native))
+}
+
+fn add_native(
+    sum: &mut i128,
+    amounts: super::ledger::NativeReservation,
+) -> Result<(), BudgetError> {
+    super::accounting::add_native(sum, amounts).map_err(BudgetError::State)
 }
 
 /// The stored observation when it lies at or above both admissible floors.
@@ -550,6 +562,7 @@ fn class_of(wire: &WireFile, auth: &WireAuthorization) -> NativeClass {
 /// exposure is bounded by its signature expiration ledger, a timed classic
 /// one by its `max_time` in milliseconds; `Always` and an untimed exposure
 /// have none.
+/// A classic time conversion overflow retains `BudgetError::State(AccountingOverflow)`.
 fn release_bound(
     wire: &WireFile,
     auth: &WireAuthorization,
@@ -573,10 +586,39 @@ fn release_bound(
         }) => Ok(Some(InformationalBound::Ledger(
             *signature_expiration_ledger,
         ))),
-        Some(ExposureIdentity::Classic { max_time, .. }) if *max_time > 0 => max_time
-            .checked_mul(1000)
-            .map(|ms| Some(InformationalBound::AfterMs(ms)))
-            .ok_or_else(overflow),
+        Some(ExposureIdentity::Classic { max_time, .. }) if *max_time > 0 => {
+            Ok(Some(InformationalBound::AfterMs(
+                store::accounting_millis(*max_time).map_err(BudgetError::State)?,
+            )))
+        }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod arithmetic_tests {
+    use super::*;
+
+    #[test]
+    fn native_accumulation_error_is_state() {
+        let mut sum = i128::MAX;
+        let amounts = super::super::ledger::NativeReservation {
+            debit_stroops: 1,
+            fee_stroops: 0,
+        };
+        assert!(matches!(
+            add_native(&mut sum, amounts),
+            Err(BudgetError::State(WindowStoreError::AccountingOverflow))
+        ));
+        assert_eq!(
+            add_native(&mut sum, amounts)
+                .err()
+                .map(|error| error.code()),
+            Some("policy.window_state_unverifiable")
+        );
+        assert_eq!(sum, i128::MAX);
+        sum = 2;
+        assert!(add_native(&mut sum, amounts).is_ok());
+        assert_eq!(sum, 3);
     }
 }

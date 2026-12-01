@@ -2153,7 +2153,7 @@ pub enum ValidationError {
         op_count: u32,
     },
 
-    /// The persisted policy window-state of a mainnet profile cannot be
+    /// The persisted policy window-state of a protected profile cannot be
     /// verified, so neither its spend history nor its authorizations are
     /// known.
     ///
@@ -2162,9 +2162,8 @@ pub enum ValidationError {
     /// # Wire code
     ///
     /// `"policy.window_state_unverifiable"`.
-    #[cfg(feature = "mainnet-write")]
     #[error(
-        "policy.window_state_unverifiable: the policy window-state of mainnet profile \
+        "policy.window_state_unverifiable: the policy window-state of protected profile \
          '{profile}' cannot be verified ({defect}). No verb recovers such state; create a profile under a new name."
     )]
     WindowStateUnverifiable {
@@ -2217,15 +2216,13 @@ pub enum ValidationError {
         profile: String,
     },
 
-    /// The window-state reset of a mainnet profile refused because a mainnet
-    /// authorization is still open.
+    /// The window-state reset refused because an authorization is still open.
     ///
     /// # Wire code
     ///
     /// `"profile.reset_window_state_open_authorizations"`.
-    #[cfg(feature = "mainnet-write")]
     #[error(
-        "profile '{profile}' holds {open} open mainnet authorization(s); reset-window-state \
+        "profile '{profile}' holds {open} open authorization(s); reset-window-state \
          refuses until each is used or expires"
     )]
     ResetWindowStateOpenAuthorizations {
@@ -2686,9 +2683,7 @@ impl ValidationError {
                 "profile.reset_window_state_signature_invalid"
             }
             Self::ResetWindowStateNewerVersion { .. } => "profile.reset_window_state_newer_version",
-            #[cfg(feature = "mainnet-write")]
             Self::WindowStateUnverifiable { .. } => "policy.window_state_unverifiable",
-            #[cfg(feature = "mainnet-write")]
             Self::ResetWindowStateOpenAuthorizations { .. } => {
                 "profile.reset_window_state_open_authorizations"
             }
@@ -4997,6 +4992,20 @@ mod tests {
                 "profile.reset_window_state_newer_version",
             ),
             (
+                ValidationError::WindowStateUnverifiable {
+                    profile: "default".to_owned(),
+                    defect: "hmac_invalid",
+                },
+                "policy.window_state_unverifiable",
+            ),
+            (
+                ValidationError::ResetWindowStateOpenAuthorizations {
+                    profile: "default".to_owned(),
+                    open: 2,
+                },
+                "profile.reset_window_state_open_authorizations",
+            ),
+            (
                 ValidationError::WindowChainMismatch,
                 "policy.window_chain_mismatch",
             ),
@@ -5395,14 +5404,12 @@ mod tests {
                         profile: profile.clone(),
                     }
                 }
-                #[cfg(feature = "mainnet-write")]
                 ValidationError::WindowStateUnverifiable { profile, defect } => {
                     ValidationError::WindowStateUnverifiable {
                         profile: profile.clone(),
                         defect,
                     }
                 }
-                #[cfg(feature = "mainnet-write")]
                 ValidationError::ResetWindowStateOpenAuthorizations { profile, open } => {
                     ValidationError::ResetWindowStateOpenAuthorizations {
                         profile: profile.clone(),
@@ -5452,6 +5459,7 @@ mod tests {
                 wallet_err
             );
             assert_eq!(wallet_err.category(), ErrorCategory::Validation);
+            assert_eq!(wallet_err.to_string(), variant.to_string());
         }
     }
 
@@ -7590,9 +7598,9 @@ mod tests {
         }
     }
 
-    /// The mainnet window-state refusals name their codes, the defect or the
-    /// open count, and the available remedy.
-    #[cfg(feature = "mainnet-write")]
+    /// The window-state refusals name their codes, the defect or the open
+    /// count, the available remedy, serialize to an error envelope, and do not
+    /// claim mainnet in their display wording.
     #[test]
     fn mainnet_window_state_refusals_carry_codes_and_remedy() {
         let unverifiable = WalletError::Validation(ValidationError::WindowStateUnverifiable {
@@ -7602,11 +7610,38 @@ mod tests {
         assert_eq!(unverifiable.code(), "policy.window_state_unverifiable");
         assert_eq!(unverifiable.category(), ErrorCategory::Validation);
         let text = unverifiable.to_string();
+        assert!(text.contains("main"), "{text}");
         assert!(text.contains("hmac_invalid"), "{text}");
         assert!(
             text.contains("No verb recovers such state; create a profile under a new name."),
             "{text}"
         );
+        assert!(
+            !text.to_ascii_lowercase().contains("mainnet"),
+            "display must be chain-neutral: {text}"
+        );
+        let unverifiable_env = crate::envelope::Envelope::err(&unverifiable);
+        assert_eq!(
+            unverifiable_env
+                .error
+                .as_ref()
+                .map(|e| (e.code.as_str(), e.message.as_str())),
+            Some(("policy.window_state_unverifiable", text.as_str()))
+        );
+        let unverifiable_json = serde_json::to_value(&unverifiable_env).ok();
+        assert_eq!(
+            unverifiable_json.as_ref().map(|v| (
+                &v["ok"],
+                &v["error"]["code"],
+                &v["error"]["message"]
+            )),
+            Some((
+                &serde_json::json!(false),
+                &serde_json::json!("policy.window_state_unverifiable"),
+                &serde_json::json!(text),
+            ))
+        );
+
         let open = WalletError::Validation(ValidationError::ResetWindowStateOpenAuthorizations {
             profile: "main".to_owned(),
             open: 2,
@@ -7615,7 +7650,36 @@ mod tests {
             open.code(),
             "profile.reset_window_state_open_authorizations"
         );
-        assert!(open.to_string().contains("2 open mainnet"), "{open}");
+        assert_eq!(open.category(), ErrorCategory::Validation);
+        let open_text = open.to_string();
+        assert!(open_text.contains("main"), "{open_text}");
+        assert!(open_text.contains("2 open authorization"), "{open_text}");
+        assert!(
+            !open_text.to_ascii_lowercase().contains("mainnet"),
+            "display must be chain-neutral: {open_text}"
+        );
+        let open_env = crate::envelope::Envelope::err(&open);
+        assert_eq!(
+            open_env
+                .error
+                .as_ref()
+                .map(|e| (e.code.as_str(), e.message.as_str())),
+            Some((
+                "profile.reset_window_state_open_authorizations",
+                open_text.as_str()
+            ))
+        );
+        let open_json = serde_json::to_value(&open_env).ok();
+        assert_eq!(
+            open_json
+                .as_ref()
+                .map(|v| (&v["ok"], &v["error"]["code"], &v["error"]["message"])),
+            Some((
+                &serde_json::json!(false),
+                &serde_json::json!("profile.reset_window_state_open_authorizations"),
+                &serde_json::json!(open_text),
+            ))
+        );
     }
 
     use stellar_agent_test_support::rejected_value::{

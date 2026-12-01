@@ -240,11 +240,7 @@ impl PendingApprovalStore {
     fn retained_count_at(&self, now: u64, evidence: &std::collections::BTreeSet<String>) -> usize {
         self.entries
             .iter()
-            .filter(|e| {
-                !e.is_expired(now)
-                    || (matches!(e.kind, super::ApprovalKind::Consumed { .. })
-                        && !evidence.contains(&e.approval_nonce))
-            })
+            .filter(|e| !Self::collection_eligible(e, now, false, evidence))
             .map(|e| &e.approval_nonce)
             .chain(
                 self.payment_recovery
@@ -465,6 +461,7 @@ impl PendingApprovalStore {
         if self.get(&entry.approval_nonce).is_some() || self.binds_nonce(&entry.approval_nonce) {
             return Err(ApprovalError::duplicate_nonce(&entry.approval_nonce));
         }
+        self.collection_evidence.remove(&entry.approval_nonce);
         self.entries.push(entry.clone());
         self.payment_recovery.push(binding);
         self.persist()?;

@@ -1988,7 +1988,12 @@ pub(super) fn check_record(
     if record.state == ApprovalState::Revoked {
         return Err(refuse(MainnetPrecondition::ApprovalRevoked));
     }
-    if record.state == ApprovalState::Consumed && operation != Some(record.operation_id) {
+    if record.state == ApprovalState::Consumed
+        && !stellar_agent_core::approval::witness::approval_operation_matches(
+            record.operation_id.as_bytes(),
+            operation.as_ref().map(OperationId::as_bytes),
+        )
+    {
         return Err(refuse(MainnetPrecondition::ApprovalNonceReused));
     }
     let Some(consent) = &record.consent else {
@@ -2003,7 +2008,10 @@ pub(super) fn check_record(
     {
         return Err(refuse(MainnetPrecondition::ApprovalExpired));
     }
-    if operation != Some(record.operation_id) {
+    if !stellar_agent_core::approval::witness::approval_operation_matches(
+        record.operation_id.as_bytes(),
+        operation.as_ref().map(OperationId::as_bytes),
+    ) {
         return Err(refuse(MainnetPrecondition::ApprovalNonceReused));
     }
     Ok(cap)
@@ -2146,6 +2154,20 @@ pub(in crate::policy_state) mod tests {
                 ApprovedKind::Payment,
                 approval_subject_classic(envelope_xdr_b64),
             ),
+            stellar_agent_core::approval::store::ApprovalKind::ClaimSimulated {
+                envelope_xdr_b64,
+                ..
+            } => (
+                ApprovedKind::Claim,
+                approval_subject_classic(envelope_xdr_b64),
+            ),
+            stellar_agent_core::approval::store::ApprovalKind::TrustlineSimulated {
+                envelope_xdr_b64,
+                ..
+            } => (
+                ApprovedKind::Trustline,
+                approval_subject_classic(envelope_xdr_b64),
+            ),
             stellar_agent_core::approval::store::ApprovalKind::X402Payment {
                 intent_digest,
                 home_domain: None,
@@ -2261,7 +2283,7 @@ pub(in crate::policy_state) mod tests {
             }
         }
 
-        fn with_entry(
+        pub(super) fn with_entry(
             fixture: MainnetConsentFixture,
             mut entry: PendingApproval,
             ttl: u64,
@@ -2290,10 +2312,12 @@ pub(in crate::policy_state) mod tests {
                     } else {
                         OperationTool::CliPay
                     },
-                    kind: if x402 {
-                        OperationKind::X402Payment
-                    } else {
-                        OperationKind::Pay
+                    kind: match witness.kind() {
+                        ApprovedKind::Payment => OperationKind::Pay,
+                        ApprovedKind::Claim => OperationKind::Claim,
+                        ApprovedKind::Trustline => OperationKind::Trustline,
+                        ApprovedKind::X402Payment => OperationKind::X402Payment,
+                        _ => unreachable!("fixture approved kind"),
                     },
                     intent,
                     envelope_xdr: (!x402).then(|| "AAAA".to_owned()),

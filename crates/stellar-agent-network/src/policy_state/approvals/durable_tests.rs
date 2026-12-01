@@ -43,6 +43,7 @@ fn verify(
 ) -> Result<ApprovalWitness, WalletError> {
     verify_durable_approval(
         facts,
+        Some(fx.operation.as_bytes()),
         blob,
         fx.fixture.profile(),
         fx.fixture.name(),
@@ -60,6 +61,470 @@ fn refusal(result: Result<ApprovalWitness, WalletError>, code: &str, message: &s
     let error = result.unwrap_err();
     assert_eq!(error.code(), code);
     assert_eq!(error.to_string(), message);
+}
+
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn durable_witness_requires_the_admitted_operation() {
+    for kind in [
+        ApprovedKind::Payment,
+        ApprovedKind::Claim,
+        ApprovedKind::Trustline,
+        ApprovedKind::X402Payment,
+    ] {
+        for consumed in [false, true] {
+            let mut fx = if kind == ApprovedKind::X402Payment {
+                Fx::x402(300_000)
+            } else {
+                let fixture =
+                    stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
+                        "durable-binding",
+                    );
+                let entry = fixture.entry(kind, 300_000);
+                Fx::with_entry(
+                    fixture,
+                    entry,
+                    300_000,
+                    super::super::operations::IntentSlot::Envelope {
+                        intent_digest: [1; 32],
+                        unsigned_envelope_sha256: [1; 32],
+                        max_time: 0,
+                    },
+                    Some(300_000),
+                )
+            };
+            let _unenforced = ConsentEvidenceDisableGuard::new(fx.fixture.name(), kind);
+            fx.open();
+            fx.consent();
+            if consumed {
+                fx.store
+                    .mint_authorization(fx.fixture.profile(), &fx.mint_request())
+                    .unwrap();
+                let path = fx.fixture.home().join("first.toml");
+                let old_pending = std::fs::read(&path).unwrap();
+                let mut inbox =
+                    stellar_agent_core::approval::PendingApprovalStore::open(path.clone()).unwrap();
+                inbox
+                    .consume(
+                        &fx.facts.nonce,
+                        &"ab".repeat(32),
+                        stellar_agent_core::approval::ConsumedOutcome::Unknown,
+                    )
+                    .unwrap();
+                let tombstone = std::fs::read(&path).unwrap();
+                assert!(
+                    !inbox
+                        .reject(&fx.facts.nonce, fx.facts.waiting_expires_at_ms + 1, 100)
+                        .unwrap()
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), tombstone);
+                drop(inbox);
+                std::fs::write(path, old_pending).unwrap();
+            }
+            let facts = facts(&fx);
+            let before = fx.bytes();
+            let expected = ApprovalExpectation {
+                kind: fx.facts.kind,
+                subject: fx.facts.subject,
+            };
+            let at = fx.payload.receipt.verified_at_unix_ms();
+            for operation in [Some(fx.operation.as_bytes()), Some(&[0xee; 16]), None] {
+                let result = verify_durable_approval(
+                    Some(&facts),
+                    operation,
+                    &fx.payload.attestation,
+                    fx.fixture.profile(),
+                    fx.fixture.name(),
+                    &expected,
+                    &fx.fixture.current_policy(),
+                    at,
+                );
+                match operation {
+                    Some(id) if id == fx.operation.as_bytes() => assert!(
+                        result.is_ok(),
+                        "same operation retains valid consent: {result:?}"
+                    ),
+                    Some(_) => assert_eq!(result.unwrap_err().code(), "approval.consumed"),
+                    None => assert_eq!(result.unwrap_err().code(), "approval.binding_mismatch"),
+                }
+            }
+            for operation in [Some(&[0xee; 16]), None] {
+                assert_eq!(
+                    verify_durable_approval(
+                        Some(&facts),
+                        operation,
+                        &[0; 32],
+                        fx.fixture.profile(),
+                        fx.fixture.name(),
+                        &expected,
+                        &fx.fixture.current_policy(),
+                        at
+                    )
+                    .unwrap_err()
+                    .code(),
+                    "approval.attestation_invalid",
+                    "proof verification precedes operation binding"
+                );
+            }
+            assert_eq!(fx.bytes(), before);
+        }
+    }
+    for kind in [
+        ApprovedKind::Payment,
+        ApprovedKind::Claim,
+        ApprovedKind::Trustline,
+    ] {
+        let fx = IntentFx::new_kind(300_000, kind);
+        let decision = fx.fixture.decision(300_000);
+        for disposition in [ApprovalDisposition::Pending, ApprovalDisposition::Consumed] {
+            let facts = changed(&fx.facts, |record| {
+                record.disposition = disposition;
+                record.consumed_at_ms =
+                    (disposition == ApprovalDisposition::Consumed).then_some(fx.at());
+            });
+            for operation in [Some(fx.operation.as_bytes()), Some(&[0xee; 16]), None] {
+                let result = verify_durable_intent_approval(
+                    Some(&facts),
+                    operation,
+                    &fx.blob,
+                    fx.fixture.profile(),
+                    fx.fixture.name(),
+                    &fx.intent,
+                    &decision,
+                    &fx.policy,
+                    fx.at(),
+                );
+                match operation {
+                    Some(id) if id == fx.operation.as_bytes() => {
+                        assert!(result.is_ok(), "same intent operation: {result:?}")
+                    }
+                    Some(_) => assert_eq!(result.unwrap_err().code(), "approval.consumed"),
+                    None => assert_eq!(result.unwrap_err().code(), "approval.binding_mismatch"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn durable_operation_binding_preserves_policy_precedence() {
+    let mut fx = Fx::new(300_000);
+    fx.open();
+    fx.consent();
+    let facts = facts(&fx);
+    let policy = fx.fixture.current_policy();
+    let body = std::fs::read_to_string(fx.fixture.policy_path()).unwrap();
+    fx.fixture.write_signed(
+        &body
+            .split("[signature]")
+            .next()
+            .unwrap()
+            .replace("sequence = 1", "sequence = 2"),
+    );
+    for operation in [None, Some(&[0xee; 16])] {
+        let result = verify_durable_approval(
+            Some(&facts),
+            operation,
+            &fx.payload.attestation,
+            fx.fixture.profile(),
+            fx.fixture.name(),
+            &ApprovalExpectation {
+                kind: fx.facts.kind,
+                subject: fx.facts.subject,
+            },
+            &policy,
+            fx.payload.receipt.verified_at_unix_ms(),
+        );
+        assert_eq!(
+            result.unwrap_err().code(),
+            "approval.presence_policy_unavailable"
+        );
+    }
+}
+
+// Re-seal a damaged assertion so the HMAC passes and WebAuthn must refuse it.
+fn invalid_presence(facts: &ApprovalFacts) -> ApprovalFacts {
+    changed(facts, |record| {
+        let consent = record.consent.as_mut().unwrap();
+        let payload = consent.payload.as_mut().unwrap();
+        let mut json = serde_json::to_value(&payload.receipt).unwrap();
+        let byte = json["assertion"]["signature_compact"][63].as_u64().unwrap();
+        json["assertion"]["signature_compact"][63] = (byte ^ 1).into();
+        payload.receipt = serde_json::from_value(json).unwrap();
+        consent.receipt_sha256 = payload.receipt.digest().unwrap();
+        let seal = match record.subject_kind {
+            SubjectKind::EnvelopeText => stellar_agent_core::approval::compute_attestation_v5,
+            SubjectKind::IntentDigest => stellar_agent_core::approval::compute_attestation_v6,
+        };
+        payload.attestation = seal(
+            &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+            &stellar_agent_core::approval::AttestationBinding::new(
+                facts.profile(),
+                facts.chain().caip2_str(),
+            ),
+            &record.nonce,
+            &record.subject,
+            &payload.process_uid,
+            &AttestedLifetime::new(
+                record.kind.kind_name(),
+                record.created_at_ms,
+                record.expires_at_ms,
+            ),
+            &AttestedApprover::MainnetPasskey {
+                credential_id_b64url: payload.receipt.credential_id_b64url(),
+            },
+            &payload.receipt,
+        );
+    })
+}
+
+fn envelope_proof_precedence(operation: Option<&[u8; 16]>, presence: bool) {
+    let mut fx = Fx::new(300_000);
+    fx.open();
+    fx.consent();
+    let original = facts(&fx);
+    let damaged = invalid_presence(&original);
+    let wrong_subject = changed(&original, |record| record.subject = [0x98; 32]);
+    let (facts, code) = if presence {
+        (&damaged, "approval.presence_invalid")
+    } else {
+        (&wrong_subject, "approval.attestation_invalid")
+    };
+    let blob = facts
+        .record()
+        .consent
+        .as_ref()
+        .unwrap()
+        .payload
+        .as_ref()
+        .unwrap()
+        .attestation;
+    let result = verify_durable_approval(
+        Some(facts),
+        operation,
+        &blob,
+        fx.fixture.profile(),
+        fx.fixture.name(),
+        &ApprovalExpectation {
+            kind: fx.facts.kind,
+            subject: fx.facts.subject,
+        },
+        &fx.fixture.current_policy(),
+        fx.payload.receipt.verified_at_unix_ms(),
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), code, "operation {operation:?}");
+    if code == "approval.attestation_invalid" {
+        assert_eq!(
+            error.to_string(),
+            "the approval approves another transaction"
+        );
+    }
+}
+
+fn intent_proof_precedence(operation: Option<&[u8; 16]>, presence: bool) {
+    let fx = IntentFx::new(300_000);
+    let damaged = invalid_presence(&fx.facts);
+    let wrong_subject = changed(&fx.facts, |record| record.subject = [0x98; 32]);
+    let (facts, code) = if presence {
+        (&damaged, "approval.presence_invalid")
+    } else {
+        (&wrong_subject, "approval.attestation_invalid")
+    };
+    let blob = facts
+        .record()
+        .consent
+        .as_ref()
+        .unwrap()
+        .payload
+        .as_ref()
+        .unwrap()
+        .attestation;
+    let result = verify_durable_intent_approval(
+        Some(facts),
+        operation,
+        &blob,
+        fx.fixture.profile(),
+        fx.fixture.name(),
+        &fx.intent,
+        &fx.fixture.decision(300_000),
+        &fx.policy,
+        fx.at(),
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), code, "operation {operation:?}");
+    if code == "approval.attestation_invalid" {
+        assert_eq!(
+            error.to_string(),
+            "the approval approves another transaction"
+        );
+    }
+}
+
+macro_rules! durable_proof_order_test {
+    ($name:ident, $verify:ident, $operation:expr, $presence:expr) => {
+        #[test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        fn $name() {
+            $verify($operation, $presence);
+        }
+    };
+}
+
+durable_proof_order_test!(
+    durable_envelope_other_proof_precedence,
+    envelope_proof_precedence,
+    Some(&[0xee; 16]),
+    true
+);
+durable_proof_order_test!(
+    durable_envelope_none_proof_precedence,
+    envelope_proof_precedence,
+    None,
+    true
+);
+durable_proof_order_test!(
+    durable_intent_other_proof_precedence,
+    intent_proof_precedence,
+    Some(&[0xee; 16]),
+    true
+);
+durable_proof_order_test!(
+    durable_intent_none_proof_precedence,
+    intent_proof_precedence,
+    None,
+    true
+);
+
+durable_proof_order_test!(
+    durable_envelope_other_subject_precedence,
+    envelope_proof_precedence,
+    Some(&[0xee; 16]),
+    false
+);
+durable_proof_order_test!(
+    durable_envelope_none_subject_precedence,
+    envelope_proof_precedence,
+    None,
+    false
+);
+durable_proof_order_test!(
+    durable_intent_other_subject_precedence,
+    intent_proof_precedence,
+    Some(&[0xee; 16]),
+    false
+);
+durable_proof_order_test!(
+    durable_intent_none_subject_precedence,
+    intent_proof_precedence,
+    None,
+    false
+);
+
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn durable_intent_proof_and_policy_precede_operation_binding() {
+    let fx = IntentFx::new(300_000);
+    let decision = fx.fixture.decision(300_000);
+    for operation in [Some(&[0xee; 16]), None] {
+        assert_eq!(
+            verify_durable_intent_approval(
+                Some(&fx.facts),
+                operation,
+                &fx.blob,
+                fx.fixture.profile(),
+                fx.fixture.name(),
+                &fx.intent,
+                &fx.fixture.decision(1),
+                &fx.policy,
+                fx.at(),
+            )
+            .unwrap_err()
+            .to_string(),
+            "the decision does not govern this approval",
+        );
+        assert_eq!(
+            verify_durable_intent_approval(
+                Some(&fx.facts),
+                operation,
+                &[0; 32],
+                fx.fixture.profile(),
+                fx.fixture.name(),
+                &fx.intent,
+                &decision,
+                &fx.policy,
+                fx.at(),
+            )
+            .unwrap_err()
+            .code(),
+            "approval.attestation_invalid",
+        );
+    }
+    let body = std::fs::read_to_string(fx.fixture.policy_path()).unwrap();
+    fx.fixture.write_signed(
+        &body
+            .split("[signature]")
+            .next()
+            .unwrap()
+            .replace("sequence = 1", "sequence = 2"),
+    );
+    for operation in [Some(&[0xee; 16]), None] {
+        assert_eq!(
+            verify_durable_intent_approval(
+                Some(&fx.facts),
+                operation,
+                &fx.blob,
+                fx.fixture.profile(),
+                fx.fixture.name(),
+                &fx.intent,
+                &decision,
+                &fx.policy,
+                fx.at(),
+            )
+            .unwrap_err()
+            .code(),
+            "approval.presence_policy_unavailable",
+        );
+    }
+}
+
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn locked_record_preserves_binding_and_refusal_order() {
+    for consumed in [false, true] {
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        fx.consent();
+        if consumed {
+            fx.store
+                .mint_authorization(fx.fixture.profile(), &fx.mint_request())
+                .unwrap();
+        }
+        let before = fx.bytes();
+        let generation = fx.wire().generation;
+        for operation in [None, Some(OperationId::from_bytes([0xee; 16]))] {
+            let mut request = fx.mint_request();
+            request.operation =
+                operation.map(|operation_id| super::super::operations::OperationLink {
+                    operation_id,
+                    attempt_index: 1,
+                });
+            assert!(matches!(
+                fx.store.mint_authorization(fx.fixture.profile(), &request),
+                Err(WindowStoreError::AuthorizationRefused {
+                    precondition: MainnetPrecondition::ApprovalNonceReused
+                })
+            ));
+        }
+        assert_eq!(fx.bytes(), before);
+        assert_eq!(fx.wire().generation, generation);
+    }
 }
 
 #[test]
@@ -305,6 +770,7 @@ fn durable_scope_and_policy_are_current() {
     refusal(
         verify_durable_approval(
             Some(&foreign),
+            Some(fx.operation.as_bytes()),
             &blob,
             &testnet,
             fx.fixture.name(),
@@ -321,6 +787,7 @@ fn durable_scope_and_policy_are_current() {
     ] {
         let result = verify_durable_approval(
             Some(&original),
+            Some(fx.operation.as_bytes()),
             &fx.payload.attestation,
             fx.fixture.profile(),
             fx.fixture.name(),
@@ -334,6 +801,7 @@ fn durable_scope_and_policy_are_current() {
     assert_eq!(
         verify_durable_approval(
             Some(&original),
+            Some(fx.operation.as_bytes()),
             &fx.payload.attestation,
             &testnet,
             fx.fixture.name(),
@@ -348,6 +816,7 @@ fn durable_scope_and_policy_are_current() {
     assert_eq!(
         verify_durable_approval(
             None,
+            Some(fx.operation.as_bytes()),
             &fx.payload.attestation,
             &testnet,
             fx.fixture.name(),
@@ -370,6 +839,7 @@ fn durable_scope_and_policy_are_current() {
     assert_eq!(
         verify_durable_approval(
             Some(&original),
+            Some(fx.operation.as_bytes()),
             &fx.payload.attestation,
             fx.fixture.profile(),
             fx.fixture.name(),
@@ -387,6 +857,7 @@ fn durable_scope_and_policy_are_current() {
     assert_eq!(current.sequence(), policy.sequence() + 1);
     let result = verify_durable_approval(
         Some(&original),
+        Some(fx.operation.as_bytes()),
         &fx.payload.attestation,
         fx.fixture.profile(),
         fx.fixture.name(),
@@ -610,6 +1081,7 @@ fn durable_x402_envelope_record_verifies() {
 }
 
 pub(crate) struct IntentFx {
+    operation: OperationId,
     pub(crate) fixture: stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
     intent: ClassicIntent,
     pub(crate) facts: ApprovalFacts,
@@ -638,7 +1110,11 @@ struct UnconsentedIntent {
 
 impl IntentFx {
     pub(crate) fn new(ttl: u64) -> Self {
-        let (mut fx, mut parts) = Self::unconsented(ttl);
+        Self::new_kind(ttl, ApprovedKind::Payment)
+    }
+
+    fn new_kind(ttl: u64, kind: ApprovedKind) -> Self {
+        let (mut fx, mut parts) = Self::unconsented_kind(ttl, kind);
         ApprovalRecorder::new(
             &parts.store,
             fx.fixture.profile(),
@@ -657,15 +1133,54 @@ impl IntentFx {
     /// An intent record opened with `ttl` whose consent receipt, verified
     /// inside the waiting window, is not committed.
     fn unconsented(ttl: u64) -> (Self, UnconsentedIntent) {
+        Self::unconsented_kind(ttl, ApprovedKind::Payment)
+    }
+
+    fn unconsented_kind(ttl: u64, kind: ApprovedKind) -> (Self, UnconsentedIntent) {
         use super::super::operations::{
             BusinessId, IntentSlot, OpenOutcome, OpenRequest, OperationKind, OperationTool,
         };
         let fixture = stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
             "durable-intent",
         );
-        let unpublished = ConsentEvidenceDisableGuard::new(fixture.name(), ApprovedKind::Payment);
+        let unpublished = ConsentEvidenceDisableGuard::new(fixture.name(), kind);
         let policy = fixture.current_policy();
-        let (mut entry, intent) = fixture.intent_payment(ttl);
+        let (mut entry, intent) = if kind == ApprovedKind::Payment {
+            fixture.intent_payment(ttl)
+        } else {
+            use stellar_agent_core::approval::{IntentAsset, IntentBase, IntentPayload, MemoFact};
+            let source = format!("{}", stellar_strkey::ed25519::PublicKey([1; 32]));
+            let mut entry = fixture.entry(kind, ttl);
+            entry.subject_kind = SubjectKind::IntentDigest;
+            let payload = match kind {
+                ApprovedKind::Claim => IntentPayload::Claim {
+                    balance_id: format!("00000000{}", "03".repeat(32)),
+                    asset: IntentAsset::Native,
+                    amount_stroops: 10,
+                    claimant: source.clone(),
+                },
+                ApprovedKind::Trustline => IntentPayload::Trustline {
+                    issuer: stellar_agent_core::approval::mainnet_fixtures::TRUSTLINE_ISSUER
+                        .to_owned(),
+                    code: "USD".to_owned(),
+                    limit_stroops: 10,
+                },
+                _ => unreachable!(),
+            };
+            let intent = ClassicIntent::new(
+                IntentBase::new(
+                    Caip2::Mainnet.caip2_str().to_owned(),
+                    source,
+                    policy.digest(),
+                    100,
+                    MemoFact::None,
+                )
+                .unwrap(),
+                payload,
+            )
+            .unwrap();
+            (entry, intent)
+        };
         entry.created_at_unix_ms -= 60_000;
         entry.expires_at_unix_ms -= 60_000;
         let (inbox, surfaced) = fixture.intent_consent(&entry, &intent);
@@ -709,7 +1224,12 @@ impl IntentFx {
                 .open(&OpenRequest {
                     business_id: Some(BusinessId::parse("durable-intent").unwrap()),
                     tool: OperationTool::CliPay,
-                    kind: OperationKind::Pay,
+                    kind: match kind {
+                        ApprovedKind::Payment => OperationKind::Pay,
+                        ApprovedKind::Claim => OperationKind::Claim,
+                        ApprovedKind::Trustline => OperationKind::Trustline,
+                        _ => unreachable!(),
+                    },
                     intent: IntentSlot::Canonical {
                         intent_digest: *intent.digest().as_bytes(),
                         intent: serde_json::json!({"op":"pay"}),
@@ -749,6 +1269,7 @@ impl IntentFx {
         drop(inbox);
         (
             Self {
+                operation: handle.id(),
                 fixture,
                 intent,
                 facts,
@@ -795,6 +1316,7 @@ impl IntentFx {
     ) -> Result<ApprovalWitness, WalletError> {
         verify_durable_intent_approval(
             Some(facts),
+            Some(self.operation.as_bytes()),
             &self.blob,
             self.fixture.profile(),
             self.fixture.name(),
@@ -972,6 +1494,7 @@ fn durable_subject_dispatch_and_receipt_challenge() {
     assert_eq!(
         verify_durable_approval(
             Some(&fx.facts),
+            Some(fx.operation.as_bytes()),
             &fx.blob,
             fx.fixture.profile(),
             fx.fixture.name(),
@@ -1030,6 +1553,7 @@ fn durable_subject_dispatch_and_receipt_challenge() {
         assert_eq!(
             verify_durable_intent_approval(
                 Some(&forged),
+                Some(fx.operation.as_bytes()),
                 &blob,
                 fx.fixture.profile(),
                 fx.fixture.name(),
@@ -1337,6 +1861,7 @@ fn durable_intent_consent_refuses_after_a_resign() {
     refusal(
         verify_durable_intent_approval(
             Some(&fx.facts),
+            Some(fx.operation.as_bytes()),
             &fx.blob,
             fx.fixture.profile(),
             fx.fixture.name(),

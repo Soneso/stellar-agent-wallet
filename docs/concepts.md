@@ -279,8 +279,21 @@ approval for a payment beyond an unlisted budget never lifts an allocation,
 a cap, or a rate limit.
 Period caps, total budgets, and unlisted budgets also refuse overflowing sums.
 Exact-cap use remains allowed, including the largest representable amount.
-An overflow under a period cap or total budget returns that limit's denial code.
-An unlisted-budget overflow refuses with `policy.accounting_overflow`.
+Admission sum and count overflows return the governing period-cap or total-budget denial, except that an overflowing stored total-budget sum remains an invalid-state error.
+An unlisted-budget overflow remains an accounting failure; its wire code depends on the surface below.
+Durable accounting refuses unrepresentable time conversions and horizons, retaining the recorded exposure, even when a transaction has no bucket entries.
+Durable accounting overflow uses these wire codes:
+
+| Surface | Code |
+|---|---|
+| CLI policy-engine hydration and MCP policy-window refresh | `policy.accounting_overflow` |
+| MCP x402 payment admission | `policy.accounting_overflow` |
+| Submission recording and recorder hydration, CLI and MCP | `submission.record_unavailable` |
+| Signed-intent recording | `submission.intent_record_unavailable` |
+| MCP SEP-43 effects admission | `policy.engine_required` |
+| MPP accounting, CLI and MCP | `mpp.state_unavailable` |
+| Budget reads and state inspection | `policy.window_state_unverifiable` |
+
 Diagnostics omit totals that cannot be represented exactly.
 `profile enable-mainnet --check` reports each signed bound's committed use
 and remaining amount in exact stroops, without changing wallet state. The
@@ -444,7 +457,7 @@ Windowed value caps, unlisted budgets, and call limits account for submissions a
 - An operator override leaves timed exposure charged through its horizon; accounting expiry and operator clears never release `total_budget` debits.
 - A reported ledger close time alone never backdates the horizon or releases spending.
 
-Unclaimed mainnet authorization holds reserve capacity until consumed, invalidated, or swept as expired; consumption records the debit.
+In the durable ledger on either Stellar chain, unclaimed authorization holds reserve capacity until consumed, invalidated, or swept as expired; consumption records the debit.
 Signed smart-account intents remain exposed until checked ledger progress proves their execution bound has passed, with a terminal-state witness also required for timelock schedules.
 Closed intents' window charges last through the later of the witnessed expiry observation plus the queried window and their admitted accounting horizon, also after an operator clear; their total-budget charges remain.
 Intents without an authenticated purpose or execution bound, or with retained allowance authority, never close and count indefinitely.
