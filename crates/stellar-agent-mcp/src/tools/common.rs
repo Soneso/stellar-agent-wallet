@@ -8140,6 +8140,7 @@ pub(crate) mod tests {
             pub(crate) key_changes: Option<stellar_agent_test_support::keyring_mock::MutationLog>,
             pub seed_reads: Arc<AtomicU32>,
             pub nonce_reads: Arc<AtomicU32>,
+            pub freshness_reads: Arc<AtomicU32>,
             clock_after_seed: Arc<std::sync::atomic::AtomicU64>,
             _clock: Arc<
                 std::sync::Mutex<Option<stellar_agent_network::mainnet::clock::TestClockGuard>>,
@@ -8227,6 +8228,14 @@ pub(crate) mod tests {
                 let reads = Arc::clone(&seed_reads);
                 let nonce_reads = Arc::new(AtomicU32::new(0));
                 let nonce_observer = Arc::clone(&nonce_reads);
+                let freshness_reads = Arc::new(AtomicU32::new(0));
+                let owner_reads = Arc::clone(&freshness_reads);
+                let enablement_reads = Arc::clone(&freshness_reads);
+                let owner_ref = KeyringEntryRef::default_owner_key("operator");
+                let enablement_ref =
+                    stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                        &profile.policy_window_state_key_id,
+                    );
                 let clock_after_seed = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let advance = Arc::clone(&clock_after_seed);
                 let clock = Arc::new(std::sync::Mutex::new(None));
@@ -8243,6 +8252,20 @@ pub(crate) mod tests {
                 );
                 let identity_ref = signer_identity_entry_ref(&profile.mcp_signer_default);
                 keyring_mock::install_with_read_hooks(vec![
+                    keyring_mock::ReadHook::new(
+                        &owner_ref.service,
+                        &owner_ref.account,
+                        Arc::new(move || {
+                            owner_reads.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    ),
+                    keyring_mock::ReadHook::new(
+                        &enablement_ref.service,
+                        &enablement_ref.account,
+                        Arc::new(move || {
+                            enablement_reads.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    ),
                     keyring_mock::ReadHook::new(
                         &profile.mcp_nonce_key_alias.service,
                         &profile.mcp_nonce_key_alias.account,
@@ -8365,6 +8388,7 @@ pub(crate) mod tests {
                     key_changes,
                     seed_reads,
                     nonce_reads,
+                    freshness_reads,
                     clock_after_seed,
                     _clock: clock,
                     on_seed_read,
@@ -8784,6 +8808,194 @@ pub(crate) mod tests {
                     f.server.mainnet_write_admission(consumer).is_err(),
                     "{consumer:?}"
                 );
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        async fn halt_after_guard_precedes_freshness_owner_read() {
+            use stellar_agent_core::profile::halt;
+            let f = Fixture::new(|raw| {
+                raw + "\n[[rules]]\nmatch = { tool = \"stellar_transaction_status\", chain = \"stellar:mainnet\" }\ncriteria = []\ndecision = \"allow\"\n"
+            });
+            let receipts =
+                stellar_agent_core::profile::receipt::ReceiptStore::open("operator").unwrap();
+            let hash = "ab".repeat(32);
+            receipts
+                .begin_submission(&"cd".repeat(32), &hash, f.envelope.source(), 2, 0, 1)
+                .unwrap();
+            let guard = f
+                .server
+                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+                .unwrap();
+            assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
+            assert!(f.freshness_reads.load(Ordering::SeqCst) > 0);
+            halt::write_halt(
+                f._dir.path(),
+                "operator",
+                &halt::HaltMarker::now(None).unwrap(),
+            )
+            .unwrap();
+            f.freshness_reads.store(0, Ordering::SeqCst);
+            let (capture, _capture_guard) =
+                stellar_agent_test_support::log_capture::WarningCapture::capture(None);
+            let result = f.server.verify_mainnet_freshness(&guard).unwrap_err();
+            assert_eq!(assert_business_envelope(&result).0, "profile.halted");
+            let events = capture.seen();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["tool"], "verify_mainnet_freshness");
+            let result = f.server.settlement_allowed().unwrap_err();
+            assert_eq!(assert_business_envelope(&result).0, "profile.halted");
+            assert!(f.server.current_mainnet_policy().is_none());
+            let clients = stellar_agent_network::client::constructions_on_this_thread();
+            let result = f
+                .server
+                .call_stellar_transaction_status(crate::server::StellarTransactionStatusArgs {
+                    chain_id: "stellar:mainnet".into(),
+                    tx_hash: Some(hash),
+                    business_id: None,
+                    retry_recovery: false,
+                })
+                .await
+                .unwrap();
+            assert_eq!(assert_business_envelope(&result).0, "profile.halted");
+            assert_eq!(
+                stellar_agent_network::client::constructions_on_this_thread(),
+                clients
+            );
+            assert_eq!(f.freshness_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(f.seed_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(f.nonce_reads.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        async fn stale_facts_refuse_each_public_write_before_mutation() {
+            stale_entry_cases(None).await;
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        async fn x402_create_stale_entry_precedes_operation_write() {
+            stale_entry_cases(Some("stellar_x402_create_payment")).await;
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        async fn x402_authenticated_stale_entry_precedes_operation_write() {
+            stale_entry_cases(Some("stellar_x402_authenticated_payment")).await;
+        }
+
+        async fn stale_entry_cases(only: Option<&str>) {
+            use crate::tools::mainnet_entry_refusal_tests::{call_direct, startup_write_cases};
+            for change in ["policy", "nonce", "owner"] {
+                for halted in [false, true] {
+                    let f = Fixture::new(|raw| {
+                        crate::tools::x402_authenticated_mainnet_tests::authenticated_policy(&raw)
+                    });
+                    let guard = f
+                        .server
+                        .mainnet_write_admission(
+                            stellar_agent_network::mainnet::MainnetConsumer::McpPay,
+                        )
+                        .unwrap();
+                    assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
+                    match change {
+                        "policy" => {
+                            Fixture::write_policy(&f.raw.replace("sequence = 7", "sequence = 8"))
+                        }
+                        "nonce" => put(
+                            &mainnet_enablement_entry_ref(
+                                &f.server.profile.policy_window_state_key_id,
+                            ),
+                            "rotated-installation",
+                        ),
+                        "owner" => put(
+                            &KeyringEntryRef::default_owner_key("operator"),
+                            &stellar_strkey::ed25519::PublicKey([13; 32]).to_string(),
+                        ),
+                        _ => unreachable!(),
+                    }
+                    if halted {
+                        stellar_agent_core::profile::halt::write_halt(
+                            f._dir.path(),
+                            "operator",
+                            &stellar_agent_core::profile::halt::HaltMarker::now(None).unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    let window = std::fs::read(f.server.window_store.path()).ok();
+                    let pin_ref = stellar_agent_core::policy::pin::PinScope::new(
+                        f.server.window_store.path(),
+                        &f.server.profile.policy_window_state_key_id,
+                    )
+                    .pin_entry_ref();
+                    let pin = keyring_core::Entry::new(&pin_ref.service, &pin_ref.account).unwrap();
+                    let pin_before = pin.get_password().unwrap();
+                    let clients = stellar_agent_network::client::constructions_on_this_thread();
+                    f.freshness_reads.store(0, Ordering::SeqCst);
+                    for (tool, mut args) in startup_write_cases("stellar:mainnet") {
+                        if only.is_some_and(|only| only != tool) {
+                            continue;
+                        }
+                        if !(tool.ends_with("_commit")
+                            || tool.starts_with("stellar_x402_")
+                            || tool == "stellar_toolset_invoke")
+                            || tool == "stellar_rule_create_commit"
+                        {
+                            continue;
+                        }
+                        if tool.starts_with("stellar_x402_") {
+                            args["payment_required"] = serde_json::json!(
+                                serde_json::to_string(&f.requirements()).unwrap()
+                            );
+                        }
+                        let result = call_direct(&f.server, tool, args).await;
+                        let (code, message, _) = assert_business_envelope(&result);
+                        assert_eq!(
+                            code,
+                            if halted {
+                                "profile.halted"
+                            } else {
+                                "network.mainnet_write_forbidden"
+                            },
+                            "{tool}, {change}, halt={halted}"
+                        );
+                        if !halted {
+                            assert_eq!(
+                                message, "enablement or policy changed, restart the server",
+                                "{tool}, {change}"
+                            );
+                        }
+                        assert_eq!(
+                            std::fs::read(f.server.window_store.path()).ok(),
+                            window,
+                            "{tool}: window changed"
+                        );
+                        assert!(
+                            pin.get_password().unwrap() == pin_before,
+                            "{tool}: pin changed"
+                        );
+                        assert_eq!(f.seed_reads.load(Ordering::SeqCst), 0);
+                        assert_eq!(f.nonce_reads.load(Ordering::SeqCst), 0);
+                        assert_eq!(
+                            stellar_agent_network::client::constructions_on_this_thread(),
+                            clients
+                        );
+                        for path in ["approvals", "operations", "toolsets", "spent"] {
+                            assert!(!f._dir.path().join(path).exists(), "{tool} created {path}");
+                        }
+                    }
+                    if halted {
+                        assert_eq!(f.freshness_reads.load(Ordering::SeqCst), 0);
+                    } else {
+                        assert!(f.freshness_reads.load(Ordering::SeqCst) > 0);
+                    }
+                }
             }
         }
 

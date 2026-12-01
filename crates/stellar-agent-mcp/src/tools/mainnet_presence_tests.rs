@@ -314,6 +314,16 @@ mod producers {
                     None
                 };
                 let result = tool.prepare_result(&run.f.server, &args).await;
+                if directory_failure {
+                    // An invalid data root refuses at admission, before inbox resolution.
+                    let result = result.expect("admission uses the business channel");
+                    assert_eq!(
+                        crate::tools::common::assert_business_envelope(&result).0,
+                        "profile.halt_unreadable",
+                        "{tool:?}"
+                    );
+                    continue;
+                }
                 assert!(
                     result.is_err(),
                     "pre-insert failures use the protocol channel: {tool:?}, directory={directory_failure}"

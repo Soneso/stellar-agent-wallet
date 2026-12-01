@@ -492,12 +492,7 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<StellarCreateAccountArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        #[cfg(not(feature = "mainnet-write"))]
-        if self.context.chain_id.is_mainnet()
-            && let Err(result) = self.mainnet_write_admission(
-                stellar_agent_network::mainnet::MainnetConsumer::McpCreateAccount,
-            )
-        {
+        if let Some(result) = self.write_entry_refusal("stellar_create_account", None) {
             return Ok(result);
         }
         // ── dispatch gate ────────────────────────────────────────────────────
@@ -1046,6 +1041,9 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<StellarCreateAccountCommitArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if let Some(result) = self.write_entry_refusal("stellar_create_account_commit", None) {
+            return Ok(result);
+        }
         let mainnet = if self.context.chain_id.is_mainnet() {
             let guard = match self.mainnet_write_admission(
                 stellar_agent_network::mainnet::MainnetConsumer::McpCreateAccount,

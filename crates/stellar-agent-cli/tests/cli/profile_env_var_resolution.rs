@@ -1099,28 +1099,30 @@ fn plaintext_mainnet_endpoint_refuses_on_show_and_on_a_value_verb() {
     assert_no_contact(&counter);
 }
 
+/// Mainnet build-only refuses structurally before endpoint flags in both builds.
 #[test]
 fn mainnet_profile_flags_refuse_before_endpoint_contact() {
     let rpc = connection_counter();
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     write_mainnet_profile(home.path(), "mainnet", &rpc.https_uri());
-    for (flags, code) in [
-        (
-            vec!["--rpc-url".to_owned(), rpc.https_uri()],
-            "profile.non_overlayable_field",
-        ),
-        (
-            vec!["--network".to_owned(), "testnet".to_owned()],
-            "profile.network_flag_mismatch",
-        ),
-        (vec![], "network.mainnet_write_forbidden"),
+    for flags in [
+        vec!["--rpc-url".to_owned(), rpc.https_uri()],
+        vec!["--network".to_owned(), "testnet".to_owned()],
+        vec![],
     ] {
         let mut args = pay_base();
         args.extend(["--profile", "mainnet"]);
         args.extend(flags.iter().map(String::as_str));
         let run = run_cli(home.path(), None, &args);
         assert_eq!(run.code, 1, "{} {}", run.stdout, run.stderr);
-        assert_eq!(run.json()["error"]["code"], code);
+        assert_eq!(
+            run.json()["error"]["code"],
+            "network.mainnet_write_forbidden"
+        );
+        assert_eq!(
+            run.json()["error"]["message"],
+            "this mainnet write is structurally refused"
+        );
     }
     assert_no_contact(&rpc);
 }

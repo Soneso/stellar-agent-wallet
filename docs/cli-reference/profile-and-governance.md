@@ -1121,7 +1121,7 @@ State-changing (writes the halt marker and one audit row; no network). The emerg
 
 The command loads the profile first. A profile that does not load refuses with the profile's load or reconciliation code and writes no marker; the reason is examined only after the profile loads. It then writes `profiles/<name>.halt` in the data directory: a TOML file holding `halted_at` (RFC 3339 UTC, whole seconds) and the `reason`, written to a temporary file and renamed into place. Halting a halted profile rewrites the marker with the new time and reason. A marker write failure refuses with `io.halt_marker`.
 
-While the marker exists, these refuse with `profile.halted` and exit `1`, before they read a signer and before any network request:
+After applicable structural, build, and endpoint refusals, these refuse with `profile.halted` and exit `1`, before signer reads or network requests:
 
 - `pay` and `claim` (each except `--build-only`), `accounts create` in both its sponsored and its Friendbot mode, `accounts deploy-c`, `trustline`, `trade`, `vault deposit`, `vault withdraw`, `mpp charge authorize`, and `pool init`;
 - `smart-account multicall`, `execute`, the `rules` and `signers` subcommands that change on-chain state, `migrate-verifier` (except `--dry-run`), the four `deploy-*` commands, and `timelock schedule`, `cancel`, and `execute`;

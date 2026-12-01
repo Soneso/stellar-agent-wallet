@@ -426,8 +426,8 @@ pub struct ClaimArgs {
     pub timeout_seconds: Option<u64>,
 
     /// The RPC endpoint comes from the profile when absent.
-    /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
+    /// On standard testnet, this flag overrides the profile endpoint.
+    /// Protected profiles refuse this flag, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     pub rpc_url: Option<String>,
@@ -503,9 +503,8 @@ where
     render_claim_outcome(out, args.output, outcome)
 }
 
-/// Resolves the profile and the network context, refuses the staged modes on
-/// mainnet, and runs the selected stage; full mode on mainnet runs the
-/// authorized mainnet pipeline.
+/// Resolves the profile, then checks mode and build, resolves endpoint flags
+/// and the network context, and checks write halt admission before the stage.
 async fn claim_outcome<LoadProfile, InitKeyring>(
     args: &ClaimArgs,
     load_profile: LoadProfile,
@@ -525,9 +524,8 @@ where
     claim_outcome_loaded(args, &resolved, &profile, origin, init_keyring).await
 }
 
-/// Runs the command on a loaded profile: the network context, the refusal of
-/// the staged modes on mainnet, the authorized mainnet dispatch of full mode,
-/// and the stage dispatch.
+/// Checks mode and build on the loaded chain, resolves endpoint flags and the
+/// network context, then checks write halt admission before stage dispatch.
 async fn claim_outcome_loaded<InitKeyring>(
     args: &ClaimArgs,
     resolved: &ResolvedProfileName,
@@ -538,13 +536,14 @@ async fn claim_outcome_loaded<InitKeyring>(
 where
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
-    // ── Halt check ────────────────────────────────────────────────────────────
-    // A halted profile refuses every stage that signs or submits before any
-    // keyring access, signer read, or network request. `--build-only` signs
-    // and submits nothing and stays usable.
-    if !args.build_only
-        && let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name)
-    {
+    let full_mode = !args.build_only && args.sign_only.is_none() && args.submit_only.is_none();
+    if let Some(e) = mainnet_mode_refusal(profile.chain_id, full_mode).or_else(|| {
+        profile
+            .chain_id
+            .is_mainnet()
+            .then(mainnet_write_build_refusal)
+            .flatten()
+    }) {
         return ClaimOutcome::failed(Envelope::<()>::err(&e));
     }
 
@@ -560,6 +559,13 @@ where
         Ok(context) => context,
         Err(e) => return ClaimOutcome::failed(Envelope::<()>::err(&e)),
     };
+    // Testnet build-only keeps its halt exemption after endpoint validation.
+    if !args.build_only
+        && let Err(e) =
+            crate::common::profile_access::ensure_cli_write_admitted(profile, &resolved.name)
+    {
+        return ClaimOutcome::failed(Envelope::<()>::err(&e));
+    }
     // The resolved name and the input that supplied it are logged together:
     // a report of a run signing against the wrong profile is diagnosable only
     // if the log says which name was used and where it came from. Mirrors the
@@ -570,13 +576,6 @@ where
         "claim: profile resolved"
     );
 
-    // ── Mainnet: the staged modes are refused, full mode runs its own pipeline ─
-    // The mode check is pure, so a refused stage reads no file, keyring entry
-    // or environment variable.
-    let full_mode = !args.build_only && args.sign_only.is_none() && args.submit_only.is_none();
-    if let Some(err) = mainnet_mode_refusal(context.chain_id, full_mode) {
-        return ClaimOutcome::failed(Envelope::<()>::err(&err));
-    }
     if context.chain_id.is_mainnet() {
         return run_mainnet_pipeline(args, resolved, profile, init_keyring).await;
     }
@@ -2366,7 +2365,208 @@ pub(crate) mod tests {
         reason = "test-only; panics and unwraps are acceptable in unit tests"
     )]
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn loaded_protection_survives_missing_or_downgraded_profile() {
+        use stellar_agent_core::profile::{ProtectionSetting, halt, loader};
+        for state in [
+            "missing",
+            "downgraded",
+            "disk-protected",
+            "halted",
+            "unreadable",
+        ] {
+            for stage in 0..3 {
+                let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+                let profile = Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+                    .rpc_url("https://rpc.example.invalid")
+                    .protections(if state == "disk-protected" {
+                        ProtectionSetting::Standard
+                    } else {
+                        ProtectionSetting::MainnetEquivalent
+                    })
+                    .with_noop_engine()
+                    .build();
+                if state == "downgraded" || state == "disk-protected" {
+                    let stored = Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+                        .rpc_url("https://rpc.example.invalid")
+                        .protections(if state == "downgraded" {
+                            ProtectionSetting::Standard
+                        } else {
+                            ProtectionSetting::MainnetEquivalent
+                        })
+                        .with_noop_engine()
+                        .build();
+                    loader::save_to_dir("entry", &stored, &home.path().join("profiles")).unwrap();
+                }
+                if state == "halted" {
+                    halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap())
+                        .unwrap();
+                } else if state == "unreadable" {
+                    std::fs::create_dir_all(home.path().join("profiles/entry.halt")).unwrap();
+                }
+                let mut args = minimal_args();
+                args.profile = Some("entry".into());
+                args.business_id = Some("admission-control".into());
+                args.network = None;
+                args.rpc_url = None;
+                args.build_only = false;
+                args.sign_only = (stage == 1).then(claim_envelope_b64);
+                args.submit_only = (stage == 2).then(claim_envelope_b64);
+                let init = std::cell::Cell::new(0);
+                let mut output = Vec::new();
+                let exit = run_with_dependencies(
+                    &args,
+                    |_| Ok(profile.clone()),
+                    || {
+                        init.set(init.get() + 1);
+                        Err(WalletError::Network(
+                            stellar_agent_core::error::NetworkError::MainnetWriteForbidden,
+                        ))
+                    },
+                    &mut output,
+                )
+                .await;
+                let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(exit, 1);
+                let expected = match state {
+                    "halted" => "profile.halted",
+                    "unreadable" => "profile.halt_unreadable",
+                    _ => "profile.protected_writes_unavailable",
+                };
+                assert_eq!(
+                    result["error"]["code"], expected,
+                    "{state} stage {stage}: {result}"
+                );
+                assert_eq!(init.get(), 0);
+                for path in ["policies", "approvals", "operations", "headless-keyring"] {
+                    assert!(
+                        !home.path().join(path).exists(),
+                        "entry must create no {path}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn classic_structural_refusal_precedes_halt() {
+        use stellar_agent_core::profile::halt;
+        for stage in 0..4 {
+            for bad_flags in [false, true] {
+                let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+                let profile = Profile::builder_mainnet_named(
+                    "entry",
+                    "https://rpc.example.invalid",
+                    "s",
+                    "a",
+                    "n",
+                    "a",
+                )
+                .with_noop_engine()
+                .build();
+                halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap())
+                    .unwrap();
+                let mut args = minimal_args();
+                args.profile = Some("entry".into());
+                args.network = None;
+                args.rpc_url = None;
+                args.build_only = stage == 3;
+                args.sign_only = (stage == 1).then(|| "invalid".into());
+                args.submit_only = (stage == 2).then(|| "invalid".into());
+                if bad_flags {
+                    args.network = Some(TargetNetwork::Testnet);
+                    args.rpc_url = Some("http://override.invalid".into());
+                }
+                let init = std::cell::Cell::new(0);
+                let mut output = Vec::new();
+                let exit = run_with_dependencies(
+                    &args,
+                    |_| Ok(profile.clone()),
+                    || {
+                        init.set(init.get() + 1);
+                        Err(WalletError::Network(
+                            stellar_agent_core::error::NetworkError::MainnetWriteForbidden,
+                        ))
+                    },
+                    &mut output,
+                )
+                .await;
+                let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                let structural = stage != 0;
+                let expected = if structural || !stellar_agent_core::build_info::MAINNET_WRITE {
+                    "network.mainnet_write_forbidden"
+                } else if bad_flags {
+                    "profile.network_flag_mismatch"
+                } else {
+                    "profile.halted"
+                };
+                assert_eq!(exit, 1);
+                assert_eq!(
+                    result["error"]["code"], expected,
+                    "stage {stage}, flags {bad_flags}: {result}"
+                );
+                if expected == "network.mainnet_write_forbidden" {
+                    assert_eq!(
+                        result["error"]["message"],
+                        "this mainnet write is structurally refused"
+                    );
+                }
+                assert_eq!(init.get(), 0);
+            }
+        }
+    }
+
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn testnet_build_only_keeps_halt_exemption() {
+        use stellar_agent_core::profile::{ProtectionSetting, halt};
+        for protected in [false, true] {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let profile = Profile::builder_testnet_named("entry", "s", SOURCE_G, "n", "a")
+                .rpc_url("https://rpc.example.invalid")
+                .protections(if protected {
+                    ProtectionSetting::MainnetEquivalent
+                } else {
+                    ProtectionSetting::Standard
+                })
+                .build();
+            halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap()).unwrap();
+            let mut args = minimal_args();
+            args.profile = Some("entry".into());
+            args.business_id = Some("build-only-control".into());
+            args.network = None;
+            args.rpc_url = None;
+            args.build_only = true;
+
+            let init = std::cell::Cell::new(0);
+            let mut output = Vec::new();
+            run_with_dependencies(
+                &args,
+                |_| Ok(profile.clone()),
+                || {
+                    init.set(init.get() + 1);
+                    Err(WalletError::Network(
+                        stellar_agent_core::error::NetworkError::MainnetWriteForbidden,
+                    ))
+                },
+                &mut output,
+            )
+            .await;
+            assert_eq!(
+                init.get(),
+                1,
+                "testnet build-only must pass halt and loaded latch"
+            );
+        }
+    }
+
     use crate::common::signer_ceremony::test_fixtures::{
         EnrolledPin, assert_enrolled_mainnet_signing_outcome, enrolled_mainnet_profile,
         enrolled_test_g, enrolled_test_secret,
@@ -2701,7 +2901,7 @@ pub(crate) mod tests {
 
     /// A mainnet profile is refused before the keyring initializer runs and
     /// before any request reaches an endpoint. Without `mainnet-write` the
-    /// write context refuses the build; with it, the injected loader's `http`
+    /// entry barrier refuses the build; with it, the injected loader's `http`
     /// endpoint differs from the stored profile's `https` one, so the write
     /// context refuses the merged view. Both refuse with
     /// `network.mainnet_write_forbidden`.
@@ -2759,7 +2959,7 @@ pub(crate) mod tests {
     /// `--network mainnet` against an absent profile, which synthesizes a
     /// testnet profile, refuses as a network-flag mismatch before the keyring
     /// initializer runs and before any request reaches `--rpc-url`. It is the
-    /// control for the flag check, which runs before any mainnet step.
+    /// control for the flag check on synthesized testnet, after mode/build checks.
     #[tokio::test]
     #[serial_test::serial]
     async fn mainnet_rejected_at_run_boundary_network_flag_without_profile_refuses() {

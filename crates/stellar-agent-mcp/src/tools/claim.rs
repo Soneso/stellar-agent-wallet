@@ -389,11 +389,7 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<StellarClaimArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        #[cfg(not(feature = "mainnet-write"))]
-        if self.context.chain_id.is_mainnet()
-            && let Err(result) = self
-                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpClaim)
-        {
+        if let Some(result) = self.write_entry_refusal("stellar_claim", None) {
             return Ok(result);
         }
         // ── Resolve source ────────────────────────────────────────────────────
@@ -884,6 +880,9 @@ impl WalletServer {
         &self,
         args: StellarClaimCommitArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if let Some(result) = self.write_entry_refusal("stellar_claim_commit", None) {
+            return Ok(result);
+        }
         let mainnet = if self.context.chain_id.is_mainnet() {
             let guard = match self
                 .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpClaim)

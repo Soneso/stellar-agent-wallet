@@ -309,9 +309,14 @@ where
         }
     };
 
-    // ── Halt check ────────────────────────────────────────────────────────────
-    // Before the keyring store, the signer, and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&profile_name) {
+    if profile.chain_id.is_mainnet()
+        && let Some(e) = crate::common::mainnet_write::mainnet_write_build_refusal()
+    {
+        return write_envelope(out, &Envelope::<()>::err(&e), 1);
+    }
+    if let Err(e) =
+        crate::common::profile_access::ensure_cli_write_admitted(&profile, &profile_name)
+    {
         return write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
 
@@ -1641,6 +1646,163 @@ pub(crate) mod tests {
         reason = "test-only fixture construction"
     )]
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn loaded_protection_survives_missing_or_downgraded_profile() {
+        use stellar_agent_core::profile::{ProtectionSetting, halt, loader};
+        for state in [
+            "missing",
+            "downgraded",
+            "disk-protected",
+            "halted",
+            "unreadable",
+        ] {
+            for stage in 0..1 {
+                let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+                let profile = Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+                    .rpc_url("https://rpc.example.invalid")
+                    .protections(if state == "disk-protected" {
+                        ProtectionSetting::Standard
+                    } else {
+                        ProtectionSetting::MainnetEquivalent
+                    })
+                    .with_noop_engine()
+                    .build();
+                if state == "downgraded" || state == "disk-protected" {
+                    let stored = Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+                        .rpc_url("https://rpc.example.invalid")
+                        .protections(if state == "downgraded" {
+                            ProtectionSetting::Standard
+                        } else {
+                            ProtectionSetting::MainnetEquivalent
+                        })
+                        .with_noop_engine()
+                        .build();
+                    loader::save_to_dir("entry", &stored, &home.path().join("profiles")).unwrap();
+                }
+                if state == "halted" {
+                    halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap())
+                        .unwrap();
+                } else if state == "unreadable" {
+                    std::fs::create_dir_all(home.path().join("profiles/entry.halt")).unwrap();
+                }
+                let mut args = TrustlineArgs {
+                    profile: None,
+                    from: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN".into(),
+                    asset: "USDC".into(),
+                    limit_stroops: None,
+                    classic_base: None,
+                    timeout_seconds: None,
+                    business_id: None,
+                };
+                args.profile = Some("entry".into());
+                args.business_id = Some("admission-control".into());
+
+                let init = std::cell::Cell::new(0);
+                let mut output = Vec::new();
+                let exit = run_with_dependencies(
+                    &args,
+                    |_| Ok(profile.clone()),
+                    || {
+                        init.set(init.get() + 1);
+                        Err(WalletError::Network(
+                            stellar_agent_core::error::NetworkError::MainnetWriteForbidden,
+                        ))
+                    },
+                    &mut output,
+                )
+                .await;
+                let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(exit, 1);
+                let expected = match state {
+                    "halted" => "profile.halted",
+                    "unreadable" => "profile.halt_unreadable",
+                    _ => "profile.protected_writes_unavailable",
+                };
+                assert_eq!(
+                    result["error"]["code"], expected,
+                    "{state} stage {stage}: {result}"
+                );
+                assert_eq!(init.get(), 0);
+                for path in ["policies", "approvals", "operations", "headless-keyring"] {
+                    assert!(
+                        !home.path().join(path).exists(),
+                        "entry must create no {path}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn classic_structural_refusal_precedes_halt() {
+        use stellar_agent_core::profile::halt;
+        for stage in 0..1 {
+            for bad_flags in [false, true] {
+                let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+                let profile = Profile::builder_mainnet_named(
+                    "entry",
+                    "https://rpc.example.invalid",
+                    "s",
+                    "a",
+                    "n",
+                    "a",
+                )
+                .with_noop_engine()
+                .build();
+                halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap())
+                    .unwrap();
+                let mut args = TrustlineArgs {
+                    profile: None,
+                    from: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN".into(),
+                    asset: "USDC".into(),
+                    limit_stroops: None,
+                    classic_base: None,
+                    timeout_seconds: None,
+                    business_id: None,
+                };
+                args.profile = Some("entry".into());
+
+                let _ = bad_flags;
+                let init = std::cell::Cell::new(0);
+                let mut output = Vec::new();
+                let exit = run_with_dependencies(
+                    &args,
+                    |_| Ok(profile.clone()),
+                    || {
+                        init.set(init.get() + 1);
+                        Err(WalletError::Network(
+                            stellar_agent_core::error::NetworkError::MainnetWriteForbidden,
+                        ))
+                    },
+                    &mut output,
+                )
+                .await;
+                let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                let expected = if !stellar_agent_core::build_info::MAINNET_WRITE {
+                    "network.mainnet_write_forbidden"
+                } else {
+                    "profile.halted"
+                };
+                assert_eq!(exit, 1);
+                assert_eq!(
+                    result["error"]["code"], expected,
+                    "stage {stage}, flags {bad_flags}: {result}"
+                );
+                if expected == "network.mainnet_write_forbidden" {
+                    assert_eq!(
+                        result["error"]["message"],
+                        "this mainnet write is structurally refused"
+                    );
+                }
+                assert_eq!(init.get(), 0);
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -1902,8 +2064,8 @@ pub(crate) mod tests {
         (code, rendered, requests, calls.get())
     }
 
-    /// Without `mainnet-write` a mainnet profile is refused at the write
-    /// context, before the keyring initializer and before any request.
+    /// Without `mainnet-write` a mainnet profile is refused at entry,
+    /// before halt, the keyring initializer and any request.
     #[cfg(not(feature = "mainnet-write"))]
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]

@@ -213,6 +213,53 @@ async fn status(server: &WalletServer) -> Value {
     json
 }
 
+/// Missing mainnet authority permits lookup of a recorded hash, but never settlement.
+#[tokio::test]
+#[serial]
+async fn missing_mainnet_evidence_preserves_recorded_status_lookup() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().unwrap();
+    let rpc = StatusRpc::new("NOT_FOUND", 1);
+    let endpoint = rpc.endpoint().await;
+    let mut profile = Profile::builder_mainnet(
+        endpoint.uri(),
+        "svc",
+        "missing-mainnet-evidence",
+        "n-svc",
+        "n-acct",
+    )
+    .with_noop_engine()
+    .build();
+    profile.submit_timeout_seconds = Some(1);
+    crate::common::install_test_audit_key(&mut profile);
+    let server = WalletServer::new(profile.clone()).unwrap();
+    let name = server.profile_name_for_approval();
+    seed_receipt(&name, ACCOUNT_SEQUENCE + 1, 0);
+    let receipts = ReceiptStore::open(&name).unwrap();
+    let before = std::fs::read(receipts.file_path().unwrap()).unwrap();
+    let mut client = super::halt_integration::Client::connect(server).await;
+    let response = client
+        .call(
+            "stellar_transaction_status",
+            serde_json::json!({
+                "chain_id": "stellar:mainnet", "tx_hash": TX_HASH, "retry_recovery": false
+            }),
+        )
+        .await;
+    let result: rmcp::model::CallToolResult =
+        serde_json::from_value(response["result"].clone()).unwrap();
+    let value: Value = serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+    assert_ne!(result.is_error, Some(true), "{value}");
+    assert_eq!(value["data"]["tx_hash"], TX_HASH, "{value}");
+    assert!(!endpoint.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        std::fs::read(receipts.file_path().unwrap()).unwrap(),
+        before
+    );
+    assert_eq!(rpc.sends(), 0);
+    assert!(rows_naming(&profile, "value_action_failed").is_empty());
+}
+
 /// The rows of `kind` naming `ENVELOPE_HASH` in the profile's audit log.
 fn rows_naming(profile: &Profile, kind: &str) -> Vec<Value> {
     std::fs::read_to_string(&profile.audit_log_path)

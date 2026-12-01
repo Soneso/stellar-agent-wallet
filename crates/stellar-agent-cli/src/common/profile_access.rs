@@ -64,6 +64,16 @@ use stellar_agent_core::profile::name::{
 };
 use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile};
 
+/// Checks the current disk halt and protection state, then the loaded profile's
+/// write latch. A changed or missing file cannot weaken loaded protection.
+pub(crate) fn ensure_cli_write_admitted(profile: &Profile, name: &str) -> Result<(), WalletError> {
+    stellar_agent_core::profile::halt::ensure_not_halted(name)?;
+    stellar_agent_core::profile::protections::runtime_write_latch(
+        name,
+        profile.protection_requirements(),
+    )
+}
+
 /// The wire code a name mismatch carries, on every surface and both rendering
 /// paths.
 ///

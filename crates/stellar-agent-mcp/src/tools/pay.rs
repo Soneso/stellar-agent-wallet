@@ -1182,11 +1182,7 @@ impl WalletServer {
         args: StellarPayArgs,
         toolset: Option<ToolsetPreparationContext>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        #[cfg(not(feature = "mainnet-write"))]
-        if self.context.chain_id.is_mainnet()
-            && let Err(result) = self
-                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
-        {
+        if let Some(result) = self.write_entry_refusal("stellar_pay", None) {
             return Ok(result);
         }
         // Starting at entry bounds the primary identity check, the readiness
@@ -1993,6 +1989,9 @@ impl WalletServer {
         args: StellarPayCommitArgs,
         mut toolset: Option<ToolsetPaymentContext>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if let Some(result) = self.write_entry_refusal("stellar_pay_commit", None) {
+            return Ok(result);
+        }
         let mainnet = if self.context.chain_id.is_mainnet() {
             match self
                 .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)

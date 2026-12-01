@@ -166,20 +166,20 @@ Pinned-hash drift check (step 3): the wallet compares the rule's live verifiers 
 ## Smart-account infrastructure
 
 The chain and endpoints come from the resolved profile. Optional `--network` must equal the profile's chain.
-Optional RPC flags override testnet endpoints; a mainnet profile refuses either RPC flag, including equal values.
+Optional RPC flags override standard-testnet endpoints; a protected profile refuses either RPC flag, including equal values.
 Without a secondary flag, the profile's `secondary_rpc_url` applies. RPC flags refuse URLs containing credentials.
 
 Smart-account writes require a secondary RPC on the same network and on a host other than the primary's. The check compares normalized host names. Distinct names can resolve to the same machine; choose independently operated endpoints. Signing refuses unavailable or disagreeing ledger observations. The expiry bound assumes at least one independently operated endpoint reports the chain honestly. Ledger observations may differ by at most two in either order. Signature expiry is 100 ledgers beyond the lower observation. The simulated ledger height must lie between the lower observation minus two and the higher observation plus two, inclusive. A height below this range permits one unsigned re-simulation against the same pair. A height above it, or a replacement outside it, refuses with `simulation.divergence.ledger_skew`. Recovery runs within the same pre-submit deadline.
 
 `rules get`, `rules get-spending-limit`, and all four deployment verbs accept `--profile`. Explicitly named missing profiles refuse.
-Mainnet signers must match `mcp_signer_default.account`, including both signers on `execute`. A placeholder or malformed pin refuses before signing. `rules verify-pins` reads both endpoints from the profile; on testnet, `--rpc-url` and `--secondary-rpc-url` override them.
+Mainnet signers must match `mcp_signer_default.account`, including both signers on `execute`. A placeholder or malformed pin refuses before signing. `rules verify-pins` reads both endpoints from the profile; on standard testnet, `--rpc-url` and `--secondary-rpc-url` override them; protected profiles refuse both flags.
 
 ### Verifier deploy and migration
 
 `smart-account deploy-webauthn-verifier` deploys the OZ WebAuthn-verifier WASM and records its address in the verifier registry (`<canonical_data_root>/networks.toml`). Idempotent: if the registry already holds a same-WASM-hash entry for the network it returns `status: "already_deployed"` with no RPC traffic. Testnet only.
 
 - Deployer source (exactly one): `--deployer-secret-env <VAR>` or `--sign-with-ledger`; `--account-index <INDEX>` default `0`.
-- `--profile` selects the chain and endpoints. `--rpc-url` overrides testnet only and defaults to the profile endpoint. `--fee <STROOPS|auto[:pNN]>` (`auto` = p95; also `auto:p50`/`auto:p75`/`auto:p95`/`auto:p99`; absent uses the command default of 100 stroops, without reading the profile fee, plus the simulated Soroban resource fee). `--timeout-seconds` default `60`.
+- `--profile` selects the chain and endpoints. `--rpc-url` overrides standard-testnet endpoints only; protected profiles refuse it. Without the flag, the profile endpoint applies. `--fee <STROOPS|auto[:pNN]>` (`auto` = p95; also `auto:p50`/`auto:p75`/`auto:p95`/`auto:p99`; absent uses the command default of 100 stroops, without reading the profile fee, plus the simulated Soroban resource fee). `--timeout-seconds` default `60`.
 - `--dry-run` derives the verifier address with no network access or signing; returns `status: "dry_run"`.
 
 ```bash
@@ -221,7 +221,7 @@ stellar-agent smart-account migrate-verifier \
 Rule reads refuse `sa.deployment_failed` for a `Delegated` signer with more than two items or an `External` signer with more than three. They also refuse invalid `policies`/`policy_ids` lists (required, equally sized, unique addresses/`u32` ids). Migration planning also refuses these cases.
 
 - `--account <C>` is required. `--source-account <G>` defaults to a funded account on testnet; on mainnet, supply a funded account for simulation.
-- `--rpc-url` is an optional testnet override; absent, the profile endpoint applies. `--secondary-rpc-url` is accepted, logged with a warning, and ignored. Mainnet profiles refuse both flags. Optional `--network` must match the profile chain; `--profile` selects the profile.
+- `--rpc-url` is an optional standard-testnet override; absent, the profile endpoint applies. `--secondary-rpc-url` is accepted, logged with a warning, and ignored. Protected profiles refuse both flags. Optional `--network` must match the profile chain; `--profile` selects the profile.
 - `--max-scan-id <N>` accepts `1..=10000`, using the profile bound or `50` when absent. `--timeout-seconds` defaults to `60`; `--output` selects the output format.
 
 ### Multicall router registry

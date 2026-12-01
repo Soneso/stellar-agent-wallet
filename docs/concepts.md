@@ -680,14 +680,14 @@ binaries refuse every action that signs or submits, and the MCP server refuses
 every tool that is not read-only:
 
 - The MCP server checks it at the start of every tool call that is not
-  read-only, before any keyring access, policy evaluation, store reload, or
+  read-only, after applicable mainnet build refusal and before call-time keyring access, policy evaluation, store reload, or
   network request. A running server needs no restart: the next call refuses.
-  A call that passed the check before the halt completes.
+  Freshness checkpoints recheck halt before verification reads; a call past its last check can finish.
 - Each CLI verb that signs or submits checks it after loading the profile and
   before reading a signer or sending a request. A verb that passed the check
   before the halt runs to completion.
 
-Both refuse with `profile.halted`, naming the halt time, the reason, and the
+After applicable structural, build, and CLI endpoint refusals, both refuse with `profile.halted`, naming the halt time, the reason, and the
 resume command. A marker that exists but cannot be read refuses with
 `profile.halt_unreadable`: the stop fails closed. On a protected testnet profile
 (`protections = "mainnet-equivalent"`), the same check sites refuse after the
@@ -764,7 +764,7 @@ states. See [Agent payments with MPP](agent-payments.md).
 | Spending-limit policy | A context-rule policy enforcing a rolling-window cap on SEP-41 `transfer` amount, evaluated during authorization on a `CallContract`-scoped rule. |
 | Threshold policy | A context-rule policy requiring at least `N` of the rule's signers to authorize, evaluated by signer COUNT regardless of which specific signers are present. |
 | Weighted-threshold policy | A context-rule policy assigning each signer an independent weight and requiring the sum of the WEIGHTS of the signers present in an authorization to meet a configured threshold. Retuned via `smart-account signers set-weighted-threshold` / `set-signer-weight`: see [Agent delegation](agent-delegation.md#weighted-quorums-for-multiple-agents). |
-| Halt marker | The file `profiles/<name>.halt` that `profile halt` writes and `profile resume` removes. While it exists, every action that signs or submits, and every MCP tool that is not read-only, refuses with `profile.halted`; the CLI verbs that only record or reconcile local state stay usable. `stellar_toolset_invoke` applies the check to the tool its action routes to, so a read-only routed action answers. See [Emergency stop](#emergency-stop). |
+| Halt marker | The file `profiles/<name>.halt` that `profile halt` writes and `profile resume` removes. After applicable structural, build, and CLI endpoint refusals, every action that signs or submits, and every MCP tool that is not read-only, refuses with `profile.halted`; the CLI verbs that only record or reconcile local state stay usable. `stellar_toolset_invoke` applies the check to the tool its action routes to, so a read-only routed action answers. See [Emergency stop](#emergency-stop). |
 | First-invoke gate | A one-time gate on a toolset's first use of a signing-adjacent capability; once approved, a time-boxed grant suppresses only that re-prompt. |
 | Per-action payment approval | Policy-required consent bound to the actual executed payment envelope. |
 

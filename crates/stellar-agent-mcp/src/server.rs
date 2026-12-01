@@ -876,7 +876,7 @@ impl WalletServer {
     /// Newly-minted profiles default to `V1`.
     ///
     /// `init_platform_keyring_store` MUST be called before `WalletServer::new`
-    /// when the server is used in production; see `main.rs` for the correct
+    /// when the server is used in production; see `entry::serve` for the correct
     /// startup order.  Tests call `stellar_agent_test_support::keyring_mock::install`
     /// instead.
     ///
@@ -901,6 +901,8 @@ impl WalletServer {
     /// file. Both builds verify installation bindings for protected profiles
     /// with a verified protections table. Evidence is retained for read access.
     /// A mainnet write context also requires the build capability and mainnet chain.
+    /// Selected Noop construction tolerates unavailable owner-name derivation,
+    /// like unselected Noop; V1 still requires a valid derived namespace.
     ///
     /// # Errors
     /// Returns the errors of [`WalletServer::new`], and
@@ -962,11 +964,17 @@ impl WalletServer {
     ) -> Result<Self, BuildRegistryError> {
         let resolved = selection
             .map(|(source, _)| {
-                profile_name_from_key_ref(&profile).map(|name| {
-                    stellar_agent_core::profile::name::ResolvedProfileName { name, source }
-                })
+                let name = match profile_name_from_key_ref(&profile) {
+                    Ok(name) => name,
+                    Err(_) if profile.policy.engine == PolicyEngineKind::Noop => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                Ok(Some(
+                    stellar_agent_core::profile::name::ResolvedProfileName { name, source },
+                ))
             })
-            .transpose()?;
+            .transpose()?
+            .flatten();
         let (built, policy_path) = build_policy_engine(&profile, policy_dir_override, selection)?;
         let mainnet_context = if stellar_agent_core::build_info::MAINNET_WRITE
             && profile.chain_id.is_mainnet()
@@ -1260,6 +1268,47 @@ impl WalletServer {
             .or_else(|| self.context.secondary_rpc_url.clone()))
     }
 
+    /// Applies structural build refusal to the classic and x402 entries and
+    /// the two toolset payment actions, then the descriptor halt and latch.
+    /// The shared admission and freshness entries use their own names; their
+    /// absent descriptors conservatively require the write halt check.
+    /// Only internal calls omit routing context for these names; transport
+    /// supplies the checked name, preserving unknown-tool behavior.
+    /// Routing uses the original tool and action names.
+    pub(crate) fn write_entry_refusal(
+        &self,
+        tool: &str,
+        action: Option<&str>,
+    ) -> Option<rmcp::model::CallToolResult> {
+        let build_checked = match tool {
+            "mainnet_write_admission" | "verify_mainnet_freshness" => action.is_none(),
+            "stellar_pay"
+            | "stellar_pay_commit"
+            | "stellar_create_account"
+            | "stellar_create_account_commit"
+            | "stellar_claim"
+            | "stellar_claim_commit"
+            | "stellar_trustline"
+            | "stellar_trustline_commit"
+            | "stellar_x402_create_payment"
+            | "stellar_x402_authenticated_payment" => true,
+            ROUTED_HALT_CHECK_TOOL => matches!(action, Some("stellar_pay" | "stellar_pay_commit")),
+            _ => false,
+        };
+        if build_checked
+            && self.security_profile().chain_id.is_mainnet()
+            && !stellar_agent_core::build_info::MAINNET_WRITE
+        {
+            return Some(crate::tools::common::mainnet_write_forbidden_result());
+        }
+        let checked = if tool == ROUTED_HALT_CHECK_TOOL {
+            action.unwrap_or(tool)
+        } else {
+            tool
+        };
+        self.halt_refusal_for_tool(checked)
+    }
+
     /// Returns the halt or write-latch refusal for a call of `tool_name`, or
     /// `None` when the call may proceed.
     ///
@@ -1516,8 +1565,8 @@ impl WalletServer {
 impl ServerHandler for WalletServer {
     /// Dispatches one `tools/call` request.
     ///
-    /// Every tool call passes here. The halt check and the protected-testnet
-    /// write latch run first: a tool whose descriptor is not read-only refuses
+    /// Every tool call passes here. Applicable build refusal precedes the halt
+    /// check and protected-testnet write latch. A non-read-only descriptor refuses
     /// with `profile.halted`, `profile.halt_unreadable`, or
     /// `profile.protected_writes_unavailable` before its handler runs, so
     /// before any keyring access, policy evaluation, store reload, or network
@@ -1535,7 +1584,7 @@ impl ServerHandler for WalletServer {
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         let checked = halt_checked_tool_name(&request.name, request.arguments.as_ref());
-        if let Some(refusal) = self.halt_refusal_for_tool(&checked) {
+        if let Some(refusal) = self.write_entry_refusal(&request.name, Some(&checked)) {
             return Ok(refusal);
         }
         let tool = request.name.clone();
@@ -1846,8 +1895,7 @@ impl WalletServer {
     /// prerequisite returns `false`, including in feature-off builds.
     ///
     /// # Errors
-    /// The freshness refusal the value tools give,
-    /// `network.mainnet_write_forbidden`.
+    /// The build, halt, loaded-latch, or freshness refusal the value tools give.
     pub(crate) fn settlement_allowed(&self) -> Result<bool, rmcp::model::CallToolResult> {
         if !self.security_profile().chain_id.is_mainnet() {
             return Ok(true);
@@ -1875,6 +1923,9 @@ impl WalletServer {
     ) -> Result<MainnetWriteGuard<'_>, rmcp::model::CallToolResult> {
         use crate::tools::common::business_error_result;
         use stellar_agent_network::mainnet::MainnetConsumer;
+        if let Some(refusal) = self.write_entry_refusal("mainnet_write_admission", None) {
+            return Err(refusal);
+        }
         let refuse = |detail| {
             business_error_result(
                 "network.mainnet_write_forbidden",
@@ -1926,6 +1977,9 @@ impl WalletServer {
         &self,
         guard: &MainnetWriteGuard<'_>,
     ) -> Result<(), rmcp::model::CallToolResult> {
+        if let Some(refusal) = self.write_entry_refusal("verify_mainnet_freshness", None) {
+            return Err(refusal);
+        }
         use stellar_agent_core::mainnet::enablement::{read_enablement_nonce, verify_enablement};
         use stellar_agent_core::policy::v1::{
             PolicyStateStore,
@@ -2063,7 +2117,7 @@ impl WalletServer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -2074,6 +2128,519 @@ mod tests {
     use stellar_agent_core::profile::schema::{MINIMUM_FLOOR, Profile};
 
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn admission_refusal_records_its_own_entry_name() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let server = WalletServer::new(
+            Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+                .with_noop_engine()
+                .build(),
+        )
+        .unwrap();
+        halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap()).unwrap();
+        let (capture, _guard) =
+            stellar_agent_test_support::log_capture::WarningCapture::capture(None);
+        assert!(
+            server
+                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+                .is_err()
+        );
+        let events = capture.seen();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["tool"], "mainnet_write_admission");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn freshness_entry_retains_build_precedence() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let server = WalletServer::new(
+            Profile::builder_mainnet_named(
+                "entry",
+                "https://rpc.example.invalid",
+                "s",
+                "a",
+                "n",
+                "a",
+            )
+            .with_noop_engine()
+            .build(),
+        )
+        .unwrap();
+        halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap()).unwrap();
+        let result = server
+            .write_entry_refusal("verify_mainnet_freshness", None)
+            .unwrap();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            if stellar_agent_core::build_info::MAINNET_WRITE {
+                "profile.halted"
+            } else {
+                "network.mainnet_write_forbidden"
+            }
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn internal_entry_names_keep_unknown_tool_transport_behavior() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let server = WalletServer::new(
+            Profile::builder_mainnet_named(
+                "entry",
+                "https://rpc.example.invalid",
+                "s",
+                "a",
+                "n",
+                "a",
+            )
+            .with_noop_engine()
+            .build(),
+        )
+        .unwrap();
+        halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap()).unwrap();
+        for tool in ["mainnet_write_admission", "verify_mainnet_freshness"] {
+            let response = call_over_transport(server.clone(), tool, serde_json::json!({})).await;
+            let result = serde_json::from_value(response["result"].clone()).unwrap();
+            assert_eq!(
+                crate::tools::common::assert_business_envelope(&result).0,
+                "profile.halted",
+                "{tool}: {response}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn classic_x402_and_toolset_entries_share_build_halt_precedence() {
+        use crate::tools::mainnet_entry_refusal_tests::{
+            entry_arguments, entry_read_hooks, entry_state, startup_write_cases,
+        };
+        use std::sync::atomic::Ordering;
+        use stellar_agent_core::profile::{ProtectionSetting, halt};
+        for (mainnet, protected, halted, downgraded) in [
+            (true, false, true, false),
+            (false, false, true, false),
+            (false, true, true, false),
+            (false, true, false, false),
+            (false, true, true, true),
+            (false, true, false, true),
+        ] {
+            for (tool, args) in startup_write_cases(if mainnet {
+                "stellar:mainnet"
+            } else {
+                "stellar:testnet"
+            }) {
+                if matches!(
+                    tool,
+                    "stellar_rule_create_commit" | "stellar_sep43_sign_and_submit_transaction"
+                ) {
+                    continue;
+                }
+                let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+                stellar_agent_test_support::keyring_mock::install().unwrap();
+                let profile = if mainnet {
+                    Profile::builder_mainnet_named(
+                        "entry",
+                        "https://rpc.example.invalid",
+                        "s",
+                        "a",
+                        "n",
+                        "a",
+                    )
+                    .with_noop_engine()
+                    .build()
+                } else {
+                    Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+                        .protections(if protected {
+                            ProtectionSetting::MainnetEquivalent
+                        } else {
+                            ProtectionSetting::Standard
+                        })
+                        .with_noop_engine()
+                        .build()
+                };
+                let reads = entry_read_hooks(&profile);
+                let server = WalletServer::new(profile).unwrap();
+                if downgraded {
+                    let standard = Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+                        .with_noop_engine()
+                        .build();
+                    stellar_agent_core::profile::loader::save_to_dir(
+                        "entry",
+                        &standard,
+                        &home.path().join("profiles"),
+                    )
+                    .unwrap();
+                }
+                if halted {
+                    halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap())
+                        .unwrap();
+                }
+                reads.store(0, Ordering::SeqCst);
+                let state = entry_state(home.path());
+                let clients = stellar_agent_network::client::constructions_on_this_thread();
+                let mutations =
+                    stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
+                for args in entry_arguments(tool, &args) {
+                    let response = call_over_transport(server.clone(), tool, args).await;
+                    let result = serde_json::from_value(response["result"].clone()).unwrap();
+                    let (code, message, _) =
+                        crate::tools::common::assert_business_envelope(&result);
+                    let expected = if mainnet && !stellar_agent_core::build_info::MAINNET_WRITE {
+                        "network.mainnet_write_forbidden"
+                    } else if halted {
+                        "profile.halted"
+                    } else {
+                        "profile.protected_writes_unavailable"
+                    };
+                    assert_eq!(code, expected, "{tool}: {response}");
+                    if expected == "network.mainnet_write_forbidden" {
+                        assert_eq!(message, "this mainnet write is structurally refused");
+                    }
+                    assert_eq!(reads.load(Ordering::SeqCst), 0, "{tool}");
+                    assert_eq!(entry_state(home.path()), state, "{tool}");
+                    assert!(mutations.mutations().is_empty(), "{tool}");
+                    assert_eq!(
+                        stellar_agent_network::client::constructions_on_this_thread(),
+                        clients,
+                        "{tool}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn transport_entry_precedes_deserialization() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let server = WalletServer::new(
+            Profile::builder_mainnet_named(
+                "entry",
+                "https://rpc.example.invalid",
+                "s",
+                "a",
+                "n",
+                "a",
+            )
+            .with_noop_engine()
+            .build(),
+        )
+        .unwrap();
+        stellar_agent_core::profile::halt::write_halt(
+            home.path(),
+            "entry",
+            &stellar_agent_core::profile::halt::HaltMarker::now(None).unwrap(),
+        )
+        .unwrap();
+        let response = call_over_transport(server, "stellar_pay", serde_json::json!({})).await;
+        assert!(
+            response.get("error").is_none(),
+            "admission must precede argument deserialization: {response}"
+        );
+        let result = serde_json::from_value(response["result"].clone()).unwrap();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            if stellar_agent_core::build_info::MAINNET_WRITE {
+                "profile.halted"
+            } else {
+                "network.mainnet_write_forbidden"
+            }
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn settlement_and_current_policy_preserve_missing_evidence_fallbacks() {
+        use crate::tools::mainnet_entry_refusal_tests::entry_read_hooks;
+        use std::sync::atomic::Ordering;
+        use stellar_agent_core::profile::{ProtectionSetting, halt};
+        for (mainnet, protected) in [(true, true), (false, true), (false, false)] {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let profile = if mainnet {
+                Profile::builder_mainnet_named(
+                    "entry",
+                    "https://rpc.example.invalid",
+                    "s",
+                    "a",
+                    "n",
+                    "a",
+                )
+                .with_noop_engine()
+                .build()
+            } else {
+                Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+                    .protections(if protected {
+                        ProtectionSetting::MainnetEquivalent
+                    } else {
+                        ProtectionSetting::Standard
+                    })
+                    .with_noop_engine()
+                    .build()
+            };
+            let reads = entry_read_hooks(&profile);
+            let server = WalletServer::new(profile).unwrap();
+            reads.store(0, Ordering::SeqCst);
+            for halted in [false, true] {
+                if halted {
+                    halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap())
+                        .unwrap();
+                }
+                assert_eq!(server.settlement_allowed().unwrap(), !mainnet);
+                assert!(server.current_mainnet_policy().is_none());
+                assert_eq!(reads.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn entry_barrier_preserves_preparation_and_read_exceptions() {
+        use stellar_agent_core::profile::halt;
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let profile = Profile::builder_mainnet_named(
+            "entry",
+            "https://rpc.example.invalid",
+            "s",
+            "a",
+            "n",
+            "a",
+        )
+        .with_noop_engine()
+        .build();
+        let server = WalletServer::new(profile).unwrap();
+        for tool in [
+            "stellar_pay",
+            "stellar_claim",
+            "stellar_trustline",
+            "stellar_create_account",
+        ] {
+            assert_eq!(
+                server.write_entry_refusal(tool, None).is_none(),
+                stellar_agent_core::build_info::MAINNET_WRITE,
+                "{tool}: preparation needs no context"
+            );
+        }
+        halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap()).unwrap();
+        for action in [
+            None,
+            Some("unknown"),
+            Some("stellar_claim"),
+            Some("stellar_create_account"),
+            Some("stellar_trustline"),
+            Some("stellar_x402_create_payment"),
+            Some("stellar_x402_authenticated_payment"),
+            Some("stellar_pay\n"),
+            Some("stellar_sep43_get_network\n"),
+        ] {
+            let result = server.write_entry_refusal("stellar_toolset_invoke", action);
+            assert!(
+                result.is_some(),
+                "{action:?}: conservative halt refusal required"
+            );
+            let result = result.unwrap();
+            assert_eq!(
+                crate::tools::common::assert_business_envelope(&result).0,
+                "profile.halted",
+                "{action:?}"
+            );
+            if let Some(action) = action {
+                let response = call_over_transport(
+                    server.clone(),
+                    "stellar_toolset_invoke",
+                    serde_json::json!({"toolset":"absent","action":action,"args":{}}),
+                )
+                .await;
+                let result = serde_json::from_value(response["result"].clone()).unwrap();
+                assert_eq!(
+                    crate::tools::common::assert_business_envelope(&result).0,
+                    "profile.halted",
+                    "transport action {action}"
+                );
+                let result = crate::tools::mainnet_entry_refusal_tests::call_direct(
+                    &server,
+                    "stellar_toolset_invoke",
+                    serde_json::json!({"toolset":"absent","action":action,"args":{}}),
+                )
+                .await;
+                assert_eq!(
+                    crate::tools::common::assert_business_envelope(&result).0,
+                    "profile.halted"
+                );
+            }
+        }
+        assert!(
+            server
+                .write_entry_refusal("stellar_sep43_get_network", None)
+                .is_none()
+        );
+        for arguments in [
+            serde_json::json!({"toolset":"absent","args":{}}),
+            serde_json::json!({"toolset":"absent","action":null,"args":{}}),
+            serde_json::json!({"toolset":"absent","action":7,"args":{}}),
+        ] {
+            let response =
+                call_over_transport(server.clone(), "stellar_toolset_invoke", arguments).await;
+            let result = serde_json::from_value(response["result"].clone()).unwrap();
+            assert_eq!(
+                crate::tools::common::assert_business_envelope(&result).0,
+                "profile.halted"
+            );
+        }
+        assert!(
+            server
+                .write_entry_refusal("stellar_toolset_invoke", Some("stellar_sep43_get_network"))
+                .is_none()
+        );
+        let response = call_over_transport(
+            server.clone(),
+            "stellar_sep43_get_network",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(response.get("error").is_none(), "{response}");
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        halt::clear_halt(home.path(), "entry").unwrap();
+        for action in [
+            "stellar_claim",
+            "stellar_create_account",
+            "stellar_trustline",
+            "stellar_x402_create_payment",
+            "stellar_x402_authenticated_payment",
+            "unknown",
+            "stellar_rule_create_commit",
+            "stellar_sep43_sign_and_submit_transaction",
+        ] {
+            assert!(
+                server
+                    .write_entry_refusal("stellar_toolset_invoke", Some(action))
+                    .is_none(),
+                "{action}: unrelated actions retain routing"
+            );
+            let result = crate::tools::mainnet_entry_refusal_tests::call_direct(
+                &server,
+                "stellar_toolset_invoke",
+                serde_json::json!({"toolset":"absent","action":action,"args":{}}),
+            )
+            .await;
+            let (code, _, _) = crate::tools::common::assert_business_envelope(&result);
+            assert_eq!(
+                code,
+                if action == "stellar_rule_create_commit" {
+                    "network.mainnet_write_forbidden"
+                } else {
+                    "policy.engine_required"
+                },
+                "{action}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn selected_noop_startup_tolerates_unavailable_owner_namespace() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let mut profile = Profile::builder_testnet_named("operator", "s", "a", "n", "a")
+            .with_noop_engine()
+            .build();
+        profile.policy_owner_key_id.service = "custom".to_owned();
+        assert!(WalletServer::new(profile.clone()).is_ok());
+        let server = WalletServer::new_with_selection(
+            profile.clone(),
+            stellar_agent_core::profile::name::ProfileNameSource::Flag,
+            &home.path().join("profiles"),
+        )
+        .expect("selected Noop tolerates the same unavailable namespace as unselected Noop");
+        assert!(server.verified_policy.is_none());
+        assert!(server.enablement.is_none());
+        assert!(server.mainnet_context.is_none());
+        let result =
+            call_over_transport(server, "stellar_sep43_get_network", serde_json::json!({})).await;
+        assert_ne!(result["result"]["isError"], true);
+        assert!(result.get("error").is_none(), "{result}");
+        profile.policy.engine = PolicyEngineKind::V1;
+        assert!(
+            WalletServer::new_with_selection(
+                profile,
+                stellar_agent_core::profile::name::ProfileNameSource::Flag,
+                &home.path().join("profiles"),
+            )
+            .is_err()
+        );
+    }
+
+    pub(crate) async fn call_over_transport(
+        server: WalletServer,
+        tool: &str,
+        arguments: Value,
+    ) -> Value {
+        use rmcp::ServiceExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        let (client, transport) = tokio::io::duplex(1 << 20);
+        let task = tokio::spawn(async move {
+            server
+                .serve(tokio::io::split(transport))
+                .await
+                .unwrap()
+                .waiting()
+                .await
+                .unwrap();
+        });
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let mut result = Value::Null;
+        for request in [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"entry-test","version":"1"}
+            }}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":arguments}}),
+        ] {
+            let mut bytes = serde_json::to_vec(&request).unwrap();
+            bytes.push(b'\n');
+            write.write_all(&bytes).await.unwrap();
+            if request.get("id").is_some() {
+                loop {
+                    let line =
+                        tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap();
+                    let response: Value = serde_json::from_str(&line).unwrap();
+                    if response["id"] == request["id"] {
+                        result = response;
+                        break;
+                    }
+                }
+            }
+        }
+        drop(write);
+        drop(lines);
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap();
+        result
+    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -2162,7 +2729,10 @@ mod tests {
             };
             stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
             let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let enablement_ref = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
             let hooks = [
+                &profile.policy_owner_key_id,
+                &enablement_ref,
                 &profile.mcp_signer_default,
                 &profile.mcp_nonce_key_alias,
                 &profile.attestation_key_id,
@@ -2282,6 +2852,13 @@ mod tests {
             let server = server.unwrap();
             assert!(server.verified_policy.is_some());
             assert_eq!(
+                server
+                    .selection
+                    .as_ref()
+                    .map(|selection| selection.name.as_str()),
+                Some("operator")
+            );
+            assert_eq!(
                 server.enablement.as_ref().map(|record| record.profile()),
                 enabled.then_some("operator")
             );
@@ -2289,6 +2866,12 @@ mod tests {
                 server.mainnet_context.is_some(),
                 mainnet && enabled && stellar_agent_core::build_info::MAINNET_WRITE
             );
+            if server.mainnet_context.is_none() {
+                reads.store(0, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(server.settlement_allowed().unwrap(), !mainnet);
+                assert!(server.current_mainnet_policy().is_none());
+                assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+            }
             use rmcp::ServiceExt as _;
             use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
             let (client_io, server_io) = tokio::io::duplex(1 << 20);
@@ -2450,6 +3033,24 @@ mod tests {
             "stellar_pay_commit"
         );
         assert!(halt_check_applies(None), "an unknown name is halted");
+        for read_only_hint in [false, true] {
+            for value_kind in [ToolValueKind::ReadOnly, ToolValueKind::MovesValue] {
+                let descriptor = ToolDescriptor::from_registration(
+                    &stellar_agent_core::policy::McpToolRegistration {
+                        name: "selector-control",
+                        destructive_hint: false,
+                        read_only_hint,
+                        chain_id_required: false,
+                        value_kind,
+                    },
+                );
+                assert_eq!(
+                    halt_check_applies(Some(&descriptor)),
+                    !(read_only_hint && value_kind == ToolValueKind::ReadOnly),
+                    "both descriptor axes must permit the bypass: {descriptor:?}"
+                );
+            }
+        }
     }
 
     #[test]

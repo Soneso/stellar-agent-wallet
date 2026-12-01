@@ -1,6 +1,6 @@
 //! Network flags assert the chain of the loaded profile.
 //!
-//! Endpoint flags override testnet profiles and are refused on mainnet profiles.
+//! Endpoint flags override standard testnet profiles and refuse protected profiles.
 //! The context always starts with the loaded profile's chain and endpoints.
 //!
 //! # Two-layer mainnet defence
@@ -11,9 +11,10 @@
 //! writes, and multicall. They also cover `vault deposit`, `vault withdraw`,
 //! `trade`, and `pool init`. Each answers `network.mainnet_write_forbidden`
 //! with exit code 1. `pay` and `claim` refuse their staged modes the same
-//! way. Their full mode, sponsored `accounts create` and `trustline` build
-//! the mainnet write context, which refuses with that code in a build without
-//! mainnet writes. The submit layer also checks the endpoint and passphrase.
+//! way. Their full mode, sponsored `accounts create` and `trustline` refuse
+//! with that code in a build without mainnet writes, before endpoint flags
+//! and write halt admission. Network context construction follows the build check.
+//! The submit layer also checks the endpoint and passphrase.
 //! `rules verify-pins`, `signers list`, and `signers refresh` have no
 //! structural refusal: they load no signing key, sign nothing, and write
 //! nothing on chain.
@@ -127,7 +128,7 @@ pub(crate) fn network_context_for_command(
         }
         .into());
     }
-    if profile.chain_id.is_mainnet() {
+    if profile.protection_requirements().is_protected() {
         for (field, value) in [
             ("rpc_url", flags.rpc_url),
             ("secondary_rpc_url", flags.secondary_rpc_url),
@@ -576,6 +577,52 @@ mod flag_rules_tests {
                 ValidationError::ProfileNonOverlayableField { field: "rpc_url" }
             ))
         ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_endpoint_overrides_refuse_before_build_only_effects() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let p = stellar_agent_core::profile::Profile::builder_testnet_named(
+            "flags", "s", "a", "n", "a",
+        )
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .rpc_url("https://primary.example")
+        .build();
+        for (field, override_flags) in [
+            (
+                "rpc_url",
+                EndpointFlags {
+                    rpc_url: Some("https://override.example"),
+                    ..flags()
+                },
+            ),
+            (
+                "secondary_rpc_url",
+                EndpointFlags {
+                    secondary_rpc_url: Some("https://override.example"),
+                    ..flags()
+                },
+            ),
+        ] {
+            let error = network_context_for_command(&p, "flags", override_flags).unwrap_err();
+            assert_eq!(error.code(), "profile.non_overlayable_field");
+            assert!(error.to_string().contains(field));
+            let error = network_context_for_command(
+                &p,
+                "flags",
+                EndpointFlags {
+                    network: Some(TargetNetwork::Mainnet),
+                    ..override_flags
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "profile.network_flag_mismatch");
+        }
+        let context = network_context_for_command(&p, "flags", flags()).unwrap();
+        assert_eq!(context.chain_id, p.chain_id);
+        assert_eq!(context.rpc_url, p.rpc_url);
     }
 
     #[test]
