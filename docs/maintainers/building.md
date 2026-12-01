@@ -770,6 +770,7 @@ See [Licenses](#licenses) for the allow-list posture.
 ```bash
 python3 .github/scripts/check-install-surface.py
 python3 .github/scripts/test-check-install-surface.py
+python3 .github/scripts/test-check-install-surface.py --mutations
 python3 .github/scripts/check-docs-style.py
 python3 .github/scripts/test-check-docs-style.py
 python3 .github/scripts/test-check-docs-style.py --mutations
@@ -783,16 +784,33 @@ pins, and secret-seed procedures, the binstall metadata of the CLI crate, and
 the library-only shape of the MCP crate, which names no executable target and
 no binstall table and is never an install target; its header defines each
 rule. Its self-test runs the check on copies of the tree, with one violation
-injected per case. The docs style self-test also runs 15 mutation controls.
-Each control changes one rule regex or checker guard in a temporary checker
-copy and requires its pinning case to fail. The docs style check applies the
-writing rules of CONTRIBUTING.md to the tracked Markdown files; its header
-defines each rule and the baseline. The Python scripts need Python 3.11 or
-later.
+injected per case. It also runs 9 mutation controls. Each control changes one
+refusal in a temporary checker copy and requires its pinning case to fail. The
+docs style self-test also runs 15 mutation controls. Each control changes one
+rule regex or checker guard in a temporary checker copy and requires its
+pinning case to fail. The docs style check applies the writing rules of
+CONTRIBUTING.md to the tracked Markdown files; its header defines each rule
+and the baseline. The Python scripts need Python 3.11 or later.
 
-The control names, and `all` for every control, are the values accepted by
-`--mutations <control>`. For every row, the pinning case passes on the
-original checker and must break on the mutant:
+The install surface control names, and `all` for every control, are the values
+accepted by `--mutations <control>`. For every row, the pinning case passes on
+the original checker and must break on the mutant:
+
+| Control | Pinning case | Mutation in the checker copy | Expected break |
+| --- | --- | --- | --- |
+| `library-package` | rule 1: install of the MCP package | Disable the library-package refusal | Checker reports no violation |
+| `install-locked` | rule 1: unlocked install | Disable the cargo install lock requirement | Checker reports no violation |
+| `binstall-locked` | rule 1: unlocked binstall | Disable the binstall lock requirement | Checker reports no violation |
+| `binstall-strategies` | rule 1: binstall without --disable-strategies | Disable the required-strategies check | Checker reports no violation |
+| `build-locked` | rule 1: clone block cargo build without --locked | Disable the cargo build lock requirement | Checker reports no violation |
+| `version-pins` | rule 2: doc pin differs | Omit `check_rule_2` | Checker reports no violation |
+| `seed-literals` | rule 3: quoted export | Omit `check_rule_3` | Checker reports no violation |
+| `seed-unset` | rule 3b: missing unset | Omit `check_rule_3b` | Checker reports no violation |
+| `package-metadata` | rule 4: changed pkg-url | Omit `check_rule_4` | Checker reports no violation |
+
+The docs style control names, and `all` for every control, are the values
+accepted by `--mutations <control>`. For every row, the pinning case passes on
+the original checker and must break on the mutant:
 
 | Control | Pinning case | Mutation in the checker copy | Expected break |
 | --- | --- | --- | --- |

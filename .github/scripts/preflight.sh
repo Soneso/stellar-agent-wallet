@@ -145,6 +145,7 @@ self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style
 self-test:test-check-docs-style.py-mutations	python3 .github/scripts/test-check-docs-style.py --mutations	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-gate-tool-versions.sh	bash .github/scripts/test-check-gate-tool-versions.sh	-	install-surface.yml	install-surface	Self-test the gate tool version check
 self-test:test-check-install-surface.py	python3 .github/scripts/test-check-install-surface.py	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
+self-test:test-check-install-surface.py-mutations	python3 .github/scripts/test-check-install-surface.py --mutations	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-no-direct-sasignersetbaselined-emit.sh	bash .github/scripts/test-check-no-direct-sasignersetbaselined-emit.sh	-	ci.yml	release-contracts	Self-test the signer-set baseline gate
 self-test:test-check-proof-matrix.py	python3 .github/scripts/test-check-proof-matrix.py	-	ci.yml	release-contracts	Self-test the proof matrix check
 self-test:test-check-ref-on-main.sh	bash .github/scripts/test-check-ref-on-main.sh	-	ci.yml	release-contracts	Self-test the ref-on-main check
@@ -358,7 +359,10 @@ select_self_tests() {
       select_gate self-test:test-check-docs-style.py-mutations
       ;;
     .github/scripts/check-gate-tool-versions.sh) select_gate self-test:test-check-gate-tool-versions.sh ;;
-    .github/scripts/check-install-surface.py) select_gate self-test:test-check-install-surface.py ;;
+    .github/scripts/check-install-surface.py)
+      select_gate self-test:test-check-install-surface.py
+      select_gate self-test:test-check-install-surface.py-mutations
+      ;;
     .github/scripts/check-no-direct-sasignersetbaselined-emit.sh)
       select_gate self-test:test-check-no-direct-sasignersetbaselined-emit.sh
       ;;
@@ -404,6 +408,12 @@ select_self_tests() {
       if [ -f "$1" ]; then
         select_gate self-test:test-check-docs-style.py
         select_gate self-test:test-check-docs-style.py-mutations
+      fi
+      ;;
+    .github/scripts/test-check-install-surface.py)
+      if [ -f "$1" ]; then
+        select_gate self-test:test-check-install-surface.py
+        select_gate self-test:test-check-install-surface.py-mutations
       fi
       ;;
     .github/scripts/test-*)

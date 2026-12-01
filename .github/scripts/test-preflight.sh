@@ -113,6 +113,7 @@ self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style
 self-test:test-check-docs-style.py-mutations	python3 .github/scripts/test-check-docs-style.py --mutations
 self-test:test-check-gate-tool-versions.sh	bash .github/scripts/test-check-gate-tool-versions.sh
 self-test:test-check-install-surface.py	python3 .github/scripts/test-check-install-surface.py
+self-test:test-check-install-surface.py-mutations	python3 .github/scripts/test-check-install-surface.py --mutations
 self-test:test-check-no-direct-sasignersetbaselined-emit.sh	bash .github/scripts/test-check-no-direct-sasignersetbaselined-emit.sh
 self-test:test-check-proof-matrix.py	python3 .github/scripts/test-check-proof-matrix.py
 self-test:test-check-ref-on-main.sh	bash .github/scripts/test-check-ref-on-main.sh
@@ -1933,8 +1934,8 @@ case_full() {
       *) original=$((original + 1)) ;;
     esac
   done
-  if [ "$original" -ne 69 ] || [ "$added" -ne 6 ]; then
-    fail "the expected registry requires 69 original rows, 2 changelog rows, 1 classifier row, 2 consolidation rows, and 1 source row"
+  if [ "$original" -ne 70 ] || [ "$added" -ne 6 ]; then
+    fail "the expected registry requires 70 original rows, 2 changelog rows, 1 classifier row, 2 consolidation rows, and 1 source row"
   fi
   expect_list --full "${ids[@]}"
 }
