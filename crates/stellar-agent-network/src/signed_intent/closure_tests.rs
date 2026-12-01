@@ -302,7 +302,7 @@ async fn entryless_admission_commits_progress() {
         generation_account(&profile.policy_window_state_key_id.account),
     );
     std::fs::write(dir.path().join("intent.toml"), format!(
-        "chain_id = \"stellar:testnet\"\nrpc_url = \"{PRIMARY}\"\nsecondary_rpc_url = \"{SECONDARY}\"\n",
+        "version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = \"{PRIMARY}\"\nsecondary_rpc_url = \"{SECONDARY}\"\n",
     )).unwrap();
     let store = PersistedWindowStore::at_path(dir.path().join("intent.window"))
         .with_profile_directory("intent", dir.path().to_owned());

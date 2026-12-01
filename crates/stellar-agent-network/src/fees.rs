@@ -12,7 +12,7 @@ use stellar_agent_core::profile::schema::{Profile, ProviderRole};
 use stellar_agent_core::{
     mainnet::verified_policy::VerifiedPolicy,
     policy::v1::schema::DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS,
-    profile::caip2::Caip2,
+    profile::{ProtectionRequirements, caip2::Caip2},
     sac_payment::{ContractTransferFeeCap, SacPaymentError},
 };
 use stellar_rpc_client::{FeeStat, GetFeeStatsResponse};
@@ -370,8 +370,8 @@ pub fn check_built_fee_cap(
 
 /// Selects the signed full transaction fee bound for contract transfers.
 ///
-/// Testnet uses the default when verified metadata has no cap. Mainnet requires
-/// explicit verified consent. Classic per-operation limits do not enter this lookup.
+/// This chain-only compatibility entry applies default protections for `chain`.
+/// Profile-aware callers use [`contract_transfer_fee_cap_for_requirements`].
 ///
 /// # Errors
 /// Returns `validation.contract_transfer_fee_cap_required` on mainnet without
@@ -380,12 +380,34 @@ pub fn contract_transfer_fee_cap(
     chain: Caip2,
     policy: Option<&VerifiedPolicy>,
 ) -> Result<ContractTransferFeeCap, WalletError> {
+    contract_transfer_fee_cap_for_protected(chain.is_mainnet(), policy)
+}
+
+/// Selects the signed full transaction fee bound for contract transfers under `requirements`.
+///
+/// Standard testnet uses the default when verified metadata has no cap. Protected
+/// profiles require owner-verified consent in both builds.
+///
+/// # Errors
+/// Returns `validation.contract_transfer_fee_cap_required` on protected profiles
+/// without a verified cap.
+pub fn contract_transfer_fee_cap_for_requirements(
+    requirements: ProtectionRequirements,
+    policy: Option<&VerifiedPolicy>,
+) -> Result<ContractTransferFeeCap, WalletError> {
+    contract_transfer_fee_cap_for_protected(requirements.is_protected(), policy)
+}
+
+fn contract_transfer_fee_cap_for_protected(
+    protected: bool,
+    policy: Option<&VerifiedPolicy>,
+) -> Result<ContractTransferFeeCap, WalletError> {
     match policy.and_then(VerifiedPolicy::contract_transfer_max_fee_stroops) {
         Some(stroops) => Ok(ContractTransferFeeCap {
             stroops,
             signed: true,
         }),
-        None if chain.is_mainnet() => Err(SacPaymentError::FeeConsentRequired.into()),
+        None if protected => Err(SacPaymentError::FeeConsentRequired.into()),
         None => Ok(ContractTransferFeeCap {
             stroops: DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS,
             signed: false,
@@ -413,13 +435,12 @@ pub fn check_contract_transfer_fee_cap(
 /// Checks a classic per-operation fee against the profile's
 /// `classic_max_fee_per_op_stroops` before a stage signs or sends.
 ///
-/// A fee equal to the cap passes. A profile without a cap passes on testnet;
-/// on mainnet the cap is required, so a fee never reaches the network
-/// unbounded there.
+/// A fee equal to the cap passes. Standard testnet may omit the cap. Protected
+/// profiles (mainnet and protected testnet) require a stored cap in both builds.
 ///
 /// # Errors
 ///
-/// - [`ValidationError::MainnetFeeCapRequired`] for a mainnet profile that
+/// - [`ValidationError::MainnetFeeCapRequired`] for a protected profile that
 ///   sets no cap.
 /// - [`ValidationError::FeeAboveCap`] for a fee above the cap; its text names
 ///   `fee_source`.
@@ -429,7 +450,7 @@ pub fn check_classic_fee_cap(
     profile: &Profile,
 ) -> Result<(), WalletError> {
     match profile.classic_max_fee_per_op_stroops {
-        None if profile.chain_id.is_mainnet() => Err(WalletError::Validation(
+        None if profile.protection_requirements().is_protected() => Err(WalletError::Validation(
             ValidationError::MainnetFeeCapRequired,
         )),
         Some(cap) if per_op > cap => Err(WalletError::Validation(ValidationError::FeeAboveCap {
@@ -449,29 +470,48 @@ pub fn effective_classic_fee_cap(profile: &Profile, signed: u32) -> u32 {
         .map_or(signed, |cap| cap.min(signed))
 }
 
-/// Checks the tighter of the signed and profile classic fee caps.
+/// Selects the effective classic per-operation fee cap for signed write enforcement.
+///
+/// Protected profiles require a signed cap even when `classic_max_fee_per_op_stroops`
+/// is set; when both exist, the smaller bound governs. Standard profiles accept
+/// either cap or none.
 ///
 /// # Errors
-/// Refuses a fee above the effective cap or a mainnet fee without any cap.
+/// Returns [`ValidationError::MainnetFeeCapRequired`] on a protected profile
+/// without a signed cap.
+pub fn select_signed_classic_fee_cap(
+    profile: &Profile,
+    signed: Option<u32>,
+) -> Result<Option<u32>, WalletError> {
+    if profile.protection_requirements().is_protected() && signed.is_none() {
+        return Err(WalletError::Validation(
+            ValidationError::MainnetFeeCapRequired,
+        ));
+    }
+    if let (Some(profile_cap), Some(signed_cap)) = (profile.classic_max_fee_per_op_stroops, signed)
+        && profile_cap > signed_cap
+    {
+        tracing::warn!("profile classic fee cap exceeds signed cap; using signed cap");
+    }
+    Ok(match signed {
+        Some(signed) => Some(effective_classic_fee_cap(profile, signed)),
+        None => profile.classic_max_fee_per_op_stroops,
+    })
+}
+
+/// Checks the tighter of the signed and profile classic fee caps.
+///
+/// Protected profiles require a signed cap through [`select_signed_classic_fee_cap`].
+///
+/// # Errors
+/// Refuses a fee above the effective cap or a protected profile without a signed cap.
 pub fn check_classic_fee_cap_signed(
     per_op: u32,
     fee_source: FeeSource,
     profile: &Profile,
     signed: Option<u32>,
 ) -> Result<(), WalletError> {
-    let cap = match (profile.classic_max_fee_per_op_stroops, signed) {
-        (Some(profile_cap), Some(signed)) => {
-            if profile_cap > signed {
-                tracing::warn!("profile classic fee cap exceeds signed cap; using signed cap");
-            }
-            Some(effective_classic_fee_cap(profile, signed))
-        }
-        (profile, signed) => profile.or(signed),
-    };
-    match cap {
-        None if profile.chain_id.is_mainnet() => Err(WalletError::Validation(
-            ValidationError::MainnetFeeCapRequired,
-        )),
+    match select_signed_classic_fee_cap(profile, signed)? {
         Some(cap) if per_op > cap => Err(WalletError::Validation(ValidationError::FeeAboveCap {
             per_op: DerivedFee::new(per_op, &fee_source),
             cap,
@@ -940,6 +980,258 @@ mod tests {
                 .code(),
                 "fees.percentile_exceeds_cap"
             );
+        }
+    }
+
+    fn protected_testnet(cap: Option<u32>) -> Profile {
+        Profile::builder_testnet_named("fees", "signer", "fees", "nonce", "fees")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .rpc_url("https://rpc.example")
+            .classic_max_fee_per_op_stroops(cap)
+            .build()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_classic_cap_matrix() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let sources = [
+            FeeSource::Selected {
+                percentile: "p95".to_owned(),
+            },
+            FeeSource::Explicit,
+            FeeSource::ExplicitArgument { argument: "fee" },
+            FeeSource::ProfileDefault,
+            FeeSource::CommandDefault,
+            FeeSource::Envelope,
+        ];
+
+        for build_profile in [protected_testnet, mainnet] {
+            // Stored-cap checks refuse absent stored cap in both builds.
+            let missing = build_profile(None);
+            for source in &sources {
+                let err = check_classic_fee_cap(100, source.clone(), &missing).unwrap_err();
+                assert_eq!(err.code(), "validation.mainnet_fee_cap_required");
+                assert!(
+                    err.to_string().contains("protected profile"),
+                    "truthful protected diagnostic: {err}"
+                );
+            }
+            for choice in [
+                ClassicFeeChoice::ProfileDefault,
+                ClassicFeeChoice::Explicit(100),
+                ClassicFeeChoice::Auto(FeePercentile::P95),
+            ] {
+                let err = check_built_fee_cap(100, choice, &missing).unwrap_err();
+                assert_eq!(err.code(), "validation.mainnet_fee_cap_required");
+            }
+
+            // Stored-cap check accepts equality and refuses cap + 1, including u32::MAX.
+            let bounded = build_profile(Some(500));
+            for source in &sources {
+                assert!(check_classic_fee_cap(500, source.clone(), &bounded).is_ok());
+                let err = check_classic_fee_cap(501, source.clone(), &bounded).unwrap_err();
+                assert_eq!(err.code(), "fees.percentile_exceeds_cap");
+            }
+            assert!(check_built_fee_cap(500, ClassicFeeChoice::ProfileDefault, &bounded).is_ok());
+            assert_eq!(
+                check_built_fee_cap(501, ClassicFeeChoice::ProfileDefault, &bounded)
+                    .unwrap_err()
+                    .code(),
+                "fees.percentile_exceeds_cap"
+            );
+            let max_cap = build_profile(Some(u32::MAX));
+            assert!(check_classic_fee_cap(u32::MAX, FeeSource::Envelope, &max_cap).is_ok());
+
+            // Signed helper: signed-only passes; both uses min; missing or stored-only refuses.
+            for (stored, signed, effective) in [
+                (None, Some(300), 300),
+                (Some(500), Some(300), 300),
+                (Some(300), Some(500), 300),
+                (Some(300), Some(300), 300),
+                (None, Some(u32::MAX), u32::MAX),
+            ] {
+                let profile = build_profile(stored);
+                for source in &sources {
+                    assert!(
+                        check_classic_fee_cap_signed(effective, source.clone(), &profile, signed)
+                            .is_ok()
+                    );
+                    if let Some(over) = effective.checked_add(1) {
+                        let err =
+                            check_classic_fee_cap_signed(over, source.clone(), &profile, signed)
+                                .unwrap_err();
+                        assert_eq!(err.code(), "fees.percentile_exceeds_cap");
+                    }
+                }
+            }
+        }
+
+        // Standard testnet retains optional cap and fallback behavior.
+        let std_none = testnet(None);
+        assert!(check_classic_fee_cap(u32::MAX, FeeSource::Explicit, &std_none).is_ok());
+        assert!(check_built_fee_cap(u32::MAX, ClassicFeeChoice::ProfileDefault, &std_none).is_ok());
+        assert!(
+            check_classic_fee_cap_signed(u32::MAX, FeeSource::Envelope, &std_none, None).is_ok()
+        );
+        let std_stored = testnet(Some(200));
+        assert!(check_classic_fee_cap_signed(200, FeeSource::Envelope, &std_stored, None).is_ok());
+        assert_eq!(
+            check_classic_fee_cap_signed(201, FeeSource::Envelope, &std_stored, None)
+                .unwrap_err()
+                .code(),
+            "fees.percentile_exceeds_cap"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_signed_cap_fallback_contract() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        // Protected profiles require a signed cap even when a stored cap exists.
+        for profile in [
+            protected_testnet(None),
+            protected_testnet(Some(100)),
+            mainnet(None),
+            mainnet(Some(100)),
+        ] {
+            let err =
+                check_classic_fee_cap_signed(100, FeeSource::Envelope, &profile, None).unwrap_err();
+            assert_eq!(err.code(), "validation.mainnet_fee_cap_required");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_contract_cap_requires_verified_consent() {
+        use ed25519_dalek::SigningKey;
+        use stellar_agent_core::policy::v1::{
+            PolicyEngineV1,
+            canonical::canonical_bytes,
+            criteria::state_store::PolicyStateStore,
+            loader::load_signed_policy_text,
+            signature::{digest, sign},
+            verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+        };
+        use stellar_agent_core::profile::ProtectionSetting;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.toml");
+        let window = dir.path().join("state.window");
+        let key = SigningKey::from_bytes(&[31; 32]);
+        let public = key.verifying_key().to_bytes();
+
+        let standard_testnet =
+            ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::Standard))
+                .unwrap();
+        let prot_testnet = ProtectionRequirements::derive(
+            Caip2::Testnet,
+            Some(ProtectionSetting::MainnetEquivalent),
+        )
+        .unwrap();
+        let prot_mainnet = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
+
+        // Standard testnet defaults without verified policy.
+        assert_eq!(
+            contract_transfer_fee_cap_for_requirements(standard_testnet, None).unwrap(),
+            ContractTransferFeeCap {
+                stroops: DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS,
+                signed: false,
+            }
+        );
+
+        // Protected testnet and mainnet both refuse without verified policy in both builds.
+        for req in [prot_testnet, prot_mainnet] {
+            assert_eq!(
+                contract_transfer_fee_cap_for_requirements(req, None)
+                    .unwrap_err()
+                    .code(),
+                "validation.contract_transfer_fee_cap_required"
+            );
+        }
+
+        let load_profile = testnet(Some(100));
+        for cap in [None, Some(0), Some(750_000), Some(u32::MAX)] {
+            let field = cap.map_or_else(String::new, |value| {
+                format!("contract_transfer_max_fee_stroops = {value}\n")
+            });
+            let body = format!("version = 2\nscope = \"profile:fees\"\nsequence = 1\n{field}");
+            let signed = format!(
+                "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+                stellar_strkey::ed25519::PublicKey(public),
+                stellar_agent_core::hex::encode(&sign(
+                    &digest(&canonical_bytes(&body).unwrap()),
+                    &key
+                ))
+            );
+            std::fs::write(&path, &signed).unwrap();
+            let verified = load_verified_policy(
+                &PolicyLoad {
+                    path: &path,
+                    profile: &load_profile,
+                    profile_name: "fees",
+                    owner_pubkey: &public,
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: &window,
+                },
+                PolicyStateStore::new(),
+                PinMode::CompareOnly,
+            )
+            .unwrap();
+            let document =
+                load_signed_policy_text(&signed, "fees", &public, &load_profile.network_passphrase)
+                    .unwrap();
+            let descriptive = VerifiedPolicy::for_test(
+                [0; 32],
+                std::sync::Arc::new(PolicyEngineV1::new(document, "fees".into())),
+            );
+
+            for req in [prot_testnet, prot_mainnet] {
+                assert_eq!(
+                    contract_transfer_fee_cap_for_requirements(req, Some(&descriptive))
+                        .unwrap_err()
+                        .code(),
+                    "validation.contract_transfer_fee_cap_required"
+                );
+                match cap {
+                    Some(expected) => {
+                        let selected =
+                            contract_transfer_fee_cap_for_requirements(req, Some(&verified))
+                                .unwrap();
+                        assert_eq!(
+                            selected,
+                            ContractTransferFeeCap {
+                                stroops: expected,
+                                signed: true,
+                            }
+                        );
+                        assert!(
+                            check_contract_transfer_fee_cap(u64::from(expected), selected).is_ok()
+                        );
+                        assert_eq!(
+                            check_contract_transfer_fee_cap(u64::from(expected) + 1, selected)
+                                .unwrap_err()
+                                .code(),
+                            "validation.contract_transfer_fee_exceeded"
+                        );
+                    }
+                    None => assert_eq!(
+                        contract_transfer_fee_cap_for_requirements(req, Some(&verified))
+                            .unwrap_err()
+                            .code(),
+                        "validation.contract_transfer_fee_cap_required"
+                    ),
+                }
+            }
         }
     }
 }

@@ -209,11 +209,11 @@ After merging, the loader resolves derived fields and validates:
   file without `rpc_url` fails the load with
   `validation.mainnet_rpc_url_required`.
 - `rpc_url`, `secondary_rpc_url`, and `oracle_provider_url` follow one
-  endpoint rule. Each must be an `http` or `https` URL. On mainnet, each must
+  endpoint rule. Each must be an `http` or `https` URL. On protected profiles, each must
   be an `https` URL with no username or password; there is no plaintext
   exception for a loopback address. A value that breaks the rule fails the
   load with `validation.config_invalid`, and the message names the field, not
-  the URL. A local development endpoint over plain HTTP belongs on a testnet
+  the URL. A local development endpoint over plain HTTP belongs on a standard testnet
   profile. A provider key in the URL path or query passes this rule and stays
   in the file; a `credential` in the role's provider record keeps it in the
   keyring (see [Provider credentials](#provider-credentials)).
@@ -224,7 +224,7 @@ After merging, the loader resolves derived fields and validates:
   proxies are not supported. The `stellar.toml` fetch still resolves the home
   domain locally before sending the request through the proxy.
 
-- Provider records must match their role's URL and satisfy the chain's
+- Provider records must match their role's URL and satisfy the profile's protection
   independence rules in [Provider attestations](#provider-attestations) and
   the credential rules in [Provider credentials](#provider-credentials).
 - `audit_log_path` defaults to the OS-conventional per-profile location
@@ -290,7 +290,7 @@ secret.
 | `version` | integer | yes | none | Schema version. Must be `3` for a protected testnet profile (`protections = "mainnet-equivalent"`) and `2` for every other valid profile. |
 | `chain_id` | string (CAIP-2) | yes | none | `stellar:testnet` or `stellar:mainnet`. Drives passphrase resolution and the mainnet-write gate. |
 | `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and refuses signing and submission actions with `profile.protected_writes_unavailable`. Not overlayable. |
-| `rpc_url` | string (URL) | on mainnet | testnet endpoint | Profile endpoint used by transaction commands. Omitted testnet values use `https://soroban-testnet.stellar.org`. Mainnet has no default endpoint, so a mainnet profile must set this field. Follows the endpoint rule in [Loader source order](#loader-source-order): `http` or `https`, and on mainnet `https` with no username or password. Mainnet and protected testnet profiles refuse endpoint flags and overlays. `[providers.primary]` names its operator and host and can name a keyring credential for this endpoint. |
+| `rpc_url` | string (URL) | on mainnet | testnet endpoint | Profile endpoint used by transaction commands. Omitted testnet values use `https://soroban-testnet.stellar.org`. Mainnet has no default endpoint, so a mainnet profile must set this field. Follows the endpoint rule in [Loader source order](#loader-source-order): `http` or `https`, and on protected profiles `https` with no username or password. Mainnet and protected testnet profiles refuse endpoint flags and overlays. `[providers.primary]` names its operator and host and can name a keyring credential for this endpoint. |
 | `network_passphrase` | string | resolved | from `chain_id` | The Stellar network passphrase. Resolved from `chain_id`; **not overridable** from the TOML or overlays. Surfaced for callers. |
 
 ### Signer and nonce references
@@ -300,10 +300,10 @@ secret.
 | `[mcp_signer_default]` | keyring ref | yes | none | Keyring entry for the default MCP signer seed. Its `account` is the signer identity: `signer_from_keyring` verifies the loaded seed derives to it, so `account` must be the signer's G-strkey (public address), not a placeholder. Populate the entry with [`profile enroll-signer`](cli-reference/profile-and-governance.md#profile-enroll-signer). |
 | `[mcp_nonce_key_alias]` | keyring ref | yes | none | Keyring entry for the HMAC nonce key. Here `account` is only a coordinate label. |
 
-The protected identity beside the seed names its profile and chain. On mainnet
-it also names its established owner and carries that owner's signature over
-the binding and seed coordinate. Mainnet signing requires this owner binding;
-message signing on every chain refuses a binding to another profile or chain.
+The identity beside the seed names its profile and actual chain. Both protected
+chains require an independently established owner and that owner's signature
+over the binding and seed coordinate before signer access, in either build.
+Message signing on every chain refuses a binding to another profile or chain.
 Binding or rebinding an enrolled mainnet signer requires the owner's seed to sign its identity binding.
 The owner key must differ from the signer key.
 
@@ -314,7 +314,7 @@ The owner key must differ from the signer key.
 | `cross_check_threshold_stroops` | integer | no | `0` | Native threshold; see below. |
 | `[cross_check_thresholds]` | table | no | empty | Asset thresholds; standard-testnet-only overlay. |
 | `classic_fee_per_op_stroops` | integer | no | unset (`100`) | Per-operation fee, in stroops, when no fee is passed. MCP `stellar_pay`, `stellar_create_account`, and `stellar_trustline` use it without a `fee` argument. MCP `stellar_claim` takes no `fee` argument and always uses it. CLI `trustline` uses it without `--fee`, and `pool init` uses it. CLI `pay`, `claim`, sponsored `accounts create`, and `accounts deploy-c` do not read it and use their command default of 100. When unset, the readers use 100. |
-| `classic_max_fee_per_op_stroops` | integer | mainnet, at action time | unset (no cap) | Per-operation fee cap, in stroops; see below. |
+| `classic_max_fee_per_op_stroops` | integer | protected profiles, at action time | unset (no cap) | Per-operation fee cap, in stroops; see below. |
 | `submit_timeout_seconds` | integer | no | `60` | How long the wallet waits for the send and the confirmation poll. CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` use it without `--timeout-seconds`. Each CLI endpoint identity check and readiness check gets its own 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends that submission budget with `network.mainnet_authorization_refused`. |
 
 CLI `pay` and `claim` check the cap in the full pipeline, `--build-only`,
@@ -328,11 +328,11 @@ up per operation, against the cap.
 The cap applies to the resolved auto-selected, explicit, profile, or command
 fee, or the decoded envelope fee. A fee equal to the cap passes. A fee above
 it refuses with `fees.percentile_exceeds_cap`, naming the fee's source.
-Mainnet action checks use the smaller signed/profile cap, or the one available
-value. A higher profile value warns. The enabled-policy minimum requires the
-signed cap even when a profile cap exists. MCP preparation uses this effective
-cap too. The resolver checks it independently when authorizing the action.
-A missing effective cap reports `validation.mainnet_fee_cap_required`.
+Protected profiles require a signed classic fee cap for write, commit, and SEP-43 checks even when the profile sets one.
+When both exist, the smaller value governs, and a higher profile value warns.
+Unsigned MCP preparation requires the profile cap when no signed policy is loaded, and standard profiles keep stored-only or absent fallback.
+The enabled-policy minimum requires the signed cap, and the resolver checks it independently when authorizing the action.
+A missing required cap reports `validation.mainnet_fee_cap_required`.
 A total-fee overflow reports `validation.fee_total_overflow`. Resolver fee
 failures become `network.mainnet_authorization_refused`.
 `profile init --network mainnet` writes `10000`. The cap never lowers the bid.
@@ -347,16 +347,16 @@ Mainnet excludes staged modes and pool submission.
 
 The native threshold is `max(cross_check_threshold_stroops, 10_000_000_000)`
 stroops. The floor is 1000 XLM, so zero also means 1000 XLM.
-On mainnet a value above the signed native threshold, or above 1000 XLM
+On protected profiles, a value above the signed native threshold, or above 1000 XLM
 without one, does not apply; see the composition below.
 Payment and account-creation stages require a witness at or above their threshold.
 They use the source debit or starting balance. A payment without a memo to a G
 account requires one whenever an oracle is configured, including below
-threshold on testnet; a payment with a memo, or to an M address, requires one
+threshold on standard testnet; a payment with a memo, or to an M address, requires one
 only at or above its threshold.
 Trustline changes, claims, and pool initialization are unvalued: they require a
-witness whenever an oracle is configured. Without an oracle, testnet reports
-`skipped`; the mainnet requirement rule refuses `network.witness_unavailable`.
+witness whenever an oracle is configured. Without an oracle, standard testnet reports
+`skipped`; protected profiles refuse with `network.witness_unavailable`.
 A mainnet profile without an oracle refuses before that rule, with
 `profile.mainnet_oracle_required`.
 Caller checks do not replace the resolver's bound witness checks.
@@ -375,14 +375,14 @@ the unsigned transfer before the payer signs. Opaque staged envelopes and the
 SEP-43 signing tools remain uncovered.
 
 On an enabled profile, signed and profile thresholds combine per asset using
-the smaller value. A profile threshold above a signed one warns. On mainnet a
+the smaller value. A profile threshold above a signed one warns. On protected profiles, a
 threshold never exceeds the value that applies without a profile value: the
 signed threshold, else 1000 XLM for XLM and its SAC, else none. An unsigned
 profile value therefore only lowers a threshold. Without a signed native
 threshold, XLM uses at most 1000 XLM whatever `cross_check_threshold_stroops`
 says. Every other asset without a signed threshold has none and refuses, whatever
 the profile sets. Such a profile value above 1000 XLM, or for such an asset, is not
-applied, and no warning is logged. Off mainnet one available value suffices.
+applied, and no warning is logged. On standard testnet, one available value suffices.
 Another asset's threshold never covers a missing one. A signed threshold is a
 positive TOML integer or a positive decimal string within the i128 range.
 Signed threshold keys are pinned asset identities. Classic assets and their SAC
@@ -392,10 +392,9 @@ native-SAC aliases refuse.
 The legacy key `usd_threshold` also sets the native threshold. Setting both
 names across the file, environment, or CLI sources refuses as a duplicate field.
 
-`[cross_check_thresholds]` sets per-asset thresholds in base units. On mainnet
-it only lowers a threshold that `[mainnet.cross_check_thresholds]` of the
-signed policy sets for the asset; a mainnet token threshold needs that signed
-entry. Keys are case-sensitive `CODE:ISSUER` identities or canonical contract
+`[cross_check_thresholds]` sets per-asset thresholds in base units. On protected profiles,
+it only lowers a threshold that the signed policy sets for the asset; a protected
+token threshold needs that signed entry. Keys are case-sensitive `CODE:ISSUER` identities or canonical contract
 addresses (`C...`).
 Native aliases, including `native` and `xlm` in any case, are refused.
 CLI `pay`, `claim`, and `accounts create` report the refusal as `profile.load_failed`, and `profile show` as `validation.config_invalid`.
@@ -405,17 +404,20 @@ Naming both identities for one asset refuses the load.
 Values are non-negative integers or ASCII digit strings within the `i128` range.
 The string form supports values above TOML's integer range.
 
-On mainnet, a token without a signed threshold refuses with
-`network.witness_unavailable`, including a memo-less payment. On testnet, a
+On protected profiles, a token without a signed threshold refuses with
+`network.witness_unavailable`, including a memo-less payment. On standard testnet, a
 payment with a memo and no asset threshold skips the comparison with reason
 `no_threshold_for_asset`.
 The rule above for a payment without a memo to a G account takes precedence on
-testnet.
-A skipped or not-required outcome makes no oracle comparison of any kind.
+standard testnet.
+A skipped or not-required outcome supplies no full oracle witness comparison.
+On protected profiles, bound Soroban checks still verify the oracle identity and
+compare its latest ledger with the primary ledger and signature expiration before
+returning `not_required` below threshold.
 
 This example sets thresholds for two different tokens: the classic EURC asset
-and the USDC Stellar Asset Contract. On mainnet these values only lower the
-thresholds that `[mainnet.cross_check_thresholds]` signs for the same assets.
+and the USDC Stellar Asset Contract. On protected profiles, these values only lower the
+thresholds that the signed policy sets for the same assets.
 
 ```toml
 [cross_check_thresholds]
@@ -445,7 +447,7 @@ actual keys (see [Migration and key rotation](#migration-and-key-rotation)).
 | `oracle_provider_url` | URL | for mainnet enablement and mainnet writes | unset | Oracle witness endpoint, with its `providers.oracle` record. Mainnet reads run without it; see below. |
 | `mcp_disabled` | bool | no | `false` | When `true`, the `stellar-agent-mcp` server refuses to start with error `mcp.disabled_per_profile`. |
 | `audit_log_path` | string (path) | no | OS-conventional | Path to the per-profile audit log. |
-| `secondary_rpc_url` | string (URL) | no | unset | Secondary endpoint for cross-RPC checks. Every signing `smart-account` verb on testnet, `rules create`, `rules delete`, `rules set-name`, and `multicall` included, requires an effective secondary on a host other than the primary's. It comes from this field or `--secondary-rpc-url`; without one the verb refuses with `smart_account.ledger_witness_unavailable` before the signer loads. `profile init` writes none. Follows the endpoint rule in [Loader source order](#loader-source-order). Mainnet and protected testnet profiles refuse overlays of this field; mainnet reads it from the file only and requires `providers.secondary`, its independence assertion, a host distinct from the primary, and a `[providers.primary]` record. Debug output is redacted. `providers.secondary` can name a keyring credential; the smart-account and DeFi commands that read this endpoint send none. |
+| `secondary_rpc_url` | string (URL) | no | unset | Secondary endpoint for cross-RPC checks. Every signing `smart-account` verb on testnet, `rules create`, `rules delete`, `rules set-name`, and `multicall` included, requires an effective secondary on a host other than the primary's. It comes from this field or `--secondary-rpc-url`; without one the verb refuses with `smart_account.ledger_witness_unavailable` before the signer loads. `profile init` writes none. Follows the endpoint rule in [Loader source order](#loader-source-order). Mainnet and protected testnet profiles refuse overlays of this field; protected profiles read it from the file only and require `providers.secondary`, its independence assertion, a host distinct from the primary, and a `[providers.primary]` record. Debug output is redacted. `providers.secondary` can name a keyring credential; the smart-account and DeFi commands that read this endpoint send none. |
 | `smart_account_max_context_rule_scan_id` | integer | no | engine default | Override for the maximum rule-id scan bound. Rejected at load when above `10000`. |
 | `session_rule_max_horizon_ledgers` | integer | no | engine default | Override for the maximum session-rule lookahead window, in ledgers. Rejected at load when above `10000`. |
 
@@ -454,10 +456,11 @@ actual keys (see [Migration and key rotation](#migration-and-key-rotation)).
 `oracle_provider_url` supplies the oracle for MCP payment and account-creation
 commits. Before signing, the oracle re-reads the ledger entries the decision used.
 Mainnet enablement and mainnet writes require the oracle; mainnet reads run
-without it. A mainnet profile that sets `oracle_provider_url` without its
-`providers.oracle` record does not load: commands report the loader's
-`validation.provider_attestation_invalid`, and `profile enable-mainnet`
-reports `profile.enable_mainnet_precondition` with the loader's message. A
+without it. A protected profile that sets `oracle_provider_url` without its
+`providers.oracle` record does not load in either build. Commands report the
+loader's `validation.provider_attestation_invalid`. On mainnet,
+`profile enable-mainnet` reports `profile.enable_mainnet_precondition` with
+the loader's message. A
 mainnet profile that loads without `oracle_provider_url` is refused with
 `profile.mainnet_oracle_required`: `profile enable-mainnet` refuses before it
 reads a keyring entry and writes no enablement state, and every mainnet
@@ -469,7 +472,7 @@ server keeps the profile it loaded at startup, and its per-call freshness
 check verifies the enablement against the stored profile again, so a removed
 or moved oracle refuses its value tools, status tool and gate pass with
 `network.mainnet_write_forbidden`. Its next start refuses the enablement with
-`profile.mainnet_enablement_invalid: on_disk_oracle_host`. On testnet the oracle is
+`profile.mainnet_enablement_invalid: on_disk_oracle_host`. On standard testnet the oracle is
 optional, and a required witness without one warns.
 
 On mainnet the owner-signed policy binds the oracle host. `profile
@@ -487,9 +490,12 @@ fields.
 For the x402 payment tools, the oracle simulates the same unsigned transfer the
 primary simulated, and the answers are compared before the payer signs.
 Both admitted mainnet x402 tools obtain the required witness before the payer signs.
+On protected profiles, bound Soroban checks also verify the oracle ledger bound below threshold.
 Missing required evidence refuses the payment.
-A mainnet profile requires `providers.oracle`, a host distinct from `rpc_url`,
-and a `[providers.primary]` record. Endpoint validation and URL redaction apply.
+A protected profile with this URL requires `providers.oracle`, a host distinct from `rpc_url`,
+and a `[providers.primary]` record.
+Library witness producers enforce these protected URL and provider rules before reading credentials, building clients, or sending requests.
+Endpoint validation and URL redaction apply.
 `providers.oracle` can name a keyring credential for the endpoint.
 
 Mainnet outcome recovery for authenticated classic attempts uses checked
@@ -523,9 +529,9 @@ Edit the profile file to configure the optional URLs and provider records.
 No CLI flag sets them.
 `profile enroll-rpc-credential` adds `credential` and `placement` to an existing record and changes nothing else.
 A file with mixed line endings is written with LF endings.
-On mainnet, each configured secondary or oracle URL requires its matching record,
+On protected profiles, each configured secondary or oracle URL requires its matching record,
 a true independence assertion, and a host distinct from the primary.
-On mainnet, a configured secondary or oracle URL also requires a `[providers.primary]` record.
+On protected profiles, a configured secondary or oracle URL also requires a `[providers.primary]` record.
 On every chain, a record asserting `independent_of_primary = true` needs a host distinct from the primary.
 Secondary and oracle may share a host and operator; each role keeps its own record.
 
@@ -559,7 +565,7 @@ The check compares hosts only: scheme, port, userinfo, path, query, and fragment
 One provider often serves several hostnames, so a different host does not show a different provider.
 The host predicate is a naming convention, not a proof; the operator attestation carries the responsibility.
 
-On testnet, records may be absent or assert false; present records still need an operator and matching host.
+On standard testnet, records may be absent or assert false; present records still need an operator and matching host.
 Environment and programmatic URL overlays are checked against a present file record.
 Changing such an overlay to another host requires updating the file record.
 CLI endpoint flags are available only on standard testnet profiles. Allowed CLI flags and the `stellar_fee_stats` `rpc_url` input override after loading, are not checked against these records, and get the primary credential only when the value equals the profile's `rpc_url`.
@@ -568,9 +574,9 @@ Remove a role's record when removing its URL; URLs absent together with their re
 Provider records are file-only on every chain and appear in `profile show` and `Debug` because operator and host are not secrets.
 Do not put credentials in these metadata fields.
 `[providers.primary]` names the operator and host of `rpc_url` and may carry a credential; it takes no `independent_of_primary`.
-On mainnet, a secondary or oracle record naming the primary's operator, compared after trimming and case folding, refuses.
+On protected profiles, a secondary or oracle record naming the primary's operator, compared after trimming and case folding, refuses.
 Provider refusals use `validation.provider_attestation_invalid`; the message identifies the field and its repair.
-On testnet, an oracle sharing the primary host emits the degraded-verification warning.
+On standard testnet, an oracle sharing the primary host emits the degraded-verification warning.
 This also applies when its path or query differs, or its record names the primary's operator.
 
 ### Provider credentials
@@ -596,7 +602,7 @@ The loader checks a record that names a credential:
 - A header placement sends the stored value as the header value, a scheme such as `Bearer ` included. The name follows the HTTP token rule; `Host`, `Content-Type`, `Content-Length`, `Accept`, `Connection`, `Transfer-Encoding`, `TE`, `Trailer`, `Upgrade`, and `Keep-Alive` refuse, and `Authorization` is allowed.
 - A query placement appends `name=value`, form-urlencoded. The name uses ASCII letters, digits, `-`, `.`, `_`, and `~`, and repeats no parameter of the endpoint URL.
 - A path placement appends the value as one percent-encoded path segment. A path ending in `/`, a bare host included, keeps the trailing slash: `https://h/` becomes `https://h/KEY/`, and `https://h/v2` becomes `https://h/v2/KEY`.
-- The role's URL uses `https` unless its host is a loopback address (`localhost`, `127.0.0.0/8`, or `[::1]`), and it carries no username or password.
+- The role's URL carries no username or password and uses `https`. Standard testnet permits HTTP on loopback hosts (`localhost`, `127.0.0.0/8`, or `[::1]`).
 
 Look up the header or parameter name in your provider's documentation.
 Store the key with `stellar-agent profile enroll-rpc-credential`; see [the command reference](cli-reference/profile-and-governance.md#profile-enroll-rpc-credential).
@@ -745,10 +751,11 @@ Consequences:
   actual defense for secret material.
 - `rpc_url`, `secondary_rpc_url`, and `oracle_provider_url` are redacted in
   debug output because URLs may embed credentials. `profile show` prints them
-  as scheme, host, and port. A mainnet profile whose endpoint URL carries a
-  username or password refuses to load; remove the userinfo from the file. A
-  testnet file may hold such a URL, and the TOML retains the full URL, so
-  avoid embedding credentials if the file is shared.
+  as scheme, host, and port. Protected profiles on testnet and mainnet require
+  HTTPS endpoints without a username or password, with or without `mainnet-write`.
+  Remove userinfo from the file. Standard testnet permits userinfo when the
+  endpoint has no provider credential. The TOML retains the full URL, so avoid
+  embedding credentials if the file is shared.
 - `stellar-agent profile show <name>` prints the resolved configuration as a JSON
   envelope; keyring references appear as opaque `{service, account}` objects,
   never the secret.
@@ -993,12 +1000,14 @@ stellar-agent profile enroll-signer --profile <name> --secret-env WALLET_SK
 unset WALLET_SK
 ```
 
-Enrollment derives the seed's public address and stores the seed in the
-keyring with a v2 identity naming the profile and chain. After `sign-policy`,
+Enrollment derives the public address and stores the seed from one zeroizing
+environment snapshot, with a v2 identity naming the actual profile and chain.
+On mainnet, after `sign-policy`,
 run `profile bind-signer --profile <name> --owner-secret-env <VAR>` before
 `enable-mainnet` to add the established owner's signature. Version 1 identities
-need this owner ceremony on mainnet; testnet warns until enrollment writes a
-profile binding. What happens to `[mcp_signer_default] account` depends on its current
+need this owner ceremony on mainnet; standard testnet warns until enrollment
+writes a profile binding. Protected testnet requires owner-bound runtime evidence
+in both builds, but its binding ceremony and runtime writes remain unavailable. What happens to `[mcp_signer_default] account` depends on its current
 value: a profile fresh from `profile init` (and a v1-migrated profile that
 still carries it) holds the
 placeholder `"default"`, which enrollment overwrites in place with the derived
@@ -1168,7 +1177,7 @@ reason = "review"
 | Policy-body element | Meaning |
 |---|---|
 | `version`, `scope`, `sequence`, `[[rules]]` | `version = 2`, profile-specific scope, a positive sequence, and explicit rules. This policy is separate from the profile document. |
-| Root `contract_transfer_max_fee_stroops` | Optional signed total transaction fee cap in policy versions 1 and 2, from 0 through 4294967295. Zero permits no positive fee. It is not required for G/M payments. The SEP-43 transaction tools apply it to the full fee of a transaction with a resource fee. Testnet uses 1,000,000 stroops when it is absent. |
+| Root `contract_transfer_max_fee_stroops` | Optional signed total transaction fee cap in policy versions 1 and 2, from 0 through 4294967295. Zero permits no positive fee. It is not required for G/M payments. The SEP-43 transaction tools apply it to the full fee of a transaction with a resource fee. Standard testnet uses 1,000,000 stroops when it is absent. Protected profiles require owner-verified signed consent. |
 | Sequence allocation | Signing assigns `max(pin, body) + 1`. Signing does not advance the pin. The first CLI value verb or MCP server start on the new body advances it; `profile enable-mainnet --check` does not. |
 | Pin comparison | A pin refuses v1 or a lower sequence. Equal sequence with another digest or owner is a fork. |
 | `[mainnet].chain` | Optional on mainnet, where an absent key or `"stellar:mainnet"` passes and any other value refuses with `policy.protections_chain_mismatch`. Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain. Part of the signed canonical bytes when present. |

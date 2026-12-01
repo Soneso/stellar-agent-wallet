@@ -90,6 +90,11 @@ impl Fixture {
         SacPaymentBuildRequest {
             intent: &self.intent,
             context: &self.context,
+            requirements: stellar_agent_core::profile::ProtectionRequirements::derive(
+                self.context.chain(),
+                None,
+            )
+            .unwrap(),
             sequence: 77,
             conditions: Preconditions::None,
             fee_choice: explicit_inclusion_bid_stroops
@@ -670,6 +675,7 @@ async fn sac_mainnet_requires_signed_consent_before_rpc() {
     let mut request = f.request();
     request.context = &context;
     request.intent = &intent;
+    request.requirements = ProtectionRequirements::derive(context.chain(), None).unwrap();
     let rpc = f.rpc();
     assert_eq!(
         prepare_with(&rpc, &request).await.err().map(|e| e.code()),
@@ -1524,4 +1530,245 @@ async fn sac_archived_key_digest_and_retained_fees() {
             expected
         );
     }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn sac_preparation_requires_protected_fee_evidence() {
+    use ed25519_dalek::SigningKey;
+    use stellar_agent_core::policy::v1::{
+        canonical::canonical_bytes,
+        criteria::state_store::PolicyStateStore,
+        signature::{digest, sign},
+        verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+    };
+    use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting, schema::Profile};
+    use stellar_agent_test_support::EchoIdResponder;
+    use wiremock::matchers::{body_partial_json, method};
+    use wiremock::{Mock, MockServer};
+
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.toml");
+    let window = dir.path().join("state.window");
+    let key = SigningKey::from_bytes(&[41; 32]);
+    let public = key.verifying_key().to_bytes();
+
+    let build_policy = |chain: Caip2, cap: Option<u32>| {
+        let load_profile = if chain.is_mainnet() {
+            Profile::builder_mainnet_named("sac", "https://rpc.example", "s", "a", "n", "a").build()
+        } else {
+            Profile::builder_testnet_named("sac", "s", "a", "n", "a").build()
+        };
+        let field = cap.map_or_else(String::new, |value| {
+            format!("contract_transfer_max_fee_stroops = {value}\n")
+        });
+        let body = format!("version = 2\nscope = \"profile:sac\"\nsequence = 1\n{field}");
+        let signed = format!(
+            "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+            stellar_strkey::ed25519::PublicKey(public),
+            stellar_agent_core::hex::encode(&sign(&digest(&canonical_bytes(&body).unwrap()), &key))
+        );
+        std::fs::write(&path, &signed).unwrap();
+        load_verified_policy(
+            &PolicyLoad {
+                path: &path,
+                profile: &load_profile,
+                profile_name: "sac",
+                owner_pubkey: &public,
+                owner_source: OwnerKeySource::Keyring,
+                window_path: &window,
+            },
+            PolicyStateStore::new(),
+            PinMode::CompareOnly,
+        )
+        .unwrap()
+    };
+
+    let fixture_for = |chain: Caip2, cap: u32| {
+        let context = SacPaymentContext::new(chain, IntentAsset::Native).unwrap();
+        let env = sac_transfer(&context);
+        let payment =
+            verify_sac_payment(&xdr(&TransactionEnvelope::Tx(env.clone())), &context).unwrap();
+        let base = crate::operation_entry::contract_pay_base(
+            chain,
+            &stellar_strkey::ed25519::PublicKey([1; 32]).to_string(),
+            [7; 32],
+            MemoFact::None,
+            stellar_agent_core::sac_payment::ContractTransferFeeCap {
+                stroops: cap,
+                signed: false,
+            },
+        )
+        .unwrap();
+        let intent = ClassicIntent::new(base, payment.intent_payload(Some(100))).unwrap();
+        let OperationBody::InvokeHostFunction(host) = &env.tx.operations[0].body else {
+            panic!("host")
+        };
+        let TransactionExt::V1(data) = env.tx.ext else {
+            panic!("data")
+        };
+        Fixture {
+            context,
+            intent,
+            invoke: payment.invoke().clone(),
+            auth: host.auth[0].clone(),
+            data,
+        }
+    };
+
+    let prot_testnet =
+        ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::MainnetEquivalent))
+            .unwrap();
+    let prot_mainnet = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
+
+    // Mismatched requirements.chain() != context.chain() refuses before any RPC call.
+    {
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(json!({})))
+            .expect(0)
+            .mount(&srv)
+            .await;
+        let client = crate::StellarRpcClient::new(&srv.uri()).unwrap();
+        let f = fixture_for(Caip2::Testnet, 500_100);
+        let mut req = f.request();
+        req.requirements = prot_mainnet;
+        let presented = xdr(&TransactionEnvelope::Tx(sac_transfer(&f.context)));
+        assert_eq!(
+            prepare_sac_payment(&client, &req).await.unwrap_err().code(),
+            INVALID
+        );
+        assert_eq!(
+            rebuild_sac_payment(&req, &presented, &caller(&f))
+                .unwrap_err()
+                .code(),
+            INVALID
+        );
+        srv.verify().await;
+    }
+
+    // Protected testnet and mainnet both require verified signed contract fee consent
+    // with zero RPC calls when missing, and enforce tighter/looser intent vs signed cap.
+    for (chain, req_prot) in [
+        (Caip2::Testnet, prot_testnet),
+        (Caip2::Mainnet, prot_mainnet),
+    ] {
+        let zero_srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(json!({})))
+            .expect(0)
+            .mount(&zero_srv)
+            .await;
+        let zero_client = crate::StellarRpcClient::new(&zero_srv.uri()).unwrap();
+
+        let f = fixture_for(chain, 600_000);
+        let presented = xdr(&TransactionEnvelope::Tx(sac_transfer(&f.context)));
+        let no_cap_policy = build_policy(chain, None);
+        for policy in [None, Some(&no_cap_policy)] {
+            let mut req = f.request();
+            req.requirements = req_prot;
+            req.policy = policy;
+            assert_eq!(
+                prepare_sac_payment(&zero_client, &req)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "validation.contract_transfer_fee_cap_required"
+            );
+            assert_eq!(
+                rebuild_sac_payment(&req, &presented, &caller(&f))
+                    .unwrap_err()
+                    .code(),
+                "validation.contract_transfer_fee_cap_required"
+            );
+        }
+        zero_srv.verify().await;
+
+        // Verified signed cap at exact total (500_100) passes public prepare_sac_payment & rebuild;
+        // signed cap 1 stroop below (500_099) refuses even when intent cap is looser (600_000).
+        let exact_policy = build_policy(chain, Some(500_100));
+        let tight_policy = build_policy(chain, Some(500_099));
+        let ok_srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "getLedgerEntries"})))
+            .respond_with(EchoIdResponder::new(json!({
+                "entries": [{
+                    "key": xdr(&f.instance()),
+                    "xdr": xdr(&LedgerEntryData::ContractData(ContractDataEntry {
+                        ext: ExtensionPoint::V0,
+                        contract: f.invoke.contract_address.clone(),
+                        key: ScVal::LedgerKeyContractInstance,
+                        durability: ContractDataDurability::Persistent,
+                        val: ScVal::ContractInstance(ScContractInstance {
+                            executable: ContractExecutable::StellarAsset,
+                            storage: None,
+                        }),
+                    })),
+                    "lastModifiedLedgerSeq": 1000,
+                }],
+                "latestLedger": 1000,
+            })))
+            .mount(&ok_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "simulateTransaction"})))
+            .respond_with(EchoIdResponder::new(f.response()))
+            .mount(&ok_srv)
+            .await;
+        let ok_client = crate::StellarRpcClient::new(&ok_srv.uri()).unwrap();
+
+        let mut req_exact = f.request();
+        req_exact.requirements = req_prot;
+        req_exact.policy = Some(&exact_policy);
+        let prepared = prepare_sac_payment(&ok_client, &req_exact).await.unwrap();
+        assert_eq!(prepared.fee.total_stroops, 500_100);
+        assert!(rebuild_sac_payment(&req_exact, &presented, &caller(&f)).is_ok());
+
+        // Looser intent (600_000) cannot relax signed policy cap (500_099).
+        let mut req_tight = f.request();
+        req_tight.requirements = req_prot;
+        req_tight.policy = Some(&tight_policy);
+        assert_eq!(
+            prepare_sac_payment(&ok_client, &req_tight)
+                .await
+                .unwrap_err()
+                .code(),
+            CAP
+        );
+        assert_eq!(
+            rebuild_sac_payment(&req_tight, &presented, &caller(&f))
+                .unwrap_err()
+                .code(),
+            CAP
+        );
+
+        // Tighter intent cap (500_050) still governs below a looser signed policy cap (600_000).
+        let f_tight_intent = fixture_for(chain, 500_050);
+        let loose_policy = build_policy(chain, Some(600_000));
+        let mut req_tight_intent = f_tight_intent.request();
+        req_tight_intent.requirements = req_prot;
+        req_tight_intent.policy = Some(&loose_policy);
+        assert_eq!(
+            prepare_sac_payment(&ok_client, &req_tight_intent)
+                .await
+                .unwrap_err()
+                .code(),
+            CAP
+        );
+        assert_eq!(
+            rebuild_sac_payment(&req_tight_intent, &presented, &caller(&f_tight_intent))
+                .unwrap_err()
+                .code(),
+            CAP
+        );
+    }
+
+    // Standard testnet control still prepares without a verified policy using default cap.
+    let f_std = fixture_for(Caip2::Testnet, 1_000_000);
+    let rpc = f_std.rpc();
+    assert!(prepare_with(&rpc, &f_std.request()).await.is_ok());
 }

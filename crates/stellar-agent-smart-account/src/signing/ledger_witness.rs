@@ -29,8 +29,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use stellar_agent_core::error::WalletError;
-#[cfg(test)]
-use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_network::signing::ledger_witness::{LedgerWitnessCapability, LedgerWitnessError};
 use stellar_agent_network::signing::{
     MessagePayload, Signer, SmartAccountAuthDigest, SorobanAuthPayload, TxSigningPayload,
@@ -375,25 +373,49 @@ mod tests {
     const PRIMARY: &str = "https://primary.example";
     const SECONDARY: &str = "https://secondary.example";
 
-    fn pair(primary: u32, secondary: u32) -> Result<WitnessedLedgerBound, SaError> {
-        pair_at(primary, secondary, Instant::now())
+    async fn start_rpc(ledger: u32) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let result = match body["method"].as_str().unwrap() {
+                    "getNetwork" => serde_json::json!({
+                        "passphrase": TESTNET_PASSPHRASE,
+                        "protocolVersion": 29,
+                    }),
+                    "getLatestLedger" => serde_json::json!({
+                        "id": "ab".repeat(32),
+                        "sequence": ledger,
+                        "protocolVersion": 29,
+                    }),
+                    other => panic!("unexpected request: {other}"),
+                };
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": result,
+                }))
+            })
+            .mount(&server)
+            .await;
+        server
     }
 
-    fn pair_at(primary: u32, secondary: u32, at: Instant) -> Result<WitnessedLedgerBound, SaError> {
-        LedgerWitnessCapability::for_test(
-            stellar_agent_network::policy_state::ChainScope::for_chain(Caip2::Testnet),
-            [PRIMARY, SECONDARY],
-            [primary, secondary],
-            [at, at],
-            [0, 0],
+    async fn pair(primary: u32, secondary: u32) -> Result<WitnessedLedgerBound, SaError> {
+        let primary_srv = start_rpc(primary).await;
+        let secondary_srv = start_rpc(secondary).await;
+        let primary_client = StellarRpcClient::new(&primary_srv.uri()).unwrap();
+        let secondary_url = stellar_agent_test_support::second_loopback_host(&secondary_srv.uri());
+        let secondary_client = StellarRpcClient::new(&secondary_url).unwrap();
+        LedgerWitnessCapability::acquire(
+            &primary_client,
+            &secondary_client,
+            TESTNET_PASSPHRASE,
             Instant::now() + Duration::from_secs(3600),
         )
+        .await
         .map(|capability| WitnessedLedgerBound { capability })
         .map_err(map_witness_error)
-    }
-
-    fn aged_pair(age: Duration) -> WitnessedLedgerBound {
-        pair_at(1000, 1000, Instant::now().checked_sub(age).unwrap()).unwrap()
     }
 
     fn reason_of(error: &SaError) -> &'static str {
@@ -411,8 +433,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_pair_within_the_tolerance_binds_in_either_order() {
+    #[tokio::test]
+    async fn a_pair_within_the_tolerance_binds_in_either_order() {
         for (primary, secondary) in [
             (1000, 1000),
             (1000, 1001),
@@ -420,7 +442,7 @@ mod tests {
             (1000, 1002),
             (1002, 1000),
         ] {
-            let bound = pair(primary, secondary).unwrap();
+            let bound = pair(primary, secondary).await.unwrap();
             assert_eq!(bound.lower(), primary.min(secondary));
             assert_eq!(bound.higher(), primary.max(secondary));
             assert_eq!(
@@ -441,17 +463,19 @@ mod tests {
         assert_eq!(reason_of(&error), reason::EXPIRY_OVERFLOW);
     }
 
-    #[test]
-    fn a_fresh_pair_within_the_deadline_is_fit_for_signing() {
+    #[tokio::test]
+    async fn a_fresh_pair_within_the_deadline_is_fit_for_signing() {
         pair(1000, 1000)
+            .await
             .unwrap()
             .ensure_fresh(budget(Duration::from_secs(5)))
             .unwrap();
     }
 
-    #[test]
-    fn an_elapsed_deadline_refuses_signing() {
+    #[tokio::test]
+    async fn an_elapsed_deadline_refuses_signing() {
         let error = pair(1000, 1000)
+            .await
             .unwrap()
             .ensure_fresh(budget(Duration::ZERO))
             .unwrap_err();
@@ -462,9 +486,12 @@ mod tests {
         assert_eq!(reason_of(&error), reason::DEADLINE_ELAPSED);
     }
 
-    #[test]
-    fn a_stale_pair_refuses_signing() {
-        let error = aged_pair(MAX_OBSERVATION_AGE + Duration::from_secs(1))
+    #[tokio::test]
+    async fn a_stale_pair_refuses_signing() {
+        let bound = pair(1000, 1000).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(MAX_OBSERVATION_AGE + Duration::from_secs(1)).await;
+        let error = bound
             .ensure_fresh(budget(Duration::from_secs(5)))
             .unwrap_err();
         assert_eq!(
@@ -474,15 +501,15 @@ mod tests {
         assert_eq!(reason_of(&error), reason::STALE);
     }
 
-    #[test]
-    fn a_simulated_height_is_checked_against_the_range_of_the_pair() {
+    #[tokio::test]
+    async fn a_simulated_height_is_checked_against_the_range_of_the_pair() {
         for (primary, secondary) in [
             (1000, 1002),
             (1002, 1000),
             (1, 1),
             (u32::MAX - 1_000_100, u32::MAX - 1_000_100),
         ] {
-            let bound = pair(primary, secondary).unwrap();
+            let bound = pair(primary, secondary).await.unwrap();
             let lower = primary.min(secondary).saturating_sub(2);
             let upper = primary.max(secondary).saturating_add(2);
             for inside in lower..=upper {
@@ -502,8 +529,8 @@ mod tests {
                 assert_eq!(reason_of(&error), reason::SIMULATED_HEIGHT);
             }
         }
-        assert!(pair(0, 0).is_err());
-        assert!(pair(u32::MAX, u32::MAX).is_err());
+        assert!(pair(0, 0).await.is_err());
+        assert!(pair(u32::MAX, u32::MAX).await.is_err());
     }
 
     #[test]

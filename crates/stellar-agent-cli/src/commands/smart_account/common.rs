@@ -50,8 +50,8 @@ use crate::common::profile_access::{
 };
 use crate::common::render::render_json;
 use crate::common::signer_ceremony::{
-    SignerCeremonyOutcome, record_mlock_degradation, require_enrolled_signer,
-    resolve_software_signer_from_env,
+    SignerCeremonyOutcome, hardware_signer_after_preflight, record_mlock_degradation,
+    require_enrolled_signer, runtime_signer_preflight, software_signer_after_preflight,
 };
 
 /// Mutually-exclusive signer source flags shared by wallet write/read handlers.
@@ -445,27 +445,47 @@ pub(crate) async fn resolve_signer(
     profile_name: &str,
     wallet_label: &str,
 ) -> Result<(Box<dyn Signer + Send + Sync>, Option<MlockDegradation>), WalletError> {
-    let (signer, degradation): (Box<dyn Signer + Send + Sync>, _) =
-        if signer_source.sign_with_ledger {
-            use stellar_agent_network::signing::hardware::HardwareSigningKey;
-            let signer = HardwareSigningKey::native()?
-                .with_account_index(signer_source.account_index_or_default());
-            (Box::new(signer), None)
-        } else {
-            let var = signer_source.signer_secret_env.as_deref().ok_or_else(|| {
-                WalletError::Validation(ValidationError::SignerSourceRequired {
-                    detail: "no signer-source flag specified; pass --signer-secret-env <VAR> or \
+    resolve_signer_for_role(
+        signer_source,
+        profile,
+        profile_name,
+        wallet_label,
+        stellar_agent_network::keyring::EnrolledRole::Agent,
+    )
+    .await
+}
+
+/// Resolves the enrolled agent for its authorization role, including fee payment.
+pub(crate) async fn resolve_signer_for_role(
+    signer_source: &SignerSourceFlags,
+    profile: &Profile,
+    profile_name: &str,
+    wallet_label: &str,
+    role: stellar_agent_network::keyring::EnrolledRole,
+) -> Result<(Box<dyn Signer + Send + Sync>, Option<MlockDegradation>), WalletError> {
+    let (signer, degradation): (Box<dyn Signer + Send + Sync>, _) = if signer_source
+        .sign_with_ledger
+    {
+        let identity = runtime_signer_preflight(profile_name, profile, role, None)?;
+        let signer =
+            hardware_signer_after_preflight(&identity, signer_source.account_index_or_default())?;
+        (signer, None)
+    } else {
+        let var = signer_source.signer_secret_env.as_deref().ok_or_else(|| {
+            WalletError::Validation(ValidationError::SignerSourceRequired {
+                detail: "no signer-source flag specified; pass --signer-secret-env <VAR> or \
                              --sign-with-ledger (or --dry-run on subcommands that support \
                              read-only operation)"
-                        .to_owned(),
-                })
-            })?;
-            let SignerCeremonyOutcome {
-                signer,
-                mlock_degradation,
-            } = resolve_software_signer_from_env(var, wallet_label, profile).await?;
-            (Box::new(signer), mlock_degradation)
-        };
+                    .to_owned(),
+            })
+        })?;
+        let identity = runtime_signer_preflight(profile_name, profile, role, None)?;
+        let SignerCeremonyOutcome {
+            signer,
+            mlock_degradation,
+        } = software_signer_after_preflight(&identity, var, wallet_label, profile).await?;
+        (Box::new(signer), mlock_degradation)
+    };
     require_enrolled_signer(profile_name, profile, signer.as_ref()).await?;
     Ok((signer, degradation))
 }
@@ -1140,6 +1160,34 @@ mod tests {
             .expect("the synthesized zero-config path must still yield a writer");
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_resolvers_preflight_before_env_or_device() {
+        for role in [
+            stellar_agent_network::keyring::EnrolledRole::Agent,
+            stellar_agent_network::keyring::EnrolledRole::FeePayer,
+        ] {
+            crate::common::signer_ceremony::test_fixtures::assert_runtime_preflight(
+                |profile, hardware, variable, _| {
+                    Box::pin(async move {
+                        let flags = SignerSourceFlags {
+                            signer_secret_env: variable.map(str::to_owned),
+                            sign_with_ledger: hardware,
+                            account_index: Some(0),
+                        };
+                        resolve_signer_for_role(&flags, profile, "enrolled", "boundary", role)
+                            .await
+                            .map(|_| ())
+                    })
+                },
+                true,
+                None,
+                true,
+            )
+            .await;
+        }
+    }
+
     /// The secret-env arm derives the same public key ed25519-dalek derives
     /// from the seed, end to end through the mlock ceremony (unlock, derive,
     /// dispose).
@@ -1454,7 +1502,7 @@ mod tests {
         enrolled_resolver_case(EnrolledPin::Other).await;
     }
 
-    /// A testnet profile admits a signer that is not its pinned account.
+    /// A standard testnet profile admits a signer that is not its pinned account.
     #[tokio::test]
     #[serial_test::serial]
     async fn enrolled_resolver_testnet() {

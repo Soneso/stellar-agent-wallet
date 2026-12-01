@@ -17,10 +17,12 @@ The loader refuses `soroban_resource_fee_cap` as an unknown criterion kind.
 ## Lookup and arithmetic API
 
 `sep43_fee_check` in `crates/stellar-agent-mcp/src/tools/sep43_effects.rs` applies
-both functions to every SEP-43 transaction whose fee effect carries a resource fee.
-The network SAC builder uses the lookup and the core validator's full-total check.
+`select_signed_classic_fee_cap` first to wallet-paid classic fees, including fees above `u32::MAX`.
+When a transaction carries a resource fee, it applies `contract_transfer_fee_cap_for_requirements`
+and `check_contract_transfer_fee_cap` to the full total.
+The network SAC builder uses `contract_transfer_fee_cap_for_requirements` and the core validator's full-total check.
 
-The network crate exports both functions from `fees` and its crate root:
+The network crate exports these functions from `fees` and its crate root:
 
 ```rust
 pub fn contract_transfer_fee_cap(
@@ -28,17 +30,31 @@ pub fn contract_transfer_fee_cap(
     policy: Option<&VerifiedPolicy>,
 ) -> Result<ContractTransferFeeCap, WalletError>;
 
+pub fn contract_transfer_fee_cap_for_requirements(
+    requirements: ProtectionRequirements,
+    policy: Option<&VerifiedPolicy>,
+) -> Result<ContractTransferFeeCap, WalletError>;
+
 pub fn check_contract_transfer_fee_cap(
     total_stroops: u64,
     cap: ContractTransferFeeCap,
 ) -> Result<(), WalletError>;
+
+pub fn select_signed_classic_fee_cap(
+    profile: &Profile,
+    signed: Option<u32>,
+) -> Result<Option<u32>, WalletError>;
 ```
 
-`Caip2`, `VerifiedPolicy`, `WalletError`, and `ContractTransferFeeCap` are core
-types. The cap has `stroops: u32` and `signed: bool`. Lookup selects verified
-metadata, or the 1,000,000 testnet default when that metadata is absent.
-Mainnet absence returns `validation.contract_transfer_fee_cap_required`.
-A profile's classic fee cap cannot supply this consent.
+`Caip2`, `ProtectionRequirements`, `Profile`, `VerifiedPolicy`, `WalletError`, and `ContractTransferFeeCap`
+are core types. The cap has `stroops: u32` and `signed: bool`.
+`contract_transfer_fee_cap_for_requirements` selects verified metadata when present.
+Absence returns `validation.contract_transfer_fee_cap_required` on protected profiles,
+and the 1,000,000 stroop default on standard testnet.
+`contract_transfer_fee_cap` delegates using default protections for `chain`.
+`select_signed_classic_fee_cap` requires a signed classic cap on protected profiles even when the profile sets one,
+returning `validation.mainnet_fee_cap_required` when absent.
+A profile's classic fee cap cannot supply contract transfer fee consent.
 
 The checker widens the cap to u64. Equality passes; any greater total returns
 `validation.contract_transfer_fee_exceeded`. It never narrows the candidate.
@@ -84,7 +100,8 @@ the new receipt reader. Older receipt readers drop C display provenance to
 `None` when reading or rewriting.
 
 `sac_payment::prepare_sac_payment` builds one intent-derived SAC transfer from
-an unmuxed payer to a C recipient. It uses the supplied final sequence once
+an unmuxed payer to a C recipient. `SacPaymentBuildRequest` takes `requirements: ProtectionRequirements`
+and refuses when `requirements.chain()` differs from `context.chain()`. It uses the supplied final sequence once
 and constructs SourceAccount authorization locally for assembled envelopes.
 The simulation envelope has no authorization entries, selecting recording mode.
 The simulation authorization must independently match that exact entry.

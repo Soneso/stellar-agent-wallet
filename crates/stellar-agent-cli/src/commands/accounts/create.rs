@@ -150,7 +150,6 @@ use zeroize::Zeroizing;
 use stellar_agent_network::builder::ClassicOpBuilder;
 use stellar_agent_network::signing::Signer;
 use stellar_agent_network::signing::envelope_signing::attach_signature;
-use stellar_agent_network::signing::source::signer_from_ledger;
 use stellar_agent_network::{
     ClassicFeeChoice, ClassicFeeSelection, StellarRpcClient, SubmissionResult,
     SubmissionSignerKind, init_platform_keyring_store, parse_classic_fee_choice,
@@ -181,8 +180,8 @@ use crate::common::profile_access::{
 };
 use crate::common::render::{render_json, sanitize_for_table};
 use crate::common::signer_ceremony::{
-    MainnetSignerChoice, SignerCeremonyOutcome, require_enrolled_signer,
-    resolve_software_signer_from_env,
+    MainnetSignerChoice, SignerCeremonyOutcome, ledger_signer_after_preflight,
+    require_enrolled_signer, runtime_signer_preflight, software_signer_after_preflight,
 };
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 use stellar_agent_network::operational::read_within_readiness_deadline;
@@ -978,7 +977,9 @@ where
         }
     };
     let budget = stellar_agent_network::PRE_SEND_BUDGET;
-    if let Err(e) = check_endpoint_identity(&client, context, budget).await {
+    if let Err(e) =
+        check_endpoint_identity(&client, context, profile.protection_requirements(), budget).await
+    {
         print_error(&Envelope::<()>::err(&e), args.output);
         return 1;
     }
@@ -1217,14 +1218,32 @@ async fn sign_envelope(
     let signer: Box<dyn Signer + Send + Sync> =
         match (args.sign_with_ledger, args.secret_env.as_deref()) {
             (true, _) => {
-                Box::new(signer_from_ledger(args.account_index, sponsor, "--sponsor").await?)
+                let identity = runtime_signer_preflight(
+                    profile_name,
+                    profile,
+                    stellar_agent_network::keyring::EnrolledRole::Agent,
+                    Some((sponsor, "--sponsor")),
+                )?;
+                ledger_signer_after_preflight(&identity, args.account_index, sponsor, "--sponsor")
+                    .await?
             }
             (false, Some(var_name)) => {
+                let identity = runtime_signer_preflight(
+                    profile_name,
+                    profile,
+                    stellar_agent_network::keyring::EnrolledRole::Agent,
+                    Some((sponsor, "--sponsor")),
+                )?;
                 let SignerCeremonyOutcome {
                     signer,
                     mlock_degradation: _,
-                } = resolve_software_signer_from_env(var_name, "create-account-commit", profile)
-                    .await?;
+                } = software_signer_after_preflight(
+                    &identity,
+                    var_name,
+                    "create-account-commit",
+                    profile,
+                )
+                .await?;
                 let derived = signer.public_key().await?.to_string().to_string();
                 if derived != sponsor {
                     return Err(AuthError::SignerKeyMismatch {
@@ -1559,7 +1578,14 @@ where
         Err(e) => return fail(&Envelope::<()>::err(&e)),
     };
     let budget = stellar_agent_network::PRE_SEND_BUDGET;
-    if let Err(e) = check_endpoint_identity(&client, &net_context, budget).await {
+    if let Err(e) = check_endpoint_identity(
+        &client,
+        &net_context,
+        context.profile().protection_requirements(),
+        budget,
+    )
+    .await
+    {
         return fail(&Envelope::<()>::err(&e));
     }
     // The check precedes the sponsor read, which runs under the check's
@@ -3111,6 +3137,27 @@ pub(crate) mod tests {
         assert!(sanitized.contains("hello"), "printable chars must survive");
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_resolvers_preflight_before_env_or_device() {
+        crate::common::signer_ceremony::test_fixtures::assert_runtime_preflight(
+            |profile, hardware, variable, source| {
+                Box::pin(async move {
+                    let mut args = minimal_sponsored_args();
+                    args.sign_with_ledger = hardware;
+                    args.secret_env = variable.map(str::to_owned);
+                    sign_envelope(&flag_context(&args), &args, "", source, profile, "enrolled")
+                        .await
+                        .map(|_| ())
+                })
+            },
+            true,
+            Some("--sponsor"),
+            true,
+        )
+        .await;
+    }
+
     fn minimal_sponsored_args() -> CreateArgs {
         CreateArgs {
             // Zero-config group: `None` is "no profile named", the path that
@@ -3377,7 +3424,7 @@ pub(crate) mod tests {
         unsafe {
             std::env::set_var(var, enrolled_test_secret());
         }
-        let mut profile = enrolled_mainnet_profile(pin);
+        let profile = enrolled_mainnet_profile(pin);
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(CreateBuildRpcResponder::new(
@@ -3387,13 +3434,13 @@ pub(crate) mod tests {
             ))
             .mount(&server)
             .await;
-        profile.rpc_url = server.uri();
-        let context = NetworkContext::from_profile(&profile);
+        let context = NetworkContext::from_profile(&profile)
+            .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
         let mut args = minimal_sponsored_args();
         args.sponsor = Some(g.clone());
         args.secret_env = Some(var.into());
         args.fee = Some("100".into());
-        let client = StellarRpcClient::new(&context.rpc_url).expect("mock client");
+        let client = context.primary_client().expect("routed mock client");
         let (_, selection) = select_create_fee(&client, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
@@ -3438,12 +3485,15 @@ pub(crate) mod tests {
         enrolled_signing_case(EnrolledPin::Other).await;
     }
 
-    /// A `--secret-env` seed for another account than the sponsor is refused
-    /// before signing, and the message names `--sponsor`.
+    /// A sponsor that disagrees with public enrollment refuses before key access,
+    /// and the message names `--sponsor`.
     #[allow(unsafe_code, reason = "serialized test seed variable")]
     #[tokio::test]
     #[serial_test::serial]
     async fn signer_key_mismatch_names_sponsor() {
+        use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
+
+        let resolutions = signer_resolutions_on_this_thread();
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3455,7 +3505,7 @@ pub(crate) mod tests {
         unsafe {
             std::env::set_var(var, enrolled_test_secret());
         }
-        let mut profile = enrolled_mainnet_profile(EnrolledPin::Derived);
+        let profile = enrolled_mainnet_profile(EnrolledPin::Derived);
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(CreateBuildRpcResponder::new(
@@ -3465,13 +3515,13 @@ pub(crate) mod tests {
             ))
             .mount(&server)
             .await;
-        profile.rpc_url = server.uri();
-        let context = NetworkContext::from_profile(&profile);
+        let context = NetworkContext::from_profile(&profile)
+            .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
         let mut args = minimal_sponsored_args();
         args.sponsor = Some(g.clone());
         args.secret_env = Some(var.into());
         args.fee = Some("100".into());
-        let client = StellarRpcClient::new(&context.rpc_url).expect("mock client");
+        let client = context.primary_client().expect("routed mock client");
         let (_, selection) = select_create_fee(&client, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
@@ -3486,12 +3536,16 @@ pub(crate) mod tests {
         unsafe {
             std::env::remove_var(var);
         }
-        let err = result.expect_err("a seed for another account must be refused");
-        assert_eq!(err.code(), "auth.signer_key_mismatch");
-        assert_eq!(
-            err.message(),
-            format!("signing key public key '{g}' does not match --sponsor '{other}'")
-        );
+        let err = result.expect_err("a source outside the enrolled evidence must be refused");
+        assert_eq!(signer_resolutions_on_this_thread(), resolutions);
+        assert!(matches!(
+            err,
+            WalletError::Auth(AuthError::EnrolledIdentityUnusable {
+                reason: "public_key_mismatch",
+                source_flag: Some("--sponsor"),
+                ..
+            })
+        ));
     }
 
     // ── Endpoint identity: one client, checked before the sponsor read ─────
@@ -4711,6 +4765,55 @@ pub(crate) mod tests {
                 run.envelope
             );
         }
+
+        /// Mainnet sponsored creation refuses an unsupported endpoint protocol before readiness reads.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn mainnet_sponsored_create_rejects_unsupported_endpoint_protocol() {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicU32, Ordering},
+            };
+            let version = Arc::new(AtomicU32::new(30));
+            let reported = Arc::clone(&version);
+            let agent =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+            let fixture = Spec::new("mainnet-create-proto-31")
+                .primary(
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]).with_script(
+                        move |method, _, _| {
+                            (method == "getNetwork").then(|| {
+                                serde_json::json!({
+                                    "passphrase": stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+                                    "protocolVersion": reported.load(Ordering::Relaxed),
+                                })
+                            })
+                        },
+                    ),
+                )
+                .build()
+                .await;
+            let args = mainnet_args(&fixture);
+
+            version.store(31, Ordering::Relaxed);
+            let before = fixture.primary.received_requests().await.unwrap().len();
+            let refused = run(&fixture, &args).await;
+            assert_eq!(refused.code, 1, "{}", refused.envelope);
+            assert_eq!(
+                refused.code(),
+                "network.unsupported_protocol_version",
+                "{}",
+                refused.envelope
+            );
+            let methods = crate::test_rpc::methods(&fixture.primary).await;
+            assert_eq!(&methods[before..], &["getNetwork"]);
+            assert!(fixture.sent_envelopes().await.is_empty());
+            fixture.assert_no_consent_ceremony();
+
+            version.store(30, Ordering::Relaxed);
+            let allowed = run(&fixture, &args).await;
+            assert_eq!(allowed.code, 0, "{}", allowed.envelope);
+        }
     }
 
     use stellar_agent_test_support::rejected_value::assert_no_marker;
@@ -5012,5 +5115,90 @@ pub(crate) mod tests {
             format!("{account:?}"),
             format!("NewAccount {{ g_strkey: \"{SOURCE_G}\", secret: None }}")
         );
+    }
+
+    /// Protected sponsored creation rejects unsupported protocol versions before readiness reads.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_accounts_create_rejects_unsupported_endpoint_protocol() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        for (protected, version) in [(true, 29u32), (true, 30), (true, 31), (false, 31)] {
+            let rpc = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({"method": "getNetwork"}),
+                ))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let mut builder = Profile::builder_testnet_named("create-probe", "s", "a", "n", "a")
+                .rpc_url("https://rpc.example")
+                .with_noop_engine();
+            if protected {
+                builder = builder
+                    .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent);
+            }
+            let profile = builder.build();
+            let context = NetworkContext::from_profile(&profile)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let mut args = minimal_sponsored_args();
+            args.sponsor = Some(SOURCE_G.into());
+            args.new_account = Some(DEST_G.into());
+            crate::common::render::take_rendered_for_test();
+            let exit = run_sponsored(
+                &context,
+                &args,
+                &ResolvedProfileName::from_flag("create-probe"),
+                &profile,
+                ProfileOrigin::Persisted,
+                || Ok(()),
+            )
+            .await;
+            assert_eq!(exit, 1);
+            let methods = crate::test_rpc::methods(&rpc).await;
+            if protected && version == 31 {
+                assert_eq!(
+                    crate::test_rpc::last_rendered()["error"]["code"],
+                    "network.unsupported_protocol_version"
+                );
+                assert_eq!(methods, vec!["getNetwork"]);
+            } else {
+                assert!(
+                    methods.iter().any(|m| m == "getHealth"),
+                    "protected={protected} version={version}: {methods:?}"
+                );
+            }
+        }
+
+        if !stellar_agent_core::build_info::MAINNET_WRITE {
+            let rpc = MockServer::start().await;
+            let profile = Profile::builder_mainnet_named(
+                "create-mainnet-off",
+                "https://rpc.example",
+                "s",
+                "a",
+                "n",
+                "a",
+            )
+            .build();
+            let mut args = minimal_sponsored_args();
+            args.profile = Some("create-mainnet-off".into());
+            args.network = None;
+            args.rpc_url = None;
+            crate::common::render::take_rendered_for_test();
+            let exit = run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(())).await;
+            assert_eq!(exit, 1);
+            assert_eq!(
+                crate::test_rpc::last_rendered()["error"]["code"],
+                "network.mainnet_write_forbidden"
+            );
+            assert!(rpc.received_requests().await.unwrap().is_empty());
+        }
     }
 }

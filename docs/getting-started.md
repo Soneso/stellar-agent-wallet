@@ -343,7 +343,7 @@ RPC endpoint, keyring entry references, thresholds, and the active policy
 engine. A profile names keyring entries instead of holding keys. The
 signer seed, nonce key, and all HMAC keys live in the platform keyring (macOS
 Keychain, Linux Secret Service, Windows Credential Manager). An endpoint URL can
-embed a credential in its path or query on any network. Mainnet refuses only a
+embed a credential in its path or query on any network. Protected profiles refuse a
 username or password in the URL. The profile TOML is safe to back up only when no
 endpoint URL embeds a credential.
 
@@ -970,8 +970,8 @@ Mainnet transaction signing refuses `--secret-env` with
 `validation.mainnet_secret_env_refused`; without a signer flag it signs with the
 enrolled seed in the keyring. A Ledger signer must satisfy the enrolled-identity
 requirement. `profile enroll-signer` accepts `--secret-env` only and cannot
-enroll a Ledger key. It reads the seed to derive its public address and again
-to store it in the keyring; unset the variable afterward. Whatever the signer,
+enroll a Ledger key. It derives the public address and stores the seed from one
+zeroizing environment snapshot; unset the variable afterward. Whatever the signer,
 every mainnet consent also needs a passkey listed in
 the owner-signed policy as an approval credential:
 

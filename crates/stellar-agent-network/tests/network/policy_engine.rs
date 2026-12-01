@@ -657,26 +657,57 @@ fn signed_fee_cap_precedence() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     use stellar_agent_core::error::FeeSource;
+    use stellar_agent_core::profile::ProtectionSetting;
     use stellar_agent_network::fees::check_classic_fee_cap_signed;
-    let mut profile = profile(true);
-    for (configured, signed, cap) in [
-        (None, Some(100), 100),
-        (Some(100), None, 100),
-        (Some(200), Some(100), 100),
-        (Some(100), Some(200), 100),
-        (Some(100), Some(100), 100),
-    ] {
-        profile.classic_max_fee_per_op_stroops = configured;
-        assert!(
-            check_classic_fee_cap_signed(cap, FeeSource::ProfileDefault, &profile, signed).is_ok()
-        );
-        assert!(
-            check_classic_fee_cap_signed(cap + 1, FeeSource::ProfileDefault, &profile, signed)
-                .is_err()
-        );
+
+    let protected_testnet = Profile::builder_testnet_named("operator", "s", "a", "n", "a")
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .rpc_url("https://rpc.example.invalid")
+        .build();
+
+    for mut profile in [profile(true), protected_testnet] {
+        for (configured, signed, cap) in [
+            (None, Some(100), 100),
+            (Some(200), Some(100), 100),
+            (Some(100), Some(200), 100),
+            (Some(100), Some(100), 100),
+        ] {
+            profile.classic_max_fee_per_op_stroops = configured;
+            assert!(
+                check_classic_fee_cap_signed(cap, FeeSource::ProfileDefault, &profile, signed)
+                    .is_ok()
+            );
+            assert_eq!(
+                check_classic_fee_cap_signed(cap + 1, FeeSource::ProfileDefault, &profile, signed)
+                    .unwrap_err()
+                    .code(),
+                "fees.percentile_exceeds_cap"
+            );
+        }
+        // Protected profiles require a signed cap even when a stored cap exists.
+        for configured in [None, Some(100)] {
+            profile.classic_max_fee_per_op_stroops = configured;
+            assert_eq!(
+                check_classic_fee_cap_signed(100, FeeSource::ProfileDefault, &profile, None)
+                    .unwrap_err()
+                    .code(),
+                "validation.mainnet_fee_cap_required"
+            );
+        }
     }
-    profile.classic_max_fee_per_op_stroops = None;
-    assert!(check_classic_fee_cap_signed(100, FeeSource::ProfileDefault, &profile, None).is_err());
+
+    // Standard testnet preserves stored-only and absent-cap controls.
+    let mut standard = profile(false);
+    standard.classic_max_fee_per_op_stroops = Some(100);
+    assert!(check_classic_fee_cap_signed(100, FeeSource::ProfileDefault, &standard, None).is_ok());
+    assert_eq!(
+        check_classic_fee_cap_signed(101, FeeSource::ProfileDefault, &standard, None)
+            .unwrap_err()
+            .code(),
+        "fees.percentile_exceeds_cap"
+    );
+    standard.classic_max_fee_per_op_stroops = None;
+    assert!(check_classic_fee_cap_signed(100, FeeSource::ProfileDefault, &standard, None).is_ok());
 }
 #[test]
 #[serial_test::serial]

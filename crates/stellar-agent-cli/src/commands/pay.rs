@@ -154,7 +154,6 @@ use stellar_agent_network::fees::{check_classic_fee_cap_signed, classic_fee_sour
 use stellar_agent_network::operational::read_within_readiness_deadline;
 use stellar_agent_network::signing::Signer;
 use stellar_agent_network::signing::envelope_signing::attach_signature;
-use stellar_agent_network::signing::source::signer_from_ledger;
 use stellar_agent_network::{
     CLASSIC_SINGLE_OPERATION_COUNT, ClassicFeeChoice, ClassicFeeSelection, StellarRpcClient,
     SubmissionResult, SubmissionSignerKind, check_built_fee_cap, check_classic_fee_cap,
@@ -185,8 +184,8 @@ use crate::common::profile_access::{
 };
 use crate::common::render::{render_json, sanitize_for_table};
 use crate::common::signer_ceremony::{
-    MainnetSignerChoice, SignerCeremonyOutcome, require_enrolled_signer,
-    resolve_software_signer_from_env,
+    MainnetSignerChoice, SignerCeremonyOutcome, ledger_signer_after_preflight,
+    require_enrolled_signer, runtime_signer_preflight, software_signer_after_preflight,
 };
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 use stellar_agent_core::profile::receipt::{DestinationFields, PaymentDestinations};
@@ -652,12 +651,15 @@ where
         return 1;
     }
 
-    let built = match checked_client_and_build_inputs(context, args).await {
-        Ok((client, inputs)) => build_unsigned_envelope(&client, context, args, inputs, None)
+    let built =
+        match checked_client_and_build_inputs(context, profile.protection_requirements(), args)
             .await
-            .map(|built| (client, built)),
-        Err(e) => Err(e),
-    };
+        {
+            Ok((client, inputs)) => build_unsigned_envelope(&client, context, args, inputs, None)
+                .await
+                .map(|built| (client, built)),
+            Err(e) => Err(e),
+        };
     match built {
         Ok((client, built)) => {
             let chain_id = context.chain_id.caip2_str();
@@ -843,7 +845,7 @@ where
     // from `--network`, so that flag has to describe the endpoint the
     // envelope will reach. The check makes it so, and a mismatch refuses here
     // rather than after a policy decision taken for the wrong chain.
-    let client = match checked_client(context).await {
+    let client = match checked_client(context, profile.protection_requirements()).await {
         Ok(client) => std::sync::Arc::new(client),
         Err(e) => {
             print_error(&Envelope::<()>::err(&e), args.output);
@@ -1100,7 +1102,7 @@ async fn evaluate_staged_pay_policy(
     if let Ok(ref authoritative_args) = decode_result {
         let client = built_client.insert(match sending_client {
             Some(client) => std::sync::Arc::clone(client),
-            None => match checked_client(context).await {
+            None => match checked_client(context, profile.protection_requirements()).await {
                 Ok(client) => std::sync::Arc::new(client),
                 Err(e) => {
                     print_error(&Envelope::<()>::err(&e), args.output);
@@ -1484,7 +1486,7 @@ where
     // reads and the send. The asset and amount refuse before any request. The
     // reconcile handles reservations whatever `--fee` says, so the `--fee`
     // check follows it.
-    let client = match checked_client(context).await {
+    let client = match checked_client(context, profile.protection_requirements()).await {
         Ok(client) => client,
         Err(e) => {
             print_error(&Envelope::<()>::err(&e), args.output);
@@ -1727,10 +1729,13 @@ fn build_inputs(
 ///
 /// Returns the construction failure or the refusal of
 /// [`check_endpoint_identity`] or [`check_endpoint_ready`].
-async fn checked_client(context: &NetworkContext) -> Result<StellarRpcClient, WalletError> {
+async fn checked_client(
+    context: &NetworkContext,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
+) -> Result<StellarRpcClient, WalletError> {
     let client = context.primary_client()?;
     let budget = stellar_agent_network::PRE_SEND_BUDGET;
-    check_endpoint_identity(&client, context, budget).await?;
+    check_endpoint_identity(&client, context, requirements, budget).await?;
     check_endpoint_ready(
         &client,
         stellar_agent_network::operational::readiness_deadline(),
@@ -1750,11 +1755,12 @@ async fn checked_client(context: &NetworkContext) -> Result<StellarRpcClient, Wa
 /// Returns the refusal of [`parse_asset_and_amount`], [`build_inputs`], or [`checked_client`].
 async fn checked_client_and_build_inputs<'a>(
     context: &NetworkContext,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
     args: &'a PayArgs,
 ) -> Result<(StellarRpcClient, BuildInputs<'a>), WalletError> {
     let (asset, amount) = parse_asset_and_amount(args)?;
     let inputs = build_inputs(args, asset, amount)?;
-    let client = checked_client(context).await?;
+    let client = checked_client(context, requirements).await?;
     Ok((client, inputs))
 }
 
@@ -2159,13 +2165,27 @@ async fn sign_envelope(
     let signer: Box<dyn Signer + Send + Sync> =
         match (args.sign_with_ledger, args.secret_env.as_deref()) {
             (true, _) => {
-                Box::new(signer_from_ledger(args.account_index, source, "--source").await?)
+                let identity = runtime_signer_preflight(
+                    profile_name,
+                    profile,
+                    stellar_agent_network::keyring::EnrolledRole::Agent,
+                    Some((source, "--source")),
+                )?;
+                ledger_signer_after_preflight(&identity, args.account_index, source, "--source")
+                    .await?
             }
             (false, Some(var_name)) => {
+                let identity = runtime_signer_preflight(
+                    profile_name,
+                    profile,
+                    stellar_agent_network::keyring::EnrolledRole::Agent,
+                    Some((source, "--source")),
+                )?;
                 let SignerCeremonyOutcome {
                     signer,
                     mlock_degradation: _,
-                } = resolve_software_signer_from_env(var_name, "pay-commit", profile).await?;
+                } = software_signer_after_preflight(&identity, var_name, "pay-commit", profile)
+                    .await?;
                 let derived = signer.public_key().await?.to_string().to_string();
                 if derived != source {
                     return Err(AuthError::SignerKeyMismatch {
@@ -2490,7 +2510,14 @@ where
         Err(e) => return fail(&Envelope::<()>::err(&e)),
     };
     let budget = stellar_agent_network::PRE_SEND_BUDGET;
-    if let Err(e) = check_endpoint_identity(&client, &net_context, budget).await {
+    if let Err(e) = check_endpoint_identity(
+        &client,
+        &net_context,
+        context.profile().protection_requirements(),
+        budget,
+    )
+    .await
+    {
         return fail(&Envelope::<()>::err(&e));
     }
     // Reconciliation runs only after the endpoint passes readiness.
@@ -2970,6 +2997,154 @@ pub(crate) mod tests {
     const SOURCE_G: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
     const DEST_G: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_build_only_pay_rejects_unsupported_endpoint_protocol() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        for version in [29, 30, 31] {
+            let rpc = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_partial_json(serde_json::json!({"method": "getNetwork"})))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(serde_json::json!({"passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE, "protocolVersion": version})))
+                .mount(&rpc).await;
+            let profile = Profile::builder_testnet_named("probe", "s", "a", "n", "a")
+                .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+                .rpc_url("https://rpc.example")
+                .with_noop_engine()
+                .build();
+            let context = NetworkContext::from_profile(&profile)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let mut args = minimal_args();
+            args.source = Some(SOURCE_G.into());
+            args.destination = DEST_G.into();
+            args.amount = "1 XLM".into();
+            crate::common::render::take_rendered_for_test();
+            let result = run_build_only(
+                &context,
+                &args,
+                &ResolvedProfileName::from_flag("probe"),
+                &profile,
+                || panic!("Noop build must not initialize a keyring"),
+            )
+            .await;
+            assert_eq!(result, 1);
+            let requests = rpc.received_requests().await.unwrap();
+            let methods: Vec<_> = requests
+                .iter()
+                .map(|request| {
+                    serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["method"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            if version == 31 {
+                assert_eq!(
+                    crate::test_rpc::last_rendered()["error"]["code"],
+                    "network.unsupported_protocol_version"
+                );
+                assert_eq!(methods, vec!["getNetwork"]);
+                let error = checked_client(&context, profile.protection_requirements())
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(error.code(), "network.unsupported_protocol_version");
+            } else {
+                assert!(methods.iter().any(|method| method == "getHealth"));
+            }
+        }
+
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"method": "getNetwork"}),
+            ))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({
+                    "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                    "protocolVersion": 31,
+                }),
+            ))
+            .mount(&rpc)
+            .await;
+        let profile = Profile::builder_testnet_named("probe", "s", "a", "n", "a")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .rpc_url("https://rpc.example")
+            .with_noop_engine()
+            .build();
+        let context = NetworkContext::from_profile(&profile)
+            .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+        let mut args = minimal_args();
+        args.source = Some(SOURCE_G.into());
+        args.destination = DEST_G.into();
+        args.amount = "1 XLM".into();
+        let resolved = ResolvedProfileName::from_flag("probe");
+        let envelope =
+            stellar_agent_test_support::signed_envelope::SignedTestEnvelope::builder([0x61; 32])
+                .build();
+        let xdr = envelope.envelope_xdr();
+
+        for stage in 0..3 {
+            let before = rpc.received_requests().await.unwrap().len();
+            crate::common::render::take_rendered_for_test();
+            let exit = match stage {
+                0 => {
+                    run_full_pipeline(
+                        &context,
+                        &args,
+                        &resolved,
+                        &profile,
+                        ProfileOrigin::Persisted,
+                        || Ok(()),
+                    )
+                    .await
+                }
+                1 => {
+                    run_sign_only(
+                        &context,
+                        &args,
+                        &resolved,
+                        xdr,
+                        &profile,
+                        ProfileOrigin::Persisted,
+                        || Ok(()),
+                    )
+                    .await
+                }
+                _ => {
+                    run_submit_only(
+                        &context,
+                        &args,
+                        &resolved,
+                        xdr,
+                        &profile,
+                        ProfileOrigin::Persisted,
+                        || Ok(()),
+                    )
+                    .await
+                }
+            };
+            assert_eq!(exit, 1, "stage {stage}");
+            assert_eq!(
+                crate::test_rpc::last_rendered()["error"]["code"],
+                "network.unsupported_protocol_version",
+                "stage {stage}"
+            );
+            let after = rpc.received_requests().await.unwrap();
+            let stage_methods: Vec<_> = after[before..]
+                .iter()
+                .map(|r| {
+                    serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["method"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(stage_methods, vec!["getNetwork"], "stage {stage}");
+        }
+    }
+
     struct PayBuildRpcResponder {
         account_key_xdr: String,
         account_xdr: String,
@@ -3128,7 +3303,7 @@ pub(crate) mod tests {
         context: &NetworkContext,
         args: &PayArgs,
     ) -> Result<BuiltPaymentEnvelope, WalletError> {
-        let client = StellarRpcClient::new(&context.rpc_url)?;
+        let client = context.primary_client()?;
         let (asset, amount) = parse_asset_and_amount(args)?;
         build_unsigned_envelope(
             &client,
@@ -3873,9 +4048,10 @@ pub(crate) mod tests {
         .build();
         profile.rpc_url = primary.uri();
         let context = NetworkContext::from_profile(&profile);
-        let (client, inputs) = checked_client_and_build_inputs(&context, &args)
-            .await
-            .expect("the context endpoint passes the endpoint check");
+        let (client, inputs) =
+            checked_client_and_build_inputs(&context, profile.protection_requirements(), &args)
+                .await
+                .expect("the context endpoint passes the endpoint check");
         build_unsigned_envelope(&client, &context, &args, inputs, None)
             .await
             .expect("context endpoint builds");
@@ -3993,6 +4169,28 @@ pub(crate) mod tests {
         assert_eq!(built.fee_selection.per_op_stroops, 333);
         assert_eq!(built.fee_selection.selected_fee_percentile, "p95");
         assert_eq!(tx_fee_from_envelope_xdr(&built.envelope_xdr), 333);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_resolvers_preflight_before_env_or_device() {
+        crate::common::signer_ceremony::test_fixtures::assert_runtime_preflight(
+            |profile, hardware, variable, source| {
+                Box::pin(async move {
+                    let mut args = minimal_args();
+                    args.sign_with_ledger = hardware;
+                    args.secret_env = variable.map(str::to_owned);
+                    args.source = Some(source.into());
+                    sign_envelope(&flag_context(&args), &args, "", profile, "enrolled")
+                        .await
+                        .map(|_| ())
+                })
+            },
+            true,
+            Some("--source"),
+            true,
+        )
+        .await;
     }
 
     /// Constructs a minimal `PayArgs` with default values for fields not under test.
@@ -5162,7 +5360,7 @@ pub(crate) mod tests {
         unsafe {
             std::env::set_var(var, enrolled_test_secret());
         }
-        let mut profile = enrolled_mainnet_profile(pin);
+        let profile = enrolled_mainnet_profile(pin);
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(PayBuildRpcResponder::new(
@@ -5172,8 +5370,8 @@ pub(crate) mod tests {
             ))
             .mount(&server)
             .await;
-        profile.rpc_url = server.uri();
-        let context = NetworkContext::from_profile(&profile);
+        let context = NetworkContext::from_profile(&profile)
+            .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
         let mut args = minimal_args();
         args.source = Some(g);
         args.destination = DEST_G.into();
@@ -5217,12 +5415,15 @@ pub(crate) mod tests {
         enrolled_signing_case(EnrolledPin::Other).await;
     }
 
-    /// A `--secret-env` seed for another account is refused before signing,
+    /// A source that disagrees with public enrollment refuses before key access,
     /// and the message names `--source`.
     #[allow(unsafe_code, reason = "serialized test seed variable")]
     #[tokio::test]
     #[serial_test::serial]
     async fn signer_key_mismatch_names_source() {
+        use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
+
+        let resolutions = signer_resolutions_on_this_thread();
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -5231,7 +5432,7 @@ pub(crate) mod tests {
         unsafe {
             std::env::set_var(var, enrolled_test_secret());
         }
-        let mut profile = enrolled_mainnet_profile(EnrolledPin::Derived);
+        let profile = enrolled_mainnet_profile(EnrolledPin::Derived);
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(PayBuildRpcResponder::new(
@@ -5241,8 +5442,8 @@ pub(crate) mod tests {
             ))
             .mount(&server)
             .await;
-        profile.rpc_url = server.uri();
-        let context = NetworkContext::from_profile(&profile);
+        let context = NetworkContext::from_profile(&profile)
+            .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
         let mut args = minimal_args();
         args.source = Some(g.clone());
         args.destination = DEST_G.into();
@@ -5257,12 +5458,16 @@ pub(crate) mod tests {
         unsafe {
             std::env::remove_var(var);
         }
-        let err = result.expect_err("a seed for another account must be refused");
-        assert_eq!(err.code(), "auth.signer_key_mismatch");
-        assert_eq!(
-            err.message(),
-            format!("signing key public key '{g}' does not match --source '{DEST_G}'")
-        );
+        let err = result.expect_err("a source outside the enrolled evidence must be refused");
+        assert_eq!(signer_resolutions_on_this_thread(), resolutions);
+        assert!(matches!(
+            err,
+            WalletError::Auth(AuthError::EnrolledIdentityUnusable {
+                reason: "public_key_mismatch",
+                source_flag: Some("--source"),
+                ..
+            })
+        ));
     }
 
     // ── Endpoint identity: one client per stage, checked before its reads ──

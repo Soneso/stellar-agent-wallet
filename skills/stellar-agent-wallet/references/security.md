@@ -157,7 +157,7 @@ file (schema version 2, or version 3 for a protected testnet profile) that binds
 a CAIP-2 chain id, a protection level, an RPC endpoint, keyring entry
 references, thresholds, and the active policy engine. It holds no key
 material. An endpoint URL can embed a credential in its path or query on any
-network. Mainnet refuses only a username or password in the URL.
+network. Protected profiles refuse a username or password in the URL.
 
 - Each `*_key_id` field in a profile is a keyring entry reference: a
   `service` + `account` pair that names a platform-keyring secret. It is never the
@@ -283,9 +283,10 @@ Submission checks the sending client again. The endpoint network binds every
 signature. `network.envelope_signed_for_mainnet` means verification fails under
 the endpoint network and succeeds under mainnet. The identity answer also
 carries the endpoint's protocol version. This release supports protocols 29
-and 30. Outside them, testnet and other networks log a warning. Ordinary
-submission refuses a mainnet endpoint before this rule. Authorized submission
-refuses it with `network.unsupported_protocol_version`.
+and 30. Protected profile probes refuse other versions with
+`network.unsupported_protocol_version`. Standard testnet and matching custom
+passphrase probes warn instead. Ordinary submission refuses mainnet before
+this rule. Protected-testnet runtime writes remain latched.
 
 After authorization refusal, report the failed action to the operator.
 Do not switch networks, nor point at a different RPC endpoint to get past a
@@ -556,3 +557,26 @@ Reset refuses while an intent remains open or retained. A closed and pruned inte
 Timelock envelopes carry an exact maximum ledger before signing. The maximum ledger is exclusive.
 
 Snapshots containing signed intents or intent links require version 9 or later. Total-budget intent legs require version 16 or later. Writes use at least version 18 and preserve every committed higher floor. Contract payment provenance requires version 19; explicit operation provenance requires version 20. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
+
+## Signer identity before key access
+
+Protected signer checks apply on actual mainnet and protected Stellar Testnet in
+both builds. A valid loaded pin and any required source flags precede keyring
+initialization or device access. Runtime CLI resolver stages read independent
+owner evidence and the identity record for the persisted profile directory before
+unlocking an environment seed or opening a Ledger. Public evidence reads are
+permitted; historical owner-entry buffers can contain legacy secrets and are
+zeroized without rendering them. Record-key/pin and expected-source/pin checks
+precede eager keyring seed access, and the derived key is still checked afterward.
+The source passed to final signer construction must match enrolled Agent or
+FeePayer evidence. These checks grant no write authority. Protected-testnet
+binding and runtime writes remain unavailable.
+
+Enrollment is an explicit operator ceremony. Signer enrollment derives and
+persists one zeroizing environment snapshot. Repair validates the raw pin and
+expected address before keyring initialization, classifies one stored identity
+snapshot before seed access, and writes only a missing record after the seed
+matches. Owner enrollment zeroizes historical existence-probe bytes, including
+the owned string's spare capacity, on normal
+and force paths. Enrollment does not establish an owner binding or remove the
+protected-testnet write latch.

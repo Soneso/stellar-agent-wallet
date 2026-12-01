@@ -66,9 +66,6 @@ use crate::common::profile_access::{
 };
 use crate::common::signer_ceremony::resolve_software_signer_from_env;
 use crate::common::{render, resolve_profile_name};
-use stellar_agent_core::profile::name::{
-    OWNER_KEY_SERVICE_PREFIX, derive_profile_name_from_owner_key,
-};
 
 use super::audit_emit::emit_keyring_key_written;
 
@@ -169,7 +166,7 @@ where
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved.name.clone();
 
-    // ── Load profile first, then initialise the keyring store ─────────────────
+    // Load and reconcile before deriving the candidate or initializing storage.
     // Reconciled in the CALLER of the injected loader: several test closures
     // ignore the name they are handed, so a check placed inside one would be
     // bypassed by every test that supplies it.
@@ -181,26 +178,9 @@ where
             return 1;
         }
     };
-    if let Err(e) = init_keyring() {
-        render::render_json(&Envelope::<()>::err(&e));
-        return 1;
-    }
 
-    // ── Resolve the owner coordinate the engine reads ─────────────────────────
-    // The engine derives the profile name by stripping OWNER_KEY_SERVICE_PREFIX
-    // from `policy_owner_key_id.service` and reads
-    // `default_owner_key(profile_name)` (account forced to "default").  Mirror
-    // that exactly so the key we write is the key the engine reads.
-    let owner_coord = match owner_coordinate(&profile) {
-        Ok(c) => c,
-        Err(msg) => {
-            render::render_json(&Envelope::<()>::err_raw(
-                "enroll_owner_key.invalid_owner_service",
-                msg,
-            ));
-            return 1;
-        }
-    };
+    // Reconciliation binds this name to the owner's canonical service.
+    let owner_coord = KeyringEntryRef::default_owner_key(&profile_name);
 
     // ── Derive the owner public key from the env S-strkey ─────────────────────
     // Reuses the shared mlock-protected env-seed ceremony; the seed never leaves
@@ -248,6 +228,11 @@ where
         }
     }
 
+    if let Err(e) = init_keyring() {
+        render::render_json(&Envelope::<()>::err(&e));
+        return 1;
+    }
+
     // ── Overwrite protection ──────────────────────────────────────────────────
     let entry = match KeyringEntry::new(&owner_coord.service, &owner_coord.account) {
         Ok(e) => e,
@@ -271,7 +256,10 @@ where
         // from a public key (~half of random seeds are valid points), so
         // decoding could leak the private key. `--force` gating needs only the
         // boolean.
-        Ok(_existing) => true,
+        Ok(existing) => {
+            drop(Zeroizing::new(DiscardedOwnerValue(existing)));
+            true
+        }
         Err(keyring_core::Error::NoEntry) => false,
         Err(e) => {
             tracing::debug!("enroll-owner-key: existence probe failed");
@@ -540,30 +528,21 @@ fn authorize_at(
     Ok(lock)
 }
 
-/// Resolves the owner keyring coordinate the V1 engine reads for `profile`.
-///
-/// Mirrors the engine: recover the profile name from
-/// `policy_owner_key_id.service`, then rebuild
-/// `default_owner_key(profile_name)` so the account is the literal `"default"`
-/// the engine uses.
-///
-/// Binding: [`derive_profile_name_from_owner_key`] is the single
-/// implementation of the strip, and `default_owner_key` is the single
-/// implementation of its inverse. Enrolment must target the exact coordinate
-/// the engine reads.
-///
-/// The profile reaching this point has already been reconciled against the
-/// requested name, so the key is enrolled under the name the operator
-/// selected — never under another profile's trust anchor.
-fn owner_coordinate(profile: &Profile) -> Result<KeyringEntryRef, String> {
-    let profile_name = derive_profile_name_from_owner_key(profile).ok_or_else(|| {
-        format!(
-            "the profile's policy_owner_key_id.service does not start with the expected \
-             prefix '{OWNER_KEY_SERVICE_PREFIX}'; the profile was not constructed with the \
-             standard owner coordinate and cannot be enrolled"
-        )
-    })?;
-    Ok(KeyringEntryRef::default_owner_key(profile_name))
+/// Clears historical owner bytes, including spare capacity, before release.
+struct DiscardedOwnerValue(String);
+
+impl zeroize::Zeroize for DiscardedOwnerValue {
+    fn zeroize(&mut self) {
+        zeroize::Zeroize::zeroize(self.0.as_mut_str());
+        #[cfg(test)]
+        OWNER_VALUE_ZEROIZED.with(|seen| seen.set(Some(self.0.bytes().all(|byte| byte == 0))));
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OWNER_VALUE_ZEROIZED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -586,6 +565,26 @@ mod tests {
     use stellar_agent_test_support::keyring_mock;
 
     use super::*;
+
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "observe initialized bytes in a live String allocation"
+    )]
+    fn discarded_owner_value_clears_spare_capacity() {
+        let mut value = String::with_capacity(128);
+        let capacity = value.capacity();
+        value.push_str(&"x".repeat(capacity));
+        value.truncate(16);
+        let mut discarded = DiscardedOwnerValue(value);
+        zeroize::Zeroize::zeroize(&mut discarded);
+        assert!(discarded.0.is_empty());
+        assert_eq!(discarded.0.capacity(), capacity);
+        // SAFETY: every byte was initialized above; zeroization retains the
+        // allocation, and the shared slice ends before the String is dropped.
+        let allocation = unsafe { std::slice::from_raw_parts(discarded.0.as_ptr(), capacity) };
+        assert!(allocation.iter().all(|byte| *byte == 0));
+    }
 
     /// Deterministic `(S-strkey, derived G-strkey, pubkey bytes)` for a fixed
     /// 32-byte seed.
@@ -614,6 +613,27 @@ mod tests {
         )
         .with_profile_name(profile_name)
         .build()
+    }
+
+    fn profile_for_posture(name: &str, posture: u8) -> Profile {
+        let mut profile = Profile::builder_testnet_named(
+            name,
+            "stellar-agent-signer",
+            "default",
+            "stellar-agent-nonce",
+            "default",
+        )
+        .protections(if posture == 0 {
+            None
+        } else {
+            Some(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        })
+        .build();
+        if posture == 2 {
+            profile.chain_id = stellar_agent_core::profile::caip2::Caip2::Mainnet;
+        }
+        profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::False;
+        profile
     }
 
     /// RAII env-var guard; `#[serial]` on every test using it prevents
@@ -665,46 +685,48 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn enroll_happy_path_stores_pubkey_the_engine_can_read() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        keyring_mock::install().expect("mock store");
-        let profile_name = "enroll-owner-happy";
-        let (s_strkey, derived_g, pk_bytes) = seed_material([0x11u8; 32]);
-        let var = unique_var("HAPPY");
-        let _guard = EnvGuard::set(var.clone(), &s_strkey);
+        for posture in 0..3 {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            keyring_mock::install().expect("mock store");
+            let profile_name = "enroll-owner-happy";
+            let (s_strkey, derived_g, pk_bytes) = seed_material([0x11u8; 32]);
+            let var = unique_var("HAPPY");
+            let _guard = EnvGuard::set(var.clone(), &s_strkey);
 
-        let profile = profile_for(profile_name);
-        let coord = KeyringEntryRef::default_owner_key(profile_name);
+            let profile = profile_for_posture(profile_name, posture);
+            let coord = KeyringEntryRef::default_owner_key(profile_name);
 
-        let code = run_with_dependencies(
-            &args(profile_name, &var, None, false),
-            move |_n| Ok(profile.clone()),
-            || Ok(()),
-        )
-        .await;
-        assert_eq!(code, 0, "enroll must succeed on a clean owner coordinate");
+            let code = run_with_dependencies(
+                &args(profile_name, &var, None, false),
+                move |_n| Ok(profile.clone()),
+                || Ok(()),
+            )
+            .await;
+            assert_eq!(code, 0, "enroll must succeed on a clean owner coordinate");
 
-        // The stored value is the PUBLIC key's G-strkey, which the engine
-        // decodes and no 32-byte symmetric loader accepts.
-        let entry = KeyringEntry::new(&coord.service, &coord.account).unwrap();
-        let stored = entry.get_password().expect("owner key must be present");
-        assert!(
-            stored == derived_g,
-            "the stored value is the owner G-strkey"
-        );
-        assert_eq!(
-            URL_SAFE_NO_PAD.decode(stored.trim()).map(|b| b.len()).ok(),
-            Some(42),
-            "a G-strkey decodes as URL-safe base64 to 42 bytes"
-        );
-        let decoded = stellar_agent_core::profile::owner_key::decode_owner_public_key(&stored)
-            .expect("the engine decodes the stored form");
-        assert!(decoded == pk_bytes, "stored value must be the public key");
-        assert!(
-            decoded != [0x11u8; 32],
-            "stored value must be the public key, never the seed"
-        );
+            // The stored value is the PUBLIC key's G-strkey, which the engine
+            // decodes and no 32-byte symmetric loader accepts.
+            let entry = KeyringEntry::new(&coord.service, &coord.account).unwrap();
+            let stored = entry.get_password().expect("owner key must be present");
+            assert!(
+                stored == derived_g,
+                "the stored value is the owner G-strkey"
+            );
+            assert_eq!(
+                URL_SAFE_NO_PAD.decode(stored.trim()).map(|b| b.len()).ok(),
+                Some(42),
+                "a G-strkey decodes as URL-safe base64 to 42 bytes"
+            );
+            let decoded = stellar_agent_core::profile::owner_key::decode_owner_public_key(&stored)
+                .expect("the engine decodes the stored form");
+            assert!(decoded == pk_bytes, "stored value must be the public key");
+            assert!(
+                decoded != [0x11u8; 32],
+                "stored value must be the public key, never the seed"
+            );
+        }
     }
 
     /// Enrollment leaves every sibling owner entry byte-identical.
@@ -793,6 +815,97 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn enrollment_identity_refusals_precede_keyring_init() {
+        for posture in 0..3 {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let (seed, _, _) = seed_material([0x61; 32]);
+            let (_, other, _) = seed_material([0x62; 32]);
+            let var = unique_var("EARLY_IDENTITY");
+            let _env = EnvGuard::set(var.clone(), &seed);
+            for force in [false, true] {
+                for (expected, code) in [
+                    ("invalid", "enroll_owner_key.expected_address_invalid"),
+                    (other.as_str(), "enroll_owner_key.expected_address_mismatch"),
+                ] {
+                    let profile = profile_for_posture("enroll-owner-early", posture);
+                    let init = std::cell::Cell::new(0);
+                    render::take_rendered_for_test();
+                    let status = run_with_dependencies(
+                        &args("enroll-owner-early", &var, Some(expected), force),
+                        |_| Ok(profile.clone()),
+                        || {
+                            init.set(init.get() + 1);
+                            Err(stellar_agent_core::error::ValidationError::SecretEnvNotSet.into())
+                        },
+                    )
+                    .await;
+                    assert_eq!(status, 1);
+                    assert_eq!(render::take_rendered_for_test()[0]["error"]["code"], code);
+                    assert_eq!(init.get(), 0);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn owner_existence_probe_zeroizes_legacy_bytes() {
+        let capture = stellar_agent_test_support::log_capture::CaptureWriter::new();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(capture.clone())
+            .finish();
+        let _inert = stellar_agent_test_support::log_capture::inert_dispatcher();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        for posture in 0..3 {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let (seed, address, _) = seed_material([0x65; 32]);
+            let var = unique_var("ZEROIZE");
+            let _env = EnvGuard::set(var.clone(), &seed);
+            let marker = "synthetic-legacy-owner-seed-marker";
+            for force in [false, true] {
+                keyring_mock::install().unwrap();
+                let profile = profile_for_posture("enroll-owner-zeroize", posture);
+                let coord = KeyringEntryRef::default_owner_key("enroll-owner-zeroize");
+                let entry = KeyringEntry::new(&coord.service, &coord.account).unwrap();
+                entry.set_password(marker).unwrap();
+                OWNER_VALUE_ZEROIZED.with(|seen| seen.set(None));
+                render::take_rendered_for_test();
+                let status = run_with_dependencies(
+                    &args("enroll-owner-zeroize", &var, None, force),
+                    |_| Ok(profile.clone()),
+                    || Ok(()),
+                )
+                .await;
+                assert_eq!(status, if force { 0 } else { 1 });
+                assert_eq!(
+                    OWNER_VALUE_ZEROIZED.with(std::cell::Cell::get),
+                    Some(true),
+                    "the buffer must contain only zero bytes during disposal"
+                );
+                let output = render::take_rendered_for_test();
+                assert!(!format!("{output:?}").contains(marker));
+                assert!(!capture.captured_str().contains(marker));
+                let stored = Zeroizing::new(entry.get_password().unwrap());
+                assert!(
+                    *stored
+                        == if force {
+                            address.clone()
+                        } else {
+                            marker.to_owned()
+                        }
+                );
+            }
+        }
+    }
+
     /// A malformed and a mismatched `--expected-address` refuse by the flag
     /// and the derived address, and neither refusal repeats the flag value.
     #[tokio::test]
@@ -869,16 +982,6 @@ mod tests {
 
         let mut profile = profile_for("enroll-owner-service-marker");
         profile.policy_owner_key_id = KeyringEntryRef::new(CREDENTIAL_MARKER, "default");
-        let message = owner_coordinate(&profile).unwrap_err();
-        assert_eq!(
-            message,
-            format!(
-                "the profile's policy_owner_key_id.service does not start with the expected \
-                 prefix '{OWNER_KEY_SERVICE_PREFIX}'; the profile was not constructed with the \
-                 standard owner coordinate and cannot be enrolled"
-            )
-        );
-        assert_no_marker_in_text(&message, CREDENTIAL_MARKER);
         render::take_rendered_for_test();
         let status = run_with_dependencies(
             &args("enroll-owner-service-marker", "UNUSED", None, false),
@@ -1018,6 +1121,9 @@ mod tests {
     const NONCE: &str = "test-enablement-nonce";
     impl Enabled {
         fn new() -> Self {
+            Self::with_protected_testnet(false)
+        }
+        fn with_protected_testnet(testnet: bool) -> Self {
             use sha2::Digest as _;
             use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
             use stellar_agent_core::{
@@ -1067,6 +1173,30 @@ mod tests {
                 true,
             ))
             .build();
+            if testnet {
+                profile = Profile::builder_testnet_named(
+                    "operator",
+                    "stellar-agent-signer-operator",
+                    &signer,
+                    "stellar-agent-nonce-operator",
+                    "default",
+                )
+                .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+                .primary_provider(
+                    stellar_agent_core::profile::schema::PrimaryProviderRecord::new(
+                        "Primary operator",
+                        "rpc.example.invalid",
+                    ),
+                )
+                .oracle_provider_url(url::Url::parse("https://oracle.example.invalid").unwrap())
+                .oracle_provider(stellar_agent_core::profile::schema::ProviderRecord::new(
+                    "Oracle operator",
+                    "oracle.example.invalid",
+                    true,
+                ))
+                .build();
+                profile.rpc_url = "https://rpc.example.invalid".into();
+            }
             profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
             let identity = stellar_agent_core::profile::schema::signer_identity_entry_ref(
                 &profile.mcp_signer_default,
@@ -1104,6 +1234,12 @@ mod tests {
                     &"0".repeat(64),
                     &stellar_agent_core::hex::encode(&sha2::Sha256::digest(NONCE.as_bytes())),
                 );
+            let body = if testnet {
+                body.replace("stellar:mainnet", "stellar:testnet")
+                    .replace("[mainnet]", "[mainnet]\nchain = \"stellar:testnet\"")
+            } else {
+                body
+            };
             std::fs::write(&path, signed(&body, &old)).unwrap();
             let verified = load_verified_policy(
                 &PolicyLoad {
@@ -1269,60 +1405,62 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn enabled_owner_enrollment_requires_an_installed_valid_rotation() {
-        let f = Enabled::new();
-        let before = f.pin();
-        assert!(matches!(
-            before,
-            stellar_agent_core::policy::pin::PinState::Present(_)
-        ));
-        let valid = f.rotation(8);
-        for defect in [
-            "absent",
-            "forged",
-            "wrong_owner",
-            "changed_body",
-            "outer_signature",
-            "valid",
-        ] {
-            let mut doc = valid.parse::<toml_edit::DocumentMut>().unwrap();
-            match defect {
-                "absent" => {
-                    doc.remove("owner_rotation");
+        for testnet in [false, true] {
+            let f = Enabled::with_protected_testnet(testnet);
+            let before = f.pin();
+            assert!(matches!(
+                before,
+                stellar_agent_core::policy::pin::PinState::Present(_)
+            ));
+            let valid = f.rotation(8);
+            for defect in [
+                "absent",
+                "forged",
+                "wrong_owner",
+                "changed_body",
+                "outer_signature",
+                "valid",
+            ] {
+                let mut doc = valid.parse::<toml_edit::DocumentMut>().unwrap();
+                match defect {
+                    "absent" => {
+                        doc.remove("owner_rotation");
+                    }
+                    "forged" => doc["owner_rotation"]["sig"] = toml_edit::value("00".repeat(64)),
+                    "wrong_owner" => {
+                        doc["owner_rotation"]["new_owner"] = toml_edit::value(f.old_value.clone())
+                    }
+                    "changed_body" => doc["sequence"] = toml_edit::value(9),
+                    _ => {}
                 }
-                "forged" => doc["owner_rotation"]["sig"] = toml_edit::value("00".repeat(64)),
-                "wrong_owner" => {
-                    doc["owner_rotation"]["new_owner"] = toml_edit::value(f.old_value.clone())
+                let key = if defect == "outer_signature" {
+                    &f.old
+                } else {
+                    &f.new
+                };
+                let installed = signed(&doc.to_string(), key);
+                std::fs::write(&f.path, &installed).unwrap();
+                let (code, output) = f.enroll(&f.var, true).await;
+                if defect == "valid" {
+                    assert_eq!(code, 0, "{output:?}");
+                    assert_eq!(
+                        f.owner_entry.get_password().unwrap(),
+                        stellar_strkey::ed25519::PublicKey(f.new.verifying_key().to_bytes())
+                            .to_string()
+                            .to_string()
+                    );
+                } else {
+                    assert_eq!(code, 1, "{defect}: {output:?}");
+                    assert_eq!(
+                        output[0]["error"]["code"], "enroll_owner_key.rotation_statement_required",
+                        "{defect}"
+                    );
+                    assert_eq!(f.owner_entry.get_password().unwrap(), f.old_value);
                 }
-                "changed_body" => doc["sequence"] = toml_edit::value(9),
-                _ => {}
+                assert_eq!(std::fs::read_to_string(&f.path).unwrap(), installed);
+                assert_eq!(f.pin(), before);
+                assert_eq!(f.nonce_entry.get_password().unwrap(), NONCE);
             }
-            let key = if defect == "outer_signature" {
-                &f.old
-            } else {
-                &f.new
-            };
-            let installed = signed(&doc.to_string(), key);
-            std::fs::write(&f.path, &installed).unwrap();
-            let (code, output) = f.enroll(&f.var, true).await;
-            if defect == "valid" {
-                assert_eq!(code, 0, "{output:?}");
-                assert_eq!(
-                    f.owner_entry.get_password().unwrap(),
-                    stellar_strkey::ed25519::PublicKey(f.new.verifying_key().to_bytes())
-                        .to_string()
-                        .to_string()
-                );
-            } else {
-                assert_eq!(code, 1, "{defect}: {output:?}");
-                assert_eq!(
-                    output[0]["error"]["code"], "enroll_owner_key.rotation_statement_required",
-                    "{defect}"
-                );
-                assert_eq!(f.owner_entry.get_password().unwrap(), f.old_value);
-            }
-            assert_eq!(std::fs::read_to_string(&f.path).unwrap(), installed);
-            assert_eq!(f.pin(), before);
-            assert_eq!(f.nonce_entry.get_password().unwrap(), NONCE);
         }
     }
 
@@ -1332,28 +1470,32 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn enrolling_the_pinned_owner_restores_a_lost_owner_entry() {
-        let f = Enabled::new();
-        let before = f.pin();
-        f.owner_entry.delete_credential().unwrap();
-        let (code, output) = f.enroll(&f.var, false).await;
-        assert_eq!(code, 1, "{output:?}");
-        assert_eq!(
-            output[0]["error"]["code"],
-            "enroll_owner_key.rotation_statement_required"
-        );
-        assert!(matches!(
-            f.owner_entry.get_password(),
-            Err(keyring_core::Error::NoEntry)
-        ));
-        let (code, output) = f.enroll(&f.previous_var, false).await;
-        assert_eq!(code, 0, "{output:?}");
-        assert_eq!(f.owner_entry.get_password().unwrap(), f.old_value);
-        let (code, output) = f.enroll(&f.previous_var, true).await;
-        assert_eq!(code, 0, "{output:?}");
-        assert_eq!(output[0]["data"]["replaced"], true);
-        assert_eq!(f.owner_entry.get_password().unwrap(), f.old_value);
-        assert_eq!(f.pin(), before);
-        assert_eq!(f.nonce_entry.get_password().unwrap(), NONCE);
+        for testnet in [false, true] {
+            let f = Enabled::with_protected_testnet(testnet);
+            let before = f.pin();
+            f.owner_entry.delete_credential().unwrap();
+            let (code, output) = f.enroll(&f.var, false).await;
+            assert_eq!(code, 1, "{output:?}");
+            assert_eq!(
+                output[0]["error"]["code"],
+                "enroll_owner_key.rotation_statement_required"
+            );
+            assert!(matches!(
+                f.owner_entry.get_password(),
+                Err(keyring_core::Error::NoEntry)
+            ));
+            // Recovery of the pinned owner must not need a readable policy.
+            std::fs::write(&f.path, "not a signed policy").unwrap();
+            let (code, output) = f.enroll(&f.previous_var, false).await;
+            assert_eq!(code, 0, "{output:?}");
+            assert_eq!(f.owner_entry.get_password().unwrap(), f.old_value);
+            let (code, output) = f.enroll(&f.previous_var, true).await;
+            assert_eq!(code, 0, "{output:?}");
+            assert_eq!(output[0]["data"]["replaced"], true);
+            assert_eq!(f.owner_entry.get_password().unwrap(), f.old_value);
+            assert_eq!(f.pin(), before);
+            assert_eq!(f.nonce_entry.get_password().unwrap(), NONCE);
+        }
     }
 
     #[test]
@@ -1420,51 +1562,53 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn enrollment_holds_every_selected_entry_lock_across_the_owner_write() {
-        use stellar_agent_core::{
-            policy::{
-                pin::{self, PinScope, PinState},
-                state_lock::StateLockError,
-            },
-            profile::schema::default_profile_dir,
-        };
-        let f = Enabled::new();
-        let PinState::Present(pinned) = f.pin() else {
-            panic!("the enabled fixture holds a pin");
-        };
-        let moved_key = KeyringEntryRef::new("stellar-agent-policy-window-operator", "moved");
-        let moved = testnet_operator(Some(moved_key.clone()));
-        loader::save_to_dir("operator", &moved, &default_profile_dir().unwrap()).unwrap();
-        let lock = WindowStoreLock::acquire_for(&f.window, &moved_key).unwrap();
-        pin::write_for_test(&lock, &PinScope::for_profile(&f.window, &moved), &pinned).unwrap();
-        drop(lock);
-        f.owner_entry.delete_credential().unwrap();
+        for testnet in [false, true] {
+            use stellar_agent_core::{
+                policy::{
+                    pin::{self, PinScope, PinState},
+                    state_lock::StateLockError,
+                },
+                profile::schema::default_profile_dir,
+            };
+            let f = Enabled::with_protected_testnet(testnet);
+            let PinState::Present(pinned) = f.pin() else {
+                panic!("the enabled fixture holds a pin");
+            };
+            let moved_key = KeyringEntryRef::new("stellar-agent-policy-window-operator", "moved");
+            let moved = testnet_operator(Some(moved_key.clone()));
+            loader::save_to_dir("operator", &moved, &default_profile_dir().unwrap()).unwrap();
+            let lock = WindowStoreLock::acquire_for(&f.window, &moved_key).unwrap();
+            pin::write_for_test(&lock, &PinScope::for_profile(&f.window, &moved), &pinned).unwrap();
+            drop(lock);
+            f.owner_entry.delete_credential().unwrap();
 
-        let coordinates = [moved_key, f.profile.policy_window_state_key_id.clone()];
-        let observed = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let sink = observed.clone();
-        let window = f.window.clone();
-        let probed = coordinates.clone();
-        BEFORE_OWNER_WRITE.with_borrow_mut(|hook| {
-            *hook = Some(Box::new(move || {
-                *sink.borrow_mut() = Some(probed.map(|coordinate| {
-                    matches!(
-                        WindowStoreLock::acquire_for(&window, &coordinate),
-                        Err(StateLockError::WriterLocked)
-                    )
+            let coordinates = [moved_key, f.profile.policy_window_state_key_id.clone()];
+            let observed = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let sink = observed.clone();
+            let window = f.window.clone();
+            let probed = coordinates.clone();
+            BEFORE_OWNER_WRITE.with_borrow_mut(|hook| {
+                *hook = Some(Box::new(move || {
+                    *sink.borrow_mut() = Some(probed.map(|coordinate| {
+                        matches!(
+                            WindowStoreLock::acquire_for(&window, &coordinate),
+                            Err(StateLockError::WriterLocked)
+                        )
+                    }));
                 }));
-            }));
-        });
+            });
 
-        let (code, output) = f.enroll(&f.previous_var, false).await;
-        assert_eq!(code, 0, "{output:?}");
-        assert_eq!(f.owner_entry.get_password().unwrap(), f.old_value);
-        assert_eq!(
-            observed.borrow_mut().take(),
-            Some([true, true]),
-            "both entry locks are held at the owner entry write"
-        );
-        for coordinate in &coordinates {
-            drop(WindowStoreLock::acquire_for(&f.window, coordinate).unwrap());
+            let (code, output) = f.enroll(&f.previous_var, false).await;
+            assert_eq!(code, 0, "{output:?}");
+            assert_eq!(f.owner_entry.get_password().unwrap(), f.old_value);
+            assert_eq!(
+                observed.borrow_mut().take(),
+                Some([true, true]),
+                "both entry locks are held at the owner entry write"
+            );
+            for coordinate in &coordinates {
+                drop(WindowStoreLock::acquire_for(&f.window, coordinate).unwrap());
+            }
         }
     }
 
@@ -1740,64 +1884,66 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn a_testnet_detour_cannot_re_root_an_enabled_profile() {
-        use stellar_agent_core::profile::schema::{
-            default_profile_dir, mainnet_enablement_entry_ref, policy_pin_entry_ref,
-        };
-        for (pin, code) in [
-            (false, "policy.pin_absent"),
-            (true, "enroll_owner_key.rotation_statement_required"),
-        ] {
-            let f = Enabled::new();
-            if !pin {
-                let coord = policy_pin_entry_ref(&f.profile.policy_window_state_key_id);
-                KeyringEntry::new(&coord.service, &coord.account)
-                    .unwrap()
-                    .delete_credential()
-                    .unwrap();
-            }
-            let before = f.pin();
-            let signer = stellar_strkey::ed25519::PublicKey([2; 32])
-                .to_string()
-                .to_string();
-            let mut detour = Profile::builder_testnet_named(
-                "operator",
-                "stellar-agent-signer-operator",
-                &signer,
-                "stellar-agent-nonce-operator",
-                "default",
-            )
-            .build();
-            detour.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
-            assert_eq!(
-                detour.policy_window_state_key_id,
-                KeyringEntryRef::default_policy_window_state_key("operator")
-            );
-            detour.policy_window_state_key_id.account = "moved".to_owned();
-            let profiles = default_profile_dir().unwrap();
-            loader::save_to_dir("operator", &detour, &profiles).unwrap();
-            let loaded = loader::load_from_dir("operator", &profiles, None).unwrap();
-            assert!(!loaded.chain_id.is_mainnet());
-            assert_eq!(loaded.policy_window_state_key_id.account, "moved");
-
-            let (status, output) = f.enroll(&f.var, true).await;
-            assert_eq!(status, 1, "{pin}: {output:?}");
-            assert_eq!(output[0]["error"]["code"], code, "{pin}: {output:?}");
-            assert_eq!(f.owner_entry.get_password().unwrap(), f.old_value, "{pin}");
-            assert_eq!(f.nonce_entry.get_password().unwrap(), NONCE, "{pin}");
-            assert_eq!(f.pin(), before, "{pin}");
-            for coord in [
-                mainnet_enablement_entry_ref(&loaded.policy_window_state_key_id),
-                policy_pin_entry_ref(&loaded.policy_window_state_key_id),
+        for testnet in [false, true] {
+            use stellar_agent_core::profile::schema::{
+                default_profile_dir, mainnet_enablement_entry_ref, policy_pin_entry_ref,
+            };
+            for (pin, code) in [
+                (false, "policy.pin_absent"),
+                (true, "enroll_owner_key.rotation_statement_required"),
             ] {
-                assert!(
-                    matches!(
-                        KeyringEntry::new(&coord.service, &coord.account)
-                            .unwrap()
-                            .get_password(),
-                        Err(keyring_core::Error::NoEntry)
-                    ),
-                    "{pin}: {coord:?}"
+                let f = Enabled::with_protected_testnet(testnet);
+                if !pin {
+                    let coord = policy_pin_entry_ref(&f.profile.policy_window_state_key_id);
+                    KeyringEntry::new(&coord.service, &coord.account)
+                        .unwrap()
+                        .delete_credential()
+                        .unwrap();
+                }
+                let before = f.pin();
+                let signer = stellar_strkey::ed25519::PublicKey([2; 32])
+                    .to_string()
+                    .to_string();
+                let mut detour = Profile::builder_testnet_named(
+                    "operator",
+                    "stellar-agent-signer-operator",
+                    &signer,
+                    "stellar-agent-nonce-operator",
+                    "default",
+                )
+                .build();
+                detour.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
+                assert_eq!(
+                    detour.policy_window_state_key_id,
+                    KeyringEntryRef::default_policy_window_state_key("operator")
                 );
+                detour.policy_window_state_key_id.account = "moved".to_owned();
+                let profiles = default_profile_dir().unwrap();
+                loader::save_to_dir("operator", &detour, &profiles).unwrap();
+                let loaded = loader::load_from_dir("operator", &profiles, None).unwrap();
+                assert!(!loaded.chain_id.is_mainnet());
+                assert_eq!(loaded.policy_window_state_key_id.account, "moved");
+
+                let (status, output) = f.enroll(&f.var, true).await;
+                assert_eq!(status, 1, "{pin}: {output:?}");
+                assert_eq!(output[0]["error"]["code"], code, "{pin}: {output:?}");
+                assert_eq!(f.owner_entry.get_password().unwrap(), f.old_value, "{pin}");
+                assert_eq!(f.nonce_entry.get_password().unwrap(), NONCE, "{pin}");
+                assert_eq!(f.pin(), before, "{pin}");
+                for coord in [
+                    mainnet_enablement_entry_ref(&loaded.policy_window_state_key_id),
+                    policy_pin_entry_ref(&loaded.policy_window_state_key_id),
+                ] {
+                    assert!(
+                        matches!(
+                            KeyringEntry::new(&coord.service, &coord.account)
+                                .unwrap()
+                                .get_password(),
+                            Err(keyring_core::Error::NoEntry)
+                        ),
+                        "{pin}: {coord:?}"
+                    );
+                }
             }
         }
     }
@@ -1811,56 +1957,59 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn a_pin_without_a_nonce_still_requires_the_statement() {
-        use stellar_agent_core::{
-            policy::{pin::PinState, v1::verified::read_pin_without_creating},
-            profile::schema::{default_profile_dir, policy_pin_entry_ref},
-        };
-        for case in ["mainnet", "testnet_default", "testnet_custom"] {
-            let f = Enabled::new();
-            f.nonce_entry.delete_credential().unwrap();
-            let profile = match case {
-                "mainnet" => f.profile.clone(),
-                "testnet_default" => {
-                    let testnet = testnet_operator(None);
-                    assert_eq!(
-                        testnet.policy_window_state_key_id,
-                        f.profile.policy_window_state_key_id
-                    );
-                    testnet
-                }
-                _ => {
-                    let default = policy_pin_entry_ref(&f.profile.policy_window_state_key_id);
-                    KeyringEntry::new(&default.service, &default.account)
-                        .unwrap()
-                        .delete_credential()
-                        .unwrap();
-                    let testnet = testnet_operator(Some(KeyringEntryRef::new(
-                        "stellar-agent-policy-window-operator",
-                        "custom",
-                    )));
-                    std::fs::write(&f.path, signed(&testnet_body(3), &f.old)).unwrap();
-                    advance(&f.path, &f.window, &testnet, &f.old);
-                    assert_eq!(f.pin(), PinState::Absent);
-                    testnet
-                }
+        for testnet in [false, true] {
+            use stellar_agent_core::{
+                policy::{pin::PinState, v1::verified::read_pin_without_creating},
+                profile::schema::{default_profile_dir, policy_pin_entry_ref},
             };
-            if case != "mainnet" {
-                loader::save_to_dir("operator", &profile, &default_profile_dir().unwrap()).unwrap();
+            for case in ["mainnet", "testnet_default", "testnet_custom"] {
+                let f = Enabled::with_protected_testnet(testnet);
+                f.nonce_entry.delete_credential().unwrap();
+                let profile = match case {
+                    "mainnet" => f.profile.clone(),
+                    "testnet_default" => {
+                        let testnet = testnet_operator(None);
+                        assert_eq!(
+                            testnet.policy_window_state_key_id,
+                            f.profile.policy_window_state_key_id
+                        );
+                        testnet
+                    }
+                    _ => {
+                        let default = policy_pin_entry_ref(&f.profile.policy_window_state_key_id);
+                        KeyringEntry::new(&default.service, &default.account)
+                            .unwrap()
+                            .delete_credential()
+                            .unwrap();
+                        let testnet = testnet_operator(Some(KeyringEntryRef::new(
+                            "stellar-agent-policy-window-operator",
+                            "custom",
+                        )));
+                        std::fs::write(&f.path, signed(&testnet_body(3), &f.old)).unwrap();
+                        advance(&f.path, &f.window, &testnet, &f.old);
+                        assert_eq!(f.pin(), PinState::Absent);
+                        testnet
+                    }
+                };
+                if case != "mainnet" {
+                    loader::save_to_dir("operator", &profile, &default_profile_dir().unwrap())
+                        .unwrap();
+                }
+                let before = read_pin_without_creating(&f.window, &profile).unwrap();
+                assert!(matches!(before, PinState::Present(_)), "{case}");
+                let (status, output) = f.enroll(&f.var, true).await;
+                assert_eq!(status, 1, "{case}: {output:?}");
+                assert_eq!(
+                    output[0]["error"]["code"], "enroll_owner_key.rotation_statement_required",
+                    "{case}: {output:?}"
+                );
+                assert_eq!(f.owner_entry.get_password().unwrap(), f.old_value, "{case}");
+                assert_eq!(
+                    read_pin_without_creating(&f.window, &profile).unwrap(),
+                    before,
+                    "{case}"
+                );
             }
-            let before = read_pin_without_creating(&f.window, &profile).unwrap();
-            assert!(matches!(before, PinState::Present(_)), "{case}");
-            let (status, output) = f.enroll(&f.var, true).await;
-            assert_eq!(status, 1, "{case}: {output:?}");
-            assert_eq!(
-                output[0]["error"]["code"], "enroll_owner_key.rotation_statement_required",
-                "{case}: {output:?}"
-            );
-            assert_eq!(f.owner_entry.get_password().unwrap(), f.old_value, "{case}");
-            assert_eq!(
-                read_pin_without_creating(&f.window, &profile).unwrap(),
-                before,
-                "{case}"
-            );
         }
     }
 

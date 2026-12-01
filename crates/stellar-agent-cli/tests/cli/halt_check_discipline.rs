@@ -28,9 +28,16 @@ use std::path::{Path, PathBuf};
 
 /// Call forms that build or resolve a signing key.
 const SIGNER_CONSTRUCTORS: &[&str] = &[
+    "resolve_software_signer_from_snapshot(",
+    "resolve_software_signer_from_env(",
     "enrolled_keyring_signer(",
     "lazy_signer_from_keyring(",
     "resolve_signer(",
+    "resolve_signer_for_role(",
+    "resolve_rule_signer(",
+    "software_signer_after_preflight(",
+    "hardware_signer_after_preflight(",
+    "ledger_signer_after_preflight(",
     "CommonHandlerContext::new(",
     "CommonHandlerContext::new_admitted(",
     "resolve_deployer_keypair(",
@@ -176,6 +183,25 @@ fn every_signer_building_file_checks_the_halt_marker() {
             .iter()
             .any(|line| SIGNER_CONSTRUCTORS.iter().any(|call| line.contains(call)));
         if !builds_signer || DEFINITION_FILES.contains(&name.as_str()) {
+            continue;
+        }
+        if matches!(
+            name.as_str(),
+            "commands/profile/enroll_signer.rs" | "commands/profile/enroll_owner_key.rs"
+        ) {
+            let authors: Vec<_> = top_level_functions(&lines)
+                .into_iter()
+                .filter(|(_, body)| {
+                    body.iter()
+                        .any(|line| SIGNER_CONSTRUCTORS.iter().any(|call| line.contains(call)))
+                })
+                .map(|(function, _)| function)
+                .collect();
+            assert_eq!(
+                authors,
+                ["run_with_dependencies"],
+                "only the enrollment entry derives an authoring key: {name}"
+            );
             continue;
         }
         signer_files.push(name.clone());

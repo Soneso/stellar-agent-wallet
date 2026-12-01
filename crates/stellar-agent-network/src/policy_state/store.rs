@@ -8683,7 +8683,7 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .accounting_expiries;
-                fs::write(fx.dir.path().join("intent.toml"), "chain_id = \"stellar:testnet\"\nrpc_url = \"https://primary.example/rpc\"\nsecondary_rpc_url = \"https://secondary.example/rpc\"\n").unwrap();
+                fs::write(fx.dir.path().join("intent.toml"), "version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = \"https://primary.example/rpc\"\nsecondary_rpc_url = \"https://secondary.example/rpc\"\n").unwrap();
                 let store = fx
                     .store
                     .clone()
@@ -9664,7 +9664,7 @@ mod tests {
             }
             let primary_url = primary.uri();
             let secondary_url = stellar_agent_test_support::second_loopback_host(&secondary.uri());
-            fs::write(dir.path().join("intent.toml"),format!("chain_id = \"stellar:testnet\"\nrpc_url = {primary_url:?}\nsecondary_rpc_url = {secondary_url:?}\n")).unwrap();
+            fs::write(dir.path().join("intent.toml"),format!("version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = {primary_url:?}\nsecondary_rpc_url = {secondary_url:?}\n")).unwrap();
             clock.set(2000);
             let capability = LedgerWitnessCapability::acquire(
                 &crate::StellarRpcClient::new(&primary_url).unwrap(),
@@ -10084,7 +10084,7 @@ mod tests {
         keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
         let profile = test_profile(dir.path(), "intent");
-        fs::write(dir.path().join("intent.toml"), "chain_id = \"stellar:testnet\"\nrpc_url = \"https://primary.example/rpc\"\nsecondary_rpc_url = \"https://secondary.example/rpc\"\n").unwrap();
+        fs::write(dir.path().join("intent.toml"), "version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = \"https://primary.example/rpc\"\nsecondary_rpc_url = \"https://secondary.example/rpc\"\n").unwrap();
         let store = PersistedWindowStore::at_path(dir.path().join("intent.window"))
             .with_profile_directory("intent", dir.path().to_owned());
         let mut plan = intent_fixture_plan(1, 60)
@@ -10104,7 +10104,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (dir, profile, store, plan) = progress_fixture();
         let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
-        fs::write(dir.path().join("intent.toml"), "chain_id = \"stellar:testnet\"\nsecondary_rpc_url = \"https://secondary.example/rpc\"\n").unwrap();
+        fs::write(dir.path().join("intent.toml"), "version = 2\nchain_id = \"stellar:testnet\"\nsecondary_rpc_url = \"https://secondary.example/rpc\"\n").unwrap();
         let endpoints =
             stellar_agent_core::profile::loader::read_rpc_endpoints_on_disk("intent", dir.path())
                 .unwrap();
@@ -10338,7 +10338,7 @@ mod tests {
                 fs::write(dir.path().join("intent.toml"), if unreadable {
                     "invalid profile"
                 } else {
-                    "chain_id = \"stellar:testnet\"\nrpc_url = \"https://primary.example/rpc\"\n"
+                    "version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = \"https://primary.example/rpc\"\n"
                 }).unwrap();
                 let expected = if closed {
                     ""

@@ -992,7 +992,7 @@ mod tests {
             )
             .build();
             let mut stored =
-                "chain_id = \"stellar:testnet\"\nrpc_url = \"https://primary.example/rpc\"\n"
+                "version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = \"https://primary.example/rpc\"\n"
                     .to_owned();
             if !missing {
                 stored.push_str("secondary_rpc_url = \"https://secondary.example/rpc\"\n");

@@ -5015,7 +5015,7 @@ mod tests {
             std::fs::write(
                 dir.path().join("intent.toml"),
                 format!(
-                    "chain_id = \"stellar:testnet\"\nrpc_url = {:?}\nsecondary_rpc_url = {:?}\n",
+                    "version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = {:?}\nsecondary_rpc_url = {:?}\n",
                     primary.uri(),
                     secondary_url,
                 ),

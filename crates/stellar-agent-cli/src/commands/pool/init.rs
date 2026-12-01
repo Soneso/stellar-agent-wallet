@@ -123,6 +123,28 @@ fn unavailable(detail: impl Into<String>) -> WalletError {
     })
 }
 
+async fn probe_pool_channels(
+    context: &NetworkContext,
+    profile: &Profile,
+    channels: &[PoolChannelRecord],
+    timeout: Duration,
+) -> Result<(StellarRpcClient, usize, Vec<String>), WalletError> {
+    let client = context.primary_client()?;
+    check_endpoint_identity(&client, context, profile.protection_requirements(), timeout).await?;
+    let mut present = 0;
+    let mut absent_channels = Vec::new();
+    for channel in channels {
+        match fetch_account(&client, &channel.public_key, &[]).await {
+            Ok(_) => present += 1,
+            Err(WalletError::Network(NetworkError::AccountNotFound { .. })) => {
+                absent_channels.push(channel.public_key.clone());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((client, present, absent_channels))
+}
+
 fn pool_err_to_wallet_err(error: &PoolError) -> WalletError {
     WalletError::Internal(InternalError::UnexpectedState {
         detail: error.to_string(),
@@ -434,19 +456,13 @@ where
     }
     // The endpoint check precedes the channel observations and runs on the
     // client that later sends, under its own budget of `--timeout-seconds`.
-    let client = context.primary_client()?;
-    check_endpoint_identity(&client, &context, Duration::from_secs(args.timeout_seconds)).await?;
-    let mut present = 0;
-    let mut absent_channels = Vec::new();
-    for channel in &pending.channels {
-        match fetch_account(&client, &channel.public_key, &[]).await {
-            Ok(_) => present += 1,
-            Err(WalletError::Network(NetworkError::AccountNotFound { .. })) => {
-                absent_channels.push(channel.public_key.clone());
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    let (client, present, absent_channels) = probe_pool_channels(
+        &context,
+        &profile,
+        &pending.channels,
+        Duration::from_secs(args.timeout_seconds),
+    )
+    .await?;
     let receipts = ReceiptStore::open(name).map_err(|error| unavailable(error.to_string()))?;
     if present == pending.channels.len() {
         let ledger = client.get_health().await?.latest_ledger;
@@ -1934,5 +1950,55 @@ mod tests {
         let error = execute(&args, || fixture.init()).await.unwrap_err();
         assert_eq!(error.code(), "validation.installation_key_coordinate");
         fixture.assert_refused(1);
+    }
+
+    /// Protected pool channel probing rejects unsupported protocol versions before reading channels.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_pool_init_rejects_unsupported_endpoint_protocol() {
+        use wiremock::{Mock, MockServer, matchers::method};
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let channel = channels(&Zeroizing::new([7; 64]), 1).unwrap();
+        for (protected, version) in [(true, 29u32), (true, 30), (true, 31), (false, 31)] {
+            let rpc = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({"method": "getNetwork"}),
+                ))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let mut builder = Profile::builder_testnet_named("pool-probe", "s", "a", "n", "a")
+                .rpc_url("https://rpc.example")
+                .with_noop_engine();
+            if protected {
+                builder = builder
+                    .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent);
+            }
+            let profile = builder.build();
+            let context = NetworkContext::from_profile(&profile)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let result =
+                probe_pool_channels(&context, &profile, &channel, Duration::from_secs(5)).await;
+            let methods = crate::test_rpc::methods(&rpc).await;
+            if protected && version == 31 {
+                assert_eq!(
+                    result.err().unwrap().code(),
+                    "network.unsupported_protocol_version"
+                );
+                assert_eq!(methods, vec!["getNetwork"]);
+            } else {
+                assert!(
+                    methods.iter().any(|m| m == "getLedgerEntries"),
+                    "protected={protected} version={version}: {methods:?}"
+                );
+            }
+        }
     }
 }

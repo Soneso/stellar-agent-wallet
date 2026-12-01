@@ -1748,13 +1748,14 @@ fn signer_from_keyring_sync(
     })
 }
 
-/// The profile's enrolled keyring signer; on mainnet the pin must be valid and the stored key must derive to it.
+/// The profile's enrolled keyring signer; protected profiles require a valid pin and a matching stored key.
 ///
 /// Synchronous form of [`enrolled_keyring_signer`] for callers that verify the
 /// enrolled signer while holding synchronous store locks, without crossing an
 /// `.await` point. The identity record beside the seed must serve this profile
-/// and chain, and on mainnet the established `owner`, before the seed is read:
-/// see [`read_and_check_signer_binding`]. Testnet callers pass `None`.
+/// and chain, and on protected profiles the established `owner`, before the seed
+/// is read. Record-key/pin and expected-source/pin equality also precede seed
+/// access. Standard testnet callers may pass `None`.
 ///
 /// # Errors
 ///
@@ -1769,7 +1770,21 @@ pub fn enrolled_keyring_signer_sync(
 ) -> Result<KeyringSignHandle, WalletError> {
     use stellar_agent_core::profile::enrolled_signer_pin;
     let pin = enrolled_signer_pin(profile_name, profile)?;
-    read_and_check_signer_binding(profile_name, profile, owner)?;
+    let record = checked_signer_binding(profile_name, profile, owner)?;
+    if let Some(enrolled) = &pin {
+        if record.public_key_strkey() != *enrolled {
+            return Err(identity_unusable(profile_name, "pin_mismatch"));
+        }
+        if expected_source_g != enrolled {
+            return Err(AuthError::EnrolledIdentityUnusable {
+                profile: profile_name.to_owned(),
+                reason: "public_key_mismatch",
+                enrolled: Some(enrolled.clone()),
+                source_flag: None,
+            }
+            .into());
+        }
+    }
     let result = signer_from_keyring_sync(&profile.mcp_signer_default, expected_source_g);
     if let Some(enrolled) = pin {
         let derived = match &result {
@@ -1791,11 +1806,11 @@ pub fn enrolled_keyring_signer_sync(
     result
 }
 
-/// The profile's enrolled keyring signer; on mainnet the pin must be valid and the stored key must derive to it.
+/// The profile's enrolled keyring signer; protected profiles require a valid pin and a matching stored key.
 ///
 /// The identity record beside the seed must serve this profile and chain,
-/// and on mainnet the established `owner`, before the seed is read: see
-/// [`read_and_check_signer_binding`]. Testnet callers pass `None`.
+/// and on protected profiles the established `owner`, before the seed is read:
+/// see [`read_and_check_signer_binding`]. Standard testnet callers may pass `None`.
 ///
 /// # Errors
 /// Refuses invalid enrollment, an identity record that is absent or serves
@@ -1970,7 +1985,7 @@ fn identity_unusable(profile: &str, reason: &'static str) -> WalletError {
 
 /// Checks that an identity serves this profile, chain and established owner.
 ///
-/// On mainnet the caller names the established owner; the record's own
+/// On protected profiles the caller names the established owner; the record's own
 /// owner claim never stands in for it.
 ///
 /// # Errors
@@ -1987,7 +2002,7 @@ pub fn check_signer_binding(
     {
         return Err("bound_elsewhere");
     }
-    if profile.chain_id.is_mainnet() {
+    if profile.protection_requirements().is_protected() {
         let Some((bound_owner, _)) = record.binding.as_ref().and_then(|b| b.owner) else {
             return Err("unbound");
         };
@@ -2045,7 +2060,7 @@ fn read_identity_record(
 ///
 /// Every chain requires the record: a seed without one, as an interrupted
 /// enrollment leaves it, signs for no profile. `owner` is the established
-/// owner on mainnet and `None` on testnet.
+/// owner on protected profiles; standard testnet permits `None`.
 ///
 /// # Errors
 /// Returns a classified keyring error or `auth.enrolled_identity_unusable`
@@ -2055,10 +2070,19 @@ pub fn read_and_check_signer_binding(
     profile: &Profile,
     owner: Option<&[u8; 32]>,
 ) -> Result<(), WalletError> {
+    checked_signer_binding(name, profile, owner).map(|_| ())
+}
+
+fn checked_signer_binding(
+    name: &str,
+    profile: &Profile,
+    owner: Option<&[u8; 32]>,
+) -> Result<stellar_agent_core::profile::signer_identity::SignerIdentityRecord, WalletError> {
     let record = read_identity_record(name, &profile.mcp_signer_default)?
         .ok_or_else(|| identity_unusable(name, "missing"))?;
     check_signer_binding(name, profile, &record, owner)
-        .map_err(|reason| identity_unusable(name, reason))
+        .map_err(|reason| identity_unusable(name, reason))?;
+    Ok(record)
 }
 
 /// Produces the enrolled signer of profile `name` for `role`, requiring its
@@ -2823,6 +2847,12 @@ mod tests {
         let profile = enrolled_profile(true, &gstrkey_for_seed([1; 32]));
         bind_identity(&profile, [1; 32]);
         store_sstrkey(&profile.mcp_signer_default, &sstrkey_for_seed([2; 32]));
+        let constructions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _guard = keyring_mock::count_entry_constructions(
+            &profile.mcp_signer_default.service,
+            &profile.mcp_signer_default.account,
+            constructions.clone(),
+        );
         let result = enrolled_keyring_signer(
             "enrolled",
             &profile,
@@ -2830,10 +2860,15 @@ mod tests {
             Some(&identity_owner()),
         )
         .await;
-        assert_eq!(
-            result.err().expect("refusal").code(),
-            "auth.enrolled_signer_mismatch"
-        );
+        let error = result.err().expect("refusal");
+        assert_eq!(error.code(), "auth.enrolled_identity_unusable");
+        assert!(matches!(
+            error,
+            WalletError::Auth(AuthError::EnrolledIdentityUnusable {
+                profile, reason: "public_key_mismatch", enrolled: Some(enrolled), source_flag: None,
+            }) if profile == "enrolled" && enrolled == gstrkey_for_seed([1; 32])
+        ));
+        assert_eq!(constructions.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -2846,6 +2881,12 @@ mod tests {
         let profile = enrolled_profile(true, &gstrkey_for_seed([1; 32]));
         bind_identity(&profile, [1; 32]);
         store_sstrkey(&profile.mcp_signer_default, &sstrkey_for_seed([1; 32]));
+        let constructions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _guard = keyring_mock::count_entry_constructions(
+            &profile.mcp_signer_default.service,
+            &profile.mcp_signer_default.account,
+            constructions.clone(),
+        );
         let result = enrolled_keyring_signer(
             "enrolled",
             &profile,
@@ -2853,10 +2894,15 @@ mod tests {
             Some(&identity_owner()),
         )
         .await;
-        assert_eq!(
-            result.err().expect("refusal").code(),
-            "auth.signer_key_mismatch"
-        );
+        let error = result.err().expect("refusal");
+        assert_eq!(error.code(), "auth.enrolled_identity_unusable");
+        assert!(matches!(
+            error,
+            WalletError::Auth(AuthError::EnrolledIdentityUnusable {
+                profile, reason: "public_key_mismatch", enrolled: Some(enrolled), source_flag: None,
+            }) if profile == "enrolled" && enrolled == gstrkey_for_seed([1; 32])
+        ));
+        assert_eq!(constructions.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -4654,6 +4700,323 @@ mod tests {
 
         fn owner() -> ed25519_dalek::SigningKey {
             ed25519_dalek::SigningKey::from_bytes(&[11; 32])
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn protected_eager_identity_checks_precede_seed_access() {
+            use stellar_agent_core::profile::{ProtectionSetting, caip2::Caip2};
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let seed = [42; 32];
+            let public = ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .to_bytes();
+            let pin = stellar_strkey::ed25519::PublicKey(public)
+                .to_string()
+                .to_string();
+            let secret = stellar_strkey::ed25519::PrivateKey(seed)
+                .as_unredacted()
+                .to_string()
+                .to_string();
+            let owner = owner();
+            let owner_key = owner.verifying_key().to_bytes();
+            for chain in [Caip2::Mainnet, Caip2::Testnet] {
+                for case in [
+                    "unbound",
+                    "missing_owner",
+                    "wrong_owner",
+                    "invalid_signature",
+                    "record_pin",
+                    "expected_pin",
+                    "malformed_expected",
+                    "valid",
+                    "seed_pin",
+                ] {
+                    let mut profile =
+                        Profile::builder_testnet_named("enrolled", SERVICE, &pin, "n", "a")
+                            .protections(ProtectionSetting::MainnetEquivalent)
+                            .build();
+                    profile.chain_id = chain;
+                    let mut record =
+                        SignerIdentityRecord::signed_for_test(public, "enrolled", &profile, &owner);
+                    let mut expected = pin.clone();
+                    let independent_owner = match case {
+                        "missing_owner" => None,
+                        "wrong_owner" => Some(&[22; 32]),
+                        _ => Some(&owner_key),
+                    };
+                    match case {
+                        "unbound" => {
+                            record = SignerIdentityRecord::agent(public, "enrolled", chain)
+                        }
+                        "invalid_signature" => {
+                            record.binding.as_mut().unwrap().owner.as_mut().unwrap().1[0] ^= 1
+                        }
+                        "record_pin" => {
+                            record = SignerIdentityRecord::signed_for_test(
+                                [21; 32], "enrolled", &profile, &owner,
+                            )
+                        }
+                        "expected_pin" => {
+                            expected = stellar_strkey::ed25519::PublicKey([21; 32])
+                                .to_string()
+                                .to_string()
+                        }
+                        "malformed_expected" => expected = "malformed".to_owned(),
+                        _ => {}
+                    }
+                    let metadata = std::sync::Arc::new(AtomicUsize::new(0));
+                    let seen = metadata.clone();
+                    let identity = signer_identity_entry_ref(&profile.mcp_signer_default);
+                    SEED_READS.store(0, Ordering::SeqCst);
+                    keyring_mock::install_with_read_hooks(vec![
+                        ReadHook::new(
+                            SERVICE,
+                            &pin,
+                            std::sync::Arc::new(|| {
+                                SEED_READS.fetch_add(1, Ordering::SeqCst);
+                            }),
+                        ),
+                        ReadHook::new(
+                            &identity.service,
+                            &identity.account,
+                            std::sync::Arc::new(move || {
+                                seen.fetch_add(1, Ordering::SeqCst);
+                            }),
+                        ),
+                    ])
+                    .unwrap();
+                    write_keyring_string(&identity, &record.render().unwrap()).unwrap();
+                    let wrong_secret = stellar_strkey::ed25519::PrivateKey([43; 32])
+                        .as_unredacted()
+                        .to_string()
+                        .to_string();
+                    write_keyring_string(
+                        &profile.mcp_signer_default,
+                        if case == "seed_pin" {
+                            &wrong_secret
+                        } else {
+                            &secret
+                        },
+                    )
+                    .unwrap();
+                    let constructions = Arc::new(AtomicUsize::new(0));
+                    let _construction_guard = keyring_mock::count_entry_constructions(
+                        &profile.mcp_signer_default.service,
+                        &profile.mcp_signer_default.account,
+                        constructions.clone(),
+                    );
+                    for asynchronous in [false, true] {
+                        let before = SEED_READS.load(Ordering::SeqCst);
+                        let builds_before = constructions.load(Ordering::SeqCst);
+                        let result = if asynchronous {
+                            enrolled_keyring_signer(
+                                "enrolled",
+                                &profile,
+                                &expected,
+                                independent_owner,
+                            )
+                            .await
+                        } else {
+                            enrolled_keyring_signer_sync(
+                                "enrolled",
+                                &profile,
+                                &expected,
+                                independent_owner,
+                            )
+                        };
+                        if case == "valid" {
+                            assert_eq!(result.unwrap().public_key().0, public);
+                        } else {
+                            let error = result.err().unwrap();
+                            if case == "seed_pin" {
+                                assert_eq!(error.code(), "auth.enrolled_signer_mismatch");
+                            } else {
+                                let WalletError::Auth(AuthError::EnrolledIdentityUnusable {
+                                    reason,
+                                    enrolled,
+                                    ..
+                                }) = error
+                                else {
+                                    panic!("expected identity refusal: {error}");
+                                };
+                                if matches!(case, "expected_pin" | "malformed_expected") {
+                                    assert_eq!(enrolled.as_deref(), Some(pin.as_str()));
+                                }
+                                assert_eq!(
+                                    reason,
+                                    match case {
+                                        "missing_owner" => "owner_required",
+                                        "wrong_owner" => "owner_mismatch",
+                                        "invalid_signature" => "binding_signature_invalid",
+                                        "record_pin" => "pin_mismatch",
+                                        "expected_pin" | "malformed_expected" =>
+                                            "public_key_mismatch",
+                                        _ => case,
+                                    }
+                                );
+                            }
+                        }
+                        assert_eq!(
+                            SEED_READS.load(Ordering::SeqCst) - before,
+                            usize::from(matches!(case, "valid" | "seed_pin")),
+                            "{chain:?} {case} async={asynchronous}"
+                        );
+                        assert_eq!(
+                            constructions.load(Ordering::SeqCst) - builds_before,
+                            usize::from(matches!(case, "valid" | "seed_pin"))
+                        );
+                    }
+                    assert_eq!(metadata.load(Ordering::SeqCst), 2);
+                    let binding =
+                        check_signer_binding("enrolled", &profile, &record, independent_owner);
+                    let read =
+                        read_and_check_signer_binding("enrolled", &profile, independent_owner);
+                    assert_eq!(
+                        binding.is_ok(),
+                        matches!(
+                            case,
+                            "record_pin"
+                                | "expected_pin"
+                                | "malformed_expected"
+                                | "valid"
+                                | "seed_pin"
+                        )
+                    );
+                    assert_eq!(read.is_ok(), binding.is_ok());
+                    assert_eq!(metadata.load(Ordering::SeqCst), 3);
+                }
+            }
+            let profile =
+                Profile::builder_testnet_named("enrolled", SERVICE, &pin, "n", "a").build();
+            let record = SignerIdentityRecord::agent(public, "enrolled", profile.chain_id);
+            assert!(check_signer_binding("enrolled", &profile, &record, None).is_ok());
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn protected_binding_refuses_before_seed() {
+            use stellar_agent_core::profile::{ProtectionSetting, caip2::Caip2};
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let owner = owner();
+            let owner_key = owner.verifying_key().to_bytes();
+            for chain in [Caip2::Testnet, Caip2::Mainnet] {
+                for case in [
+                    "missing",
+                    "malformed",
+                    "v1",
+                    "unbound",
+                    "foreign_profile",
+                    "foreign_chain",
+                    "wrong_owner",
+                    "bad_signature",
+                    "pin",
+                    "expected",
+                    "disk",
+                    "valid",
+                ] {
+                    let mut profile =
+                        Profile::builder_testnet_named("enrolled", SERVICE, &pin(), "n", "a")
+                            .protections(ProtectionSetting::MainnetEquivalent)
+                            .build();
+                    profile.chain_id = chain;
+                    let mut record = SignerIdentityRecord::signed_for_test(
+                        PUBLIC_KEY, "enrolled", &profile, &owner,
+                    );
+                    match case {
+                        "v1" => record.binding = None,
+                        "unbound" => record.binding.as_mut().unwrap().owner = None,
+                        "foreign_profile" => {
+                            record.binding.as_mut().unwrap().profile = "other".into()
+                        }
+                        "foreign_chain" => {
+                            record.binding.as_mut().unwrap().chain = if chain == Caip2::Testnet {
+                                Caip2::Mainnet
+                            } else {
+                                Caip2::Testnet
+                            }
+                        }
+                        "bad_signature" => {
+                            record.binding.as_mut().unwrap().owner.as_mut().unwrap().1[0] ^= 1
+                        }
+                        "pin" => {
+                            record = SignerIdentityRecord::signed_for_test(
+                                [22; 32], "enrolled", &profile, &owner,
+                            )
+                        }
+                        _ => {}
+                    }
+                    let text = if case == "malformed" {
+                        "malformed".into()
+                    } else if case == "v1" {
+                        format!(r#"{{"v":1,"public_key":"{}","role":"agent"}}"#, pin())
+                    } else {
+                        record.render().unwrap()
+                    };
+                    let (directory, _) =
+                        stored(&pin(), if case == "missing" { None } else { Some(&text) });
+                    save_to_dir("enrolled", &profile, directory.path()).unwrap();
+                    let mutations = keyring_mock::record_mutations().unwrap();
+                    let expected_owner = if case == "wrong_owner" {
+                        [33; 32]
+                    } else {
+                        owner_key
+                    };
+                    if case == "disk" {
+                        profile.mcp_signer_default.service = "changed".into();
+                    }
+                    let constructions = Arc::new(AtomicUsize::new(0));
+                    let _construction_guard = keyring_mock::count_entry_constructions(
+                        &profile.mcp_signer_default.service,
+                        &profile.mcp_signer_default.account,
+                        constructions.clone(),
+                    );
+                    for role in [EnrolledRole::Agent, EnrolledRole::FeePayer] {
+                        let expected = if case == "expected" {
+                            [44; 32]
+                        } else {
+                            PUBLIC_KEY
+                        };
+                        let result = enrolled_signer(
+                            "enrolled",
+                            directory.path(),
+                            &profile,
+                            role,
+                            &expected,
+                            &expected_owner,
+                        );
+                        if case == "valid" {
+                            let proof = result.unwrap();
+                            assert_eq!(proof.public_key(), PUBLIC_KEY);
+                            assert_eq!(proof.role(), role);
+                        } else {
+                            let expected_reason = match case {
+                                "v1" | "unbound" => "unbound",
+                                "foreign_profile" | "foreign_chain" => "bound_elsewhere",
+                                "wrong_owner" => "owner_mismatch",
+                                "bad_signature" => "binding_signature_invalid",
+                                "pin" => "pin_mismatch",
+                                "expected" if role == EnrolledRole::FeePayer => {
+                                    "fee_source_mismatch"
+                                }
+                                "expected" => "public_key_mismatch",
+                                "disk" => "disk_disagreement",
+                                _ => case,
+                            };
+                            assert_eq!(
+                                unusable(result),
+                                expected_reason,
+                                "{chain:?} {case} {role:?}"
+                            );
+                        }
+                        assert_eq!(SEED_READS.load(Ordering::SeqCst), 0);
+                        assert_eq!(constructions.load(Ordering::SeqCst), 0);
+                    }
+                    assert!(mutations.mutations().is_empty());
+                }
+            }
         }
         #[test]
         #[serial_test::serial]

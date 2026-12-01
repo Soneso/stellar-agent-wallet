@@ -8,6 +8,7 @@ use stellar_agent_core::approval::{ClassicIntent, IntentAsset, IntentPayload, Me
 use stellar_agent_core::asset_id::CanonicalAsset;
 use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
+use stellar_agent_core::profile::ProtectionRequirements;
 use stellar_agent_core::sac_payment::{
     ContractTransferFeeLimits, SacPaymentContext, SacPaymentError as Refusal, SacTransferFee,
     VerifiedSacPayment, validate_sac_payment_data, verify_sac_payment,
@@ -16,17 +17,22 @@ use stellar_rpc_client::{GetLedgerEntriesResponse, SimulateTransactionResponse};
 use stellar_xdr::*;
 
 use crate::StellarRpcClient;
-use crate::fees::{ClassicFeeChoice, FeeStatsView, contract_transfer_fee_cap};
+use crate::fees::{ClassicFeeChoice, FeeStatsView, contract_transfer_fee_cap_for_requirements};
 
 const MAX_XDR: usize = 65_536;
 const MAX_XDR_DEPTH: u32 = 64;
 
 /// Terms retained by preparation, with the final transaction sequence.
+///
+/// Struct literals must supply `requirements`, whose actual chain must match
+/// `context.chain()`.
 pub struct SacPaymentBuildRequest<'a> {
     /// Canonical ContractPay intent, including the total bound and bid option.
     pub intent: &'a ClassicIntent,
     /// Independently validated network and classic asset.
     pub context: &'a SacPaymentContext,
+    /// Effective protection requirements for fee consent selection; chain must agree with `context`.
+    pub requirements: ProtectionRequirements,
     /// Final sequence, with no implicit increment.
     pub sequence: i64,
     /// Preconditions to retain exactly.
@@ -163,7 +169,8 @@ fn invocation(request: &SacPaymentBuildRequest<'_>) -> Result<InvokeContractArgs
         ClassicFeeChoice::Explicit(bid) => Some(bid),
         _ => None,
     };
-    if base.chain_id() != request.context.chain().caip2_str()
+    if request.requirements.chain() != request.context.chain()
+        || base.chain_id() != request.context.chain().caip2_str()
         || asset != request.context.asset()
         || &explicit != explicit_inclusion_bid_stroops
     {
@@ -312,7 +319,7 @@ fn validate_data(
             }
         }
     }
-    let mut cap = contract_transfer_fee_cap(request.context.chain(), request.policy)?;
+    let mut cap = contract_transfer_fee_cap_for_requirements(request.requirements, request.policy)?;
     cap.stroops = cap.stroops.min(request.intent.base().fee_bound_stroops());
     let explicit = match request.fee_choice {
         ClassicFeeChoice::Explicit(bid) => Some(bid),
@@ -397,7 +404,7 @@ async fn prepare_with(
     request: &SacPaymentBuildRequest<'_>,
 ) -> Result<PreparedSacPayment, WalletError> {
     let invoke = invocation(request)?;
-    contract_transfer_fee_cap(request.context.chain(), request.policy)?;
+    contract_transfer_fee_cap_for_requirements(request.requirements, request.policy)?;
     let bid = match request.fee_choice {
         ClassicFeeChoice::ProfileDefault => request.default_inclusion_bid,
         ClassicFeeChoice::Explicit(bid) => bid,

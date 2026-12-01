@@ -67,10 +67,11 @@ use super::protections::{
 use super::schema::{
     KeyringEntryRef, MAX_SERVED_PAGE_DISPLAY_NAME_CHARS, PrimaryProviderRecord, Profile,
     ProviderAttestationError, ProviderAttestationRejection, ProviderRecord, ProviderRole,
-    Providers, RpcCredentialPlacement, WALLET_KEY_REFERENCE_FIELDS, check_endpoint_url,
-    check_provider_credential, check_rpc_credential_endpoint, check_rpc_credential_entry,
-    check_rpc_credential_placement, default_audit_log_path_for, provider_host,
-    rpc_credential_entry_is_reserved, same_provider_host, same_provider_operator,
+    Providers, RpcCredentialPlacement, WALLET_KEY_REFERENCE_FIELDS, check_provider_credential,
+    check_provider_operator_distinct, check_provider_record_independence,
+    check_provider_record_operator_and_host, check_rpc_credential_endpoint,
+    check_rpc_credential_entry, check_rpc_credential_placement, default_audit_log_path_for,
+    rpc_credential_entry_is_reserved,
 };
 pub use super::schema::{default_approval_dir, default_policy_dir, default_profile_dir};
 use crate::profile::caip2::Caip2;
@@ -443,7 +444,7 @@ pub enum ProfileLoadError {
 
     /// An endpoint field (`rpc_url`, `secondary_rpc_url`, or
     /// `oracle_provider_url`) breaks the endpoint rule of
-    /// [`super::schema::check_endpoint_url`].
+    /// [`super::schema::check_endpoint_url_for_requirements`].
     ///
     /// The message names the field and the rule, never the URL.
     #[error("profile '{name}': {source}")]
@@ -771,7 +772,7 @@ fn guard_name_for_save(name: &str) -> Result<(), ProfileSaveError> {
 ///    overridable from profile config).
 /// 8. Resolve `audit_log_path` default if the TOML omitted it.
 /// 9. Check `rpc_url`, `secondary_rpc_url`, and `oracle_provider_url` against
-///    the endpoint rule of [`super::schema::check_endpoint_url`], refusing
+///    the endpoint rule of [`super::schema::check_endpoint_url_for_requirements`], refusing
 ///    with [`ProfileLoadError::InvalidEndpointUrl`].
 ///
 /// # Multicall guard
@@ -1090,14 +1091,26 @@ fn load_from_path_with_overlays(
         name: name.to_owned(),
         source,
     };
-    check_endpoint_url("rpc_url", &rpc_url, chain_id).map_err(invalid_endpoint)?;
+    super::schema::check_endpoint_url_for_requirements("rpc_url", &rpc_url, requirements)
+        .map_err(invalid_endpoint)?;
     if let Some(secondary) = partial.secondary_rpc_url.as_deref() {
-        check_endpoint_url("secondary_rpc_url", secondary, chain_id).map_err(invalid_endpoint)?;
+        super::schema::check_endpoint_url_for_requirements(
+            "secondary_rpc_url",
+            secondary,
+            requirements,
+        )
+        .map_err(invalid_endpoint)?;
     }
     let oracle_provider_url = partial
         .oracle_provider_url
         .as_deref()
-        .map(|oracle| check_endpoint_url("oracle_provider_url", oracle, chain_id))
+        .map(|oracle| {
+            super::schema::check_endpoint_url_for_requirements(
+                "oracle_provider_url",
+                oracle,
+                requirements,
+            )
+        })
         .transpose()
         .map_err(invalid_endpoint)?;
 
@@ -1145,7 +1158,7 @@ fn load_from_path_with_overlays(
     };
     let providers = validate_providers(
         partial.providers.as_ref(),
-        chain_id,
+        requirements,
         &RoleUrls {
             primary: &profile.rpc_url,
             secondary: profile.secondary_rpc_url.as_deref(),
@@ -1623,7 +1636,8 @@ pub struct OnDiskRpcEndpoints {
 /// Reads both endpoint roles directly from the selected profile file.
 ///
 /// # Errors
-/// Refuses an invalid name, absent file, malformed TOML, or invalid endpoint fields.
+/// Refuses an invalid name, absent file, malformed TOML, invalid stored
+/// version/protection identity, or invalid endpoint fields.
 pub fn read_rpc_endpoints_on_disk(
     name: &str,
     dir: &Path,
@@ -1641,12 +1655,8 @@ pub fn read_rpc_endpoints_on_disk(
         }
     })?;
     let doc: toml::Value = toml::from_str(&raw).map_err(|_| failure())?;
-    let chain_id: super::caip2::Caip2 = doc
-        .get("chain_id")
-        .and_then(toml::Value::as_str)
-        .ok_or_else(failure)?
-        .parse()
-        .map_err(|_| failure())?;
+    let (_, requirements) = stored_identity(name, &raw).map_err(|_| failure())?;
+    let chain_id = requirements.chain();
     let rpc_url = match doc.get("rpc_url") {
         Some(value) => value.as_str().ok_or_else(failure)?,
         None => chain_id.default_rpc_url().ok_or_else(failure)?,
@@ -1661,7 +1671,8 @@ pub fn read_rpc_endpoints_on_disk(
             .as_deref()
             .map(|url| ("secondary_rpc_url", url)),
     ) {
-        super::schema::check_endpoint_url(field, url, chain_id).map_err(|_| failure())?;
+        super::schema::check_endpoint_url_for_requirements(field, url, requirements)
+            .map_err(|_| failure())?;
     }
     Ok(OnDiskRpcEndpoints {
         chain_id,
@@ -2428,13 +2439,13 @@ struct DecodedRecord {
 ///    credential endpoint rules.
 /// 3. For the secondary, then the oracle record: its decode, the credential
 ///    pairing, the reserved-entry rule, the endpoint presence, its operator,
-///    its host, the credential endpoint rules, the mainnet independence
+///    its host, the credential endpoint rules, the protected independence
 ///    assertion, and the distinct primary host.
-/// 4. On mainnet, a primary record when a secondary or oracle URL is set.
-/// 5. On mainnet, a secondary or oracle operator other than the primary's.
+/// 4. On protected profiles, a primary record when a secondary or oracle URL is set.
+/// 5. On protected profiles, a secondary or oracle operator other than the primary's.
 fn validate_providers(
     raw: Option<&serde_json::Value>,
-    chain: Caip2,
+    requirements: ProtectionRequirements,
     urls: &RoleUrls<'_>,
     wallet_refs: &[&KeyringEntryRef],
 ) -> Result<Option<Providers>, ProviderAttestationError> {
@@ -2498,7 +2509,7 @@ fn validate_providers(
                     Reason::UrlRequired { url_field },
                 ));
             }
-            (None, Some(_)) if chain.is_mainnet() => {
+            (None, Some(_)) if requirements.is_protected() => {
                 return Err(reject(
                     role.record_field(),
                     Reason::MissingRecord { url_field },
@@ -2508,20 +2519,13 @@ fn validate_providers(
             (Some(record), Some(url)) => (record, url),
         };
         check_record_endpoint(&record, role, url)?;
-        if chain.is_mainnet() && !record.independent_of_primary {
-            return Err(reject(
-                role.independence_field(),
-                Reason::IndependenceRequired,
-            ));
-        }
-        if record.independent_of_primary && same_provider_host(url, urls.primary) {
-            return Err(reject(
-                url_field,
-                Reason::SamePrimaryHost {
-                    record_field: role.record_field(),
-                },
-            ));
-        }
+        check_provider_record_independence(
+            role,
+            record.independent_of_primary,
+            url,
+            urls.primary,
+            requirements,
+        )?;
         *slot = Some(ProviderRecord {
             operator: record.operator,
             host: record.host,
@@ -2531,7 +2535,7 @@ fn validate_providers(
         });
     }
 
-    if chain.is_mainnet() {
+    if requirements.is_protected() {
         let Some(primary) = &providers.primary else {
             if urls.secondary.is_some() || urls.oracle.is_some() {
                 return Err(reject("providers.primary", Reason::PrimaryRecordRequired));
@@ -2542,10 +2546,8 @@ fn validate_providers(
             (ProviderRole::Secondary, &providers.secondary),
             (ProviderRole::Oracle, &providers.oracle),
         ] {
-            if let Some(record) = record
-                && same_provider_operator(&record.operator, &primary.operator)
-            {
-                return Err(reject(role.operator_field(), Reason::SharedOperator));
+            if let Some(record) = record {
+                check_provider_operator_distinct(role, &record.operator, &primary.operator)?;
             }
         }
     }
@@ -2593,22 +2595,7 @@ fn check_record_endpoint(
     role: ProviderRole,
     url: &str,
 ) -> Result<(), ProviderAttestationError> {
-    use ProviderAttestationRejection as Reason;
-    let reject = |field, reason| ProviderAttestationError { field, reason };
-    if record.operator.trim().is_empty() {
-        return Err(reject(role.operator_field(), Reason::EmptyOperator));
-    }
-    if !matches!(
-        (normalized_record_host(&record.host), provider_host(url)),
-        (Some(record_host), Some(url_host)) if record_host == url_host
-    ) {
-        return Err(reject(
-            role.host_field(),
-            Reason::HostMismatch {
-                url_field: role.url_field(),
-            },
-        ));
-    }
+    check_provider_record_operator_and_host(role, &record.operator, &record.host, url)?;
     if let (Some(_), Some(placement)) = (&record.credential, &record.placement) {
         check_rpc_credential_endpoint(role, url, placement)?;
     }
@@ -2721,13 +2708,6 @@ fn decode_placement(
         "path" if table.len() == 1 => Ok(RpcCredentialPlacement::Path {}),
         _ => Err(invalid()),
     }
-}
-
-fn normalized_record_host(raw: &str) -> Option<String> {
-    // Host parsing preserves bracketed IPv6 and rejects URL components.
-    let host = url::Host::parse(raw).ok()?.to_string();
-    let host = host.strip_suffix('.').unwrap_or(&host);
-    (!host.is_empty()).then(|| host.to_owned())
 }
 
 /// Partial profile with optional fields that have derived defaults.
@@ -4811,8 +4791,7 @@ account = "default"
         }
     }
 
-    /// Testnet accepts a plaintext loopback endpoint and a URL with userinfo
-    /// in all three fields, so the mainnet-only checks stay mainnet-only.
+    /// Standard testnet accepts plaintext loopback and userinfo in all three fields.
     #[test]
     #[serial_test::serial]
     fn endpoint_rule_accepts_testnet_plaintext_and_userinfo() {
@@ -6696,12 +6675,515 @@ account = "a"
         );
     }
 
+    fn protected_testnet_file(file: &str) -> String {
+        let mut doc: toml::Value = toml::from_str(file).unwrap();
+        doc["version"] = 3.into();
+        doc.as_table_mut()
+            .unwrap()
+            .insert("protections".into(), "mainnet-equivalent".into());
+        toml::to_string(&doc).unwrap()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_profile_urls_refuse_in_every_validation_entry() {
+        use super::super::schema::check_endpoint_url_for_requirements;
+        use super::super::{ProtectionRequirements, ProtectionSetting};
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let unparseable =
+            EndpointUrlRejection::Unparseable(url::Url::parse("://SECRET_SENTINEL").unwrap_err());
+        for (chain, protected) in [
+            ("stellar:testnet", true),
+            ("stellar:mainnet", true),
+            ("stellar:testnet", false),
+        ] {
+            let caip2 = if chain == "stellar:mainnet" {
+                Caip2::Mainnet
+            } else {
+                Caip2::Testnet
+            };
+            let requirements = ProtectionRequirements::derive(
+                caip2,
+                if chain == "stellar:mainnet" {
+                    None
+                } else if protected {
+                    Some(ProtectionSetting::MainnetEquivalent)
+                } else {
+                    Some(ProtectionSetting::Standard)
+                },
+            )
+            .unwrap();
+            for field in ["rpc_url", "secondary_rpc_url", "oracle_provider_url"] {
+                let cases = [
+                    ("://SECRET_SENTINEL", Some(unparseable)),
+                    (
+                        "ftp://user:SECRET_SENTINEL@example.com",
+                        Some(EndpointUrlRejection::UnsupportedScheme),
+                    ),
+                    (
+                        "http://SECRET_SENTINEL.example",
+                        protected.then_some(EndpointUrlRejection::MainnetRequiresHttps),
+                    ),
+                    (
+                        "http://user:SECRET_SENTINEL@example.com",
+                        protected.then_some(EndpointUrlRejection::MainnetRequiresHttps),
+                    ),
+                    (
+                        "https://SECRET_SENTINEL@example.com",
+                        protected.then_some(EndpointUrlRejection::MainnetCredentialInUrl),
+                    ),
+                    (
+                        "https://:SECRET_SENTINEL@example.com",
+                        protected.then_some(EndpointUrlRejection::MainnetCredentialInUrl),
+                    ),
+                ];
+                for (url, expected) in cases {
+                    let base = provider_file(chain, "https://primary.example", None, None, None);
+                    let file = if chain == "stellar:testnet" && protected {
+                        protected_testnet_file(&base)
+                    } else {
+                        base
+                    };
+                    let mut doc: toml::Value = toml::from_str(&file).unwrap();
+                    doc.as_table_mut().unwrap().insert(field.into(), url.into());
+                    let file = toml::to_string(&doc).unwrap();
+                    let (dir, name) = write_profile(&file);
+                    let load_results = [
+                        load_from_dir(&name, dir.path(), None),
+                        load_from_dir_without_overlays(&name, dir.path(), None),
+                        load_from_path(&name, &dir.path().join(format!("{name}.toml")), None),
+                        load_with_overlay_from_dir(&name, dir.path(), HashMap::new(), None),
+                    ];
+                    let mut profile = if chain == "stellar:mainnet" {
+                        Profile::builder_mainnet("https://primary.example", "s", "a", "n", "a")
+                            .build()
+                    } else {
+                        let mut builder = Profile::builder_testnet("s", "a", "n", "a")
+                            .rpc_url("https://primary.example");
+                        if protected {
+                            builder = builder.protections(ProtectionSetting::MainnetEquivalent);
+                        }
+                        builder.build()
+                    };
+                    match field {
+                        "rpc_url" => profile.rpc_url = url.into(),
+                        "secondary_rpc_url" => profile.secondary_rpc_url = Some(url.into()),
+                        _ => {
+                            if let Ok(parsed) = url.parse() {
+                                profile.oracle_provider_url = Some(parsed);
+                            }
+                        }
+                    }
+                    if let Some(reason) = expected {
+                        for result in load_results {
+                            let error = result.unwrap_err();
+                            assert!(!format!("{error:?} {error}").contains("SECRET_SENTINEL"));
+                            if matches!(
+                                reason,
+                                EndpointUrlRejection::MainnetRequiresHttps
+                                    | EndpointUrlRejection::MainnetCredentialInUrl
+                            ) {
+                                assert!(error.to_string().contains("protected profile"));
+                                assert!(!error.to_string().contains("mainnet"));
+                            }
+                            assert!(
+                                matches!(error, ProfileLoadError::InvalidEndpointUrl { source, .. }
+                                if source.field == field && source.reason == reason)
+                            );
+                        }
+                        if field != "oracle_provider_url" {
+                            let Err(err) = read_rpc_endpoints_on_disk(&name, dir.path()) else {
+                                panic!("expected MainnetViewUnreadable");
+                            };
+                            assert!(matches!(
+                                err,
+                                ProfileLoadError::MainnetViewUnreadable { .. }
+                            ));
+                            assert!(!format!("{err:?} {err}").contains("SECRET_SENTINEL"));
+                        }
+                        let direct = check_endpoint_url_for_requirements(field, url, requirements)
+                            .unwrap_err();
+                        assert_eq!(direct, EndpointUrlError { field, reason });
+                        assert!(!format!("{direct:?} {direct}").contains("SECRET_SENTINEL"));
+                        if field != "oracle_provider_url" || url::Url::parse(url).is_ok() {
+                            assert_eq!(
+                                profile.validate_endpoint_urls().unwrap_err(),
+                                EndpointUrlError { field, reason }
+                            );
+                        }
+                    } else {
+                        for result in load_results {
+                            assert!(result.is_ok(), "{chain} {field} {url}");
+                        }
+                        if field != "oracle_provider_url" {
+                            assert!(read_rpc_endpoints_on_disk(&name, dir.path()).is_ok());
+                        }
+                        assert!(
+                            check_endpoint_url_for_requirements(field, url, requirements).is_ok()
+                        );
+                        assert!(profile.validate_endpoint_urls().is_ok());
+                    }
+                    assert_eq!(
+                        std::fs::read_to_string(dir.path().join(format!("{name}.toml"))).unwrap(),
+                        file
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_provider_rules_cover_all_configured_roles() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let assert_provider_refusal =
+            |file: &str, field: &str, reason: ProviderAttestationRejection| {
+                assert_provider_refusal(file, field, reason);
+                let (dir, name) = write_profile(file);
+                for result in [
+                    load_from_dir_without_overlays(&name, dir.path(), None),
+                    load_from_path(&name, &dir.path().join(format!("{name}.toml")), None),
+                    load_with_overlay_from_dir(&name, dir.path(), HashMap::new(), None),
+                ] {
+                    let error = result.unwrap_err();
+                    assert!(!format!("{error:?} {error}").contains("SECRET_SENTINEL"));
+                    assert!(
+                        matches!(error, ProfileLoadError::InvalidProviderAttestation { source, .. }
+                    if source.field == field && source.reason == reason)
+                    );
+                }
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join(format!("{name}.toml"))).unwrap(),
+                    file
+                );
+                let message = reason.to_string();
+                assert!(message.contains("protected profile"), "{message}");
+                assert!(!message.contains("mainnet"), "{message}");
+                assert!(!message.contains("SECRET_SENTINEL"), "{message}");
+            };
+        for chain in ["stellar:testnet", "stellar:mainnet"] {
+            let wrap = |file: String| {
+                if chain == "stellar:testnet" {
+                    protected_testnet_file(&file)
+                } else {
+                    file
+                }
+            };
+            for (role, url_field) in [
+                ("secondary", "secondary_rpc_url"),
+                ("oracle", "oracle_provider_url"),
+            ] {
+                let with_secret_primary = |file: String| {
+                    file.replace(
+                        "https://primary.example\"",
+                        "https://primary.example/rpc?k=SECRET_SENTINEL\"",
+                    )
+                };
+                let other_url = "https://other.example/path?k=SECRET_SENTINEL";
+                let missing = wrap(with_secret_primary(role_file(
+                    chain,
+                    role,
+                    Some(other_url),
+                    None,
+                )));
+                assert_provider_refusal(
+                    &missing,
+                    &format!("providers.{role}"),
+                    ProviderAttestationRejection::MissingRecord { url_field },
+                );
+                let no_independence = wrap(with_secret_primary(role_file(
+                    chain,
+                    role,
+                    Some(other_url),
+                    Some(provider_record("other.example", false)),
+                )));
+                assert_provider_refusal(
+                    &no_independence,
+                    &format!("providers.{role}.independent_of_primary"),
+                    ProviderAttestationRejection::IndependenceRequired,
+                );
+                let valid = wrap(with_secret_primary(role_file(
+                    chain,
+                    role,
+                    Some(other_url),
+                    Some(provider_record("other.example", true)),
+                )));
+                assert_provider_refusal(
+                    &valid,
+                    "providers.primary",
+                    ProviderAttestationRejection::PrimaryRecordRequired,
+                );
+                let valid = with_primary_record(&valid, "primary.example");
+                assert!(load_provider_file(&valid).is_ok());
+                let shared = valid.replace("Independent organization", "  PRIMARY operator  ");
+                assert_provider_refusal(
+                    &shared,
+                    &format!("providers.{role}.operator"),
+                    ProviderAttestationRejection::SharedOperator,
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_provider_hosts_and_optional_roles_preserve_contract() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        for chain in ["stellar:testnet", "stellar:mainnet"] {
+            let protected = |file: String| {
+                if chain == "stellar:testnet" {
+                    protected_testnet_file(&file)
+                } else {
+                    file
+                }
+            };
+            for providers in [None, Some(serde_json::json!({}))] {
+                assert!(
+                    load_provider_file(&protected(provider_file(
+                        chain,
+                        "https://primary.example",
+                        None,
+                        None,
+                        providers
+                    )))
+                    .is_ok()
+                );
+            }
+            let record = provider_record("SHARED.EXAMPLE.", true);
+            let file = protected(with_primary_record(
+                &provider_file(
+                    chain,
+                    "https://primary.example/rpc?k=SECRET_SENTINEL",
+                    Some("https://shared.example:8443/path?q=SECRET_SENTINEL"),
+                    Some("https://shared.example/oracle?q=SECRET_SENTINEL"),
+                    Some(serde_json::json!({"secondary":record, "oracle":record})),
+                ),
+                "PRIMARY.EXAMPLE.",
+            ));
+            assert!(load_provider_file(&file).is_ok());
+            for role in ["primary", "secondary", "oracle"] {
+                let mut doc: toml::Value = toml::from_str(&file).unwrap();
+                doc["providers"][role]["host"] = "wrong.example".into();
+                let field = match role {
+                    "primary" => "rpc_url",
+                    "secondary" => "secondary_rpc_url",
+                    _ => "oracle_provider_url",
+                };
+                assert_provider_refusal(
+                    &toml::to_string(&doc).unwrap(),
+                    &format!("providers.{role}.host"),
+                    ProviderAttestationRejection::HostMismatch { url_field: field },
+                );
+            }
+            for role in ["secondary", "oracle"] {
+                let mut doc: toml::Value = toml::from_str(&file).unwrap();
+                doc["providers"][role]["host"] = "primary.example".into();
+                let (field, record_field) = if role == "secondary" {
+                    ("secondary_rpc_url", "providers.secondary")
+                } else {
+                    ("oracle_provider_url", "providers.oracle")
+                };
+                doc[field] = "https://primary.example:8443/different?key=SECRET_SENTINEL".into();
+                assert_provider_refusal(
+                    &toml::to_string(&doc).unwrap(),
+                    field,
+                    ProviderAttestationRejection::SamePrimaryHost { record_field },
+                );
+            }
+
+            let idna_other = provider_record("XN--MNCHEN-3YA.EXAMPLE.", true);
+            let idna_valid = protected(with_primary_record(
+                &provider_file(
+                    chain,
+                    "https://xn--bcher-kva.example/rpc?k=SECRET_SENTINEL",
+                    Some("https://M\u{00dc}NCHEN.EXAMPLE.:8443/sec?k=SECRET_SENTINEL"),
+                    Some("https://m\u{00fc}nchen.example/oracle?k=SECRET_SENTINEL"),
+                    Some(serde_json::json!({"secondary": idna_other, "oracle": idna_other})),
+                ),
+                "B\u{00dc}CHER.Example.",
+            ));
+            assert!(load_provider_file(&idna_valid).is_ok());
+            for (role, field, record_field) in [
+                ("secondary", "secondary_rpc_url", "providers.secondary"),
+                ("oracle", "oracle_provider_url", "providers.oracle"),
+            ] {
+                let mut doc: toml::Value = toml::from_str(&idna_valid).unwrap();
+                doc["providers"][role]["host"] = "B\u{00dc}CHER.Example.".into();
+                doc[field] = "https://b\u{00fc}cher.example:8443/other?k=SECRET_SENTINEL".into();
+                assert_provider_refusal(
+                    &toml::to_string(&doc).unwrap(),
+                    field,
+                    ProviderAttestationRejection::SamePrimaryHost { record_field },
+                );
+            }
+        }
+
+        for role in ["primary", "secondary", "oracle"] {
+            let mut record = provider_record(
+                if role == "primary" {
+                    "primary.example"
+                } else {
+                    "other.example"
+                },
+                true,
+            );
+            if role == "primary" {
+                record
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("independent_of_primary");
+            }
+            let make_file = |record: serde_json::Value| {
+                let mut providers = serde_json::Map::new();
+                providers.insert(role.to_owned(), record);
+                if role != "primary" {
+                    providers.insert(
+                        "primary".to_owned(),
+                        serde_json::json!({"operator": "Primary operator", "host": "primary.example"}),
+                    );
+                }
+                let raw = protected_testnet_file(&provider_file(
+                    "stellar:testnet",
+                    "https://primary.example/rpc?k=SECRET_SENTINEL",
+                    (role == "secondary").then_some("https://other.example/sec?k=SECRET_SENTINEL"),
+                    (role == "oracle").then_some("https://other.example/orc?k=SECRET_SENTINEL"),
+                    Some(serde_json::Value::Object(providers)),
+                ));
+                let mut doc: toml::Value = toml::from_str(&raw).unwrap();
+                doc["mcp_signer_default"] = toml::Value::try_from(serde_json::json!({
+                    "service": "stellar-agent-signer-p",
+                    "account": "default"
+                }))
+                .unwrap();
+                toml::to_string(&doc).unwrap()
+            };
+
+            let mut only_cred = record.clone();
+            only_cred["credential"] = serde_json::json!({
+                "service": "stellar-agent-rpc-p",
+                "account": role
+            });
+            assert_provider_refusal(
+                &make_file(only_cred),
+                &format!("providers.{role}.credential"),
+                ProviderAttestationRejection::IncompleteCredential {
+                    missing_field: "placement",
+                },
+            );
+
+            let mut only_place = record.clone();
+            only_place["placement"] = serde_json::json!({"kind": "header", "name": "X-API-Key"});
+            assert_provider_refusal(
+                &make_file(only_place),
+                &format!("providers.{role}.placement"),
+                ProviderAttestationRejection::IncompleteCredential {
+                    missing_field: "credential",
+                },
+            );
+
+            let mut reserved = record.clone();
+            reserved["credential"] = serde_json::json!({
+                "service": "stellar-agent-signer-p",
+                "account": "default"
+            });
+            reserved["placement"] = serde_json::json!({"kind": "header", "name": "X-API-Key"});
+            assert_provider_refusal(
+                &make_file(reserved),
+                &format!("providers.{role}.credential"),
+                ProviderAttestationRejection::ReservedCredentialEntry,
+            );
+
+            let mut bad_header = record.clone();
+            bad_header["credential"] = serde_json::json!({
+                "service": "stellar-agent-rpc-p",
+                "account": role
+            });
+            bad_header["placement"] =
+                serde_json::json!({"kind": "header", "name": "bad header SECRET_SENTINEL"});
+            assert_provider_refusal(
+                &make_file(bad_header),
+                &format!("providers.{role}.placement.name"),
+                ProviderAttestationRejection::InvalidHeaderName,
+            );
+
+            let mut bad_query = record.clone();
+            bad_query["credential"] = serde_json::json!({
+                "service": "stellar-agent-rpc-p",
+                "account": role
+            });
+            bad_query["placement"] =
+                serde_json::json!({"kind": "query", "name": "bad=SECRET_SENTINEL"});
+            assert_provider_refusal(
+                &make_file(bad_query),
+                &format!("providers.{role}.placement.name"),
+                ProviderAttestationRejection::InvalidQueryParameterName,
+            );
+
+            let mut valid_cred = record;
+            valid_cred["credential"] = serde_json::json!({
+                "service": "stellar-agent-rpc-p",
+                "account": role
+            });
+            valid_cred["placement"] = serde_json::json!({"kind": "header", "name": "X-API-Key"});
+            assert!(load_provider_file(&make_file(valid_cred)).is_ok());
+        }
+    }
+
+    #[test]
+    fn stored_rpc_reader_validates_protection_identity() {
+        let file = protected_testnet_file(&provider_file(
+            "stellar:testnet",
+            "https://primary.example",
+            None,
+            None,
+            None,
+        ));
+        for (version, protections, valid) in [
+            (Some(3), Some("mainnet-equivalent"), true),
+            (Some(2), Some("standard"), true),
+            (Some(4), Some("mainnet-equivalent"), false),
+            (None, Some("mainnet-equivalent"), false),
+            (Some(2), Some("mainnet-equivalent"), false),
+            (Some(3), Some("standard"), false),
+            (Some(3), Some("SECRET_SENTINEL"), false),
+        ] {
+            let mut doc: toml::Value = toml::from_str(&file).unwrap();
+            doc.as_table_mut().unwrap().remove("version");
+            if let Some(version) = version {
+                doc.as_table_mut()
+                    .unwrap()
+                    .insert("version".into(), version.into());
+            }
+            if let Some(protections) = protections {
+                doc["protections"] = protections.into();
+            }
+            let (dir, name) = write_profile(&toml::to_string(&doc).unwrap());
+            let result = read_rpc_endpoints_on_disk(&name, dir.path());
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "version={version:?}, protections={protections:?}"
+            );
+            if let Err(error) = result {
+                assert!(matches!(
+                    error,
+                    ProfileLoadError::MainnetViewUnreadable { .. }
+                ));
+                assert!(!format!("{error:?} {error}").contains("SECRET_SENTINEL"));
+            }
+        }
+    }
+
     fn provider_record(host: &str, independent: bool) -> serde_json::Value {
         serde_json::json!({"operator": "Independent organization", "host": host, "independent_of_primary": independent})
     }
 
     /// Appends a `[providers.primary]` record for `host` under an operator of
-    /// its own, which a mainnet profile with a second endpoint requires.
+    /// its own, which a protected profile with a second endpoint requires.
+    /// The requirement applies to testnet and mainnet in both builds.
     fn with_primary_record(file: &str, host: &str) -> String {
         format!("{file}\n[providers.primary]\noperator = \"Primary operator\"\nhost = \"{host}\"\n")
     }
@@ -7110,7 +7592,11 @@ account = "a"
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        for chain in ["stellar:testnet", "stellar:mainnet"] {
+        for (chain, protected) in [
+            ("stellar:testnet", false),
+            ("stellar:testnet", true),
+            ("stellar:mainnet", false),
+        ] {
             let record = provider_record("shared.example", true);
             let file = provider_file(
                 chain,
@@ -7119,6 +7605,11 @@ account = "a"
                 Some("https://shared.example/oracle"),
                 Some(serde_json::json!({"secondary": record, "oracle": record})),
             );
+            let file = if protected {
+                protected_testnet_file(&file)
+            } else {
+                file
+            };
             assert!(load_provider_file(&with_primary_record(&file, "primary.example")).is_ok());
         }
     }
@@ -7129,18 +7620,19 @@ account = "a"
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        for chain in ["stellar:testnet", "stellar:mainnet"] {
+        for (chain, protected) in [
+            ("stellar:testnet", false),
+            ("stellar:testnet", true),
+            ("stellar:mainnet", false),
+        ] {
             for providers in [None, Some(serde_json::json!({}))] {
-                assert!(
-                    load_provider_file(&provider_file(
-                        chain,
-                        "https://primary.example",
-                        None,
-                        None,
-                        providers
-                    ))
-                    .is_ok()
-                );
+                let file = provider_file(chain, "https://primary.example", None, None, providers);
+                let file = if protected {
+                    protected_testnet_file(&file)
+                } else {
+                    file
+                };
+                assert!(load_provider_file(&file).is_ok());
             }
         }
     }
@@ -8600,10 +9092,11 @@ account = "a"
             }
         }
 
-        /// A file with several defects reports them in the loader's order:
+        /// After profile URL validation, provider checks run in this order:
         /// decode, pairing, reserved entry, endpoint presence, operator, host,
-        /// userinfo, insecure endpoint, repeated query name, then the mainnet
-        /// rules.
+        /// credential endpoint rules, then protected independence and operator rules.
+        /// Protected rules apply to testnet and mainnet in both builds.
+        /// This test covers standard testnet and mainnet records.
         #[test]
         #[serial_test::serial]
         fn provider_credential_checks_follow_record_checks() {
@@ -9272,7 +9765,7 @@ account = "a"
         );
         std::fs::write(
             dir.path().join(format!("{name}.toml")),
-            "chain_id = \"stellar:mainnet\"\n",
+            "version = 2\nchain_id = \"stellar:mainnet\"\n",
         )
         .unwrap();
         assert!(read_rpc_endpoints_on_disk(&name, dir.path()).is_err());
@@ -9361,7 +9854,7 @@ account = "a"
                 ""
             };
             let malformed = format!(
-                "chain_id = \"stellar:testnet\"\n{valid_primary}{field} = [\"https://secret.example\"]\n"
+                "version = 2\nchain_id = \"stellar:testnet\"\n{valid_primary}{field} = [\"https://secret.example\"]\n"
             );
             std::fs::write(dir.path().join(format!("{name}.toml")), malformed).unwrap();
             let error = read_rpc_endpoints_on_disk(&name, dir.path()).err().unwrap();

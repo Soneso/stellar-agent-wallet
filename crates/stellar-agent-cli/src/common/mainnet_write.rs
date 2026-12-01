@@ -767,7 +767,7 @@ pub(crate) async fn authorize_and_submit(
         context,
         id: auth.id(),
     };
-    let signer = match mainnet_signer(&choice, &enrolled, source, source_flag).await {
+    let signer = match mainnet_signer(name, &choice, &enrolled, source, source_flag).await {
         Ok(signer) => signer,
         Err(e) => {
             let envelope = refused(

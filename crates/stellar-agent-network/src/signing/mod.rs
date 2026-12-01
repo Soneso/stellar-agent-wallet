@@ -52,7 +52,7 @@
 pub mod envelope_signing;
 pub mod hardware;
 pub mod ledger_witness;
-pub use ledger_witness::LedgerWitnessCapability;
+pub use ledger_witness::{LedgerWitnessCapability, ProfileLedgerWitnessError};
 pub mod payload;
 pub mod software;
 pub mod source;

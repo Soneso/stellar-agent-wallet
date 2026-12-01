@@ -40,6 +40,30 @@
 # Rule 6 receipt/overflow: policy_state::operations::tests::budget::total_intent_receipt_and_sum_overflow (both builds).
 
 # Rows: MCP.
+# Endpoint evidence preserves all prepare and feature-off applicability below.
+# Protected-testnet public writes stop at admission; helper tests assert the
+# endpoint rules that admitted callers share without claiming runtime support:
+# network lib client::tests::requirements_probe_keeps_mainnet_build_refusal_local;
+# network lib client::tests::bounded_identity_entries_observe_deadline_once;
+# network lib client::tests::protected_identity_verdict_binds_chain_protocol_and_digest;
+# network lib client::tests::identity_passphrase_refusals_precede_protocol;
+# network lib client::tests::oracle_read_probe_attempts_request_in_both_builds;
+# network lib client::tests::recovery_identity_keeps_transport_failures_distinct_from_validation;
+# network lib endpoint_identity::tests::oracle_verify_once_issues_one_identity_request;
+# network test:network endpoint_identity::protected_probe_uses_actual_chain_and_strict_protocol;
+# network test:network endpoint_identity::requirements_probe_preserves_passphrase_and_transport_refusals;
+# network test:network endpoint_identity::oracle_read_identity_remains_available_without_write_capability;
+# core lib profile::loader::tests::protected_profile_urls_refuse_in_every_validation_entry;
+# core lib profile::loader::tests::protected_provider_rules_cover_all_configured_roles;
+# core lib profile::loader::tests::protected_provider_hosts_and_optional_roles_preserve_contract;
+# core lib profile::loader::tests::stored_rpc_reader_validates_protection_identity;
+# core lib profile::schema::tests::chain_only_endpoint_url_keeps_default_requirements;
+# CLI test:cli profile_protections::protected_noop_init_refuses_insecure_endpoints;
+# MCP lib server::tests::profile_endpoint_adapters_preserve_requirements_and_admission;
+# MCP lib server::tests::probe_write_endpoint_preserves_absolute_deadline;
+# MCP lib server::tests::ordinary_mainnet_context_retains_endpoint_refusal;
+# MCP lib tools::common::tests::protected_w_payee_protocol_uses_profile_requirements.
+# These helper proofs run in both builds, with `test-hooks` enabled for `bounded_identity_entries_observe_deadline_once` (and transitively via MCP `test-helpers` for `probe_write_endpoint_preserves_absolute_deadline`), and do not replace surface admission cells.
 
 [[row]]
 id = "mcp.pay"
@@ -230,10 +254,11 @@ refusal = [
 id = "cli.pool_init"
 surface = "cli"
 name = "pool init"
-reason = "testnet only: a fresh or resumed initialization refuses a mainnet profile before the keyring and any connection"
+reason = "testnet only: a fresh or resumed initialization refuses a mainnet profile before the keyring and any connection; protected testnet channel probing refuses an unsupported endpoint protocol before reading channels"
 refusal = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pool::init::tests::fresh_pool_init_refuses_mainnet_before_keyring_and_any_connection" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pool::init::tests::resumed_pool_init_refuses_mainnet_before_keyring_and_any_connection" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pool::init::tests::protected_pool_init_rejects_unsupported_endpoint_protocol" },
 ]
 
 # Claims.
@@ -2229,3 +2254,168 @@ tests = [
 claim = "approval.contract_recipient_mainnet_first"
 rows = ["mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "cli.claim", "cli.trustline", "cli.accounts_create"]
 not_applicable = "These tools take no payment recipient; their destination, if any, is an account ID, which a C contract cannot encode."
+
+# Cells: chain-aware endpoint protocol probes on CLI value verbs.
+
+[[claim]]
+id = "feature.endpoint_protocol_probe"
+family = "feature-matrix"
+statement = "a CLI value verb checks the profile's actual chain and refuses an unsupported endpoint protocol before readiness reads when protected, while standard testnet warns outside the supported range without refusing"
+applies = ["verb"]
+
+[[cell]]
+claim = "feature.endpoint_protocol_probe"
+rows = ["cli.pay"]
+tests = [
+  { package = "stellar-agent-network", target = "test:network", name = "endpoint_identity::standard_probe_on_testnet_warns_outside_supported_protocol_range" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::network::flag_rules_tests::check_endpoint_identity_preserves_protection_requirements" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::protected_build_only_pay_rejects_unsupported_endpoint_protocol" },
+]
+
+[[cell]]
+claim = "feature.endpoint_protocol_probe"
+rows = ["cli.claim"]
+tests = [
+  { package = "stellar-agent-network", target = "test:network", name = "endpoint_identity::standard_probe_on_testnet_warns_outside_supported_protocol_range" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::network::flag_rules_tests::check_endpoint_identity_preserves_protection_requirements" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::protected_claim_helpers_require_supported_endpoint_protocol" },
+]
+
+[[cell]]
+claim = "feature.endpoint_protocol_probe"
+rows = ["cli.accounts_create"]
+tests = [
+  { package = "stellar-agent-network", target = "test:network", name = "endpoint_identity::standard_probe_on_testnet_warns_outside_supported_protocol_range" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::network::flag_rules_tests::check_endpoint_identity_preserves_protection_requirements" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::protected_accounts_create_rejects_unsupported_endpoint_protocol" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::mainnet_full::mainnet_sponsored_create_rejects_unsupported_endpoint_protocol", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "feature.endpoint_protocol_probe"
+rows = ["cli.trustline"]
+tests = [
+  { package = "stellar-agent-network", target = "test:network", name = "endpoint_identity::standard_probe_on_testnet_warns_outside_supported_protocol_range" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::network::flag_rules_tests::check_endpoint_identity_preserves_protection_requirements" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::protected_trustline_rejects_unsupported_endpoint_protocol" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::mainnet_full::mainnet_trustline_rejects_unsupported_endpoint_protocol", builds = "feature-on" },
+]
+
+[[claim]]
+id = "sizing.protected_classic_fee_caps"
+family = "sizing"
+statement = "protected profiles require a stored classic fee cap for unsigned preparation and a signed classic fee cap for signed writes, commits, and wide SEP-43 fees in both builds; protected-testnet runtime writes remain latched"
+applies = ["prepare", "commit", "verb"]
+builds = "both"
+
+[[cell]]
+claim = "sizing.protected_classic_fee_caps"
+rows = ["mcp.pay", "mcp.create_account", "mcp.claim", "mcp.trustline", "mcp.toolset_pay"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "error::tests::fee_cap_texts_name_the_fee_source", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_classic_cap_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::sep43_effects::tests::unsigned_preparation_keeps_stored_cap_check", builds = "both" },
+]
+
+[[cell]]
+claim = "sizing.protected_classic_fee_caps"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.toolset_pay_commit"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "error::tests::fee_cap_texts_name_the_fee_source", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_classic_cap_matrix", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_signed_cap_fallback_contract", builds = "both" },
+  { package = "stellar-agent-network", target = "test:network", name = "policy_engine::signed_fee_cap_precedence", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::sep43_effects::tests::sep43_wide_fee_requires_cap", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::sep43_effects::tests::unsigned_preparation_keeps_stored_cap_check", builds = "both" },
+]
+
+[[cell]]
+claim = "sizing.protected_classic_fee_caps"
+rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "error::tests::fee_cap_texts_name_the_fee_source", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_classic_cap_matrix", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_signed_cap_fallback_contract", builds = "both" },
+  { package = "stellar-agent-network", target = "test:network", name = "policy_engine::signed_fee_cap_precedence", builds = "both" },
+]
+
+[[claim]]
+id = "sizing.protected_contract_fee_consent"
+family = "sizing"
+statement = "protected contract transfers require owner-verified total-fee consent in both builds before stats, instance, or simulation reads, while protected-testnet MCP transport writes stay latched"
+applies = ["prepare", "commit", "verb"]
+builds = "both"
+
+[[cell]]
+claim = "sizing.protected_contract_fee_consent"
+rows = ["mcp.pay", "mcp.pay_commit", "mcp.toolset_pay", "mcp.toolset_pay_commit"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_contract_cap_requires_verified_consent", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "sac_payment::tests::sac_preparation_requires_protected_fee_evidence", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::sep43_effects::tests::sep43_protected_contract_cap_and_latch", builds = "both" },
+]
+
+[[cell]]
+claim = "sizing.protected_contract_fee_consent"
+rows = ["cli.pay"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "fees::tests::protected_contract_cap_requires_verified_consent", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "sac_payment::tests::sac_preparation_requires_protected_fee_evidence", builds = "both" },
+]
+
+[[cell]]
+claim = "sizing.protected_contract_fee_consent"
+rows = ["mcp.create_account", "mcp.create_account_commit", "mcp.claim", "mcp.claim_commit", "mcp.trustline", "mcp.trustline_commit", "cli.claim", "cli.trustline", "cli.accounts_create"]
+not_applicable = "These tools do not build or validate Stellar Asset Contract payment transfers."
+
+[[claim]]
+id = "approval.protected_witness_evidence"
+family = "approval"
+statement = "protected witness producers cannot skip required thresholds or oracles, validate bound subjects, role providers, context binding, and feature-off mainnet barriers before effects, and verify oracle identity and height bounds in both builds without activating protected-testnet runtime writes"
+applies = ["commit", "single", "verb"]
+builds = "both"
+
+[[cell]]
+claim = "approval.protected_witness_evidence"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.toolset_pay_commit", "cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "cross_check::tests::protected_cross_check_requirement_matrix", builds = "both" },
+  { package = "stellar-agent-core", target = "lib", name = "profile::schema::tests::protected_role_provider_validation_matrix", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "cross_check::bound::tests::protected_witness_entries_do_not_skip", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "cross_check::bound::tests::protected_bound_subject_precedes_requirement", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "cross_check::bound::tests::protected_witness_provider_preflight_precedes_effects", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "cross_check::bound::tests::protected_oracle_probe_and_height_bound", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "cross_check::bound::tests::witness_mainnet_entry_barriers_preserved", builds = "both" },
+]
+
+[[cell]]
+claim = "approval.protected_witness_evidence"
+rows = ["mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "cross_check::tests::protected_cross_check_requirement_matrix", builds = "both" },
+  { package = "stellar-agent-core", target = "lib", name = "profile::schema::tests::protected_role_provider_validation_matrix", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "cross_check::bound::tests::protected_witness_entries_do_not_skip", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "cross_check::bound::tests::protected_bound_subject_precedes_requirement", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "cross_check::bound::tests::protected_witness_provider_preflight_precedes_effects", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "cross_check::bound::tests::protected_oracle_probe_and_height_bound", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "cross_check::bound::tests::witness_mainnet_entry_barriers_preserved", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "cross_check::bound::tests::prepared_oracle_retains_protection", builds = "both" },
+]
+
+[[claim]]
+id = "status.protected_ledger_witness_and_readiness"
+family = "status"
+statement = "profile-aware two-endpoint ledger witness acquisition enforces protected provider preflight, client binding, strict protocol probes on both endpoints, and age, height, and deadline bounds alongside shared readiness checks in both builds without activating protected-testnet runtime writes"
+applies = ["prepare", "commit", "single", "verb"]
+builds = "both"
+
+[[cell]]
+claim = "status.protected_ledger_witness_and_readiness"
+rows = ["mcp.pay", "mcp.pay_commit", "mcp.create_account", "mcp.create_account_commit", "mcp.claim", "mcp.claim_commit", "mcp.trustline", "mcp.trustline_commit", "mcp.toolset_pay", "mcp.toolset_pay_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment", "cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "profile::schema::tests::protected_role_provider_validation_matrix", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "signing::ledger_witness::tests::profile_ledger_witness_uses_protected_probe", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "signing::ledger_witness::tests::profile_ledger_witness_preserves_client_binding", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "signing::ledger_witness::tests::profile_witness_keeps_age_height_and_deadline_checks", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "operational::tests::recovery_oracle_report_applies_readiness_rules", builds = "both" },
+]

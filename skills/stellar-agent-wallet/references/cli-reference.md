@@ -77,7 +77,7 @@ Unset the `STELLAR_AGENT_*` variable the refusal names. On every chain that cove
 |---|---|
 | `profile.non_overlayable_field` | An overlay named a key outside its class, or set `mcp_disabled` to anything but `true`, including an equal value. Overlays may set `submit_timeout_seconds` on every chain, the standard-testnet-only endpoint, signer, fee, threshold, and scan-bound keys on standard testnet profiles, and `mcp_disabled = true`; every other key (`protections` included) comes from the file. Remove that environment value, overlay, or flag, and set the value in the profile file. |
 | `profile.network_flag_mismatch` | `--network` differs from the loaded chain. Remove the flag or select a profile on that chain. |
-| `auth.enrolled_signer_unpinned` | Mainnet enrollment is a placeholder or malformed. Correct a malformed `mcp_signer_default.account`, then run `stellar-agent profile enroll-signer --profile <name>`. |
+| `auth.enrolled_signer_unpinned` | A protected profile's enrolled pin is a placeholder or malformed. Correct a malformed `mcp_signer_default.account`, then run `stellar-agent profile enroll-signer --profile <name>`. |
 | `auth.enrolled_signer_mismatch` | The derived key differs from the enrolled identity. Use the enrolled seed, Ledger account, or keyring entry. |
 | `profile.mainnet_requires_explicit_profile` | A mainnet profile or a protected testnet profile was selected by the environment or the default source. Supply `--profile <name>`. |
 | `profile.protected_writes_unavailable` | A protected testnet profile (`protections = "mainnet-equivalent"`) refuses every action that signs or submits, and every MCP tool that is not read-only. |
@@ -269,7 +269,7 @@ The submit layer does not take the declared network on trust. Before sending, it
 
 An endpoint refusal precedes every refusal that follows a read: a missing account or claim entry, a policy denial, the audit pre-flight, and the amount, asset, and fee checks. `pool init` runs its audit pre-flight before the check. The full payment pipeline validates the asset and amount before endpoint identity and reservation reconciliation. Fee validation follows reconciliation. A `claim` or `trustline` refused at the early check carries no preview. Each check gets a budget of its own: the 30-second pre-send budget on `pay`, `claim`, `accounts create`, and `trustline`, and `--timeout-seconds` on `pool init`. `--build-only` checks before its reads. `--sign-only` checks before the account reads of an envelope it decodes and signs an envelope it cannot decode without any request.
 
-This release supports protocol versions 29 and 30. On testnet and other networks, a version outside that range is logged as a warning and the submission continues. On mainnet the same version is refused with `network.unsupported_protocol_version`. Ordinary submission refuses mainnet before this protocol rule.
+This release supports protocol versions 29 and 30. Profile-aware probes enforce this range on protected testnet and mainnet. Standard testnet and matching custom-passphrase probes log a warning outside it. Ordinary submission refuses mainnet before this rule. Public mainnet write probes without `mainnet-write` refuse before any request. Protected-testnet runtime writes remain latched.
 
 It verifies every decorated signature against the endpoint network id. Verification uses the ed25519 signer sets of the transaction source and each operation source. An account absent from the ledger reports `network.account_not_found`. A signature that fails under the endpoint network but verifies under mainnet uses `network.envelope_signed_for_mainnet`. Verification under neither uses `network.envelope_signature_unverifiable`. Missing signatures use `network.envelope_unsigned`, including either fee-bump signature set. Every signature must pass and each signature set must have at least one, so an envelope signed for one network cannot be submitted under another network's passphrase.
 
@@ -401,8 +401,10 @@ After the policy gate every `pay` stage checks the per-operation fee against the
 effective signed/profile `classic_max_fee_per_op_stroops`: the selected fee in the full
 pipeline and `--build-only`, the decoded envelope fee in `--sign-only` and
 `--submit-only`. A fee above the cap exits 1 with `fees.percentile_exceeds_cap`,
-and the message names the fee's source and the remedy. A mainnet action without
-an effective cap refuses with `validation.mainnet_fee_cap_required`.
+and the message names the fee's source and the remedy. A protected action without
+its required cap refuses with `validation.mainnet_fee_cap_required`.
+Protected signed checks require a signed cap even when the profile sets one.
+Unsigned build checks require the stored cap on protected profiles.
 
 The full pipeline, `--sign-only`, and `--submit-only` then obtain the
 cross-check witness before the audit pre-flight, the signer, and the send. The
@@ -843,7 +845,7 @@ mainnet` with `--protections standard` (`validation.config_invalid`), a missing
 mainnet endpoint (`validation.mainnet_rpc_url_required`), and an existing
 profile (`validation.profile_already_exists`). An endpoint that breaks the URL
 rule then refuses with `validation.config_invalid`. The rule requires `http`
-or `https`, and on mainnet `https` with no username or password. Then come
+or `https`, and on protected profiles `https` with no username or password. Then come
 protected-testnet V1 initialization (`validation.config_invalid`), a preset
 flag outside mainnet V1 (`validation.usage_error`), a refused preset
 input (`profile.preset_invalid`, `profile.preset_input_required`), an
@@ -853,7 +855,8 @@ write nothing, except that a policy file is kept when the profile write fails.
 Refusals after the preview carry it at `error.details.preview`. A failed
 profile write exits `1` with an internal error.
 
-`enroll-signer` reads the signer seed from the shell environment. `enroll-owner-key`, `sign-policy`, and `bind-signer` read the owner seed from that environment. The operator supplies each seed as [Pass a secret seed](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/getting-started.md#pass-a-secret-seed) shows, only for those commands, and unsets it afterward. `policy add-counterparty` prompts for the owner seed on the terminal without echo. It does not read the owner seed from an environment variable. Of the policy owner key, the MCP server holds only the enrolled public key. It reads no seed from its environment.
+`enroll-signer` reads the signer seed once from the shell environment into a
+zeroizing snapshot, derives its public address and persists that same snapshot. `enroll-owner-key`, `sign-policy`, and `bind-signer` read the owner seed from that environment. The operator supplies each seed as [Pass a secret seed](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/getting-started.md#pass-a-secret-seed) shows, only for those commands, and unsets it afterward. `policy add-counterparty` prompts for the owner seed on the terminal without echo. It does not read the owner seed from an environment variable. Of the policy owner key, the MCP server holds only the enrolled public key. It reads no seed from its environment.
 
 ### `profile bind-signer`
 
@@ -1221,10 +1224,14 @@ pinned owner, or the enrolled owner when no pin exists.
 ### `profile enroll-signer --repair-identity`
 
 `profile enroll-signer --repair-identity` repairs the seed-free identity record.
-It requires the stored public-key pin and verifies the existing seed against it.
-A version 1 record refuses because repair does not prove ownership. On testnet
-it needs a new enrollment with `--force`; on mainnet it needs
-`profile bind-signer`. A record that names another key or role, or holds
+Before keyring initialization it validates the raw public-key pin and any expected
+address. It classifies one stored identity snapshot before seed access; an absent
+record or matching v2 record permits verification of the existing seed against
+the pin. It creates only a missing record and preserves a matching one.
+A version 1 record refuses because repair does not prove ownership. On standard
+testnet it needs a new enrollment with `--force`; on mainnet it needs
+`profile bind-signer`. Protected-testnet enrollment can create an owner-free record,
+but owner binding and runtime writes remain unavailable. A record that names another key or role, or holds
 malformed data, refuses and the repair writes nothing. Remove that entry, then
 run the repair again. Enrollment refuses a foreign binding even with `--force`
 (`enroll_signer.identity_bound_elsewhere`) and a noncanonical mainnet signer

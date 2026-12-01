@@ -6,10 +6,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use stellar_agent_core::error::{NetworkError, WalletError};
+use stellar_agent_core::error::{NetworkError, ValidationError, WalletError};
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::loader::OnDiskRpcEndpoints;
-use stellar_agent_core::profile::schema::{check_endpoint_url, same_provider_host};
+use stellar_agent_core::profile::name::profile_name_for_approval;
+use stellar_agent_core::profile::schema::{
+    Profile, ProviderRole, check_endpoint_url, check_profile_role_provider, same_provider_host,
+};
 use tokio::time::Instant;
 use tracing::debug;
 
@@ -49,11 +52,46 @@ pub enum LedgerWitnessError {
     MainnetWriteForbidden,
 }
 
+/// Failure from profile-aware two-endpoint ledger witness acquisition.
+///
+/// Preflight refusals preserve typed profile, provider, URL, context, and
+/// build-capability errors; observation refusals retain [`LedgerWitnessError`].
+#[derive(Debug, thiserror::Error)]
+pub enum ProfileLedgerWitnessError {
+    /// A profile, provider, URL, context, or build-capability preflight check refused.
+    #[error(transparent)]
+    Preflight(WalletError),
+    /// The two-endpoint ledger observation or pair binding refused.
+    #[error(transparent)]
+    Witness(LedgerWitnessError),
+}
+
+impl From<LedgerWitnessError> for ProfileLedgerWitnessError {
+    fn from(error: LedgerWitnessError) -> Self {
+        Self::Witness(error)
+    }
+}
+
+impl From<WalletError> for ProfileLedgerWitnessError {
+    fn from(error: WalletError) -> Self {
+        Self::Preflight(error)
+    }
+}
+
 fn unavailable(reason: &'static str) -> LedgerWitnessError {
     LedgerWitnessError::Unavailable { reason }
 }
 fn mismatch(reason: &'static str) -> LedgerWitnessError {
     LedgerWitnessError::Mismatch { reason }
+}
+fn preflight_context(reason: &'static str) -> ProfileLedgerWitnessError {
+    ProfileLedgerWitnessError::Preflight(
+        ValidationError::ConfigInvalid {
+            component: "ledger_witness",
+            reason: reason.to_owned(),
+        }
+        .into(),
+    )
 }
 
 /// Checks usable endpoint URLs on independent hosts.
@@ -191,6 +229,54 @@ impl RejectedPair {
 /// A pair acquired through checked clients under one deadline.
 ///
 /// Production construction always reads both endpoints. Heights alone carry no authority.
+///
+/// Fields are private and cannot be constructed or projected outside this crate:
+///
+/// ```compile_fail,E0451
+/// use stellar_agent_network::signing::LedgerWitnessCapability;
+/// fn forge(w: LedgerWitnessCapability) -> LedgerWitnessCapability {
+///     LedgerWitnessCapability { ..w }
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use stellar_agent_network::signing::LedgerWitnessCapability;
+/// fn inspect(w: &LedgerWitnessCapability) { let _ = &w.primary; }
+/// ```
+///
+/// No public constructor accepts bare heights or identities, and the capability
+/// implements none of `Default`, `Serialize`, or `Deserialize`:
+///
+/// ```compile_fail,E0599
+/// use stellar_agent_network::signing::LedgerWitnessCapability;
+/// let _ = LedgerWitnessCapability::for_test;
+/// ```
+///
+/// ```compile_fail,E0277
+/// use stellar_agent_network::signing::LedgerWitnessCapability;
+/// fn need<T: Default>() {}
+/// need::<LedgerWitnessCapability>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use stellar_agent_network::signing::LedgerWitnessCapability;
+/// fn need<T: serde::Serialize>() {}
+/// need::<LedgerWitnessCapability>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use stellar_agent_network::signing::LedgerWitnessCapability;
+/// fn need<T: serde::de::DeserializeOwned>() {}
+/// need::<LedgerWitnessCapability>();
+/// ```
+///
+/// Both live acquisition entries resolve publicly:
+///
+/// ```
+/// use stellar_agent_network::signing::LedgerWitnessCapability;
+/// let _ = LedgerWitnessCapability::acquire;
+/// let _ = LedgerWitnessCapability::acquire_for_profile;
+/// ```
 #[derive(Clone)]
 pub struct LedgerWitnessCapability {
     scope: ChainScope,
@@ -236,10 +322,106 @@ impl LedgerWitnessCapability {
             clients[0].prepare_signing_ledger_observation(passphrase, deadline),
             clients[1].prepare_signing_ledger_observation(passphrase, deadline),
         );
+        Self::finish_pair(
+            scope,
+            &clients,
+            primary_prepared,
+            secondary_prepared,
+            deadline,
+        )
+        .await
+    }
+
+    /// Acquires a fresh two-endpoint ledger pair under `profile`'s protection requirements.
+    ///
+    /// Enforces build support for mainnet, exact client-to-profile URL binding,
+    /// protected URL and provider attestation rules before any RPC request, and
+    /// requirements-aware identity probing before either height read begins.
+    ///
+    /// # Errors
+    /// Returns [`ProfileLedgerWitnessError::Preflight`] for build, context, URL, or provider
+    /// attestation failures, and [`ProfileLedgerWitnessError::Witness`] for missing secondary or
+    /// observation, pair, skew, staleness, or deadline refusals.
+    pub async fn acquire_for_profile(
+        profile: &Profile,
+        primary: &StellarRpcClient,
+        secondary: &StellarRpcClient,
+        deadline: Instant,
+    ) -> Result<Self, ProfileLedgerWitnessError> {
+        let requirements = profile.protection_requirements();
+        if requirements.chain().is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
+            return Err(ProfileLedgerWitnessError::Preflight(
+                NetworkError::MainnetWriteForbidden.into(),
+            ));
+        }
+        if profile.network_passphrase != profile.chain_id.network_passphrase() {
+            return Err(preflight_context(
+                "profile network passphrase does not match profile chain_id",
+            ));
+        }
+        if primary.url() != profile.rpc_url {
+            return Err(preflight_context(
+                "primary RPC client URL does not match profile rpc_url",
+            ));
+        }
+        let secondary_url = profile
+            .secondary_rpc_url
+            .as_deref()
+            .ok_or_else(|| unavailable("no secondary RPC endpoint is configured"))?;
+        if secondary.url() != secondary_url {
+            return Err(preflight_context(
+                "secondary RPC client URL does not match profile secondary_rpc_url",
+            ));
+        }
+        if requirements.is_protected() {
+            check_profile_role_provider(profile, ProviderRole::Secondary, secondary_url).map_err(
+                |error| {
+                    ProfileLedgerWitnessError::Preflight(
+                        error
+                            .to_validation_error(&profile_name_for_approval(profile))
+                            .into(),
+                    )
+                },
+            )?;
+        } else {
+            checked_secondary_rpc_url(
+                primary.url(),
+                Some(secondary.url()),
+                &profile.network_passphrase,
+            )?;
+        }
+        let scope = ChainScope::from_passphrase(&profile.network_passphrase)
+            .map_err(|_| mismatch("the endpoints identify different chains"))?;
+        let clients = [
+            Arc::new(primary.share_for_witness()),
+            Arc::new(secondary.share_for_witness()),
+        ];
+        let (primary_prepared, secondary_prepared) = tokio::join!(
+            clients[0].prepare_signing_ledger_observation_for_requirements(requirements, deadline),
+            clients[1].prepare_signing_ledger_observation_for_requirements(requirements, deadline),
+        );
+        Self::finish_pair(
+            scope,
+            &clients,
+            primary_prepared,
+            secondary_prepared,
+            deadline,
+        )
+        .await
+        .map_err(ProfileLedgerWitnessError::Witness)
+    }
+
+    async fn finish_pair(
+        scope: ChainScope,
+        clients: &[Arc<StellarRpcClient>; 2],
+        primary_prepared: Result<PreparedSigningLedgerRead<'_>, WalletError>,
+        secondary_prepared: Result<PreparedSigningLedgerRead<'_>, WalletError>,
+        deadline: Instant,
+    ) -> Result<Self, LedgerWitnessError> {
         let primary = primary_prepared.map_err(|error| observation_refusal(&error, true))?;
         let secondary = secondary_prepared.map_err(|error| observation_refusal(&error, false))?;
         let bound = acquire_fresh_pair(deadline, || {
-            read_pair(&primary, &secondary, scope, &clients, deadline)
+            read_pair(&primary, &secondary, scope, clients, deadline)
         })
         .await?;
         debug!(
@@ -257,7 +439,7 @@ impl LedgerWitnessCapability {
     ///
     /// # Errors
     /// Refuses invalid endpoint URLs, heights, or pair identities.
-    #[cfg(any(test, feature = "test-helpers"))]
+    #[cfg(test)]
     pub fn for_test(
         scope: ChainScope,
         endpoints: [&str; 2],
@@ -1930,5 +2112,633 @@ mod tests {
             observation_refusal(&mainnet, false),
             LedgerWitnessError::MainnetWriteForbidden
         ));
+    }
+
+    fn protected_ledger_profile(
+        chain: Caip2,
+        primary_url: &str,
+        secondary_url: Option<&str>,
+    ) -> Profile {
+        use stellar_agent_core::profile::{
+            ProtectionSetting,
+            schema::{PrimaryProviderRecord, ProviderRecord},
+        };
+        let mut builder = if chain.is_mainnet() {
+            Profile::builder_mainnet_named("witness", primary_url, "s", "a", "n", "a")
+        } else {
+            Profile::builder_testnet_named("witness", "s", "a", "n", "a")
+                .protections(ProtectionSetting::MainnetEquivalent)
+                .rpc_url(primary_url)
+        };
+        builder = builder.primary_provider(PrimaryProviderRecord::new(
+            "Primary Operator",
+            stellar_agent_core::profile::schema::provider_host(primary_url)
+                .unwrap_or_else(|| "primary.example".to_owned()),
+        ));
+        if let Some(sec) = secondary_url {
+            builder = builder.secondary_provider(ProviderRecord::new(
+                "Secondary Operator",
+                stellar_agent_core::profile::schema::provider_host(sec)
+                    .unwrap_or_else(|| "secondary.example".to_owned()),
+                true,
+            ));
+        }
+        let mut profile = builder.build();
+        profile.secondary_rpc_url = secondary_url.map(str::to_owned);
+        profile
+    }
+
+    fn network_with_protocol(passphrase: &str, protocol: u32) -> serde_json::Value {
+        serde_json::json!({
+            "passphrase": passphrase,
+            "protocolVersion": protocol,
+        })
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn profile_ledger_witness_uses_protected_probe() {
+        use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let primary_url = "https://primary.example/rpc";
+        let secondary_url = "https://secondary.example/rpc";
+
+        // Supported protocols 29 and 30 succeed on protected Testnet in both builds.
+        for protocol in [29, 30] {
+            let primary_srv = Endpoint::start(Script {
+                identity: network_with_protocol(TESTNET_PASSPHRASE, protocol),
+                ..Script::heights(vec![Height::At(1000)])
+            })
+            .await;
+            let secondary_srv = Endpoint::start(Script {
+                identity: network_with_protocol(TESTNET_PASSPHRASE, protocol),
+                ..Script::heights(vec![Height::At(1001)])
+            })
+            .await;
+            let profile =
+                protected_ledger_profile(Caip2::Testnet, primary_url, Some(secondary_url));
+            let primary =
+                StellarRpcClient::with_test_transport(primary_url, &primary_srv.server.uri())
+                    .unwrap();
+            let secondary =
+                StellarRpcClient::with_test_transport(secondary_url, &secondary_srv.server.uri())
+                    .unwrap();
+            let bound = LedgerWitnessCapability::acquire_for_profile(
+                &profile,
+                &primary,
+                &secondary,
+                budget(WITNESS_DEADLINE),
+            )
+            .await
+            .unwrap();
+            assert_eq!(bound.scope().chain(), Caip2::Testnet);
+            assert_eq!((bound.lower(), bound.upper()), (1000, 1001));
+            assert_eq!(primary_srv.count("getNetwork"), 1);
+            assert_eq!(secondary_srv.count("getNetwork"), 1);
+            assert_eq!(primary_srv.count("getLatestLedger"), 1);
+            assert_eq!(secondary_srv.count("getLatestLedger"), 1);
+        }
+
+        // Unsupported protocols 28 and 31 refuse on protected Testnet before either height starts.
+        for protocol in [28, 31] {
+            for (primary_protocol, secondary_protocol) in [(29, protocol), (protocol, 29)] {
+                let primary_srv = Endpoint::start(Script {
+                    identity: network_with_protocol(TESTNET_PASSPHRASE, primary_protocol),
+                    ..Script::heights(vec![Height::At(1000)])
+                })
+                .await;
+                let secondary_srv = Endpoint::start(Script {
+                    identity: network_with_protocol(TESTNET_PASSPHRASE, secondary_protocol),
+                    ..Script::heights(vec![Height::At(1000)])
+                })
+                .await;
+                let profile =
+                    protected_ledger_profile(Caip2::Testnet, primary_url, Some(secondary_url));
+                let primary =
+                    StellarRpcClient::with_test_transport(primary_url, &primary_srv.server.uri())
+                        .unwrap();
+                let secondary = StellarRpcClient::with_test_transport(
+                    secondary_url,
+                    &secondary_srv.server.uri(),
+                )
+                .unwrap();
+                let err = LedgerWitnessCapability::acquire_for_profile(
+                    &profile,
+                    &primary,
+                    &secondary,
+                    budget(WITNESS_DEADLINE),
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        ProfileLedgerWitnessError::Witness(LedgerWitnessError::Unavailable { .. })
+                    ),
+                    "primary={primary_protocol} secondary={secondary_protocol}: {err:?}"
+                );
+                assert_eq!(primary_srv.count("getLatestLedger"), 0);
+                assert_eq!(secondary_srv.count("getLatestLedger"), 0);
+            }
+        }
+
+        // Same operator across distinct hosts refuses at preflight with zero RPC requests.
+        {
+            let primary_srv = Endpoint::start(Script::heights(vec![Height::At(1000)])).await;
+            let secondary_srv = Endpoint::start(Script::heights(vec![Height::At(1000)])).await;
+            let mut profile =
+                protected_ledger_profile(Caip2::Testnet, primary_url, Some(secondary_url));
+            profile
+                .providers
+                .as_mut()
+                .unwrap()
+                .secondary
+                .as_mut()
+                .unwrap()
+                .operator = "  primary operator ".to_owned();
+            let primary =
+                StellarRpcClient::with_test_transport(primary_url, &primary_srv.server.uri())
+                    .unwrap();
+            let secondary =
+                StellarRpcClient::with_test_transport(secondary_url, &secondary_srv.server.uri())
+                    .unwrap();
+            let err = LedgerWitnessCapability::acquire_for_profile(
+                &profile,
+                &primary,
+                &secondary,
+                budget(WITNESS_DEADLINE),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ProfileLedgerWitnessError::Preflight(WalletError::Validation(
+                        stellar_agent_core::error::ValidationError::ProviderAttestationInvalid {
+                            ref source,
+                            ..
+                        }
+                    )) if source.field == "providers.secondary.operator"
+                        && source.reason == stellar_agent_core::profile::schema::ProviderAttestationRejection::SharedOperator
+                ),
+                "{err:?}"
+            );
+            assert_eq!(primary_srv.count("getNetwork"), 0);
+            assert_eq!(secondary_srv.count("getNetwork"), 0);
+        }
+
+        // Wrong chain: protected Testnet receiving Mainnet refuses with MainnetWriteForbidden.
+        {
+            let primary_srv = Endpoint::start(Script {
+                identity: network_with_protocol(TESTNET_PASSPHRASE, 29),
+                ..Script::heights(vec![Height::At(1000)])
+            })
+            .await;
+            let secondary_srv = Endpoint::start(Script {
+                identity: network_with_protocol(MAINNET_PASSPHRASE, 29),
+                ..Script::heights(vec![Height::At(1000)])
+            })
+            .await;
+            let profile =
+                protected_ledger_profile(Caip2::Testnet, primary_url, Some(secondary_url));
+            let primary =
+                StellarRpcClient::with_test_transport(primary_url, &primary_srv.server.uri())
+                    .unwrap();
+            let secondary =
+                StellarRpcClient::with_test_transport(secondary_url, &secondary_srv.server.uri())
+                    .unwrap();
+            let err = LedgerWitnessCapability::acquire_for_profile(
+                &profile,
+                &primary,
+                &secondary,
+                budget(WITNESS_DEADLINE),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ProfileLedgerWitnessError::Witness(LedgerWitnessError::MainnetWriteForbidden)
+                ),
+                "{err:?}"
+            );
+            assert_eq!(primary_srv.count("getLatestLedger"), 0);
+            assert_eq!(secondary_srv.count("getLatestLedger"), 0);
+        }
+
+        // Mainnet profile: feature-off refuses at preflight with zero requests; feature-on succeeds
+        // on mainnet answers and refuses testnet answers.
+        {
+            let primary_srv = Endpoint::start(Script {
+                identity: network_with_protocol(MAINNET_PASSPHRASE, 29),
+                ..Script::heights(vec![Height::At(2000)])
+            })
+            .await;
+            let secondary_srv = Endpoint::start(Script {
+                identity: network_with_protocol(MAINNET_PASSPHRASE, 30),
+                ..Script::heights(vec![Height::At(2002)])
+            })
+            .await;
+            let profile =
+                protected_ledger_profile(Caip2::Mainnet, primary_url, Some(secondary_url));
+            let primary =
+                StellarRpcClient::with_test_transport(primary_url, &primary_srv.server.uri())
+                    .unwrap();
+            let secondary =
+                StellarRpcClient::with_test_transport(secondary_url, &secondary_srv.server.uri())
+                    .unwrap();
+            let result = LedgerWitnessCapability::acquire_for_profile(
+                &profile,
+                &primary,
+                &secondary,
+                budget(WITNESS_DEADLINE),
+            )
+            .await;
+            if stellar_agent_core::build_info::MAINNET_WRITE {
+                let bound = result.unwrap();
+                assert_eq!(bound.scope().chain(), Caip2::Mainnet);
+                assert_eq!((bound.lower(), bound.upper()), (2000, 2002));
+                let endpoints = OnDiskRpcEndpoints {
+                    chain_id: Caip2::Mainnet,
+                    rpc_url: primary_url.to_owned(),
+                    secondary_rpc_url: Some(secondary_url.to_owned()),
+                };
+                assert!(bound.authorizes(
+                    &endpoints,
+                    ChainScope::for_chain(Caip2::Mainnet),
+                    crate::mainnet::clock::now_ms().unwrap(),
+                ));
+                assert!(!bound.authorizes(
+                    &endpoints,
+                    ChainScope::for_chain(Caip2::Testnet),
+                    crate::mainnet::clock::now_ms().unwrap(),
+                ));
+
+                // Wrong chain direction: Mainnet profile receiving Testnet refuses.
+                let wrong_sec = Endpoint::start(Script {
+                    identity: network_with_protocol(TESTNET_PASSPHRASE, 29),
+                    ..Script::heights(vec![Height::At(2000)])
+                })
+                .await;
+                let wrong_secondary =
+                    StellarRpcClient::with_test_transport(secondary_url, &wrong_sec.server.uri())
+                        .unwrap();
+                let err = LedgerWitnessCapability::acquire_for_profile(
+                    &profile,
+                    &primary,
+                    &wrong_secondary,
+                    budget(WITNESS_DEADLINE),
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        ProfileLedgerWitnessError::Witness(LedgerWitnessError::Unavailable {
+                            reason: reason::SECONDARY_WRONG_NETWORK
+                        })
+                    ),
+                    "{err:?}"
+                );
+                assert_eq!(wrong_sec.count("getLatestLedger"), 0);
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        ProfileLedgerWitnessError::Preflight(WalletError::Network(
+                            NetworkError::MainnetWriteForbidden
+                        ))
+                    ),
+                    "{err:?}"
+                );
+                assert_eq!(primary_srv.count("getNetwork"), 0);
+                assert_eq!(secondary_srv.count("getNetwork"), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn profile_ledger_witness_preserves_client_binding() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let primary_url = "https://primary.example/rpc";
+        let secondary_url = "https://secondary.example/rpc";
+        let primary_srv = Endpoint::start(Script {
+            identity: network_with_protocol(TESTNET_PASSPHRASE, 29),
+            ..Script::heights(vec![Height::At(1000)])
+        })
+        .await;
+        let secondary_srv = Endpoint::start(Script {
+            identity: network_with_protocol(TESTNET_PASSPHRASE, 29),
+            ..Script::heights(vec![Height::At(1001)])
+        })
+        .await;
+        let primary =
+            StellarRpcClient::with_test_transport(primary_url, &primary_srv.server.uri()).unwrap();
+        let secondary =
+            StellarRpcClient::with_test_transport(secondary_url, &secondary_srv.server.uri())
+                .unwrap();
+
+        // Swapped clients refuse at preflight with zero RPC requests.
+        let profile = protected_ledger_profile(Caip2::Testnet, primary_url, Some(secondary_url));
+        let err = LedgerWitnessCapability::acquire_for_profile(
+            &profile,
+            &secondary,
+            &primary,
+            budget(WITNESS_DEADLINE),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ProfileLedgerWitnessError::Preflight(WalletError::Validation(
+                ValidationError::ConfigInvalid { .. }
+            ))
+        ));
+
+        // Wrong primary client URL paired with the right secondary refuses at preflight with zero RPCs.
+        let other_primary = StellarRpcClient::with_test_transport(
+            "https://other.example/rpc",
+            &primary_srv.server.uri(),
+        )
+        .unwrap();
+        let err = LedgerWitnessCapability::acquire_for_profile(
+            &profile,
+            &other_primary,
+            &secondary,
+            budget(WITNESS_DEADLINE),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ProfileLedgerWitnessError::Preflight(WalletError::Validation(
+                ValidationError::ConfigInvalid { .. }
+            ))
+        ));
+
+        // Wrong secondary client URL refuses at preflight with zero RPC requests.
+        let err = LedgerWitnessCapability::acquire_for_profile(
+            &profile,
+            &primary,
+            &primary,
+            budget(WITNESS_DEADLINE),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ProfileLedgerWitnessError::Preflight(WalletError::Validation(
+                ValidationError::ConfigInvalid { .. }
+            ))
+        ));
+
+        // Missing secondary_rpc_url refuses with Witness(Unavailable) and zero RPC requests.
+        let no_sec_profile = protected_ledger_profile(Caip2::Testnet, primary_url, None);
+        let err = LedgerWitnessCapability::acquire_for_profile(
+            &no_sec_profile,
+            &primary,
+            &secondary,
+            budget(WITNESS_DEADLINE),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ProfileLedgerWitnessError::Witness(LedgerWitnessError::Unavailable { .. })
+        ));
+
+        // Mismatched profile passphrase refuses at preflight with zero RPC requests.
+        let mut bad_pass = profile.clone();
+        bad_pass.network_passphrase =
+            stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE.to_owned();
+        let err = LedgerWitnessCapability::acquire_for_profile(
+            &bad_pass,
+            &primary,
+            &secondary,
+            budget(WITNESS_DEADLINE),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ProfileLedgerWitnessError::Preflight(WalletError::Validation(
+                ValidationError::ConfigInvalid { .. }
+            ))
+        ));
+
+        // Protected URL with secret userinfo refuses at preflight with zero requests and no leak.
+        let sentinel = "SECRET_LW_CRED_91";
+        let bad_sec_url = format!("https://{sentinel}:pw@secondary.example/rpc?k={sentinel}");
+        let mut bad_url_profile =
+            protected_ledger_profile(Caip2::Testnet, primary_url, Some(&bad_sec_url));
+        bad_url_profile
+            .providers
+            .as_mut()
+            .unwrap()
+            .secondary
+            .as_mut()
+            .unwrap()
+            .host = "secondary.example".into();
+        let bad_sec_client =
+            StellarRpcClient::with_test_transport(&bad_sec_url, &secondary_srv.server.uri())
+                .unwrap();
+        let err = LedgerWitnessCapability::acquire_for_profile(
+            &bad_url_profile,
+            &primary,
+            &bad_sec_client,
+            budget(WITNESS_DEADLINE),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ProfileLedgerWitnessError::Preflight(WalletError::Validation(
+                ValidationError::ConfigInvalid { .. }
+            ))
+        ));
+        assert!(!err.to_string().contains(sentinel));
+        assert!(!format!("{err:?}").contains(sentinel));
+        assert_eq!(primary_srv.count("getNetwork"), 0);
+        assert_eq!(secondary_srv.count("getNetwork"), 0);
+
+        // Successful acquire_for_profile binds exact client URLs and scope.
+        let bound = LedgerWitnessCapability::acquire_for_profile(
+            &profile,
+            &primary,
+            &secondary,
+            budget(WITNESS_DEADLINE),
+        )
+        .await
+        .unwrap();
+        let on_disk = OnDiskRpcEndpoints {
+            chain_id: Caip2::Testnet,
+            rpc_url: primary_url.to_owned(),
+            secondary_rpc_url: Some(secondary_url.to_owned()),
+        };
+        assert!(bound.authorizes(
+            &on_disk,
+            ChainScope::for_chain(Caip2::Testnet),
+            crate::mainnet::clock::now_ms().unwrap()
+        ));
+
+        // Standard testnet control permits HTTP endpoints and warning-only protocol 28.
+        let std_pri_srv = Endpoint::start(Script {
+            identity: network_with_protocol(TESTNET_PASSPHRASE, 28),
+            ..Script::heights(vec![Height::At(500)])
+        })
+        .await;
+        let std_sec_srv = Endpoint::start(Script {
+            identity: network_with_protocol(TESTNET_PASSPHRASE, 28),
+            ..Script::heights(vec![Height::At(501)])
+        })
+        .await;
+        let std_sec_url = second_loopback_host(&std_sec_srv.server.uri());
+        let std_profile = Profile::builder_testnet_named("std-lw", "s", "a", "n", "a")
+            .rpc_url(std_pri_srv.server.uri())
+            .secondary_rpc_url(std_sec_url.clone())
+            .build();
+        let std_pri = StellarRpcClient::new(&std_pri_srv.server.uri()).unwrap();
+        let std_sec = StellarRpcClient::new(&std_sec_url).unwrap();
+        let std_bound = LedgerWitnessCapability::acquire_for_profile(
+            &std_profile,
+            &std_pri,
+            &std_sec,
+            budget(WITNESS_DEADLINE),
+        )
+        .await
+        .unwrap();
+        assert_eq!((std_bound.lower(), std_bound.upper()), (500, 501));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn profile_witness_keeps_age_height_and_deadline_checks() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let primary_url = "https://primary.example/rpc";
+        let secondary_url = "https://secondary.example/rpc";
+        let profile = protected_ledger_profile(Caip2::Testnet, primary_url, Some(secondary_url));
+        let max_operational = u32::MAX - AUTH_VALIDITY_LEDGERS - 1_000_000;
+
+        // Height boundaries: 0 and max+1 refuse; 1 and max pass.
+        for (h1, h2, expect_ok) in [
+            (0u32, 1u32, false),
+            (max_operational, max_operational + 1, false),
+            (1, 3, true),
+            (max_operational - 2, max_operational, true),
+            (1000, 1002, true),
+            (1000, 1003, false),
+        ] {
+            let p_srv = Endpoint::start(Script {
+                identity: network_with_protocol(TESTNET_PASSPHRASE, 29),
+                ..Script::heights(vec![Height::At(h1), Height::At(h1), Height::At(h1)])
+            })
+            .await;
+            let s_srv = Endpoint::start(Script {
+                identity: network_with_protocol(TESTNET_PASSPHRASE, 29),
+                ..Script::heights(vec![Height::At(h2), Height::At(h2), Height::At(h2)])
+            })
+            .await;
+            let primary =
+                StellarRpcClient::with_test_transport(primary_url, &p_srv.server.uri()).unwrap();
+            let secondary =
+                StellarRpcClient::with_test_transport(secondary_url, &s_srv.server.uri()).unwrap();
+            let res = LedgerWitnessCapability::acquire_for_profile(
+                &profile,
+                &primary,
+                &secondary,
+                budget(WITNESS_DEADLINE),
+            )
+            .await;
+            if expect_ok {
+                let bound = res.unwrap();
+                assert_eq!((bound.lower(), bound.upper()), (h1.min(h2), h1.max(h2)));
+            } else {
+                assert!(
+                    matches!(
+                        res.unwrap_err(),
+                        ProfileLedgerWitnessError::Witness(LedgerWitnessError::Mismatch { .. })
+                    ),
+                    "h1={h1} h2={h2}"
+                );
+            }
+        }
+
+        // Age, monotonic-future, deadline equality, older-endpoint staleness,
+        // arrival clock, exact stored URL, and scope checks on a profile-acquired pair.
+        let p_srv = Endpoint::start(Script {
+            identity: network_with_protocol(TESTNET_PASSPHRASE, 29),
+            ..Script::heights(vec![Height::At(1000)])
+        })
+        .await;
+        let s_srv = Endpoint::start(Script {
+            identity: network_with_protocol(TESTNET_PASSPHRASE, 29),
+            ..Script::heights(vec![Height::At(1001)])
+        })
+        .await;
+        let primary =
+            StellarRpcClient::with_test_transport(primary_url, &p_srv.server.uri()).unwrap();
+        let secondary =
+            StellarRpcClient::with_test_transport(secondary_url, &s_srv.server.uri()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let bound =
+            LedgerWitnessCapability::acquire_for_profile(&profile, &primary, &secondary, deadline)
+                .await
+                .unwrap();
+
+        let oldest = bound.oldest_observation();
+        // Exact 10s passes; +1ms refuses; monotonic-future (now < oldest) refuses; now == deadline refuses.
+        assert!(!bound.is_stale(oldest + MAX_OBSERVATION_AGE));
+        assert!(bound.ensure_fresh(oldest + MAX_OBSERVATION_AGE).is_ok());
+        assert!(bound.is_stale(oldest + MAX_OBSERVATION_AGE + Duration::from_millis(1)));
+        assert!(matches!(
+            bound.ensure_fresh(oldest + MAX_OBSERVATION_AGE + Duration::from_millis(1)),
+            Err(LedgerWitnessError::Unavailable {
+                reason: reason::STALE
+            })
+        ));
+        if let Some(earlier) = oldest.checked_sub(Duration::from_millis(1)) {
+            assert!(bound.is_stale(earlier));
+            assert!(matches!(
+                bound.ensure_fresh(earlier),
+                Err(LedgerWitnessError::Unavailable {
+                    reason: reason::STALE
+                })
+            ));
+        }
+        assert!(matches!(
+            bound.ensure_fresh(deadline),
+            Err(LedgerWitnessError::Unavailable {
+                reason: reason::DEADLINE_ELAPSED
+            })
+        ));
+
+        // authorizes enforces arrival clock, exact stored URLs, and scope.
+        let endpoints = OnDiskRpcEndpoints {
+            chain_id: Caip2::Testnet,
+            rpc_url: primary_url.to_owned(),
+            secondary_rpc_url: Some(secondary_url.to_owned()),
+        };
+        let arrived = bound.arrived_at_ms();
+        assert!(bound.authorizes(&endpoints, ChainScope::for_chain(Caip2::Testnet), arrived));
+        assert!(!bound.authorizes(
+            &endpoints,
+            ChainScope::for_chain(Caip2::Testnet),
+            arrived.saturating_sub(1),
+        ));
+        assert!(!bound.authorizes(&endpoints, ChainScope::for_chain(Caip2::Mainnet), arrived));
+        let mut changed_sec = endpoints.clone();
+        changed_sec.secondary_rpc_url = Some("https://secondary.example/other".to_owned());
+        assert!(!bound.authorizes(&changed_sec, ChainScope::for_chain(Caip2::Testnet), arrived));
     }
 }
