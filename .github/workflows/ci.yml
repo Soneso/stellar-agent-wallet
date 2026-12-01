@@ -68,9 +68,8 @@ jobs:
         if: always() && cancelled()
         run: exit 1
 
-  # Prints docs_only=true for a pull request or unforced push into next that changes
-  # only documentation paths, and docs_only=false for every other event.
-  # rust_inputs=false also accepts known tooling paths; uncertainty runs Rust jobs.
+  # Proven next diffs select docs-only, Rust inputs, and self-tests; uncertainty runs all.
+  # deploy_macos=false only for proven pull requests into next without deploy inputs.
   changes:
     name: changes
     runs-on: ubuntu-24.04
@@ -82,6 +81,7 @@ jobs:
       selftest_rust: ${{ steps.classify.outputs.selftest_rust }}
       selftest_docs: ${{ steps.classify.outputs.selftest_docs }}
       selftest_preflight: ${{ steps.classify.outputs.selftest_preflight }}
+      deploy_macos: ${{ steps.classify.outputs.deploy_macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -886,13 +886,12 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    # The wrappers read stat, ls, and pgrep output, whose forms differ
-    # between macOS and Linux, so the harness runs on each host against its
-    # real tools and stubs the other platform's.
+    # Documentation-only changes skip both legs; otherwise Linux runs, and macOS runs
+    # unless a proven pull request into next changes no deploy input (deletions count).
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-26]
+        os: ${{ fromJSON(needs.changes.outputs.deploy_macos == 'false' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-26"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

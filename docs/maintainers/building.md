@@ -332,6 +332,12 @@ checks unconditional, with the skill archive exception below.
 On pull requests into or pushes to `next`,
 `classify-self-tests.py` selects self-tests by changed inputs; every other event
 and any uncertain diff selects all groups. Missing outputs also run the steps.
+The same classifier exposes `deploy_macos` through the `changes` job.
+It is `false` only for a proven pull request into `next` with no changed or deleted
+deploy input: `scripts/deploy/**`, `.github/workflows/ci.yml`,
+`.github/scripts/classify-self-tests.py`, or `.github/scripts/changed_paths.py`.
+Every push, pull request into `main`, dispatch, and uncertain diff selects macOS.
+Missing or unexpected output also selects macOS.
 All groups include `.github/**`, every `Cargo.toml` and `Cargo.lock`, the root
 `rust-toolchain.toml`, `Cross.toml`, `deny.toml`, `scripts/**`, and `contracts/**`.
 The `scripts` group also includes `.config/nextest.toml` for the workflow
@@ -859,7 +865,7 @@ console-event suites use paired feature-off and feature-on builds.
 The log checks require one DPAPI pass, three shutdown passes, and four
 driver passes.
 
-### Platform keyring and deployment scripts (CI-only)
+### Platform keyring (CI-only) and deployment scripts
 
 CI runs a `platform-keyring` job on an Ubuntu runner. It starts GNOME Keyring
 in a private D-Bus session and runs `keyring_platform_roundtrip` in
@@ -872,9 +878,12 @@ local check only builds it:
 cargo test -p stellar-agent-network --features live-platform-keyring --test keyring_platform --no-run
 ```
 
-A `deploy-scripts` job runs on Ubuntu and on macOS. Its Linux leg runs
-shellcheck on the scripts in `scripts/deploy/`, and both legs run the
-deployment harness:
+The `deploy-scripts` Linux leg runs for every change that is not documentation only.
+Its macOS leg runs on every push, on pull requests into `main`, and on pull
+requests into `next` that change or delete a deploy input listed above.
+Dispatches and uncertain diffs also run macOS; documentation-only changes skip the job.
+The Linux leg runs shellcheck on `scripts/deploy/`, and each selected leg runs
+the deployment harness:
 
 ```sh
 bash scripts/deploy/test-deploy.sh

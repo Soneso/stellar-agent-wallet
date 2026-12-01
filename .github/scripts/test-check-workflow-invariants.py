@@ -2563,6 +2563,8 @@ CASES.extend([
         (".github/workflows/ci.yml", "      selftest_docs: ${{ steps.classify.outputs.selftest_docs }}\n", "", 1)]),
     ("S16 output preflight", "docs-classifier", "shared environment", [
         (".github/workflows/ci.yml", "      selftest_preflight: ${{ steps.classify.outputs.selftest_preflight }}\n", "", 1)]),
+    ("S16 output deploy_macos", "docs-classifier", "shared environment", [
+        (CI, "      deploy_macos: ${{ steps.classify.outputs.deploy_macos }}\n", "", 1)]),
     ("S17 classifier command", "docs-classifier", "shared environment", [
         (".github/workflows/ci.yml", "          python3 .github/scripts/classify-self-tests.py >> \"$GITHUB_OUTPUT\"\n", "", 1)]),
     ("S18 inverted false", ("selftest-selection",) * 3,
@@ -2573,6 +2575,34 @@ CASES.extend([
       "release-contracts: self-test condition must select rust",
       "release-contracts: self-test condition must select rust"), [
         (".github/workflows/ci.yml", "needs.changes.outputs.selftest_rust != 'false'", "needs.changes.outputs.selftest_unknown != 'false'", 3)]),
+])
+
+DEPLOY_OS = ("${{ fromJSON(needs.changes.outputs.deploy_macos == 'false' && "
+             "'[\"ubuntu-24.04\"]' || '[\"ubuntu-24.04\", \"macos-26\"]') }}")
+DEPLOY_HEADER = "  deploy-scripts:\n    name: deploy-scripts (${{ matrix.os }})\n"
+DEPLOY_STRATEGY = ("    strategy:\n      fail-fast: false\n      matrix:\n"
+                   "        os: " + DEPLOY_OS + "\n")
+CASES.extend([
+    ("deploy non-dict strategy", "deploy-macos", "strategy must be a mapping", [
+        (CI, DEPLOY_STRATEGY, "    strategy: invalid\n", 1)]),
+    ("deploy matrix exclude", "deploy-macos", "exact deploy_macos OS selection", [
+        (CI, DEPLOY_STRATEGY, DEPLOY_STRATEGY + "        exclude:\n          - os: macos-26\n", 1)]),
+    ("deploy needs changes", ("ci-result", "deploy-macos"),
+     ("deploy-scripts must need changes to read its outputs", "deploy-scripts must need changes"), [
+         (CI, DEPLOY_HEADER + "    needs: changes\n", DEPLOY_HEADER + "    needs: fmt\n", 1)], 2),
+    ("deploy fixed runner", "deploy-macos", "must run on matrix.os", [
+        (CI, DEPLOY_HEADER + "    needs: changes\n"
+         "    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}\n"
+         "    runs-on: ${{ matrix.os }}\n",
+         DEPLOY_HEADER + "    needs: changes\n"
+         "    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}\n"
+         "    runs-on: ubuntu-24.04\n", 1)]),
+    *[(name, "deploy-macos", "exact deploy_macos OS selection", [
+        (CI, "        os: " + DEPLOY_OS + "\n", "        os: " + replacement + "\n", 1)])
+      for name, replacement in (
+          ("deploy full list without macOS", "[ubuntu-24.04]"),
+          ("deploy fallback without macOS", DEPLOY_OS.replace(', "macos-26"', "")),
+          ("deploy inverted comparison", DEPLOY_OS.replace("== 'false'", "== 'true'")))],
 ])
 
 INSTALL_JOB = live_text(".github/workflows/install-surface.yml", re.compile(
@@ -3183,7 +3213,18 @@ MUTATIONS.update({
         ["S15 depth","S15 checkout","S15 selector id","S15 name","S15 selector skip","S15 selector error","S15 env","S15 command"]),
     "S-output": (
         "or job.get(\"outputs\") != outputs):", "): ",
-        ["S16 output scripts","S16 output rust","S16 output docs","S16 output preflight"]),
+        ["S16 output scripts","S16 output rust","S16 output docs","S16 output preflight","S16 output deploy_macos"]),
+    "deploy-needs": (
+        'self.needs(workflow, "deploy-scripts", "changes", rule)', "pass", ["deploy needs changes"]),
+    "deploy-runner": (
+        'self.report(workflow, rule, "deploy-scripts must run on matrix.os")', "pass", ["deploy fixed runner"]),
+    "deploy-strategy": (
+        'self.report(workflow, rule, "deploy-scripts strategy must be a mapping")', "pass",
+        ["deploy non-dict strategy"]),
+    "deploy-matrix": (
+        'self.report(workflow, rule, "deploy-scripts must use the exact deploy_macos OS selection")', "pass",
+        ["deploy full list without macOS", "deploy fallback without macOS", "deploy inverted comparison",
+         "deploy matrix exclude"]),
 })
 
 

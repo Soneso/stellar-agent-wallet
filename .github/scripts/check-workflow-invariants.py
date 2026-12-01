@@ -143,6 +143,8 @@ The check fails when any of these holds:
   A wrong Rust gate produces one condition error for that job under this rule.
 - ``docs-classifier``: CI or coverage filters push paths, changes its classifier
   inputs or full-history checkout, or docs-tests saves its partial cache.
+- ``deploy-macos``: deploy-scripts lacks its changes dependency, matrix runner,
+  or exact OS selection that retains macOS unless deploy_macos is false.
 - ``push-concurrency``: CI, coverage, or install-surface shares groups between push runs.
 - ``wasm-branches``: vendored Wasm pull request or push branches omit main or next.
 - ``rehearsal-credentials``: ``release-rehearsal.yml`` holds a credential. A
@@ -2712,6 +2714,7 @@ class Checker:
             outputs = {"docs_only": "${{ steps.classify.outputs.docs_only }}"}
             if workflow == "ci.yml":
                 outputs["rust_inputs"] = "${{ steps.classify.outputs.rust_inputs }}"
+                outputs["deploy_macos"] = "${{ steps.classify.outputs.deploy_macos }}"
                 command += '\npython3 .github/scripts/classify-self-tests.py >> "$GITHUB_OUTPUT"'
                 outputs.update({f"selftest_{group}": "${{ steps.classify.outputs.selftest_" + group + " }}"
                                 for group in SELFTEST_GROUPS})
@@ -2730,6 +2733,20 @@ class Checker:
             if RUST_CACHE_ACTION.match(str(step.get("uses", ""))) and (step.get("with") or {}).get("save-if") is not False:
                 self.report("ci.yml", "docs-classifier", "docs-tests must never save its partial test cache")
 
+    def check_deploy_macos(self):
+        workflow, rule = "ci.yml", "deploy-macos"
+        job = self.job(workflow, "deploy-scripts") or {}
+        self.needs(workflow, "deploy-scripts", "changes", rule)
+        if job.get("runs-on") != "${{ matrix.os }}":
+            self.report(workflow, rule, "deploy-scripts must run on matrix.os")
+        expected = ("${{ fromJSON(needs.changes.outputs.deploy_macos == 'false' && "
+                    "'[\"ubuntu-24.04\"]' || '[\"ubuntu-24.04\", \"macos-26\"]') }}")
+        strategy = job.get("strategy")
+        if not isinstance(strategy, dict):
+            self.report(workflow, rule, "deploy-scripts strategy must be a mapping")
+            return
+        if strategy.get("matrix") != {"os": expected}:
+            self.report(workflow, rule, "deploy-scripts must use the exact deploy_macos OS selection")
 
     @classmethod
     def selftest_commands(cls, step):
@@ -2947,6 +2964,7 @@ class Checker:
         self.check_release_ci_evidence()
         self.check_ci_result()
         self.check_docs_classifier()
+        self.check_deploy_macos()
         self.check_push_concurrency()
         self.check_selftest_selection()
         return self.violations

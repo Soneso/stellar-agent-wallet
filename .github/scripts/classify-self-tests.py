@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Select self-tests by their inputs; only proven next diffs can skip them."""
+"""Select self-test groups by their inputs; only proven next diffs can skip them.
+
+deploy_macos is false only for a proven pull request into next without changed
+or deleted deploy inputs.
+"""
 
 import fnmatch
 import os
@@ -20,29 +24,41 @@ GROUPS = {
                   "crates/stellar-agent-windows-identity/src/lib.rs",
                   "crates/stellar-agent-test-support/src/lib.rs"),
 }
+DEPLOY_INPUTS = ("scripts/deploy/**", ".github/workflows/ci.yml",
+                 ".github/scripts/classify-self-tests.py", ".github/scripts/changed_paths.py")
+
+
+def deploy_macos(environ, files, deleted):
+    """Skip macOS only for proven pull request diffs without deploy inputs."""
+    if environ.get("EVENT_NAME") != "pull_request" or files is None or deleted is None:
+        return True
+    return any(fnmatch.fnmatchcase(path, pattern)
+               for path in files + deleted for pattern in DEPLOY_INPUTS)
 
 
 def classify(environ):
     files, reason = collect(environ)
     if files is None:
-        return dict.fromkeys(GROUPS, True), reason
-    deleted, reason = collect(environ, deleted=True)
+        return dict.fromkeys(GROUPS, True), reason, True
+    deleted, deleted_reason = collect(environ, deleted=True)
+    macos = deploy_macos(environ, files, deleted)
     if deleted is None:
-        return dict.fromkeys(GROUPS, True), reason
+        return dict.fromkeys(GROUPS, True), deleted_reason, macos
     selected = {
         group: any(fnmatch.fnmatchcase(path, pattern)
                    for path in files for pattern in BASE + extra)
         or (group == "scripts" and bool(deleted))
         for group, extra in GROUPS.items()
     }
-    return selected, "selected self-tests from changed inputs"
+    return selected, "selected self-tests from changed inputs", macos
 
 
 def main():
-    selected, reason = classify(os.environ)
+    selected, reason, macos = classify(os.environ)
     print(f"classify-self-tests: {reason}", file=sys.stderr)
     for group, enabled in selected.items():
         print(f"selftest_{group}={'true' if enabled else 'false'}")
+    print(f"deploy_macos={'true' if macos else 'false'}")
     return 0
 
 
