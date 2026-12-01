@@ -160,9 +160,9 @@ On startup the process, in order:
    the signed policy file, the pending-approval store, and the policy-window
    state from that field, so a mismatch would read and write another profile's
    state.
-7. Refuses a mainnet profile whose keyring entries conflict with another
-   profile, with `profile.key_scope_conflict`. A testnet conflict logs a
-   warning.
+7. Refuses a protected profile (mainnet or protected testnet) whose keyring entries
+   conflict with another profile, with `profile.key_scope_conflict`. A standard
+   testnet conflict logs a warning.
 8. Initializes the platform keyring store. An unavailable backend logs a
    warning and leaves Noop read access available. Invalid headless settings
    report `auth.keyring_config_invalid` and register no store.
@@ -1507,8 +1507,8 @@ refusals before loading the signer:
 | --- | --- |
 | `network.mainnet_write_forbidden` | The selected profile is mainnet. |
 | `profile.non_overlayable_field` | Message signing requires `mcp_signer_default` from the profile file. Unset `STELLAR_AGENT_MCP_SIGNER_DEFAULT`. |
-| `profile.key_scope_conflict` | The signer entry or its enrolled-identity entry is out of scope, shared with a sibling, or collides with another entry of this profile, or the signer account is the signer account of a mainnet profile in the same data root (`mainnet_signer_identity`). |
-| `profile.key_scope_conflict` | A sibling, selected document, or profiles directory cannot be read for the scope check. |
+| `profile.key_scope_conflict` | The signer entry or its enrolled-identity entry is out of scope, shared with a sibling, or collides with another entry of this profile, or the signer account is the signer account of a profile with mainnet protections in the same data root (`mainnet_signer_identity`). |
+| `profile.key_scope_conflict` | A sibling, selected document, or profiles directory cannot be read for the scope check, or a sibling declares an invalid `protections` value. |
 | `audit.chain_key_unavailable` | The audit writer cannot be acquired before signing. The error identifies the recovery. |
 
 After the mainnet refusal, the tool's own rule decides the call; a policy

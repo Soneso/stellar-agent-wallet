@@ -16,11 +16,13 @@
 //!    clock-checked unlock TTL.
 //!
 //! The ceremony erases the wallet's own copies only. The inherited process
-//! environment keeps the exported seed for the life of the process. Mainnet
-//! transaction signing refuses `--secret-env` through
-//! [`MainnetSignerChoice::from_flags`]. Testnet software signing and
-//! enrollment use this ceremony. Policy signing, signer binding and
-//! window-state resets read owner seeds through `commands::profile::owner_seed`.
+//! environment keeps the exported seed for the life of the process. Runtime
+//! signing for a profile with mainnet protections refuses environment-variable
+//! seed sources through [`check_runtime_signer_source`],
+//! [`runtime_env_signer_preflight`], and [`MainnetSignerChoice::from_flags`].
+//! Standard-testnet software signing and enrollment use this ceremony. Policy
+//! signing, signer binding, and window-state resets read owner seeds through
+//! `commands::profile::owner_seed`.
 //!
 //! [`resolve_software_signer_from_env`] reads the environment and delegates to
 //! [`resolve_software_signer_from_snapshot`]. Signer enrollment passes its one
@@ -40,8 +42,10 @@
 //!
 //! # Enrolled signer identity
 //!
-//! Runtime seed and Ledger resolvers validate protected identity evidence
-//! before construction and compare the resolved key with the enrolled pin.
+//! Protected profiles refuse runtime environment-seed resolvers before
+//! identity preflight, keyring initialization, or environment reads. Runtime
+//! Ledger and keyring resolvers validate protected identity evidence before
+//! device or seed access and compare the resolved key with the enrolled pin.
 //! Both protected chains require this evidence in both feature states.
 //! Enrollment ceremonies establish identity and use the raw derivation path.
 
@@ -51,7 +55,7 @@ use std::sync::{Arc, Mutex};
 use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::error::{AuthError, ValidationError, WalletError, WalletStateError};
-use stellar_agent_core::profile::Profile;
+use stellar_agent_core::profile::{Profile, ProtectionRequirements, caip2::Caip2};
 #[cfg(test)]
 use stellar_agent_core::wallet::{DEFAULT_TTL_SECONDS, MlockRequired};
 use stellar_agent_core::wallet::{MlockDegradation, Wallet};
@@ -291,14 +295,62 @@ fn protected_signer_preflight(
     })
 }
 
-/// Unlocks the runtime environment signer only after identity preflight.
+/// Pure requirements-aware runtime signer-source admissibility check.
+///
+/// Refuses an environment-only runtime signer source whenever `requirements`
+/// carries mainnet protections. Hardware (`sign_with_ledger == true`) takes
+/// precedence over a co-supplied environment flag. Performs no I/O, reads no
+/// environment variable, and touches neither the keyring nor any device.
+///
+/// # Errors
+///
+/// `validation.mainnet_secret_env_refused` when `requirements.is_protected()`,
+/// `sign_with_ledger` is `false`, and `secret_env` is `Some`.
+pub(crate) fn check_runtime_signer_source(
+    requirements: ProtectionRequirements,
+    sign_with_ledger: bool,
+    secret_env: Option<&str>,
+) -> Result<(), WalletError> {
+    if requirements.is_protected() && !sign_with_ledger && secret_env.is_some() {
+        return Err(ValidationError::MainnetSecretEnvRefused.into());
+    }
+    Ok(())
+}
+
+/// Proof that an environment-variable runtime signer is admissible for this profile.
+///
+/// Only [`runtime_env_signer_preflight`] constructs this token, refusing every
+/// profile with mainnet protections before directory acquisition, identity
+/// evidence, keyring access, or environment reads.
+pub(crate) struct EnvSignerPreflight<'a> {
+    profile: &'a Profile,
+}
+
+/// Checks runtime environment-source admissibility for `profile` without I/O.
+///
+/// Standard testnet passes without reading disk or keyring state. Both
+/// protected chains refuse with `validation.mainnet_secret_env_refused` before
+/// directory acquisition, identity evidence, keyring initialization, or
+/// environment reads.
+///
+/// # Errors
+///
+/// `validation.mainnet_secret_env_refused` when
+/// `profile.protection_requirements().is_protected()` is `true`.
+pub(crate) fn runtime_env_signer_preflight(
+    profile: &Profile,
+) -> Result<EnvSignerPreflight<'_>, WalletError> {
+    check_runtime_signer_source(profile.protection_requirements(), false, Some(""))?;
+    Ok(EnvSignerPreflight { profile })
+}
+
+/// Unlocks the runtime environment signer only after source-admissibility preflight.
 pub(crate) async fn software_signer_after_preflight(
-    _identity: &SignerPreflight,
+    identity: &EnvSignerPreflight<'_>,
     variable: &str,
     label: &str,
-    profile: &Profile,
 ) -> Result<SignerCeremonyOutcome, WalletError> {
-    resolve_software_signer_from_env(variable, label, profile).await
+    resolve_software_signer_from_env(variable, label, identity.profile).await
 }
 
 /// Opens hardware only after profile identity has passed.
@@ -334,6 +386,8 @@ pub(crate) async fn ledger_signer_after_preflight(
 /// # Errors
 ///
 /// - `validation.signer_source_required` when neither flag is supplied.
+/// - `validation.mainnet_secret_env_refused` when a protected profile uses
+///   `--deployer-secret-env`.
 /// - `validation.secret_env_not_set` or `validation.secret_env_invalid` for an
 ///   absent or invalid seed, and `wallet_state.unlock_failed` when the unlock
 ///   fails.
@@ -361,11 +415,11 @@ pub(crate) async fn resolve_deployer_keypair(
                     .to_owned(),
             })
         })?;
-        let identity = runtime_signer_preflight(profile_name, profile, EnrolledRole::Agent, None)?;
+        let identity = runtime_env_signer_preflight(profile)?;
         let SignerCeremonyOutcome {
             signer,
             mlock_degradation,
-        } = software_signer_after_preflight(&identity, var_name, wallet_label, profile).await?;
+        } = software_signer_after_preflight(&identity, var_name, wallet_label).await?;
         (Box::new(signer), Some(var_name), mlock_degradation)
     };
     require_enrolled_signer(profile_name, profile, signer.as_ref()).await?;
@@ -426,17 +480,37 @@ pub(crate) enum MainnetSignerChoice {
 }
 
 impl MainnetSignerChoice {
-    /// The mainnet signer of a verb that takes `--sign-with-ledger` and
-    /// `--secret-env`, chosen from the flags alone:
+    /// The protected runtime signer of a verb that takes `--sign-with-ledger`
+    /// and `--secret-env`, chosen from the flags alone under `requirements`:
     ///
-    /// - `--sign-with-ledger` selects the Ledger at `account_index`, also
-    ///   when `--secret-env` is given beside it.
-    /// - `--secret-env` without `--sign-with-ledger` is refused: mainnet
-    ///   signing never reads a seed from the process environment, which
-    ///   keeps an exported seed for the life of the process.
+    /// - `--sign-with-ledger` selects the Ledger at `account_index`, also when
+    ///   `--secret-env` is given beside it.
+    /// - `--secret-env` without `--sign-with-ledger` is refused when
+    ///   `requirements.is_protected()` is `true` via
+    ///   [`check_runtime_signer_source`].
     /// - No signer flag selects the profile's enrolled seed in the keyring.
     ///
     /// The variable named by `secret_env` is never read.
+    ///
+    /// # Errors
+    ///
+    /// `validation.mainnet_secret_env_refused` when `requirements.is_protected()`
+    /// and `secret_env` is given without `sign_with_ledger`.
+    pub(crate) fn from_flags_for(
+        requirements: ProtectionRequirements,
+        sign_with_ledger: bool,
+        account_index: u32,
+        secret_env: Option<&str>,
+    ) -> Result<Self, WalletError> {
+        check_runtime_signer_source(requirements, sign_with_ledger, secret_env)?;
+        if sign_with_ledger {
+            Ok(Self::Ledger { account_index })
+        } else {
+            Ok(Self::Keyring)
+        }
+    }
+
+    /// Mainnet-specific wrapper over [`Self::from_flags_for`].
     ///
     /// # Errors
     ///
@@ -447,11 +521,21 @@ impl MainnetSignerChoice {
         account_index: u32,
         secret_env: Option<&str>,
     ) -> Result<Self, WalletError> {
-        match (sign_with_ledger, secret_env) {
-            (true, _) => Ok(Self::Ledger { account_index }),
-            (false, Some(_)) => Err(ValidationError::MainnetSecretEnvRefused.into()),
-            (false, None) => Ok(Self::Keyring),
-        }
+        const MAINNET_REQUIREMENTS: ProtectionRequirements =
+            match ProtectionRequirements::derive(Caip2::Mainnet, None) {
+                Ok(requirements) => requirements,
+                #[allow(
+                    clippy::panic,
+                    reason = "compile-time invariant: Caip2::Mainnet with None is always Ok"
+                )]
+                Err(_) => panic!("mainnet protection requirements derivation is infallible"),
+            };
+        Self::from_flags_for(
+            MAINNET_REQUIREMENTS,
+            sign_with_ledger,
+            account_index,
+            secret_env,
+        )
     }
 
     /// The signer kind the submission records.
@@ -701,6 +785,19 @@ pub(crate) mod test_fixtures {
             .to_string()
     }
 
+    /// A Ledger factory returning the public key and software signer of `ENROLLED_TEST_SEED`.
+    pub(crate) fn enrolled_test_ledger_factory() -> super::LedgerSignerFactory {
+        let public = stellar_strkey::ed25519::PublicKey::from_string(&enrolled_test_g()).unwrap();
+        std::rc::Rc::new(move |_, _| {
+            Ok((
+                public,
+                Box::new(stellar_agent_network::SoftwareSigningKey::new_from_bytes(
+                    ENROLLED_TEST_SEED,
+                )),
+            ))
+        })
+    }
+
     /// A mainnet profile named `enrolled` whose pin follows `pin`. The
     /// `[wallet]` posture skips mlock so the ceremony runs on any host.
     pub(crate) fn enrolled_mainnet_profile(pin: EnrolledPin) -> Profile {
@@ -882,11 +979,28 @@ pub(crate) mod test_fixtures {
                     )
                     .await
                     .unwrap_err();
+                    if !hardware {
+                        assert_eq!(
+                            error.code(),
+                            "validation.mainnet_secret_env_refused",
+                            "{chain:?} {case} env-only: {error}"
+                        );
+                        assert_eq!(
+                            error.to_string(),
+                            "runtime signing for a profile with mainnet protections does not read a seed from the environment"
+                        );
+                        assert_eq!(super::signer_resolutions_on_this_thread() - before, 0);
+                        assert_eq!(device_calls.get() - devices, 0);
+                        assert_eq!(owner_reads.load(Ordering::SeqCst), 0);
+                        assert_eq!(identity_reads.load(Ordering::SeqCst), 0);
+                        assert_eq!(seed_reads.load(Ordering::SeqCst), 0);
+                        assert_eq!(constructions.load(Ordering::SeqCst), 0);
+                        continue;
+                    }
                     let expected = match case {
                         "placeholder" | "malformed_pin" => "auth.enrolled_signer_unpinned",
                         "malformed_owner" => "wallet_state.keyring_corrupted",
-                        "valid" if hardware => "validation.secret_env_invalid",
-                        "valid" => "validation.secret_env_not_set",
+                        "valid" => "validation.secret_env_invalid",
                         _ => "auth.enrolled_identity_unusable",
                     };
                     assert_eq!(
@@ -894,14 +1008,8 @@ pub(crate) mod test_fixtures {
                         expected,
                         "{chain:?} {case} ledger={hardware}: {error}"
                     );
-                    assert_eq!(
-                        super::signer_resolutions_on_this_thread() - before,
-                        usize::from(case == "valid" && !hardware)
-                    );
-                    assert_eq!(
-                        device_calls.get() - devices,
-                        usize::from(case == "valid" && hardware)
-                    );
+                    assert_eq!(super::signer_resolutions_on_this_thread() - before, 0);
+                    assert_eq!(device_calls.get() - devices, usize::from(case == "valid"));
                     assert_eq!(
                         owner_reads.load(Ordering::SeqCst),
                         usize::from(!matches!(case, "placeholder" | "malformed_pin"))
@@ -934,58 +1042,69 @@ pub(crate) mod test_fixtures {
                         let other = stellar_strkey::ed25519::PublicKey([21; 32])
                             .to_string()
                             .to_string();
-                        for hardware in [false, true] {
-                            let before = super::signer_resolutions_on_this_thread();
+                        // Env-only refuses before source-address validation or identity reads.
+                        let before = super::signer_resolutions_on_this_thread();
+                        let metadata = owner_reads.load(Ordering::SeqCst);
+                        for candidate in [other.as_str(), "bad"] {
                             let error = resolve(
                                 &profile,
-                                hardware,
+                                false,
                                 Some("__ENROLLMENT_ABSENT_SEED"),
-                                &other,
+                                candidate,
                             )
                             .await
                             .unwrap_err();
-                            assert!(
-                                matches!(error, WalletError::Auth(stellar_agent_core::error::AuthError::EnrolledIdentityUnusable { reason: "public_key_mismatch", source_flag: Some(actual), .. }) if actual == flag)
-                            );
-                            assert_eq!(super::signer_resolutions_on_this_thread(), before);
-                            let metadata = owner_reads.load(Ordering::SeqCst);
+                            assert_eq!(error.code(), "validation.mainnet_secret_env_refused");
                             assert_eq!(
-                                resolve(
-                                    &profile,
-                                    hardware,
-                                    Some("__ENROLLMENT_ABSENT_SEED"),
-                                    "bad"
-                                )
+                                error.to_string(),
+                                "runtime signing for a profile with mainnet protections does not read a seed from the environment"
+                            );
+                        }
+                        assert_eq!(super::signer_resolutions_on_this_thread(), before);
+                        assert_eq!(owner_reads.load(Ordering::SeqCst), metadata);
+
+                        // Ledger retains identity-before-device source validation and precedence over env.
+                        let before = super::signer_resolutions_on_this_thread();
+                        let devices = device_calls.get();
+                        let error =
+                            resolve(&profile, true, Some("__ENROLLMENT_ABSENT_SEED"), &other)
+                                .await
+                                .unwrap_err();
+                        assert!(
+                            matches!(error, WalletError::Auth(stellar_agent_core::error::AuthError::EnrolledIdentityUnusable { reason: "public_key_mismatch", source_flag: Some(actual), .. }) if actual == flag)
+                        );
+                        assert_eq!(super::signer_resolutions_on_this_thread(), before);
+                        assert_eq!(device_calls.get(), devices);
+                        let metadata = owner_reads.load(Ordering::SeqCst);
+                        assert_eq!(
+                            resolve(&profile, true, Some("__ENROLLMENT_ABSENT_SEED"), "bad")
                                 .await
                                 .unwrap_err()
                                 .code(),
-                                stellar_agent_core::error::ValidationError::address_argument(flag)
-                                    .code()
-                            );
-                            assert_eq!(owner_reads.load(Ordering::SeqCst), metadata);
-                        }
+                            stellar_agent_core::error::ValidationError::address_argument(flag)
+                                .code()
+                        );
+                        assert_eq!(owner_reads.load(Ordering::SeqCst), metadata);
+                        assert_eq!(device_calls.get(), devices);
                     }
                     assert_ne!(owner.verifying_key().to_bytes(), public);
-                    let wrong =
-                        crate::test_rpc::EnvSigner::new([43; 32], "__ENROLLMENT_WRONG_SEED");
-                    let wrong_public =
-                        stellar_strkey::ed25519::PublicKey::from_string(&wrong.g).unwrap();
-                    let _wrong_device =
-                        super::set_ledger_signer_factory(std::rc::Rc::new(move |_, _| {
-                            Ok((
-                                wrong_public,
-                                Box::new(
-                                    stellar_agent_network::SoftwareSigningKey::new_from_bytes(
-                                        [43; 32],
+                    if ledger {
+                        let wrong =
+                            crate::test_rpc::EnvSigner::new([43; 32], "__ENROLLMENT_WRONG_SEED");
+                        let wrong_public =
+                            stellar_strkey::ed25519::PublicKey::from_string(&wrong.g).unwrap();
+                        let _wrong_device =
+                            super::set_ledger_signer_factory(std::rc::Rc::new(move |_, _| {
+                                Ok((
+                                    wrong_public,
+                                    Box::new(
+                                        stellar_agent_network::SoftwareSigningKey::new_from_bytes(
+                                            [43; 32],
+                                        ),
                                     ),
-                                ),
-                            ))
-                        }));
-                    for hardware in [false, true]
-                        .into_iter()
-                        .filter(|hardware| !*hardware || ledger)
-                    {
-                        let error = resolve(&profile, hardware, Some(wrong.var), &source)
+                                ))
+                            }));
+                        let error = resolve(&profile, true, Some(wrong.var), &source)
                             .await
                             .unwrap_err();
                         assert_eq!(
@@ -1858,6 +1977,129 @@ mod tests {
             counting_signer_error().message(),
             "the signer's own error must surface: {error}"
         );
-        assert_eq!(signer.key_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(signer_key_fetches_count(&signer), 1);
+    }
+
+    fn signer_key_fetches_count(signer: &CountingKeyFetchSigner) -> usize {
+        signer.key_fetches.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_runtime_source_refuses_before_preflight() {
+        use stellar_agent_core::profile::{
+            ProtectionSetting, caip2::Caip2, schema::signer_identity_entry_ref,
+        };
+        use stellar_agent_test_support::keyring_mock::{self, ReadHook};
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let source = test_fixtures::enrolled_test_g();
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            let mut profile = Profile::builder_testnet_named("enrolled", "s", &source, "n", "a")
+                .rpc_url("https://rpc.example.invalid")
+                .protections(ProtectionSetting::MainnetEquivalent)
+                .build();
+            profile.chain_id = chain;
+            let owner_reads = Arc::new(AtomicUsize::new(0));
+            let identity_reads = Arc::new(AtomicUsize::new(0));
+            let seed_reads = Arc::new(AtomicUsize::new(0));
+            let identity = signer_identity_entry_ref(&profile.mcp_signer_default);
+            let hooks = [
+                (&profile.policy_owner_key_id, &owner_reads),
+                (&identity, &identity_reads),
+                (&profile.mcp_signer_default, &seed_reads),
+            ]
+            .into_iter()
+            .map(|(entry, count)| {
+                let count = count.clone();
+                ReadHook::new(
+                    &entry.service,
+                    &entry.account,
+                    Arc::new(move || {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }),
+                )
+            })
+            .collect();
+            keyring_mock::install_with_read_hooks(hooks).unwrap();
+            test_fixtures::persist_enrollment(&profile);
+            owner_reads.store(0, Ordering::SeqCst);
+            identity_reads.store(0, Ordering::SeqCst);
+            seed_reads.store(0, Ordering::SeqCst);
+            let before = signer_resolutions_on_this_thread();
+            let err = match resolve_deployer_keypair(
+                Some("__PROTECTED_SOURCE_ENV_NEVER_READ"),
+                false,
+                0,
+                "source-policy-test",
+                &profile,
+                "enrolled",
+            )
+            .await
+            {
+                Ok(_) => panic!("protected env-only must refuse"),
+                Err(err) => err,
+            };
+            assert_eq!(err.code(), "validation.mainnet_secret_env_refused");
+            assert_eq!(
+                err.to_string(),
+                "runtime signing for a profile with mainnet protections does not read a seed from the environment"
+            );
+            assert_eq!(owner_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(identity_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(seed_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(signer_resolutions_on_this_thread(), before);
+        }
+    }
+
+    #[test]
+    fn protected_choice_preserves_ledger_and_keyring_defaults() {
+        use stellar_agent_core::profile::ProtectionSetting;
+
+        let expected_msg = "runtime signing for a profile with mainnet protections does not read a seed from the environment";
+        // Mainnet wrapper delegates to requirements-aware source policy.
+        let refused = MainnetSignerChoice::from_flags(false, 0, Some("PROBE_SECRET_VAR"))
+            .expect_err("mainnet env-only must refuse");
+        assert_eq!(refused.code(), "validation.mainnet_secret_env_refused");
+        assert_eq!(refused.to_string(), expected_msg);
+        assert!(!refused.to_string().contains("PROBE_SECRET_VAR"));
+        assert_eq!(
+            MainnetSignerChoice::from_flags(false, 0, None).unwrap(),
+            MainnetSignerChoice::Keyring
+        );
+        assert_eq!(
+            MainnetSignerChoice::from_flags(true, 4, Some("PROBE_SECRET_VAR")).unwrap(),
+            MainnetSignerChoice::Ledger { account_index: 4 }
+        );
+
+        // Requirements-aware helper enforces identical policy for protected testnet and mainnet.
+        for requirements in [
+            ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap(),
+            ProtectionRequirements::derive(
+                Caip2::Testnet,
+                Some(ProtectionSetting::MainnetEquivalent),
+            )
+            .unwrap(),
+        ] {
+            let err =
+                MainnetSignerChoice::from_flags_for(requirements, false, 0, Some("NEVER_READ"))
+                    .unwrap_err();
+            assert_eq!(err.code(), "validation.mainnet_secret_env_refused");
+            assert_eq!(err.to_string(), expected_msg);
+            assert_eq!(
+                MainnetSignerChoice::from_flags_for(requirements, true, 2, Some("NEVER_READ"))
+                    .unwrap(),
+                MainnetSignerChoice::Ledger { account_index: 2 }
+            );
+            assert_eq!(
+                MainnetSignerChoice::from_flags_for(requirements, false, 0, None).unwrap(),
+                MainnetSignerChoice::Keyring
+            );
+        }
+
+        // Standard testnet admits environment signing under the same policy helper.
+        let standard = ProtectionRequirements::derive(Caip2::Testnet, None).unwrap();
+        assert!(check_runtime_signer_source(standard, false, Some("ALLOWED")).is_ok());
     }
 }

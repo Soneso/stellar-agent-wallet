@@ -1,16 +1,18 @@
-//! The owner ceremony for an enrolled mainnet signer. The agent seed is never read.
+//! The owner ceremony for an enrolled signer of a protected profile. The agent seed is never read.
 
+#[cfg(test)]
+use super::owner_seed::with_owner_seed;
 use super::{
     audit_emit::emit_signer_identity_enrolled,
-    owner_seed::{OwnerSeedError, with_owner_seed},
+    owner_seed::{OwnerSeedError, with_owner_seed_text},
 };
 use crate::common::{
-    profile_access::{load_profile_reconciled, profile_access_envelope},
+    profile_access::{injected_profile_load, profile_access_envelope, reconcile_loaded_profile},
     render, resolve_profile_name,
 };
 use clap::Args;
 use ed25519_dalek::SigningKey;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use stellar_agent_core::{
     envelope::Envelope,
     error::{AuthError, InternalError, WalletError},
@@ -20,6 +22,7 @@ use stellar_agent_core::{
         state_lock::WindowStoreLock,
     },
     profile::{
+        loader,
         owner_key::decode_owner_public_key,
         schema::{
             KeyringEntryRef, Profile, default_policy_window_state_path_for,
@@ -31,11 +34,12 @@ use stellar_agent_core::{
 use stellar_agent_network::keyring::{
     init_platform_keyring_store, read_keyring_string, write_keyring_string,
 };
+use zeroize::Zeroizing;
 
 /// Arguments for the owner-signed signer binding ceremony.
 #[derive(Debug, Args)]
 pub(crate) struct BindSignerArgs {
-    /// The mainnet profile whose signer serves this owner.
+    /// The protected profile whose signer serves this owner.
     #[arg(long, value_name = "NAME")]
     pub(super) profile: String,
     /// Environment variable containing the owner's S-strkey.
@@ -83,102 +87,206 @@ fn storage(error: impl std::fmt::Display) -> Failure {
     Failure::Refused("profile.bind_signer_storage", error.to_string())
 }
 
-/// The owner public key enrolled at `coordinate`.
-fn enrolled_owner_key(coordinate: &KeyringEntryRef) -> Result<[u8; 32], Failure> {
-    let raw = read_keyring_string(coordinate)?.ok_or_else(|| {
-        WalletError::from(AuthError::KeyringNotFound {
-            cause: stellar_agent_core::error::KeyringMissingCause::MissingEntry,
+/// Clears enrolled owner entry bytes, including spare capacity, before release.
+struct OwnerEntryText(String);
+
+impl OwnerEntryText {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl zeroize::Zeroize for OwnerEntryText {
+    fn zeroize(&mut self) {
+        zeroize::Zeroize::zeroize(self.0.as_mut_str());
+        #[cfg(test)]
+        OWNER_ENTRY_ZEROIZED.with(|seen| {
+            seen.set(Some((self.0.len(), self.0.bytes().all(|byte| byte == 0))));
+        });
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OWNER_ENTRY_ZEROIZED: std::cell::Cell<Option<(usize, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Pure validated inputs required before any backend, environment, lock, or
+/// filesystem effect during signer binding.
+struct ValidatedBindInput<'a> {
+    name: &'a str,
+    profile: &'a Profile,
+    agent: [u8; 32],
+    identity: KeyringEntryRef,
+}
+
+impl<'a> ValidatedBindInput<'a> {
+    fn validate(name: &'a str, profile: &'a Profile) -> Result<Self, Failure> {
+        if !profile.protection_requirements().is_protected() {
+            return Err(Failure::Refused(
+                "profile.bind_signer_mainnet_required",
+                "binding requires a profile with mainnet protections".into(),
+            ));
+        }
+        if profile.mcp_signer_default.service != KeyringEntryRef::default_signer(name).service {
+            return Err(Failure::Refused(
+                "profile.bind_signer_coordinate_not_canonical",
+                "binding requires the profile's canonical signer service".into(),
+            ));
+        }
+        let agent =
+            stellar_strkey::ed25519::PublicKey::from_string(&profile.mcp_signer_default.account)
+                .map_err(|_| conflict())?
+                .0;
+        let identity = signer_identity_entry_ref(&profile.mcp_signer_default);
+        Ok(Self {
+            name,
+            profile,
+            agent,
+            identity,
         })
-    })?;
-    decode_owner_public_key(&raw).map_err(|_| {
+    }
+}
+
+/// The owner public key enrolled at `coordinate`.
+///
+/// Wraps the returned entry text in `Zeroizing<OwnerEntryText>` immediately so
+/// a legacy owner entry holding secret material is zeroized before release.
+fn enrolled_owner_key(coordinate: &KeyringEntryRef) -> Result<[u8; 32], Failure> {
+    let raw = read_keyring_string(coordinate)?
+        .map(OwnerEntryText)
+        .map(Zeroizing::new)
+        .ok_or_else(|| {
+            WalletError::from(AuthError::KeyringNotFound {
+                cause: stellar_agent_core::error::KeyringMissingCause::MissingEntry,
+            })
+        })?;
+    decode_owner_public_key(raw.as_str()).map_err(|_| {
         storage("the enrolled owner key is not a G-strkey; enroll the owner key again")
     })
 }
 
 pub(crate) async fn run(args: &BindSignerArgs) -> i32 {
+    run_with_dependencies(
+        args,
+        injected_profile_load,
+        default_policy_window_state_path_for,
+        init_platform_keyring_store,
+        |var| std::env::var(var),
+        read_keyring_string,
+        write_keyring_string,
+        &mut std::io::stdout(),
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each injected dependency is a seam the tests drive on its own"
+)]
+async fn run_with_dependencies<
+    LoadProfile,
+    WindowPath,
+    InitKeyring,
+    ReadOwnerSeed,
+    ReadIdentity,
+    WriteIdentity,
+>(
+    args: &BindSignerArgs,
+    load_profile: LoadProfile,
+    window_path: WindowPath,
+    init_keyring: InitKeyring,
+    read_owner_seed: ReadOwnerSeed,
+    read_identity: ReadIdentity,
+    write_identity: WriteIdentity,
+    out: &mut dyn std::io::Write,
+) -> i32
+where
+    LoadProfile: Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
+    WindowPath: Fn(&str) -> PathBuf,
+    InitKeyring: Fn() -> Result<(), WalletError>,
+    ReadOwnerSeed: Fn(&str) -> Result<String, std::env::VarError>,
+    ReadIdentity: Fn(&KeyringEntryRef) -> Result<Option<String>, WalletError>,
+    WriteIdentity: Fn(&KeyringEntryRef, &str) -> Result<(), WalletError>,
+{
     let resolved = resolve_profile_name(Some(&args.profile));
-    let profile = match load_profile_reconciled(&resolved) {
+    let profile = match reconcile_loaded_profile(load_profile(&resolved.name), &resolved) {
         Ok(profile) => profile,
         Err(error) => {
-            return render::write_envelope(
-                &mut std::io::stdout(),
-                &profile_access_envelope(&error),
-                1,
-            );
+            return render::write_envelope(out, &profile_access_envelope(&error), 1);
         }
     };
     let result = async {
-        init_platform_keyring_store()?;
-        let window = default_policy_window_state_path_for(&resolved.name);
-        with_owner_seed(
-            &args.owner_secret_env,
+        let validated = ValidatedBindInput::validate(&resolved.name, &profile)?;
+        init_keyring()?;
+        let seed = read_owner_seed(&args.owner_secret_env)
+            .map(Zeroizing::new)
+            .map_err(|_| Failure::from(OwnerSeedError::NotSet))?;
+        let window = window_path(&resolved.name);
+        with_owner_seed_text(
+            seed,
             "profile-bind-signer",
             profile.wallet.mlock_required,
             profile.wallet.unlock_ttl_seconds,
-            async |key| bind_with_key(&resolved.name, &profile, &window, key),
+            async |key| {
+                bind_validated_with_key(&validated, &window, key, &read_identity, &write_identity)
+            },
         )
         .await
     }
     .await;
     match result {
         Ok(bound) => render::write_envelope(
-            &mut std::io::stdout(),
+            out,
             &Envelope::ok(serde_json::json!({"profile": resolved.name, "bound": bound})),
             0,
         ),
-        Err(Failure::Refused(code, detail)) => render::write_envelope(
-            &mut std::io::stdout(),
-            &Envelope::<()>::err_raw(code, detail),
-            1,
-        ),
-        Err(Failure::Wallet(error)) => {
-            render::write_envelope(&mut std::io::stdout(), &Envelope::<()>::err(&error), 1)
+        Err(Failure::Refused(code, detail)) => {
+            render::write_envelope(out, &Envelope::<()>::err_raw(code, detail), 1)
         }
+        Err(Failure::Wallet(error)) => render::write_envelope(out, &Envelope::<()>::err(&error), 1),
     }
 }
 
-fn bind_with_key(
-    name: &str,
-    profile: &Profile,
-    window: &Path,
-    key: &SigningKey,
-) -> Result<bool, Failure> {
-    if !profile.chain_id.is_mainnet() {
-        return Err(Failure::Refused(
-            "profile.bind_signer_mainnet_required",
-            "binding requires a mainnet profile".into(),
-        ));
-    }
-    if profile.mcp_signer_default.service != KeyringEntryRef::default_signer(name).service {
-        return Err(Failure::Refused(
-            "profile.bind_signer_coordinate_not_canonical",
-            "binding requires the profile's canonical signer service".into(),
-        ));
-    }
-    let agent =
-        stellar_strkey::ed25519::PublicKey::from_string(&profile.mcp_signer_default.account)
-            .map_err(|_| conflict())?
-            .0;
-    let identity = signer_identity_entry_ref(&profile.mcp_signer_default);
-    let raw = read_keyring_string(&identity)?.ok_or_else(conflict)?;
+fn read_matching_identity(
+    input: &ValidatedBindInput<'_>,
+    read_identity: &impl Fn(&KeyringEntryRef) -> Result<Option<String>, WalletError>,
+) -> Result<SignerIdentityRecord, Failure> {
+    let raw = read_identity(&input.identity)?.ok_or_else(conflict)?;
     let record = SignerIdentityRecord::parse(&raw).map_err(|_| conflict())?;
-    if record.public_key() != agent
-        || record
-            .binding
-            .as_ref()
-            .is_some_and(|binding| binding.profile != name || binding.chain != profile.chain_id)
+    if record.public_key() != input.agent
+        || record.binding.as_ref().is_some_and(|binding| {
+            binding.profile != input.name || binding.chain != input.profile.chain_id
+        })
     {
         return Err(conflict());
     }
+    Ok(record)
+}
+
+fn bind_validated_with_key(
+    input: &ValidatedBindInput<'_>,
+    window: &Path,
+    key: &SigningKey,
+    read_identity: &impl Fn(&KeyringEntryRef) -> Result<Option<String>, WalletError>,
+    write_identity: &impl Fn(&KeyringEntryRef, &str) -> Result<(), WalletError>,
+) -> Result<bool, Failure> {
+    // Early conflict refusal before creating the window directory or acquiring the lock.
+    let _ = read_matching_identity(input, read_identity)?;
     if let Some(parent) = window.parent() {
         std::fs::create_dir_all(parent).map_err(storage)?;
     }
-    let lock = WindowStoreLock::acquire_for(window, &profile.policy_window_state_key_id)
+    let lock = WindowStoreLock::acquire_for(window, &input.profile.policy_window_state_key_id)
         .map_err(storage)?;
-    let pin = pin::read(&lock, &PinScope::for_profile(window, profile)).map_err(storage)?;
+    // Reread under the window lock so idempotency and replacement observe the
+    // serialized state rather than the pre-lock snapshot.
+    let record = read_matching_identity(input, read_identity)?;
+    let pin = pin::read(&lock, &PinScope::for_profile(window, input.profile)).map_err(storage)?;
     let expected_owner = match pin {
         PinState::Present(pin) => pin.owner(),
-        PinState::Absent => enrolled_owner_key(&KeyringEntryRef::default_owner_key(name))?,
+        PinState::Absent => enrolled_owner_key(&KeyringEntryRef::default_owner_key(input.name))?,
     };
     let owner = key.verifying_key().to_bytes();
     if owner != expected_owner {
@@ -187,7 +295,7 @@ fn bind_with_key(
             "the supplied owner seed does not match the established owner".into(),
         ));
     }
-    if owner == agent {
+    if owner == input.agent {
         return Err(Failure::Refused(
             "profile.bind_signer_owner_is_signer",
             "the agent key cannot prove its owner binding".into(),
@@ -199,30 +307,48 @@ fn bind_with_key(
         .and_then(|b| b.owner)
         .is_some_and(|(bound_owner, _)| bound_owner == owner)
         && record
-            .verify_owner_signature(&profile.mcp_signer_default)
+            .verify_owner_signature(&input.profile.mcp_signer_default)
             .is_ok()
     {
         return Ok(false);
     }
-    let mut record = SignerIdentityRecord::agent(agent, name, profile.chain_id);
+    let mut record = SignerIdentityRecord::agent(input.agent, input.name, input.profile.chain_id);
     let rendered = record
-        .bind_owner(key, &profile.mcp_signer_default)
+        .bind_owner(key, &input.profile.mcp_signer_default)
         .and_then(|()| record.render())
         .map_err(|error| {
             WalletError::Internal(InternalError::UnexpectedState {
                 detail: format!("the bound signer identity record cannot be rendered: {error}"),
             })
         })?;
-    write_keyring_string(&identity, &rendered)?;
+    write_identity(&input.identity, &rendered)?;
     emit_signer_identity_enrolled(
-        profile,
-        name,
+        input.profile,
+        input.name,
         "profile_bind_signer",
-        &identity,
+        &input.identity,
         RedactedStrkey::from_full(&record.public_key_strkey()),
         &uuid::Uuid::new_v4().to_string(),
     );
+    drop(lock);
     Ok(true)
+}
+
+#[cfg(test)]
+fn bind_with_key(
+    name: &str,
+    profile: &Profile,
+    window: &Path,
+    key: &SigningKey,
+) -> Result<bool, Failure> {
+    let validated = ValidatedBindInput::validate(name, profile)?;
+    bind_validated_with_key(
+        &validated,
+        window,
+        key,
+        &read_keyring_string,
+        &write_keyring_string,
+    )
 }
 
 #[cfg(test)]
@@ -658,5 +784,974 @@ mod tests {
                 .verify_owner_signature(&f.profile.mcp_signer_default)
                 .is_ok()
         );
+    }
+
+    fn protected_profile(name: &str, agent_g: &str, protected_testnet: bool) -> Profile {
+        use stellar_agent_core::profile::{ProtectionSetting, schema::PrimaryProviderRecord};
+
+        let signer = KeyringEntryRef::default_signer(name);
+        let nonce = KeyringEntryRef::default_nonce(name);
+        let mut profile = if protected_testnet {
+            Profile::builder_testnet_named(
+                name,
+                &signer.service,
+                agent_g,
+                &nonce.service,
+                &nonce.account,
+            )
+            .rpc_url("https://rpc.example.invalid")
+            .primary_provider(PrimaryProviderRecord::new(
+                "primary-op",
+                "rpc.example.invalid",
+            ))
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build()
+        } else {
+            Profile::builder_mainnet_named(
+                name,
+                "https://rpc.example.invalid",
+                &signer.service,
+                agent_g,
+                &nonce.service,
+                &nonce.account,
+            )
+            .build()
+        };
+        profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::False;
+        profile
+    }
+
+    fn secret_strkey(key: &SigningKey) -> String {
+        stellar_strkey::ed25519::PrivateKey(key.to_bytes())
+            .as_unredacted()
+            .to_string()
+            .to_string()
+    }
+
+    /// Computes the v2 signer-binding digest independently from the documented
+    /// domain separator and seven length-prefixed UTF-8 fields.
+    fn independent_v2_binding_digest(fields: [&str; 7]) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"stellar-agent-signer-binding:v2");
+        for field in fields {
+            hasher.update((field.len() as u32).to_be_bytes());
+            hasher.update(field.as_bytes());
+        }
+        hasher.finalize().into()
+    }
+
+    fn audit_bind_row_count(path: &Path) -> usize {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|row| {
+                row["kind"] == "signer_identity_enrolled" && row["tool"] == "profile_bind_signer"
+            })
+            .count()
+    }
+
+    #[derive(Debug, clap::Parser)]
+    struct BindWrap {
+        #[command(flatten)]
+        args: BindSignerArgs,
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bind_standard_profile_refuses_before_init() {
+        use clap::Parser as _;
+        use clap::error::ErrorKind;
+
+        // Clap requires both --profile and --owner-secret-env.
+        for argv in [
+            vec!["prog"],
+            vec!["prog", "--profile", "v"],
+            vec!["prog", "--owner-secret-env", "OWNER_VAR"],
+        ] {
+            assert_eq!(
+                BindWrap::try_parse_from(argv).unwrap_err().kind(),
+                ErrorKind::MissingRequiredArgument
+            );
+        }
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let agent = SigningKey::from_bytes(&[21; 32]).verifying_key().to_bytes();
+        let agent_g = stellar_strkey::ed25519::PublicKey(agent).to_string();
+        let mut standard = Profile::builder_testnet_named(
+            "v",
+            "stellar-agent-signer-v",
+            &agent_g,
+            "stellar-agent-nonce-v",
+            "default",
+        )
+        .build();
+        standard.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::False;
+        loader::save_to_dir("v", &standard, &home.path().join("profiles")).unwrap();
+
+        let window_calls = std::cell::Cell::new(0usize);
+        let init_calls = std::cell::Cell::new(0usize);
+        let env_reads = std::cell::Cell::new(0usize);
+        let id_reads = std::cell::Cell::new(0usize);
+        let id_writes = std::cell::Cell::new(0usize);
+        let window_dir = home.path().join("never-created-window");
+        let args = BindSignerArgs {
+            profile: "v".to_owned(),
+            owner_secret_env: "NEVER_READ_OWNER_VAR".to_owned(),
+        };
+        let mut output = Vec::new();
+        let status = run_with_dependencies(
+            &args,
+            |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+            |_| {
+                window_calls.set(window_calls.get() + 1);
+                window_dir.join("state.window")
+            },
+            || {
+                init_calls.set(init_calls.get() + 1);
+                Ok(())
+            },
+            |_| {
+                env_reads.set(env_reads.get() + 1);
+                Err(std::env::VarError::NotPresent)
+            },
+            |_| {
+                id_reads.set(id_reads.get() + 1);
+                Ok(None)
+            },
+            |_, _| {
+                id_writes.set(id_writes.get() + 1);
+                Ok(())
+            },
+            &mut output,
+        )
+        .await;
+        assert_eq!(status, 1);
+        let json = render::single_json_document(&output);
+        assert_eq!(
+            json["error"]["code"],
+            "profile.bind_signer_mainnet_required"
+        );
+        assert_eq!(
+            json["error"]["message"],
+            "binding requires a profile with mainnet protections"
+        );
+        assert_eq!(window_calls.get(), 0);
+        assert_eq!(init_calls.get(), 0);
+        assert_eq!(env_reads.get(), 0);
+        assert_eq!(id_reads.get(), 0);
+        assert_eq!(id_writes.get(), 0);
+        assert!(!window_dir.exists());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bind_local_refusals_precede_backend_and_owner_seed() {
+        let agent = SigningKey::from_bytes(&[21; 32]).verifying_key().to_bytes();
+        let agent_g = stellar_strkey::ed25519::PublicKey(agent).to_string();
+
+        for protected_testnet in [true, false] {
+            for case in [
+                "scope_overlap",
+                "noncanonical",
+                "placeholder",
+                "malformed_pin",
+            ] {
+                let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+                let mut profile = protected_profile("v", &agent_g, protected_testnet);
+                match case {
+                    "scope_overlap" => {
+                        // Overlap both a key-scope conflict and a noncanonical signer service:
+                        // reconciliation/key-scope runs first.
+                        profile.mcp_signer_default.service = "stellar-agent-signer-custom".into();
+                        let mut sibling = protected_profile("sibling", &agent_g, protected_testnet);
+                        sibling.attestation_key_id = profile.attestation_key_id.clone();
+                        loader::save_to_dir("sibling", &sibling, &home.path().join("profiles"))
+                            .unwrap();
+                    }
+                    "noncanonical" => {
+                        profile.mcp_signer_default.service = "stellar-agent-signer-custom".into();
+                    }
+                    "placeholder" => {
+                        profile.mcp_signer_default.account = "default".into();
+                    }
+                    "malformed_pin" => {
+                        profile.mcp_signer_default.account = "NOT_A_G_STRKEY".into();
+                    }
+                    _ => unreachable!(),
+                }
+                loader::save_to_dir("v", &profile, &home.path().join("profiles")).unwrap();
+
+                let window_calls = std::cell::Cell::new(0usize);
+                let init_calls = std::cell::Cell::new(0usize);
+                let env_reads = std::cell::Cell::new(0usize);
+                let id_reads = std::cell::Cell::new(0usize);
+                let id_writes = std::cell::Cell::new(0usize);
+                let window_dir = home.path().join("no-window-dir");
+                let args = BindSignerArgs {
+                    profile: "v".to_owned(),
+                    owner_secret_env: "NEVER_READ_OWNER_VAR".to_owned(),
+                };
+                let mut output = Vec::new();
+                let status = run_with_dependencies(
+                    &args,
+                    |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                    |_| {
+                        window_calls.set(window_calls.get() + 1);
+                        window_dir.join("state.window")
+                    },
+                    || {
+                        init_calls.set(init_calls.get() + 1);
+                        Ok(())
+                    },
+                    |_| {
+                        env_reads.set(env_reads.get() + 1);
+                        Err(std::env::VarError::NotPresent)
+                    },
+                    |_| {
+                        id_reads.set(id_reads.get() + 1);
+                        Ok(None)
+                    },
+                    |_, _| {
+                        id_writes.set(id_writes.get() + 1);
+                        Ok(())
+                    },
+                    &mut output,
+                )
+                .await;
+                assert_eq!(
+                    status, 1,
+                    "protected_testnet={protected_testnet} case={case}"
+                );
+                let json = render::single_json_document(&output);
+                let expected = match case {
+                    "scope_overlap" => "profile.key_scope_conflict",
+                    "noncanonical" => "profile.bind_signer_coordinate_not_canonical",
+                    _ => "profile.bind_signer_record_conflict",
+                };
+                assert_eq!(
+                    json["error"]["code"], expected,
+                    "protected_testnet={protected_testnet} case={case}: {json}"
+                );
+                assert_eq!(window_calls.get(), 0);
+                assert_eq!(init_calls.get(), 0);
+                assert_eq!(env_reads.get(), 0);
+                assert_eq!(id_reads.get(), 0);
+                assert_eq!(id_writes.get(), 0);
+                assert!(!window_dir.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn protected_testnet_binding_preserves_owner_chain_and_idempotency() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::{Signature, VerifyingKey};
+        use stellar_agent_core::policy::state_lock::StateLockError;
+        use stellar_agent_core::profile::{caip2::Caip2, protections};
+
+        let agent_key = SigningKey::from_bytes(&[21; 32]);
+        let agent = agent_key.verifying_key().to_bytes();
+        let agent_g = stellar_strkey::ed25519::PublicKey(agent).to_string();
+        let owner = SigningKey::from_bytes(&[11; 32]);
+        let owner_g =
+            stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()).to_string();
+        let other_owner = SigningKey::from_bytes(&[12; 32]);
+        let other_owner_g =
+            stellar_strkey::ed25519::PublicKey(other_owner.verifying_key().to_bytes()).to_string();
+
+        for protected_testnet in [true, false] {
+            let expected_chain = if protected_testnet {
+                Caip2::Testnet
+            } else {
+                Caip2::Mainnet
+            };
+            let foreign_chain = if protected_testnet {
+                Caip2::Mainnet
+            } else {
+                Caip2::Testnet
+            };
+            for initial_v1 in [true, false] {
+                let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+                let mut profile = protected_profile("v", &agent_g, protected_testnet);
+                profile.audit_log_path = home.path().join("audit.jsonl");
+                assert_eq!(profile.chain_id, expected_chain);
+                assert!(profile.protection_requirements().is_protected());
+                if protected_testnet {
+                    assert_eq!(profile.version, 3);
+                }
+                loader::save_to_dir("v", &profile, &home.path().join("profiles")).unwrap();
+
+                let agent_reads = Arc::new(AtomicUsize::new(0));
+                let owner_reads = Arc::new(AtomicUsize::new(0));
+                let a_reads = Arc::clone(&agent_reads);
+                let o_reads = Arc::clone(&owner_reads);
+                let owner_ref = KeyringEntryRef::default_owner_key("v");
+                keyring_mock::install_with_read_hooks(vec![
+                    keyring_mock::ReadHook::new(
+                        &profile.mcp_signer_default.service,
+                        &profile.mcp_signer_default.account,
+                        Arc::new(move || {
+                            a_reads.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    ),
+                    keyring_mock::ReadHook::new(
+                        &owner_ref.service,
+                        &owner_ref.account,
+                        Arc::new(move || {
+                            o_reads.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    ),
+                ])
+                .unwrap();
+                stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("v");
+                stellar_agent_network::keyring::rotate_keyring_secret_32(
+                    &profile.audit_log_hash_chain_key_id.service,
+                    &profile.audit_log_hash_chain_key_id.account,
+                )
+                .unwrap();
+                write_keyring_string(&owner_ref, &owner_g).unwrap();
+
+                let identity_ref = signer_identity_entry_ref(&profile.mcp_signer_default);
+                let window = home.path().join("window-sub").join("state.window");
+                let args = BindSignerArgs {
+                    profile: "v".to_owned(),
+                    owner_secret_env: "OWNER_VAR".to_owned(),
+                };
+
+                // 1. Missing, wrong-role, malformed, wrong-agent, and foreign records refuse
+                // before creating the window directory.
+                if !initial_v1 {
+                    let wrong_agent_g = stellar_strkey::ed25519::PublicKey([99; 32]).to_string();
+                    for bad in [
+                        None,
+                        Some("not-json".to_owned()),
+                        Some(format!(
+                            r#"{{"v":2,"public_key":"{agent_g}","role":"fee_payer","profile":"v","chain":"{}"}}"#,
+                            expected_chain.caip2_str()
+                        )),
+                        Some(format!(
+                            r#"{{"v":2,"public_key":"{wrong_agent_g}","role":"agent","profile":"v","chain":"{}"}}"#,
+                            expected_chain.caip2_str()
+                        )),
+                        Some(
+                            SignerIdentityRecord::agent(agent, "other", expected_chain)
+                                .render()
+                                .unwrap(),
+                        ),
+                        Some(
+                            SignerIdentityRecord::agent(agent, "v", foreign_chain)
+                                .render()
+                                .unwrap(),
+                        ),
+                    ] {
+                        if let Some(raw) = bad {
+                            write_keyring_string(&identity_ref, &raw).unwrap();
+                        } else {
+                            let _ = keyring_core::Entry::new(
+                                &identity_ref.service,
+                                &identity_ref.account,
+                            )
+                            .unwrap()
+                            .delete_credential();
+                        }
+                        let mut out = Vec::new();
+                        let status = run_with_dependencies(
+                            &args,
+                            |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                            |_| window.clone(),
+                            || Ok(()),
+                            |_| Ok(secret_strkey(&owner)),
+                            read_keyring_string,
+                            write_keyring_string,
+                            &mut out,
+                        )
+                        .await;
+                        assert_eq!(status, 1);
+                        assert_eq!(
+                            render::single_json_document(&out)["error"]["code"],
+                            "profile.bind_signer_record_conflict"
+                        );
+                        assert!(!window.parent().unwrap().exists());
+                    }
+                }
+
+                // 2. Seed an unbound v1 or owner-free v2 identity record. For owner-free v2,
+                // verify absent pin + absent owner refuses and a legacy secret stored in the
+                // owner entry refuses while zeroizing its initialized bytes on drop.
+                let unbound = if initial_v1 {
+                    format!(r#"{{"v":1,"public_key":"{agent_g}","role":"agent"}}"#)
+                } else {
+                    SignerIdentityRecord::agent(agent, "v", expected_chain)
+                        .render()
+                        .unwrap()
+                };
+                write_keyring_string(&identity_ref, &unbound).unwrap();
+                if !initial_v1 {
+                    keyring_core::Entry::new(&owner_ref.service, &owner_ref.account)
+                        .unwrap()
+                        .delete_credential()
+                        .unwrap();
+                    let mut out = Vec::new();
+                    let status = run_with_dependencies(
+                        &args,
+                        |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                        |_| window.clone(),
+                        || Ok(()),
+                        |_| Ok(secret_strkey(&owner)),
+                        read_keyring_string,
+                        write_keyring_string,
+                        &mut out,
+                    )
+                    .await;
+                    assert_eq!(status, 1);
+                    assert_eq!(
+                        render::single_json_document(&out)["error"]["code"],
+                        "auth.keyring_not_found"
+                    );
+
+                    // Legacy S-strkey stored in owner entry refuses and zeroizes its bytes on drop.
+                    let legacy_secret = secret_strkey(&owner);
+                    write_keyring_string(&owner_ref, &legacy_secret).unwrap();
+                    OWNER_ENTRY_ZEROIZED.with(|seen| seen.set(None));
+                    let mut out = Vec::new();
+                    let status = run_with_dependencies(
+                        &args,
+                        |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                        |_| window.clone(),
+                        || Ok(()),
+                        |_| Ok(secret_strkey(&owner)),
+                        read_keyring_string,
+                        write_keyring_string,
+                        &mut out,
+                    )
+                    .await;
+                    assert_eq!(status, 1);
+                    assert_eq!(
+                        render::single_json_document(&out)["error"]["code"],
+                        "profile.bind_signer_storage"
+                    );
+                    assert_eq!(
+                        OWNER_ENTRY_ZEROIZED.with(std::cell::Cell::get),
+                        Some((legacy_secret.len(), true)),
+                        "legacy owner entry bytes must be zeroized on drop"
+                    );
+                }
+
+                // 3. Valid enrolled owner (pin absent) binds v1 and owner-free v2 records while
+                // holding WindowStoreLock, zeroizes the owner entry buffer on drop, emits 1 audit
+                // row, and passes independent v2 digest and enrolled-signer verification.
+                write_keyring_string(&owner_ref, &owner_g).unwrap();
+                OWNER_ENTRY_ZEROIZED.with(|seen| seen.set(None));
+                let lock_observed_held = std::cell::Cell::new(false);
+                let mut out = Vec::new();
+                let status = run_with_dependencies(
+                    &args,
+                    |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                    |_| window.clone(),
+                    || Ok(()),
+                    |_| Ok(secret_strkey(&owner)),
+                    read_keyring_string,
+                    |entry, value| {
+                        let probe = WindowStoreLock::acquire_for(
+                            &window,
+                            &profile.policy_window_state_key_id,
+                        );
+                        assert!(
+                            matches!(probe, Err(StateLockError::WriterLocked)),
+                            "window lock must be held during write_identity"
+                        );
+                        lock_observed_held.set(true);
+                        write_keyring_string(entry, value)
+                    },
+                    &mut out,
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    0,
+                    "protected_testnet={protected_testnet} initial_v1={initial_v1}: {}",
+                    String::from_utf8_lossy(&out)
+                );
+                let json = render::single_json_document(&out);
+                assert_eq!(json["data"]["profile"], "v");
+                assert_eq!(json["data"]["bound"], true);
+                assert!(lock_observed_held.get());
+                assert_eq!(
+                    OWNER_ENTRY_ZEROIZED.with(std::cell::Cell::get),
+                    Some((owner_g.len(), true)),
+                    "enrolled owner entry bytes must be zeroized on drop"
+                );
+                // Lock is released once binding returns.
+                drop(
+                    WindowStoreLock::acquire_for(&window, &profile.policy_window_state_key_id)
+                        .expect("lock must be released after bind returns"),
+                );
+                assert_eq!(audit_bind_row_count(&profile.audit_log_path), 1);
+
+                // Independent v2 digest and signature check.
+                let stored = read_keyring_string(&identity_ref).unwrap().unwrap();
+                let raw_json: serde_json::Value = serde_json::from_str(&stored).unwrap();
+                assert_eq!(raw_json["v"], 2);
+                assert_eq!(raw_json["public_key"], agent_g.as_str());
+                assert_eq!(raw_json["role"], "agent");
+                assert_eq!(raw_json["profile"], "v");
+                assert_eq!(raw_json["chain"], expected_chain.caip2_str());
+                assert_eq!(raw_json["owner"], owner_g.as_str());
+                let sig_bytes: [u8; 64] = URL_SAFE_NO_PAD
+                    .decode(raw_json["owner_sig"].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let signature = Signature::from_bytes(&sig_bytes);
+                let vk = VerifyingKey::from_bytes(&owner.verifying_key().to_bytes()).unwrap();
+                let expected_digest = independent_v2_binding_digest([
+                    &agent_g,
+                    "agent",
+                    "v",
+                    expected_chain.caip2_str(),
+                    &owner_g,
+                    &profile.mcp_signer_default.service,
+                    &profile.mcp_signer_default.account,
+                ]);
+                assert!(vk.verify_strict(&expected_digest, &signature).is_ok());
+                // Substituting chain, profile, or coordinate invalidates the signature.
+                for tampered in [
+                    [
+                        agent_g.as_str(),
+                        "agent",
+                        "v",
+                        foreign_chain.caip2_str(),
+                        owner_g.as_str(),
+                        profile.mcp_signer_default.service.as_str(),
+                        profile.mcp_signer_default.account.as_str(),
+                    ],
+                    [
+                        agent_g.as_str(),
+                        "agent",
+                        "other",
+                        expected_chain.caip2_str(),
+                        owner_g.as_str(),
+                        profile.mcp_signer_default.service.as_str(),
+                        profile.mcp_signer_default.account.as_str(),
+                    ],
+                    [
+                        agent_g.as_str(),
+                        "agent",
+                        "v",
+                        expected_chain.caip2_str(),
+                        owner_g.as_str(),
+                        "stellar-agent-signer-other",
+                        profile.mcp_signer_default.account.as_str(),
+                    ],
+                ] {
+                    let wrong_digest = independent_v2_binding_digest(tampered);
+                    assert!(vk.verify_strict(&wrong_digest, &signature).is_err());
+                }
+
+                // The enrolled-signer verifier accepts the bound record in both feature states,
+                // while the runtime write latch remains intact for protected testnet.
+                let enrolled = stellar_agent_network::keyring::enrolled_signer(
+                    "v",
+                    &home.path().join("profiles"),
+                    &profile,
+                    stellar_agent_network::keyring::EnrolledRole::Agent,
+                    &agent,
+                    &owner.verifying_key().to_bytes(),
+                )
+                .expect("enrolled-signer verifier must accept freshly bound record");
+                assert_eq!(enrolled.public_key(), agent);
+                if protected_testnet {
+                    let latch =
+                        protections::runtime_write_latch("v", profile.protection_requirements())
+                            .expect_err(
+                                "binding must not remove the protected-testnet runtime latch",
+                            );
+                    assert_eq!(latch.code(), "profile.protected_writes_unavailable");
+                }
+
+                // 4. Idempotent repeat returns bound=false, unchanged bytes, no write, no new audit row.
+                let writes = std::cell::Cell::new(0usize);
+                let mut out = Vec::new();
+                let status = run_with_dependencies(
+                    &args,
+                    |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                    |_| window.clone(),
+                    || Ok(()),
+                    |_| Ok(secret_strkey(&owner)),
+                    read_keyring_string,
+                    |_, _| {
+                        writes.set(writes.get() + 1);
+                        Ok(())
+                    },
+                    &mut out,
+                )
+                .await;
+                assert_eq!(status, 0);
+                assert_eq!(render::single_json_document(&out)["data"]["bound"], false);
+                assert_eq!(writes.get(), 0);
+                assert_eq!(read_keyring_string(&identity_ref).unwrap().unwrap(), stored);
+                assert_eq!(audit_bind_row_count(&profile.audit_log_path), 1);
+
+                if initial_v1 {
+                    assert_eq!(agent_reads.load(Ordering::SeqCst), 0);
+                    continue;
+                }
+
+                // 5. Invalid-signature repair re-signs and writes (bound=true).
+                let mut bad_sig = raw_json.clone();
+                bad_sig["owner_sig"] = serde_json::json!(URL_SAFE_NO_PAD.encode([0x55u8; 64]));
+                write_keyring_string(&identity_ref, &bad_sig.to_string()).unwrap();
+                let mut out = Vec::new();
+                let status = run_with_dependencies(
+                    &args,
+                    |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                    |_| window.clone(),
+                    || Ok(()),
+                    |_| Ok(secret_strkey(&owner)),
+                    read_keyring_string,
+                    write_keyring_string,
+                    &mut out,
+                )
+                .await;
+                assert_eq!(status, 0);
+                assert_eq!(render::single_json_document(&out)["data"]["bound"], true);
+                assert_eq!(audit_bind_row_count(&profile.audit_log_path), 2);
+
+                // 6. Pin precedence over differing enrolled owner key (enrolled owner not even read),
+                // wrong owner refused, owner == agent refused.
+                {
+                    let lock =
+                        WindowStoreLock::acquire_for(&window, &profile.policy_window_state_key_id)
+                            .unwrap();
+                    pin::write_for_test(
+                        &lock,
+                        &PinScope::for_profile(&window, &profile),
+                        &Pin::new(1, [1; 32], other_owner.verifying_key().to_bytes()).unwrap(),
+                    )
+                    .unwrap();
+                }
+                // Enrolled owner still says `owner_g`, but pin says `other_owner_g`.
+                owner_reads.store(0, Ordering::SeqCst);
+                let mut out = Vec::new();
+                let status = run_with_dependencies(
+                    &args,
+                    |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                    |_| window.clone(),
+                    || Ok(()),
+                    |_| Ok(secret_strkey(&owner)),
+                    read_keyring_string,
+                    write_keyring_string,
+                    &mut out,
+                )
+                .await;
+                assert_eq!(status, 1);
+                assert_eq!(
+                    render::single_json_document(&out)["error"]["code"],
+                    "profile.bind_signer_owner_mismatch"
+                );
+                assert_eq!(owner_reads.load(Ordering::SeqCst), 0);
+
+                // Binding with pinned `other_owner` succeeds without reading enrolled owner entry
+                // for authority (the post-write audit writer may inspect owner state separately).
+                OWNER_ENTRY_ZEROIZED.with(|seen| seen.set(None));
+                let mut out = Vec::new();
+                let status = run_with_dependencies(
+                    &args,
+                    |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                    |_| window.clone(),
+                    || Ok(()),
+                    |_| Ok(secret_strkey(&other_owner)),
+                    read_keyring_string,
+                    |entry, value| {
+                        assert_eq!(
+                            owner_reads.load(Ordering::SeqCst),
+                            0,
+                            "binding decision must use the pin without reading enrolled owner"
+                        );
+                        write_keyring_string(entry, value)
+                    },
+                    &mut out,
+                )
+                .await;
+                assert_eq!(status, 0);
+                assert_eq!(render::single_json_document(&out)["data"]["bound"], true);
+                assert_eq!(OWNER_ENTRY_ZEROIZED.with(std::cell::Cell::get), None);
+                let rotated = SignerIdentityRecord::parse(
+                    &read_keyring_string(&identity_ref).unwrap().unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    rotated.binding.unwrap().owner.unwrap().0,
+                    other_owner.verifying_key().to_bytes()
+                );
+
+                // Owner == agent refuses even when pinned.
+                {
+                    let lock =
+                        WindowStoreLock::acquire_for(&window, &profile.policy_window_state_key_id)
+                            .unwrap();
+                    pin::write_for_test(
+                        &lock,
+                        &PinScope::for_profile(&window, &profile),
+                        &Pin::new(2, [2; 32], agent).unwrap(),
+                    )
+                    .unwrap();
+                }
+                let mut out = Vec::new();
+                let status = run_with_dependencies(
+                    &args,
+                    |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                    |_| window.clone(),
+                    || Ok(()),
+                    |_| Ok(secret_strkey(&agent_key)),
+                    read_keyring_string,
+                    write_keyring_string,
+                    &mut out,
+                )
+                .await;
+                assert_eq!(status, 1);
+                assert_eq!(
+                    render::single_json_document(&out)["error"]["code"],
+                    "profile.bind_signer_owner_is_signer"
+                );
+
+                // 7. Corrupt pin refuses with profile.bind_signer_storage and NEVER falls back to
+                // the valid enrolled owner key.
+                let pin_entry = PinScope::for_profile(&window, &profile).pin_entry_ref();
+                keyring_core::Entry::new(&pin_entry.service, &pin_entry.account)
+                    .unwrap()
+                    .set_password("corrupt-pin-json")
+                    .unwrap();
+                owner_reads.store(0, Ordering::SeqCst);
+                let mut out = Vec::new();
+                let status = run_with_dependencies(
+                    &args,
+                    |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                    |_| window.clone(),
+                    || Ok(()),
+                    |_| Ok(secret_strkey(&owner)),
+                    read_keyring_string,
+                    write_keyring_string,
+                    &mut out,
+                )
+                .await;
+                assert_eq!(status, 1);
+                assert_eq!(
+                    render::single_json_document(&out)["error"]["code"],
+                    "profile.bind_signer_storage"
+                );
+                assert_eq!(
+                    owner_reads.load(Ordering::SeqCst),
+                    0,
+                    "corrupt pin must never fall back to enrolled owner"
+                );
+
+                // 8. Write failure injection surfaces wallet error, emits no extra audit row,
+                // and releases lock.
+                keyring_core::Entry::new(&pin_entry.service, &pin_entry.account)
+                    .unwrap()
+                    .delete_credential()
+                    .unwrap();
+                write_keyring_string(&identity_ref, &unbound).unwrap();
+                let rows_before = audit_bind_row_count(&profile.audit_log_path);
+                let mut out = Vec::new();
+                let status = run_with_dependencies(
+                    &args,
+                    |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                    |_| window.clone(),
+                    || Ok(()),
+                    |_| Ok(secret_strkey(&owner)),
+                    read_keyring_string,
+                    |_, _| Err(WalletError::Auth(AuthError::KeyringLocked)),
+                    &mut out,
+                )
+                .await;
+                assert_eq!(status, 1);
+                assert_eq!(
+                    render::single_json_document(&out)["error"]["code"],
+                    "auth.keyring_locked"
+                );
+                assert_eq!(audit_bind_row_count(&profile.audit_log_path), rows_before);
+                drop(
+                    WindowStoreLock::acquire_for(&window, &profile.policy_window_state_key_id)
+                        .expect("lock must be released after write failure"),
+                );
+
+                // Agent seed was never read in any case.
+                assert_eq!(agent_reads.load(Ordering::SeqCst), 0);
+                let _ = other_owner_g;
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn binding_rechecks_identity_under_lock() {
+        use stellar_agent_core::policy::state_lock::StateLockError;
+
+        let agent = SigningKey::from_bytes(&[21; 32]).verifying_key().to_bytes();
+        let agent_g = stellar_strkey::ed25519::PublicKey(agent).to_string();
+        let owner = SigningKey::from_bytes(&[11; 32]);
+        let owner_g =
+            stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()).to_string();
+
+        for protected_testnet in [true, false] {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let mut profile = protected_profile("v", &agent_g, protected_testnet);
+            profile.audit_log_path = home.path().join("audit.jsonl");
+            loader::save_to_dir("v", &profile, &home.path().join("profiles")).unwrap();
+            keyring_mock::install().unwrap();
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("v");
+            stellar_agent_network::keyring::rotate_keyring_secret_32(
+                &profile.audit_log_hash_chain_key_id.service,
+                &profile.audit_log_hash_chain_key_id.account,
+            )
+            .unwrap();
+            write_keyring_string(&KeyringEntryRef::default_owner_key("v"), &owner_g).unwrap();
+
+            let identity_ref = signer_identity_entry_ref(&profile.mcp_signer_default);
+            let unbound = SignerIdentityRecord::agent(agent, "v", profile.chain_id)
+                .render()
+                .unwrap();
+            let window = home.path().join("state.window");
+            let args = BindSignerArgs {
+                profile: "v".to_owned(),
+                owner_secret_env: "OWNER_VAR".to_owned(),
+            };
+
+            // Case A: a competing binder completes between the pre-lock read and
+            // WindowStoreLock acquisition. The locked reread observes lock contention
+            // and the persisted bound record, returning bound=false with zero extra
+            // writes or audit rows.
+            write_keyring_string(&identity_ref, &unbound).unwrap();
+            let reads = std::cell::Cell::new(0usize);
+            let writes = std::cell::Cell::new(0usize);
+            let lock_held_on_reread = std::cell::Cell::new(false);
+            let mut out = Vec::new();
+            let status = run_with_dependencies(
+                &args,
+                |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                |_| window.clone(),
+                || Ok(()),
+                |_| Ok(secret_strkey(&owner)),
+                |entry| {
+                    let call = reads.get();
+                    reads.set(call + 1);
+                    if call == 0 {
+                        let pre_lock = read_keyring_string(entry)?;
+                        assert!(
+                            bind_with_key("v", &profile, &window, &owner).unwrap(),
+                            "competing binder must succeed before outer lock acquisition"
+                        );
+                        Ok(pre_lock)
+                    } else {
+                        let probe = WindowStoreLock::acquire_for(
+                            &window,
+                            &profile.policy_window_state_key_id,
+                        );
+                        assert!(
+                            matches!(probe, Err(StateLockError::WriterLocked)),
+                            "identity reread must run while WindowStoreLock is held"
+                        );
+                        lock_held_on_reread.set(true);
+                        read_keyring_string(entry)
+                    }
+                },
+                |entry, value| {
+                    writes.set(writes.get() + 1);
+                    write_keyring_string(entry, value)
+                },
+                &mut out,
+            )
+            .await;
+            assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
+            assert_eq!(reads.get(), 2);
+            assert!(lock_held_on_reread.get());
+            assert_eq!(writes.get(), 0);
+            assert_eq!(render::single_json_document(&out)["data"]["bound"], false);
+            assert_eq!(audit_bind_row_count(&profile.audit_log_path), 1);
+            drop(
+                WindowStoreLock::acquire_for(&window, &profile.policy_window_state_key_id)
+                    .expect("lock must be released after idempotent reread"),
+            );
+
+            // Case B: identity is removed, corrupted, or replaced by a foreign record between
+            // pre-lock read and locked reread -> locked reread proves contention and refuses
+            // conflict with zero writes or extra audit rows.
+            let foreign = SignerIdentityRecord::agent(agent, "other", profile.chain_id)
+                .render()
+                .unwrap();
+            for changed in [None, Some("corrupt".to_owned()), Some(foreign)] {
+                write_keyring_string(&identity_ref, &unbound).unwrap();
+                let reads = std::cell::Cell::new(0usize);
+                let writes = std::cell::Cell::new(0usize);
+                let lock_held_on_reread = std::cell::Cell::new(false);
+                let mut out = Vec::new();
+                let status = run_with_dependencies(
+                    &args,
+                    |name| loader::load_from_dir(name, &home.path().join("profiles"), None),
+                    |_| window.clone(),
+                    || Ok(()),
+                    |_| Ok(secret_strkey(&owner)),
+                    |entry| {
+                        let call = reads.get();
+                        reads.set(call + 1);
+                        if call == 0 {
+                            let pre_lock = read_keyring_string(entry)?;
+                            if let Some(replacement) = &changed {
+                                write_keyring_string(&identity_ref, replacement)?;
+                            } else {
+                                keyring_core::Entry::new(
+                                    &identity_ref.service,
+                                    &identity_ref.account,
+                                )
+                                .unwrap()
+                                .delete_credential()
+                                .unwrap();
+                            }
+                            Ok(pre_lock)
+                        } else {
+                            let probe = WindowStoreLock::acquire_for(
+                                &window,
+                                &profile.policy_window_state_key_id,
+                            );
+                            assert!(
+                                matches!(probe, Err(StateLockError::WriterLocked)),
+                                "identity reread must run while WindowStoreLock is held"
+                            );
+                            lock_held_on_reread.set(true);
+                            read_keyring_string(entry)
+                        }
+                    },
+                    |entry, value| {
+                        writes.set(writes.get() + 1);
+                        write_keyring_string(entry, value)
+                    },
+                    &mut out,
+                )
+                .await;
+                assert_eq!(status, 1);
+                assert_eq!(reads.get(), 2);
+                assert!(lock_held_on_reread.get());
+                assert_eq!(writes.get(), 0);
+                assert_eq!(
+                    render::single_json_document(&out)["error"]["code"],
+                    "profile.bind_signer_record_conflict"
+                );
+                assert_eq!(audit_bind_row_count(&profile.audit_log_path), 1);
+                drop(
+                    WindowStoreLock::acquire_for(&window, &profile.policy_window_state_key_id)
+                        .expect("lock must be released after conflict reread"),
+                );
+            }
+        }
     }
 }

@@ -2083,20 +2083,20 @@ pub enum ValidationError {
         detail: String,
     },
 
-    /// A mainnet signing verb was given `--secret-env`.
+    /// A runtime signing verb for a protected profile was given an
+    /// environment-variable seed source without a hardware override.
     ///
-    /// Mainnet signing never reads a seed from the process environment: an
-    /// exported seed stays readable in the environment of the process and of
-    /// every process the shell starts for their whole life. The verb refuses
-    /// before the write context, any keyring read or any request. The message
-    /// names no variable.
+    /// Runtime signing on a profile with mainnet protections never reads a seed
+    /// from the process environment: an exported seed stays readable in the
+    /// environment of the process and of every child process for its whole life.
+    /// The verb refuses before identity preflight, the write context, any keyring
+    /// read, or any request. The message names no variable or verb-specific flag.
     ///
     /// # Wire code
     ///
     /// `"validation.mainnet_secret_env_refused"`.
     #[error(
-        "mainnet signing does not read a seed from the environment; omit --secret-env to \
-         sign with the enrolled seed in the keyring, or pass --sign-with-ledger"
+        "runtime signing for a profile with mainnet protections does not read a seed from the environment"
     )]
     MainnetSecretEnvRefused,
 
@@ -3590,8 +3590,7 @@ fn format_enrolled_identity_unusable(
         }
         "unbound" | "owner_mismatch" | "binding_signature_invalid" => format!(
             "the enrolled signer identity of profile `{profile}` cannot be used ({reason}); \
-             on mainnet, run `stellar-agent profile bind-signer --profile {profile} --owner-secret-env <VAR>`; \
-             protected-testnet binding is unavailable until its ceremony is delivered"
+             run `stellar-agent profile bind-signer --profile {profile} --owner-secret-env <VAR>`"
         ),
         _ => {
             format!("the enrolled signer identity of profile `{profile}` cannot be used ({reason})")
@@ -5974,11 +5973,8 @@ mod tests {
             };
             let msg = err.to_string();
             assert!(msg.contains(reason), "{msg}");
-            assert!(msg.contains("on mainnet, run"), "{msg}");
-            assert!(
-                msg.contains("protected-testnet binding is unavailable"),
-                "{msg}"
-            );
+            assert!(!msg.contains("on mainnet"), "{msg}");
+            assert!(!msg.contains("unavailable"), "{msg}");
             assert!(
                 msg.contains(
                     "stellar-agent profile bind-signer --profile ops --owner-secret-env <VAR>"
@@ -5987,6 +5983,16 @@ mod tests {
             );
             assert!(!msg.contains("--repair-identity"), "{msg}");
         }
+    }
+
+    #[test]
+    fn mainnet_secret_env_refused_is_chain_and_flag_neutral() {
+        let err = WalletError::Validation(ValidationError::MainnetSecretEnvRefused);
+        assert_eq!(err.code(), "validation.mainnet_secret_env_refused");
+        assert_eq!(
+            err.to_string(),
+            "runtime signing for a profile with mainnet protections does not read a seed from the environment"
+        );
     }
 
     #[test]

@@ -51,7 +51,8 @@ use crate::common::profile_access::{
 use crate::common::render::render_json;
 use crate::common::signer_ceremony::{
     SignerCeremonyOutcome, hardware_signer_after_preflight, record_mlock_degradation,
-    require_enrolled_signer, runtime_signer_preflight, software_signer_after_preflight,
+    require_enrolled_signer, runtime_env_signer_preflight, runtime_signer_preflight,
+    software_signer_after_preflight,
 };
 
 /// Mutually-exclusive signer source flags shared by wallet write/read handlers.
@@ -479,11 +480,11 @@ pub(crate) async fn resolve_signer_for_role(
                     .to_owned(),
             })
         })?;
-        let identity = runtime_signer_preflight(profile_name, profile, role, None)?;
+        let identity = runtime_env_signer_preflight(profile)?;
         let SignerCeremonyOutcome {
             signer,
             mlock_degradation,
-        } = software_signer_after_preflight(&identity, var, wallet_label, profile).await?;
+        } = software_signer_after_preflight(&identity, var, wallet_label).await?;
         (Box::new(signer), mlock_degradation)
     };
     require_enrolled_signer(profile_name, profile, signer.as_ref()).await?;
@@ -1468,7 +1469,30 @@ mod tests {
     }
 
     async fn enrolled_resolver_case(pin: EnrolledPin) {
-        let result = resolve_test_seed_signer(&enrolled_mainnet_profile(pin)).await;
+        use crate::common::signer_ceremony::{
+            set_ledger_signer_factory, test_fixtures::enrolled_test_ledger_factory,
+        };
+
+        let profile = enrolled_mainnet_profile(pin);
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let observed = calls.clone();
+        let base = enrolled_test_ledger_factory();
+        let _ledger = set_ledger_signer_factory(std::rc::Rc::new(move |idx, src| {
+            observed.set(observed.get() + 1);
+            base(idx, src)
+        }));
+        let flags = SignerSourceFlags {
+            signer_secret_env: None,
+            sign_with_ledger: true,
+            account_index: None,
+        };
+        let result = resolve_signer(&flags, &profile, "enrolled", "identity-test")
+            .await
+            .map(|_| ());
+        assert_eq!(
+            calls.get(),
+            usize::from(!matches!(pin, EnrolledPin::Placeholder))
+        );
         assert_enrolled_outcome(pin, result);
     }
 

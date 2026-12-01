@@ -76,7 +76,7 @@ pub enum ProfileSubcommand {
     Policy(PolicyArgs),
     /// Replace allowed profile fields with a validated standard-input fragment.
     ApplyFragment(apply_fragment::ApplyFragmentArgs),
-    /// Bind the enrolled mainnet signer to the profile and established owner.
+    /// Bind the enrolled signer of a protected profile to its profile and established owner.
     BindSigner(bind_signer::BindSignerArgs),
     /// Bind a named mainnet profile to this installation and signed policy.
     EnableMainnet(enable_mainnet::EnableMainnetArgs),

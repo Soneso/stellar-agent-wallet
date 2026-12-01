@@ -10,9 +10,10 @@ for build configuration, admitted operations, and exclusions.
 > live tool `instructions` returned in the `initialize` response.
 
 Startup checks the selected profile's keyring scope after reconciling its name.
-A mainnet conflict exits with `profile.key_scope_conflict` on stderr. Testnet
-logs a warning and starts. Unreadable siblings warn on both chains and are
-skipped. `profile show` displays a conflicting document for diagnosis.
+A conflict on a protected profile (mainnet or protected testnet) exits with
+`profile.key_scope_conflict` on stderr. Standard testnet logs a warning and
+starts. Unreadable siblings warn on every chain and are skipped. `profile show`
+displays a conflicting document for diagnosis.
 Stop the MCP server before `profile reset-window-state`: it holds the profile's
 audit writer, and the reset refuses while that writer is held.
 

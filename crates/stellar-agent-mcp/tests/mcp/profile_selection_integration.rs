@@ -783,11 +783,18 @@ fn provider_attestation_refusal_reports_wire_code() {
     assert!(stderr.contains("providers.oracle"), "{stderr}");
 }
 
-fn key_scope_home(chain: &str, part: &str) -> ProfileHome {
+fn key_scope_home(chain: &str, protected_testnet: bool, part: &str) -> ProfileHome {
     let home = ProfileHome::new();
     for name in ["alice", "bob"] {
-        let document = noop_profile_toml(name, chain, "https://rpc.example")
+        let mut document = noop_profile_toml(name, chain, "https://rpc.example")
             .replace(&format!("stellar-agent-attestation-{name}"), part);
+        if protected_testnet {
+            document = document.replacen(
+                "version = 2",
+                "version = 3\nprotections = \"mainnet-equivalent\"",
+                1,
+            );
+        }
         home.write_profile(name, &document);
     }
     home
@@ -795,25 +802,39 @@ fn key_scope_home(chain: &str, part: &str) -> ProfileHome {
 
 #[test]
 fn shared_key_entry_refuses_mainnet_startup_with_its_wire_code() {
-    let home = key_scope_home("stellar:mainnet", "shared-entry");
-    let mut command = home.command(&["--profile", "alice"]);
-    command
-        .env("STELLAR_AGENT_LOG", "info")
-        .env("HOME", "/synthetic-home");
-    let stderr = assert_refused_with(&run_with_initialize(command), 1);
-    for text in ["profile.key_scope_conflict", "attestation_key_id", "bob"] {
-        assert!(stderr.contains(text), "{stderr}");
+    for (chain, protected_testnet) in [("stellar:mainnet", false), ("stellar:testnet", true)] {
+        let home = key_scope_home(chain, protected_testnet, "shared-entry");
+        let trace = home.dir.path().join("init-trace.log");
+        let mut command = home.command(&["--profile", "alice"]);
+        command
+            .env("STELLAR_AGENT_LOG", "info")
+            .env("STELLAR_AGENT_TEST_INIT_TRACE", &trace)
+            .env("HOME", "/synthetic-home");
+        let stderr = assert_refused_with(&run_with_initialize(command), 1);
+        for text in ["profile.key_scope_conflict", "attestation_key_id", "bob"] {
+            assert!(
+                stderr.contains(text),
+                "{chain} protected={protected_testnet}: {stderr}"
+            );
+        }
+        // The refusal never repeats the shared keyring coordinate and fires before keyring init.
+        assert!(!stderr.contains("shared-entry"), "{stderr}");
+        let observed = std::fs::read_to_string(&trace).unwrap_or_default();
+        assert!(
+            !observed.contains("startup:configuration-admitted"),
+            "{chain} protected={protected_testnet} admitted configuration before key-scope refusal: {observed}"
+        );
     }
-    // The refusal never repeats the shared keyring coordinate.
-    assert!(!stderr.contains("shared-entry"), "{stderr}");
 }
 
 #[test]
 fn shared_key_entry_warns_and_testnet_startup_answers_initialize() {
-    let home = key_scope_home("stellar:testnet", "shared-entry");
+    let home = key_scope_home("stellar:testnet", false, "shared-entry");
+    let trace = home.dir.path().join("init-trace.log");
     let mut command = home.command(&["--profile", "alice"]);
     command
         .env("STELLAR_AGENT_LOG", "info")
+        .env("STELLAR_AGENT_TEST_INIT_TRACE", &trace)
         .env("HOME", "/synthetic-home");
     let output = run_with_initialize(command);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -825,6 +846,11 @@ fn shared_key_entry_warns_and_testnet_startup_answers_initialize() {
     );
     assert!(stderr.contains("attestation_key_id"), "{stderr}");
     assert!(!stderr.contains("shared-entry"), "{stderr}");
+    let observed = std::fs::read_to_string(&trace).unwrap_or_default();
+    assert!(
+        observed.contains("startup:configuration-admitted"),
+        "standard testnet control should pass startup key-scope check: {observed}"
+    );
 }
 
 #[test]

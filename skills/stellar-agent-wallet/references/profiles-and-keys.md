@@ -93,35 +93,38 @@ refusing `audit.chain_key_unavailable` until it exists. See
 [Approvals and audit](approvals-and-audit.md#fail-closed-on-an-unminted-audit-key).
 
 After name reconciliation, the CLI and the MCP server compare keyring entries with sibling
-profile files in the same profiles directory. Mainnet conflicts refuse with
-`profile.key_scope_conflict`; testnet conflicts warn and keep the verb's behavior.
+profile files in the same profiles directory. Protected-profile conflicts (mainnet and
+protected testnet) refuse with `profile.key_scope_conflict`; standard testnet conflicts
+warn and keep the verb's behavior.
 The check includes wallet keys, provider credentials and derived entries.
 Provider credentials may share with other provider credentials, but cannot share
 with wallet or derived entries. Two fields in one profile cannot name one entry,
 and the owner account must be `default`. Explicit wallet references must be set
 in the file; an out-of-scope overlay is a conflict.
-A mainnet profile's `policy_window_state_key_id` must name its default entry,
+A protected profile's `policy_window_state_key_id` must name its default entry,
 `stellar-agent-policy-window-<name>` with account `default`, even when the file
-sets it explicitly. The policy pin and the mainnet enablement nonce sit beside
+sets it explicitly. The policy pin and enablement nonce sit beside
 that entry, so another entry would start from an empty pin and nonce.
 
 A copied profile file, including a backup in that directory, counts as a sibling.
 If this profile names a sibling's entry, give this profile its own entry.
 If the sibling claims this profile's canonical entry, correct the sibling file.
 Moving an enrolled reference orphans its stored key; enroll or rotate at the new
-entry before use. An unreadable sibling warns and is skipped on both chains,
+entry before use. An unreadable sibling warns and is skipped on every chain,
 except for message signing, which refuses it with `profile.key_scope_conflict`
 on every chain.
-An unreadable selected document or profiles directory refuses on mainnet and
-warns on testnet. `profile show` still displays the document for diagnosis.
+An unreadable selected document or profiles directory refuses on protected
+profiles and warns on standard testnet. `profile show` still displays the
+document for diagnosis.
 
 Message signing refuses signer-scope conflicts on every chain with
 `profile.key_scope_conflict`. This includes the signer's enrolled identity entry
-and a signer account matching a mainnet sibling (`mainnet_signer_identity`).
-An unreadable sibling, selected document, or profiles directory also refuses
-message signing. Both message tools reject an `mcp_signer_default` overlay with
-`profile.non_overlayable_field`, even on testnet. Other tools on a standard
-testnet profile retain the overlay behavior.
+and a signer account matching a sibling with mainnet protections
+(`mainnet_signer_identity`). An unreadable sibling, a sibling with an invalid
+`protections` value, or an unreadable selected document or profiles directory
+also refuses message signing. Both message tools reject an `mcp_signer_default`
+overlay with `profile.non_overlayable_field`, even on testnet. Other tools on a
+standard testnet profile retain the overlay behavior.
 
 ## Loader source order
 
@@ -192,11 +195,11 @@ After merging, the loader resolves derived fields and validates:
 
 Mainnet and protected testnet selection require `--profile <NAME>`. Mainnet writes require a dedicated
 nondefault profile with matching stored chain, endpoint host, and oracle
-host. Mainnet `pay`,
-`claim` and `accounts create` refuse `--secret-env` and, without a signer flag,
-sign with the enrolled seed in the keyring; a Ledger signer must match the
-enrolled identity. `profile enroll-signer` accepts `--secret-env` only, so it
-cannot enroll a Ledger mainnet signer.
+host. Protected profiles refuse runtime environment seeds with
+`validation.mainnet_secret_env_refused`. Mainnet `pay`, `claim`, and `accounts create`
+sign with the enrolled seed in the keyring when no signer flag is given; a Ledger
+signer must match the enrolled identity. `profile enroll-signer` accepts `--secret-env`
+only, so it cannot enroll a Ledger key.
 Identity repair uses `--repair-identity`, requires the stored public-key pin,
 and checks the existing seed. It does not replace the seed or pin.
 
@@ -578,7 +581,7 @@ transaction.
 
 ### `[wallet]` block
 
-These controls apply to every CLI seed read from a `--*-secret-env` variable, including testnet `pay`, `claim`, and `accounts create`; on a mainnet profile those verbs refuse `--secret-env` and sign with the enrolled seed in the keyring. Keyring signers, the Ledger, and the MCP server never enter the unlock window. The zero-config testnet profile uses the `"warn"` posture and a 30-second TTL.
+These controls apply to every CLI seed read from a `--*-secret-env` variable, including standard-testnet `pay`, `claim`, and `accounts create`. Protected profiles refuse runtime environment seeds, and mainnet `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is given. Keyring signers, the Ledger, and the MCP server never enter the unlock window. The zero-config testnet profile uses the `"warn"` posture and a 30-second TTL.
 
 Controls the unlock window: the period in which the unlocked wallet hands out
 its 32-byte signing seed. The seed stays in its zeroize-on-drop home, locked when

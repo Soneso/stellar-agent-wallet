@@ -54,7 +54,7 @@
 //! After the seed write, enrollment writes the signer identity record
 //! with its profile and chain at the signer's service,
 //! account `enrolled-identity`, and records a `signer_identity_enrolled` audit
-//! row. Mainnet authorization reads the enrolled key from that record, never
+//! row. Protected authorization reads the enrolled key from that record, never
 //! from the seed. Success is reported only after the record is written. When
 //! the record write fails, the seed and the pin stay as written, and the run
 //! reports `profile.enroll_signer_identity_incomplete` with the remedy.
@@ -73,7 +73,7 @@
 //! writes only the identity record. A version 2 record is left unchanged only
 //! when it names this profile, chain and pinned key; any other stored record
 //! refuses. A version 1 record requires a new enrollment with `--force` on
-//! testnet or `profile bind-signer` on mainnet. The seed and the pin are never
+//! standard testnet or `profile bind-signer` on a protected profile. The seed and the pin are never
 //! written by a repair. Seed possession does not prove an owner binding.
 //!
 //! # Secret handling
@@ -148,7 +148,7 @@ pub(crate) struct EnrollSignerArgs {
     /// Profile whose MCP signer entry should be enrolled.
     ///
     /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A mainnet profile must be named with this flag.
+    /// A protected profile must be named with this flag.
     #[arg(long = "profile", value_name = "NAME")]
     pub(crate) profile: Option<String>,
 
@@ -215,7 +215,7 @@ struct EnrollSignerData {
     account_populated: bool,
     /// Keyring account of the signer identity record written beside the seed.
     identity_keyring_account: String,
-    /// The owner ceremony needed before mainnet signing; absent on testnet.
+    /// The owner ceremony needed before protected signing; absent on standard testnet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     next_steps: Vec<String>,
 }
@@ -351,14 +351,14 @@ where
     ) {
         return render::write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
-    if profile.chain_id.is_mainnet()
+    if profile.protection_requirements().is_protected()
         && signer_ref.service != KeyringEntryRef::default_signer(&profile_name).service
     {
         return render::write_envelope(
             out,
             &Envelope::<()>::err_raw(
                 "enroll_signer.coordinate_not_canonical",
-                "mainnet enrollment requires the profile's canonical signer service",
+                "enrollment for a profile with mainnet protections requires the profile's canonical signer service",
             ),
             1,
         );
@@ -523,7 +523,7 @@ where
             .and_then(|raw| SignerIdentityRecord::parse(raw).ok())
             .is_some_and(|record| record.binding.is_none())
     {
-        let remedy = if profile.chain_id.is_mainnet() {
+        let remedy = if profile.protection_requirements().is_protected() {
             format!(
                 "a version 1 record needs `stellar-agent profile bind-signer --profile \
                  {profile_name} --owner-secret-env <VAR>`"
@@ -746,7 +746,7 @@ where
             previous_address,
             account_populated,
             identity_keyring_account: identity_ref.account,
-            next_steps: if profile.chain_id.is_mainnet() {
+            next_steps: if profile.protection_requirements().is_protected() {
                 vec![format!(
                     "stellar-agent profile bind-signer --profile {profile_name} --owner-secret-env <VAR>"
                 )]
@@ -1513,6 +1513,222 @@ mod tests {
             "enroll_signer.secret_env_required"
         );
         assert_eq!(init.get(), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn protected_enrollment_requires_canonical_service_before_init() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let (seed, address) = seed_material([0x65; 32]);
+        for posture in [1u8, 2u8] {
+            for (force, repair) in [(false, false), (true, false), (false, true)] {
+                let mut profile = identity_profile(&address, posture);
+                profile.mcp_signer_default.service = "stellar-agent-signer-legacy".into();
+                let dir = tempfile::tempdir().unwrap();
+                loader::save_to_dir("enroll-signer-test", &profile, dir.path()).unwrap();
+                let path = dir.path().join("enroll-signer-test.toml");
+                let before_bytes = std::fs::read(&path).unwrap();
+                let metadata_reads = Arc::new(AtomicUsize::new(0));
+                let observed_reads = Arc::clone(&metadata_reads);
+                let identity = signer_identity_entry_ref(&profile.mcp_signer_default);
+                keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+                    &identity.service,
+                    &identity.account,
+                    Arc::new(move || {
+                        observed_reads.fetch_add(1, Ordering::SeqCst);
+                    }),
+                )])
+                .unwrap();
+                write_keyring_string(
+                    &identity,
+                    &SignerIdentityRecord::agent(
+                        stellar_strkey::ed25519::PublicKey::from_string(&address)
+                            .unwrap()
+                            .0,
+                        "enroll-signer-test",
+                        profile.chain_id,
+                    )
+                    .render()
+                    .unwrap(),
+                )
+                .unwrap();
+                let init_calls = std::cell::Cell::new(0usize);
+                let env_reads = std::cell::Cell::new(0usize);
+                let pin_writes = std::cell::Cell::new(0usize);
+                let id_writes = std::cell::Cell::new(0usize);
+                let mut input = args("UNUSED_CANONICAL_SEED", None, force);
+                input.repair_identity = repair;
+                let mut output = Vec::new();
+                let status = run_with_dependencies(
+                    &input,
+                    |_| Ok(profile.clone()),
+                    |name| loader::read_signer_ref_on_disk(name, dir.path()),
+                    |name, account| {
+                        pin_writes.set(pin_writes.get() + 1);
+                        loader::pin_signer_account_on_disk(name, dir.path(), account)
+                    },
+                    || {
+                        init_calls.set(init_calls.get() + 1);
+                        Ok(())
+                    },
+                    |_| {
+                        env_reads.set(env_reads.get() + 1);
+                        Ok(seed.clone())
+                    },
+                    |_, _| {
+                        id_writes.set(id_writes.get() + 1);
+                        Ok(())
+                    },
+                    &mut output,
+                )
+                .await;
+                assert_eq!(status, 1, "posture={posture} force={force} repair={repair}");
+                let json = render::single_json_document(&output);
+                assert_eq!(
+                    json["error"]["code"], "enroll_signer.coordinate_not_canonical",
+                    "{json}"
+                );
+                assert_eq!(
+                    json["error"]["message"],
+                    "enrollment for a profile with mainnet protections requires the profile's canonical signer service"
+                );
+                assert_eq!(init_calls.get(), 0);
+                assert_eq!(env_reads.get(), 0);
+                assert_eq!(metadata_reads.load(Ordering::SeqCst), 0);
+                assert_eq!(pin_writes.get(), 0);
+                assert_eq!(id_writes.get(), 0);
+                assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
+            }
+        }
+        // Standard testnet keeps explicit noncanonical service compatibility.
+        let mut standard = identity_profile(&address, 0);
+        standard.mcp_signer_default.service = "stellar-agent-signer-custom".into();
+        keyring_mock::install().unwrap();
+        let mut output = Vec::new();
+        let status = run_with_dependencies(
+            &args("STD_CUSTOM_SEED", None, false),
+            |_| Ok(standard.clone()),
+            raw_ref_of(&standard),
+            pin_signer_must_not_be_called,
+            || Ok(()),
+            |_| Ok(seed.clone()),
+            write_keyring_string,
+            &mut output,
+        )
+        .await;
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&output));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn protected_enrollment_binding_guidance() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let (seed, address) = seed_material([0x66; 32]);
+        let expected_bind = "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env <VAR>";
+
+        for posture in [0u8, 1u8, 2u8] {
+            let protected = posture != 0;
+            // v1 repair conflict remedy.
+            keyring_mock::install().unwrap();
+            let profile = identity_profile(&address, posture);
+            let identity = signer_identity_entry_ref(&profile.mcp_signer_default);
+            write_keyring_string(
+                &identity,
+                &format!(r#"{{"v":1,"public_key":"{address}","role":"agent"}}"#),
+            )
+            .unwrap();
+            let mut output = Vec::new();
+            let status = run_with_dependencies(
+                &repair_args(),
+                |_| Ok(profile.clone()),
+                raw_ref_of(&profile),
+                pin_signer_must_not_be_called,
+                || Ok(()),
+                |_| panic!("repair reads no env"),
+                write_identity_must_not_be_called,
+                &mut output,
+            )
+            .await;
+            assert_eq!(status, 1);
+            let json = render::single_json_document(&output);
+            assert_eq!(json["error"]["code"], "enroll_signer.identity_conflict");
+            let message = json["error"]["message"].as_str().unwrap();
+            if protected {
+                assert!(
+                    message.contains(expected_bind),
+                    "posture={posture}: {message}"
+                );
+                assert!(!message.contains("--force"), "posture={posture}: {message}");
+            } else {
+                assert!(message.contains("--force"), "posture={posture}: {message}");
+                assert!(
+                    !message.contains("bind-signer"),
+                    "posture={posture}: {message}"
+                );
+            }
+
+            // Normal and --force enrollment next_steps.
+            for force in [false, true] {
+                keyring_mock::install().unwrap();
+                let mut output = Vec::new();
+                let status = run_with_dependencies(
+                    &args("GUIDANCE_SEED", None, force),
+                    |_| Ok(profile.clone()),
+                    raw_ref_of(&profile),
+                    pin_signer_must_not_be_called,
+                    || Ok(()),
+                    |_| Ok(seed.clone()),
+                    write_keyring_string,
+                    &mut output,
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    0,
+                    "posture={posture} force={force}: {}",
+                    String::from_utf8_lossy(&output)
+                );
+                let json = render::single_json_document(&output);
+                if protected {
+                    assert_eq!(
+                        json["data"]["next_steps"],
+                        serde_json::json!([expected_bind]),
+                        "posture={posture} force={force}: {json}"
+                    );
+                } else {
+                    assert!(
+                        json["data"].get("next_steps").is_none(),
+                        "standard testnet omits next_steps: {json}"
+                    );
+                }
+            }
+        }
+
+        // Shared identity-error Display text has unqualified bind-signer advice with no stale unavailable claim.
+        for reason in ["unbound", "owner_mismatch", "binding_signature_invalid"] {
+            let err = AuthError::EnrolledIdentityUnusable {
+                profile: "ops".to_owned(),
+                reason,
+                enrolled: None,
+                source_flag: None,
+            };
+            let msg = err.to_string();
+            assert_eq!(
+                msg,
+                format!(
+                    "the enrolled signer identity of profile `ops` cannot be used ({reason}); \
+                     run `stellar-agent profile bind-signer --profile ops --owner-secret-env <VAR>`"
+                )
+            );
+            assert!(!msg.contains("unavailable"), "{msg}");
+            assert!(!msg.contains("on mainnet"), "{msg}");
+        }
     }
 
     /// A `pin_signer` stub that panics if invoked.

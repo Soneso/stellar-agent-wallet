@@ -1229,7 +1229,7 @@ A tolerated lock failure emits a structured warning with `profile`, `reason`, an
 
 The default TTL is `DEFAULT_TTL_SECONDS` (30); the hard cap is `MAX_TTL_SECONDS` (600). `unlock` rejects `ttl_seconds == 0` or `ttl_seconds > 600` with `WalletLifecycleError::TtlInvalid`. The profile field `wallet.unlock_ttl_seconds` is validated against that range when the window is constructed: a value of 0 or above 600 is refused, never clamped.
 
-`Wallet::seed`, `Wallet::signing_key`, and `Wallet::into_locked_seed` check the clock and refuse access after expiry. Expiry prevents new borrows; it does not revoke an existing reference. The seed and its signing key stay in their shared zeroize-on-drop page until their wallet or receiving signer drops them; the lock and its limits are described above. Testnet environment signers keep them for their command, which can outlast the TTL. Mainnet transaction signing refuses environment seeds: `MainnetSignerChoice::from_flags` refuses `--secret-env` with `validation.mainnet_secret_env_refused` before the write context, any keyring read or any request, because the inherited environment block keeps an exported seed for the life of the process. On Linux the CLI sets `PR_SET_DUMPABLE 0` before its async runtime starts and refuses to run with `wallet.process_hardening_failed` when it cannot. `Wallet` and `SoftwareSigningKey` are `Send + Sync`; shared mutation requires caller synchronization.
+`Wallet::seed`, `Wallet::signing_key`, and `Wallet::into_locked_seed` check the clock and refuse access after expiry. Expiry prevents new borrows; it does not revoke an existing reference. The seed and its signing key stay in their shared zeroize-on-drop page until their wallet or receiving signer drops them; the lock and its limits are described above. Standard-testnet environment signers keep them for their command, which can outlast the TTL. Runtime signing on protected profiles (mainnet and protected testnet) refuses environment seeds with `validation.mainnet_secret_env_refused` before identity preflight, the write context, any keyring read, environment read, or request, because the inherited environment block keeps an exported seed for the life of the process. On Linux the CLI sets `PR_SET_DUMPABLE 0` before its async runtime starts and refuses to run with `wallet.process_hardening_failed` when it cannot. `Wallet` and `SoftwareSigningKey` are `Send + Sync`; shared mutation requires caller synchronization.
 
 ## Headless keyring store
 
@@ -1330,8 +1330,11 @@ Steps 4 and 5 are two reads ahead of the send, so inside the submit layer every 
 
 ### Authorized signing and submission
 
-Binding or rebinding an enrolled mainnet signer requires the owner's seed to sign its identity binding.
-The owner key must differ from the signer key.
+Binding or rebinding an enrolled signer on a profile with mainnet protections
+requires the owner's seed to sign its identity binding.
+The owner key must differ from the signer key. Binding revalidates the stored
+identity record under the window-state lock before writing and zeroizes legacy
+owner-entry bytes on drop.
 
 The four full-mode classic CLI verbs and four classic MCP commits resolve
 sealed authority before signing. Endpoint identity binds the originating client,
@@ -3660,16 +3663,19 @@ Mainnet retains consumption in authorization state after releasing the consent p
 ## Signer identity before key access
 
 Protected signer checks apply on actual mainnet and protected Stellar Testnet in
-both builds. A valid loaded pin and any required source flags precede keyring
-initialization or device access. Runtime CLI resolver stages read independent
-owner evidence and the identity record for the persisted profile directory before
-unlocking an environment seed or opening a Ledger. Public evidence reads are
-permitted; historical owner-entry buffers can contain legacy secrets and are
-zeroized without rendering them. Record-key/pin and expected-source/pin checks
-precede eager keyring seed access, and the derived key is still checked afterward.
-The source passed to final signer construction must match enrolled Agent or
-FeePayer evidence. These checks grant no write authority. Protected-testnet
-binding and runtime writes remain unavailable.
+both builds. Protected profiles refuse runtime environment-seed flags with
+`validation.mainnet_secret_env_refused` before identity preflight, backend
+initialization, or environment reads. A valid loaded pin and any required source
+flags precede keyring initialization or device access. Runtime Ledger and keyring
+CLI resolver stages read independent owner evidence and the identity record for
+the persisted profile directory before opening a Ledger or reading the seed.
+Public evidence reads are permitted; historical owner-entry buffers can contain
+legacy secrets and are zeroized without rendering them. Record-key/pin and
+expected-source/pin checks precede eager keyring seed access, and the derived
+key is still checked afterward. The source passed to final signer construction
+must match enrolled Agent or FeePayer evidence. These checks grant no write
+authority. Protected-testnet operator binding is available in both builds, while
+protected-testnet runtime writes remain latched.
 
 Enrollment is an explicit operator ceremony. Signer enrollment derives and
 persists one zeroizing environment snapshot. Repair validates the raw pin and
