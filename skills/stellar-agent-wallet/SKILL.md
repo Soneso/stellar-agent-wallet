@@ -181,7 +181,7 @@ profile; it selects the router from it and reads through the profile's RPC.
 Read-only tools never sign and are safe to call freely.
 
 ```json
-// stellar_balances — native XLM plus optional trustline balances
+// stellar_balances: native XLM plus optional trustline balances
 { "chain_id": "stellar:testnet", "account_id": "GABC...WXYZ" }
 ```
 
