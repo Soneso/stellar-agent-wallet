@@ -340,45 +340,96 @@ async fn a_first_submission_reaches_the_send() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let fx = fixture("record-first");
-    let envelope = SignedTestEnvelope::for_source([0x21; 32]);
-    let server = MockServer::start().await;
-    mount_pre_send(&server, &envelope).await;
-    mount_send_pending(&server, envelope.tx_hash_hex()).await;
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getTransaction"})))
-        .respond_with(rpc_ok(json!({
-            "status": "SUCCESS",
-            "latestLedger": 1_002,
-            "ledger": 1_002,
-        })))
-        .mount(&server)
+    for with_audit in [false, true] {
+        let mut fx = fixture("record-first");
+        let anchors = Arc::new(InMemoryTipAnchorStore::new());
+        let audit = with_audit.then(|| anchored_audit(&mut fx, &anchors));
+        let envelope = SignedTestEnvelope::for_source([0x21; 32]);
+        let server = MockServer::start().await;
+        mount_pre_send(&server, &envelope).await;
+        let receipts = fx.receipts.clone();
+        let window = fx.window.clone();
+        let profile = fx.profile.clone();
+        let profile_name = fx.profile_name.clone();
+        let hash = envelope_hash(&envelope);
+        let transaction_hash = envelope.tx_hash_hex().to_owned();
+        let writer = audit.clone();
+        let response = rpc_ok(json!({
+            "hash": envelope.tx_hash_hex(), "status": "PENDING",
+            "latestLedger": 1_001, "latestLedgerCloseTime": "1699999999",
+        }));
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "sendTransaction"})))
+            .respond_with(move |request: &wiremock::Request| {
+                let file = receipts.file_path().unwrap();
+                let reopened =
+                    ReceiptStore::open_at(file.parent().unwrap(), &profile_name).unwrap();
+                let receipt = reopened.get(&hash).unwrap().unwrap();
+                assert!(
+                    receipt.submitted,
+                    "submitted mark precedes the send callback"
+                );
+                assert_eq!(receipt.tx_hash, transaction_hash);
+                let reservations = window.pending_reservations(&profile).unwrap();
+                assert_eq!(reservations.len(), 1);
+                assert_eq!(reservations[0].id, hash);
+                if let Some(writer) = &writer {
+                    let mut guard = writer.try_lock().expect("send holds no writer guard");
+                    guard.require_anchor_current().unwrap();
+                    let facts = guard.verified_tip_facts().unwrap();
+                    assert!(facts.anchor_covers_tip);
+                    assert!(facts.entry_count > 0);
+                    drop(guard);
+                    assert!(verified_audit_entries(writer).iter().any(|entry| matches!(
+                        entry.event_kind,
+                        EventKind::ValueActionPending { .. }
+                    )));
+                }
+                wiremock::Respond::respond(&response, request)
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_partial_json(json!({"method": "getTransaction"})))
+            .respond_with(rpc_ok(json!({
+                "status": "SUCCESS",
+                "latestLedger": 1_002,
+                "ledger": 1_002,
+            })))
+            .mount(&server)
+            .await;
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorder = if let Some(audit) = &audit {
+            fx.capped_recorder(&calls, audit.clone(), 500, 1_000_000)
+        } else {
+            fx.recorder(&calls)
+        };
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let result = submit_transaction_and_wait(
+            &client,
+            envelope.envelope_xdr(),
+            SUBMIT_TIMEOUT,
+            TESTNET_PASSPHRASE,
+            None,
+            Some(&recorder),
+        )
         .await;
 
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let recorder = fx.recorder(&calls);
-    let client = StellarRpcClient::new(&server.uri()).unwrap();
-    let result = submit_transaction_and_wait(
-        &client,
-        envelope.envelope_xdr(),
-        SUBMIT_TIMEOUT,
-        TESTNET_PASSPHRASE,
-        None,
-        Some(&recorder),
-    )
-    .await;
-
-    assert!(
-        result.is_ok(),
-        "a first submission must reach the send and confirm: {result:?}"
-    );
-    let calls = calls.lock().unwrap().clone();
-    assert_eq!(calls[0], Call::PreSend, "the record is written first");
-    assert!(
-        matches!(calls[1], Call::Outcome(SubmissionOutcome::Success { .. })),
-        "a confirmed submission reports Success; got {calls:?}"
-    );
+        assert!(
+            result.is_ok(),
+            "a first submission must reach the send and confirm: {result:?}"
+        );
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(calls[0], Call::PreSend, "the record is written first");
+        assert!(
+            matches!(calls[1], Call::Outcome(SubmissionOutcome::Success { .. })),
+            "a confirmed submission reports Success; got {calls:?}"
+        );
+        server.verify().await;
+    }
 }
 
 /// Confirmation carries reported ledger time while retaining untimed exposure.
@@ -1974,6 +2025,114 @@ async fn a_pending_row_append_failure_after_the_anchor_check_unwinds_the_receipt
         matches!(kinds.as_slice(), [EventKind::AuditEntryTagsStarted { .. }]),
         "no row is written past the boundary row: {kinds:?}"
     );
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+#[serial]
+async fn shared_presend_persistence_failure_prevents_send() {
+    use std::sync::atomic::Ordering;
+    use stellar_agent_network::submission_record::FAIL_PENDING_ROW_APPEND;
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FAIL_PENDING_ROW_APPEND.store(false, Ordering::Release);
+        }
+    }
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    let _restore = Restore;
+    for entries in [false, true] {
+        let mut fx = fixture("shared-append");
+        let store = Arc::new(InMemoryTipAnchorStore::new());
+        let audit = anchored_audit(&mut fx, &store);
+        let envelope = SignedTestEnvelope::for_source([0x6b; 32]);
+        let server = MockServer::start().await;
+        mount_confirmed_send(&server, &envelope).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorder = if entries {
+            fx.capped_recorder(&calls, audit.clone(), 500, 1_000_000)
+        } else {
+            fx.unwindowed_recorder(&calls, audit.clone())
+        };
+        FAIL_PENDING_ROW_APPEND.store(true, Ordering::Release);
+        let result = submit(&server, &envelope, &recorder).await;
+        assert_eq!(
+            rpc_request_count(&server, "sendTransaction").await,
+            0,
+            "persistence refusal forbids send"
+        );
+        assert_eq!(result.unwrap_err().code(), "submission.record_unavailable");
+        assert_eq!(calls.lock().unwrap().as_slice(), &[Call::PreSend]);
+        assert!(
+            fx.receipts
+                .get(&envelope_hash(&envelope))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!fx.reservation_is_open(&envelope_hash(&envelope)));
+        server.reset().await;
+    }
+    for linked in [false, true] {
+        for read_expired in [false, true] {
+            let case = SendByFixture::new("shared-bound-append", [0x53; 32], None).await;
+            let recorder = case.recorder(Duration::ZERO);
+            let exposure = if linked {
+                recorder
+                    .inner
+                    .admit_signed_intent(&case.plan)
+                    .await
+                    .unwrap()
+                    .expose()
+            } else {
+                case.identityless_exposure().await
+            };
+            let deadline = tokio::time::Instant::now()
+                + if read_expired {
+                    Duration::ZERO
+                } else {
+                    SUBMIT_TIMEOUT
+                };
+            let result = submit_transaction_and_wait_sent_by(
+                &case.client,
+                &case.envelope_xdr,
+                deadline,
+                SUBMIT_TIMEOUT,
+                TESTNET_PASSPHRASE,
+                None,
+                Some(&recorder),
+                Some(&exposure),
+            )
+            .await;
+            assert_eq!(rpc_request_count(&case.server, "sendTransaction").await, 0);
+            assert_eq!(
+                rpc_request_count(&case.server, "getNetwork").await,
+                usize::from(!read_expired)
+            );
+            if read_expired {
+                assert!(matches!(
+                    result,
+                    Err(stellar_agent_network::SentByError::Elapsed {
+                        sent_tx_hash: None,
+                        ..
+                    })
+                ));
+            } else {
+                let Err(stellar_agent_network::SentByError::Failed(error)) = result else {
+                    panic!("append refusal")
+                };
+                assert_eq!(error.code(), "submission.record_unavailable");
+            }
+            let receipt = case.fx.receipts.get(&case.envelope_hash).unwrap().unwrap();
+            assert!(receipt.submitted);
+            assert!(receipt.approval_consumed);
+            assert!(case.fx.reservation_is_open(&case.envelope_hash));
+            assert!(
+                case.audit_kinds_for_envelope().is_empty(),
+                "the shared append fault prevents the pending row"
+            );
+        }
+    }
 }
 
 /// A second submission the window can no longer admit is refused at the

@@ -331,16 +331,17 @@ and evaluates both versions. Every nested value is signed.
   recipient requires approval` and the default one-day lifetime.
   `mode = "budget"` allows within `per_tx_stroops` and `per_period_stroops`
   over `window`, in `asset` (default `native`). Both bounds are inclusive.
-  On mainnet, excess requests per-payment approval with the same reason and
-  lifetime as approval mode. Approved spending counts in full. Every other
-  network refuses excess with `policy.deny.unlisted_budget_exceeded`.
+  Under effective protected requirements, mainnet or mainnet-equivalent testnet,
+  excess requests per-payment approval with the same reason and lifetime as approval mode.
+  Approved spending counts in full. Standard testnet refuses excess with
+  `policy.deny.unlisted_budget_exceeded`. Protected-testnet runtime writes remain unavailable.
   A debit in another asset keeps the counterparty denial.
 - Approval and budget need `decision = "allow"`, and budget bounds must be
   strictly below the rule's matching hard caps. A rule carries one table.
   Tables in several rules must be equal, and then share one counter per asset
   and window. Listed payments add nothing to it. Approval never lifts a hard
   cap, rate limit, or total allocation. The spending summary reports
-  `unlisted_exhaustion = "approval"` on mainnet and `"deny"` elsewhere.
+  `unlisted_exhaustion = "approval"` under protected requirements and `"deny"` under standard requirements.
   Classic and SAC spellings of one asset share that counter. Stored classic
   and SAC spellings keep their bytes and count together after hydration. Re-signing
   and restart preserve the rolling usage. Unlisted sums reject negative

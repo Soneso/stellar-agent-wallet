@@ -442,15 +442,15 @@ pub(crate) fn uncovered_floor_use(
         .map(|_| DenyReason::AccountUnread)
 }
 
-/// Refuses a permitting mainnet `decision` of `policy` whose deciding rule
+/// Refuses a permitting verified `decision` of `policy` whose deciding rule
 /// carries a `balance_floor`, unless `account_view` carries an observation
 /// and the retained native exposure at it.
 ///
-/// Only a [`FloorSource`] carries that exposure, and its projection refuses
+/// A [`FloorSource`] carries that exposure, and its projection refuses
 /// unless the verified image carries the native coverage marker and the
 /// observation lies at or past both admissible floors. The mint repeats the
-/// projection on its locked image through [`CheckedFloor`]. Every other
-/// floor that passes refuses its use with `account.unread`.
+/// projection on its locked image through [`CheckedFloor`]. A permitting floor
+/// decision without either fact is refused with `account.unread`.
 ///
 /// # Errors
 ///
@@ -463,7 +463,7 @@ pub fn refuse_uncovered_floor(
     let rule_index = decision.rule_index();
     match usize::try_from(rule_index)
         .ok()
-        .and_then(|ordinal| uncovered_floor_use(&policy.engine(), ordinal, account_view))
+        .and_then(|ordinal| super::uncovered_floor_use(&policy.engine(), ordinal, account_view))
     {
         Some(reason) => Err(MainnetRefusal::Denied {
             rule_index: Some(rule_index),
@@ -471,6 +471,56 @@ pub fn refuse_uncovered_floor(
         }),
         None => Ok(decision),
     }
+}
+
+/// Inputs for selecting and reading a classic operation's observed source floor.
+pub struct ClassicFloorRequest<'a> {
+    /// The client for the profile's actual network.
+    pub client: &'a crate::StellarRpcClient,
+    /// The loaded source profile.
+    pub profile: &'a Profile,
+    /// The source profile's authenticated accounting store.
+    pub store: &'a super::PersistedWindowStore,
+    /// The policy engine whose effective rules select the floor.
+    pub engine: &'a PolicyEngineV1,
+    /// The descriptors selected by the surface's prepare or commit route.
+    pub tools: &'a [ToolDescriptor],
+    /// The operating source account to observe.
+    pub source: &'a str,
+    /// Credit trustlines requested by this operation.
+    pub trustline_assets: &'a [crate::Asset],
+    /// The shared readiness and account-read deadline.
+    pub deadline: tokio::time::Instant,
+}
+
+/// Reads one observed source and its retained native exposure when a tool needs a floor.
+///
+/// Only each descriptor's first matching rule selects a floor. A selection without
+/// a floor performs no readiness, account, or accounting read.
+///
+/// # Errors
+///
+/// The readiness, observed read, and exposure errors of [`FloorSource::read_requesting`].
+pub async fn read_classic_floor(
+    request: ClassicFloorRequest<'_>,
+) -> Result<Option<FloorSource>, FloorSourceError> {
+    if !request
+        .tools
+        .iter()
+        .any(|tool| floor_rule_matches(request.engine, tool))
+    {
+        return Ok(None);
+    }
+    FloorSource::read_requesting(
+        request.client,
+        request.source,
+        request.trustline_assets,
+        request.store,
+        request.profile,
+        request.deadline,
+    )
+    .await
+    .map(Some)
 }
 
 /// The observed operating account and the retained native exposure at that
@@ -733,8 +783,371 @@ mod floor_tests;
 
 #[cfg(test)]
 mod floor_source_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "test assertions"
+    )]
     use super::*;
     use crate::account::{AssetView, BalanceView, ThresholdsView};
+    use stellar_agent_core::PolicyEngine as _;
+
+    fn floor_engine(floor: bool) -> PolicyEngineV1 {
+        floor_engine_with_rules(&[if floor { &[10] } else { &[] }])
+    }
+
+    fn floor_engine_with_rules(floors: &[&[i128]]) -> PolicyEngineV1 {
+        use stellar_agent_core::policy::v1::{PolicyDocument, RuleMatch, ScopeId};
+        PolicyEngineV1::new(
+            PolicyDocument {
+                version: 2,
+                scope: ScopeId::AllProfiles,
+                signature: None,
+                rules: floors
+                    .iter()
+                    .map(|floors| PolicyRule {
+                        r#match: RuleMatch {
+                            tool: "stellar_pay".to_owned(),
+                            chain: "*".to_owned(),
+                        },
+                        criteria: floors
+                            .iter()
+                            .map(|minimum| {
+                                Box::new(BalanceFloorCriterion::new(*minimum))
+                                    as Box<dyn stellar_agent_core::policy::v1::Criterion>
+                            })
+                            .collect(),
+                        decision: stellar_agent_core::policy::Decision::Allow,
+                        allow_opaque_signing: false,
+                    })
+                    .collect(),
+            },
+            "floor-read".to_owned(),
+        )
+    }
+
+    #[test]
+    fn uncovered_floor_export_and_wrapper_agree() {
+        use stellar_agent_core::mainnet::decision::AuthorityScope;
+        use stellar_agent_core::policy::Decision;
+        use stellar_agent_core::policy::v1::AccountObservation;
+        struct View(bool, bool);
+        impl AccountReservesView for View {
+            fn balance_stroops(
+                &self,
+            ) -> Result<i64, stellar_agent_core::policy::v1::AccountReserveLookupError>
+            {
+                Ok(100)
+            }
+            fn reserves_stroops(&self, _: i64) -> i64 {
+                0
+            }
+            fn observation(&self) -> Option<AccountObservation> {
+                self.0.then_some(AccountObservation {
+                    ledger_sequence: 100,
+                    observed_at_ms: 1000,
+                    close_time_floor_ms: 900,
+                })
+            }
+            fn effective_native_reservations_stroops(&self) -> Option<u64> {
+                self.1.then_some(0)
+            }
+        }
+        for floor in [false, true] {
+            let policy =
+                VerifiedPolicy::for_test([5; 32], std::sync::Arc::new(floor_engine(floor)));
+            for view in [
+                None,
+                Some(View(false, false)),
+                Some(View(true, false)),
+                Some(View(false, true)),
+                Some(View(true, true)),
+            ] {
+                let expected = floor && !view.as_ref().is_some_and(|view| view.0 && view.1);
+                let account = view.as_ref().map(|view| view as &dyn AccountReservesView);
+                assert_eq!(
+                    crate::policy_state::uncovered_floor_use(&policy.engine(), 0, account),
+                    expected.then_some(DenyReason::AccountUnread)
+                );
+                let decision = MainnetDecision::for_test(
+                    Decision::Allow,
+                    None,
+                    [5; 32],
+                    1,
+                    0,
+                    "floor-read",
+                    "stellar:testnet",
+                    1000,
+                    1000,
+                    AuthorityScope::Classic,
+                );
+                let result =
+                    crate::policy_state::refuse_uncovered_floor(&policy, decision, account);
+                if expected {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(MainnetRefusal::Denied {
+                                rule_index: Some(0),
+                                reason: DenyReason::AccountUnread
+                            })
+                        ),
+                        "{result:?}"
+                    );
+                } else {
+                    assert!(result.is_ok(), "{result:?}");
+                    let permitted = result.unwrap();
+                    assert_eq!(permitted.decision(), &Decision::Allow);
+                    assert_eq!(permitted.rule_index(), 0);
+                    assert_eq!(permitted.policy_digest(), [5; 32]);
+                    assert_eq!(permitted.chain_id(), "stellar:testnet");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn shared_classic_floor_skips_unselected_reads() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile = Profile::builder_testnet_named("floor-read", "s", "a", "n", "a").build();
+        let store = super::super::PersistedWindowStore::for_profile("floor-read");
+        let client = crate::StellarRpcClient::new("http://127.0.0.1:1").unwrap();
+        let mut tool =
+            ToolDescriptor::from_registration(&stellar_agent_core::policy::McpToolRegistration {
+                name: "stellar_pay",
+                destructive_hint: true,
+                read_only_hint: false,
+                chain_id_required: true,
+                value_kind: stellar_agent_core::policy::ToolValueKind::MovesValue,
+            });
+        tool.chain_id = "stellar:testnet".to_owned();
+        for (engine, minimum) in [
+            (floor_engine(false), None),
+            (floor_engine(true), Some(10)),
+            (floor_engine_with_rules(&[&[], &[100]]), None),
+            (floor_engine_with_rules(&[&[10, 20, 15], &[100]]), Some(20)),
+        ] {
+            assert_eq!(floor_rule_minimum(&engine, &tool), minimum);
+            for tools in [vec![], vec![tool.clone()]] {
+                let result = read_classic_floor(ClassicFloorRequest {
+                    client: &client,
+                    profile: &profile,
+                    store: &store,
+                    engine: &engine,
+                    tools: &tools,
+                    source: "unread-source",
+                    trustline_assets: &[],
+                    deadline: tokio::time::Instant::now() - std::time::Duration::from_secs(1),
+                })
+                .await;
+                if minimum.is_some() && !tools.is_empty() {
+                    assert!(
+                        matches!(result, Err(FloorSourceError::Read(_))),
+                        "{result:?}"
+                    );
+                } else {
+                    assert!(matches!(result, Ok(None)), "{result:?}");
+                }
+            }
+        }
+        assert!(!store.path().exists());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn shared_classic_floor_reads_requested_source_once() {
+        use serde_json::json;
+        use stellar_agent_test_support::xdr_fixtures::{
+            account_entry_xdr, account_ledger_key_xdr, trustline_ledger_key_xdr,
+        };
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
+        const SOURCE: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+        const RECIPIENT: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let now = crate::clock::now_ms().unwrap();
+        let clock = crate::clock::set_now_ms_for_test(now - 600_000);
+        let profile = Profile::builder_testnet_named("floor-read", "s", "a", "n", "a").build();
+        let store = super::super::PersistedWindowStore::for_profile("floor-read");
+        store.record_and_persist(&profile, &[]).unwrap();
+        let mut wire = store.read_for_inspection(&profile).unwrap().unwrap();
+        let binding = ledger::DomainBinding::Soroban {
+            intent_digest: [7; 32],
+        };
+        wire.authorizations.push(ledger::WireAuthorization {
+            intent_digest: None,
+            predecessor: None,
+            id: crate::mainnet::AuthorizationId::from_bytes([7; 32]),
+            profile: "floor-read".to_owned(),
+            chain: stellar_agent_core::profile::caip2::Caip2::Testnet,
+            domain: crate::mainnet::AuthorizationDomain::Soroban,
+            consumer: crate::mainnet::MainnetConsumer::X402Create,
+            content_digest: binding.content_digest(),
+            binding,
+            state: ledger::AuthorizationState::Expired,
+            minted_ms: now - 600_000,
+            expires_ms: now - 300_000,
+            claimed_ms: None,
+            settled_ms: Some(now - 300_000),
+            policy_sequence: 1,
+            policy_digest: [1; 32],
+            approval_nonce: Some("retained-floor-exposure".to_owned()),
+            approval_expires_ms: Some(now - 300_000),
+            policy_authority: None,
+            bindings_digest: [2; 32],
+            entries_digest: [3; 32],
+            reservation: None,
+            parent: None,
+            consumption: None,
+            invalidation: None,
+            operation: None,
+            disposition: None,
+            native_release: None,
+            native_reservation: Some(ledger::NativeReservation {
+                debit_stroops: 2_999_900,
+                fee_stroops: 100,
+            }),
+        });
+        wire.generation += 1;
+        store.seal_unchecked_for_test(&profile, &wire);
+        clock.set(now);
+        assert_eq!(
+            operations::OperationStatus::new(&store, &profile)
+                .floor_reserved_stroops(Some(operations::WindowObservation {
+                    ledger: 2000,
+                    close_time_floor_ms: now / 1000 * 1000,
+                    observed_at_ms: now,
+                }))
+                .unwrap(),
+            3_000_000,
+            "expired exposure without release evidence remains reserved"
+        );
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let result = match body["method"].as_str().unwrap() {
+                    "getHealth" => json!({
+                        "status": "healthy", "latestLedger": 2000, "oldestLedger": 1,
+                        "ledgerRetentionWindow": 1999, "oldestLedgerCloseTime": 1,
+                        "latestLedgerCloseTime": now / 1000
+                    }),
+                    "getLedgers" => json!({
+                        "latestLedger": 2000, "oldestLedger": 1,
+                        "latestLedgerCloseTime": (now / 1000).to_string(),
+                        "oldestLedgerCloseTime": 1, "cursor": "2000", "ledgers": []
+                    }),
+                    "getLedgerEntries" => {
+                        let source_key = account_ledger_key_xdr(SOURCE);
+                        let recipient_key = account_ledger_key_xdr(RECIPIENT);
+                        let keys = body["params"]["keys"].as_array().unwrap();
+                        let mut entries = vec![];
+                        for (key, address, balance) in [
+                            (source_key, SOURCE, 40_000_000),
+                            (recipient_key, RECIPIENT, 900_000_000),
+                        ] {
+                            if keys.contains(&json!(key)) {
+                                entries.push(json!({"key": key,
+                                    "xdr": account_entry_xdr(address, balance, 0),
+                                    "lastModifiedLedgerSeq": 1999}));
+                            }
+                        }
+                        json!({"entries": entries, "latestLedger": 2000})
+                    }
+                    other => panic!("unexpected RPC {other}"),
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0", "id": body["id"], "result": result
+                }))
+            })
+            .mount(&server)
+            .await;
+        let client = crate::StellarRpcClient::new(&server.uri()).unwrap();
+        let engine = floor_engine(true);
+        let mut tool =
+            ToolDescriptor::from_registration(&stellar_agent_core::policy::McpToolRegistration {
+                name: "stellar_pay",
+                destructive_hint: true,
+                read_only_hint: false,
+                chain_id_required: true,
+                value_kind: stellar_agent_core::policy::ToolValueKind::MovesValue,
+            });
+        tool.chain_id = "stellar:testnet".to_owned();
+        let mut unrelated = tool.clone();
+        unrelated.name = "stellar_balance".to_owned();
+        let assets = [crate::Asset::parse(&format!("USDC:{RECIPIENT}")).unwrap()];
+        let floor = read_classic_floor(ClassicFloorRequest {
+            client: &client,
+            profile: &profile,
+            store: &store,
+            engine: &engine,
+            tools: &[unrelated, tool.clone(), tool.clone()],
+            source: SOURCE,
+            trustline_assets: &assets,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(floor.balance_stroops().unwrap(), 40_000_000);
+        assert_eq!(floor.reserves_stroops(5_000_000), 10_000_000);
+        assert_eq!(
+            floor.effective_native_reservations_stroops(),
+            Some(3_000_000)
+        );
+        assert_eq!(floor.observation().unwrap().ledger_sequence, 2000);
+        assert_eq!(floor.observation().unwrap().observed_at_ms, now);
+        for (amount, fee) in [(36_999_990, 0), (36_999_991, 0), (36_999_990, 1)] {
+            let decision = engine
+                .evaluate(
+                    &tool,
+                    &json!({"asset": "native", "destination": RECIPIENT,
+                    "amount_stroops": amount.to_string(), "total_fee_stroops": fee}),
+                    &profile,
+                    Some(&floor),
+                    None,
+                    None,
+                    None,
+                    None,
+                    now,
+                )
+                .unwrap();
+            assert_eq!(
+                decision,
+                if amount + fee == 36_999_990 {
+                    stellar_agent_core::policy::Decision::Allow
+                } else {
+                    stellar_agent_core::policy::Decision::Deny(DenyReason::AccountFloorRefused {
+                        min_stroops: 10,
+                        balance_after_stroops: 9,
+                    })
+                }
+            );
+        }
+        assert_eq!(
+            floor.holds_trustline(&format!("USDC:{RECIPIENT}"), &profile.network_passphrase),
+            Some(false)
+        );
+        let reads: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .filter(|body: &serde_json::Value| body["method"] == "getLedgerEntries")
+            .collect();
+        assert_eq!(reads.len(), 1);
+        let keys = reads[0]["params"]["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&json!(account_ledger_key_xdr(SOURCE))));
+        assert!(keys.contains(&json!(trustline_ledger_key_xdr(SOURCE, "USDC", RECIPIENT))));
+        assert!(!keys.contains(&json!(account_ledger_key_xdr(RECIPIENT))));
+    }
 
     #[test]
     fn tally_count_overflow_is_atomic() {

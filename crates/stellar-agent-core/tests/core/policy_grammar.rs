@@ -4995,7 +4995,7 @@ fn mainnet_transfer(to: &str, amount: i128) -> InnerOpDescriptor {
 /// On a mainnet profile an unlisted payment beyond either budget bound
 /// requests approval with the fixed reason, and is counted in full once
 /// confirmed. Every hard cap still denies, in either criterion order, and a
-/// listed payment is unaffected. Every other network keeps the denial.
+/// listed payment is unaffected. Standard testnet keeps the denial.
 #[test]
 #[serial_test::serial]
 fn unlisted_exhaustion_requires_approval_below_hard_caps() {
@@ -5119,6 +5119,295 @@ fn unlisted_exhaustion_requires_approval_below_hard_caps() {
         .unwrap(),
         Decision::Deny(DenyReason::BundleDenied { inner_index: 1, .. })
     ));
+}
+
+fn protection_profiles() -> Vec<Profile> {
+    use stellar_agent_core::profile::protections::ProtectionSetting;
+    vec![
+        profile(),
+        Profile::builder_testnet_named("operator", "s", "a", "n", "a")
+            .protections(ProtectionSetting::Standard)
+            .build(),
+        Profile::builder_testnet_named("operator", "s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build(),
+        mainnet_profile(),
+    ]
+}
+
+#[test]
+#[serial_test::serial]
+fn protected_unlisted_exhaustion_uses_requirements() {
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    let _clock = set_query_time_for_test(NOW_MS);
+    for profile in protection_profiles() {
+        let protected = profile.protection_requirements().is_protected();
+        let engine = engine_from_criteria(&budget(100, 250));
+        let tool = pay();
+        let document = load(&v2(&rule(&budget(100, 250), "allow")));
+        let criterion = loaded_criterion::<CounterpartyAllowlistCriterion>(&document, 0, 0);
+        for used in [0, 150, 151] {
+            let store = PolicyStateStore::new();
+            if used != 0 {
+                store.append(&unlisted_key(), NOW_MS, used).unwrap();
+            }
+            for amount in [99, 100, 101] {
+                let expected = if amount > 100 {
+                    native_exceeded(UnlistedBound::PerTx, 100, amount)
+                } else if used + amount > 250 {
+                    native_exceeded(UnlistedBound::PerPeriod, 250, amount)
+                } else {
+                    Decision::Allow
+                };
+                let ctx =
+                    EvalContext::new(&tool, &Value::Null, "operator", &profile, &store, NOW_MS)
+                        .with_value(payment(amount, UNLISTED));
+                let decision = criterion.evaluate_decision(&ctx).unwrap();
+                if protected && expected != Decision::Allow {
+                    let Decision::RequireApproval(request) = decision else {
+                        panic!("protected excess must require approval: {decision:?}");
+                    };
+                    assert_eq!(u64::from(request.ttl_seconds) * 1_000, DEFAULT_TTL_MS);
+                    assert_eq!(
+                        request.reason.as_deref(),
+                        Some("counterparty_allowlist: an unlisted recipient requires approval")
+                    );
+                } else {
+                    assert_eq!(decision, expected);
+                }
+                assert_eq!(
+                    criterion.evaluate(&ctx).unwrap(),
+                    match expected {
+                        Decision::Deny(reason) => Some(reason),
+                        _ => None,
+                    }
+                );
+            }
+        }
+        let full = engine
+            .evaluate_with_value_full(
+                &tool,
+                &Value::Null,
+                &profile,
+                payment(101, UNLISTED),
+                None,
+                None,
+                None,
+                None,
+                None,
+                NOW_MS,
+            )
+            .unwrap();
+        assert_eq!(
+            matches!(full.decision, Decision::RequireApproval(_)),
+            protected
+        );
+        if protected {
+            assert_eq!(
+                full.value_effects.unwrap().recipient_class(),
+                Some(RecipientClass::Unlisted)
+            );
+        } else {
+            assert!(full.value_effects.is_none());
+        }
+        let transfer = |amount| InnerOpDescriptor::TokenTransfer {
+            asset: CanonicalAsset::Native
+                .sac_contract_id(&profile.network_passphrase)
+                .unwrap(),
+            from: LISTED.to_owned(),
+            to: UNLISTED.to_owned(),
+            amount,
+        };
+        for amounts in [[100, 100, 50], [100, 100, 51]] {
+            let inners = amounts.map(transfer);
+            let overlay = BundleStateOverlay::default();
+            let result = engine
+                .evaluate_bundle(
+                    &tool,
+                    &Value::Null,
+                    &profile,
+                    &BundleView {
+                        inners: &inners,
+                        overlay: &overlay,
+                    },
+                )
+                .unwrap();
+            if amounts[2] == 50 {
+                assert_eq!(result, Decision::Allow);
+            } else if protected {
+                assert!(matches!(result, Decision::RequireApproval(_)), "{result:?}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Decision::Deny(DenyReason::BundleDenied { inner_index: 2, .. })
+                    ),
+                    "{result:?}"
+                );
+            }
+        }
+        let inners = [transfer(-1)];
+        let overlay = BundleStateOverlay::default();
+        assert!(matches!(
+            engine.evaluate_bundle(
+                &tool,
+                &Value::Null,
+                &profile,
+                &BundleView {
+                    inners: &inners,
+                    overlay: &overlay
+                }
+            ),
+            Err(PolicyError::AccountingInvalid)
+        ));
+    }
+}
+
+fn negative_unlisted_contexts(sizing: bool) {
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    for profile in protection_profiles() {
+        for asset in ["native".to_owned(), usd()] {
+            let text =
+                budget(100, 1000).replace("window =", &format!("asset = \"{asset}\", window ="));
+            let document = load(&v2(&rule(&text, "allow")));
+            let criterion = loaded_criterion::<CounterpartyAllowlistCriterion>(&document, 0, 0);
+            let canonical = if asset == "native" {
+                CanonicalAsset::Native
+            } else {
+                CanonicalAsset::parse_threshold_key(&asset).unwrap()
+            };
+            let contract = canonical
+                .sac_contract_id(&profile.network_passphrase)
+                .unwrap();
+            for debit_asset in [&asset, &contract] {
+                for amounts in [
+                    vec![150, -100],
+                    vec![-100, 150],
+                    vec![-1],
+                    vec![0],
+                    vec![50, 50],
+                ] {
+                    let effects = ValueEffects::new(
+                        amounts
+                            .iter()
+                            .map(|amount| {
+                                leg(ActionKind::Payment, *amount, debit_asset, Some(UNLISTED))
+                            })
+                            .collect(),
+                    )
+                    .with_recipient_class(Some(RecipientClass::Unlisted));
+                    let tool = pay();
+                    let store = PolicyStateStore::new();
+                    let ctx =
+                        EvalContext::new(&tool, &Value::Null, "operator", &profile, &store, NOW_MS)
+                            .with_value(ValueClass::Value(effects));
+                    if amounts.iter().any(|amount| *amount < 0) {
+                        if sizing {
+                            assert!(
+                                matches!(
+                                    criterion.size(&ctx, NOW_MS),
+                                    Err(PolicyError::AccountingInvalid)
+                                ),
+                                "sizing accepted {amounts:?}"
+                            );
+                        } else {
+                            assert!(
+                                matches!(
+                                    criterion.evaluate(&ctx),
+                                    Err(PolicyError::AccountingInvalid)
+                                ),
+                                "evaluation accepted {amounts:?}"
+                            );
+                            assert!(matches!(
+                                criterion.evaluate_decision(&ctx),
+                                Err(PolicyError::AccountingInvalid)
+                            ));
+                        }
+                    } else {
+                        assert_eq!(criterion.evaluate_decision(&ctx).unwrap(), Decision::Allow);
+                        assert_eq!(
+                            criterion.size(&ctx, NOW_MS).unwrap().unwrap().amount(),
+                            amounts.iter().sum::<i128>()
+                        );
+                    }
+                    assert_eq!(store.query_window(&unlisted_key(), NOW_MS).unwrap(), (0, 0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn unlisted_negative_debit_refuses_before_summing() {
+    negative_unlisted_contexts(false);
+}
+
+#[test]
+#[serial_test::serial]
+fn unlisted_negative_debit_sizing_refuses_before_summing() {
+    negative_unlisted_contexts(true);
+}
+
+#[test]
+#[serial_test::serial]
+fn protected_unlisted_exhaustion_keeps_rate_denials_in_both_orders() {
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    let _clock = set_query_time_for_test(NOW_MS);
+    for profile in protection_profiles()
+        .into_iter()
+        .filter(|profile| profile.protection_requirements().is_protected())
+    {
+        for first in [false, true] {
+            let rate = "{ kind = \"rate_limit\", window = \"1d\", max_calls = 1 }";
+            let budget = budget(100, 250);
+            let criteria = if first {
+                format!("{budget}, {rate}")
+            } else {
+                format!("{rate}, {budget}")
+            };
+            let engine = engine_from_criteria(&criteria);
+            let evaluate = |amount, recipient| {
+                engine
+                    .evaluate_with_value_full(
+                        &pay(),
+                        &Value::Null,
+                        &profile,
+                        payment(amount, recipient),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        NOW_MS,
+                    )
+                    .unwrap()
+            };
+            assert!(matches!(
+                evaluate(101, UNLISTED).decision,
+                Decision::RequireApproval(_)
+            ));
+            let admitted = evaluate(1, LISTED);
+            engine
+                .record_confirmed(
+                    &pay(),
+                    &profile,
+                    &ValueClass::Value(admitted.value_effects.unwrap()),
+                )
+                .unwrap();
+            assert_eq!(
+                evaluate(101, UNLISTED).decision,
+                Decision::Deny(DenyReason::RateLimitExceeded {
+                    window: "1d".to_owned(),
+                    max_calls: 1,
+                    calls_in_window: 1
+                })
+            );
+        }
+    }
 }
 
 /// Unlisted sums never saturate: an attempt, a recorded window, and a bundle

@@ -492,7 +492,7 @@ change = "on testnet and in a build without mainnet writes, the x402 tools pass 
 
 [[delivery]]
 key = "testnet-floor-no-account-view"
-change = "in a build without mainnet writes, the balance floor reads no account and refuses account.unread before any send (crates/stellar-agent-core/src/policy/v1/criteria/balance_floor.rs:97-98), so no floor input is stored to survive a restart, and a claim or trustline row runs no other input; on mainnet the floor reads the first call's retained obligation, and the claim's mainnet-write scope names its tests"
+change = "classic paths read observed source accounts in both builds, but these cells still require executed surface evidence for all accounting inputs across restart; durable no-ID exposure remains an integration obligation. x402 off mainnet and supplied-envelope SEP-43 lack observed floor inputs and refuse account.unread under a matched strict floor. Mainnet accounting-input evidence remains scoped to its named tests"
 
 [[delivery]]
 key = "cli-trustline-mainnet-reserve"
@@ -938,15 +938,15 @@ tests = [
   { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::classic_public_pairs_acquire_one_frame_per_handler", builds = "feature-on" },
 ]
 
-# Cells: sizing.accounting_inputs. Off mainnet the floor reads no observed
-# account, so it refuses every call account.unread and stores nothing to
-# survive a restart. A claim and a trustline debit nothing, so only the
-# floor can refuse them. Partial ref, feature-off, which the checker does
+# Cells: sizing.accounting_inputs. Classic paths read observed source accounts
+# in both builds. Complete surface/restart evidence and durable no-ID exposure
+# remain integration obligations. x402 off mainnet lacks observed floor inputs.
+# Partial ref, feature-off, which the checker does
 # not resolve: stellar-agent-cli test:cli
 # proof_row_claims::every_row_sizes_its_second_call_from_persisted_accounting
 # pins the unlisted counter and the total budget across a restart for the
-# pay, create-account and x402 rows; an unlisted excess and a total-budget
-# excess deny there.
+# pay, create-account and x402 rows; standard-testnet unlisted excess and
+# total-budget excess deny there.
 [[cell]]
 claim = "sizing.accounting_inputs"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
@@ -1499,7 +1499,7 @@ tests = [
 [[cell]]
 claim = "approval.binds_intent"
 rows = ["mcp.toolset_pay_commit"]
-not_applicable = "a toolset-first record binds the exact envelope its consent signed, which fixes every operation of the intent: the toolset preparation opens an envelope record (crates/stellar-agent-mcp/src/tools/pay.rs:1290-1294), its approval binds the envelope text (crates/stellar-agent-mcp/src/tools/business_entry.rs:524-528), and the commit verifies the consent against that envelope (crates/stellar-agent-mcp/src/tools/pay.rs:2303-2305); a direct-first canonical record it continues binds the intent digest (pay.rs:2298-2302). tools::toolsets_mainnet_tests::proof_rows::a_toolset_first_record_binds_the_exact_envelope_text pins the envelope binding, and tools::toolsets_mainnet_tests::public_commit_queue_opens_the_durable_record_proof_delivery_reads pins the direct-first half."
+not_applicable = "a toolset-first record binds the exact envelope its consent signed, which fixes every operation of the intent: the toolset preparation opens an envelope record (crates/stellar-agent-mcp/src/tools/pay.rs:1304-1308), its approval binds the envelope text (crates/stellar-agent-mcp/src/tools/business_entry.rs:524-528), and the commit verifies the consent against that envelope (crates/stellar-agent-mcp/src/tools/pay.rs:2322-2324); a direct-first canonical record it continues binds the intent digest (pay.rs:2317-2321). tools::toolsets_mainnet_tests::proof_rows::a_toolset_first_record_binds_the_exact_envelope_text pins the envelope binding, and tools::toolsets_mainnet_tests::public_commit_queue_opens_the_durable_record_proof_delivery_reads pins the direct-first half."
 
 [[cell]]
 claim = "approval.rebuild_from_intent"
@@ -1536,8 +1536,8 @@ tests = [
   { package = "stellar-agent-mcp", target = "test:mcp", name = "toolset_sign_payment_gated_integration::payment_outer_gate_defers_reserve_check" },
 ]
 
-# Off mainnet the floor reads no observed account, so the toolset commit
-# refuses account.unread before and after a restart and stores nothing.
+# Routed classic toolset commits share the observed source read in both builds.
+# Complete persisted-accounting surface evidence remains required for this cell.
 # Partial ref, feature-off, which the checker does not resolve:
 # stellar-agent-mcp test:mcp
 # approval_cap_integration::toolset_rows::the_toolset_commit_sizes_its_second_payment_from_persisted_accounting
@@ -2418,4 +2418,95 @@ tests = [
   { package = "stellar-agent-network", target = "lib", name = "signing::ledger_witness::tests::profile_ledger_witness_preserves_client_binding", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "signing::ledger_witness::tests::profile_witness_keeps_age_height_and_deadline_checks", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "operational::tests::recovery_oracle_report_applies_readiness_rules", builds = "both" },
+]
+
+[[claim]]
+id = "audit.shared_presend_owner"
+family = "audit"
+statement = "The submission adapters delegate wallet recording to one transaction core; library ownership proof establishes no protected runtime activation."
+applies = ["commit", "verb"]
+
+[[cell]]
+claim = "audit.shared_presend_owner"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create", "mcp.toolset_pay_commit"]
+tests = [
+  { package = "stellar-agent-network", target = "test:network", name = "submission_recorder_discipline::all_wallet_presend_entries_share_transaction_core", builds = "both" },
+]
+
+[[claim]]
+id = "audit.shared_presend_persistence"
+family = "audit"
+statement = "Wallet recording completes required persistence with ordered, released guards before permitting send; library and loopback evidence establishes no protected runtime activation."
+applies = ["commit", "verb"]
+
+[[cell]]
+claim = "audit.shared_presend_persistence"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create", "mcp.toolset_pay_commit"]
+tests = [
+  { package = "stellar-agent-network", target = "test:network", name = "submission_record_integration::shared_presend_persistence_failure_prevents_send", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submit::tests::authorized::shared_presend_authorized_append_failure_prevents_send", builds = "feature-on" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::shared_presend_lock_order_and_guard_release", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_operation_consumption_lock_order", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_operation_consumption_writer_poison", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::authorized::operation_consumption_writer_poison_returns_no_proof", builds = "feature-on" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::authorized::authorized_shared_observers_see_released_guards_and_committed_identity", builds = "feature-on" },
+]
+
+[[claim]]
+id = "sizing.shared_presend_identity"
+family = "sizing"
+statement = "The shared recorder binds checked accounting and completion to the exact submission once on either chain; storage proof establishes no protected runtime activation."
+applies = ["commit", "verb"]
+
+[[cell]]
+claim = "sizing.shared_presend_identity"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create", "mcp.toolset_pay_commit"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::shared_presend_completion_observes_committed_identity_once", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_ledger_accounting_uses_shared_stages_on_both_chains", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_binding_source", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_binding_envelope", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_binding_transaction", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_binding_chain", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_binding_destinations", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_binding_max_time", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_binding_recorded_time", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_binding_ledger", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_operation_identity", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_operation_metadata", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_operation_request", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_operation_envelope", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_operation_transaction", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_operation_max_time", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_operation_receipt", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_operation_source", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_presend_operation_ledger", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_consumption_rejects_mismatched_chain", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_consumption_rejects_mismatched_pin", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_consumption_rejects_mismatched_digest", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_consumption_rejects_mismatched_binding", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::authorized::unsupported_recorder_refuses_without_consuming_the_grant", builds = "feature-on" },
+]
+
+[[claim]]
+id = "status.shared_presend_refusal"
+family = "status"
+statement = "Shared recorder refusals preserve ownership and exposure, close eligible attempts and rows, and release only proved obligations; storage proof establishes no protected runtime activation."
+applies = ["commit", "verb"]
+
+[[cell]]
+claim = "status.shared_presend_refusal"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create", "mcp.toolset_pay_commit"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::shared_presend_refusal_preserves_owned_and_exposed_state", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::linked_precheck_refusal_preserves_intent_mapping", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::linked_accounting_refusal_preserves_intent_mapping", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::ordinary_uncovered_row_releases_only_owned_records", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::bound_scope_recheck_retains_charges_and_consumes_approval", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::exposed_scope_refusal_ends_operation_unknown", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::plain_early_refusals_end_the_attached_attempt", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::mismatched_unsent_proof_releases_neither_reservation", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_consumption_ledger_refusal_preserves_holds", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_consumption_uncovered_tip_closes_row", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::authorized::empty_recorder_failed_mark_releases_only_its_grant_holds", builds = "feature-on" },
 ]

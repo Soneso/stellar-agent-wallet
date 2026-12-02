@@ -206,11 +206,11 @@
 //! Reset refuses pending approvals inside their waiting windows and preserves every other approval record.
 
 mod accounting;
-#[cfg(feature = "mainnet-write")]
 pub(crate) use accounting::uncovered_floor_use;
 pub use accounting::{
-    CheckedFloor, FloorSource, FloorSourceError, PayerView, floor_rule_matches, floor_rule_minimum,
-    refuse_uncovered_floor, reserve_rule_matches,
+    CheckedFloor, ClassicFloorRequest, FloorSource, FloorSourceError, PayerView,
+    floor_rule_matches, floor_rule_minimum, read_classic_floor, refuse_uncovered_floor,
+    reserve_rule_matches,
 };
 pub mod approvals;
 pub mod budget;

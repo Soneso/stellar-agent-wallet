@@ -154,6 +154,8 @@ Unsigned policy-check input reports a declared cap as `requires_signature`,
 even when it contains a signature table. Mainnet inspection derives authority
 from a verified load. An invalid signature produces no spending summary.
 A failed freshness check labels the readable signed body's report `unavailable`.
+An uncapped body reports `required` with no effective cap on protected profiles on either chain.
+Unprotected testnet reports `testnet_default` with 1,000,000 stroops.
 
 ## Supplied fee measurements
 

@@ -988,6 +988,11 @@ replace the file is unchanged; after it the change is complete. The pin,
 window counters, keyring, and audit log stay untouched. A stdout failure after
 the replace exits `1` with the change written.
 
+The signed result recomputes `spending_summary` at verified authority from
+the previewed body. Configured bounds stay the same. A configured
+`contract_transfer_fee_cap` changes from `requires_signature` with no
+effective cap in the preview to `verified` with its configured effective cap.
+
 ### `profile apply-fragment`
 
 ```bash
@@ -1347,7 +1352,7 @@ and pending approvals with `reset.approvals_pending`. Once authorizations have
 expired, the successor keeps every authorization record whose approval can still
 be presented on the store clock and every unreleased obligation.
 It converts claimed total-budget holds once, preserves terminal operations,
-tombstones, provenance, and mainnet approval history, and settles already-expired records.
+tombstones, provenance, and protected approval history on either chain, and settles already-expired records.
 A reset preserves nonce reuse checks and prevents a completed continuation from
 being repeated. `wiped.retained_authorizations` counts the kept records and is
 absent when the reset keeps none.
@@ -1471,8 +1476,9 @@ stellar-agent approve revoke --id <nonce> --profile default --output table
 ```
 
 Revokes an existing durable approval by nonce in the selected profile.
-Mainnet approval preparation in the CLI and MCP opens a durable approval record; testnet preparation opens none, so on a testnet profile every nonce returns
-`approval.not_found`.
+Mainnet approval preparation in the CLI and MCP opens a durable approval record.
+Public testnet preparation opens no durable record, so those nonces return `approval.not_found`.
+Retained protected-testnet records can be revoked.
 The command acts only on records that already exist.
 The profile owner can revoke a pending record at any time, also after its waiting expiry, and consumed records inside execution, including after inbox collection.
 The inbox's "Revoke approval" action requires an eligible pending entry and a live, unconsented pending durable record.

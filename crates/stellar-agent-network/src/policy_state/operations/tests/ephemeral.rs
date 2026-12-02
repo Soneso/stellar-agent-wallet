@@ -343,7 +343,7 @@ fn retention_mismatch_refuses_before_effects() {
     .unwrap();
     let held_err = OperationRecorder::ephemeral(&mut ephemeral, &standard, &mut sink, REQUEST_ID)
         .unwrap()
-        .run_held(&held_lock, None, |_| Ok(()))
+        .run_held(&held_lock, None, None, |_| Ok(()))
         .unwrap_err();
     assert!(
         matches!(

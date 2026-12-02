@@ -268,7 +268,7 @@ pub(super) const WIRE_VERSION_LEDGER: u32 = 4;
 /// A file written by a newer build carries records this one cannot account
 /// for, so it is refused rather than read with the fields it happens to
 /// recognise.
-pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_OPERATION_PROVENANCE;
+pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_APPROVAL_PROVENANCE;
 
 /// Wire version binding the accounting network on every snapshot.
 #[cfg_attr(
@@ -335,6 +335,9 @@ pub(crate) const WIRE_VERSION_CONTRACT_DESTINATION: u32 = 19;
 /// Wire version carrying explicit operation protection provenance.
 pub(crate) const WIRE_VERSION_OPERATION_PROVENANCE: u32 = 20;
 
+/// Explicit retained approval origin.
+pub(crate) const WIRE_VERSION_APPROVAL_PROVENANCE: u32 = 21;
+
 fn has_contract_destination(wire: &WireFile) -> bool {
     wire.entries
         .iter()
@@ -363,10 +366,14 @@ fn has_contract_destination(wire: &WireFile) -> bool {
 ///
 /// Every committed write carries the native coverage marker, so it selects
 /// at least version 18. Canonical C provenance requires version 19. Explicit
-/// operation provenance requires version 20.
+/// operation provenance requires version 20; approval provenance requires version 21.
 /// The lower branches serve only an unmarked image.
 pub(in crate::policy_state) fn select_wire_version(wire: &WireFile, committed: Option<u32>) -> u32 {
-    if committed.is_some_and(|version| version >= WIRE_VERSION_OPERATION_PROVENANCE)
+    if committed.is_some_and(|version| version >= WIRE_VERSION_APPROVAL_PROVENANCE)
+        || super::approvals::has_explicit_provenance(wire)
+    {
+        WIRE_VERSION_APPROVAL_PROVENANCE
+    } else if committed.is_some_and(|version| version >= WIRE_VERSION_OPERATION_PROVENANCE)
         || operations::has_explicit_provenance(wire)
     {
         WIRE_VERSION_OPERATION_PROVENANCE
@@ -1270,6 +1277,7 @@ pub(super) struct WireTotalSum {
 /// [`WIRE_VERSION_CONTRACT_DESTINATION`] carries C provenance at version 19.
 /// [`WIRE_VERSION_OPERATION_PROVENANCE`] carries explicit operation provenance
 /// at version 20.
+/// [`WIRE_VERSION_APPROVAL_PROVENANCE`] carries retained approval origin at version 21.
 /// Optional fields
 /// preserve the serialized shape of legacy snapshots for integrity checks;
 /// missing network provenance refuses at the authenticated read boundary.
@@ -2010,8 +2018,10 @@ impl PersistedWindowStore {
             return Err(WindowStoreError::ChainMismatch);
         }
         operations::check_records_profile(&wire, profile)?;
+        super::approvals::check_records_profile(&wire, profile)?;
         if let Some(prepared) = &wire.prepared {
             operations::check_records_profile(prepared, profile)?;
+            super::approvals::check_records_profile(prepared, profile)?;
         }
         select_generation(wire, counter)
     }
@@ -2161,6 +2171,11 @@ impl PersistedWindowStore {
         wire.version = WIRE_VERSION_OPERATIONS;
         wire.retired_total_epoch = None;
         strip_native_coverage_for_test(&mut wire);
+        if let Some(section) = wire.approvals.as_mut() {
+            for record in &mut section.records {
+                record.provenance = None;
+            }
+        }
         if let Some(section) = wire.operations.as_mut() {
             for record in &mut section.records {
                 record.provenance = None;
@@ -4877,7 +4892,7 @@ impl PersistedWindowStore {
             .map_err(|miss| translate_inspection_miss(profile, miss))
     }
 
-    fn read_for_inspection_once(
+    pub(super) fn read_for_inspection_once(
         &self,
         profile: &Profile,
     ) -> Result<Option<WireFile>, WindowStoreError> {
@@ -5086,6 +5101,8 @@ impl PersistedWindowStore {
     }
 
     fn verify_with_key(&self, key: &[u8; 32], bytes: &[u8]) -> Result<WireFile, WindowStoreError> {
+        #[cfg(test)]
+        tests::VERIFY_CALLS.set(tests::VERIFY_CALLS.get() + 1);
         if bytes.len() < HMAC_TAG_LEN {
             return Err(WindowStoreError::Invalid {
                 detail: "store file is shorter than the HMAC tag prefix".to_owned(),
@@ -5474,6 +5491,7 @@ fn authenticated_scope(wire: &WireFile) -> Result<ChainScope, WindowStoreError> 
 /// Canonical lineage requires version 17 and the native coverage marker 18.
 /// Canonical C destination provenance requires version 19.
 /// Explicit operation protection provenance requires version 20.
+/// Explicit approval protection provenance requires version 21.
 fn check_snapshot(wire: &WireFile) -> Result<(), WindowStoreError> {
     let max_version = WIRE_VERSION_MAX;
     #[cfg(test)]
@@ -6393,8 +6411,8 @@ pub(super) fn prune_lifecycle(wire: &mut WireFile, now_ms: u64) {
     // approval expires; an open authorization stays whatever its age, until a
     // transaction's sweep settles it.
     ledger::prune_history(wire, cutoff, now_ms);
-    operations::Operations::prune(wire, now_ms);
     super::approvals::Approvals::prune(wire, now_ms);
+    operations::Operations::prune(wire, now_ms);
     super::reset_consent::ResetConsents::prune(wire, now_ms);
 }
 
@@ -8444,6 +8462,390 @@ mod tests {
             store.select_scoped_generation(&profile, outer, counter()),
             Err(WindowStoreError::ChainUnverifiable)
         ));
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn held_approval_reads_and_verifies_once() {
+        use crate::policy_state::approvals::{ApprovalRecorder, tests::Fx};
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        let id = fx.id();
+        let lock = WindowStoreLock::acquire_for(
+            fx.store.path(),
+            &fx.fixture.profile().policy_window_state_key_id,
+        )
+        .unwrap();
+        INSPECT_ONCE_CALLS.set(0);
+        VERIFY_CALLS.set(0);
+        ApprovalRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "held")
+            .revoke_held(&lock, id)
+            .unwrap();
+        assert_eq!(INSPECT_ONCE_CALLS.get(), 1, "one held read");
+        assert_eq!(VERIFY_CALLS.get(), 1, "one held verification");
+        let moved = fx.store.path().with_extension("deleted");
+        std::fs::rename(fx.store.path(), &moved).unwrap();
+        INSPECT_ONCE_CALLS.set(0);
+        assert!(matches!(
+            ApprovalRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "deleted")
+                .revoke_held(&lock, id),
+            Err(WindowStoreError::MainnetStateUnverifiable {
+                defect: StateDefect::MissingFileWithGeneration,
+            })
+        ));
+        assert_eq!(INSPECT_ONCE_CALLS.get(), 1, "a held deletion never retries");
+        assert!(!fx.store.path().exists());
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn operation_held_reads_when_snapshot_absent() {
+        use crate::policy_state::approvals::tests::Fx;
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        let lock = WindowStoreLock::acquire_for(
+            fx.store.path(),
+            &fx.fixture.profile().policy_window_state_key_id,
+        )
+        .unwrap();
+        VERIFY_CALLS.set(0);
+        let result = operations::OperationRecorder::new(
+            &fx.store,
+            fx.fixture.profile(),
+            &mut fx.rows,
+            "read",
+        )
+        .run_held(&lock, None, None, |session| {
+            assert_eq!(
+                session.wire.approvals.as_ref().map(|s| s.records.len()),
+                Some(1),
+                "load the existing approval when no snapshot is supplied"
+            );
+            Ok(())
+        });
+        result.unwrap();
+        assert_eq!(VERIFY_CALLS.get(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn held_write_refuses_compacted_foreign_approval() {
+        use crate::policy_state::approvals::tests::Fx;
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        let mut wire = fx.wire();
+        wire.operations = None;
+        let r = &mut wire.approvals.as_mut().unwrap().records[0];
+        r.closed_at_ms = Some(r.created_at_ms);
+        fx.store
+            .seal_unchecked_for_test(fx.fixture.profile(), &wire);
+        let mut foreign = fx.fixture.profile().clone();
+        foreign.policy_owner_key_id = KeyringEntryRef::default_owner_key("foreign");
+        let lock =
+            WindowStoreLock::acquire_for(fx.store.path(), &foreign.policy_window_state_key_id)
+                .unwrap();
+        let original = fx
+            .store
+            .read_for_inspection_once(fx.fixture.profile())
+            .unwrap()
+            .unwrap();
+        let before = std::fs::read(fx.store.path()).unwrap();
+        let result =
+            operations::OperationRecorder::new(&fx.store, &foreign, &mut fx.rows, "foreign")
+                .run_held(&lock, None, Some(original), |session| {
+                    session.changed = true;
+                    Ok(())
+                });
+        assert!(
+            matches!(result, Err(WindowStoreError::Invalid { .. })),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(fx.store.path()).unwrap(), before);
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn public_held_revoke_refuses_compacted_foreign_approval() {
+        use crate::policy_state::approvals::{ApprovalRecorder, tests::Fx};
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        let id = fx.id();
+        let mut wire = fx.wire();
+        wire.operations = None;
+        let r = &mut wire.approvals.as_mut().unwrap().records[0];
+        r.closed_at_ms = Some(r.created_at_ms);
+        fx.store
+            .seal_unchecked_for_test(fx.fixture.profile(), &wire);
+        let mut foreign = fx.fixture.profile().clone();
+        foreign.policy_owner_key_id = KeyringEntryRef::default_owner_key("foreign");
+        let lock =
+            WindowStoreLock::acquire_for(fx.store.path(), &foreign.policy_window_state_key_id)
+                .unwrap();
+        let before = fx.bytes();
+        let result = ApprovalRecorder::new(&fx.store, &foreign, &mut fx.rows, "foreign")
+            .revoke_held(&lock, id);
+        assert!(
+            matches!(
+                result,
+                Err(WindowStoreError::MainnetStateUnverifiable {
+                    defect: StateDefect::Malformed,
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(fx.bytes(), before);
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn authenticated_approval_refuses_legacy_testnet() {
+        assert_authenticated_approval_origin_refusal("legacy testnet");
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn authenticated_approval_refuses_standard_origin() {
+        assert_authenticated_approval_origin_refusal("standard origin");
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn authenticated_approval_refuses_chain_scope() {
+        assert_authenticated_approval_origin_refusal("chain scope");
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn authenticated_approval_refuses_operation_setting() {
+        assert_authenticated_approval_origin_refusal("operation setting");
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn authenticated_approval_refuses_operation_intent() {
+        assert_authenticated_approval_origin_refusal("operation intent");
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn authenticated_approval_refuses_tombstone_setting() {
+        assert_authenticated_approval_origin_refusal("tombstone setting");
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn authenticated_approval_refuses_tombstone_intent() {
+        assert_authenticated_approval_origin_refusal("tombstone intent");
+    }
+
+    fn assert_authenticated_approval_origin_refusal(selected: &str) {
+        use crate::policy_state::approvals::{ApprovalStatus, tests::Fx};
+        use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting};
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        let mut profile = Profile::builder_testnet_named(
+            "approvals",
+            "stellar-agent-signer-approvals",
+            "acct",
+            "nonce",
+            "acct",
+        )
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .build();
+        profile.policy_window_state_key_id =
+            fx.fixture.profile().policy_window_state_key_id.clone();
+        let protected =
+            operations::OperationProvenance::for_requirements(profile.protection_requirements());
+        let standard = operations::OperationProvenance::for_requirements(
+            ProtectionRequirements::derive(Caip2::Testnet, None).unwrap(),
+        );
+        let mut original = fx.wire();
+        original.chain_scope = Some(ChainScope::for_chain(Caip2::Testnet));
+        original.approvals.as_mut().unwrap().records[0].provenance = Some(protected);
+        let op = &mut original.operations.as_mut().unwrap().records[0];
+        op.chain_id = Caip2::Testnet;
+        op.provenance = Some(protected);
+        for case in ["valid", selected] {
+            let mut wire = original.clone();
+            if case.starts_with("tombstone") {
+                let section = wire.operations.as_mut().unwrap();
+                let op = section.records.remove(0);
+                section.tombstones.push(operations::WireTombstone {
+                    id: op.id,
+                    business_id: op.business_id,
+                    provenance: op.provenance,
+                    state: operations::OperationState::NotSent,
+                    result: None,
+                    intent_digest: op.intent.intent_digest(),
+                    slot_kind: op.intent.kind(),
+                    closed_at_ms: wire.approvals.as_ref().unwrap().records[0].created_at_ms,
+                });
+            }
+            match case {
+                "valid" => (),
+                "legacy testnet" => wire.approvals.as_mut().unwrap().records[0].provenance = None,
+                "standard origin" | "chain scope" => {
+                    wire.operations = None;
+                    let r = &mut wire.approvals.as_mut().unwrap().records[0];
+                    r.closed_at_ms = Some(r.created_at_ms);
+                    r.provenance = Some(if case == "standard origin" {
+                        standard
+                    } else {
+                        operations::OperationProvenance::for_requirements(
+                            fx.fixture.profile().protection_requirements(),
+                        )
+                    });
+                }
+                "operation setting" => {
+                    wire.operations.as_mut().unwrap().records[0].provenance = Some(standard)
+                }
+                "operation intent" => {
+                    wire.approvals.as_mut().unwrap().records[0].intent_digest = [7; 32]
+                }
+                "tombstone setting" => {
+                    wire.operations.as_mut().unwrap().tombstones[0].provenance = Some(standard)
+                }
+                "tombstone intent" => {
+                    wire.operations.as_mut().unwrap().tombstones[0].intent_digest = [7; 32]
+                }
+                _ => unreachable!(),
+            }
+            fx.store.seal_unchecked_for_test(&profile, &wire);
+            let before = std::fs::read(fx.store.path()).unwrap();
+            let result = ApprovalStatus::new(&fx.store, &profile).view(fx.id());
+            if case == "valid" {
+                assert!(result.unwrap().is_some());
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(WindowStoreError::MainnetStateUnverifiable {
+                            defect: StateDefect::Malformed
+                        })
+                    ),
+                    "{case}: {result:?}"
+                );
+            }
+            assert_eq!(std::fs::read(fx.store.path()).unwrap(), before);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn authenticated_approval_origin_checks_current_and_prepared_history() {
+        use crate::policy_state::approvals::{ApprovalStatus, tests::Fx};
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        fx.consent();
+        let profile = fx.fixture.profile();
+        let (key, _) = fx.store.load_or_mint_key(profile).unwrap();
+        let generation = generation_entry_ref(profile);
+        let original = fx.wire();
+        for prepared in [false, true] {
+            for case in [
+                "profile",
+                "missing link",
+                "missing closure",
+                "intent",
+                "backlink",
+                "origin",
+                "version",
+                "released",
+                "payload",
+            ] {
+                let mut wire = original.clone();
+                if prepared {
+                    wire.prepared = Some(Box::new(original.clone()));
+                }
+                let target = if prepared {
+                    wire.prepared.as_mut().unwrap().as_mut()
+                } else {
+                    &mut wire
+                };
+                match case {
+                    "profile" => {
+                        target.operations = None;
+                        let r = &mut target.approvals.as_mut().unwrap().records[0];
+                        r.closed_at_ms = Some(r.created_at_ms);
+                        r.consent.as_mut().unwrap().payload = None;
+                        r.id = [8; 32];
+                    }
+                    "missing link" => target.operations = None,
+                    "missing closure" => {
+                        target.operations = None;
+                        target.approvals.as_mut().unwrap().records[0]
+                            .consent
+                            .as_mut()
+                            .unwrap()
+                            .payload = None;
+                    }
+                    "intent" => {
+                        target.approvals.as_mut().unwrap().records[0].intent_digest = [7; 32]
+                    }
+                    "backlink" => {
+                        target.operations.as_mut().unwrap().records[0].approval_record_id = None
+                    }
+                    "origin" => {
+                        let r = &mut target.approvals.as_mut().unwrap().records[0];
+                        let mut raw = serde_json::to_value(r.provenance.unwrap()).unwrap();
+                        raw["version"] = 2.into();
+                        r.provenance = Some(serde_json::from_value(raw).unwrap());
+                    }
+                    "version" => target.version = 20,
+                    "released" | "payload" => {
+                        target.operations = None;
+                        let r = &mut target.approvals.as_mut().unwrap().records[0];
+                        r.closed_at_ms = Some(r.created_at_ms);
+                        if case == "released" {
+                            r.consent.as_mut().unwrap().payload = None;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                if prepared {
+                    wire.prepared.as_mut().unwrap().generation += 1;
+                }
+                write_generation(&generation, wire.prepared.as_deref().unwrap_or(&wire)).unwrap();
+                fx.store.write_atomic(&key, &wire).unwrap();
+                let before = std::fs::read(fx.store.path()).unwrap();
+                let result = ApprovalStatus::new(&fx.store, profile).view(fx.id());
+                if case == "released" {
+                    assert!(result.unwrap().is_some());
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(WindowStoreError::MainnetStateUnverifiable {
+                                defect: StateDefect::Malformed,
+                            })
+                        ),
+                        "{prepared}/{case}: {result:?}"
+                    );
+                }
+                assert_eq!(std::fs::read(fx.store.path()).unwrap(), before);
+            }
+        }
+        write_generation(&generation, &original).unwrap();
+        fx.store.write_atomic(&key, &original).unwrap();
+        READER_VERSION_CAP.set(Some(20));
+        let result = ApprovalStatus::new(&fx.store, profile).view(fx.id());
+        READER_VERSION_CAP.set(None);
+        assert!(
+            matches!(result, Err(WindowStoreError::UnsupportedVersion)),
+            "reader capped at 20: {result:?}"
+        );
     }
 
     #[test]
@@ -15455,8 +15857,10 @@ mod tests {
             let pending = wire.approvals.as_ref().unwrap().records[0].clone();
             for (n, state) in [(1u8, ApprovalState::Consumed), (2, ApprovalState::Revoked)] {
                 let mut r = pending.clone();
-                r.id = [n; 32];
                 r.nonce = format!("history-{n}");
+                r.id = super::super::approvals::tests::history_id(fx.fixture.name(), &r.nonce);
+                r.closed_at_ms = Some(now);
+                r.consent.as_mut().unwrap().payload = None;
                 r.operation_id = operations::OperationId::random();
                 r.state = state;
                 if state == ApprovalState::Consumed {
@@ -15467,8 +15871,9 @@ mod tests {
                 wire.approvals.as_mut().unwrap().records.push(r);
             }
             let mut expired = pending.clone();
-            expired.id = [3; 32];
             expired.nonce = "history-3".to_owned();
+            expired.id =
+                super::super::approvals::tests::history_id(fx.fixture.name(), &expired.nonce);
             expired.operation_id = operations::OperationId::random();
             expired.created_at_ms -= 600_000;
             expired.waiting_expires_at_ms -= 600_000;
@@ -15518,7 +15923,8 @@ mod tests {
             let records = &after.approvals.as_ref().unwrap().records;
             assert_eq!(records.len(), 4);
             assert_eq!(
-                serde_json::to_vec(records.iter().find(|r| r.id == [3; 32]).unwrap()).unwrap(),
+                serde_json::to_vec(records.iter().find(|r| r.nonce == "history-3").unwrap())
+                    .unwrap(),
                 expired_bytes
             );
             assert_eq!(after.generation, before.generation + 1);
@@ -21132,8 +21538,10 @@ mod tests {
         let pending = wire.approvals.as_ref().unwrap().records[0].clone();
         for (n, state) in [(1u8, ApprovalState::Consumed), (2, ApprovalState::Revoked)] {
             let mut r = pending.clone();
-            r.id = [n; 32];
             r.nonce = format!("history-{n}");
+            r.id = super::super::approvals::tests::history_id(fx.fixture.name(), &r.nonce);
+            r.closed_at_ms = Some(now);
+            r.consent.as_mut().unwrap().payload = None;
             r.operation_id = operations::OperationId::random();
             r.state = state;
             if state == ApprovalState::Consumed {
@@ -21144,8 +21552,8 @@ mod tests {
             wire.approvals.as_mut().unwrap().records.push(r);
         }
         let mut expired = pending.clone();
-        expired.id = [3; 32];
         expired.nonce = "history-3".to_owned();
+        expired.id = super::super::approvals::tests::history_id(fx.fixture.name(), &expired.nonce);
         expired.operation_id = operations::OperationId::random();
         expired.created_at_ms -= 600_000;
         expired.waiting_expires_at_ms -= 600_000;
@@ -21205,22 +21613,21 @@ mod tests {
         );
         let records = &after.approvals.as_ref().unwrap().records;
         assert_eq!(records.len(), 4);
-        let consumed = records.iter().find(|r| r.id == [1; 32]).unwrap();
+        let consumed = records.iter().find(|r| r.nonce == "history-1").unwrap();
         assert_eq!(consumed.nonce, "history-1");
         assert_eq!(consumed.state, ApprovalState::Consumed);
         assert!(consumed.consumed_at_ms.is_some());
-        let revoked = records.iter().find(|r| r.id == [2; 32]).unwrap();
+        let revoked = records.iter().find(|r| r.nonce == "history-2").unwrap();
         assert_eq!(revoked.nonce, "history-2");
         assert_eq!(revoked.state, ApprovalState::Revoked);
         assert_eq!(revoked.revoked_at_ms, Some(now));
         assert_eq!(
-            serde_json::to_vec(records.iter().find(|r| r.id == [3; 32]).unwrap()).unwrap(),
+            serde_json::to_vec(records.iter().find(|r| r.nonce == "history-3").unwrap()).unwrap(),
             expired_bytes
         );
         assert_eq!(after.generation, before.generation + 1);
 
-        // Valid protected and switched testnet controls carry no approval section
-        // and reset cleanly while keeping approvals absent.
+        // Retained history and the version floor survive either current testnet setting.
         for (initial, switched) in [
             (
                 stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent,
@@ -21240,16 +21647,68 @@ mod tests {
             f.reset();
             let after_testnet = f.store.read_for_inspection(&f.profile).unwrap().unwrap();
             assert!(after_testnet.approvals.is_none());
+            let mut retained = after_testnet;
+            retained.version = WIRE_VERSION_APPROVAL_PROVENANCE;
+            retained.approvals = after.approvals.clone();
+            let origin = operations::OperationProvenance::for_requirements(
+                stellar_agent_core::profile::ProtectionRequirements::derive(
+                    stellar_agent_core::profile::caip2::Caip2::Testnet,
+                    Some(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent),
+                )
+                .unwrap(),
+            );
+            for record in &mut retained.approvals.as_mut().unwrap().records {
+                record.id =
+                    super::super::approvals::tests::history_id("reset-snapshot", &record.nonce);
+                record.provenance = Some(origin);
+                record.closed_at_ms.get_or_insert(now);
+                if let Some(consent) = &mut record.consent {
+                    consent.payload = None;
+                }
+            }
+            let history = retained.approvals.clone();
+            f.seal(&retained);
+            f.reset();
+            let reset = f.store.read_for_inspection(&f.profile).unwrap().unwrap();
+            assert_eq!(reset.approvals, history);
+            assert_eq!(reset.version, WIRE_VERSION_APPROVAL_PROVENANCE);
         }
     }
 
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
-    fn approvals_select_wire_version_eleven() {
+    fn earlier_build_fixture_keeps_legacy_approval_readable() {
         use super::super::approvals::tests::Fx;
         let mut fx = Fx::new(300_000);
-        let approval = fx.open().record;
+        let opened = fx.open().record;
+        fx.store
+            .write_earlier_build_for_test(fx.fixture.profile())
+            .unwrap();
+        let result = fx.store.read_for_inspection(fx.fixture.profile());
+        assert!(
+            result.is_ok(),
+            "legacy approval image authenticates: {result:?}"
+        );
+        let wire = result.unwrap().unwrap();
+        assert_eq!(wire.version, WIRE_VERSION_OPERATIONS);
+        assert!(wire.native_coverage.is_none());
+        let record = &wire.approvals.as_ref().unwrap().records[0];
+        assert!(record.provenance.is_none());
+        assert_eq!(record.id, opened.id);
+        assert_eq!(record.operation_id, opened.operation_id);
+        assert_eq!(record.waiting_expires_at_ms, opened.waiting_expires_at_ms);
+        assert_eq!(fx.view().record.id, opened.id);
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn approvals_select_the_provenance_version() {
+        use super::super::approvals::tests::Fx;
+        let mut fx = Fx::new(300_000);
+        let mut approval = fx.open().record;
+        approval.closed_at_ms = Some(approval.created_at_ms);
         let mut ten = fx.wire();
         ten.version = WIRE_VERSION_POLICY_AUTHORITY;
         ten.operations = None;
@@ -21273,7 +21732,7 @@ mod tests {
                 next,
             )
             .unwrap();
-        assert_eq!(fx.wire().version, WIRE_VERSION_NATIVE_COVERAGE);
+        assert_eq!(fx.wire().version, WIRE_VERSION_APPROVAL_PROVENANCE);
         assert!(fx.view().record.consent.is_none());
     }
 
@@ -21282,48 +21741,74 @@ mod tests {
     #[serial]
     fn approvals_section_survives_both_sides_of_the_commit_point() {
         use super::super::approvals::{ApprovalsSection, tests::Fx};
-        for version in [10, 11] {
+        use stellar_agent_core::profile::{ProtectionSetting, caip2::Caip2};
+        for (chain, version) in [
+            (Caip2::Mainnet, 10),
+            (Caip2::Mainnet, 11),
+            (Caip2::Mainnet, 21),
+            (Caip2::Testnet, 10),
+            (Caip2::Testnet, 21),
+        ] {
             for seam in [
                 COMMIT_FAULT_AFTER_PREPARED,
                 COMMIT_FAULT_AFTER_COUNTER,
                 COMMIT_FAULT_COMPACTION,
             ] {
                 let mut fx = Fx::new(300_000);
-                let pending = fx.open().record;
-                let consented = fx.consent().record;
+                let mut profile = with_test_protections(
+                    fx.fixture.profile(),
+                    fx.fixture.name(),
+                    ProtectionSetting::MainnetEquivalent,
+                );
+                profile.chain_id = chain;
+                if chain == Caip2::Testnet {
+                    profile.network_passphrase =
+                        stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE.into();
+                }
+                let origin = super::super::operations::OperationProvenance::for_requirements(
+                    profile.protection_requirements(),
+                );
+                let mut pending = fx.open().record;
+                pending.closed_at_ms = Some(pending.created_at_ms);
+                pending.provenance = Some(origin);
+                if version == 11 {
+                    pending.provenance = None;
+                }
+                let mut consented = fx.consent().record;
+                consented.closed_at_ms = Some(consented.created_at_ms);
+                consented.consent.as_mut().unwrap().payload = None;
+                consented.provenance = Some(origin);
                 let mut current = fx.wire();
                 current.operations = None;
                 current.version = version;
+                current.chain_scope = Some(ChainScope::for_chain(chain));
                 strip_native_coverage_for_test(&mut current);
-                current.approvals = (version == 11).then(|| ApprovalsSection {
+                current.approvals = (version >= 11).then(|| ApprovalsSection {
                     records: vec![pending],
                 });
-                fx.store
-                    .seal_unchecked_for_test(fx.fixture.profile(), &current);
+                fx.store.seal_unchecked_for_test(&profile, &current);
                 let mut next = current.clone();
                 next.approvals = Some(ApprovalsSection {
                     records: vec![consented],
                 });
                 let expected = next.approvals.clone();
-                let key = crate::keyring::load_hmac_key_32(
-                    &fx.fixture.profile().policy_window_state_key_id,
-                )
-                .unwrap();
+                let key =
+                    crate::keyring::load_hmac_key_32(&profile.policy_window_state_key_id).unwrap();
                 let armed = arm_accounting_fault(seam);
                 let result = fx.store.commit_generation(
                     &key,
-                    &generation_entry_ref(fx.fixture.profile()),
+                    &generation_entry_ref(&profile),
                     current.clone(),
                     next,
                 );
                 drop(armed);
                 assert_eq!(result.is_ok(), seam == COMMIT_FAULT_COMPACTION);
-                let after = fx.wire();
+                let after = fx.store.read_for_inspection(&profile).unwrap().unwrap();
                 let committed = seam != COMMIT_FAULT_AFTER_PREPARED;
                 assert_eq!(
                     after.version,
                     if committed {
-                        WIRE_VERSION_NATIVE_COVERAGE
+                        WIRE_VERSION_APPROVAL_PROVENANCE
                     } else {
                         version
                     }
@@ -21336,11 +21821,8 @@ mod tests {
                         current.approvals
                     }
                 );
-                assert_reserializes_byte_identically(&fx.store, fx.fixture.profile());
-                assert_eq!(
-                    body_digest(&after).unwrap(),
-                    committed_digest(fx.fixture.profile())
-                );
+                assert_reserializes_byte_identically(&fx.store, &profile);
+                assert_eq!(body_digest(&after).unwrap(), committed_digest(&profile));
             }
         }
     }
@@ -24133,7 +24615,7 @@ mod tests {
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             assert_eq!(WIRE_VERSION_TOTAL_EPOCH, 12);
             assert_eq!(WIRE_VERSION_TOTAL_SUMS, WIRE_VERSION_DESTINATION + 1);
-            assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_OPERATION_PROVENANCE);
+            assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_APPROVAL_PROVENANCE);
             let f = fx("total-sums-version");
             let mut marked = version_twelve();
             f.push_final(&mut marked, 1, "total:native", 1, D1);
@@ -25200,6 +25682,7 @@ mod tests {
             const { std::cell::Cell::new(0) };
         /// How often this thread entered `inspect_once`.
         static INSPECT_ONCE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// A test hook run once right before `translate_inspection_miss` classifies a miss.
         static BEFORE_INSPECTION_TRANSLATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };

@@ -734,6 +734,7 @@ struct GeneratedPolicy {
 async fn generate_policy<F, Fut>(
     args: &InitArgs,
     profile_name: &str,
+    profile: &Profile,
     stderr: &mut dyn Write,
     read_line: &mut F,
 ) -> Result<GeneratedPolicy, Envelope<()>>
@@ -754,7 +755,7 @@ where
         .parse::<toml_edit::DocumentMut>()
         .map_err(|error| does_not_load(error.to_string()))?;
     Ok(GeneratedPolicy {
-        summary: presets::summarize(&document, MAINNET_PASSPHRASE, AuthorityStatus::Draft),
+        summary: presets::summarize_for_profile(&document, profile, AuthorityStatus::Draft),
         plan: presets::plan(&derived),
         body,
     })
@@ -871,7 +872,7 @@ where
         return 1;
     }
     let generated = if mainnet_v1 {
-        match generate_policy(args, &profile_name, &mut *stderr, &mut read_line).await {
+        match generate_policy(args, &profile_name, &profile, &mut *stderr, &mut read_line).await {
             Ok(generated) => Some(generated),
             Err(refusal) => {
                 render::render_json(&refusal);

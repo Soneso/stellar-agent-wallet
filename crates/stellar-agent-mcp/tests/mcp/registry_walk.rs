@@ -1340,3 +1340,15 @@ fn every_mainnet_authority_wrapper_calls_its_subject_gate() {
         );
     }
 }
+
+#[test]
+fn classic_floor_adapters_delegate_to_one_observed_owner() {
+    let body = stellar_agent_test_support::source_order::function_body(
+        "common.rs",
+        include_str!("../../src/tools/common.rs"),
+        "pub(crate) async fn classic_floor_source_requesting(",
+    );
+    assert!(body.contains("read_classic_floor(ClassicFloorRequest"));
+    assert!(!body.contains("floor_rule_matches("));
+    assert!(!body.contains("FloorSource::read_requesting("));
+}

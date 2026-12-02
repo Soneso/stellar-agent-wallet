@@ -4883,6 +4883,78 @@ mod tests {
             assert!(case.fx.is_open(id), "the record stays open");
         }
 
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        #[cfg(feature = "test-hooks")]
+        async fn shared_presend_authorized_append_failure_prevents_send() {
+            use crate::submission_record::FAIL_PENDING_ROW_APPEND;
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    FAIL_PENDING_ROW_APPEND.store(false, Ordering::Release);
+                }
+            }
+            let _reset = Reset;
+            for entries in [false, true] {
+                let mut case = Case::new("submit-shared-append").await;
+                if !entries {
+                    case.holds.clear();
+                }
+                mount(&case.server, &case.envelope, MAINNET_PASSPHRASE, 0).await;
+                let recorder = case.recorder(None);
+                let grant = case.grant();
+                let id = grant.id();
+                FAIL_PENDING_ROW_APPEND.store(true, Ordering::Release);
+                let error = submit_authorized_transaction_and_wait(
+                    &case.client,
+                    None,
+                    case.envelope.envelope_xdr(),
+                    TIMEOUT,
+                    MAINNET_PASSPHRASE,
+                    None,
+                    &recorder,
+                    MainnetConsumer::CliPay,
+                    MainnetSubmitGrant::Tx(grant),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.code(), "submission.record_unavailable");
+                assert_eq!(
+                    recorder.consumes(),
+                    1,
+                    "the real authorized recorder is entered"
+                );
+                assert!(recorder.outcomes().is_empty());
+                assert!(case.fx.is_open(id));
+                assert!(!case.reservation_is_open());
+                assert!(
+                    case.fx
+                        .receipts
+                        .get(&crate::mainnet::digest::envelope_hash_hex(
+                            case.envelope.envelope_xdr()
+                        ))
+                        .unwrap()
+                        .is_none()
+                );
+                let requests = case.server.received_requests().await.unwrap();
+                let methods = requests
+                    .iter()
+                    .map(|r| {
+                        r.body_json::<serde_json::Value>().unwrap()["method"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(methods, ["getNetwork", "getLedgerEntries"]);
+                case.server.verify().await;
+            }
+        }
+
         /// The valid grant is consumed once and the envelope sent once.
         #[tokio::test]
         #[serial(mainnet_clock)]
@@ -5206,6 +5278,21 @@ mod tests {
             assert_eq!(recorder.consumes(), 1);
             assert_eq!(recorder.outcomes(), ["rejected"]);
             case.fx.assert_used_without_holds(id);
+            assert_eq!(
+                stellar_agent_test_support::rpc_request_count(&case.server, "sendTransaction")
+                    .await,
+                0,
+                "proof mismatch starts no send or retry"
+            );
+            assert!(
+                case.fx
+                    .receipts
+                    .get(&envelope_hash_hex(case.envelope.envelope_xdr()))
+                    .unwrap()
+                    .unwrap()
+                    .submitted,
+                "the shared persistence core completes before proof comparison"
+            );
             assert!(
                 case.reservation_is_open(),
                 "a rejection keeps the converted reservation"

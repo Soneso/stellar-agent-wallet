@@ -1,5 +1,5 @@
 impl Ledger {
-    fn on_chain(chain: Caip2, protected: bool) -> Self {
+    pub(crate) fn on_chain(chain: Caip2, protected: bool) -> Self {
         if chain == Caip2::Mainnet {
             return Self::new();
         }

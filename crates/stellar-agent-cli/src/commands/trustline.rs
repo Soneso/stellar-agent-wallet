@@ -4578,4 +4578,53 @@ pub(crate) mod tests {
             );
         }
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn classic_floor_refusals_preserve_effect_boundary() {
+        use crate::test_rpc::classic_floor_fixture::{CliFloorFixture, FloorCase};
+        use crate::test_rpc::{ACCOUNT_SEQUENCE, account_key, account_xdr};
+
+        let seed = [0x9d; 32];
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+        for case in FloorCase::ALL {
+            let name = format!("cli-floor-trustline-{}", case.label());
+            let f = CliFloorFixture::new(
+                name.clone(),
+                &source,
+                &[],
+                vec![(
+                    account_key(ONE_ENVELOPE_ISSUER),
+                    account_xdr(ONE_ENVELOPE_ISSUER, ACCOUNT_SEQUENCE, 0, ""),
+                )],
+                case,
+                Some(seed),
+            )
+            .await;
+            let args = TrustlineArgs {
+                profile: Some(name),
+                from: source.clone(),
+                asset: format!("USDC:{ONE_ENVELOPE_ISSUER}"),
+                limit_stroops: None,
+                classic_base: Some("100".to_owned()),
+                timeout_seconds: None,
+                business_id: None,
+            };
+
+            let before = f.snapshot().await;
+            let mut out = Vec::new();
+            let rc =
+                run_with_dependencies(&args, |_| Ok(f.profile.clone()), || Ok(()), &mut out).await;
+            let rendered = crate::common::render::single_json_document(&out);
+
+            f.assert_zero_effects(&before).await;
+            assert_eq!(rc, 1, "{case:?}: {rendered}");
+            assert_eq!(
+                rendered["error"]["code"],
+                case.expected_code(),
+                "{case:?}: {rendered}"
+            );
+        }
+    }
 }

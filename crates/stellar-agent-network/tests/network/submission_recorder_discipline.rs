@@ -150,6 +150,725 @@ fn workspace_root() -> PathBuf {
     }
 }
 
+#[test]
+fn all_wallet_presend_entries_share_transaction_core() {
+    let root = workspace_root();
+    let source =
+        std::fs::read_to_string(root.join("crates/stellar-agent-network/src/submission_record.rs"))
+            .expect("recorder source");
+    let syntax = syn::parse_file(&source).expect("recorder syntax");
+    let mut adapters = Vec::new();
+    for item in &syntax.items {
+        if let syn::Item::Impl(item) = item {
+            for method in &item.items {
+                if let syn::ImplItem::Fn(method) = method
+                    && method.sig.ident == "consume_for_submission"
+                {
+                    adapters.push(method);
+                }
+            }
+        }
+    }
+    assert_eq!(adapters.len(), 1, "exactly one checked adapter");
+    struct AdapterCalls(Vec<String>);
+    impl<'ast> Visit<'ast> for AdapterCalls {
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.0.push(call.method.to_string());
+            visit::visit_expr_method_call(self, call);
+        }
+    }
+    let mut calls = AdapterCalls(Vec::new());
+    calls.visit_block(&adapters[0].block);
+    assert_eq!(
+        calls
+            .0
+            .iter()
+            .filter(|name| *name == "pre_send_inner")
+            .count(),
+        1,
+        "authorized adapter must delegate to the common transaction owner"
+    );
+    for forbidden in [
+        "claim_receipt",
+        "write_pending_row_with_facts",
+        "consume_authorization_unsent",
+        "mark_submitted",
+    ] {
+        assert!(
+            !calls.0.iter().any(|name| name == forbidden),
+            "adapter owns storage stage {forbidden}"
+        );
+    }
+    assert_presend_adapter_closure();
+    assert_boundary_helper_calls(&syntax);
+}
+
+/// Projection, scope and local exposure are the admitted boundary operations.
+/// Attempt ending is the existing cleanup boundary, not a second pre-send engine.
+/// Pin their complete call vocabulary so an allowed helper cannot hide storage
+/// orchestration or dispatch to another uninspected helper.
+fn assert_boundary_helper_calls(syntax: &syn::File) {
+    struct Calls(Vec<String>, Vec<(String, String)>);
+    impl<'ast> Visit<'ast> for Calls {
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.0
+                .push(format!("{}.{}", receiver_name(&call.receiver), call.method));
+            visit::visit_expr_method_call(self, call);
+        }
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            self.0.push(receiver_name(&call.func));
+            visit::visit_expr_call(self, call);
+        }
+        fn visit_macro(&mut self, item: &'ast syn::Macro) {
+            self.1.push((
+                item.path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect::<Vec<_>>()
+                    .join("::"),
+                item.tokens.to_string(),
+            ));
+        }
+        fn visit_item(&mut self, _: &'ast syn::Item) {
+            panic!("nested item in boundary helper");
+        }
+    }
+    for (name, expected) in [
+        (
+            "lock_audit",
+            vec!["writer.lock", ".map_err", "record_unavailable"],
+        ),
+        (
+            "decode_intent_hash",
+            vec![
+                "stellar_agent_core::hex::decode_hex32",
+                ".map_err",
+                "record_unavailable",
+            ],
+        ),
+        (
+            "presend_refusal_code",
+            vec!["authorization_refused_code", "error.code"],
+        ),
+        (
+            "record_unavailable",
+            vec!["WalletError::Submission", "detail.into"],
+        ),
+        (
+            "authorization_refused_code",
+            vec!["WalletError::Network", ".code"],
+        ),
+        (
+            "end_attempt",
+            vec![
+                "self.audit.as_ref",
+                "CommittedBatch::default",
+                "end_operation_attempt_committed",
+                "self.committed.lock",
+                ".unwrap_or_else",
+                ".append",
+            ],
+        ),
+        (
+            "end_operation_attempt_committed",
+            vec![
+                "Some",
+                "Some",
+                "Some",
+                "Some",
+                "code.clone",
+                "OperationResult::default",
+                "OperationResult::default",
+                "TransitionEvidence::default",
+                "TransitionEvidence::default",
+                "lock_audit",
+                "OperationRecorder::new",
+                "recorder.transition",
+                "committed.append",
+                "recorder.take_committed",
+                "ended.map",
+                ".map_err",
+            ],
+        ),
+        (
+            "sac_intent",
+            vec![
+                "intent.clone",
+                ".with_sac_payment",
+                ".map",
+                "Ok",
+                "std::borrow::Cow::Borrowed",
+            ],
+        ),
+        (
+            "end_unsent_attempt",
+            vec!["self.end_attempt", "code.to_owned"],
+        ),
+        (
+            "mark_exposed",
+            vec![
+                "self.exposed.lock",
+                ".unwrap_or_else",
+                ".insert",
+                "envelope_hash.to_owned",
+                "tx_hash.to_owned",
+            ],
+        ),
+        (
+            "require_submission_scope",
+            vec![
+                "self.is_exposed",
+                "TEST_FAIL_RECHECK_SCOPE.replace",
+                "Err",
+                "self.window_entries.is_empty",
+                "intent.chain_scope.require_profile",
+                "self.window.require_chain_scope",
+            ],
+        ),
+    ] {
+        struct Helpers<'a> {
+            name: &'a str,
+            found: Vec<syn::Block>,
+        }
+        impl<'ast> Visit<'ast> for Helpers<'_> {
+            fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+                if item.attrs.iter().any(|a| {
+                    a.path().is_ident("cfg")
+                        && a.parse_args::<syn::Path>()
+                            .is_ok_and(|p| p.is_ident("test"))
+                }) {
+                    return;
+                }
+                visit::visit_item_mod(self, item);
+            }
+            fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
+                if method.sig.ident == self.name {
+                    self.found.push(method.block.clone());
+                }
+                visit::visit_impl_item_fn(self, method);
+            }
+            fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
+                if function.sig.ident == self.name {
+                    self.found.push(*function.block.clone());
+                }
+                visit::visit_item_fn(self, function);
+            }
+        }
+        let mut helpers = Helpers {
+            name,
+            found: Vec::new(),
+        };
+        helpers.visit_file(syntax);
+        assert_eq!(
+            helpers.found.len(),
+            1,
+            "one boundary helper {name} across all cfg alternatives"
+        );
+        let mut calls = Calls(Vec::new(), Vec::new());
+        calls.visit_block(&helpers.found[0]);
+        let macros: &[&str] = match name {
+            "decode_intent_hash" => &[r#""a submission hash is not 32 hex-encoded bytes: {e}""#],
+            "end_attempt" => &[
+                r#"profile = %self.profile_name, tool = %self.tool, code = error.code(),
+                "submission record: the operation attempt's end was not recorded; it stays \
+                 sending until recovery reads it""#,
+            ],
+            _ => &[],
+        };
+        let expected_macros: Vec<_> = macros
+            .iter()
+            .map(|tokens| {
+                let path = if name == "decode_intent_hash" {
+                    "format"
+                } else {
+                    "tracing::warn"
+                };
+                let tokens = syn::parse_str::<syn::Macro>(&format!("approved!({tokens})"))
+                    .expect("macro contract")
+                    .tokens
+                    .to_string();
+                (path.to_owned(), tokens)
+            })
+            .collect();
+        assert_eq!(
+            calls.1, expected_macros,
+            "uninspected boundary macro {name}"
+        );
+        calls.0.sort();
+        let mut expected = expected.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(calls.0, expected, "uninspected boundary helper {name}");
+    }
+}
+
+/// Pins the receiver and complete call vocabulary of the finite adapter contract.
+/// Unknown helpers and syntax require an explicit review of this contract.
+struct PresendAdapter<'a> {
+    receiver: &'a str,
+    target: &'a str,
+    delegate_calls: usize,
+    allow_bound: bool,
+}
+
+fn receiver_name(expr: &Expr) -> String {
+    match expr {
+        Expr::Path(path) => path
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::"),
+        Expr::Field(field) => {
+            let member = match &field.member {
+                Member::Named(name) => name.to_string(),
+                Member::Unnamed(index) => index.index.to_string(),
+            };
+            format!("{}.{member}", receiver_name(&field.base))
+        }
+        _ => String::new(),
+    }
+}
+
+impl<'ast> Visit<'ast> for PresendAdapter<'_> {
+    fn visit_attribute(&mut self, attribute: &'ast syn::Attribute) {
+        assert!(
+            attribute.path().is_ident("doc"),
+            "uninspected adapter attribute"
+        );
+    }
+
+    fn visit_macro(&mut self, _: &'ast syn::Macro) {
+        panic!("macro-hidden pre-send delegation");
+    }
+
+    fn visit_item(&mut self, _: &'ast syn::Item) {
+        panic!("helper hidden inside adapter");
+    }
+
+    fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+        assert!(self.allow_bound, "conditional adapter bypass");
+        match expr.cond.as_ref() {
+            Expr::Binary(or) if matches!(or.op, syn::BinOp::Or(_)) => {
+                for (condition, field) in [(&or.left, "envelope_hash"), (&or.right, "tx_hash")] {
+                    let Expr::Binary(ne) = condition.as_ref() else {
+                        panic!("binding condition")
+                    };
+                    assert!(matches!(ne.op, syn::BinOp::Ne(_)));
+                    assert_eq!(receiver_name(&ne.left), format!("facts.{field}"));
+                    assert_eq!(receiver_name(&ne.right), format!("intent.{field}"));
+                }
+                assert!(expr.else_branch.is_none());
+                assert_eq!(expr.then_branch.stmts.len(), 1);
+            }
+            Expr::Let(binding) => {
+                let Expr::MethodCall(call) = binding.expr.as_ref() else {
+                    panic!("binding identity condition")
+                };
+                assert_eq!(receiver_name(&call.receiver), "binding.exposure");
+                assert_eq!(call.method, "intent_id");
+                assert!(expr.else_branch.is_some());
+            }
+            _ => panic!("uninspected bound condition"),
+        }
+        visit::visit_expr_if(self, expr);
+    }
+
+    fn visit_expr_return(&mut self, expr: &'ast syn::ExprReturn) {
+        assert!(self.allow_bound, "early adapter bypass");
+        let Some(value) = &expr.expr else {
+            panic!("empty adapter return")
+        };
+        let Expr::Call(error) = value.as_ref() else {
+            panic!("adapter return")
+        };
+        assert_eq!(receiver_name(&error.func), "Err");
+        let Some(Expr::Call(mismatch)) = error.args.first() else {
+            panic!("binding refusal")
+        };
+        assert_eq!(
+            receiver_name(&mismatch.func),
+            "crate::signed_intent::mismatch"
+        );
+        visit::visit_expr_return(self, expr);
+    }
+
+    fn visit_expr_loop(&mut self, _: &'ast syn::ExprLoop) {
+        panic!("adapter loop");
+    }
+    fn visit_expr_while(&mut self, _: &'ast syn::ExprWhile) {
+        panic!("adapter loop");
+    }
+    fn visit_expr_for_loop(&mut self, _: &'ast syn::ExprForLoop) {
+        panic!("adapter loop");
+    }
+
+    fn visit_expr_match(&mut self, _: &'ast syn::ExprMatch) {
+        panic!("uninspected conditional delegation");
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        let name = call.method.to_string();
+        let receiver = receiver_name(&call.receiver);
+        if name == self.target {
+            assert_eq!(receiver, self.receiver, "delegate receiver");
+            self.delegate_calls += 1;
+        } else {
+            let allowed = match receiver.as_str() {
+                "self" => [
+                    "sac_intent",
+                    "end_unsent_attempt",
+                    "require_submission_scope",
+                    "mark_exposed",
+                ]
+                .contains(&name.as_str()),
+                "self.window" => self.allow_bound && name == "bind_signed_intent",
+                "binding.exposure" => {
+                    self.allow_bound && ["intent_id", "compare_bound"].contains(&name.as_str())
+                }
+                "authorization" => ["id", "entries", "consume_expect"].contains(&name.as_str()),
+                "self.pre_send_entered" => {
+                    self.receiver == "self.inner"
+                        && self.target == "pre_send_authorized"
+                        && name == "store"
+                }
+                "error" => ["code", "report"].contains(&name.as_str()),
+                "projected" | "self.audit" => name == "as_ref",
+                "intent.chain_scope" => self.allow_bound && name == "chain",
+                "" => ["map_err", "inspect_err", "ok_or", "network_passphrase"]
+                    .contains(&name.as_str()),
+                _ => false,
+            };
+            assert!(allowed, "uninspected adapter call {receiver}.{name}");
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        match call.func.as_ref() {
+            Expr::Path(path) => {
+                let name = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                assert!(
+                    [
+                        "Ok",
+                        "Err",
+                        "Some",
+                        "crate::signed_intent::mismatch",
+                        "crate::BindFacts::from_envelope",
+                        "decode_intent_hash",
+                        "presend_refusal_code",
+                        "AuthorizedPathError::Refused",
+                        "crate::mainnet::digest::content_digest",
+                        "crate::mainnet::digest::entries_digest",
+                        "AuthorizationConsumed::new",
+                    ]
+                    .contains(&name.as_str()),
+                    "uninspected helper {name}"
+                );
+            }
+            Expr::Paren(expr) if matches!(expr.expr.as_ref(), Expr::Closure(_)) => {}
+            _ => panic!("indirect adapter call"),
+        }
+        visit::visit_expr_call(self, call);
+    }
+}
+
+fn assert_delegate_tail(expr: &Expr, receiver: &str, target: &str) {
+    match expr {
+        Expr::Await(expr) => assert_delegate_tail(&expr.base, receiver, target),
+        Expr::Try(expr) => assert_delegate_tail(&expr.expr, receiver, target),
+        Expr::MethodCall(call) if call.method == "map_err" => {
+            assert_delegate_tail(&call.receiver, receiver, target)
+        }
+        Expr::MethodCall(call) => {
+            assert_eq!(receiver_name(&call.receiver), receiver);
+            assert_eq!(call.method, target);
+        }
+        _ => panic!("adapter does not return the delegated result"),
+    }
+}
+
+fn assert_presend_adapter_closure() {
+    let root = workspace_root();
+    for (path, ty, receiver) in [
+        (
+            "crates/stellar-agent-network/src/submission_record.rs",
+            "WalletSubmissionRecorder",
+            "self",
+        ),
+        (
+            "crates/stellar-agent-network/src/submit.rs",
+            "BoundIntentRecorder",
+            "self.0",
+        ),
+        (
+            "crates/stellar-agent-network/src/submission_flow.rs",
+            "StageMarkedRecorder",
+            "self.inner",
+        ),
+    ] {
+        let source = std::fs::read_to_string(root.join(path)).expect("recorder source");
+        let syntax = syn::parse_file(&source).expect("recorder syntax");
+        struct Impls<'a> {
+            ty: &'a str,
+            found: Vec<syn::ItemImpl>,
+        }
+        impl<'ast> Visit<'ast> for Impls<'_> {
+            fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+                if item.attrs.iter().any(|a| {
+                    a.path().is_ident("cfg")
+                        && a.parse_args::<syn::Path>()
+                            .is_ok_and(|p| p.is_ident("test"))
+                }) {
+                    return;
+                }
+                visit::visit_item_mod(self, item);
+            }
+            fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+                if let syn::Type::Path(ty) = item.self_ty.as_ref()
+                    && ty.path.segments.last().is_some_and(|s| s.ident == self.ty)
+                    && item
+                        .trait_
+                        .as_ref()
+                        .is_some_and(|(_, p, _)| p.is_ident("SubmissionRecorder"))
+                {
+                    assert!(
+                        item.attrs.iter().all(|a| a
+                            .path()
+                            .segments
+                            .last()
+                            .is_some_and(|s| s.ident == "async_trait" || s.ident == "doc")),
+                        "conditional recorder impl"
+                    );
+                    self.found.push(item.clone());
+                }
+                visit::visit_item_impl(self, item);
+            }
+        }
+        let mut scan = Impls {
+            ty,
+            found: Vec::new(),
+        };
+        scan.visit_file(&syntax);
+        assert_eq!(
+            scan.found.len(),
+            1,
+            "exactly one {ty} recorder impl in all cfg alternatives"
+        );
+        let methods: Vec<_> = scan.found[0]
+            .items
+            .iter()
+            .map(|item| match item {
+                syn::ImplItem::Fn(method) => method,
+                _ => panic!("uninspected recorder impl item"),
+            })
+            .collect();
+        let mut names: Vec<_> = methods.iter().map(|m| m.sig.ident.to_string()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "admit_signed_intent",
+                "cancel_unexposed",
+                "outcome",
+                "pre_send",
+                "pre_send_authorized",
+                "pre_send_bound"
+            ]
+        );
+        for method in methods
+            .iter()
+            .filter(|m| m.sig.ident.to_string().starts_with("pre_send"))
+        {
+            let name = method.sig.ident.to_string();
+            let target = if ty == "WalletSubmissionRecorder" {
+                if name == "pre_send_authorized" {
+                    "consume_for_submission"
+                } else {
+                    "pre_send_inner"
+                }
+            } else {
+                &name
+            };
+            let mut adapter = PresendAdapter {
+                receiver,
+                target,
+                delegate_calls: 0,
+                allow_bound: ty == "WalletSubmissionRecorder" && name == "pre_send_bound",
+            };
+            adapter.visit_impl_item_fn(method);
+            assert_eq!(
+                adapter.delegate_calls, 1,
+                "{ty}::{name} delegates exactly once"
+            );
+            let Some(syn::Stmt::Expr(tail, None)) = method.block.stmts.last() else {
+                panic!("adapter result")
+            };
+            assert_delegate_tail(tail, receiver, target);
+        }
+        if ty == "BoundIntentRecorder" {
+            let outcome = methods
+                .iter()
+                .find(|m| m.sig.ident == "outcome")
+                .expect("outcome");
+            assert!(outcome.attrs.iter().all(|a| a.path().is_ident("doc")));
+            let [syn::Stmt::Expr(Expr::Match(dispatch), None)] = outcome.block.stmts.as_slice()
+            else {
+                panic!("bound outcome dispatch");
+            };
+            assert_eq!(receiver_name(&dispatch.expr), "outcome");
+            assert_eq!(dispatch.arms.len(), 2);
+            assert!(
+                dispatch.arms.iter().all(|arm| arm.guard.is_none()),
+                "conditional outcome bypass"
+            );
+            let syn::Pat::Ident(other) = &dispatch.arms[1].pat else {
+                panic!("forwarded outcome pattern");
+            };
+            assert_eq!(other.ident, "other");
+            assert!(other.subpat.is_none());
+            for (index, arm) in dispatch.arms.iter().enumerate() {
+                let expression = if index == 0 {
+                    let Expr::Block(block) = arm.body.as_ref() else {
+                        panic!("translated outcome block");
+                    };
+                    let [syn::Stmt::Expr(expression, Some(_))] = block.block.stmts.as_slice()
+                    else {
+                        panic!("translated outcome call");
+                    };
+                    expression
+                } else {
+                    arm.body.as_ref()
+                };
+                let Expr::Await(awaited) = expression else {
+                    panic!("awaited outcome");
+                };
+                let Expr::MethodCall(call) = awaited.base.as_ref() else {
+                    panic!("outcome delegate");
+                };
+                assert_eq!(receiver_name(&call.receiver), "self.0");
+                assert_eq!(call.method, "outcome");
+            }
+            let syn::Pat::Struct(pattern) = &dispatch.arms[0].pat else {
+                panic!("not-sent pattern");
+            };
+            assert_eq!(
+                pattern.path.segments.last().expect("variant").ident,
+                "NotSent"
+            );
+            struct OutcomeCalls(Vec<String>);
+            impl<'ast> Visit<'ast> for OutcomeCalls {
+                fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+                    if call.method == "outcome" {
+                        assert_eq!(call.args.len(), 2);
+                        assert_eq!(receiver_name(&call.args[0]), "intent");
+                        assert!(
+                            matches!(&call.args[1], Expr::Reference(_))
+                                || receiver_name(&call.args[1]) == "other"
+                        );
+                    }
+                    self.0
+                        .push(format!("{}.{}", receiver_name(&call.receiver), call.method));
+                    visit::visit_expr_method_call(self, call);
+                }
+                fn visit_expr_call(&mut self, _: &'ast syn::ExprCall) {
+                    panic!("outcome helper");
+                }
+                fn visit_macro(&mut self, _: &'ast syn::Macro) {
+                    panic!("outcome macro");
+                }
+                fn visit_item(&mut self, _: &'ast syn::Item) {
+                    panic!("outcome nested helper");
+                }
+                fn visit_expr_if(&mut self, _: &'ast syn::ExprIf) {
+                    panic!("conditional outcome bypass");
+                }
+                fn visit_expr_return(&mut self, _: &'ast syn::ExprReturn) {
+                    panic!("early outcome bypass");
+                }
+                fn visit_expr_struct(&mut self, value: &'ast syn::ExprStruct) {
+                    assert_eq!(
+                        value.path.segments.last().expect("variant").ident,
+                        "Rejected"
+                    );
+                    assert!(value.rest.is_none());
+                    assert_eq!(value.fields.len(), 2);
+                    for (field, name) in value.fields.iter().zip(["code", "error"]) {
+                        assert!(matches!(&field.member, Member::Named(member) if member == name));
+                        let Expr::MethodCall(clone) = &field.expr else {
+                            panic!("forwarded refusal field");
+                        };
+                        assert_eq!(clone.method, "clone");
+                        assert_eq!(receiver_name(&clone.receiver), name);
+                        assert!(clone.args.is_empty());
+                    }
+                    visit::visit_expr_struct(self, value);
+                }
+            }
+            let mut calls = OutcomeCalls(Vec::new());
+            calls.visit_block(&outcome.block);
+            assert_eq!(
+                calls.0,
+                [
+                    "self.0.outcome",
+                    "code.clone",
+                    "error.clone",
+                    "self.0.outcome"
+                ]
+            );
+        }
+        if ty == "WalletSubmissionRecorder" {
+            let helpers: Vec<_> = syntax
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    syn::Item::Impl(item) if item.trait_.is_none() => Some(item),
+                    _ => None,
+                })
+                .flat_map(|i| {
+                    if i.items.iter().any(|item| {
+                        matches!(item,
+                        syn::ImplItem::Fn(method) if method.sig.ident == "consume_for_submission")
+                    }) {
+                        assert!(
+                            i.attrs.iter().all(|a| a.path().is_ident("doc")),
+                            "conditional authorization adapter impl"
+                        );
+                    }
+                    &i.items
+                })
+                .filter_map(|item| match item {
+                    syn::ImplItem::Fn(method) if method.sig.ident == "consume_for_submission" => {
+                        Some(method)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(helpers.len(), 1, "one inspected authorization adapter");
+            let mut adapter = PresendAdapter {
+                receiver: "self",
+                target: "pre_send_inner",
+                delegate_calls: 0,
+                allow_bound: false,
+            };
+            adapter.visit_impl_item_fn(helpers[0]);
+            assert_eq!(adapter.delegate_calls, 1);
+            let statements = &helpers[0].block.stmts;
+            let syn::Stmt::Expr(completion, Some(_)) = &statements[statements.len() - 2] else {
+                panic!("proof precedes completion")
+            };
+            assert_delegate_tail(completion, "self", "pre_send_inner");
+        }
+    }
+}
+
 fn rust_files(path: &Path, files: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(path).expect("source directory") {
         let path = entry.expect("directory entry").path();

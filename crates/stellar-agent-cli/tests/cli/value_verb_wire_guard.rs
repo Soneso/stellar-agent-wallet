@@ -411,6 +411,29 @@ async fn check_refusal(refusal: PayRefusal) {
     let actual = normalize(&run.stdout);
     assert_eq!(actual, refusal.expected(), "{actual}");
     assert_refusal_wrote_nothing(&home, &ledger, &window_path, window_before.as_deref());
+    if matches!(&refusal, PayRefusal::UnlistedBudgetExceeded) {
+        // A denied payment issued no approval nonce. Confirmation cannot
+        // create authority for it, and retrying still applies the budget.
+        let confirmation = home.run(
+            &[
+                "approve",
+                "--id",
+                "denied-unlisted-payment",
+                "--profile",
+                PROFILE,
+                "--yes",
+            ],
+            &[(COUNT_SIGNS_ENV, "1")],
+        );
+        assert_eq!(confirmation.code, 1, "{}", confirmation.stdout);
+        let response: Value = serde_json::from_str(&confirmation.stdout).unwrap();
+        assert_eq!(response["error"]["code"], "approval.not_found");
+        assert!(response.get("data").is_none());
+        let retried = home.run(&argv, &envs);
+        assert_eq!(retried.code, 1, "{}", retried.stdout);
+        assert_eq!(normalize(&retried.stdout), refusal.expected());
+        assert_refusal_wrote_nothing(&home, &ledger, &window_path, window_before.as_deref());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

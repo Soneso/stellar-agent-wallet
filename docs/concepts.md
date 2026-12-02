@@ -202,11 +202,13 @@ criteria = [
 and a reason that names no address.
 `budget` admits such payments without approval up to `per_tx_stroops` per call
 and `per_period_stroops` per rolling `window`.
-On a mainnet profile a payment beyond either bound requests a per-payment
-approval, and the approved payment counts in full against the budget.
-On every other network it is refused with
-`policy.deny.unlisted_budget_exceeded`, because no approval can complete it
-there.
+Under effective protected requirements, mainnet or mainnet-equivalent testnet,
+a payment beyond either bound requests per-payment approval.
+Standard testnet refuses excess with `policy.deny.unlisted_budget_exceeded`.
+Approved spending counts in full against the budget. This policy requirement
+grants no authority; protected-testnet runtime writes remain unavailable.
+Each contributing debit must be nonnegative before summing, even when a mixed-sign
+sum would be positive.
 Every spelling of the budget asset, such as a classic asset and its asset
 contract, counts in one budget.
 `asset` sets the budget's asset and defaults to `native`. A debit in another

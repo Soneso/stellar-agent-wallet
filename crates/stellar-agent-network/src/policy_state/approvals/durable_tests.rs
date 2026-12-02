@@ -1741,7 +1741,11 @@ fn a_revocation_after_the_waiting_expiry_stops_a_late_consent() {
     let before = std::fs::read(parts.store.path()).unwrap();
     let consent = ApprovalRecorder::new(&parts.store, profile, &mut parts.rows, "consent")
         .record_consent(parts.id, &parts.witness, &parts.payload);
-    assert!(consent.is_err(), "a consent committed after the revocation");
+    assert!(
+        matches!(&consent, Err(WindowStoreError::UnexpectedState { detail })
+            if detail == "the approval record is revoked"),
+        "direct consent preserves the revocation refusal: {consent:?}"
+    );
     // The consent commit of every surface refuses `approval.revoked`.
     let completion = crate::operation_entry::witnessed_completion(
         &parts.store,
@@ -1770,7 +1774,13 @@ fn a_revocation_after_the_waiting_expiry_stops_a_late_consent() {
         "this approval has been revoked",
     );
     let wire = parts.store.read_for_inspection(profile).unwrap().unwrap();
-    let checked = check_record(&wire, &record.nonce, Some(view.record.operation_id), at);
+    let checked = check_record(
+        &wire,
+        profile,
+        &record.nonce,
+        Some(view.record.operation_id),
+        at,
+    );
     assert!(
         matches!(
             checked,
