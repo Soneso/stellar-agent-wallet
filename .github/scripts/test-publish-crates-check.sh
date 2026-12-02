@@ -12,7 +12,9 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SCRIPT="$ROOT/.github/scripts/publish-crates.sh"
 tmp_root=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${tmp_root%/}/test-publish-crates-check.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT
+DONE=0
+rc=0
+trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
 UNPUBLISHED=stellar-agent-unpublished-probe
 MATCH="match every publishable workspace member exactly once"
@@ -174,3 +176,4 @@ if [ "$failures" -ne 0 ]; then
   exit 1
 fi
 echo "publish check-mode tests passed"
+DONE=1

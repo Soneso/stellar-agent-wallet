@@ -9,7 +9,9 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 mkdir -p target/tmp
 tmp=$(mktemp -d "$root/target/tmp/release-checks.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+DONE=0
+rc=0
+trap 'rc=$?; rm -rf "$tmp"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 prefix=STELLAR_AGENT_BUILD_MAINNET_WRITE=
 make_binary() {
   mkdir -p "$(dirname "$1")"
@@ -820,3 +822,4 @@ for version, status in (('1.2.3-alpha.4', 0), ('bad', 2)):
 check('signatures-restored', 0)
 PY_SIGNATURES
 echo 'release assertion tests passed'
+DONE=1
