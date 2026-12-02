@@ -1,7 +1,35 @@
 # The consolidation donor manifest. check-consolidation.py checks it; see its docstring.
 schema = 1
 baseline = "0ddf274f0b36d964e19a1ba7e3898157115caa8e"
-landed = ["consolidation-gates", "consolidation-donors", "protection-requirements", "signed-policy-chain-binding", "feature-independent-policy-verification", "admission-before-effects", "audit-acquisition-core", "chain-aware-endpoint-probes", "enrollment-signer-ceremony", "key-scope-signer-binding", "witness-readiness-fee-caps", "checked-write-context", "operation-provenance-storage", "integrity-notices-reset", "exposure-accounting", "pre-send-recorder-core", "policy-views-floors", "approval-consumption-store", "approval-recovery-migration", "approval-producer-exclusion", "smart-account-definition-validation", "toolset-grant-evidence", "strict-funding-entries", "refusal-classification-core", "requirement-selected-bounds", "commit-bounds-trustline-fee-gate"]
+# Keep landed sorted, with one key per line and a trailing comma.
+landed = [
+  "admission-before-effects",
+  "approval-consumption-store",
+  "approval-producer-exclusion",
+  "approval-recovery-migration",
+  "audit-acquisition-core",
+  "chain-aware-endpoint-probes",
+  "checked-write-context",
+  "commit-bounds-trustline-fee-gate",
+  "consolidation-donors",
+  "consolidation-gates",
+  "enrollment-signer-ceremony",
+  "exposure-accounting",
+  "feature-independent-policy-verification",
+  "integrity-notices-reset",
+  "key-scope-signer-binding",
+  "operation-provenance-storage",
+  "policy-views-floors",
+  "pre-send-recorder-core",
+  "protection-requirements",
+  "refusal-classification-core",
+  "requirement-selected-bounds",
+  "signed-policy-chain-binding",
+  "smart-account-definition-validation",
+  "strict-funding-entries",
+  "toolset-grant-evidence",
+  "witness-readiness-fee-caps",
+]
 
 # Changes in merge order.
 change = [

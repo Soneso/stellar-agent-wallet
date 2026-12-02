@@ -1880,6 +1880,8 @@ production sites that no owner row or retained row covers.
 `consolidation-donors.toml` records the baseline commit, the change keys
 with their dependencies, the landed keys, the donor rows, and the
 source-scanning suites.
+Keep `landed` as a sorted TOML array with one key per line and a trailing
+comma, so independent additions can merge on separate lines.
 
 ```bash
 python3 .github/scripts/check-consolidation.py tree

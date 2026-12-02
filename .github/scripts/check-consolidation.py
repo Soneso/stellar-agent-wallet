@@ -1122,14 +1122,15 @@ def first_parent(base, head):
 
 
 def landed(rev):
+    """The landed key set; layout and order do not change revision comparisons."""
     text = git('show', f'{rev}:{DONORS}', check=False)
     if text[0]:
-        return []
+        return set()
     try:
         value = tomllib.loads(text[1]).get('landed', [])
     except tomllib.TOMLDecodeError:
         raise ValueError(f'{rev}: {DONORS} does not parse') from None
-    return value if L(value) else []
+    return set(value) if L(value) else set()
 
 
 def main(argv):
