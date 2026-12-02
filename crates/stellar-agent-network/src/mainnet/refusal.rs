@@ -23,7 +23,8 @@ pub enum MainnetPrecondition {
     EndpointFlagRefused,
     /// The stored owner coordinate derives another profile name.
     DerivedNameMismatch,
-    /// The merged chain, primary endpoint, or oracle URL differs from disk.
+    /// The merged chain, protection, endpoints or credential bindings differ
+    /// from disk, or the merged passphrase is not canonical for its chain.
     DiskViewMismatch,
     /// The authorization clock is unavailable.
     ClockUnavailable,
@@ -70,7 +71,7 @@ pub enum MainnetPrecondition {
     WitnessRequired,
     /// The witness shares the primary endpoint host.
     WitnessSameHost,
-    /// The witness does not name the owner-signed oracle host.
+    /// The oracle lacks the required profile or owner-signed host binding.
     WitnessOracleUnbound,
     /// The approval names another profile.
     ApprovalProfileMismatch,
