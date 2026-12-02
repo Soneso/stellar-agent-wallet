@@ -192,3 +192,211 @@ fn canonical_shared_producer_consent_uses_full_subject() {
         );
     }
 }
+
+#[test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+fn failed_open_without_record_cleans_only_disposable_candidate() {
+    use crate::tools::common::tests::mainnet::Fixture;
+    use stellar_agent_core::approval::store::PaymentRecoveryContext;
+    use stellar_agent_network::policy_state::store::commit_faults::{
+        COMMIT_FAULT_AFTER_PREPARED, arm_accounting_fault,
+    };
+    for case in ["disposable", "bound", "attested"] {
+        let f = Fixture::new(|raw| raw);
+        let server = &f.server;
+        let _unpublished =
+            stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::new(
+                &server.profile_name_for_approval(),
+                ApprovedKind::Payment,
+            );
+        let prepared = server
+            .prepare_entry(
+                BusinessId::parse("failed-open").unwrap(),
+                Preparation::Envelope([3; 32]),
+            )
+            .unwrap();
+        let handle = server
+            .prepared_envelope(
+                Some(&prepared),
+                OperationTool::StellarPay,
+                OperationKind::Pay,
+                f.envelope.envelope_xdr().into(),
+            )
+            .unwrap()
+            .handle
+            .unwrap();
+        let path = server.resolve_approval_dir().unwrap().join("operator.toml");
+        let now = server.clock.now_unix_ms().unwrap();
+        let make = || {
+            PendingApproval::new_payment_pending_until(
+                handle.envelope_xdr().unwrap().into(),
+                "1000".into(),
+                now,
+                now + 300_000,
+                now,
+                None,
+            )
+            .unwrap()
+        };
+        let bystander = make();
+        let mut candidate = make();
+        if case == "attested" {
+            candidate.attestation_blob_b64 = Some("retained-attestation".into());
+        }
+        let armed = arm_accounting_fault(COMMIT_FAULT_AFTER_PREPARED);
+        let result = crate::server::WalletServer::start_approval(
+            server,
+            Some(&handle),
+            ApprovedKind::Payment,
+            None,
+            PolicyDecision::RequireApproval,
+            Unlinked::Replace,
+            |path, view, _| linked_entry(path, &view.record.nonce).map(Ok::<_, ApprovalError>),
+            Staged {
+                build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                    Ok(candidate.clone())
+                },
+                insert: |entry: PendingApproval| {
+                    let mut inbox = open_inbox(&path).unwrap();
+                    inbox.insert(bystander.clone(), now).unwrap();
+                    if case == "bound" {
+                        inbox
+                            .bind_payment(
+                                PaymentRecoveryContext {
+                                    profile: "operator",
+                                    chain: server.context.chain_id,
+                                    requirements: server
+                                        .security_profile()
+                                        .protection_requirements(),
+                                    policy: server.current_mainnet_policy().unwrap(),
+                                    operation: Some((*handle.id().as_bytes(), now + 301_000)),
+                                },
+                                entry.clone(),
+                                now,
+                            )
+                            .unwrap();
+                    } else {
+                        inbox.insert(entry.clone(), now).unwrap();
+                    }
+                    Ok(entry)
+                },
+            },
+        );
+        drop(armed);
+        assert!(
+            matches!(result, Err(ProducerError::Durable(ref error))
+            if error.code() == "submission.record_unavailable"
+            && error.to_string().ends_with("policy window-state store I/O error: Interrupted")),
+            "the original open failure returns: {case}"
+        );
+        assert!(
+            ApprovalStatus::new(&server.window_store, server.security_profile())
+                .find_by_operation(handle.id())
+                .unwrap()
+                .is_none()
+        );
+        let inbox = open_inbox(&path).unwrap();
+        assert!(
+            inbox.get(&bystander.approval_nonce).is_some(),
+            "late unprotected bystander survives: {case}"
+        );
+        assert_eq!(
+            inbox.get(&candidate.approval_nonce).is_some(),
+            case != "disposable",
+            "no-record cleanup preserves protected candidates: {case}"
+        );
+        assert_eq!(
+            inbox.has_recovery_binding(&candidate.approval_nonce),
+            case == "bound"
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+fn replace_preserves_bound_work_before_insert() {
+    use crate::tools::common::tests::mainnet::Fixture;
+    use stellar_agent_core::approval::store::PaymentRecoveryContext;
+    let f = Fixture::new(|raw| raw);
+    let server = &f.server;
+    let prepared = server
+        .prepare_entry(
+            BusinessId::parse("replace-bound").unwrap(),
+            Preparation::Envelope([3; 32]),
+        )
+        .unwrap();
+    let handle = server
+        .prepared_envelope(
+            Some(&prepared),
+            OperationTool::StellarPay,
+            OperationKind::Pay,
+            f.envelope.envelope_xdr().into(),
+        )
+        .unwrap()
+        .handle
+        .unwrap();
+    let path = server.resolve_approval_dir().unwrap().join("operator.toml");
+    let now = server.clock.now_unix_ms().unwrap();
+    let make = || {
+        PendingApproval::new_payment_pending_until(
+            handle.envelope_xdr().unwrap().into(),
+            "1000".into(),
+            now,
+            now + 300_000,
+            now,
+            None,
+        )
+        .unwrap()
+    };
+    let bound = make();
+    let orphan = make();
+    {
+        let mut inbox = open_inbox(&path).unwrap();
+        inbox
+            .bind_payment(
+                PaymentRecoveryContext {
+                    profile: "operator",
+                    chain: server.context.chain_id,
+                    requirements: server.security_profile().protection_requirements(),
+                    policy: server.current_mainnet_policy().unwrap(),
+                    operation: Some((*handle.id().as_bytes(), now + 301_000)),
+                },
+                bound.clone(),
+                now,
+            )
+            .unwrap();
+        inbox.insert(orphan.clone(), now).unwrap();
+    }
+    let result = crate::server::WalletServer::start_approval(
+        server,
+        Some(&handle),
+        ApprovedKind::Payment,
+        None,
+        PolicyDecision::RequireApproval,
+        Unlinked::Replace,
+        |path, view, _| linked_entry(path, &view.record.nonce).map(Ok::<_, &str>),
+        Staged {
+            build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                let inbox = open_inbox(&path).unwrap();
+                assert!(
+                    inbox.get(&orphan.approval_nonce).is_none(),
+                    "Replace sweeps before build"
+                );
+                assert!(
+                    inbox.has_recovery_binding(&bound.approval_nonce),
+                    "Replace keeps the binding before build"
+                );
+                assert_eq!(
+                    serde_json::to_value(inbox.get(&bound.approval_nonce)).unwrap(),
+                    serde_json::to_value(Some(&bound)).unwrap(),
+                    "Replace keeps the bound payload before build"
+                );
+                Err::<PendingApproval, _>("stop before insertion")
+            },
+            insert: Ok::<_, &str>,
+        },
+    );
+    assert!(matches!(result, Ok(Err("stop before insertion"))));
+}

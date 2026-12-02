@@ -133,46 +133,9 @@ fn refusal(error: &WalletError) -> CallToolResult {
     crate::tools::common::ledger_err_result(error)
 }
 
-fn approval_io(error: std::io::Error) -> WalletError {
-    record_error(&ApprovalError::Io {
-        kind: error.kind(),
-        source: error,
-    })
-}
-
-/// Serializes orphan cleanup and record opening across producer processes.
-/// The guard precedes the inbox, audit mutex and window locks. Consent paths
-/// never acquire it, so they can release the inbox while a producer waits.
-fn producer_lock(
-    path: &std::path::Path,
-) -> Result<stellar_agent_core::file_lock::HeldFileLock, WalletError> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).read(true).write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let attempts = DEFAULT_RETRY_ATTEMPTS.max(1);
-    let mut attempt = 0_u32;
-    loop {
-        attempt += 1;
-        let file = options.open(path).map_err(approval_io)?;
-        match stellar_agent_core::file_lock::HeldFileLock::try_lock(file) {
-            Ok(guard) => return Ok(guard),
-            Err(std::fs::TryLockError::WouldBlock) if attempt < attempts => {
-                std::thread::sleep(DEFAULT_RETRY_BACKOFF);
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(WalletError::Approval(ApprovalFailure::WriterLocked {
-                    detail:
-                        "another preparation is opening an approval; retry the same business id"
-                            .to_owned(),
-                }));
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(approval_io(error)),
-        }
-    }
+/// Delegates the MCP's bounded producer wait to the shared inbox guard.
+fn producer_lock(path: &std::path::Path) -> Result<operation_entry::ApprovalProducer, WalletError> {
+    operation_entry::ApprovalProducer::acquire(path, operation_entry::ProducerWait::Bounded)
 }
 
 fn open_inbox(path: &std::path::Path) -> Result<PendingApprovalStore, WalletError> {
@@ -197,66 +160,11 @@ fn linked_entry_in(
     })
 }
 
-/// Removes live unattested entries of this intent only when authenticated
-/// status proves that no durable record names their nonce.
-fn remove_orphans(
-    store: &mut PendingApprovalStore,
-    status: &ApprovalStatus<'_>,
-    handle: &OperationHandle,
-) -> Result<(), WalletError> {
-    let envelope = handle
-        .envelope_xdr()
-        .map(operation_entry::unsigned_envelope_sha256)
-        .map(|digest| stellar_agent_core::hex::encode(&digest));
-    let now = stellar_agent_core::timefmt::now_unix_ms().map_err(|error| {
-        WalletError::Approval(ApprovalFailure::ClockError {
-            detail: error.to_string(),
-        })
-    })?;
-    for view in store.snapshot(now) {
-        let Some(stored) = store.get(&view.approval_nonce) else {
-            continue;
-        };
-        let matches = match &stored.kind {
-            ApprovalKind::PaymentSimulated {
-                envelope_sha256_hex,
-                ..
-            }
-            | ApprovalKind::ClaimSimulated {
-                envelope_sha256_hex,
-                ..
-            }
-            | ApprovalKind::TrustlineSimulated {
-                envelope_sha256_hex,
-                ..
-            } => envelope.as_ref() == Some(envelope_sha256_hex),
-            ApprovalKind::X402Payment { intent_digest, .. } => {
-                *intent_digest == handle.intent().intent_digest()
-            }
-            _ => false,
-        };
-        if view.expired
-            || stored.attestation_blob_b64.is_some()
-            || !matches
-            || status
-                .find_by_nonce(&view.approval_nonce)
-                .map_err(operation_entry::operation_refusal)?
-                .is_some()
-        {
-            continue;
-        }
-        store
-            .remove(&view.approval_nonce)
-            .map_err(|error| record_error(&error))?;
-    }
-    Ok(())
-}
-
 /// How a durable producer treats an inbox entry that no durable record names.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Unlinked {
-    /// The entry is an orphan: live unattested entries of the operation are
-    /// removed before insertion, and after a refused open without a record.
+    /// Disposable unbound entries of the caller's kind and exact subject may
+    /// be removed before insertion and after a refused open without a record.
     Replace,
     /// The entry is recoverable work under its recovery binding. It stays
     /// whenever the open's outcome is unresolved, and the entry the producer
@@ -335,16 +243,20 @@ impl From<WalletError> for ProducerError {
 
 impl WalletServer {
     /// Reuses or opens the durable approval for an x402 operation.
+    /// `subject` comes from the request, including its protocol and home domain;
+    /// the operation's intent digest cannot reconstruct it.
     #[cfg(feature = "mainnet-write")]
     pub(crate) fn x402_pending_approval(
         &self,
         handle: Option<&OperationHandle>,
+        subject: [u8; 32],
         decision: PolicyDecision,
         write: impl InboxWrite<Error = WalletError>,
     ) -> Result<PendingApproval, WalletError> {
         self.start_approval(
             handle,
             ApprovedKind::X402Payment,
+            Some(subject),
             decision,
             Unlinked::Replace,
             |path, view, _| linked_entry(path, &view.record.nonce).map(Ok),
@@ -370,6 +282,7 @@ impl WalletServer {
         self.start_approval(
             handle,
             kind,
+            None,
             decision,
             Unlinked::Replace,
             |path, view, _| linked_entry(path, &view.record.nonce).map(Ok),
@@ -411,6 +324,7 @@ impl WalletServer {
         match self.start_approval(
             handle,
             ApprovedKind::Payment,
+            None,
             decision,
             Unlinked::Recover,
             |path, view, handle| self.linked_payment(path, view, handle, interval),
@@ -549,10 +463,15 @@ impl WalletServer {
     /// `linked` runs, a revoked record refuses with `approval.revoked`
     /// before the reacquisition, and a new entry is stored only after its record opens
     /// and reserves (see [`Self::admit_approval`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "caller subject and producer mode are explicit"
+    )]
     fn start_approval<E, W: InboxWrite<Error = E>>(
         &self,
         handle: Option<&OperationHandle>,
         kind: ApprovedKind,
+        subject: Option<[u8; 32]>,
         decision: PolicyDecision,
         unlinked: Unlinked,
         linked: impl Fn(
@@ -584,8 +503,48 @@ impl WalletServer {
             open_with_retry(&path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
                 .map_err(ProducerError::Inbox)?,
         );
-        let _producer = producer_lock(&directory.join(format!("{name}.producer.lock")))?;
+        let producer = producer_lock(&path)?;
         let status = ApprovalStatus::new(&self.window_store, self.security_profile());
+        let cleanup = |only_nonce: Option<&str>| -> Result<(), WalletError> {
+            let Some(subject) = subject.or_else(|| {
+                handle
+                    .envelope_xdr()
+                    .map(stellar_agent_core::approval::subject::approval_subject_classic)
+            }) else {
+                return Ok(());
+            };
+            let convention = if handle.intent().kind()
+                == stellar_agent_network::policy_state::SlotKind::Canonical
+            {
+                stellar_agent_core::approval::subject::SubjectKind::IntentDigest
+            } else {
+                stellar_agent_core::approval::subject::SubjectKind::EnvelopeText
+            };
+            let inbox = open_inbox(&path)?;
+            // An empty inbox needs no cleanup clock; insertion reads its own clock.
+            if inbox.is_empty() {
+                return Ok(());
+            }
+            let now = self.clock.now_unix_ms().map_err(|error| {
+                WalletError::Approval(ApprovalFailure::ClockError {
+                    detail: error.to_string(),
+                })
+            })?;
+            producer
+                .remove_disposable_orphans(
+                    inbox,
+                    &status,
+                    stellar_agent_core::approval::witness::ApprovalExpectation { kind, subject },
+                    convention,
+                    &stellar_agent_core::approval::AttestationBinding::new(
+                        &name,
+                        self.context.chain_id.caip2_str(),
+                    ),
+                    only_nonce,
+                    now,
+                )
+                .map(drop)
+        };
         let published =
             stellar_agent_network::policy_state::approvals::delivery_enforced(&name, kind);
         if let Some(view) = status
@@ -609,8 +568,7 @@ impl WalletServer {
             return Err(operation_entry::approval_requires_prepared().into());
         }
         if unlinked == Unlinked::Replace {
-            let mut pending = open_inbox(&path)?;
-            remove_orphans(&mut pending, &status, handle)?;
+            cleanup(None)?;
         }
         let intent =
             if handle.intent().kind() == stellar_agent_network::policy_state::SlotKind::Canonical {
@@ -654,16 +612,14 @@ impl WalletServer {
         };
         match status.find_by_operation(handle.id()) {
             Ok(Some(view)) if view.record.nonce != entry.approval_nonce => {
-                open_inbox(&path)?
-                    .remove(&entry.approval_nonce)
-                    .map_err(|error| record_error(&error))?;
+                if cleanup(Some(&entry.approval_nonce)).is_err() {
+                    return Err(error.into());
+                }
                 return linked(&path, &view, handle).map_err(Into::into);
             }
             Ok(None) if unlinked == Unlinked::Replace => {
-                // A failed cleanup leaves an orphan for the next retry.
-                if let Ok(mut pending) = open_inbox(&path) {
-                    let _ = pending.remove(&entry.approval_nonce);
-                }
+                // Discard a failed cleanup; the next attempt reopens the surviving image.
+                let _ = cleanup(Some(&entry.approval_nonce));
             }
             // A matching or unreadable outcome keeps the entry for retry.
             _ => {}
@@ -1784,7 +1740,7 @@ mod tests {
     #[test]
     fn producer_lock_uses_the_inbox_retry_budget() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("producer.lock");
+        let path = directory.path().join("operator.toml");
         let held = producer_lock(&path).unwrap();
         let start = std::time::Instant::now();
         let result = producer_lock(&path);
@@ -2119,7 +2075,8 @@ mod tests {
             )
             .unwrap()
         };
-        let orphan = make();
+        let mut orphan = make();
+        operation_entry::stage_pending(&mut orphan, Some(&intent), 300_000).unwrap();
         let mut unrelated = make();
         if let ApprovalKind::PaymentSimulated {
             envelope_sha256_hex,
@@ -2137,6 +2094,36 @@ mod tests {
                 .insert(unrelated.clone(), unrelated.created_at_unix_ms)
                 .unwrap();
         }
+        let held =
+            operation_entry::ApprovalProducer::acquire(&path, operation_entry::ProducerWait::Once)
+                .unwrap();
+        let blocked = server.start_approval(
+            Some(&handle),
+            ApprovedKind::Payment,
+            None,
+            PolicyDecision::RequireApproval,
+            Unlinked::Replace,
+            |path, view, _| linked_entry(path, &view.record.nonce).map(Ok::<_, ApprovalError>),
+            Staged {
+                build: |stored: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                    let mut entry = make();
+                    operation_entry::stage_pending(&mut entry, stored, 300_000).unwrap();
+                    Ok::<_, ApprovalError>(entry)
+                },
+                insert: |entry: PendingApproval| {
+                    open_inbox(&path)
+                        .unwrap()
+                        .insert(entry.clone(), entry.created_at_unix_ms)
+                        .unwrap();
+                    Ok(entry)
+                },
+            },
+        );
+        assert!(
+            matches!(blocked, Err(ProducerError::Durable(error)) if error.code() == "approval.writer_locked"),
+            "MCP start uses the shared inbox sibling lock before selection"
+        );
+        drop(held);
         let result = server.classic_pending_approval(
             Some(&handle),
             ApprovedKind::Payment,
@@ -2154,8 +2141,12 @@ mod tests {
                     Ok(entry)
                 },
                 insert: |entry: PendingApproval| {
-                    open_inbox(&path)
-                        .unwrap()
+                    assert!(matches!(operation_entry::ApprovalProducer::acquire(&path, operation_entry::ProducerWait::Once), Err(error) if error.code() == "approval.writer_locked"), "MCP holds the shared producer through insertion");
+                    let writer = crate::tools::value_audit::require_value_audit_writer(server.security_profile(), &server.profile_name_for_approval(), server.audit_binding).unwrap();
+                    assert!(writer.try_lock().is_ok(), "MCP releases its writer before opening inbox");
+                    let inbox = open_inbox(&path);
+                    assert!(inbox.is_ok(), "cleanup releases its inbox before insertion");
+                    inbox.unwrap()
                         .insert(entry.clone(), entry.created_at_unix_ms)
                         .unwrap();
                     Ok(entry)
@@ -2215,12 +2206,333 @@ mod tests {
             repeated.approval_nonce, result.approval_nonce,
             "restart adopts durable winner"
         );
+        {
+            use crate::tools::common::tests::mainnet::Fixture;
+            use stellar_agent_core::approval::store::PaymentRecoveryContext;
+            for mode in [Unlinked::Replace, Unlinked::Recover] {
+                for case in [
+                    "attested",
+                    "bound",
+                    "disposable",
+                    "before-rename",
+                    "after-rename",
+                ] {
+                    let bound = case == "bound";
+                    let f = Fixture::new(|raw| raw);
+                    let server = &f.server;
+                    let _unpublished = stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::new(
+                    &server.profile_name_for_approval(), ApprovedKind::Payment,
+                );
+                    let prepared = server
+                        .prepare_entry(
+                            BusinessId::parse("bound-loser").unwrap(),
+                            Preparation::Envelope([3; 32]),
+                        )
+                        .unwrap();
+                    let handle = server
+                        .prepared_envelope(
+                            Some(&prepared),
+                            OperationTool::StellarPay,
+                            OperationKind::Pay,
+                            f.envelope.envelope_xdr().to_owned(),
+                        )
+                        .unwrap()
+                        .handle
+                        .unwrap();
+                    let path = server.resolve_approval_dir().unwrap().join("operator.toml");
+                    let parent = path.parent().unwrap().to_path_buf();
+                    let moved = parent.with_file_name("surviving-producer-inbox");
+                    let now = server.clock.now_unix_ms().unwrap();
+                    let make = || {
+                        PendingApproval::new_payment_pending_until(
+                            handle.envelope_xdr().unwrap().into(),
+                            "1000".into(),
+                            now,
+                            now + 300_000,
+                            now,
+                            None,
+                        )
+                        .unwrap()
+                    };
+                    let winner = make();
+                    let bystander = make();
+                    let mut loser = make();
+                    if case == "attested" {
+                        loser.attestation_blob_b64 = Some("retained-attestation".into());
+                    }
+                    let result = server.start_approval(
+                        Some(&handle),
+                        ApprovedKind::Payment,
+                        None,
+                        PolicyDecision::RequireApproval,
+                        mode,
+                        |path, view, _| {
+                            linked_entry(path, &view.record.nonce).map(Ok::<_, ApprovalError>)
+                        },
+                        Staged {
+                            build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                                Ok::<_, ApprovalError>(loser.clone())
+                            },
+                            insert: |entry: PendingApproval| {
+                                let mut inbox = open_inbox(&path).unwrap();
+                                inbox.insert(winner.clone(), now).unwrap();
+                                inbox.insert(bystander.clone(), now).unwrap();
+                                if bound {
+                                    inbox
+                                        .bind_payment(
+                                            PaymentRecoveryContext {
+                                                profile: "operator",
+                                                chain: server.context.chain_id,
+                                                requirements: server
+                                                    .security_profile()
+                                                    .protection_requirements(),
+                                                policy: server.current_mainnet_policy().unwrap(),
+                                                operation: Some((
+                                                    *handle.id().as_bytes(),
+                                                    now + 301_000,
+                                                )),
+                                            },
+                                            entry.clone(),
+                                            now,
+                                        )
+                                        .unwrap();
+                                } else {
+                                    inbox.insert(entry.clone(), now).unwrap();
+                                }
+                                drop(inbox);
+                                let facts = server
+                                    .approval_facts(&winner, &handle, ApprovedKind::Payment)
+                                    .unwrap();
+                                server
+                                    .approval_step(|recorder| {
+                                        recorder
+                                            .open_pending(
+                                                handle.id(),
+                                                &facts,
+                                                PolicyDecision::RequireApproval,
+                                            )
+                                            .map_err(operation_entry::operation_refusal)
+                                    })
+                                    .unwrap();
+                                if matches!(case, "before-rename" | "after-rename") {
+                                    use stellar_agent_core::approval::store::persist_test_seam::{
+                                        self, Step,
+                                    };
+                                    let step = if case == "before-rename" {
+                                        Step::TemporarySynced
+                                    } else {
+                                        Step::Renamed
+                                    };
+                                    let (from, to) = (parent.clone(), moved.clone());
+                                    persist_test_seam::on_step(&path, step, move || {
+                                        std::fs::rename(from, to).unwrap()
+                                    });
+                                }
+                                Ok(entry)
+                            },
+                        },
+                    );
+                    if matches!(case, "before-rename" | "after-rename") {
+                        assert!(
+                            matches!(&result, Err(ProducerError::Durable(error)) if error.to_string().contains("the operation already links another approval")),
+                            "cleanup failure preserves the original conflicting-open error"
+                        );
+                        std::fs::rename(&moved, &parent).unwrap();
+                        let inbox = open_inbox(&path).unwrap();
+                        assert_eq!(
+                            inbox.get(&loser.approval_nonce).is_some(),
+                            case == "before-rename",
+                            "failed cleanup releases its store and preserves the surviving atomic image"
+                        );
+                        assert!(inbox.get(&winner.approval_nonce).is_some());
+                        assert!(inbox.get(&bystander.approval_nonce).is_some());
+                        continue;
+                    }
+                    assert!(matches!(result, Ok(Ok(_))), "concurrent winner");
+                    let selected = result.ok().and_then(Result::ok).unwrap();
+                    assert_eq!(selected.approval_nonce, winner.approval_nonce);
+                    let inbox = open_inbox(&path).unwrap();
+                    assert!(
+                        inbox.get(&bystander.approval_nonce).is_some(),
+                        "loser cleanup does not sweep a different unreferenced nonce"
+                    );
+                    assert_eq!(
+                        serde_json::to_value(inbox.get(&loser.approval_nonce)).unwrap(),
+                        serde_json::to_value(if case == "disposable" {
+                            None
+                        } else {
+                            Some(&loser)
+                        })
+                        .unwrap(),
+                        "only disposable losers are removed in both modes"
+                    );
+                    assert_eq!(inbox.has_recovery_binding(&loser.approval_nonce), bound);
+                }
+            }
+        }
+        for authenticated in [false, true] {
+            use sha2::Digest as _;
+            let mut f = Fixture::new(|raw| raw);
+            let fail_clock = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let clock_flag = fail_clock.clone();
+            let original_clock = f.server.clock.clone();
+            f.server.clock =
+                std::sync::Arc::new(stellar_agent_core::timefmt::MockClock::new(move || {
+                    if clock_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        Err(
+                            stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                                detail: "cleanup clock unavailable".into(),
+                                source: None,
+                            },
+                        )
+                    } else {
+                        original_clock.now_unix_ms()
+                    }
+                }));
+            let server = &f.server;
+            let requirements = f.requirements();
+            let digest =
+                stellar_agent_x402::exact::intent_digest(&requirements, f.envelope.source())
+                    .unwrap();
+            let root = stellar_agent_x402::exact::payment_root(&requirements, f.envelope.source())
+                .unwrap();
+            let handle = server
+                .x402_entry(
+                    "stellar:mainnet",
+                    Some("exact-x402-subject"),
+                    if authenticated {
+                        OperationTool::X402AuthenticatedPayment
+                    } else {
+                        OperationTool::X402CreatePayment
+                    },
+                    if authenticated {
+                        OperationKind::X402AuthenticatedPayment
+                    } else {
+                        OperationKind::X402Payment
+                    },
+                    digest,
+                    stellar_agent_network::policy_state::X402Intent {
+                        network: requirements.network,
+                        asset: requirements.asset,
+                        payer: f.envelope.source().into(),
+                        pay_to: requirements.pay_to,
+                        amount: requirements.amount,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            let domain = authenticated.then(|| "merchant.example".to_owned());
+            let make = |domain| {
+                PendingApproval::new_x402_pending(
+                    &sha2::Sha256::digest(server.context.network_passphrase().as_bytes()).into(),
+                    &root,
+                    domain,
+                    stellar_agent_core::approval::process_uid_for_attestation().unwrap(),
+                    300_000,
+                )
+                .unwrap()
+            };
+            let orphan = make(domain.clone());
+            let foreign_domain = make(Some("foreign.example".into()));
+            let foreign_protocol = make((!authenticated).then(|| "merchant.example".into()));
+            let path = server.resolve_approval_dir().unwrap().join("operator.toml");
+            let now = server.clock.now_unix_ms().unwrap();
+            {
+                let mut inbox = open_inbox(&path).unwrap();
+                for entry in [&orphan, &foreign_domain, &foreign_protocol] {
+                    inbox.insert(entry.clone(), now).unwrap();
+                }
+            }
+            let subject = if authenticated {
+                stellar_agent_core::approval::subject::approval_subject_x402_authenticated(
+                    &digest,
+                    "merchant.example",
+                )
+            } else {
+                stellar_agent_core::approval::subject::approval_subject_x402(&digest)
+            };
+            let before = std::fs::read(&path).unwrap();
+            let missing = server.start_approval(
+                Some(&handle),
+                ApprovedKind::X402Payment,
+                None,
+                PolicyDecision::RequireApproval,
+                Unlinked::Replace,
+                |path, view, _| linked_entry(path, &view.record.nonce).map(Ok::<_, &'static str>),
+                Staged {
+                    build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                        Err::<PendingApproval, _>("missing expectation")
+                    },
+                    insert: Ok::<_, &'static str>,
+                },
+            );
+            assert!(
+                matches!(missing, Ok(Err("missing expectation"))),
+                "missing subject reaches the builder without cleanup"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            fail_clock.store(true, std::sync::atomic::Ordering::SeqCst);
+            let clock_error = server.start_approval(
+                Some(&handle),
+                ApprovedKind::X402Payment,
+                Some(subject),
+                PolicyDecision::RequireApproval,
+                Unlinked::Replace,
+                |path, view, _| linked_entry(path, &view.record.nonce).map(Ok::<_, &'static str>),
+                Staged {
+                    build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                        Err::<PendingApproval, _>("clock must refuse before build")
+                    },
+                    insert: Ok::<_, &'static str>,
+                },
+            );
+            assert!(
+                matches!(clock_error, Err(ProducerError::Durable(ref error)) if error.code() == "approval.clock_error" && error.to_string().contains("cleanup clock unavailable")),
+                "cleanup preserves the clock refusal"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            fail_clock.store(false, std::sync::atomic::Ordering::SeqCst);
+            let result = server.x402_pending_approval(
+                Some(&handle),
+                subject,
+                PolicyDecision::RequireApproval,
+                Staged {
+                    build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                        Ok::<_, WalletError>(make(domain.clone()))
+                    },
+                    insert: |entry: PendingApproval| {
+                        open_inbox(&path)
+                            .unwrap()
+                            .insert(entry.clone(), now)
+                            .unwrap();
+                        Ok(entry)
+                    },
+                },
+            );
+            assert!(
+                result.is_ok(),
+                "exact caller subject reaches the x402 producer"
+            );
+            let inbox = open_inbox(&path).unwrap();
+            assert!(
+                inbox.get(&orphan.approval_nonce).is_none(),
+                "x402 adapter removes the exact orphan"
+            );
+            assert!(
+                inbox.get(&foreign_domain.approval_nonce).is_some(),
+                "other home domain survives the adapter"
+            );
+            assert!(
+                inbox.get(&foreign_protocol.approval_nonce).is_some(),
+                "other protocol survives the adapter"
+            );
+        }
     }
 
     #[test]
     fn producer_lock_acquires_when_the_holder_releases_between_attempts() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("producer.lock");
+        let path = directory.path().join("operator.toml");
         let held = producer_lock(&path).unwrap();
         let release = std::thread::spawn(move || {
             std::thread::sleep(DEFAULT_RETRY_BACKOFF + DEFAULT_RETRY_BACKOFF / 2);

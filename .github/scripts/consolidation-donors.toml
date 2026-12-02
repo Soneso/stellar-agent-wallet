@@ -1,7 +1,7 @@
 # The consolidation donor manifest. check-consolidation.py checks it; see its docstring.
 schema = 1
 baseline = "0ddf274f0b36d964e19a1ba7e3898157115caa8e"
-landed = ["consolidation-gates", "consolidation-donors", "protection-requirements", "signed-policy-chain-binding", "feature-independent-policy-verification", "admission-before-effects", "audit-acquisition-core", "chain-aware-endpoint-probes", "enrollment-signer-ceremony", "key-scope-signer-binding", "witness-readiness-fee-caps", "checked-write-context", "operation-provenance-storage", "exposure-accounting", "pre-send-recorder-core", "policy-views-floors", "smart-account-definition-validation", "toolset-grant-evidence", "strict-funding-entries"]
+landed = ["consolidation-gates", "consolidation-donors", "protection-requirements", "signed-policy-chain-binding", "feature-independent-policy-verification", "admission-before-effects", "audit-acquisition-core", "chain-aware-endpoint-probes", "enrollment-signer-ceremony", "key-scope-signer-binding", "witness-readiness-fee-caps", "checked-write-context", "operation-provenance-storage", "integrity-notices-reset", "exposure-accounting", "pre-send-recorder-core", "policy-views-floors", "approval-consumption-store", "approval-recovery-migration", "approval-producer-exclusion", "smart-account-definition-validation", "toolset-grant-evidence", "strict-funding-entries"]
 
 # Changes in merge order.
 change = [
@@ -26,7 +26,8 @@ change = [
   {key = "policy-views-floors", depends = ["feature-independent-policy-verification", "exposure-accounting"], change = "Share policy views and floors on the observed account and the core counterparty allowlist; standard excess denies and protected excess requires approval."},
   {key = "approval-consumption-store", depends = ["operation-provenance-storage"], change = "Share approval witness, durable and store consumption so spent authority survives collection, restore and restart."},
   {key = "approval-recovery-migration", depends = ["approval-consumption-store"], change = "Carry protection through approval recovery and version migration; wrong or ambiguous links refuse."},
-  {key = "approval-reuse-orphans", depends = ["approval-recovery-migration"], change = "Give approval reuse and orphan coordination one owner so concurrent reuse yields one authority."},
+  {key = "approval-producer-exclusion", depends = ["approval-recovery-migration"], change = "Share producer exclusion and authenticated disposable-orphan cleanup across approval producers."},
+  {key = "approval-reuse-orphans", depends = ["approval-producer-exclusion"], change = "Give approval reuse and orphan coordination one owner so concurrent reuse yields one authority."},
   {key = "consent-publication", depends = ["audit-acquisition-core", "approval-reuse-orphans"], change = "Share the publication and consent transaction and the decision-time helper in both builds; a delivery failure blocks the signer."},
   {key = "passkey-chain-verification", depends = ["feature-independent-policy-verification", "approval-recovery-migration", "consent-publication"], change = "Verify passkey assertions and attestations against the actual chain, origin and credential."},
   {key = "local-consent-admission", depends = ["passkey-chain-verification"], change = "Apply protected admission to the core views, the approval UI listener and the approve commands; operator status stays exempt and non-consuming."},
@@ -171,8 +172,8 @@ scanner = [
 # inline module block. Each row names the file Rust loads and its class.
 module_form = [
   {file = "crates/stellar-agent-cli/src/commands/approve/run.rs", line = 1719, target = "crates/stellar-agent-cli/src/commands/approve/run/tests/durable/publication.rs", class = "test"},
-  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1204, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
-  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1206, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1211, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1213, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
   {file = "crates/stellar-agent-mpp/src/store.rs", line = 1801, target = "crates/stellar-agent-mpp/src/store/tests/generation.rs", class = "test"},
   {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6943, target = "crates/stellar-agent-network/src/policy_state/operations/tests/ephemeral.rs", class = "test"},
   {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6944, target = "crates/stellar-agent-network/src/policy_state/operations/tests/progress.rs", class = "test"},
@@ -631,6 +632,36 @@ symbols = []
 scope = ["crates/stellar-agent-cli/src/common/mainnet_confirm.rs", "crates/stellar-agent-mcp/src/tools/business_entry.rs"]
 reason = "Browser and MCP response handling are retained."
 pending_expansion = "Unresolved: the local orphan, reuse and store-transition bodies, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+
+[[donor]]
+key = "approval-producer-guard"
+summary = "One producer lock implementation and bounded wait policy."
+owner = "approval-producer-exclusion"
+deletes = "execution-approval-wrapper-removal"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/operation_entry/approval_reuse.rs", "crates/stellar-agent-network/src/operation_entry/preparation.rs", "crates/stellar-agent-network/src/operation_entry.rs", "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", "crates/stellar-agent-mcp/src/tools/business_entry.rs"]
+single = "acquire"
+retain = ["fn approval_producer_lock", "fn producer_lock"]
+delegates_to = "ApprovalProducer::acquire"
+sequences = [["OpenOptions::new", "HeldFileLock::try_lock"]]
+reason = "The original durable-approval-reuse row owns the baseline spans. These empty claims check the shared guard and its adapters; behavioral tests check both CLI starts and MCP modes."
+
+[[donor]]
+key = "approval-orphan-classifier"
+summary = "One authenticated disposable-orphan classifier and removal body."
+owner = "approval-producer-exclusion"
+deletes = "execution-approval-wrapper-removal"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/operation_entry/approval_reuse.rs", "crates/stellar-agent-network/src/operation_entry/preparation.rs", "crates/stellar-agent-network/src/operation_entry.rs", "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", "crates/stellar-agent-mcp/src/tools/business_entry.rs"]
+single = "remove_disposable_orphans"
+retain = ["fn remove_orphans", "fn start_approval"]
+delegates_to = "remove_disposable_orphans"
+sequences = [["snapshot", "attestation_blob_b64", "remove"]]
+reason = "The original durable-approval-reuse row owns the baseline spans. These empty claims check cleanup only; winner validation and full reconciliation remain with that original owner."
 
 [[donor]]
 key = "policy-dispatch-adapters"

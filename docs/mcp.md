@@ -449,7 +449,8 @@ Repeated preparation of the same envelope under the same verified policy,
 profile, chain, and retained operation returns the original approval nonce and
 interval. An attestation already recorded on that approval stays unchanged.
 The preparation may issue a new protocol nonce for committing that envelope.
-A preparation that finds the approval producer lock held refuses with
+A preparation tries the approval producer lock five times, with 20 milliseconds
+between attempts. If it stays held, preparation refuses with
 `approval.writer_locked`; retry with the same `business_id`.
 When the operation's linked approval entry is gone, the preparation refuses
 with `approval.not_found` and, except in the case below, the business id

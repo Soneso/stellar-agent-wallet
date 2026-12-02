@@ -175,12 +175,12 @@ mod producers {
     }
 
     /// Both x402 producers run under the compiled kind capabilities. A
-    /// commit fault removes the unattested inbox orphan of the intent. A
+    /// commit fault removes the unattested inbox orphan of the exact subject. A
     /// fault before the record commits answers `submission.record_unavailable`
     /// and stores no record. A fault after the counter leaves the committed
     /// record, and admission continues with it: the call answers `ok` with
     /// that record's nonce and keeps its inbox entry. A retry answers with
-    /// the same record and leaves one inbox entry.
+    /// the same record and retains the two foreign-subject entries beside it.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -230,6 +230,26 @@ mod producers {
                     .unwrap()
                     .insert(orphan.clone(), now_ms())
                     .unwrap();
+                let mut foreign = Vec::new();
+                for domain in [
+                    Some("other.example".to_owned()),
+                    (!authenticated).then(|| HOME.to_owned()),
+                ] {
+                    let entry = PendingApproval::new_x402_pending(
+                        &sha2::Sha256::digest(run.f.server.context.network_passphrase().as_bytes())
+                            .into(),
+                        &root,
+                        domain,
+                        stellar_agent_core::approval::process_uid_for_attestation().unwrap(),
+                        300_000,
+                    )
+                    .unwrap();
+                    PendingApprovalStore::open(store_path(&run.f))
+                        .unwrap()
+                        .insert(entry.clone(), now_ms())
+                        .unwrap();
+                    foreign.push(entry.approval_nonce);
+                }
                 let crash = arm_accounting_fault(fault);
                 let mut first = run.args(HOME, None);
                 first.business_id = args.business_id.clone();
@@ -237,8 +257,14 @@ mod producers {
                 drop(crash);
                 assert!(
                     stored_approval(&run.f, &orphan.approval_nonce).is_none(),
-                    "x402 orphans are removed by intent digest"
+                    "x402 orphans are removed by the exact request subject"
                 );
+                for nonce in foreign {
+                    assert!(
+                        stored_approval(&run.f, &nonce).is_some(),
+                        "other domains and the other x402 protocol survive through the real delegate"
+                    );
+                }
                 let status = ApprovalStatus::new(
                     &run.f.server.window_store,
                     run.f.server.security_profile(),
@@ -286,7 +312,7 @@ mod producers {
                         .unwrap()
                         .snapshot(now_ms())
                         .len(),
-                    1
+                    3
                 );
             }
         }

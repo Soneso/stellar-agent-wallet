@@ -1223,6 +1223,7 @@ impl WalletServer {
                 };
                 let entry = self.x402_pending_approval(
                     entry.as_ref(),
+                    approval_subject_x402_authenticated(&digest, &args.home_domain),
                     dispatch.audit_decision(),
                     crate::tools::business_entry::Staged {
                         build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {

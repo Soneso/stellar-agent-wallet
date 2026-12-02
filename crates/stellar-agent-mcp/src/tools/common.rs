@@ -9292,6 +9292,14 @@ pub(crate) mod tests {
                 self.server
                     .x402_pending_approval(
                         Some(&handle),
+                        stellar_agent_core::approval::mainnet_consent_subject(
+                            entry,
+                            &stellar_agent_core::approval::AttestationBinding::new(
+                                "operator",
+                                "stellar:mainnet",
+                            ),
+                        )
+                        .unwrap(),
                         stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
                         crate::tools::business_entry::Staged {
                             build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {

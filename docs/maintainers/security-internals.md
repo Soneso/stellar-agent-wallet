@@ -393,6 +393,8 @@ The existing sidecar lock covers lookup and insertion. Both sections share the
 synced temporary file and atomic replacement. Operation maintenance completes
 before the approval store opens. No network call, signing key read, or operation
 write runs under the approval lock.
+Producer cleanup preserves every recovery-bound nonce, including terminal or
+payload-inconsistent bindings. The read-only binding query grants no reuse authority.
 
 Opening the store refuses a malformed binding and duplicate keys or nonces.
 Each binding's creation time, expiry, and subject are checked against its
@@ -3091,7 +3093,8 @@ Full-facts requests still compare the tombstone digest.
 Canonical pending entries use `IntentDigest` before insertion and retain their
 original challenge envelope and signed timestamps. Their durable record uses the
 signed interval as its rule TTL, including explicit deadline clipping.
-Orphan recovery compares the retained envelope hash and preserves linked entries.
+Orphan cleanup compares the retained envelope subject, expected kind and subject
+convention. It preserves recovery bindings, attestations and durable references.
 The MCP payment producer keeps its separate payment-recovery path.
 
 The authenticated intent handoff resolves the inbox nonce, approval record and
@@ -3143,12 +3146,16 @@ Concurrent calls can each append because the recorder returns no changed flag.
 
 The CLI mainnet ceremony under an approval rule produces these records.
 The ceremony refuses an approval rule without an operation record.
-Before it parks an entry, it reads the record by operation. Without one, it
-removes the unattested live value entries of the operation's envelope that no
-record names. It then parks the new entry and opens the record with the
+Ordinary CLI admission reads the record by operation before parking an entry.
+Without one, it removes only live, unattested value orphans matching the caller's
+expected kind, retained envelope subject and subject convention.
+Recovery bindings and authenticated durable nonce references exclude removal.
+It then parks the new entry and opens the record with the
 prepare decision. The open commit sets the operation's waiting expiry to the
-earlier of the signed waiting expiry and the envelope's end. A refused open
-removes the entry unless a record names it. A record that names an unattested
+earlier of the signed waiting expiry and the envelope's end.
+After a refused open, readable status naming no record or another nonce permits
+the same classifier to check only this call's candidate. Cleanup preserves the
+original open error. A record that names an unattested
 entry runs the ceremony on that entry. A record that names an attested entry
 attempts to complete consent from the stored receipt without a ceremony.
 Consent requires a nonterminal linked operation and no approval closure marker. After the
@@ -3179,25 +3186,45 @@ approval rule also open durable records. Each durable producer carries
 the retained operation through envelope reuse and returns its linked approval
 on retry. A missing linked entry refuses with `approval.not_found`. Without a
 link, the create-account, trustline and claim producers remove live unattested
-orphans of the same envelope, insert the entry, release the inbox, and open
-the record. A producer lock serializes that sequence; consent paths never take
-it. Acquisition uses the inbox's five attempts with 20 milliseconds between
-attempts. A preparation that still finds the lock held after those attempts
+orphans of the expected kind, envelope subject and subject convention.
+Unpublished modes then insert the entry, release the inbox, and open the record.
+Any recovery binding or
+authenticated durable nonce reference excludes removal. Duplicate payload nonces
+also exclude removal, so a nonce-wide delete cannot erase a protected duplicate.
+A shared producer lock
+serializes selection and cleanup in both CLI starts and every durable MCP mode;
+consent paths never take it. Its identity is the inbox sibling
+`<profile>.producer.lock`. CLI acquisition makes one attempt; MCP acquisition
+makes five attempts with 20 milliseconds between attempts.
+A preparation that still finds the lock held after those attempts
 refuses with `approval.writer_locked`; retry with the same business id. The
 approval directory and initial inbox-open failures after entry admission use
 the MCP protocol error channel with `approval.store_error`, as inbox insertion
 failures do. An unresolved data root refuses at admission with the business
 code `profile.halt_unreadable`, before approval-directory resolution.
 The open retains the prepare decision and the entry's signed interval as its rule
-lifetime. After an open error, authenticated status determines whether cleanup
-is safe. A committed record keeps its nonce; a competing record returns its
-winner. An unreadable status keeps the entry for retry. Rejection creates no
+lifetime. After an unpublished MCP open error, authenticated status determines
+whether cleanup is safe. A committed record keeps its nonce; a competing record
+returns its winner after successful candidate cleanup. Both Replace and Recover
+classify only the losing candidate when a competing record names another nonce.
+Without a record, only Replace classifies its candidate; Recover keeps it.
+Bound or attested candidates remain retained work.
+Published CLI and MCP admission open the record and reserve evidence before
+insertion. They never insert or classify losing candidates.
+An unreadable status keeps the entry for retry. Cleanup errors preserve the
+original open failure. A failed inbox write discards the store; another attempt
+must reopen the surviving atomic image. Rejection creates no
 durable consent, and signed expiry ends the waiting window. Allow, testnet and
 clawback opt-ins keep their existing paths without the approval facade.
 
 Both x402 tools open durable approval records through the same producer lock.
-They reuse a linked entry, or remove live unattested orphans by intent digest
-before insertion. Authenticated payment subjects also bind the home domain.
+They reuse a linked entry, or classify live unattested orphans by the exact
+caller-supplied approval subject before insertion. Authenticated payment subjects
+also bind the home domain. Another domain or the other x402 protocol survives cleanup.
+MCP cleanup opens the inbox under the producer guard and skips an empty inbox
+without reading the cleanup clock. A populated inbox still requires that clock
+and authenticated classification. The x402 writer reads its insertion clock after
+opening the inbox.
 The message mint carries the call-one operation as its approval identity,
 without storing an operation link or authorizing an operation attempt.
 Every mint record check and consumption uses the request's operation link,
@@ -3210,19 +3237,21 @@ requirements and refuse a chain mismatch before opening the inbox directory.
 Only standard toolset insertion permits a missing verified policy.
 An unlinked payment entry is recoverable work: the producer
 recovers it by its exact recovery identity and opens the record for that
-nonce. It removes no orphan, and it keeps the entry whenever the open's
+nonce. It performs no orphan sweep before opening, and it keeps the entry whenever the open's
 outcome is unresolved, so a retry recovers the same nonce and clocks. Entries
 without a recovery binding, or bound under another identity, are never
-adopted; they keep their list, reject, expiry and collection paths. Before a
+adopted. Other bindings keep their list, reject, expiry and collection paths;
+unbound entries remain subject to the shared orphan classifier. Before a
 payment producer returns a linked or newly opened entry, it rereads the entry
 under the inbox lock. The entry must be unique, live and unrejected, and its
 kind, subject and signed clocks must match the record. The operation's
 retained envelope must have the same subject, or the producer refuses with
 `approval.entry_inconsistent`. That check persists an observed binding expiry
 before it refuses, also for a record already expired, so a restart or clock
-rollback keeps the refusal. CLI preparation takes no producer
-lock, so it can remove a payment entry while the MCP producer opens its
-record; the producer then refuses with `approval.not_found`.
+rollback keeps the refusal. CLI preparation takes the producer
+lock in both ordinary and integrated admission. It shares MCP's guard, and
+both surfaces preserve recovery-bound entries. Winner validation remains
+specific to each adapter; this coordination does not generalize those checks.
 
 `approve --id` and both inbox challenge routes require a durable record for
 mainnet value entries before presence starts. A missing record refuses with
@@ -3308,6 +3337,11 @@ attestation first commits the handoff verified under policy admission.
 Before the handoff of an uncommitted consent, the listener reacquires the
 reservation and checks the inventory, and a failure refuses and commits no
 consent.
+
+Both CLI starts and the six MCP producers release the audit writer and window
+transaction before opening or waiting for the inbox. They hold the shared producer
+guard through selection and cleanup, then release it before browser work or return.
+Published admission keeps record and evidence reservation before new inbox insertion.
 
 The six MCP producers select publication through the same capability. An
 enabled producer reserves the committed record's slot before it stores the

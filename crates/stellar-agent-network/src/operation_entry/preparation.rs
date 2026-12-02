@@ -5,36 +5,12 @@ use stellar_agent_core::audit_log::PolicyDecision;
 
 /// Serializes inbox orphan cleanup and durable record opening across producers.
 /// The guard precedes the inbox, audit writer and window locks. Consent paths
-/// never acquire it. Both binaries use the inbox path with extension `producer.lock`.
+/// never acquire it. `path` is the inbox path; the shared guard derives its lock identity.
 ///
 /// # Errors
 /// Returns `approval.writer_locked` for contention and typed inbox I/O errors.
-pub fn approval_producer_lock(
-    path: &std::path::Path,
-) -> Result<stellar_agent_core::file_lock::HeldFileLock, WalletError> {
-    let io_error = |error: std::io::Error| {
-        stellar_agent_core::approval::attest::record_error(
-            &stellar_agent_core::approval::ApprovalError::Io {
-                kind: error.kind(),
-                source: error,
-            },
-        )
-    };
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).read(true).write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let file = options.open(path).map_err(io_error)?;
-    stellar_agent_core::file_lock::HeldFileLock::try_lock(file).map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => WalletError::Approval(ApprovalFailure::WriterLocked {
-            detail: "another preparation is opening an approval; retry the same business id"
-                .to_owned(),
-        }),
-        std::fs::TryLockError::Error(error) => io_error(error),
-    })
+pub fn approval_producer_lock(path: &std::path::Path) -> Result<ApprovalProducer, WalletError> {
+    ApprovalProducer::acquire(path, ProducerWait::Once)
 }
 
 /// The binding selected by a classic producer before opening its record.

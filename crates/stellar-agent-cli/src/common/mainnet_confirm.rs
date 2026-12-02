@@ -408,16 +408,16 @@ pub(crate) fn render_authority_refusal(
 /// Under `operation`, the durable approval record of the operation governs.
 /// A record that links an unattested entry runs the ceremony on that entry,
 /// and one that links an attested entry completes its consent without a
-/// ceremony. Without a record, the entries a crash left for the operation go,
+/// ceremony. Without a record, only authenticated disposable orphans are removed,
 /// the new entry is parked, and the record opens with `prepared` before the
-/// presence wait. Every refusal after the open keeps entry and record, and the
+/// presence wait. Later ceremony refusals keep entry and record, and the
 /// witness returns only after the record's consent commits and the committed
 /// record verifies the presented proof again, as [`verify_committed`] states.
 /// A canonical intent consent verifies under `governing`, the fresh decision.
 ///
 /// A kind the shared capability integrates runs in a different order: the
-/// record opens with the held writer, its evidence is reserved, and only then
-/// is the entry inserted and the summary shown. A contended writer reacquires
+/// record opens with the held writer, its evidence is reserved, and the writer
+/// is released before inbox insertion and the summary. A contended writer reacquires
 /// an existing record's slot through the keyed outbox instead. Attestation and
 /// proof verification load the policy under the held admission, which drops
 /// with the inbox and writer before the publication commit.
@@ -599,8 +599,8 @@ enum DurableStart {
     Recover(String),
 }
 
-/// Opens the winner with the held writer, then reserves before any inbox
-/// insertion. A missing winner entry refuses unless this call owns its facts.
+/// Selects and reserves under the producer guard, releasing the audit writer
+/// before opening the inbox. A missing winner refuses unless this call owns its facts.
 fn start_integrated(
     context: &MainnetWriteContext,
     store_path: &Path,
@@ -609,6 +609,8 @@ fn start_integrated(
     facts: &PendingApprovalFacts,
     prepared: PolicyDecision,
 ) -> Result<(DurableStart, EvidenceReservation), WalletError> {
+    drop(open_store(store_path)?);
+    let producer = stellar_agent_network::operation_entry::approval_producer_lock(store_path)?;
     let profile = context.profile();
     let name = context.profile_name();
     let window = PersistedWindowStore::for_profile(name);
@@ -620,7 +622,8 @@ fn start_integrated(
         let linked = match pending.get(&record.nonce) {
             Some(linked) => linked.clone(),
             None if record.facts() == *facts => {
-                remove_orphans(&mut pending, &status, handle)?;
+                pending =
+                    remove_orphans(&producer, pending, &status, handle, facts, context, None)?;
                 pending
                     .insert(entry.clone(), entry.created_at_unix_ms)
                     .map_err(store_error)?;
@@ -680,7 +683,7 @@ fn start_integrated(
                     profile: name.to_owned(),
                 })
             })?;
-            ConsentAdmission {
+            let (record, reservation) = ConsentAdmission {
                 store: &window,
                 profile,
                 writer: &mut writer,
@@ -702,8 +705,10 @@ fn start_integrated(
                     .open_pending(handle.id(), facts, prepared)
                     .map_err(operation_refusal)
                 },
-                present,
-            )
+                |record, reservation| Ok((record.clone(), reservation.clone())),
+            )?;
+            drop(writer);
+            present(&record, &reservation)
         }
         OperatorRowSink::Outbox(outbox) => {
             let record = status
@@ -731,8 +736,8 @@ fn start_integrated(
 /// Reads the durable record of `handle`'s operation and, without one, parks
 /// `entry` and opens the record with `facts` and `prepared`.
 ///
-/// A refused open removes the entry unless a read by operation shows a
-/// record naming it, so a record never names a removed entry.
+/// A refused open removes only an authenticated disposable orphan, preserving
+/// bindings, attestations and every durable nonce reference.
 fn start_durable(
     context: &MainnetWriteContext,
     store_path: &Path,
@@ -742,9 +747,7 @@ fn start_durable(
     prepared: PolicyDecision,
 ) -> Result<DurableStart, WalletError> {
     drop(open_store(store_path)?);
-    let _producer = stellar_agent_network::operation_entry::approval_producer_lock(
-        &store_path.with_extension("producer.lock"),
-    )?;
+    let producer = stellar_agent_network::operation_entry::approval_producer_lock(store_path)?;
     let window = PersistedWindowStore::for_profile(context.profile_name());
     let status = ApprovalStatus::new(&window, context.profile());
     if let Some(view) = status
@@ -757,8 +760,15 @@ fn start_durable(
         return Err(approval_requires_prepared());
     }
     {
-        let mut store = open_store(store_path)?;
-        remove_orphans(&mut store, &status, handle)?;
+        let mut store = remove_orphans(
+            &producer,
+            open_store(store_path)?,
+            &status,
+            handle,
+            facts,
+            context,
+            None,
+        )?;
         store
             .insert(entry.clone(), entry.created_at_unix_ms)
             .map_err(store_error)?;
@@ -771,8 +781,17 @@ fn start_durable(
     if let Err(error) = opened {
         let linked = status.find_by_operation(handle.id());
         if matches!(&linked, Ok(view) if view.as_ref().is_none_or(|v| v.record.nonce != entry.approval_nonce))
+            && let Ok(store) = open_store(store_path)
         {
-            discard_parked(store_path, &entry);
+            let _ = remove_orphans(
+                &producer,
+                store,
+                &status,
+                handle,
+                facts,
+                context,
+                Some(&entry.approval_nonce),
+            );
         }
         return Err(error);
     }
@@ -794,50 +813,38 @@ fn linked_durable_start(store_path: &Path, nonce: &str) -> Result<DurableStart, 
     })
 }
 
-/// Removes the unattested live value entries of `handle`'s envelope that no
-/// durable record names: the entries a crash between their insert and the
-/// record's open leaves.
+/// Delegates classification under the guard with this caller's kind and convention.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "caller facts and cleanup scope are explicit"
+)]
 fn remove_orphans(
-    store: &mut PendingApprovalStore,
+    producer: &stellar_agent_network::operation_entry::ApprovalProducer,
+    store: PendingApprovalStore,
     status: &ApprovalStatus<'_>,
     handle: &OperationHandle,
-) -> Result<(), WalletError> {
-    let Some(envelope) = handle.envelope_xdr().map(approval_subject_classic) else {
-        return Ok(());
+    facts: &PendingApprovalFacts,
+    context: &MainnetWriteContext,
+    only_nonce: Option<&str>,
+) -> Result<PendingApprovalStore, WalletError> {
+    let Some(subject) = handle.envelope_xdr().map(approval_subject_classic) else {
+        return Ok(store);
     };
-    let envelope = stellar_agent_core::hex::encode(&envelope);
-    for view in store.snapshot(clock_now()?) {
-        let Some(stored) = store.get(&view.approval_nonce) else {
-            continue;
-        };
-        let (ApprovalKind::PaymentSimulated {
-            envelope_sha256_hex,
-            ..
-        }
-        | ApprovalKind::ClaimSimulated {
-            envelope_sha256_hex,
-            ..
-        }
-        | ApprovalKind::TrustlineSimulated {
-            envelope_sha256_hex,
-            ..
-        }) = &stored.kind
-        else {
-            continue;
-        };
-        if view.expired
-            || stored.attestation_blob_b64.is_some()
-            || *envelope_sha256_hex != envelope
-            || status
-                .find_by_nonce(&view.approval_nonce)
-                .map_err(operation_refusal)?
-                .is_some()
-        {
-            continue;
-        }
-        store.remove(&view.approval_nonce).map_err(store_error)?;
-    }
-    Ok(())
+    producer.remove_disposable_orphans(
+        store,
+        status,
+        ApprovalExpectation {
+            kind: facts.kind,
+            subject,
+        },
+        facts.subject_kind,
+        &AttestationBinding::new(
+            context.profile_name(),
+            context.profile().chain_id.caip2_str(),
+        ),
+        only_nonce,
+        clock_now()?,
+    )
 }
 
 /// What a committed consent must approve, taken from the request and its
@@ -2732,7 +2739,8 @@ pub(crate) mod tests {
         .unwrap() else {
             unreachable!()
         };
-        let orphan = summary.pending("1000".into(), 300_000).unwrap();
+        let mut orphan = summary.pending("1000".into(), 300_000).unwrap();
+        stage_pending(&mut orphan, Some(&intent), 300_000).unwrap();
         let mut other = summary.pending("1000".into(), 300_000).unwrap();
         if let ApprovalKind::PaymentSimulated {
             envelope_sha256_hex,
@@ -3043,7 +3051,7 @@ pub(crate) mod tests {
         assert!(inbox(&fixture).is_empty());
     }
 
-    /// A refused open removes the entry when no record names it. An error
+    /// A refused open removes its disposable entry when no record names it. An error
     /// after the generation commit keeps entry and record, and the rerun
     /// completes on the same nonce.
     #[cfg(feature = "mainnet-write")]
