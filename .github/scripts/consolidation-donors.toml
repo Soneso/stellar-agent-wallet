@@ -1,7 +1,7 @@
 # The consolidation donor manifest. check-consolidation.py checks it; see its docstring.
 schema = 1
 baseline = "0ddf274f0b36d964e19a1ba7e3898157115caa8e"
-landed = ["consolidation-gates", "consolidation-donors", "protection-requirements", "signed-policy-chain-binding", "feature-independent-policy-verification", "admission-before-effects", "audit-acquisition-core", "chain-aware-endpoint-probes", "enrollment-signer-ceremony", "key-scope-signer-binding", "witness-readiness-fee-caps", "checked-write-context", "operation-provenance-storage", "integrity-notices-reset", "exposure-accounting", "pre-send-recorder-core", "policy-views-floors", "approval-consumption-store", "approval-recovery-migration", "approval-producer-exclusion", "smart-account-definition-validation", "toolset-grant-evidence", "strict-funding-entries"]
+landed = ["consolidation-gates", "consolidation-donors", "protection-requirements", "signed-policy-chain-binding", "feature-independent-policy-verification", "admission-before-effects", "audit-acquisition-core", "chain-aware-endpoint-probes", "enrollment-signer-ceremony", "key-scope-signer-binding", "witness-readiness-fee-caps", "checked-write-context", "operation-provenance-storage", "integrity-notices-reset", "exposure-accounting", "pre-send-recorder-core", "policy-views-floors", "approval-consumption-store", "approval-recovery-migration", "approval-producer-exclusion", "smart-account-definition-validation", "toolset-grant-evidence", "strict-funding-entries", "refusal-classification-core", "requirement-selected-bounds", "commit-bounds-trustline-fee-gate"]
 
 # Changes in merge order.
 change = [
@@ -193,10 +193,9 @@ kind = "retain"
 spans = ["crates/stellar-agent-network/src/mainnet/refusal.rs:17-581", "crates/stellar-agent-network/src/operation_entry.rs:1985-2004", "crates/stellar-agent-network/src/submission_record.rs:1332-1346"]
 symbols = ["from_store", "operation_refusal", "reservation_refusal"]
 scope = ["crates/stellar-agent-network/src/mainnet/refusal.rs", "crates/stellar-agent-network/src/operation_entry.rs", "crates/stellar-agent-network/src/submission_record.rs"]
-retain = ["fn from_store", "fn operation_refusal", "fn reservation_refusal"]
-delegates_to = "pending"
+retain = ["fn operation_refusal", "fn reservation_refusal"]
+delegates_to = "from_store"
 reason = "Unique precondition and error vocabulary and contextual wire codes."
-pending_expansion = "The shared store classification body does not exist on the base tree; refusal-classification-core names it in delegates_to and single and fixes its sequences."
 
 [[donor]]
 key = "cli-mainnet-write-orchestration"

@@ -138,7 +138,7 @@ pub(crate) fn network_context_for_command(
             }
         }
     }
-    let mut context = stellar_agent_network::NetworkContext::from_profile(profile);
+    let mut context = profile_network_context(profile);
     if let Some(url) = flags.rpc_url {
         context.rpc_url = url.to_owned();
     }

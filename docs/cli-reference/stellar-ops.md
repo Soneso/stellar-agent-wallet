@@ -760,7 +760,7 @@ owes one `submission_accounting_expired` audit event. This is the way out of
 `submission.tx_timeout`.
 
 An unlinked reservation without a time bound has no accounting horizon. The classic
-envelopes the wallet builds on testnet carry no time bound. A testnet
+envelopes the wallet builds on standard testnet carry no time bound. A standard-testnet
 submission whose policy produced window entries therefore keeps its hold open
 after a reported success. `tx status` then answers `chain_status: SUCCESS`
 with `record.reservation_open: true`. Close the hold with

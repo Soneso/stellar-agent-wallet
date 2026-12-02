@@ -1833,6 +1833,11 @@ uses the signed cap when loaded and falls back to `check_classic_fee_cap` when
 no signed policy is loaded. Standard profiles keep stored-only or absent fallback.
 `sep43_fee_check` calls `select_signed_classic_fee_cap` before narrowing `per_op`
 to `u32`, so wide fees cannot bypass a missing protected cap.
+Trustline envelope commits check fees once: standard requirements select the
+early check before source reads and policy; protected requirements select the
+late check after successful policy and required attestation, before nonce
+parsing, rebuild, witness acquisition, and audit readiness. Both stages use the
+same signed-cap owner. Protected-testnet public writes remain latched.
 The enabled-policy minimum requires its signed field. The resolver independently evaluates the bound action.
 Its fee-check failure becomes `network.mainnet_authorization_refused`.
 All four full-mode CLI verbs pass numeric `total_fee_stroops`, equal to unsigned
@@ -1977,7 +1982,7 @@ Inside `pre_send_inner`, a window precheck error skips the pending row and reser
 Exposed refusal handling preserves existing records and attempts retention
 only at the stages it reaches.
 
-On the authorized mainnet path the send-by instant is the envelope's `maxTime` less `MAINNET_SEND_MARGIN_SECONDS` (30 s). The resolver, the MCP commit and the submit entry refuse a deadline inside that margin before any request; the submit layer and the resolver refuse with `network.mainnet_authorization_refused` and the logged label `deadline_within_margin`, and the MCP commit with `simulation.deadline_invalid`. A margin of 30 s leaves the network time to take a transaction sent at the send-by instant before its time bound closes. Across submissions there is no retry: no recovery path sends. `tx status`, `stellar_transaction_status`, the reconciliation pass before each value verb's gate, and `tx receipt clear` read the chain and write the wallet's records, and their tests count zero sends. The idempotent helpers `submit_transaction_idempotent`, `reconcile_receipt` and `submit_fee_bump_idempotent` have no caller in the shipped verbs and are not part of the recovery protocol.
+On the authorized mainnet path the send-by instant is the envelope's `maxTime` less `MAINNET_SEND_MARGIN_SECONDS` (30 s). The resolver and submit entry refuse a deadline inside that margin before their requests, with `network.mainnet_authorization_refused` and the logged label `deadline_within_margin`. Protected MCP envelope rebuilds refuse with `simulation.deadline_invalid` after their earlier entry, semantic and authority checks, before protocol nonce verification and signing. They preserve the accepted zero-minimum Time bounds and compare the rebuilt envelope exactly; standard rebuilds retain absent preconditions and reject presented Time or V2 bounds by divergence. These library checks apply in both builds without enabling protected-testnet public writes. A margin of 30 s leaves the network time to take a transaction sent at the send-by instant before its time bound closes. Across submissions there is no retry: no recovery path sends. `tx status`, `stellar_transaction_status`, the reconciliation pass before each value verb's gate, and `tx receipt clear` read the chain and write the wallet's records, and their tests count zero sends. The idempotent helpers `submit_transaction_idempotent`, `reconcile_receipt` and `submit_fee_bump_idempotent` have no caller in the shipped verbs and are not part of the recovery protocol.
 
 The confirmation poll asks `getTransaction` every 2 s under the send deadline. No poll request and no sleep between polls runs past it. An answer that arrives after it is not accepted. The caller gets the timeout outcome and reconciles the hash with `tx status`. The retention-aware poll of the idempotent path makes one exception. At the deadline it runs one final `getHealth` retention check, bounded to 2 s, so it returns within the deadline plus 2 s.
 

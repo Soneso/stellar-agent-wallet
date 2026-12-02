@@ -1828,10 +1828,10 @@ fn signing_reservation_refusal(
 /// could not write, which is what `submission.record_unavailable` names. All
 /// of them refuse the send.
 fn reservation_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> WalletError {
-    if let Some(error) = error
-        .chain_validation_error()
-        .or_else(|| error.total_epoch_error())
-    {
+    if let Some(error) = error.chain_validation_error().or_else(|| {
+        crate::mainnet::TotalEpochRefusal::from_store(&error)
+            .map(|refusal| refusal.validation_error())
+    }) {
         return WalletError::Validation(error);
     }
     match error {
@@ -1849,13 +1849,35 @@ enum ConsumptionRefusal {
     /// The ledger refused a precondition; reported as the generic mainnet
     /// refusal, with the precondition logged.
     Precondition(MainnetPrecondition),
-    /// Any other refusal, reported as `pre_send` reports a reservation
-    /// refusal.
+    /// Audit append and exposure state refusals keep their operation codes,
+    /// duplicate consumptions report already submitted, and other errors are
+    /// reported as `pre_send` reports a reservation refusal.
     Error(WalletError),
 }
 
+#[cfg(test)]
+impl ConsumptionRefusal {
+    /// The wire code the closing row of an unwound submission carries.
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Precondition(_) => authorization_refused_code(),
+            Self::Error(error) => error.code(),
+        }
+    }
+}
+
 /// Turns a refused consumption into the refusal the caller reports.
+/// Reports audit append and exposure state failures with their operation codes,
+/// ledger preconditions as `Precondition`, duplicate consumptions as already
+/// submitted, and other failures as reservation refusals.
 fn consumption_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> ConsumptionRefusal {
+    if matches!(
+        error,
+        WindowStoreError::AuditAppendFailed { .. } | WindowStoreError::UnexpectedState { .. }
+    ) && let Some(refusal) = error.operation_error()
+    {
+        return ConsumptionRefusal::Error(refusal);
+    }
     match error {
         WindowStoreError::AuthorizationRefused { precondition } => {
             ConsumptionRefusal::Precondition(precondition)
@@ -4194,6 +4216,128 @@ mod tests {
                 fx.window.pending_reservations(&fx.profile).unwrap().len(),
                 usize::from(exposed)
             );
+        }
+    }
+
+    fn refusal_intent() -> SubmissionIntent {
+        SubmissionIntent {
+            chain_scope: crate::policy_state::ChainScope::for_chain(
+                stellar_agent_core::profile::caip2::Caip2::Testnet,
+            ),
+            envelope_hash: "7a".repeat(32),
+            tx_hash: "8b".repeat(32),
+            source: format!("{}", stellar_strkey::ed25519::PublicKey([7; 32])),
+            sequence: 7,
+            max_time: 0,
+            submission_ledger: 123,
+            submission_anchor: None,
+            send_by_ms: None,
+            destinations: PaymentDestinations::None,
+        }
+    }
+
+    #[test]
+    fn the_reservation_keeps_its_epoch_delegation() {
+        let intent = refusal_intent();
+        for error in [
+            WindowStoreError::TotalEpochUnavailable {
+                detail: "pin unreadable".to_owned(),
+            },
+            WindowStoreError::TotalEpochStale,
+            WindowStoreError::TotalEpochRetired,
+        ] {
+            let expected = WalletError::from(error.total_epoch_error().unwrap());
+            let refused = reservation_refusal(error, &intent);
+            assert_eq!(refused.code(), expected.code());
+            assert_eq!(refused.to_string(), expected.to_string());
+            if refused.code() == "policy.total_epoch_unavailable" {
+                assert!(refused.to_string().contains("pin unreadable"));
+            }
+        }
+        for (error, code) in [
+            (
+                WindowStoreError::ChainMismatch,
+                "policy.window_chain_mismatch",
+            ),
+            (
+                WindowStoreError::PolicyDenied {
+                    reason: Box::new(stellar_agent_core::policy::DenyReason::AssetNotAllowlisted),
+                },
+                "policy.deny.asset_not_allowlisted",
+            ),
+            (
+                WindowStoreError::DuplicateReservation,
+                "submission.tx_already_submitted",
+            ),
+            (
+                WindowStoreError::WriterLocked,
+                "submission.record_unavailable",
+            ),
+        ] {
+            assert_eq!(reservation_refusal(error, &intent).code(), code);
+        }
+    }
+
+    #[test]
+    fn the_consumption_reports_the_audit_and_state_refusals() {
+        let intent = refusal_intent();
+        for (error, code) in [
+            (
+                WindowStoreError::AuditAppendFailed {
+                    detail: "append refused".to_owned(),
+                },
+                "audit.append_failed",
+            ),
+            (
+                WindowStoreError::UnexpectedState {
+                    detail: "exposure refused".to_owned(),
+                },
+                "internal.unexpected_state",
+            ),
+            (
+                WindowStoreError::BusinessIdConflict,
+                "submission.record_unavailable",
+            ),
+            (
+                WindowStoreError::WriterLocked,
+                "submission.record_unavailable",
+            ),
+        ] {
+            let operation_text = error.operation_error().map(|error| error.to_string());
+            let refusal = consumption_refusal(error, &intent);
+            assert_eq!(refusal.code(), code);
+            assert!(matches!(refusal, ConsumptionRefusal::Error(_)));
+            if matches!(code, "audit.append_failed" | "internal.unexpected_state") {
+                assert!(
+                    matches!(refusal, ConsumptionRefusal::Error(error) if Some(error.to_string()) == operation_text)
+                );
+            }
+        }
+        assert!(matches!(
+            consumption_refusal(
+                WindowStoreError::AuthorizationRefused {
+                    precondition: MainnetPrecondition::NotOpen,
+                },
+                &intent
+            ),
+            ConsumptionRefusal::Precondition(MainnetPrecondition::NotOpen)
+        ));
+    }
+
+    #[test]
+    fn consumption_keeps_duplicate_and_accounting_outcomes() {
+        let intent = refusal_intent();
+        let duplicate = consumption_refusal(WindowStoreError::DuplicateConsumption, &intent);
+        assert_eq!(duplicate.code(), "submission.tx_already_submitted");
+        assert!(
+            matches!(duplicate, ConsumptionRefusal::Error(error) if error.to_string() == already_submitted(&intent).to_string())
+        );
+        for error in [
+            WindowStoreError::AccountingOverflow,
+            WindowStoreError::AccountingInvalid,
+        ] {
+            let refusal = consumption_refusal(error, &intent);
+            assert_eq!(refusal.code(), "submission.record_unavailable");
         }
     }
 

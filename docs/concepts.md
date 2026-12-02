@@ -464,7 +464,10 @@ Signed smart-account intents remain exposed until checked ledger progress proves
 Closed intents' window charges last through the later of the witnessed expiry observation plus the queried window and their admitted accounting horizon, also after an operator clear; their total-budget charges remain.
 Intents without an authenticated purpose or execution bound, or with retained allowance authority, never close and count indefinitely.
 Only cancellation with the original unexposed proof releases a signed intent's charge before exposure.
-The classic envelopes the wallet builds on testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
+The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
+Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
+Protection preserves the actual testnet passphrase. Stored envelopes and explicitly presented deadlines keep their bounds.
+Protected-testnet runtime writes remain latched; the existing unsigned CLI pay and claim build-only paths remain available with their prerequisite checks.
 Classic mainnet envelopes carry a deadline of at most 120 seconds, which bounds their horizon.
 The authorization lifetime bounds when the wallet sends.
 The envelope's on-chain deadline bounds when the chain can apply it.

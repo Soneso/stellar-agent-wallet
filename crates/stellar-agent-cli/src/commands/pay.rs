@@ -656,9 +656,11 @@ where
         match checked_client_and_build_inputs(context, profile.protection_requirements(), args)
             .await
         {
-            Ok((client, inputs)) => build_unsigned_envelope(&client, context, args, inputs, None)
-                .await
-                .map(|built| (client, built)),
+            Ok((client, inputs)) => {
+                build_unsigned_envelope(&client, context, profile, args, inputs, None)
+                    .await
+                    .map(|built| (client, built))
+            }
             Err(e) => Err(e),
         };
     match built {
@@ -1507,7 +1509,7 @@ where
 
     // 1. Build (includes SEP-29 check).
     let built = match build_inputs(args, asset, amount) {
-        Ok(inputs) => build_unsigned_envelope(&client, context, args, inputs, None).await,
+        Ok(inputs) => build_unsigned_envelope(&client, context, profile, args, inputs, None).await,
         Err(e) => Err(e),
     };
     let built = match built {
@@ -1834,6 +1836,7 @@ fn parse_asset_and_amount(args: &PayArgs) -> Result<(Asset, StellarAmount), Wall
 async fn build_unsigned_envelope(
     client: &StellarRpcClient,
     context: &NetworkContext,
+    profile: &Profile,
     args: &PayArgs,
     inputs: BuildInputs<'_>,
     readiness_deadline: Option<tokio::time::Instant>,
@@ -1881,7 +1884,8 @@ async fn build_unsigned_envelope(
     builder.payment(&args.destination, amount, &asset)?;
     builder.memo(&memo)?;
 
-    builder.with_mainnet_deadline()?;
+    // Effective protection selects fresh bounds; the context retains the actual network.
+    builder.with_protection_deadline(profile.protection_requirements())?;
     let envelope_xdr = builder.build()?;
 
     // Destination-derived identity view for the policy gate's
@@ -2592,6 +2596,7 @@ where
     let built = match build_unsigned_envelope(
         &client,
         &net_context,
+        profile,
         args,
         inputs,
         Some(readiness_deadline),
@@ -3296,6 +3301,7 @@ pub(crate) mod tests {
     /// and produces.
     async fn build_with_client(
         context: &NetworkContext,
+        profile: &Profile,
         args: &PayArgs,
     ) -> Result<BuiltPaymentEnvelope, WalletError> {
         let client = context.primary_client()?;
@@ -3303,6 +3309,7 @@ pub(crate) mod tests {
         build_unsigned_envelope(
             &client,
             context,
+            profile,
             args,
             build_inputs(args, asset, amount)?,
             None,
@@ -3321,6 +3328,146 @@ pub(crate) mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_pay_build_uses_profile_bounds() {
+        use crate::test_rpc::bounds;
+        let _home = zero_config();
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(bounds::NOW);
+        let rpc = mount_pay_build_rpc("137").await;
+        let mut profile = Profile::builder_testnet("s", SOURCE_G, "n", "a")
+            .with_noop_engine()
+            .rpc_url("https://rpc.example")
+            .build();
+        profile.classic_max_fee_per_op_stroops = Some(1000);
+        let context = NetworkContext::from_profile(&profile)
+            .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+        let client = context.primary_client().unwrap();
+        let mut args = minimal_args();
+        args.source = Some(SOURCE_G.into());
+        args.destination = DEST_G.into();
+        args.amount = "2 XLM".into();
+        args.fee = Some("137".into());
+        let (asset, amount) = parse_asset_and_amount(&args).unwrap();
+        let standard = build_unsigned_envelope(
+            &client,
+            &context,
+            &profile,
+            &args,
+            build_inputs(&args, asset.clone(), amount).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        profile = bounds::profile(true, SOURCE_G, &context.rpc_url);
+        let protected = build_unsigned_envelope(
+            &client,
+            &context,
+            &profile,
+            &args,
+            build_inputs(&args, asset.clone(), amount).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
+        let base = stellar_strkey::ed25519::PublicKey::from_string(DEST_G)
+            .unwrap()
+            .0;
+        for id in [None, Some(0), Some(u64::MAX)] {
+            let destination = id.map_or_else(
+                || DEST_G.to_owned(),
+                |id| {
+                    stellar_strkey::ed25519::MuxedAccount { ed25519: base, id }
+                        .to_string()
+                        .to_string()
+                },
+            );
+            for denomination in ["native".to_owned(), format!("USD:{DEST_G}")] {
+                let mut variant = minimal_args();
+                variant.source = Some(SOURCE_G.into());
+                variant.destination = destination.clone();
+                variant.asset = denomination;
+                variant.amount = if variant.asset == "native" {
+                    "2 XLM"
+                } else {
+                    "2 USD"
+                }
+                .into();
+                variant.fee = Some("137".into());
+                variant.memo_id = Some(45);
+                let (asset, amount) = parse_asset_and_amount(&variant).unwrap();
+                let standard_profile = bounds::profile(false, SOURCE_G, &context.rpc_url);
+                let standard = build_unsigned_envelope(
+                    &client,
+                    &context,
+                    &standard_profile,
+                    &variant,
+                    build_inputs(&variant, asset.clone(), amount).unwrap(),
+                    None,
+                )
+                .await
+                .unwrap();
+                let protected = build_unsigned_envelope(
+                    &client,
+                    &context,
+                    &profile,
+                    &variant,
+                    build_inputs(&variant, asset, amount).unwrap(),
+                    None,
+                )
+                .await
+                .unwrap();
+                bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
+            }
+        }
+        args.build_only = true;
+        args.profile = Some("bounds".into());
+        args.network = None;
+        args.rpc_url = None;
+        args.business_id = Some("bounds-pay".into());
+        let _routes = crate::common::mainnet_write::set_test_routes(&[("rpc.example", &rpc.uri())]);
+        crate::common::render::take_rendered_for_test();
+        let signer_before = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+        let code = run_with_dependencies(
+            &args,
+            |_| Ok(profile.clone()),
+            || panic!("unsigned preparation must not initialize a signer"),
+        )
+        .await;
+        let rendered = crate::test_rpc::last_rendered();
+        assert_eq!(code, 0, "{rendered}");
+        bounds::bounds(
+            rendered["data"]["envelope_xdr"].as_str().unwrap(),
+            bounds::NOW / 1000 + 120,
+        );
+        assert_eq!(
+            crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+            signer_before
+        );
+        drop(clock);
+        let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+        let error = build_unsigned_envelope(
+            &client,
+            &context,
+            &profile,
+            &args,
+            build_inputs(&args, asset, amount).unwrap(),
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.code(), "wallet.clock_error");
+        assert!(
+            !crate::test_rpc::methods(&rpc)
+                .await
+                .iter()
+                .any(|m| m == "sendTransaction")
+        );
     }
 
     // ── Clap three-stage and memo/signer mutex tests ─────────────────────────
@@ -3900,7 +4047,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn pay_cli_explicit_fee_surfaces_metadata() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let server = mount_pay_build_rpc("333").await;
         let mut args = minimal_args();
         args.source = Some(SOURCE_G.to_owned());
@@ -3909,9 +4060,13 @@ pub(crate) mod tests {
         args.fee = Some("250".to_owned());
         args.rpc_url = Some(server.uri());
 
-        let built = build_with_client(&flag_context(&args), &args)
-            .await
-            .expect("explicit fee build succeeds");
+        let built = build_with_client(
+            &flag_context(&args),
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
+            &args,
+        )
+        .await
+        .expect("explicit fee build succeeds");
         assert_eq!(built.fee_selection.per_op_stroops, 250);
         assert_eq!(built.fee_selection.selected_fee_percentile, "explicit");
         assert_eq!(tx_fee_from_envelope_xdr(&built.envelope_xdr), 250);
@@ -4006,7 +4161,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn pay_cli_default_fee_surfaces_profile_default() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let server = mount_pay_build_rpc("333").await;
         let mut args = minimal_args();
         args.source = Some(SOURCE_G.to_owned());
@@ -4014,9 +4173,13 @@ pub(crate) mod tests {
         args.amount = "1 XLM".to_owned();
         args.rpc_url = Some(server.uri());
 
-        let built = build_with_client(&flag_context(&args), &args)
-            .await
-            .expect("default fee build succeeds");
+        let built = build_with_client(
+            &flag_context(&args),
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
+            &args,
+        )
+        .await
+        .expect("default fee build succeeds");
         assert_eq!(built.fee_selection.per_op_stroops, DEFAULT_FEE_STROOPS);
         assert_eq!(
             built.fee_selection.selected_fee_percentile,
@@ -4047,7 +4210,7 @@ pub(crate) mod tests {
             checked_client_and_build_inputs(&context, profile.protection_requirements(), &args)
                 .await
                 .expect("the context endpoint passes the endpoint check");
-        build_unsigned_envelope(&client, &context, &args, inputs, None)
+        build_unsigned_envelope(&client, &context, &profile, &args, inputs, None)
             .await
             .expect("context endpoint builds");
         let methods: Vec<String> = primary
@@ -4119,7 +4282,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn pay_issued_amount_reaches_build_pipeline() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let server = mount_pay_build_rpc("333").await;
         let mut args = minimal_args();
         args.source = Some(SOURCE_G.to_owned());
@@ -4127,9 +4294,13 @@ pub(crate) mod tests {
         args.asset = format!("TST:{DEST_G}");
         args.amount = "100 TST".to_owned();
         args.rpc_url = Some(server.uri());
-        let built = build_with_client(&flag_context(&args), &args)
-            .await
-            .unwrap();
+        let built = build_with_client(
+            &flag_context(&args),
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
+            &args,
+        )
+        .await
+        .unwrap();
         let decoded = stellar_agent_core::envelope_decode::decode_authoritative_args(
             &built.envelope_xdr,
             "stellar_pay_commit",
@@ -4138,9 +4309,13 @@ pub(crate) mod tests {
         assert_eq!(decoded["asset"], args.asset);
         assert_eq!(decoded["amount_stroops"], "1000000000");
         args.amount = "100 XLM".to_owned();
-        let error = build_with_client(&flag_context(&args), &args)
-            .await
-            .unwrap_err();
+        let error = build_with_client(
+            &flag_context(&args),
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
+            &args,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code(), "validation.amount_malformed");
         assert_eq!(
             error.to_string(),
@@ -4149,7 +4324,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn pay_cli_auto_fee_surfaces_p95() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let server = mount_pay_build_rpc("333").await;
         let mut args = minimal_args();
         args.source = Some(SOURCE_G.to_owned());
@@ -4158,9 +4337,13 @@ pub(crate) mod tests {
         args.fee = Some("auto".to_owned());
         args.rpc_url = Some(server.uri());
 
-        let built = build_with_client(&flag_context(&args), &args)
-            .await
-            .expect("auto fee build succeeds");
+        let built = build_with_client(
+            &flag_context(&args),
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
+            &args,
+        )
+        .await
+        .expect("auto fee build succeeds");
         assert_eq!(built.fee_selection.per_op_stroops, 333);
         assert_eq!(built.fee_selection.selected_fee_percentile, "p95");
         assert_eq!(tx_fee_from_envelope_xdr(&built.envelope_xdr), 333);
@@ -4732,9 +4915,13 @@ pub(crate) mod tests {
         args.amount = "1 XLM".to_owned();
         args.rpc_url = Some(server.uri());
 
-        let built = build_with_client(&flag_context(&args), &args)
-            .await
-            .expect("build must succeed against the mocked RPC");
+        let built = build_with_client(
+            &flag_context(&args),
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
+            &args,
+        )
+        .await
+        .expect("build must succeed against the mocked RPC");
 
         let var = "PAY_ZERO_CONFIG_E2E_TEST_SK";
         #[allow(
@@ -4800,9 +4987,13 @@ pub(crate) mod tests {
         args.amount = "1 XLM".to_owned();
         args.rpc_url = Some(server.uri());
 
-        let built = build_with_client(&flag_context(&args), &args)
-            .await
-            .expect("build must succeed against the mocked RPC");
+        let built = build_with_client(
+            &flag_context(&args),
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
+            &args,
+        )
+        .await
+        .expect("build must succeed against the mocked RPC");
 
         let var = "PAY_ZERO_CONFIG_KEYRING_INIT_FAIL_TEST_SK";
         #[allow(
@@ -5378,7 +5569,7 @@ pub(crate) mod tests {
         args.destination = DEST_G.into();
         args.sign_with_ledger = true;
         args.fee = Some("100".into());
-        let built = build_with_client(&context, &args)
+        let built = build_with_client(&context, &profile, &args)
             .await
             .expect("build against mock");
         let result =
@@ -5456,7 +5647,7 @@ pub(crate) mod tests {
         args.destination = DEST_G.into();
         args.sign_with_ledger = true;
         args.fee = Some("100".into());
-        let built = build_with_client(&context, &args)
+        let built = build_with_client(&context, &profile, &args)
             .await
             .expect("build against mock");
         args.source = Some(DEST_G.into());
@@ -5699,10 +5890,14 @@ pub(crate) mod tests {
             .serve()
             .await;
         let args = signed_payment_args(signer, &fixture.uri());
-        build_with_client(&flag_context(&args), &args)
-            .await
-            .expect("fixture build")
-            .envelope_xdr
+        build_with_client(
+            &flag_context(&args),
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
+            &args,
+        )
+        .await
+        .expect("fixture build")
+        .envelope_xdr
     }
 
     /// The full pipeline builds one client: the endpoint check is its first

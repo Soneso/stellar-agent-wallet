@@ -23,6 +23,105 @@
 )]
 
 use std::future::Future;
+pub(crate) mod bounds {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "test assertions"
+    )]
+    use sha2::{Digest as _, Sha256};
+    use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+    use stellar_xdr::{
+        Hash, Limits, Preconditions, ReadXdr, TransactionEnvelope, TransactionSignaturePayload,
+        TransactionSignaturePayloadTaggedTransaction, WriteXdr,
+    };
+
+    pub const NOW: u64 = 1_800_000_000_123;
+    pub fn source() -> String {
+        stellar_strkey::ed25519::PublicKey([1; 32])
+            .to_string()
+            .as_str()
+            .to_owned()
+    }
+    pub fn destination() -> String {
+        stellar_strkey::ed25519::PublicKey([2; 32])
+            .to_string()
+            .as_str()
+            .to_owned()
+    }
+    pub fn decode(xdr: &str) -> TransactionEnvelope {
+        TransactionEnvelope::from_xdr_base64(xdr, Limits::none()).unwrap()
+    }
+
+    pub fn profile(
+        protected: bool,
+        source: &str,
+        rpc: &str,
+    ) -> stellar_agent_core::profile::Profile {
+        use stellar_agent_core::profile::{Profile, ProtectionSetting};
+        let mut profile = Profile::builder_testnet_named("bounds", "s", source, "n", "a")
+            .with_noop_engine()
+            .rpc_url(rpc)
+            .protections(if protected {
+                ProtectionSetting::MainnetEquivalent
+            } else {
+                ProtectionSetting::Standard
+            })
+            .build();
+        profile.classic_max_fee_per_op_stroops = Some(1000);
+        profile
+    }
+    pub fn bounds(xdr: &str, max: u64) {
+        let TransactionEnvelope::Tx(tx) = decode(xdr) else {
+            panic!("classic")
+        };
+        let Preconditions::Time(bounds) = tx.tx.cond else {
+            panic!("protected bounds required")
+        };
+        assert_eq!((bounds.min_time.0, bounds.max_time.0), (0, max));
+        assert_eq!(tx.tx.operations.len(), 1);
+        assert!(tx.signatures.is_empty());
+    }
+    fn hash(envelope: &TransactionEnvelope) -> [u8; 32] {
+        let TransactionEnvelope::Tx(tx) = envelope else {
+            panic!("classic")
+        };
+        let payload = TransactionSignaturePayload {
+            network_id: Hash(Sha256::digest(TESTNET_PASSPHRASE.as_bytes()).into()),
+            tagged_transaction: TransactionSignaturePayloadTaggedTransaction::Tx(tx.tx.clone()),
+        };
+        Sha256::digest(payload.to_xdr(Limits::none()).unwrap()).into()
+    }
+    pub fn terms(standard: &str, protected: &str) {
+        bounds(protected, NOW / 1000 + 120);
+        let standard = decode(standard);
+        let protected = decode(protected);
+        let actual = stellar_agent_network::submit::compute_local_tx_hash_hex(
+            &protected,
+            TESTNET_PASSPHRASE,
+        )
+        .unwrap();
+        let expected: String = hash(&protected)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(actual, expected);
+        assert_ne!(
+            actual,
+            stellar_agent_network::submit::compute_local_tx_hash_hex(
+                &protected,
+                MAINNET_PASSPHRASE
+            )
+            .unwrap()
+        );
+        let TransactionEnvelope::Tx(mut bounded) = protected else {
+            panic!("classic")
+        };
+        bounded.tx.cond = Preconditions::None;
+        assert_eq!(TransactionEnvelope::Tx(bounded), standard);
+    }
+}
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};

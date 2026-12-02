@@ -452,7 +452,6 @@ pub enum AccountingRefusal {
 impl AccountingRefusal {
     /// The refusal a window-store error names, when it is an accounting
     /// refusal.
-    #[cfg(feature = "mainnet-write")]
     #[must_use]
     pub(crate) fn from_store(error: &crate::policy_state::WindowStoreError) -> Option<Self> {
         use crate::policy_state::WindowStoreError;
@@ -497,7 +496,6 @@ pub enum TotalEpochRefusal {
 
 impl TotalEpochRefusal {
     /// The refusal a window-store error names, when it is an epoch refusal.
-    #[cfg(feature = "mainnet-write")]
     #[must_use]
     pub(crate) fn from_store(error: &crate::policy_state::WindowStoreError) -> Option<Self> {
         use crate::policy_state::WindowStoreError;
@@ -527,15 +525,32 @@ impl TotalEpochRefusal {
     /// The stable wire code, one of `policy.total_epoch_*`.
     #[must_use]
     pub fn code(&self) -> &'static str {
-        match self {
-            Self::Unavailable { .. } => "policy.total_epoch_unavailable",
-            Self::Stale => "policy.total_epoch_stale",
-            Self::Retired => "policy.total_epoch_retired",
-        }
+        self.validation_error().code()
     }
 }
 
 impl MainnetAuthorizationError {
+    /// The refusal a window-store error names on every path, when it names
+    /// one: a total-budget epoch refusal, an accounting refusal, or a broken
+    /// ledger precondition. Each caller maps every other store error in its
+    /// own context.
+    #[must_use]
+    pub(crate) fn from_store(error: &crate::policy_state::WindowStoreError) -> Option<Self> {
+        use crate::policy_state::WindowStoreError;
+        if let Some(refusal) = TotalEpochRefusal::from_store(error) {
+            return Some(Self::TotalEpoch(refusal));
+        }
+        if let Some(refusal) = AccountingRefusal::from_store(error) {
+            return Some(Self::Accounting(refusal));
+        }
+        match error {
+            WindowStoreError::AuthorizationRefused { precondition } => {
+                Some(Self::Refused(*precondition))
+            }
+            _ => None,
+        }
+    }
+
     /// The agent-facing error, as the [`WalletError`] conversion gives it,
     /// after a refused precondition is logged under `path` with its label.
     ///
@@ -612,20 +627,8 @@ impl AuthorizedPathError {
 impl From<MainnetAuthorizationError> for AuthorizedPathError {
     fn from(error: MainnetAuthorizationError) -> Self {
         match error {
-            MainnetAuthorizationError::PolicyDenied(reason) => {
-                Self::Wallet(WalletError::PolicyDenied { reason })
-            }
             MainnetAuthorizationError::Refused(precondition) => Self::Refused(precondition),
-            MainnetAuthorizationError::FeatureDisabled => {
-                Self::Wallet(WalletError::Network(NetworkError::MainnetWriteForbidden))
-            }
-            MainnetAuthorizationError::TotalEpoch(refusal) => {
-                Self::Wallet(refusal.validation_error().into())
-            }
-            MainnetAuthorizationError::Accounting(refusal) => {
-                Self::Wallet(refusal.validation_error().into())
-            }
-            MainnetAuthorizationError::ContractPayment(reason) => Self::Wallet(reason.into()),
+            other => Self::Wallet(other.into()),
         }
     }
 }
@@ -652,12 +655,221 @@ pub(crate) fn require(
 mod tests {
     use super::*;
 
+    fn shared_store_refusals() -> [(
+        crate::policy_state::WindowStoreError,
+        MainnetAuthorizationError,
+        &'static str,
+    ); 6] {
+        use crate::policy_state::WindowStoreError as E;
+        use MainnetAuthorizationError as A;
+        [
+            (
+                E::TotalEpochUnavailable {
+                    detail: "pin unreadable".to_owned(),
+                },
+                A::TotalEpoch(TotalEpochRefusal::Unavailable {
+                    detail: "pin unreadable".to_owned(),
+                }),
+                "policy.total_epoch_unavailable",
+            ),
+            (
+                E::TotalEpochStale,
+                A::TotalEpoch(TotalEpochRefusal::Stale),
+                "policy.total_epoch_stale",
+            ),
+            (
+                E::TotalEpochRetired,
+                A::TotalEpoch(TotalEpochRefusal::Retired),
+                "policy.total_epoch_retired",
+            ),
+            (
+                E::UnlistedApprovalRequired,
+                A::Accounting(AccountingRefusal::ApprovalRequired),
+                "policy.approval_required",
+            ),
+            (
+                E::AccountingOverflow,
+                A::Accounting(AccountingRefusal::Overflow),
+                "policy.accounting_overflow",
+            ),
+            (
+                E::AccountingInvalid,
+                A::Accounting(AccountingRefusal::Invalid),
+                "policy.accounting_invalid",
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_store_classification_names_each_shared_refusal() {
+        use crate::policy_state::WindowStoreError;
+        for (error, expected) in shared_store_refusals()
+            .map(|(error, expected, _)| (error, expected))
+            .into_iter()
+            .chain([(
+                WindowStoreError::AuthorizationRefused {
+                    precondition: MainnetPrecondition::TxHash,
+                },
+                MainnetAuthorizationError::Refused(MainnetPrecondition::TxHash),
+            )])
+        {
+            assert_eq!(
+                MainnetAuthorizationError::from_store(&error),
+                Some(expected.clone())
+            );
+            let epoch = match &expected {
+                MainnetAuthorizationError::TotalEpoch(refusal) => Some(refusal.clone()),
+                _ => None,
+            };
+            let accounting = match expected {
+                MainnetAuthorizationError::Accounting(refusal) => Some(refusal),
+                _ => None,
+            };
+            assert_eq!(TotalEpochRefusal::from_store(&error), epoch);
+            assert_eq!(AccountingRefusal::from_store(&error), accounting);
+        }
+    }
+
+    #[test]
+    fn the_store_classification_leaves_contextual_errors_to_the_caller() {
+        use crate::policy_state::WindowStoreError as E;
+        for error in [
+            E::PolicyDenied {
+                reason: Box::new(stellar_agent_core::policy::DenyReason::AssetNotAllowlisted),
+            },
+            E::DuplicateReservation,
+            E::DuplicateConsumption,
+            E::BusinessIdConflict,
+            E::ChainMismatch,
+            E::WriterLocked,
+        ] {
+            assert_eq!(MainnetAuthorizationError::from_store(&error), None);
+            assert_eq!(TotalEpochRefusal::from_store(&error), None);
+            assert_eq!(AccountingRefusal::from_store(&error), None);
+        }
+    }
+
+    #[test]
+    fn every_store_method_reports_the_shared_refusals_alike() {
+        for (error, expected, code) in shared_store_refusals() {
+            let wallet = WalletError::from(expected);
+            assert_eq!(error.operation_error().map(|e| e.code()), Some(code));
+            assert_eq!(error.submission_code(), code);
+            assert_eq!(
+                error.operation_error().map(|e| e.to_string()),
+                Some(wallet.to_string())
+            );
+            let carrier = MainnetAuthorizationError::from_store(&error);
+            assert_eq!(
+                carrier.clone().map(|e| WalletError::from(e).code()),
+                Some(code)
+            );
+            assert_eq!(carrier.clone().map(|e| e.report("test").code()), Some(code));
+            assert_eq!(
+                carrier.map(|e| e.report("test").to_string()),
+                Some(wallet.to_string())
+            );
+            let epoch = TotalEpochRefusal::from_store(&error);
+            assert_eq!(
+                error.total_epoch_error().map(|e| e.code()),
+                epoch.as_ref().map(|e| e.code())
+            );
+            assert_eq!(
+                error.total_epoch_error().map(|e| e.to_string()),
+                epoch.as_ref().map(|e| e.validation_error().to_string())
+            );
+            if let Some(epoch) = epoch {
+                assert_eq!(epoch.code(), code);
+            } else {
+                assert!(error.total_epoch_error().is_none());
+            }
+            if code == "policy.total_epoch_unavailable" {
+                assert!(wallet.to_string().contains("pin unreadable"));
+                assert!(
+                    error
+                        .total_epoch_error()
+                        .is_some_and(|e| e.to_string().contains("pin unreadable"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_ledger_precondition_is_no_operation_error() {
+        let error = crate::policy_state::WindowStoreError::AuthorizationRefused {
+            precondition: MainnetPrecondition::NotOpen,
+        };
+        assert!(error.operation_error().is_none());
+        assert!(error.total_epoch_error().is_none());
+        assert_eq!(error.submission_code(), "submission.record_unavailable");
+    }
+
+    #[test]
+    fn the_authorized_path_keeps_the_wallet_conversion_of_every_carrier() {
+        use MainnetAuthorizationError as A;
+        for error in [
+            A::PolicyDenied(Box::new(
+                stellar_agent_core::policy::DenyReason::AssetNotAllowlisted,
+            )),
+            A::FeatureDisabled,
+            A::TotalEpoch(TotalEpochRefusal::Stale),
+            A::TotalEpoch(TotalEpochRefusal::Retired),
+            A::TotalEpoch(TotalEpochRefusal::Unavailable {
+                detail: "pin unreadable".to_owned(),
+            }),
+            A::Accounting(AccountingRefusal::ApprovalRequired),
+            A::Accounting(AccountingRefusal::Overflow),
+            A::Accounting(AccountingRefusal::Invalid),
+            A::ContractPayment(stellar_agent_core::sac_payment::SacPaymentError::Unavailable),
+        ] {
+            assert!(matches!(
+                AuthorizedPathError::from(error.clone()),
+                AuthorizedPathError::Wallet(_)
+            ));
+            let reported = error.clone().report("test");
+            let wallet = WalletError::from(error);
+            assert_eq!(reported.code(), wallet.code());
+            assert_eq!(reported.to_string(), wallet.to_string());
+        }
+        assert!(matches!(
+            AuthorizedPathError::from(A::Refused(MainnetPrecondition::TxHash)),
+            AuthorizedPathError::Refused(MainnetPrecondition::TxHash)
+        ));
+    }
+
     /// The three epoch refusals of a mint keep their own codes through the
     /// mint adapter, the wallet conversion, and the authorized path.
     #[cfg(feature = "mainnet-write")]
     #[test]
     fn a_mint_epoch_refusal_keeps_its_code() {
         use crate::policy_state::WindowStoreError;
+        let reason = Box::new(stellar_agent_core::policy::DenyReason::AssetNotAllowlisted);
+        let denied = super::super::mint::store_error(WindowStoreError::PolicyDenied {
+            reason: reason.clone(),
+        });
+        assert_eq!(
+            denied,
+            MainnetAuthorizationError::PolicyDenied(reason.clone())
+        );
+        assert_eq!(WalletError::from(denied).code(), reason.wire_code());
+        for (error, expected) in [
+            (
+                WindowStoreError::DuplicateReservation,
+                MainnetAuthorizationError::Refused(MainnetPrecondition::StoreUnavailable),
+            ),
+            (
+                WindowStoreError::AuthorizationRefused {
+                    precondition: MainnetPrecondition::NotOpen,
+                },
+                MainnetAuthorizationError::Refused(MainnetPrecondition::NotOpen),
+            ),
+            (
+                WindowStoreError::TotalEpochStale,
+                MainnetAuthorizationError::TotalEpoch(TotalEpochRefusal::Stale),
+            ),
+        ] {
+            assert_eq!(super::super::mint::store_error(error), expected);
+        }
         for (error, code) in [
             (
                 WindowStoreError::TotalEpochUnavailable {

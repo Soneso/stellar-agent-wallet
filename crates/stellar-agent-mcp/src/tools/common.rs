@@ -647,7 +647,7 @@ pub(crate) fn ledger_err_result(
 // business_error_result — documented business-error envelope
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Validates the deadline a mainnet commit copies into its rebuilt envelope
+/// Validates the deadline a protected commit copies into its rebuilt envelope
 /// and returns its `max_time` in Unix seconds.
 ///
 /// # Errors
@@ -656,10 +656,10 @@ pub(crate) fn ledger_err_result(
 /// does not decode as a classic `Tx` envelope, and naming the deadline's own
 /// label (`deadline_missing`, `deadline_elapsed`, `deadline_within_margin` or
 /// `deadline_too_far`) for an envelope whose deadline
-/// [`check_classic_deadline`] refuses; the wallet error of a mainnet clock
+/// [`check_classic_deadline`] refuses; the wallet error of the common clock
 /// that cannot be read. A deadline within
 /// [`MAINNET_SEND_MARGIN_SECONDS`] of the clock is refused as
-/// `deadline_within_margin`, before any signature or record, because a send
+/// `deadline_within_margin`, before any signature or pre-send record, because a send
 /// that starts then may not reach the network before the deadline.
 ///
 /// [`check_classic_deadline`]: stellar_agent_network::mainnet::resolve::check_classic_deadline
@@ -667,29 +667,96 @@ pub(crate) fn ledger_err_result(
 pub(crate) fn presented_classic_deadline(
     envelope_xdr: &str,
 ) -> Result<u64, rmcp::model::CallToolResult> {
-    use stellar_agent_network::mainnet::{
-        MainnetPrecondition, clock, resolve::check_classic_deadline,
-    };
+    let condition = presented_classic_bounds(envelope_xdr)?;
+    let now = stellar_agent_network::clock::now_ms().map_err(|error| ledger_err_result(&error))?;
+    stellar_agent_network::mainnet::resolve::check_classic_deadline(&condition, now)
+        .map_err(|error| deadline_invalid(error.label()))
+}
+
+fn deadline_invalid(label: &str) -> rmcp::model::CallToolResult {
+    business_error_result(
+        "simulation.deadline_invalid",
+        format!(
+            "envelope_xdr carries no valid on-chain deadline ({label}); simulate again for \
+             a fresh envelope"
+        ),
+    )
+}
+
+/// Extracts exact classic preconditions without validation or a clock read.
+///
+/// Malformed XDR and non-Tx envelopes refuse with `envelope_shape` before validation.
+pub(super) fn presented_classic_bounds(
+    envelope_xdr: &str,
+) -> Result<stellar_xdr::Preconditions, rmcp::model::CallToolResult> {
+    use stellar_agent_network::mainnet::MainnetPrecondition;
     use stellar_xdr::{ReadXdr as _, TransactionEnvelope};
-    let invalid = |label: &str| {
-        business_error_result(
-            "simulation.deadline_invalid",
-            format!(
-                "envelope_xdr carries no valid on-chain deadline ({label}); simulate again for \
-                 a fresh envelope"
-            ),
-        )
-    };
     let envelope = TransactionEnvelope::from_xdr_base64(
         envelope_xdr,
         stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
     )
-    .map_err(|_| invalid(MainnetPrecondition::EnvelopeShape.label()))?;
+    .map_err(|_| deadline_invalid(MainnetPrecondition::EnvelopeShape.label()))?;
     let TransactionEnvelope::Tx(tx) = envelope else {
-        return Err(invalid(MainnetPrecondition::EnvelopeShape.label()));
+        return Err(deadline_invalid(MainnetPrecondition::EnvelopeShape.label()));
     };
-    let now = clock::now_ms().map_err(|error| ledger_err_result(&error))?;
-    check_classic_deadline(&tx.tx.cond, now).map_err(|error| invalid(error.label()))
+    Ok(tx.tx.cond)
+}
+
+/// Selects the presented deadline for an envelope commit's protection requirements.
+pub(super) fn commit_classic_deadline(
+    envelope_xdr: &str,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
+) -> Result<Option<u64>, rmcp::model::CallToolResult> {
+    if requirements.is_protected() {
+        presented_classic_deadline(envelope_xdr).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Rebuild facts retain the actual context independently of protection selection.
+pub(super) struct ClassicCommit<'a> {
+    pub requirements: stellar_agent_core::profile::ProtectionRequirements,
+    pub context: &'a stellar_agent_network::NetworkContext,
+    pub source: &'a str,
+    pub sequence: i64,
+    pub fee: u32,
+}
+
+impl ClassicCommit<'_> {
+    /// Copies accepted bounds; standard rebuilds retain absent preconditions.
+    pub fn builder(
+        self,
+        envelope_xdr: &str,
+    ) -> Result<stellar_agent_network::ClassicOpBuilder, rmcp::model::CallToolResult> {
+        let deadline = commit_classic_deadline(envelope_xdr, self.requirements)?;
+        let mut builder = stellar_agent_network::ClassicOpBuilder::new(
+            self.source,
+            self.sequence,
+            self.context.network_passphrase(),
+            self.fee,
+        );
+        if let Some(max_time) = deadline {
+            builder.with_presented_deadline(max_time);
+        }
+        Ok(builder)
+    }
+
+    /// Exact equality establishes rebuild freshness. The nonce still binds presented bytes.
+    pub fn finish(
+        builder: stellar_agent_network::ClassicOpBuilder,
+        envelope_xdr: &str,
+    ) -> Result<String, rmcp::model::CallToolResult> {
+        let rebuilt = builder.build().map_err(commit_path_error_result)?;
+        if rebuilt != envelope_xdr {
+            return Err(business_error_result(
+                "simulation.divergence",
+                "re-built envelope does not match presented envelope_xdr; \
+                 re-simulate to obtain a fresh envelope",
+            ));
+        }
+        Ok(rebuilt)
+    }
 }
 
 /// Builds the documented result envelope `{ ok: false, error: { code, message },
@@ -737,6 +804,968 @@ pub(super) fn check_sep43_envelope_address_forms(
 ) -> Result<(), rmcp::model::CallToolResult> {
     stellar_agent_network::signing::envelope_signing::check_envelope_address_forms(envelope_xdr)
         .map_err(|err| business_error_result("sep43.invalid_xdr", err.to_string()))
+}
+
+#[cfg(test)]
+pub(super) mod bounds_test_support {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "test assertions"
+    )]
+    use sha2::{Digest as _, Sha256};
+    use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+    use stellar_xdr::{
+        Hash, Limits, Preconditions, ReadXdr, TransactionEnvelope, TransactionSignaturePayload,
+        TransactionSignaturePayloadTaggedTransaction, WriteXdr,
+    };
+
+    pub const NOW: u64 = 1_800_000_000_123;
+    mod commit_bounds {
+        use super::*;
+        use crate::server::WalletServer;
+        use crate::tools::common::{
+            ClassicCommit, assert_business_envelope, commit_classic_deadline,
+            commit_envelope_and_verify_nonce, presented_classic_bounds,
+        };
+        use crate::tools::{claim, create_account, pay, trustline};
+        use stellar_agent_claimable::id::BalanceId;
+        use stellar_agent_core::{
+            StellarAmount,
+            profile::{ProtectionRequirements, ProtectionSetting, caip2::Caip2},
+        };
+        use stellar_agent_network::Asset;
+        use stellar_xdr::{
+            Duration, FeeBumpTransaction, FeeBumpTransactionEnvelope, FeeBumpTransactionExt,
+            FeeBumpTransactionInnerTx, Memo, PreconditionsV2, SequenceNumber, TimeBounds,
+            TimePoint, TransactionV0, TransactionV0Envelope, TransactionV0Ext, Uint256,
+        };
+
+        fn requirements(chain: Caip2, protected: bool) -> ProtectionRequirements {
+            ProtectionRequirements::derive(
+                chain,
+                Some(if protected {
+                    ProtectionSetting::MainnetEquivalent
+                } else {
+                    ProtectionSetting::Standard
+                }),
+            )
+            .unwrap()
+        }
+
+        fn with_condition(envelope: &str, condition: Preconditions) -> String {
+            let TransactionEnvelope::Tx(mut tx) = decode(envelope) else {
+                panic!("classic")
+            };
+            tx.tx.cond = condition;
+            TransactionEnvelope::Tx(tx)
+                .to_xdr_base64(Limits::none())
+                .unwrap()
+        }
+
+        fn time(min: u64, max: u64) -> Preconditions {
+            Preconditions::Time(TimeBounds {
+                min_time: TimePoint(min),
+                max_time: TimePoint(max),
+            })
+        }
+
+        fn conditions() -> Vec<Preconditions> {
+            let v2 = PreconditionsV2 {
+                time_bounds: None,
+                ledger_bounds: None,
+                min_seq_num: None,
+                min_seq_age: Duration(0),
+                min_seq_ledger_gap: 0,
+                extra_signers: Default::default(),
+            };
+            vec![
+                Preconditions::None,
+                time(0, 0),
+                time(1, NOW / 1000 + 60),
+                time(0, NOW / 1000 + 60),
+                Preconditions::V2(v2.clone()),
+                Preconditions::V2(PreconditionsV2 {
+                    time_bounds: Some(TimeBounds {
+                        min_time: TimePoint(0),
+                        max_time: TimePoint(NOW / 1000 + 60),
+                    }),
+                    ..v2
+                }),
+            ]
+        }
+
+        fn plain() -> String {
+            stellar_agent_test_support::SignedTestEnvelope::builder([8; 32])
+                .unsigned()
+                .build()
+                .envelope_xdr()
+                .to_owned()
+        }
+
+        fn wrong_shapes() -> Vec<String> {
+            let TransactionEnvelope::Tx(tx) = decode(&plain()) else {
+                panic!("classic")
+            };
+            let v0 = TransactionEnvelope::TxV0(TransactionV0Envelope {
+                tx: TransactionV0 {
+                    source_account_ed25519: Uint256([8; 32]),
+                    fee: 100,
+                    seq_num: SequenceNumber(2),
+                    time_bounds: None,
+                    memo: Memo::None,
+                    operations: Default::default(),
+                    ext: TransactionV0Ext::V0,
+                },
+                signatures: Default::default(),
+            });
+            let bump = TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope {
+                tx: FeeBumpTransaction {
+                    fee_source: tx.tx.source_account.clone(),
+                    fee: 200,
+                    inner_tx: FeeBumpTransactionInnerTx::Tx(tx),
+                    ext: FeeBumpTransactionExt::V0,
+                },
+                signatures: Default::default(),
+            });
+            vec![
+                "not base64".into(),
+                "AAAA".into(),
+                v0.to_xdr_base64(Limits::none()).unwrap(),
+                bump.to_xdr_base64(Limits::none()).unwrap(),
+            ]
+        }
+
+        fn refusal(result: &rmcp::model::CallToolResult, code: &str, label: Option<&str>) {
+            let (actual, message, _) = assert_business_envelope(result);
+            assert_eq!(actual, code, "{message}");
+            if code == "simulation.divergence" {
+                assert_eq!(
+                    message,
+                    "re-built envelope does not match presented envelope_xdr; re-simulate to obtain a fresh envelope"
+                );
+            }
+            if let Some(label) = label {
+                assert_eq!(
+                    message,
+                    format!(
+                        "envelope_xdr carries no valid on-chain deadline ({label}); simulate again for a fresh envelope"
+                    )
+                );
+            }
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        fn presented_bounds_extraction_is_clock_free() {
+            let _clock = stellar_agent_network::clock::set_clock_error_for_test();
+            for condition in conditions() {
+                assert_eq!(
+                    presented_classic_bounds(&with_condition(&plain(), condition.clone())).unwrap(),
+                    condition
+                );
+            }
+            for shape in wrong_shapes() {
+                refusal(
+                    &presented_classic_bounds(&shape).unwrap_err(),
+                    "simulation.deadline_invalid",
+                    Some("envelope_shape"),
+                );
+            }
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        fn protected_commit_deadline_boundary_matrix() {
+            let now = NOW - NOW % 1000;
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            for chain in [Caip2::Testnet, Caip2::Mainnet] {
+                let req = requirements(chain, true);
+                for cond in conditions()
+                    .into_iter()
+                    .filter(|c| *c != time(0, NOW / 1000 + 60))
+                {
+                    refusal(
+                        &commit_classic_deadline(&with_condition(&plain(), cond), req).unwrap_err(),
+                        "simulation.deadline_invalid",
+                        Some("deadline_missing"),
+                    );
+                }
+                for (now_delta, max_delta, label) in [
+                    (0, 0, Some("deadline_elapsed")),
+                    (1, 0, Some("deadline_elapsed")),
+                    (0, 1, Some("deadline_within_margin")),
+                    (0, 30, Some("deadline_within_margin")),
+                    (-1, 30, None),
+                    (0, 120, None),
+                    (-1, 120, Some("deadline_too_far")),
+                ] {
+                    clock.set(now.checked_add_signed(now_delta).unwrap());
+                    let max = now / 1000 + max_delta;
+                    let result =
+                        commit_classic_deadline(&with_condition(&plain(), time(0, max)), req);
+                    if let Some(label) = label {
+                        refusal(
+                            &result.unwrap_err(),
+                            "simulation.deadline_invalid",
+                            Some(label),
+                        );
+                    } else {
+                        assert_eq!(result.unwrap(), Some(max));
+                    }
+                }
+                clock.set(now);
+                refusal(
+                    &commit_classic_deadline(&with_condition(&plain(), time(0, u64::MAX)), req)
+                        .unwrap_err(),
+                    "simulation.deadline_invalid",
+                    Some("deadline_too_far"),
+                );
+            }
+            drop(clock);
+            let _clock = stellar_agent_network::clock::set_clock_error_for_test();
+            for cond in conditions() {
+                let xdr = with_condition(&plain(), cond);
+                for chain in [Caip2::Testnet, Caip2::Mainnet] {
+                    refusal(
+                        &commit_classic_deadline(&xdr, requirements(chain, true)).unwrap_err(),
+                        "wallet.clock_error",
+                        None,
+                    );
+                }
+                assert_eq!(
+                    commit_classic_deadline(&xdr, requirements(Caip2::Testnet, false)).unwrap(),
+                    None
+                );
+            }
+            for shape in wrong_shapes() {
+                refusal(
+                    &commit_classic_deadline(&shape, requirements(Caip2::Testnet, true))
+                        .unwrap_err(),
+                    "simulation.deadline_invalid",
+                    Some("envelope_shape"),
+                );
+                assert_eq!(
+                    commit_classic_deadline(&shape, requirements(Caip2::Testnet, false)).unwrap(),
+                    None
+                );
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        enum Case {
+            Pay {
+                destination: String,
+                asset: Asset,
+                memo: Memo,
+            },
+            Create,
+            Claim(BalanceId),
+            Trustline {
+                asset: Asset,
+                limit: Option<i64>,
+            },
+        }
+
+        fn nonce_wire(result: &rmcp::model::CallToolResult) {
+            let expected = crate::tools::common::commit_path_error_result("nonce parse failed");
+            let (code, message, _) = assert_business_envelope(result);
+            let (expected_code, expected_message, _) = assert_business_envelope(&expected);
+            assert_eq!((code, message), (expected_code, expected_message));
+            assert_eq!(result.is_error, expected.is_error);
+        }
+
+        fn error_case(kind: &str) {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+            let server = server(true);
+            let envelope = with_condition(&plain(), time(0, NOW / 1000 + 60));
+            let src = source();
+            let facts = facts(&server, &src);
+            let error = match kind {
+                "payment" => pay::rebuild_commit(
+                    facts,
+                    &envelope,
+                    "invalid",
+                    StellarAmount::from_stroops(234),
+                    &Asset::Native,
+                    &Memo::None,
+                ),
+                "memo" => pay::rebuild_commit(
+                    facts,
+                    &envelope,
+                    &destination(),
+                    StellarAmount::from_stroops(234),
+                    &Asset::Native,
+                    &Memo::Text(vec![255].try_into().unwrap()),
+                ),
+                "create" => create_account::rebuild_commit(
+                    facts,
+                    &envelope,
+                    "invalid",
+                    StellarAmount::from_stroops(10_000_000),
+                ),
+                "trustline" => trustline::rebuild_commit(facts, &envelope, &Asset::Native, None),
+                _ => unreachable!(),
+            }
+            .unwrap_err();
+            nonce_wire(&error);
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn pay_commit_operation_errors_keep_nonce_wire() {
+            error_case("payment");
+        }
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn pay_commit_memo_errors_keep_nonce_wire() {
+            error_case("memo");
+        }
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn create_commit_operation_errors_keep_nonce_wire() {
+            error_case("create");
+        }
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn trustline_commit_operation_errors_keep_nonce_wire() {
+            error_case("trustline");
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn classic_commit_build_errors_keep_nonce_wire() {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+            let server = server(true);
+            for case in Case::cases()
+                .into_iter()
+                .filter(|case| !matches!(case, Case::Claim(_)))
+            {
+                nonce_wire(
+                    &case
+                        .rebuild(facts(&server, "invalid"), &case.prepare(&server))
+                        .unwrap_err(),
+                );
+            }
+        }
+
+        impl Case {
+            fn cases() -> Vec<Self> {
+                let credit = Asset::from_code_and_issuer("USD", &destination()).unwrap();
+                let muxed = stellar_strkey::ed25519::MuxedAccount {
+                    ed25519: [2; 32],
+                    id: 45,
+                }
+                .to_string()
+                .to_string();
+                let mut cases = vec![
+                    Self::Create,
+                    Self::Claim(BalanceId::parse(&"ab".repeat(32)).unwrap()),
+                    Self::Claim(BalanceId::parse(&"cd".repeat(32)).unwrap()),
+                ];
+                for asset in [Asset::Native, credit.clone()] {
+                    for dest in [destination(), muxed.clone()] {
+                        for memo in [
+                            Memo::None,
+                            Memo::Text(b"hello".to_vec().try_into().unwrap()),
+                            Memo::Id(45),
+                            Memo::Hash(Hash([3; 32])),
+                            Memo::Return(Hash([4; 32])),
+                        ] {
+                            cases.push(Self::Pay {
+                                destination: dest.clone(),
+                                asset: asset.clone(),
+                                memo,
+                            });
+                        }
+                    }
+                }
+                for limit in [None, Some(12345), Some(0)] {
+                    cases.push(Self::Trustline {
+                        asset: credit.clone(),
+                        limit,
+                    });
+                }
+                cases
+            }
+            fn tool(&self) -> &'static str {
+                match self {
+                    Self::Pay { .. } => "stellar_pay_commit",
+                    Self::Create => "stellar_create_account_commit",
+                    Self::Claim(_) => "stellar_claim_commit",
+                    Self::Trustline { .. } => "stellar_trustline_commit",
+                }
+            }
+            fn prepare(&self, server: &WalletServer) -> String {
+                match self {
+                    Self::Pay {
+                        destination,
+                        asset,
+                        memo,
+                    } => pay::tests::prepare_commit_test(server, destination, asset, memo),
+                    Self::Create => create_account::tests::prepare_commit_test(server),
+                    Self::Claim(id) => claim::tests::prepare_commit_test(server, id),
+                    Self::Trustline { asset, limit } => {
+                        trustline::tests::prepare_commit_test(server, asset, *limit)
+                    }
+                }
+            }
+            fn rebuild(
+                &self,
+                facts: ClassicCommit<'_>,
+                envelope: &str,
+            ) -> Result<String, rmcp::model::CallToolResult> {
+                match self {
+                    Self::Pay {
+                        destination,
+                        asset,
+                        memo,
+                    } => pay::rebuild_commit(
+                        facts,
+                        envelope,
+                        destination,
+                        StellarAmount::from_stroops(234),
+                        asset,
+                        memo,
+                    ),
+                    Self::Create => create_account::rebuild_commit(
+                        facts,
+                        envelope,
+                        &destination(),
+                        StellarAmount::from_stroops(10_000_000),
+                    ),
+                    Self::Claim(id) => claim::rebuild_commit(facts, envelope, id),
+                    Self::Trustline { asset, limit } => {
+                        trustline::rebuild_commit(facts, envelope, asset, *limit)
+                    }
+                }
+            }
+        }
+
+        fn facts<'a>(server: &'a WalletServer, source: &'a str) -> ClassicCommit<'a> {
+            ClassicCommit {
+                requirements: server.security_profile().protection_requirements(),
+                context: &server.context,
+                source,
+                sequence: 91,
+                fee: 137,
+            }
+        }
+
+        fn preserves(tool: &str) {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+            let server = server(true);
+            for case in Case::cases().into_iter().filter(|c| c.tool() == tool) {
+                clock.set(NOW);
+                let prepared = case.prepare(&server);
+                clock.set(NOW + 10_000);
+                assert_eq!(
+                    case.rebuild(facts(&server, &source()), &prepared).unwrap(),
+                    prepared,
+                    "{case:?}"
+                );
+                bounds(&prepared, NOW / 1000 + 120);
+            }
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn protected_pay_commit_preserves_presented_bounds() {
+            preserves("stellar_pay_commit");
+        }
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn protected_create_commit_preserves_presented_bounds() {
+            preserves("stellar_create_account_commit");
+        }
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn protected_claim_commit_preserves_presented_bounds() {
+            preserves("stellar_claim_commit");
+        }
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn protected_trustline_commit_preserves_presented_bounds() {
+            preserves("stellar_trustline_commit");
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn classic_commit_standard_compatibility_and_divergence() {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let standard = server(false);
+            let protected = server(true);
+            for case in Case::cases() {
+                let clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+                let prepared = case.prepare(&protected);
+                assert_eq!(
+                    case.rebuild(facts(&protected, &source()), &prepared)
+                        .unwrap(),
+                    prepared
+                );
+                let untimed = case.prepare(&standard);
+                drop(clock);
+                let failure = stellar_agent_network::clock::set_clock_error_for_test();
+                assert_eq!(
+                    case.rebuild(facts(&standard, &source()), &untimed).unwrap(),
+                    untimed
+                );
+                for cond in conditions()
+                    .into_iter()
+                    .filter(|c| *c != Preconditions::None)
+                {
+                    refusal(
+                        &case
+                            .rebuild(facts(&standard, &source()), &with_condition(&untimed, cond))
+                            .unwrap_err(),
+                        "simulation.divergence",
+                        None,
+                    );
+                }
+                drop(failure);
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+                refusal(
+                    &case
+                        .rebuild(facts(&protected, &source()), &untimed)
+                        .unwrap_err(),
+                    "simulation.deadline_invalid",
+                    Some("deadline_missing"),
+                );
+                for field in [
+                    "sequence",
+                    "fee",
+                    "source",
+                    "destination",
+                    "memo",
+                    "signatures",
+                    "operation",
+                ] {
+                    let TransactionEnvelope::Tx(mut changed) = decode(&prepared) else {
+                        panic!("classic")
+                    };
+                    match field {
+                        "sequence" => changed.tx.seq_num.0 += 1,
+                        "fee" => changed.tx.fee += 1,
+                        "source" => {
+                            changed.tx.source_account =
+                                stellar_xdr::MuxedAccount::Ed25519(Uint256([9; 32]))
+                        }
+                        "destination" => {
+                            let mut operations = changed.tx.operations.to_vec();
+                            match &mut operations[0].body {
+                                stellar_xdr::OperationBody::Payment(op) => {
+                                    op.destination =
+                                        stellar_xdr::MuxedAccount::Ed25519(Uint256([9; 32]));
+                                }
+                                stellar_xdr::OperationBody::CreateAccount(op) => {
+                                    op.destination = stellar_xdr::AccountId(
+                                        stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(
+                                            [9; 32],
+                                        )),
+                                    );
+                                }
+                                _ => continue,
+                            }
+                            changed.tx.operations = operations.try_into().unwrap();
+                        }
+                        "memo" => changed.tx.memo = Memo::Id(987),
+                        "signatures" => {
+                            changed.signatures = vec![stellar_xdr::DecoratedSignature {
+                                hint: stellar_xdr::SignatureHint([0; 4]),
+                                signature: vec![1; 64].try_into().unwrap(),
+                            }]
+                            .try_into()
+                            .unwrap()
+                        }
+                        "operation" => {
+                            changed.tx.operations = vec![stellar_xdr::Operation {
+                                source_account: None,
+                                body: stellar_xdr::OperationBody::Inflation,
+                            }]
+                            .try_into()
+                            .unwrap()
+                        }
+                        _ => unreachable!(),
+                    }
+                    refusal(
+                        &case
+                            .rebuild(
+                                facts(&protected, &source()),
+                                &TransactionEnvelope::Tx(changed)
+                                    .to_xdr_base64(Limits::none())
+                                    .unwrap(),
+                            )
+                            .unwrap_err(),
+                        "simulation.divergence",
+                        None,
+                    );
+                }
+                let src = source();
+                let mut changed = facts(&protected, &src);
+                changed.sequence += 1;
+                refusal(
+                    &case.rebuild(changed, &prepared).unwrap_err(),
+                    "simulation.divergence",
+                    None,
+                );
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn classic_commit_bounds_preserve_routes_and_actual_chain() {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+            let protected = server(true);
+            let standard = server(false);
+            for case in Case::cases() {
+                let envelope = case.prepare(&protected);
+                let rebuilt = case
+                    .rebuild(facts(&protected, &source()), &envelope)
+                    .unwrap();
+                terms(&case.prepare(&standard), &rebuilt);
+                // The shared production builder retains the actual passphrase. Sign the
+                // same operation to observe its domain, which unsigned XDR cannot encode.
+                let mut builder = facts(&protected, &source()).builder(&envelope).unwrap();
+                match &case {
+                    Case::Pay {
+                        destination,
+                        asset,
+                        memo,
+                    } => {
+                        builder
+                            .payment(destination, StellarAmount::from_stroops(234), asset)
+                            .unwrap();
+                        builder.memo(memo).unwrap();
+                    }
+                    Case::Create => {
+                        builder
+                            .create_account(&destination(), StellarAmount::from_stroops(10_000_000))
+                            .unwrap();
+                    }
+                    Case::Claim(id) => {
+                        builder.claim_claimable_balance(&id.to_hex64()).unwrap();
+                    }
+                    Case::Trustline { asset, limit } => {
+                        builder.change_trust(asset, *limit).unwrap();
+                    }
+                }
+                signature(builder, &envelope).await;
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(mainnet_clock, keyring)]
+        #[serial_test::serial]
+        async fn protected_commit_deadlines_do_not_spend_protocol_nonce() {
+            {
+                let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+                let server = server(true);
+                for case in Case::cases() {
+                    let envelope = case.prepare(&server);
+                    for (cond, label) in [
+                        (Preconditions::None, "deadline_missing"),
+                        (time(0, NOW / 1000), "deadline_elapsed"),
+                        (time(0, NOW / 1000 + 30), "deadline_within_margin"),
+                        (time(0, NOW / 1000 + 121), "deadline_too_far"),
+                    ] {
+                        refusal(
+                            &case
+                                .rebuild(
+                                    facts(&server, &source()),
+                                    &with_condition(&envelope, cond),
+                                )
+                                .unwrap_err(),
+                            "simulation.deadline_invalid",
+                            Some(label),
+                        );
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(mainnet_clock, keyring)]
+        #[serial_test::serial]
+        async fn classic_commit_changed_deadline_keeps_nonce_binding() {
+            nonce_case(false).await;
+            nonce_case(true).await;
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(mainnet_clock, keyring)]
+        #[serial_test::serial]
+        async fn routed_pay_changed_deadline_keeps_nonce_binding() {
+            nonce_case(true).await;
+        }
+
+        async fn nonce_case(routed: bool) {
+            use base64::Engine as _;
+            use std::sync::Arc;
+            use stellar_agent_nonce::{NonceMint, ReplayWindow};
+            use tokio::sync::Mutex;
+            struct Catalogue;
+            impl stellar_agent_nonce::ToolCatalogue for Catalogue {
+                fn is_registered(&self, name: &str) -> bool {
+                    Case::cases().iter().any(|c| c.tool() == name)
+                }
+            }
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            let server = server(true);
+            let alias = &server.profile.mcp_nonce_key_alias;
+            keyring_core::Entry::new(&alias.service, &alias.account)
+                .unwrap()
+                .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([37; 32]))
+                .unwrap();
+            let mint = Arc::new(NonceMint::from_profile(&server.profile, "bounds").unwrap());
+            let expiry = now + 300_000;
+            let restriction =
+                routed.then(|| crate::tools::common::restricted_nonce_tests::lease(home.path()).0);
+            for case in Case::cases()
+                .into_iter()
+                .filter(|case| !routed || matches!(case, Case::Pay { .. }))
+            {
+                let envelope = case.prepare(&server);
+                let nonce = mint
+                    .mint(
+                        &Catalogue,
+                        envelope.as_bytes(),
+                        now,
+                        expiry,
+                        case.tool(),
+                        "stellar:testnet",
+                    )
+                    .unwrap();
+                let window = Mutex::new(ReplayWindow::new());
+                {
+                    let changed = with_condition(&envelope, time(0, now / 1000 + 80));
+                    assert_eq!(
+                        case.rebuild(facts(&server, &source()), &changed).unwrap(),
+                        changed
+                    );
+                    for (bytes, chain, tool, end) in [
+                        (changed.as_str(), "stellar:testnet", case.tool(), expiry),
+                        (envelope.as_str(), "stellar:mainnet", case.tool(), expiry),
+                        (envelope.as_str(), "stellar:testnet", "stellar_sign", expiry),
+                        (
+                            envelope.as_str(),
+                            "stellar:testnet",
+                            case.tool(),
+                            expiry + 1,
+                        ),
+                    ] {
+                        let error = commit_envelope_and_verify_nonce(
+                            &mint,
+                            &window,
+                            &nonce,
+                            bytes,
+                            end,
+                            chain,
+                            tool,
+                            now,
+                            restriction.as_ref(),
+                        )
+                        .await
+                        .unwrap_err();
+                        let crate::tools::common::ToolError::Business(result) = error else {
+                            panic!("business refusal")
+                        };
+                        refusal(
+                            &result,
+                            if chain == "stellar:mainnet" {
+                                "nonce.chain_mismatch"
+                            } else {
+                                "nonce.expired"
+                            },
+                            None,
+                        );
+                        assert!(window.lock().await.is_empty());
+                    }
+                }
+                if let Some(restriction) = restriction.as_ref() {
+                    clock.set(restriction.facts().expires_at_unix_ms);
+                    let error = commit_envelope_and_verify_nonce(
+                        &mint,
+                        &window,
+                        &nonce,
+                        &envelope,
+                        expiry,
+                        "stellar:testnet",
+                        case.tool(),
+                        now,
+                        Some(restriction),
+                    )
+                    .await
+                    .unwrap_err();
+                    let crate::tools::common::ToolError::Business(result) = error else {
+                        panic!("business refusal")
+                    };
+                    refusal(&result, "toolset.grant_expired", None);
+                    assert!(window.lock().await.is_empty());
+                    clock.set(now);
+                }
+                assert_eq!(
+                    case.rebuild(facts(&server, &source()), &envelope).unwrap(),
+                    envelope
+                );
+                commit_envelope_and_verify_nonce(
+                    &mint,
+                    &window,
+                    &nonce,
+                    &envelope,
+                    expiry,
+                    "stellar:testnet",
+                    case.tool(),
+                    now,
+                    restriction.as_ref(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(window.lock().await.len(), 1);
+                let error = commit_envelope_and_verify_nonce(
+                    &mint,
+                    &window,
+                    &nonce,
+                    &envelope,
+                    expiry,
+                    "stellar:testnet",
+                    case.tool(),
+                    now,
+                    restriction.as_ref(),
+                )
+                .await
+                .unwrap_err();
+                let crate::tools::common::ToolError::Business(result) = error else {
+                    panic!("business refusal")
+                };
+                refusal(&result, "nonce.replayed", None);
+            }
+        }
+    }
+    pub fn source() -> String {
+        stellar_strkey::ed25519::PublicKey([1; 32])
+            .to_string()
+            .as_str()
+            .to_owned()
+    }
+    pub fn destination() -> String {
+        stellar_strkey::ed25519::PublicKey([2; 32])
+            .to_string()
+            .as_str()
+            .to_owned()
+    }
+    pub fn server(protected: bool) -> crate::server::WalletServer {
+        let profile =
+            stellar_agent_core::profile::Profile::builder_testnet("svc", "acct", "n", "a")
+                .with_noop_engine()
+                .protections(if protected {
+                    stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent
+                } else {
+                    stellar_agent_core::profile::ProtectionSetting::Standard
+                })
+                .build();
+        crate::server::WalletServer::new(profile).unwrap()
+    }
+    pub fn decode(xdr: &str) -> TransactionEnvelope {
+        TransactionEnvelope::from_xdr_base64(xdr, Limits::none()).unwrap()
+    }
+    pub fn bounds(xdr: &str, max: u64) {
+        let TransactionEnvelope::Tx(tx) = decode(xdr) else {
+            panic!("classic")
+        };
+        let Preconditions::Time(bounds) = tx.tx.cond else {
+            panic!("protected bounds required")
+        };
+        assert_eq!((bounds.min_time.0, bounds.max_time.0), (0, max));
+        assert_eq!(tx.tx.operations.len(), 1);
+        assert_eq!(tx.tx.seq_num.0, 92);
+        assert_eq!(tx.tx.fee, 137);
+        assert_eq!(
+            tx.tx.source_account,
+            stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256([1; 32]))
+        );
+        assert!(tx.signatures.is_empty());
+    }
+    fn hash(envelope: &TransactionEnvelope) -> [u8; 32] {
+        let TransactionEnvelope::Tx(tx) = envelope else {
+            panic!("classic")
+        };
+        let payload = TransactionSignaturePayload {
+            network_id: Hash(Sha256::digest(TESTNET_PASSPHRASE.as_bytes()).into()),
+            tagged_transaction: TransactionSignaturePayloadTaggedTransaction::Tx(tx.tx.clone()),
+        };
+        Sha256::digest(payload.to_xdr(Limits::none()).unwrap()).into()
+    }
+    pub fn terms(standard: &str, protected: &str) {
+        bounds(protected, NOW / 1000 + 120);
+        let standard = decode(standard);
+        let protected = decode(protected);
+        let actual = stellar_agent_network::submit::compute_local_tx_hash_hex(
+            &protected,
+            TESTNET_PASSPHRASE,
+        )
+        .unwrap();
+        let expected: String = hash(&protected)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(actual, expected);
+        assert_ne!(
+            actual,
+            stellar_agent_network::submit::compute_local_tx_hash_hex(
+                &protected,
+                MAINNET_PASSPHRASE
+            )
+            .unwrap()
+        );
+        let TransactionEnvelope::Tx(mut bounded) = protected else {
+            panic!("classic")
+        };
+        bounded.tx.cond = Preconditions::None;
+        assert_eq!(TransactionEnvelope::Tx(bounded), standard);
+    }
+    pub async fn signature(builder: stellar_agent_network::ClassicOpBuilder, unsigned: &str) {
+        use ed25519_dalek::Signer as _;
+        let key = stellar_agent_network::signing::SoftwareSigningKey::new_from_bytes([1; 32]);
+        let signed = builder.build_and_sign(&key).await.unwrap();
+        let TransactionEnvelope::Tx(tx) = decode(&signed) else {
+            panic!("classic")
+        };
+        let expected =
+            ed25519_dalek::SigningKey::from_bytes(&[1; 32]).sign(&hash(&decode(unsigned)));
+        assert_eq!(tx.signatures.len(), 1);
+        assert_eq!(tx.signatures[0].signature.as_slice(), expected.to_bytes());
+        let TransactionEnvelope::Tx(unsigned) = decode(unsigned) else {
+            panic!("classic")
+        };
+        assert_eq!(tx.tx, unsigned.tx);
+    }
 }
 
 /// Test-only: asserts the shared business-error envelope invariants
@@ -4021,7 +5050,7 @@ impl WalletServer {
         )
     }
 
-    /// The classic per-operation fee cap of the verified mainnet policy.
+    /// The classic per-operation fee cap of the verified policy's protection metadata.
     pub(crate) fn signed_classic_fee_cap(&self) -> Option<u32> {
         self.verified_policy
             .as_ref()
@@ -13956,6 +14985,43 @@ pub(crate) mod tests {
         #[tokio::test]
         #[serial_test::serial(keyring, mainnet_clock)]
         #[serial_test::serial]
+        async fn pay_preparation_caps_the_deadline_to_its_governing_interval() {
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            let _wall_clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
+            ));
+            let run = ClassicRun::with(
+                Tool::Pay,
+                |raw| {
+                    let mut doc: toml_edit::DocumentMut = raw.parse().unwrap();
+                    for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+                        if matches!(
+                            rule["match"]["tool"].as_str(),
+                            Some("stellar_pay" | "stellar_pay_commit")
+                        ) {
+                            rule["decision"] = toml_edit::value("require_approval");
+                            rule["ttl_secs"] = toml_edit::value(60_i64);
+                        }
+                    }
+                    doc.to_string()
+                },
+                |_| {},
+                |_| {},
+            )
+            .await;
+            let xdr = run.args["envelope_xdr"].as_str().unwrap();
+            assert_eq!(
+                presented_classic_deadline(xdr).unwrap(),
+                (now + 60_000 - 1) / 1000
+            );
+            assert_eq!(run.seed_reads(), 0);
+            assert!(run.control.sent().is_empty());
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial]
         async fn mainnet_previews_carry_the_deadline() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
             let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
@@ -16040,24 +17106,114 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(mainnet_clock, keyring)]
+        #[serial_test::serial]
+        async fn deadline_refusals_keep_handler_nonce() {
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            for tool in Tool::ALL {
+                for (deadline, label) in [
+                    (None, "deadline_missing"),
+                    (Some(now / 1000), "deadline_elapsed"),
+                    (Some(now / 1000 + 30), "deadline_within_margin"),
+                    (Some(now / 1000 + 121), "deadline_too_far"),
+                ] {
+                    let run = ClassicRun::allowed(tool).await.envelope_route_of(|tx| {
+                        tx.cond = deadline.map_or(stellar_xdr::Preconditions::None, |end| {
+                            stellar_xdr::Preconditions::Time(stellar_xdr::TimeBounds {
+                                min_time: stellar_xdr::TimePoint(0),
+                                max_time: stellar_xdr::TimePoint(end),
+                            })
+                        });
+                    });
+                    assert!(run.f.server.replay_window.lock().await.is_empty());
+                    let result = run.commit().await;
+                    assert!(
+                        run.f.server.replay_window.lock().await.is_empty(),
+                        "{tool:?}: {label} must precede the protocol nonce commit: {result}"
+                    );
+                    assert_eq!(result["ok"], false, "{tool:?}: {result}");
+                    assert_eq!(
+                        result["error"]["code"], "simulation.deadline_invalid",
+                        "{tool:?}: {result}"
+                    );
+                    assert!(
+                        result["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&format!("({label})")),
+                        "{tool:?}: {result}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_signed_fee_and_rebuild_changes() {
             for tool in Tool::ALL {
-                let run = ClassicRun::new(tool).await;
-                let fee = run
-                    .crafted_bound(|tx| tx.fee = 600 * u32::try_from(tx.operations.len()).unwrap());
-                assert_refused_before_mint(
-                    &run,
-                    &run.commit_with(fee).await,
-                    "fees.percentile_exceeds_cap",
-                );
-                let rebuild = run.crafted_bound(|tx| tx.seq_num.0 += 1);
-                assert_refused_before_mint(
-                    &run,
-                    &run.commit_with(rebuild).await,
-                    "simulation.divergence",
-                );
+                for allow in [false, true] {
+                    for conflict in [
+                        "fee",
+                        "sequence",
+                        "fee_missing",
+                        "fee_sequence",
+                        "fee_nonce",
+                        "fee_approval",
+                    ] {
+                        if (conflict == "fee_nonce" && tool != Tool::Trustline)
+                            || (conflict == "fee_approval" && allow)
+                        {
+                            continue;
+                        }
+                        let mut run = if allow {
+                            ClassicRun::allowed(tool).await
+                        } else {
+                            ClassicRun::new(tool).await
+                        }
+                        .envelope_route_of(|tx| {
+                            if conflict != "sequence" {
+                                tx.fee = 600 * u32::try_from(tx.operations.len()).unwrap();
+                            }
+                            if conflict == "fee_missing" {
+                                tx.cond = stellar_xdr::Preconditions::None;
+                            }
+                            if matches!(conflict, "sequence" | "fee_sequence") {
+                                tx.seq_num.0 += 1;
+                            }
+                        });
+                        if conflict == "fee_nonce" {
+                            run.args["nonce"] = serde_json::json!("not-a-valid-nonce");
+                        }
+                        if conflict == "fee_approval" {
+                            run.args["approval_nonce"] = serde_json::Value::Null;
+                            run.args["approval_attestation"] = serde_json::Value::Null;
+                        }
+                        let expected = match (tool, conflict) {
+                            (_, "fee_approval") => "policy.approval_required",
+                            (_, "sequence") | (Tool::Claim, "fee_sequence") => {
+                                "simulation.divergence"
+                            }
+                            (Tool::Claim, "fee_missing") => "simulation.deadline_invalid",
+                            _ => "fees.percentile_exceeds_cap",
+                        };
+                        let result = run.commit().await;
+                        assert_eq!(result["ok"], false, "{tool:?}: {result}");
+                        assert_eq!(result["error"]["code"], expected, "{tool:?}: {result}");
+                        assert!(authorizations(&run.f).is_empty(), "{tool:?}: {result}");
+                        assert_eq!(run.seed_reads(), 0, "{tool:?}");
+                        assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
+                        if !allow {
+                            assert!(
+                                !is_consumed(
+                                    &stored_approval(&run.f, &run.entry.approval_nonce).unwrap()
+                                ),
+                                "{tool:?}: the approval stays unspent"
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -19689,7 +20845,7 @@ mod restricted_nonce_tests {
         });
     }
 
-    fn lease(root: &std::path::Path) -> (ToolsetRestriction, std::path::PathBuf, u64) {
+    pub(super) fn lease(root: &std::path::Path) -> (ToolsetRestriction, std::path::PathBuf, u64) {
         use stellar_agent_core::approval::{AttestationBinding, process_uid_for_attestation};
         use stellar_agent_toolsets_runtime::{
             GatedInvokeParams, GatedResolveOutcome, GrantRecheckParams, PinKey,

@@ -39,7 +39,144 @@
 # Rule 6 hydration: policy_state::ledger::tests::total_budget::testnet_hydration_excludes_only_expired_unclaimed_total_holds (both builds).
 # Rule 6 receipt/overflow: policy_state::operations::tests::budget::total_intent_receipt_and_sum_overflow (both builds).
 
+# D19b1 library evidence
+# Both feature states; these references do not activate public protected writes.
+# stellar-agent-network / lib / builder::tests::protected_classic_default_bounds_matrix
+# stellar-agent-network / lib / builder::tests::protected_default_clock_failure_is_atomic
+# stellar-agent-network / lib / builder::tests::protected_bounds_keep_actual_network_and_transaction_terms
+# stellar-agent-network / lib / builder::tests::mainnet_time_bounds_builder_sets_the_window_on_mainnet_only
+# The matrix covers standard/protected requirements, actual/mismatched/custom passphrases,
+# millisecond boundaries, clock errors, explicit bounds and the legacy adapter.
+# stellar-agent-cli / bin:stellar-agent / commands::pay::tests::protected_pay_build_uses_profile_bounds
+# stellar-agent-cli / bin:stellar-agent / commands::accounts::create::tests::protected_create_build_uses_profile_bounds
+# stellar-agent-cli / bin:stellar-agent / commands::claim::tests::protected_claim_build_uses_profile_bounds
+# stellar-agent-cli / bin:stellar-agent / commands::trustline::tests::protected_trustline_build_uses_profile_bounds
+# These compare standard/protected testnet assembly, errors, terms and hashes.
+# Pay/claim include the public build-only dispatch with stored caps and endpoint validation.
+# stellar-agent-mcp / lib / tools::pay::tests::protection_bounds::protected_pay_prepare_uses_profile_bounds
+# stellar-agent-mcp / lib / tools::create_account::tests::protection_bounds::protected_create_prepare_uses_profile_bounds
+# stellar-agent-mcp / lib / tools::claim::tests::protection_bounds::protected_claim_prepare_uses_profile_bounds
+# stellar-agent-mcp / lib / tools::trustline::tests::protection_bounds::protected_trustline_prepare_uses_profile_bounds
+# stellar-agent-mcp / lib / tools::pay::tests::protection_bounds::preparation_reuse_and_explicit_deadline_are_not_refreshed
+# stellar-agent-mcp / lib / tools::create_account::tests::protection_bounds::preparation_reuse_and_explicit_deadline_are_not_refreshed
+# stellar-agent-mcp / lib / tools::claim::tests::protection_bounds::preparation_reuse_and_explicit_deadline_are_not_refreshed
+# stellar-agent-mcp / lib / tools::trustline::tests::protection_bounds::preparation_reuse_and_explicit_deadline_are_not_refreshed
+# MCP assembly tests cover profile selection, clock errors, stored-byte reuse,
+# explicit pay deadlines, transaction terms and actual builder signature payloads.
+# Public latch claims and their existing cells remain below, unchanged.
+# stellar-agent-cli / bin:stellar-agent / commands::claim::tests::witness::protected_credit_claim_build_uses_profile_bounds
+# stellar-agent-mcp / lib / tools::pay::tests::protection_bounds::explicit_deadline_bypasses_default_and_clock
+# stellar-agent-mcp / lib / tools::pay::tests::protection_bounds::preparation_build_errors_keep_their_wrapper
+# stellar-agent-mcp / lib / tools::create_account::tests::protection_bounds::preparation_build_errors_keep_their_wrapper
+# stellar-agent-mcp / lib / tools::claim::tests::protection_bounds::preparation_build_errors_keep_their_wrapper
+# stellar-agent-mcp / lib / tools::trustline::tests::protection_bounds::preparation_build_errors_keep_their_wrapper
+# stellar-agent-mcp / lib / tools::pay::tests::protection_bounds::preparation_operation_errors_keep_their_wrapper
+# stellar-agent-mcp / lib / tools::create_account::tests::protection_bounds::preparation_operation_errors_keep_their_wrapper
+# stellar-agent-mcp / lib / tools::trustline::tests::protection_bounds::preparation_operation_errors_keep_their_wrapper
+# stellar-agent-mcp / lib / tools::pay::tests::protection_bounds::preparation_memo_errors_keep_their_wrapper
+# stellar-agent-cli / test:cli / profile_protections::a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc
+# stellar-agent-mcp / test:mcp / protections_integration::every_tool_that_is_not_read_only_refuses_on_a_protected_testnet_profile_without_signer_or_rpc
+# Feature-off entry controls: stellar-agent-cli / bin:stellar-agent /
+# commands::pay::tests::mainnet_rejected_at_run_boundary and commands::claim::tests::mainnet_rejected_at_run_boundary.
+# Feature-on preservation: stellar-agent-mcp / lib / tools::common::tests::mainnet::mainnet_time_bounds_prepare_and_commit_preserve_the_deadline.
+# Feature-on preservation: stellar-agent-mcp / lib / tools::common::tests::mainnet::pay_preparation_caps_the_deadline_to_its_governing_interval.
+# Feature-on preservation: stellar-agent-cli / bin:stellar-agent / commands::pay::tests::mainnet_full::a_confirmation_slower_than_the_deadline_signs_a_rebuilt_envelope.
+
 # Rows: MCP.
+# Protected-testnet public writes remain latched; helper evidence does not
+# establish runtime admission.
+# Classic envelope library checks apply in both builds. Claim commit
+# builder-error mappings share nonce-expiry rendering; normalized inputs make
+# their error arms unreachable through the public handler.
+
+[[claim]]
+id = "approval.classic_envelope_bounds"
+family = "approval"
+statement = "The shared classic envelope rebuild selects presented bounds by protection, preserves standard compatibility and actual-chain identity, and composes with the original-byte nonce owner."
+applies = ["commit"]
+
+[[cell]]
+claim = "approval.classic_envelope_bounds"
+rows = ["mcp.pay_commit"]
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::protected_commit_deadline_boundary_matrix" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::presented_bounds_extraction_is_clock_free" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::protected_pay_commit_preserves_presented_bounds" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::deadline_refusals_keep_handler_nonce", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_standard_compatibility_and_divergence" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::protected_commit_deadlines_do_not_spend_protocol_nonce" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_changed_deadline_keeps_nonce_binding" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_bounds_preserve_routes_and_actual_chain" },
+]
+
+[[cell]]
+claim = "approval.classic_envelope_bounds"
+rows = ["mcp.create_account_commit"]
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::protected_create_commit_preserves_presented_bounds" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::deadline_refusals_keep_handler_nonce", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_standard_compatibility_and_divergence" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::protected_commit_deadlines_do_not_spend_protocol_nonce" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_changed_deadline_keeps_nonce_binding" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_bounds_preserve_routes_and_actual_chain" },
+]
+
+[[cell]]
+claim = "approval.classic_envelope_bounds"
+rows = ["mcp.claim_commit"]
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::protected_claim_commit_preserves_presented_bounds" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::deadline_refusals_keep_handler_nonce", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_standard_compatibility_and_divergence" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::protected_commit_deadlines_do_not_spend_protocol_nonce" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_changed_deadline_keeps_nonce_binding" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_bounds_preserve_routes_and_actual_chain" },
+]
+
+[[cell]]
+claim = "approval.classic_envelope_bounds"
+rows = ["mcp.trustline_commit"]
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::protected_trustline_commit_preserves_presented_bounds" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::deadline_refusals_keep_handler_nonce", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_standard_compatibility_and_divergence" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::protected_commit_deadlines_do_not_spend_protocol_nonce" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_changed_deadline_keeps_nonce_binding" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_bounds_preserve_routes_and_actual_chain" },
+]
+
+[[cell]]
+claim = "approval.classic_envelope_bounds"
+rows = ["mcp.toolset_pay_commit"]
+# Shared payment rebuild evidence covers bounds, compatibility, and chain identity.
+# Invalid-deadline refusal through stellar_toolset_invoke still needs route evidence.
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::protected_pay_commit_preserves_presented_bounds" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_standard_compatibility_and_divergence" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::classic_commit_bounds_preserve_routes_and_actual_chain" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::protected_commit_deadlines_do_not_spend_protocol_nonce" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::bounds_test_support::commit_bounds::routed_pay_changed_deadline_keeps_nonce_binding" },
+]
+
+[[claim]]
+id = "sizing.trustline_fee_stage"
+family = "sizing"
+statement = "The trustline envelope fee selector chooses one signed check, standard Early or protected Late, with protection-selected cap evidence in both builds. The public standard fee refusal precedes source validation."
+applies = ["commit"]
+
+[[cell]]
+claim = "sizing.trustline_fee_stage"
+rows = ["mcp.trustline_commit"]
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::trustline::tests::protection_bounds::trustline_protected_fee_gate_is_mandatory_at_selected_stage" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::trustline::tests::protection_bounds::trustline_standard_fee_precedes_source_and_policy" },
+]
+
+[[cell]]
+claim = "sizing.trustline_fee_stage"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.toolset_pay_commit"]
+not_applicable = "These rows rebuild payment, create-account, or claim operations; only trustline has the Early/Late fee-stage selector."
+
 # Endpoint evidence preserves all prepare and feature-off applicability below.
 # Protected-testnet public writes stop at admission; helper tests assert the
 # endpoint rules that admitted callers share without claiming runtime support:

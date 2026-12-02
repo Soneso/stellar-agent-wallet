@@ -1512,7 +1512,7 @@ async fn build_unsigned_envelope(
             error,
             preview: None,
         })?;
-    build_on_checked_endpoint(client, context, args, id, checked).await
+    build_on_checked_endpoint(client, context, requirements, args, id, checked).await
 }
 
 /// [`build_unsigned_envelope`] through `client`, whose endpoint `checked`
@@ -1524,6 +1524,7 @@ async fn build_unsigned_envelope(
 async fn build_on_checked_endpoint(
     client: &StellarRpcClient,
     context: &NetworkContext,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
     args: &ClaimArgs,
     id: BalanceId,
     checked: CheckedEndpoint,
@@ -1534,7 +1535,7 @@ async fn build_on_checked_endpoint(
             error,
             preview: None,
         })?;
-    match guard_and_build(client, context, args, &previewed).await {
+    match guard_and_build(client, context, requirements, args, &previewed).await {
         Ok(guarded) => Ok(BuiltClaimEnvelope {
             envelope_xdr: guarded.envelope_xdr,
             balance_id_hex72: previewed.id.to_hex72(),
@@ -1666,6 +1667,7 @@ struct GuardedClaim {
 async fn guard_and_build(
     client: &StellarRpcClient,
     context: &NetworkContext,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
     args: &ClaimArgs,
     previewed: &PreviewedClaim,
 ) -> Result<GuardedClaim, ClaimError> {
@@ -1732,7 +1734,8 @@ async fn guard_and_build(
         fee_per_op,
     );
     builder.claim_claimable_balance(&id.to_hex64())?;
-    builder.with_mainnet_deadline()?;
+    // Effective protection selects fresh bounds; the context retains the actual network.
+    builder.with_protection_deadline(requirements)?;
     let envelope_xdr = builder.build()?;
 
     Ok(GuardedClaim {
@@ -2246,7 +2249,16 @@ where
         operational,
         readiness_deadline,
     };
-    let built = match build_on_checked_endpoint(&client, &net_context, args, id, checked).await {
+    let built = match build_on_checked_endpoint(
+        &client,
+        &net_context,
+        profile.protection_requirements(),
+        args,
+        id,
+        checked,
+    )
+    .await
+    {
         Ok(built) => built,
         Err(failure) => return ClaimOutcome::from_build_failure(failure),
     };
@@ -4161,6 +4173,103 @@ pub(crate) mod tests {
         server
     }
 
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_claim_build_uses_profile_bounds() {
+        use crate::test_rpc::bounds;
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(bounds::NOW);
+        let source = bounds::source();
+        let rpc = mount_claim_rpc(&source).await;
+        let mut profile = Profile::builder_testnet("s", &source, "n", "a")
+            .with_noop_engine()
+            .rpc_url("https://rpc.example")
+            .build();
+        profile.classic_max_fee_per_op_stroops = Some(1000);
+        let context = NetworkContext::from_profile(&profile)
+            .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+        let client = context.primary_client().unwrap();
+        let mut args = minimal_args();
+        args.source = source;
+        args.balance_id = CLAIM_RPC_BALANCE_HEX64.into();
+        args.fee = Some("137".into());
+        let id = claim_inputs(&args).unwrap();
+        let standard = build_unsigned_envelope(
+            &client,
+            &context,
+            profile.protection_requirements(),
+            &args,
+            id,
+        )
+        .await
+        .ok()
+        .unwrap();
+        profile = bounds::profile(true, &args.source, &context.rpc_url);
+        let checked = check_claim_endpoint(&client, &context, profile.protection_requirements())
+            .await
+            .unwrap();
+        let protected = build_on_checked_endpoint(
+            &client,
+            &context,
+            profile.protection_requirements(),
+            &args,
+            id,
+            checked,
+        )
+        .await
+        .ok()
+        .unwrap();
+        bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        args.build_only = true;
+        args.profile = Some("bounds".into());
+        args.network = None;
+        args.rpc_url = None;
+        args.business_id = Some("bounds-claim".into());
+        let _routes = crate::common::mainnet_write::set_test_routes(&[("rpc.example", &rpc.uri())]);
+        let signer_before = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+        let public = claim_outcome(
+            &args,
+            |_| Ok(profile.clone()),
+            || panic!("unsigned preparation must not initialize a signer"),
+        )
+        .await;
+        let ClaimEnd::Stage(Ok(result)) = public.result else {
+            panic!("protected build-only must succeed")
+        };
+        bounds::bounds(&result.envelope_xdr, bounds::NOW / 1000 + 120);
+        assert_eq!(
+            crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+            signer_before
+        );
+        drop(clock);
+        let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+        let checked = check_claim_endpoint(&client, &context, profile.protection_requirements())
+            .await
+            .unwrap();
+        let failure = build_on_checked_endpoint(
+            &client,
+            &context,
+            profile.protection_requirements(),
+            &args,
+            id,
+            checked,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(failure.preview.is_some());
+        assert!(failure.error.to_string().contains("clock"));
+        assert!(
+            !received_methods(&rpc)
+                .await
+                .iter()
+                .any(|m| m == "sendTransaction")
+        );
+    }
+
     /// The JSON-RPC methods `server` received, in order.
     async fn received_methods(server: &wiremock::MockServer) -> Vec<String> {
         server
@@ -4961,6 +5070,49 @@ pub(crate) mod tests {
             ClassicRpc::testnet(&[claimant])
                 .with_entry(key, entry)
                 .with_entry(tl_key, tl_entry)
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn protected_credit_claim_build_uses_profile_bounds() {
+            use crate::test_rpc::bounds;
+            let _home = zero_config();
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(bounds::NOW);
+            let source = bounds::source();
+            let rpc = credit_ledger(&source, 0).serve().await;
+            let standard_profile = bounds::profile(false, &source, "https://rpc.example");
+            let protected_profile = bounds::profile(true, &source, "https://rpc.example");
+            let context = NetworkContext::from_profile(&standard_profile)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let client = context.primary_client().unwrap();
+            let mut args = minimal_args();
+            args.source = source;
+            args.balance_id = "ab".repeat(32);
+            args.fee = Some("137".into());
+            let id = claim_inputs(&args).unwrap();
+            let standard = build_unsigned_envelope(
+                &client,
+                &context,
+                standard_profile.protection_requirements(),
+                &args,
+                id,
+            )
+            .await
+            .ok()
+            .unwrap();
+            let protected = build_unsigned_envelope(
+                &client,
+                &context,
+                protected_profile.protection_requirements(),
+                &args,
+                id,
+            )
+            .await
+            .ok()
+            .unwrap();
+            bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
+            assert!(!sent(&rpc).await);
         }
 
         #[tokio::test]
