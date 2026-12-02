@@ -7,7 +7,9 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SCRIPT="$ROOT/.github/scripts/check-ref-on-main.sh"
 tmp_root=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${tmp_root%/}/test-check-ref-on-main.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT
+DONE=0
+rc=0
+trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
@@ -71,3 +73,4 @@ if [ "$failures" -ne 0 ]; then
   exit 1
 fi
 echo "check-ref-on-main tests passed"
+DONE=1
