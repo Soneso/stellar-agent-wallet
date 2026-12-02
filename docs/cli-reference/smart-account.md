@@ -363,10 +363,11 @@ stellar-agent smart-account rules remove-policy \
 
 ### `smart-account rules list`
 
-Enumerates the active context rules on a smart-account through an on-chain scan. Read-only; no signing. `mainnet` is accepted. This is the canonical name for the enumeration; it produces the same JSON envelope as `smart-account list-rules` and takes the same flags (see [`smart-account list-rules`](#smart-account-list-rules)). Each rule's `baseline` reports its signer-set baseline in the profile's audit log; a rule reporting `none` needs one `signers list --rule-id N` before any signature under it.
+Enumerates the active context rules on a smart-account through an on-chain scan. Read-only; no signing. `mainnet` is accepted. Protected profiles require `--source-account <G_STRKEY>`. This is the canonical name for the enumeration; it produces the same JSON envelope as `smart-account list-rules` and takes the same flags (see [`smart-account list-rules`](#smart-account-list-rules)). Each rule's `baseline` reports its signer-set baseline in the profile's audit log; a rule reporting `none` needs one `signers list --rule-id N` before any signature under it.
 
 ```bash
-stellar-agent smart-account rules list --account CABC...WXYZ
+# Standard testnet profile, with the default simulation source.
+stellar-agent smart-account rules list --profile testnet --account CABC...WXYZ
 ```
 
 ### `smart-account rules get-spending-limit`
@@ -898,12 +899,12 @@ stellar-agent smart-account list-verifiers --output table
 
 ### `smart-account list-rules`
 
-Enumerates the active context rules on a smart-account by scanning the on-chain `[0, max_scan_id)` rule-id space and returning each active rule in `rule_id` order. Read-only; no signing. `mainnet` is accepted. This is the alias backing `smart-account rules list`; both produce the same envelope.
+Enumerates the active context rules on a smart-account by scanning the on-chain `[0, max_scan_id)` rule-id space and returning each active rule in `rule_id` order. Read-only; no signing. `mainnet` is accepted. Protected profiles require `--source-account <G_STRKEY>` as described below. This is the alias backing `smart-account rules list`; both produce the same envelope.
 
 Flags:
 
 - `--account <C_STRKEY>` (required): smart-account to query.
-- `--source-account <G_STRKEY>` (optional): simulation source account. On testnet it defaults to a well-known funded interop deployer; on mainnet it is required, and its absence refuses with `validation.address_invalid`. The account is never debited.
+- `--source-account <G_STRKEY>` (optional): simulation source account. Protected profiles, including protected testnet, require an explicit source. Standard testnet defaults to the interop deployer. Supplied values must be exact G-strkeys. Missing protected or invalid sources refuse with `validation.address_invalid` before audit opening and RPC work. The account is never debited.
 - `--rpc-url <URL>`: optional standard-testnet override; absent uses the profile endpoint. Protected profiles refuse the flag.
 - `--secondary-rpc-url <URL>`: on standard testnet, accepted, logged with a warning, and ignored; `list-rules` reads through the primary endpoint only. Protected profiles refuse the flag.
 - `--network <NETWORK>`: optional assertion that must match the profile chain.
@@ -915,7 +916,12 @@ Flags:
 Each entry of `rules` carries `rule_id`, `name`, `context_type_label`, `signer_count`, `policy_count`, `valid_until` (omitted for a permanent rule) and `baseline`. `baseline` is the rule's signer-set baseline in the profile's audit log: `none` (no state row), `v1`, `v2`, `unreadable` (an audit-log integrity error for that rule) or `unknown` (the log was not read). Every signature under a rule other than `0` needs the baseline: a rule reporting `none` refuses with `sa.signer_set_missing_baseline` until one `signers list --rule-id N` records it. Rule `0` reports its own state like any rule. A rule the shared context-rule decoder refuses fails the listing with `sa.deployment_failed`, and the reason names the rule id. Rule reads refuse `sa.deployment_failed` for a `Delegated` signer with more than two items or an `External` signer with more than three. They also refuse invalid `policies`/`policy_ids` lists (required, equally sized, unique addresses/`u32` ids). Migration planning also refuses these cases.
 
 ```bash
-stellar-agent smart-account list-rules --account CABC...WXYZ
+# Standard testnet profile, with the default simulation source.
+stellar-agent smart-account list-rules --profile testnet --account CABC...WXYZ
+
+# Protected profile, with an explicit funded simulation source.
+stellar-agent smart-account rules list --profile protected --account CABC...WXYZ \
+  --source-account GABC...WXYZ
 ```
 
 ### `smart-account list-intents`

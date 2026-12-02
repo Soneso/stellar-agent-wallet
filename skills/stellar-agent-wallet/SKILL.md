@@ -178,7 +178,7 @@ profile; it selects the router from it and reads through the profile's RPC.
 
 ## 2. Reading account state
 
-Read-only tools never sign and are safe to call freely.
+Read-only tools never sign. Profile admission and each tool's input prerequisites still apply.
 
 ```json
 // stellar_balances: native XLM plus optional trustline balances
@@ -189,7 +189,10 @@ Read-only tools never sign and are safe to call freely.
 on-chain Soroswap quote. On testnet, fund a fresh account with `stellar_friendbot`.
 
 `stellar_rules_list` and `stellar_rules_get` read the agent's own context rules,
-including spending-limit budget and expiry. Their `baseline` field reports
+including spending-limit budget and expiry. Both require an exact `source_account` G-strkey under protection, including protected testnet.
+Standard testnet permits omission or null and uses the interop deployer. Invalid sources refuse before full handler dispatch, audit opening and RPC work.
+List scans `[0, 50)`; get uses the profile scan bound, default 50, and refuses incomplete scans.
+Their `baseline` field reports
 `none`, `v1`, `v2`, `unreadable`, or `unknown`. A non-zero rule reporting `none`
 refuses every signature until the operator runs `signers list` at the CLI.
 A rule reporting `v1` signs the agent's commits through the version 1 projection.

@@ -2920,7 +2920,7 @@ impl WalletServer {
     }
 
     /// Checks policy inputs against the profile-bound descriptor.
-    fn checked_policy_descriptor(
+    pub(super) fn checked_policy_descriptor(
         &self,
         tool_name: &'static str,
         args_value: &Value,

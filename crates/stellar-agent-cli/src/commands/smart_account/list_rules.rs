@@ -11,6 +11,7 @@
 //! | Flag | Required | Description |
 //! |------|----------|-------------|
 //! | `--account <C_STRKEY>` | yes | Smart-account contract address. |
+//! | `--source-account <G_STRKEY>` | under protection | Exact funded G-strkey for simulation; standard testnet defaults when absent. |
 //! | `--rpc-url <URL>` | no | Primary Soroban RPC; the profile endpoint when absent; refused on protected profiles. |
 //! | `--secondary-rpc-url <URL>` | no | Not consulted; the primary RPC is the only data source. The profile value when absent; refused on protected profiles. |
 //! | `--network {testnet\|mainnet}` | no | Must equal the profile's chain when given. |
@@ -60,13 +61,8 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 
-/// Well-known interop deployer G-strkey derived from the publicly-documented
-/// SHA256("openzeppelin-smart-account-kit") seed.  Used as a funded testnet
-/// simulation source when `--source-account` is not supplied.
-///
-/// This is a public, non-secret address; it carries no sensitive material.
-const INTEROP_DEPLOYER_G: &str = "GAAH4OT36RRCCAGKARGPN2HLHT2NOBVFHO4GUHA6CF7UKQ4MMV24WQ4N";
 use stellar_agent_smart_account::error::SaError;
+use stellar_agent_smart_account::managers::read_source::resolve_rule_read_source;
 use stellar_agent_smart_account::managers::rules::{
     ContextRuleManager, ContextRuleManagerConfig, DEFAULT_MAX_SCAN_ID, UPPER_BOUND_MAX_SCAN_ID,
     parse_c_strkey_to_smart_account,
@@ -98,7 +94,7 @@ const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 #[command(
     override_usage = "stellar-agent smart-account list-rules \
         --account <C_STRKEY> [--rpc-url <URL>] [--network {testnet|mainnet}] \
-        [--max-scan-id <N>] [--output {json|table}]",
+        [--source-account <G_STRKEY>] [--max-scan-id <N>] [--output {json|table}]",
     after_help = "Enumerates all active context rules on the smart account by scanning \
                   the on-chain OZ rule-ID space [0, max_scan_id). \
                   Default output is JSON. \
@@ -120,9 +116,9 @@ pub struct ListRulesArgs {
     /// current sequence number to assemble a valid transaction envelope for
     /// simulation.
     ///
-    /// On testnet, defaults to the SAK interop well-known deployer G-strkey
-    /// (which is always funded).  On mainnet, this flag is required; passing
-    /// any funded mainnet account is sufficient — the account is not debited.
+    /// Required for protected profiles, including protected testnet.
+    /// Standard testnet defaults to the interop deployer when omitted.
+    /// Supply an exact, funded G-strkey. The account is never debited.
     #[arg(long, value_name = "G_STRKEY")]
     pub source_account: Option<String>,
 
@@ -361,6 +357,18 @@ pub async fn run(args: &ListRulesArgs) -> i32 {
         }
     };
 
+    let source_account_strkey = match resolve_rule_read_source(
+        profile.protection_requirements(),
+        args.source_account.as_deref(),
+    ) {
+        Ok(source) => source,
+        Err(error) => {
+            return emit_error(&WalletError::Validation(ValidationError::address_check(
+                format!("--source-account{error}"),
+            )));
+        }
+    };
+
     // ── Resolve max_scan_id ───────────────────────────────────────────────────
     // Priority (highest first):
     //   1. --max-scan-id CLI flag (already range-validated by clap value-parser).
@@ -422,27 +430,6 @@ pub async fn run(args: &ListRulesArgs) -> i32 {
         chain_id = %chain_id,
         "smart-account list-rules: enumerating active context rules"
     );
-
-    // ── Resolve source account for Soroban simulation ─────────────────────────
-    // `list_active_context_rules` needs a funded G-strkey account to use as the
-    // simulation source (for sequence-number lookup only — no signing performed).
-    // Resolution priority:
-    //   1. --source-account explicit flag.
-    //   2. testnet: well-known interop deployer (always funded on testnet).
-    //   3. mainnet: require --source-account (no safe default exists).
-    let source_account_strkey = match &args.source_account {
-        Some(g) => g.clone(),
-        None => {
-            if context.chain_id.is_mainnet() {
-                return emit_error(&WalletError::Validation(ValidationError::address_check(
-                    "--source-account is required for mainnet enumeration; \
-                             pass a funded G-strkey (no signing is performed against it)",
-                )));
-            }
-            // Testnet: use the well-known interop deployer as the simulation source.
-            INTEROP_DEPLOYER_G.to_owned()
-        }
-    };
 
     // ── Run enumeration ───────────────────────────────────────────────────────
     let enumeration = match manager

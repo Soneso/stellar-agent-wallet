@@ -25,6 +25,7 @@ landed = [
   "protection-requirements",
   "refusal-classification-core",
   "requirement-selected-bounds",
+  "rule-read-source",
   "signed-policy-chain-binding",
   "smart-account-definition-validation",
   "strict-funding-entries",
@@ -504,10 +505,14 @@ owner = "rule-read-source"
 deletes = "intent-status-read-adapters"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/smart_account/list_rules.rs:1-547", "crates/stellar-agent-mcp/src/tools/rules.rs:1-779"]
-symbols = []
-scope = ["crates/stellar-agent-cli/src/commands/smart_account/list_rules.rs", "crates/stellar-agent-mcp/src/tools/rules.rs"]
-reason = "The CLI existence and MCP enriched-detail projections are kept."
-pending_expansion = "Unresolved: the local manager, configuration and read orchestration, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+symbols = ["resolve_rule_read_source"]
+scope = ["crates/stellar-agent-cli/src/commands/smart_account/list_rules.rs", "crates/stellar-agent-mcp/src/tools/rules.rs", "crates/stellar-agent-smart-account/src/managers/read_source.rs"]
+single = "resolve_rule_read_source"
+retain = ["fn run", "fn stellar_rules_list", "fn stellar_rules_get"]
+delegates_to = "resolve_rule_read_source"
+sequences = [["INTEROP_DEPLOYER_G"]]
+absent = ["INTEROP_DEPLOYER_G"]
+reason = "Shared source admission removes both surface defaults and local source selection. CLI existence and MCP enriched-detail projections remain. intent-status-read-adapters retains build_context_rule_manager, build_signers_manager, profile_audit_writer, context_rule_manager_config, signers_manager_config, the remaining handler orchestration, and CLI inline configuration for later conversion."
 
 [[donor]]
 key = "approval-status"
