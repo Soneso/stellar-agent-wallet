@@ -36,7 +36,8 @@ SCRIPT_REL=.github/scripts/preflight.sh
 tmp_root=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${tmp_root%/}/test-preflight.XXXXXX")
 TMP=$(cd "$TMP" && pwd -P)
-trap 'rm -rf "$TMP"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
 # Git reads no global, system, or XDG configuration, and it commits with a
 # placeholder identity, so the host's settings never reach a case.
@@ -2879,6 +2880,7 @@ main() {
     else
       usage
     fi
+    DONE=1
     exit 0
   fi
   if [ "$#" -gt 0 ]; then
@@ -2922,3 +2924,4 @@ main() {
 }
 
 main "$@"
+DONE=1

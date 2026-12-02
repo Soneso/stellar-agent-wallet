@@ -36,7 +36,8 @@ REAL_GIT=$(command -v git)
 tmp_root=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${tmp_root%/}/test-rebuild-vendored-wasm.XXXXXX")
 TMP=$(cd "$TMP" && pwd -P)
-trap 'rm -rf "$TMP"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
 export GIT_CONFIG_GLOBAL=/dev/null
 export GIT_CONFIG_NOSYSTEM=1
@@ -1629,7 +1630,11 @@ run_mutation_controls() {
 
 if [ "$MODE" = mutations ]; then
   run_mutation_controls "$@"
-  exit $?
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    DONE=1
+  fi
+  exit "$rc"
 fi
 
 # ---------------------------------------------------------------------------
@@ -2583,3 +2588,4 @@ fi
 pass "29 the scratch directory comes from a template under TMPDIR, never from a bare mktemp -d"
 
 echo "test-rebuild-vendored-wasm: PASS ($PASSED cases, $CORPUS_PASSED corpus rows, $CONTROLS_PASSED controls)"
+DONE=1

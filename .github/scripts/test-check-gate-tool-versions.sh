@@ -8,7 +8,8 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SCRIPT_REL=".github/scripts/check-gate-tool-versions.sh"
 tmp_root=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${tmp_root%/}/test-check-gate-tool-versions.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
 make_fixture() {
   local dir="$1"
@@ -376,3 +377,4 @@ sed -i.bak '21s/0.9.152/0.9.151/' "$TMP/nextest-second-version/.github/workflows
 expect_fail "$TMP/nextest-second-version" "cargo-nextest version mismatch"
 
 echo "gate tool version check tests passed"
+DONE=1
