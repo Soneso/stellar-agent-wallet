@@ -17,6 +17,7 @@ use rmcp::ServiceExt as _;
 use serde_json::{Value, json};
 use serial_test::serial;
 use stellar_agent_core::policy::ToolValueKind;
+use stellar_agent_core::policy::v1::PolicyStateStore;
 use stellar_agent_core::profile::halt::{self, HaltMarker};
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::protections::{
@@ -33,6 +34,237 @@ const PROFILE: &str = "prot-e2e";
 const SIGNER_SERVICE: &str = "prot-e2e-signer";
 const SIGNER_ACCOUNT: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
 const AUDIT_KEY: [u8; 32] = [0x5b; 32];
+
+#[tokio::test]
+#[serial(keyring)]
+#[serial]
+async fn rule_read_router_validates_sources_before_handler_effects() {
+    rule_read_router_source_cases(None).await;
+}
+
+#[tokio::test]
+#[serial(keyring)]
+#[serial]
+async fn rule_read_router_source_refusals_make_no_rpc_calls() {
+    let rpc = wiremock::MockServer::start().await;
+    rule_read_router_source_cases(Some(&rpc)).await;
+}
+
+struct HydratingReadEngine {
+    state: PolicyStateStore,
+    captured: crate::common::policy_mock::CapturingPolicyEngine,
+}
+
+impl stellar_agent_core::policy::PolicyEngine for HydratingReadEngine {
+    fn evaluate(
+        &self,
+        tool: &stellar_agent_core::policy::ToolDescriptor,
+        args: &Value,
+        profile: &Profile,
+        account_view: Option<&dyn stellar_agent_core::policy::v1::AccountReservesView>,
+        identity_view: Option<&dyn stellar_agent_core::policy::v1::AccountIdentityView>,
+        counterparty_cache: Option<&dyn stellar_agent_core::policy::v1::CounterpartyCacheView>,
+        sep10_sessions: Option<&dyn stellar_agent_core::policy::v1::Sep10SessionView>,
+        sep45_sessions: Option<&dyn stellar_agent_core::policy::v1::Sep45SessionView>,
+        now_ms: u64,
+    ) -> Result<stellar_agent_core::policy::Decision, stellar_agent_core::policy::PolicyError> {
+        self.captured.evaluate(
+            tool,
+            args,
+            profile,
+            account_view,
+            identity_view,
+            counterparty_cache,
+            sep10_sessions,
+            sep45_sessions,
+            now_ms,
+        )
+    }
+
+    fn window_state_store(&self) -> Option<&PolicyStateStore> {
+        Some(&self.state)
+    }
+
+    fn evaluate_in_snapshot(
+        &self,
+        inputs: stellar_agent_core::policy::PolicyEvaluationInputs<'_>,
+        snapshot: &stellar_agent_core::policy::PolicyEvaluationSnapshot,
+    ) -> Result<stellar_agent_core::policy::Evaluation, stellar_agent_core::policy::PolicyError>
+    {
+        self.captured.evaluate_full(
+            inputs.tool,
+            inputs.args,
+            inputs.profile,
+            inputs.account_view,
+            inputs.identity_view,
+            inputs.counterparty_cache,
+            inputs.sep10_sessions,
+            inputs.sep45_sessions,
+            snapshot.now_ms(),
+        )
+    }
+}
+
+async fn rule_read_router_source_cases(rpc: Option<&wiremock::MockServer>) {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = StellarAgentHomeGuard::new(home.path());
+    keyring_mock::install().unwrap();
+    let profile = Profile::builder_testnet_named("read-router", "s", "a", "n", "a")
+        .rpc_url(rpc.map_or_else(|| "https://127.0.0.1:9".to_owned(), |rpc| rpc.uri()))
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .with_noop_engine()
+        .build();
+    let audit_path = profile.audit_log_path.clone();
+    let window_key = profile.policy_window_state_key_id.clone();
+    let window =
+        stellar_agent_network::policy_state::PersistedWindowStore::for_profile("read-router");
+    window.record_and_persist(&profile, &[]).unwrap();
+    assert!(window.path().exists());
+    let mut server = WalletServer::new(profile).unwrap();
+    let captured = crate::common::policy_mock::CapturingPolicyEngine::new();
+    server.set_policy_engine_for_test(Arc::new(HydratingReadEngine {
+        state: PolicyStateStore::new(),
+        captured: captured.clone(),
+    }));
+    let root = home.path().join("toolsets");
+    std::fs::create_dir_all(&root).unwrap();
+    let key =
+        stellar_agent_toolsets_runtime::PinKey::from_bytes(zeroize::Zeroizing::new([0x5a; 32]));
+    stellar_agent_toolsets_install::write_toolset_for_test(
+        &root,
+        "rule-reader",
+        &["read-rules"],
+        &[],
+        "2026-06-02T00:00:00Z",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        &key,
+    )
+    .unwrap();
+    stellar_agent_toolsets_install::write_toolset_for_test(
+        &root,
+        "no-rule-reader",
+        &[],
+        &[],
+        "2026-06-02T00:00:00Z",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        &key,
+    )
+    .unwrap();
+    server.set_toolsets_root_for_test(root);
+    server.set_toolset_pin_key_for_test(key);
+    let hydration = Arc::new(AtomicUsize::new(0));
+    let _counter = keyring_mock::count_entry_constructions(
+        &window_key.service,
+        &window_key.account,
+        hydration.clone(),
+    );
+    let mut client = Client::connect(server).await;
+    let control = client
+        .call(
+            "stellar_sep43_get_network",
+            json!({"chain_id": "stellar:testnet"}),
+        )
+        .await;
+    assert_eq!(control["result"]["isError"], false, "{control}");
+    let gate_reads = hydration.load(Ordering::SeqCst);
+    assert!(gate_reads > 0, "successful dispatch reads the window key");
+    for tool in ["stellar_rules_list", "stellar_rules_get"] {
+        for source in [None, Some(json!("distinctive-invalid-source"))] {
+            let mut args = json!({"chain_id": "stellar:testnet", "smart_account": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM", "rule_id": 0});
+            if let Some(source) = source {
+                args["source_account"] = source;
+            }
+            hydration.store(0, Ordering::SeqCst);
+            let response = client.call("stellar_toolset_invoke", json!({"toolset": "no-rule-reader", "action": tool, "chain_id": "stellar:testnet", "args": args})).await;
+            assert_eq!(hydration.load(Ordering::SeqCst), gate_reads);
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+            let message = response["error"]["message"].as_str().unwrap();
+            assert!(
+                message.starts_with("toolset.capability_not_declared:"),
+                "{message}"
+            );
+            assert!(!response.to_string().contains("distinctive-invalid-source"));
+            assert!(captured.arguments_for(tool).is_empty());
+            assert!(!audit_path.exists());
+            assert!(
+                !home
+                    .path()
+                    .join("audit/mcp-rules-observability.jsonl")
+                    .exists()
+            );
+            if let Some(rpc) = rpc {
+                assert!(rpc.received_requests().await.unwrap().is_empty());
+            }
+        }
+        for delegated in [false, true] {
+            for source in [
+                None,
+                Some(Value::Null),
+                Some(json!(7)),
+                Some(json!(false)),
+                Some(json!([])),
+                Some(json!({})),
+                Some(json!("distinctive-invalid-source")),
+            ] {
+                let mut args = json!({"chain_id": "stellar:testnet", "smart_account": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM", "rule_id": 0});
+                if let Some(source) = &source {
+                    args["source_account"] = source.clone();
+                }
+                hydration.store(0, Ordering::SeqCst);
+                let response = if delegated {
+                    client.call("stellar_toolset_invoke", json!({"toolset": "rule-reader", "action": tool, "chain_id": "stellar:testnet", "args": args})).await
+                } else {
+                    client.call(tool, args).await
+                };
+                assert_eq!(
+                    hydration.load(Ordering::SeqCst),
+                    usize::from(delegated) * gate_reads,
+                    "{tool}, delegated={delegated}, source={source:?}: source refusal precedes handler hydration"
+                );
+                assert!(!response.to_string().contains("distinctive-invalid-source"));
+                assert!(
+                    !home
+                        .path()
+                        .join("audit/mcp-rules-observability.jsonl")
+                        .exists()
+                );
+                assert!(!audit_path.exists());
+                assert!(captured.arguments_for(tool).is_empty());
+                if let Some(rpc) = rpc {
+                    assert!(rpc.received_requests().await.unwrap().is_empty());
+                }
+                if !delegated
+                    && source
+                        .as_ref()
+                        .is_some_and(|s| !s.is_null() && !s.is_string())
+                {
+                    assert!(response.get("error").is_none(), "{response}");
+                    assert_eq!(response["result"]["isError"], true, "{response}");
+                    let message = response["result"]["content"][0]["text"].as_str().unwrap();
+                    assert_eq!(
+                        message,
+                        format!(
+                            "{tool}: the arguments have a missing field or a field of the wrong type or value"
+                        )
+                    );
+                    continue;
+                }
+                assert_eq!(response["error"]["code"], -32602, "{response}");
+                let message = response["error"]["message"].as_str().unwrap();
+                match source {
+                    None | Some(Value::Null) => assert_eq!(
+                        message,
+                        "source_account is required for protected rule enumeration; pass a funded G-strkey (no signing is performed against it)"
+                    ),
+                    Some(Value::String(_)) => {
+                        assert_eq!(message, "source_account: invalid G-strkey")
+                    }
+                    _ => assert!(message.contains("arguments"), "{message}"),
+                }
+            }
+        }
+    }
+}
 
 struct Client {
     write: tokio::io::WriteHalf<tokio::io::DuplexStream>,

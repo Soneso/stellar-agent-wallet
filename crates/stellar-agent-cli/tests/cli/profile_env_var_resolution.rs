@@ -1829,25 +1829,49 @@ fn every_guarded_path_refuses_a_mainnet_flag_without_a_profile() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// `smart-account list-rules` has no structural refusal; a mainnet profile
-/// named only by the environment variable is refused at selection, before
-/// any connection reaches the profile's endpoint.
+/// Both rule-list spellings require explicit selection of a protected profile.
+/// An environment-only mainnet or protected-testnet profile is refused before
+/// source validation or any connection to the profile's endpoint.
 #[test]
 fn list_rules_refuses_a_mainnet_profile_named_by_the_environment() {
-    let endpoint = connection_counter();
-    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    write_mainnet_profile(home.path(), "mainnet", &endpoint.https_uri());
-    let run = run_cli(
-        home.path(),
-        Some("mainnet"),
-        &["smart-account", "list-rules", "--account", ACCOUNT_C],
-    );
-    assert_eq!(run.code, 1, "{} {}", run.stdout, run.stderr);
-    assert_eq!(
-        run.json()["error"]["code"],
-        "profile.mainnet_requires_explicit_profile"
-    );
-    assert_no_contact(&endpoint);
+    for protected_testnet in [false, true] {
+        for canonical in [false, true] {
+            let endpoint = connection_counter();
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            if protected_testnet {
+                let profile = stellar_agent_core::profile::Profile::builder_testnet_named(
+                    "mainnet", "s", "a", "n", "a",
+                )
+                .rpc_url(endpoint.https_uri())
+                .audit_log_path(home.path().join("audit/mainnet.jsonl"))
+                .protections(
+                    stellar_agent_core::profile::protections::ProtectionSetting::MainnetEquivalent,
+                )
+                .with_noop_engine()
+                .build();
+                stellar_agent_core::profile::loader::save_new_to_dir(
+                    "mainnet",
+                    &profile,
+                    &home.path().join("profiles"),
+                )
+                .unwrap();
+            } else {
+                write_mainnet_profile(home.path(), "mainnet", &endpoint.https_uri());
+            }
+            let command = if canonical {
+                vec!["smart-account", "rules", "list", "--account", ACCOUNT_C]
+            } else {
+                vec!["smart-account", "list-rules", "--account", ACCOUNT_C]
+            };
+            let run = run_cli(home.path(), Some("mainnet"), &command);
+            assert_eq!(run.code, 1, "{} {}", run.stdout, run.stderr);
+            assert_eq!(
+                run.json()["error"]["code"],
+                "profile.mainnet_requires_explicit_profile"
+            );
+            assert_no_contact(&endpoint);
+        }
+    }
 }
 
 /// On a V1 profile whose audit key is unminted, `--secondary-rpc-url`

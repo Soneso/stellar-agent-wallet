@@ -83,6 +83,19 @@
 # Feature-on preservation: stellar-agent-cli / bin:stellar-agent / commands::pay::tests::mainnet_full::a_confirmation_slower_than_the_deadline_signs_a_rebuilt_envelope.
 
 # Rows: MCP.
+# Read-only rule enumeration is outside this value-tool matrix's row schema.
+# Both builds retain registry_walk, audit_path_discipline and halt_check_discipline.
+# Source admission evidence:
+# stellar-agent-smart-account / lib / managers::read_source::tests::rule_read_source_presence_uses_effective_protection
+# stellar-agent-cli / test:cli / smart_account_signer_free::protected_cli_rule_lists_report_missing_source_directly
+# stellar-agent-cli / test:cli / smart_account_signer_free::rule_list_admission_without_listener
+# stellar-agent-cli / test:cli / smart_account_signer_free::cli_rule_list_aliases_use_selected_source
+# stellar-agent-mcp / lib / tools::rules::source_tests::rule_read_schema_and_protected_source_requirement
+# stellar-agent-mcp / lib / tools::rules::source_tests::mcp_rule_read_source_check_precedes_dispatch_hydration
+# stellar-agent-mcp / lib / tools::rules::source_tests::mcp_rule_reads_use_explicit_source_for_every_rpc
+# stellar-agent-mcp / lib / tools::rules::source_tests::mcp_rule_get_honors_profile_scan_bound
+# stellar-agent-mcp / test:mcp / protections_integration::rule_read_router_validates_sources_before_handler_effects
+# These references claim no new write authority.
 # Protected-testnet public writes remain latched; helper evidence does not
 # establish runtime admission.
 # Classic envelope library checks apply in both builds. Claim commit

@@ -1209,6 +1209,7 @@ async fn rule_proposal_remote_browser_drives_real_rule_install() {
     //         proposal snapshot ───────────────────────────────────────────────
     let get_result = server
         .call_stellar_rules_get(StellarRulesGetArgs {
+            source_account: None,
             chain_id: TESTNET_CHAIN_ID.to_owned(),
             smart_account: smart_account_strkey.clone(),
             rule_id: rule_id as u32,

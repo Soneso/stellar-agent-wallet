@@ -32,6 +32,7 @@ use stellar_agent_core::audit_log::writer::{AuditWriter, AuditWriterRegistry};
 use stellar_agent_core::profile::schema::default_audit_log_path_for;
 use stellar_agent_network::NetworkContext;
 use stellar_agent_smart_account::error::SaError;
+use stellar_agent_smart_account::managers::read_source::resolve_rule_read_source;
 use stellar_agent_smart_account::managers::rules::{
     ContextRuleManager, ContextRuleManagerConfig, DEFAULT_MAX_SCAN_ID,
     parse_c_strkey_to_smart_account,
@@ -46,17 +47,6 @@ use crate::tools::common::redact_rpc_error_detail;
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Well-known interop deployer G-strkey, derived from the publicly-documented
-/// SHA256("openzeppelin-smart-account-kit") seed. Used as the simulate-only
-/// source account for the `getLedgerEntries` / `simulateTransaction` calls
-/// this file issues — no signing, no fee is ever charged against it.
-///
-/// Mirrors the identical constant already used by the CLI's
-/// `smart-account list-rules` (`crates/stellar-agent-cli/src/commands/smart_account/list_rules.rs`)
-/// for the same purpose: neither tool exposes a `--source-account`/`source_account`
-/// parameter to the caller.
-const INTEROP_DEPLOYER_G: &str = "GAAH4OT36RRCCAGKARGPN2HLHT2NOBVFHO4GUHA6CF7UKQ4MMV24WQ4N";
 
 /// Default submission-equivalent timeout (simulate only) in seconds.
 const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
@@ -233,6 +223,10 @@ pub struct StellarRulesListArgs {
 
     /// Smart-account contract C-strkey to enumerate rules for.
     pub smart_account: String,
+
+    /// Exact G-strkey simulation source; required under effective protection.
+    /// Standard testnet uses the interop deployer when omitted or null.
+    pub source_account: Option<String>,
 }
 
 /// A single rule's metadata, as returned by `stellar_rules_list` and embedded
@@ -290,6 +284,8 @@ impl WalletServer {
     ///
     /// Scans the on-chain OZ rule-ID space `[0, DEFAULT_MAX_SCAN_ID)`, which
     /// is IDs 0 to 49. The bound is fixed and ignores the profile's scan setting.
+    /// Protected profiles require an explicit G-strkey source before full dispatch.
+    /// Standard testnet uses the interop deployer when the source is absent.
     #[mcp_tool_item(
         name = "stellar_rules_list",
         destructive_hint = false,
@@ -306,6 +302,8 @@ impl WalletServer {
                        the as_of_ledger the scan was read at. Scans rule IDs 0 to 49. The \
                        bound is fixed and ignores the profile's scan setting. Data comes from a single RPC \
                        endpoint (no two-RPC cross-check; advisory read, not a signing input). \
+                       Every source_account must be an exact G-strkey. Protected profiles require it; standard testnet \
+                       uses the interop deployer when omitted. Source validation precedes full dispatch. \
                        read_only_hint=true; destructive_hint=false.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
@@ -313,13 +311,15 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<StellarRulesListArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let args_value = json!({
+        let mut args_value = json!({
             "chain_id": &args.chain_id,
             "smart_account": &args.smart_account,
         });
-        if let Err(e) = self
-            .dispatch_gate("stellar_rules_list", &args_value, &args.chain_id)
-            .await
+        if let Some(source) = &args.source_account {
+            args_value["source_account"] = json!(source);
+        }
+        if let Err(e) =
+            self.checked_policy_descriptor("stellar_rules_list", &args_value, &args.chain_id)
         {
             return e.into_result();
         }
@@ -333,6 +333,19 @@ impl WalletServer {
                 ));
             }
         };
+
+        let source = resolve_rule_read_source(
+            self.security_profile().protection_requirements(),
+            args.source_account.as_deref(),
+        )
+        .map_err(|error| rmcp::ErrorData::invalid_params(format!("source_account{error}"), None))?;
+
+        if let Err(e) = self
+            .dispatch_gate("stellar_rules_list", &args_value, &args.chain_id)
+            .await
+        {
+            return e.into_result();
+        }
 
         let manager = match build_context_rule_manager(
             &self.context,
@@ -357,11 +370,7 @@ impl WalletServer {
         };
 
         let enumeration = match manager
-            .list_active_context_rules(
-                smart_account.clone(),
-                INTEROP_DEPLOYER_G,
-                DEFAULT_MAX_SCAN_ID,
-            )
+            .list_active_context_rules(smart_account.clone(), &source, DEFAULT_MAX_SCAN_ID)
             .await
         {
             Ok(e) => e,
@@ -369,7 +378,7 @@ impl WalletServer {
         };
 
         let as_of_ledger = match signers_manager
-            .fetch_current_ledger(smart_account, Some(INTEROP_DEPLOYER_G))
+            .fetch_current_ledger(smart_account, Some(&source))
             .await
         {
             Ok(l) => l,
@@ -405,6 +414,10 @@ pub struct StellarRulesGetArgs {
 
     /// Smart-account contract C-strkey.
     pub smart_account: String,
+
+    /// Exact G-strkey simulation source; required under effective protection.
+    /// Standard testnet uses the interop deployer when omitted or null.
+    pub source_account: Option<String>,
 
     /// Context rule ID to read.
     pub rule_id: u32,
@@ -489,6 +502,10 @@ impl WalletServer {
     /// be read leaves out the `spending_limit` block. A failure to read the
     /// rule itself, including a rule holding a signer the wallet cannot
     /// decode, refuses the call with the error's wire code.
+    /// Protected profiles require an explicit G-strkey source before full dispatch.
+    /// Standard testnet uses the interop deployer when the source is absent.
+    /// Enumeration uses the profile's exclusive scan bound, default 50.
+    /// An incomplete scan refuses with `sa.deployment_failed`.
     #[mcp_tool_item(
         name = "stellar_rules_get",
         destructive_hint = false,
@@ -508,22 +525,27 @@ impl WalletServer {
                        in_window_spent/remaining_budget are exact only as of as_of_ledger: an \
                        intervening spend can still cause SpendingLimitExceeded on a later \
                        submission. Data comes from a single RPC endpoint (no two-RPC \
-                       cross-check; advisory read, not a signing input). read_only_hint=true; \
-                       destructive_hint=false.",
+                       cross-check; advisory read, not a signing input). \
+                       Every source_account must be an exact G-strkey. Protected profiles require it; standard testnet \
+                       uses the interop deployer when omitted. Source validation precedes full dispatch. \
+                       Get uses the profile scan bound, default 50; incomplete enumeration refuses \
+                       with sa.deployment_failed. read_only_hint=true; destructive_hint=false.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_rules_get(
         &self,
         Parameters(args): Parameters<StellarRulesGetArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let args_value = json!({
+        let mut args_value = json!({
             "chain_id": &args.chain_id,
             "smart_account": &args.smart_account,
             "rule_id": args.rule_id,
         });
-        if let Err(e) = self
-            .dispatch_gate("stellar_rules_get", &args_value, &args.chain_id)
-            .await
+        if let Some(source) = &args.source_account {
+            args_value["source_account"] = json!(source);
+        }
+        if let Err(e) =
+            self.checked_policy_descriptor("stellar_rules_get", &args_value, &args.chain_id)
         {
             return e.into_result();
         }
@@ -537,6 +559,19 @@ impl WalletServer {
                 ));
             }
         };
+
+        let source = resolve_rule_read_source(
+            self.security_profile().protection_requirements(),
+            args.source_account.as_deref(),
+        )
+        .map_err(|error| rmcp::ErrorData::invalid_params(format!("source_account{error}"), None))?;
+
+        if let Err(e) = self
+            .dispatch_gate("stellar_rules_get", &args_value, &args.chain_id)
+            .await
+        {
+            return e.into_result();
+        }
 
         let manager = match build_context_rule_manager(
             &self.context,
@@ -560,15 +595,13 @@ impl WalletServer {
             }
         };
 
-        // Reuse list_active_context_rules and filter for rule_id — avoids
-        // duplicating the private summary-decode path. Rule sets are small
-        // in practice (bounded by DEFAULT_MAX_SCAN_ID).
+        // Enumerate within the profile's exclusive bound before selecting the rule.
+        let max_scan_id = self
+            .security_profile()
+            .smart_account_max_context_rule_scan_id
+            .unwrap_or(DEFAULT_MAX_SCAN_ID);
         let enumeration = match manager
-            .list_active_context_rules(
-                smart_account.clone(),
-                INTEROP_DEPLOYER_G,
-                DEFAULT_MAX_SCAN_ID,
-            )
+            .list_active_context_rules(smart_account.clone(), &source, max_scan_id)
             .await
         {
             Ok(e) => e,
@@ -593,7 +626,7 @@ impl WalletServer {
         };
 
         let as_of_ledger = match signers_manager
-            .fetch_current_ledger(smart_account.clone(), Some(INTEROP_DEPLOYER_G))
+            .fetch_current_ledger(smart_account.clone(), Some(&source))
             .await
         {
             Ok(l) => l,
@@ -603,7 +636,7 @@ impl WalletServer {
         let expires_in_ledgers = summary.valid_until.map(|v| v.saturating_sub(as_of_ledger));
 
         let classified: Vec<(stellar_xdr::ScAddress, PolicyIdentifiedKind)> = match signers_manager
-            .classify_rule_policies(smart_account, args.rule_id, Some(INTEROP_DEPLOYER_G))
+            .classify_rule_policies(smart_account, args.rule_id, Some(&source))
             .await
         {
             Ok(classified) => classified,
@@ -651,7 +684,7 @@ impl WalletServer {
                     policy_addr,
                     args.rule_id,
                     smart_account_for_budget(&args.smart_account)?,
-                    Some(INTEROP_DEPLOYER_G),
+                    Some(&source),
                     uuid::Uuid::new_v4().to_string(),
                 )
                 .await
@@ -779,6 +812,28 @@ impl WalletServer {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[path = "rule_read_source_tests.rs"]
+mod source_tests;
+
+#[cfg(test)]
+mod rule_read_audit {
+    use super::{AuditWriterRegistry, RULES_OBSERVABILITY_PROFILE};
+
+    pub(super) fn remove() {
+        AuditWriterRegistry::remove_for_test(RULES_OBSERVABILITY_PROFILE);
+        AuditWriterRegistry::remove_for_test("read-source");
+    }
+
+    pub(super) fn assert_available(home: &std::path::Path) {
+        for profile in [RULES_OBSERVABILITY_PROFILE, "read-source"] {
+            let path = home.join(format!("{profile}.jsonl"));
+            let writer = AuditWriterRegistry::get_or_open_unkeyed(profile, &path);
+            assert!(writer.is_ok(), "{profile}: {:?}", writer.err());
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #![allow(
         clippy::unwrap_used,
@@ -787,6 +842,8 @@ mod tests {
         reason = "test-only; panics acceptable in unit tests"
     )]
     use super::*;
+
+    const HISTORICAL_SOURCE: &str = "GAAH4OT36RRCCAGKARGPN2HLHT2NOBVFHO4GUHA6CF7UKQ4MMV24WQ4N";
 
     // ── Manager configuration from the server's context ──────────────────────
 
@@ -1105,10 +1162,10 @@ mod tests {
                 "getLedgerEntries" => json!({
                     "entries": [{
                         "key": stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(
-                            INTEROP_DEPLOYER_G,
+                            HISTORICAL_SOURCE,
                         ),
                         "xdr": stellar_agent_test_support::xdr_fixtures::account_entry_xdr(
-                            INTEROP_DEPLOYER_G,
+                            HISTORICAL_SOURCE,
                             100_000_000,
                             0,
                         ),
@@ -1179,7 +1236,7 @@ mod tests {
             .mount(&rpc)
             .await;
 
-        let mut profile = Profile::builder_testnet("svc", INTEROP_DEPLOYER_G, "n-svc", "n-acct")
+        let mut profile = Profile::builder_testnet("svc", HISTORICAL_SOURCE, "n-svc", "n-acct")
             .with_noop_engine()
             .build();
         profile.rpc_url = rpc.uri();
@@ -1187,6 +1244,7 @@ mod tests {
 
         let result = server
             .call_stellar_rules_get(StellarRulesGetArgs {
+                source_account: None,
                 chain_id: "stellar:testnet".to_owned(),
                 smart_account: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
                     .to_owned(),

@@ -841,13 +841,21 @@ Without `rpc_url`, the tool reads the profile's own endpoint.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_rules_list` | Enumerate active context rules on a smart account: `rule_id`, `name`, `context_type_label`, `valid_until`, `signer_count`, `policy_count`, `baseline`, plus `as_of_ledger`. `baseline` is the rule's signer-set baseline in the profile's audit log (`none`, `v1`, `v2`, `unreadable`, or `unknown` when the log cannot be opened); a rule reporting `none` refuses signing until its baseline is recorded. An integrity error in the log refuses the listing with `sa.audit_log`. A rule the shared context-rule decoder refuses fails the listing, and so `stellar_rules_get` for every rule of the account, with `sa.deployment_failed` naming the rule id. | Read-only. |
+| `stellar_rules_list` | Enumerate active context rules on a smart account: `rule_id`, `name`, `context_type_label`, `valid_until`, `signer_count`, `policy_count`, `baseline`, plus `as_of_ledger`. `baseline` is the rule's signer-set baseline in the profile's audit log (`none`, `v1`, `v2`, `unreadable`, or `unknown` when the log cannot be opened); a rule reporting `none` refuses signing until its baseline is recorded. An integrity error in the log refuses the listing with `sa.audit_log`. A rule the shared context-rule decoder refuses fails the listing, and so `stellar_rules_get` for every rule of the account, with `sa.deployment_failed` naming the rule id. | Read-only. Requires `source_account` under protection. Fixed scan `[0, 50)`. |
 | `stellar_signed_intents_list` | List the profile's signed smart-account intents from the verified window state, with status, legs and accounting horizon. | Read-only. The policy gate decides the call. An unreadable window store refuses with `submission.record_unavailable`. |
 | `stellar_approval_status` | Inspect retained consent by `approval_id`, the public approval nonce. The chain comes from the active profile; no `chain_id` argument is accepted. See [`approve status`](cli-reference.md#approve-status-approval_id) for fields and refusals. | Read-only; no consumption, collection, repair, or retry authority. The policy gate runs before the view. A V1 rule set without a rule for `stellar_approval_status` refuses it with `policy.deny.no_matching_rule`. |
-| `stellar_rules_get` | Read one context rule's metadata and signer-set `baseline`, its policies (`address`, `identified_kind`), and, when exactly one policy identifies as `spending-limit`, the budget snapshot. A rule holding a signer the wallet cannot decode is refused with `sa.deployment_failed`. An integrity error in the log refuses the call with `sa.audit_log`. | Read-only. |
+| `stellar_rules_get` | Read one context rule's metadata and signer-set `baseline`, its policies (`address`, `identified_kind`), and, when exactly one policy identifies as `spending-limit`, the budget snapshot. A rule holding a signer the wallet cannot decode is refused with `sa.deployment_failed`. An integrity error in the log refuses the call with `sa.audit_log`. | Read-only. Requires `source_account` under protection. Enumerates to the profile bound, default 50; incomplete scans refuse `sa.deployment_failed`. |
+
+Both tools accept optional `source_account`. Protected profiles, including protected testnet, require it at runtime.
+Omission or JSON null uses the interop deployer only on standard testnet. Non-string values fail deserialization before handler entry. Direct transport reports a tool error; delegated calls return `INVALID_PARAMS` (-32602).
+Every supplied string must be an exact G-strkey; empty, padded, malformed, C and M values refuse without echoing the input.
+Missing protected sources and invalid strings refuse with `INVALID_PARAMS` before full handler dispatch, audit opening and RPC work.
+The selected account supplies every simulation for the read. No signing or debit occurs.
+MCP get enumerates to the profile's `smart_account_max_context_rule_scan_id`, default 50, and refuses incomplete enumeration with `sa.deployment_failed`.
+A completed scan without the requested rule returns `sa.rule_not_found`.
 
 `stellar_rules_list` and `stellar_rules_get` are grantable to a toolset via the `read-rules` capability token,
-separately from `read-balance` (see [Toolsets](toolsets-feature.md)).
+separately from `read-balance` (see [Toolsets](toolsets-feature.md)). The outer gate runs first; actual-mainnet toolsets still refuse these non-payment actions.
 
 ### stellar_rules_list arguments
 
@@ -855,9 +863,9 @@ separately from `read-balance` (see [Toolsets](toolsets-feature.md)).
 | --- | --- | --- | --- |
 | `chain_id` | string | yes | |
 | `smart_account` | string | yes | Smart-account contract C-strkey. |
+| `source_account` | string or null | under protection | Exact funded G-strkey for all simulations. Standard testnet defaults when omitted or null. |
 
-Scans up to the same `max_scan_id` default the CLI `smart-account rules
-list` uses. Returns `{ rules: [{ rule_id, name, context_type_label,
+Scans the fixed range `[0, 50)`, ignoring the profile scan setting. Returns `{ rules: [{ rule_id, name, context_type_label,
 valid_until, signer_count, policy_count, baseline }], as_of_ledger }`.
 
 ### stellar_rules_get arguments
@@ -866,6 +874,7 @@ valid_until, signer_count, policy_count, baseline }], as_of_ledger }`.
 | --- | --- | --- | --- |
 | `chain_id` | string | yes | |
 | `smart_account` | string | yes | Smart-account contract C-strkey. |
+| `source_account` | string or null | under protection | Exact funded G-strkey for all simulations. Standard testnet defaults when omitted or null. |
 | `rule_id` | integer (u32) | yes | Context rule id to read. |
 
 Returns the list fields for that one rule, plus `expires_in_ledgers`

@@ -163,7 +163,7 @@ const SQUEEZE_TRANSFER_STROOPS: i128 = 10_000_000;
 const SMART_ACCOUNT_FUND_STROOPS: i64 = 70_000_000;
 
 /// Ledger horizon added to the current ledger for the rule's `valid_until`,
-/// so `stellar_rules_list`/`stellar_rules_get`'s `expires_in_ledgers` field is
+/// so `stellar_rules_get`'s `expires_in_ledgers` field is
 /// exercised with a real positive value. MUST stay strictly below the wallet's
 /// own expiring-rule cap (`DEFAULT_SESSION_RULE_HORIZON_LEDGERS` = 1000,
 /// managers/rules.rs) or the install is refused client-side with
@@ -1053,6 +1053,7 @@ async fn policy_observability_full_flow_testnet_acceptance() {
 
     let get_result = server
         .call_stellar_rules_get(StellarRulesGetArgs {
+            source_account: None,
             chain_id: CHAIN_ID.to_owned(),
             smart_account: smart_account_strkey.clone(),
             rule_id,
@@ -1117,6 +1118,7 @@ async fn policy_observability_full_flow_testnet_acceptance() {
 
     let list_result = server
         .call_stellar_rules_list(StellarRulesListArgs {
+            source_account: None,
             chain_id: CHAIN_ID.to_owned(),
             smart_account: smart_account_strkey.clone(),
         })
