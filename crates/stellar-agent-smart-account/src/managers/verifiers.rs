@@ -1817,15 +1817,11 @@ pub async fn detect_contract_mutability(
 
     let primary_storages = primary_result.map_err(|e| SaError::DeploymentFailed {
         phase: "simulate",
-        redacted_reason: format!(
-            "primary RPC getLedgerEntries failed (request_id={request_id}): {e}"
-        ),
+        redacted_reason: format!("primary {e} (request_id={request_id})"),
     })?;
     let secondary_storages = secondary_result.map_err(|e| SaError::DeploymentFailed {
         phase: "simulate",
-        redacted_reason: format!(
-            "secondary RPC getLedgerEntries failed (request_id={request_id}): {e}"
-        ),
+        redacted_reason: format!("secondary {e} (request_id={request_id})"),
     })?;
 
     // Compare presence, probe failures, and storage bytes from both endpoints.
@@ -1966,7 +1962,7 @@ async fn fetch_contract_instance_storage(
     let response = client
         .get_ledger_entries(keys)
         .await
-        .map_err(|e| format!("get_ledger_entries failed: {e}"))?;
+        .map_err(|e| e.to_string())?;
 
     let raw_entries = response.entries.unwrap_or_default();
 
@@ -2826,6 +2822,86 @@ mod tests {
             "network.rpc_divergence",
             "wire_code must be 'network.rpc_divergence'"
         );
+    }
+
+    /// Each endpoint's failure keeps its role, one method prefix, the request
+    /// id, and the complete diagnostic with credentials scrubbed.
+    #[tokio::test]
+    async fn ledger_entry_fetch_names_get_ledger_entries_once() {
+        use crate::managers::signers::fetch_contract_wasm_hashes;
+
+        let contract = ScAddress::Contract(ContractId(Hash([0x5a; 32])));
+        let healthy = instance_rpc(&contract, None).await;
+        let failing = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "method": "getLedgerEntries",
+            })))
+            .respond_with(|request: &wiremock::Request| {
+                let body: serde_json::Value = request.body_json().expect("JSON-RPC request");
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "error": {
+                        "code": -32000,
+                        "message": "upstream https://user:SERVERSECRET@archive.example.com:8443/rpc?token=SERVERSECRET failed",
+                    },
+                }))
+            })
+            .expect(3)
+            .mount(&failing)
+            .await;
+        let failing_rpc = format!(
+            "http://operator:ENDPOINTSECRET@{}/rpc?token=ENDPOINTSECRET#fragment",
+            failing.address()
+        );
+        let healthy_rpc = healthy.uri();
+        let keys = [contract_instance_key(&contract)];
+
+        for (role, primary_url, secondary_url) in [
+            ("primary", failing_rpc.as_str(), healthy_rpc.as_str()),
+            ("secondary", healthy_rpc.as_str(), failing_rpc.as_str()),
+        ] {
+            let primary = StellarRpcClient::new(primary_url).expect("primary RPC client");
+            let secondary = StellarRpcClient::new(secondary_url).expect("secondary RPC client");
+            let error = detect_contract_mutability(
+                &primary,
+                &secondary,
+                &contract,
+                Some(1),
+                "CAAAA...ABSC4",
+                "req-1",
+            )
+            .await
+            .expect_err("an RPC error must fail mutability detection");
+            assert_eq!(error.wire_code(), "sa.deployment_failed");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    r#"smart-account deployment failed at phase simulate: {role} RPC endpoint '{}' is unreachable: getLedgerEntries failed: "ErrorObject {{ code: ServerError(-32000), message: \"upstream archive.example.com:8443 failed\", data: None }}" (request_id=req-1)"#,
+                    failing.uri()
+                )
+            );
+            assert_eq!(
+                error.to_string().matches("getLedgerEntries failed").count(),
+                1,
+                "{role}"
+            );
+        }
+
+        let failing_client = StellarRpcClient::new(&failing_rpc).expect("failing RPC client");
+        let wasm_err = fetch_contract_wasm_hashes(&failing_client, &keys)
+            .await
+            .expect_err("an RPC error must fail the wasm-hash fetch");
+        assert_eq!(
+            wasm_err,
+            format!(
+                r#"RPC endpoint '{}' is unreachable: getLedgerEntries failed: "ErrorObject {{ code: ServerError(-32000), message: \"upstream archive.example.com:8443 failed\", data: None }}""#,
+                failing.uri()
+            )
+        );
+        assert_eq!(wasm_err.matches("getLedgerEntries failed").count(), 1);
+        failing.verify().await;
     }
 
     // ── Test helpers ──────────────────────────────────────────────────────────
