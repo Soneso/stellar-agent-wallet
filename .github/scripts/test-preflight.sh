@@ -122,6 +122,7 @@ self-test:test-check-workflow-invariants.py	python3 .github/scripts/test-check-w
 self-test:test-classify-docs-only.py	python3 .github/scripts/test-classify-docs-only.py
 self-test:test-classify-self-tests.py	python3 .github/scripts/test-classify-self-tests.py
 self-test:test-ci-result.py	python3 .github/scripts/test-ci-result.py
+self-test:test-ci-result.py-mutations	python3 .github/scripts/test-ci-result.py --mutations
 self-test:test-compare-crate-sums.py	python3 .github/scripts/test-compare-crate-sums.py
 self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations
 self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check.sh
@@ -1934,8 +1935,8 @@ case_full() {
       *) original=$((original + 1)) ;;
     esac
   done
-  if [ "$original" -ne 70 ] || [ "$added" -ne 6 ]; then
-    fail "the expected registry requires 70 original rows, 2 changelog rows, 1 classifier row, 2 consolidation rows, and 1 source row"
+  if [ "$original" -ne 71 ] || [ "$added" -ne 6 ]; then
+    fail "the expected registry requires 71 original rows, 2 changelog rows, 1 classifier row, 2 consolidation rows, and 1 source row"
   fi
   expect_list --full "${ids[@]}"
 }

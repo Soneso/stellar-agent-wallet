@@ -154,6 +154,7 @@ self-test:test-check-workflow-invariants.py	python3 .github/scripts/test-check-w
 self-test:test-classify-docs-only.py	python3 .github/scripts/test-classify-docs-only.py	-	ci.yml	release-contracts	Self-test the docs-only classifier
 self-test:test-classify-self-tests.py	python3 .github/scripts/test-classify-self-tests.py	-	ci.yml	release-contracts	Self-test the self-test classifier
 self-test:test-ci-result.py	python3 .github/scripts/test-ci-result.py	-	ci.yml	release-contracts	Self-test the CI result gate
+self-test:test-ci-result.py-mutations	python3 .github/scripts/test-ci-result.py --mutations	-	ci.yml	release-contracts	Self-test the CI result gate
 self-test:test-compare-crate-sums.py	python3 .github/scripts/test-compare-crate-sums.py	-	ci.yml	release-contracts	Self-test the crate checksum comparison
 self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations	-	install-surface.yml	install-surface	Self-test the preflight
 self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check.sh	cargo	ci.yml	release-contracts	Self-test the publish tier check
@@ -374,7 +375,10 @@ select_self_tests() {
     .github/scripts/changed_paths.py)
       select_gate self-test:test-classify-docs-only.py
       select_gate self-test:test-classify-self-tests.py ;;
-    .github/scripts/ci-result.py) select_gate self-test:test-ci-result.py ;;
+    .github/scripts/ci-result.py)
+      select_gate self-test:test-ci-result.py
+      select_gate self-test:test-ci-result.py-mutations
+      ;;
     .github/scripts/docs_paths.py)
       select_gate self-test:test-classify-docs-only.py
       select_gate self-test:test-check-docs-reads.py ;;
@@ -414,6 +418,12 @@ select_self_tests() {
       if [ -f "$1" ]; then
         select_gate self-test:test-check-install-surface.py
         select_gate self-test:test-check-install-surface.py-mutations
+      fi
+      ;;
+    .github/scripts/test-ci-result.py)
+      if [ -f "$1" ]; then
+        select_gate self-test:test-ci-result.py
+        select_gate self-test:test-ci-result.py-mutations
       fi
       ;;
     .github/scripts/test-*)

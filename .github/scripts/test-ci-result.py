@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise the aggregate's success paths and every fail-closed decision."""
+"""Exercise the aggregate's success paths and every fail-closed decision.
+
+Usage: test-ci-result.py [--case LABEL | --mutations [CONTROL]]
+
+With --mutations, run named controls instead of the default suite. A control
+edits one verdict in a temporary copy of ci-result.py, then requires its pinning
+case to pass on the original and to break on the copy. An unknown control exits 2.
+"""
 
 import importlib.util
 import json
@@ -7,6 +14,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 SCRIPT = Path(__file__).with_name("ci-result.py")
 spec = importlib.util.spec_from_file_location("ci_result", SCRIPT)
@@ -19,6 +27,22 @@ RUST_JOBS = {
     "windows-storage", "platform-keyring", "machete",
 }
 CLASSIFIER = SCRIPT.with_name("classify-docs-only.py")
+# Each control replaces one needle, found once in ci-result.py, and pins the
+# named case. The mutant must exit 0, so the case's refusal assertion fails.
+CONTROLS = {
+    "unknown-job": ("unknown job", 'ok, rule = False, "unknown job"', 'ok, rule = True, "unknown job"'),
+    "missing-job": (
+        "missing job",
+        'ok, rule = False, "expected job is missing"',
+        'ok, rule = True, "expected job is missing"',
+    ),
+    "result-state": (
+        "failed job",
+        'ok, rule = False, "result must be success or skipped"',
+        'ok, rule = True, "result must be success or skipped"',
+    ),
+    "required-state": ("full required job skipped", "ok = result == expected", "ok = True"),
+}
 
 
 def dispatch_docs_only():
@@ -33,7 +57,12 @@ def dispatch_docs_only():
     return output.splitlines()[0].removeprefix("docs_only=")
 
 
-def main():
+def no_rust_needs():
+    return {job: {"result": "skipped" if job in RUST_JOBS else "success"}
+            for job in module.EXPECTED_JOBS}
+
+
+def build_cases():
     sharded = {"test", "test-extra", "feature-on-test", "feature-on-test-extra"}
     assert module.EXPECTED_JOBS == {
         "changes", "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
@@ -45,8 +74,7 @@ def main():
             for job in module.EXPECTED_JOBS}
     docs = {job: {"result": "success" if job in DOCS_REQUIRED else "skipped"}
             for job in module.EXPECTED_JOBS}
-    no_rust = {job: {"result": "skipped" if job in RUST_JOBS else "success"}
-               for job in module.EXPECTED_JOBS}
+    no_rust = no_rust_needs()
     cases = [("docs-only success", docs, "true", 0), ("full success", full, "false", 0)]
     for job in sorted(sharded):
         for result in ("failure", "cancelled", "skipped"):
@@ -92,53 +120,118 @@ def main():
     for job in sorted(module.EXPECTED_JOBS):
         wrong = "success" if no_rust[job]["result"] == "skipped" else "skipped"
         cases.append((f"no Rust wrong {job}", dict(no_rust, **{job: {"result": wrong}}), "false", "false", 1))
+    return cases
+
+
+def run_case(script, case):
+    """Run CASE against SCRIPT. Return the process result and a failure message or None."""
+    label, needs, mode, rust, expected = case
+    env = dict(os.environ, NEEDS_JSON=json.dumps(needs), DOCS_ONLY=mode)
+    env.pop("RUST_INPUTS", None)
+    if rust is not None:
+        env["RUST_INPUTS"] = rust
+    result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                            env=env)
+    if result.returncode != expected or (expected == 1 and "FAIL" not in result.stdout):
+        return result, f"{label}: exit {result.returncode}, expected {expected}: {result.stdout}{result.stderr}"
+    elif isinstance(needs, dict) and any(f"{job}:" not in result.stdout
+                                       for job in module.EXPECTED_JOBS | needs.keys()):
+        return result, f"{label}: missing per-job explanation"
+    else:
+        if expected == 0:
+            assert "FAIL" not in result.stdout, result.stdout
+        if label in ("docs-only success", "docs precedence"):
+            for job in module.EXPECTED_JOBS - {"changes"}:
+                state = "success" if job in DOCS_REQUIRED else "skipped"
+                assert f"{job}: {state}: ok: docs_only=true requires {state}" in result.stdout, result.stdout
+        if label == "docs precedence":
+            # With the same Rust output, changing DOCS_ONLY selects the other reduced class.
+            other = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                                   env=dict(env, DOCS_ONLY="false", NEEDS_JSON=json.dumps(no_rust_needs())))
+            assert other.returncode == 0, other.stdout + other.stderr
+        if label == "no Rust success":
+            for job in RUST_JOBS:
+                assert f"{job}: skipped: ok: no Rust input in this change" in result.stdout, result.stdout
+            for job in module.EXPECTED_JOBS - RUST_JOBS - {"changes"}:
+                assert (f"{job}: success: ok: docs_only=false, rust_inputs=false requires success"
+                        in result.stdout), result.stdout
+        if label == "full success":
+            for job in module.EXPECTED_JOBS - {"changes"}:
+                state = "skipped" if job == "docs-tests" else "success"
+                assert (f"{job}: {state}: ok: docs_only=false, rust_inputs=true requires {state}"
+                        in result.stdout), result.stdout
+        if rust not in ("true", "false"):
+            assert f"FAIL: RUST_INPUTS must be true or false, got {rust or ''!r}" in result.stdout, result.stdout
+            assert "cannot select a rule with invalid DOCS_ONLY or RUST_INPUTS" in result.stdout
+    return result, None
+
+
+def mutant_source(control):
+    _, old, new = CONTROLS[control]
+    source = SCRIPT.read_text(encoding="utf-8")
+    found = source.count(old)
+    if found != 1:
+        raise ValueError(f"pattern found {found} times, want 1")
+    return source.replace(old, new, 1)
+
+
+def run_control(name, cases, scratch):
+    pin = CONTROLS[name][0]
+    case = next((item for item in cases if item[0] == pin), None)
+    if case is None:
+        return False, f"FAIL  control {name}: pinning case {pin} is missing"
+    _, failure = run_case(SCRIPT, case)
+    if failure:
+        return False, f"FAIL  control {name}: pinning case fails on the original checker: {failure}"
+    try:
+        mutant = Path(scratch) / f"ci-result-{name}.py"
+        mutant.write_text(mutant_source(name), encoding="utf-8")
+    except (OSError, ValueError) as error:
+        return False, f"FAIL  control {name}: {error}"
+    result, failure = run_case(mutant, case)
+    if failure is None or result.returncode != 0:
+        return False, f"FAIL  control {name}: mutant did not fail as predicted: {failure or 'case passed'}"
+    return True, f"ok    control {name}: exit {result.returncode}; {pin} broke"
+
+
+def run_mutations(selected):
+    if selected is not None and selected not in CONTROLS:
+        print(f"test-ci-result: unknown mutation control: {selected}", file=sys.stderr)
+        return 2
+    wanted = [selected] if selected is not None else list(CONTROLS)
+    cases = build_cases()
+    failed = []
+    with tempfile.TemporaryDirectory(prefix="ci-result-mutations-") as scratch:
+        for name in wanted:
+            ok, line = run_control(name, cases, scratch)
+            print(line)
+            if not ok:
+                failed.append(name)
+    print(f"CI result mutation controls: {len(wanted) - len(failed)} of {len(wanted)} passed")
+    if failed:
+        print(f"failed controls: {', '.join(failed)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main():
+    cases = build_cases()
     if len(sys.argv) == 3 and sys.argv[1] == "--case":
         cases = [case for case in cases if case[0] == sys.argv[2]]
         assert len(cases) == 1, f"unknown case: {sys.argv[2]}"
     failures = []
-    for label, needs, mode, rust, expected in cases:
-        env = dict(os.environ, NEEDS_JSON=json.dumps(needs), DOCS_ONLY=mode)
-        env.pop("RUST_INPUTS", None)
-        if rust is not None:
-            env["RUST_INPUTS"] = rust
-        result = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True,
-                                env=env)
-        if result.returncode != expected or (expected == 1 and "FAIL" not in result.stdout):
-            failures.append(f"{label}: exit {result.returncode}, expected {expected}: {result.stdout}{result.stderr}")
-        elif isinstance(needs, dict) and any(f"{job}:" not in result.stdout
-                                           for job in module.EXPECTED_JOBS | needs.keys()):
-            failures.append(f"{label}: missing per-job explanation")
+    for case in cases:
+        _, failure = run_case(SCRIPT, case)
+        if failure:
+            failures.append(failure)
         else:
-            if expected == 0:
-                assert "FAIL" not in result.stdout, result.stdout
-            if label in ("docs-only success", "docs precedence"):
-                for job in module.EXPECTED_JOBS - {"changes"}:
-                    state = "success" if job in DOCS_REQUIRED else "skipped"
-                    assert f"{job}: {state}: ok: docs_only=true requires {state}" in result.stdout, result.stdout
-            if label == "docs precedence":
-                # With the same Rust output, changing DOCS_ONLY selects the other reduced class.
-                other = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True,
-                                       env=dict(env, DOCS_ONLY="false", NEEDS_JSON=json.dumps(no_rust)))
-                assert other.returncode == 0, other.stdout + other.stderr
-            if label == "no Rust success":
-                for job in RUST_JOBS:
-                    assert f"{job}: skipped: ok: no Rust input in this change" in result.stdout, result.stdout
-                for job in module.EXPECTED_JOBS - RUST_JOBS - {"changes"}:
-                    assert (f"{job}: success: ok: docs_only=false, rust_inputs=false requires success"
-                            in result.stdout), result.stdout
-            if label == "full success":
-                for job in module.EXPECTED_JOBS - {"changes"}:
-                    state = "skipped" if job == "docs-tests" else "success"
-                    assert (f"{job}: {state}: ok: docs_only=false, rust_inputs=true requires {state}"
-                            in result.stdout), result.stdout
-            if rust not in ("true", "false"):
-                assert f"FAIL: RUST_INPUTS must be true or false, got {rust or ''!r}" in result.stdout, result.stdout
-                assert "cannot select a rule with invalid DOCS_ONLY or RUST_INPUTS" in result.stdout
-            print(f"ok   {label}")
+            print(f"ok   {case[0]}")
     for failure in failures:
         print(f"FAIL {failure}", file=sys.stderr)
     return int(bool(failures))
 
 
 if __name__ == "__main__":
+    if len(sys.argv) in (2, 3) and sys.argv[1] == "--mutations":
+        sys.exit(run_mutations(sys.argv[2] if len(sys.argv) == 3 else None))
     sys.exit(main())
