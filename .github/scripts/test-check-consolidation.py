@@ -121,7 +121,7 @@ class Fixture:
                 counts[site['crate']]['unassigned'] += 1
         return counts
 
-    def data(self, counts=None, manifest=None, changes=None):
+    def data(self, counts=None, manifest=None, changes=None, multiline=False):
         changes = changes or self.changes
         def row(key, depends, removed=None):
             declared = '' if removed is None else ', doctests_removed = {' + ', '.join(
@@ -130,7 +130,9 @@ class Fixture:
         rows = ',\n'.join(row(*change) for change in changes)
         forms = ''.join(f'\n[[{table}]]\n' + ''.join(f'{k} = {toml_value(v)}\n' for k, v in form.items())
                         for table in ('module_form', 'donor', 'scanner') for form in self.tables.get(table, []))
-        donors = manifest or (f'schema = 1\nbaseline = {q(self.baseline)}\nlanded = {q(self.landed)}\n'
+        landed = ('[\n' + ''.join(f'  {q(key)},\n' for key in sorted(self.landed)) + ']'
+                  if multiline else q(self.landed))
+        donors = manifest or (f'schema = 1\nbaseline = {q(self.baseline)}\nlanded = {landed}\n'
                               f'change = [\n{rows}\n]\n{forms}')
         # The manifest goes first: its module_form rows decide the classes that the counts measure.
         self.write({'.github/scripts/consolidation-donors.toml': donors})
@@ -527,6 +529,95 @@ def case_manifest_tree(m, tmp):
         expect(fixture.tree_errors(), text, f'manifest-tree {text}')
     fixture.write({'.github/scripts/feature-gates.toml': None})
     expect(fixture.tree_errors(), 'feature-gates.toml: missing', 'manifest-tree missing')
+
+
+@unit('landed-multiline')
+def case_landed_multiline(m, tmp):
+    verdicts = []
+    for multiline in (False, True):
+        directory = tmp / str(multiline)
+        directory.mkdir()
+        fixture = Fixture(m, directory)
+        fixture.landed = ['h', 'g']
+        base = fixture.commit(data=True)
+        fixture.git('checkout', '-q', '-b', 'topic')
+        fixture.data(multiline=multiline)
+        for mode in (('tree',), ('base', base)):
+            code, output = fixture.main(*mode)
+            assert (code, output) == (0, ''), f'landed-multiline {mode}: {output}'
+        # A reverted removal must not make a format-only PR walk the topic history.
+        fixture.landed = ['g']
+        fixture.commit(data=True)
+        code, output = fixture.main('base', base)
+        assert code == 1 and 'pair: landed lost h' in output, f'landed-multiline intermediate: {output}'
+        fixture.landed = ['h', 'g']
+        head = fixture.commit(data=True, multiline=multiline)
+        fixture.git('checkout', '-q', 'next')
+        fixture.git('merge', '-q', '--no-ff', '-m', 'merge', 'topic')
+        verdicts.append(fixture.main('event', EVENT_NAME='pull_request', BASE_REF='next',
+                                    BASE_SHA=base, HEAD_SHA=head))
+    assert verdicts == [(0, ''), (0, '')], f'landed-multiline pull request: {verdicts}'
+
+
+@unit('landed-multiline-addition')
+def case_landed_multiline_addition(m, tmp):
+    fixture = Fixture(m, tmp)
+    fixture.landed = ['g', 'k']
+    base = fixture.commit(data=True, multiline=True)
+    fixture.git('checkout', '-q', '-b', 'topic')
+    fixture.landed = ['g', 'h', 'k']
+    # R5 requires h to be recognized as added, even though it is not a suffix.
+    fixture.write({LIB: ungate(SOURCE, 'gamma').replace('pub fn delta', FEATURE + '\npub fn delta')})
+    fixture.tables['ungated'] = ungated('gamma')
+    fixture.tables['retained'] = [dict(crate=A, identity=f'{A}:src/lib::fn delta', change='h', reason='r')]
+    fixture.data(multiline=True)
+    for mode in (('tree',), ('base', base)):
+        code, output = fixture.main(*mode)
+        assert (code, output) == (0, ''), f'landed-multiline-addition {mode}: {output}'
+    head = fixture.commit()
+    code, output = fixture.main('base', base)
+    assert (code, output) == (0, ''), f'landed-multiline-addition committed base: {output}'
+    code, output = fixture.main('event', EVENT_NAME='push', REF='refs/heads/next', FORCED='false',
+                                BEFORE_SHA=base, AFTER_SHA=head)
+    assert (code, output) == (0, ''), f'landed-multiline-addition push: {output}'
+    fixture.git('checkout', '-q', 'next')
+    fixture.git('merge', '-q', '--no-ff', '-m', 'merge', 'topic')
+    code, output = fixture.main('event', EVENT_NAME='pull_request', BASE_REF='next', BASE_SHA=base, HEAD_SHA=head)
+    assert (code, output) == (0, ''), f'landed-multiline-addition pull request: {output}'
+
+
+def landed_multiline_removal(m, tmp, mode):
+    fixture = Fixture(m, tmp)
+    fixture.landed = ['k', 'h', 'g']
+    base = fixture.commit(data=True)
+    fixture.git('checkout', '-q', '-b', 'topic')
+    fixture.landed = ['g', 'k']
+    head = fixture.commit(data=True, multiline=True)
+    if mode == 'base':
+        code, output = fixture.main('base', base)
+    elif mode == 'push':
+        code, output = fixture.main('event', EVENT_NAME='push', REF='refs/heads/next', FORCED='false',
+                                    BEFORE_SHA=base, AFTER_SHA=head)
+    else:
+        fixture.git('checkout', '-q', 'next')
+        fixture.git('merge', '-q', '--no-ff', '-m', 'merge', 'topic')
+        code, output = fixture.main('event', EVENT_NAME='pull_request', BASE_REF='next', BASE_SHA=base, HEAD_SHA=head)
+    assert code == 1 and 'pair: landed lost h' in output, f'landed-multiline-removal-{mode}: {output}'
+
+
+@unit('landed-multiline-removal-base')
+def case_landed_multiline_removal_base(m, tmp):
+    landed_multiline_removal(m, tmp, 'base')
+
+
+@unit('landed-multiline-removal-push')
+def case_landed_multiline_removal_push(m, tmp):
+    landed_multiline_removal(m, tmp, 'push')
+
+
+@unit('landed-multiline-removal-pull-request')
+def case_landed_multiline_removal_pull_request(m, tmp):
+    landed_multiline_removal(m, tmp, 'pull-request')
 
 
 @unit('manifest-pair')
@@ -1533,6 +1624,19 @@ def case_event_range_unchanged(m, tmp):
 
 
 MUTATIONS = {
+    'landed-multiline-order': ('landed-multiline', 'return set(value) if L(value) else set()',
+                              'return value if L(value) else []', 'landed-multiline pull request:'),
+    'landed-multiline-parse': ('landed-multiline', "value = tomllib.loads(text[1]).get('landed', [])",
+                              "value = [] if 'landed = [\\n' in text[1] else tomllib.loads(text[1]).get('landed', [])",
+                              'landed-multiline pull request:'),
+    'landed-multiline-addition': ('landed-multiline-addition',
+                                 "added = [key for key in donors['landed'] if key not in (old_donors or {}).get('landed', [])]",
+                                 "added = donors['landed'][len((old_donors or {}).get('landed', [])):]",
+                                 'landed-multiline-addition'),
+    **{f'landed-multiline-monotonic-{mode}': (f'landed-multiline-removal-{mode}',
+                                            "if key not in donors['landed']:", 'if False:',
+                                            f'landed-multiline-removal-{mode}:')
+       for mode in ('base', 'push', 'pull-request')},
     'multi-owner': ('multi-donor-accept', "changes = set(added)", 'changes = set(added[:1])', 'multi-donor-accept:'),
     'multi-outsider': ('multi-donor-outsider', "elif row['owner'] not in changes and row['deletes'] not in changes:",
                        'elif False:', 'multi-donor-outsider:'),
