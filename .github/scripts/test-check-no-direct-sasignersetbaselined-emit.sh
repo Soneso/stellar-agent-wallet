@@ -11,7 +11,9 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 GATE="$ROOT/.github/scripts/check-no-direct-sasignersetbaselined-emit.sh"
 tmp_root=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${tmp_root%/}/test-check-no-direct-sasignersetbaselined-emit.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT
+DONE=0
+# shellcheck disable=SC2154 # The trap assigns rc before reading it.
+trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
 SIGNERS="crates/stellar-agent-smart-account/src/managers/signers.rs"
 VERIFIERS="crates/stellar-agent-smart-account/src/managers/verifiers.rs"
@@ -587,3 +589,4 @@ inject "$VERIFIERS" '^pub async fn pin_referenced_contracts[(]' \
 expect_pass "production pattern match"
 
 echo "baseline emit gate tests passed"
+DONE=1
