@@ -271,18 +271,8 @@ impl clap::builder::TypedValueParser for EndpointUrlFlag {
         arg: Option<&clap::Arg>,
         value: &std::ffi::OsStr,
     ) -> Result<String, clap::Error> {
-        use clap::error::{ContextKind, ContextValue, ErrorKind};
         let flag = arg.and_then(clap::Arg::get_long).unwrap_or("endpoint");
-        let refusal = |reason: String| {
-            let mut error = clap::Error::raw(ErrorKind::ValueValidation, reason);
-            if let Some(long) = arg.and_then(clap::Arg::get_long) {
-                error.insert(
-                    ContextKind::InvalidArg,
-                    ContextValue::String(format!("--{long}")),
-                );
-            }
-            error
-        };
+        let refusal = |reason: String| super::usage_refusal(reason, arg);
         let value = value
             .to_str()
             .ok_or_else(|| refusal(format!("`--{flag}`: invalid UTF-8")))?;

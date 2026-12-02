@@ -115,6 +115,28 @@ pub(crate) async fn interrupted(signal: impl Future<Output = std::io::Result<()>
     }
 }
 
+/// Builds the usage error a [`clap::builder::TypedValueParser`] returns when it
+/// refuses a flag value.
+///
+/// The error is a `ValueValidation` refusal carrying `reason` and, when `arg`
+/// has a long name, that name as `--<long>` in the `InvalidArg` context. The
+/// caller composes `reason` and must not put the rejected value in it: the
+/// usage-error envelope then never holds the value.
+pub(crate) fn usage_refusal(
+    reason: impl std::fmt::Display,
+    arg: Option<&clap::Arg>,
+) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let mut error = clap::Error::raw(ErrorKind::ValueValidation, reason);
+    if let Some(long) = arg.and_then(clap::Arg::get_long) {
+        error.insert(
+            ContextKind::InvalidArg,
+            ContextValue::String(format!("--{long}")),
+        );
+    }
+    error
+}
+
 /// Records at `debug` why the localhost ceremony named `ceremony` cannot
 /// hold both loopback addresses: the family whose bind failed, or `both`
 /// when no port could be held on the two together, and the error kind.
@@ -156,7 +178,34 @@ mod tests {
 
     use std::time::Duration;
 
-    use super::interrupted;
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+
+    use super::{interrupted, usage_refusal};
+
+    /// A named flag puts `--<long>` in the `InvalidArg` context and the reason
+    /// in the message.
+    #[test]
+    fn usage_refusal_names_the_flag_and_carries_the_reason() {
+        let arg = clap::Arg::new("endpoint").long("rpc-url");
+        let error = usage_refusal("`--rpc-url`: bad", Some(&arg));
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        assert!(error.to_string().contains("`--rpc-url`: bad"));
+        assert_eq!(
+            error.get(ContextKind::InvalidArg),
+            Some(&ContextValue::String("--rpc-url".to_owned()))
+        );
+    }
+
+    /// Without an argument, or one with no long name, the context stays empty.
+    #[test]
+    fn usage_refusal_without_a_long_name_has_no_invalid_arg_context() {
+        let positional = clap::Arg::new("value");
+        for arg in [None, Some(&positional)] {
+            let error = usage_refusal("refused", arg);
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+            assert_eq!(error.get(ContextKind::InvalidArg), None);
+        }
+    }
 
     /// A delivered interrupt resolves the wait.
     #[tokio::test(flavor = "current_thread")]
