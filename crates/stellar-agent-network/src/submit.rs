@@ -955,7 +955,7 @@ impl MainnetSubmitGrant {
         Option<crate::mainnet::restriction::ToolsetRestriction>,
     ) {
         let Self::Tx(mut authorization) = self;
-        let restriction = authorization.0._restriction.take();
+        let restriction = authorization.payload._restriction.take();
         (Self::Tx(authorization), restriction)
     }
 }
@@ -1197,7 +1197,7 @@ pub(crate) async fn authorized_submission(
 
             let (source, sequence) = replay_identity(envelope)?;
             #[cfg(feature = "mainnet-write")]
-            let submission_anchor = authorization.0.header.submission_anchor.clone();
+            let submission_anchor = authorization.header.submission_anchor.clone();
             #[cfg(not(feature = "mainnet-write"))]
             let submission_anchor = None;
             let intent = SubmissionIntent {

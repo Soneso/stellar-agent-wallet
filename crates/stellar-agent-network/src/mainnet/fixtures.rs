@@ -148,7 +148,11 @@ pub(crate) fn fixture_policy_authority(now: u64) -> crate::policy_state::PolicyA
 
 /// Mints a fixture header's bound record in its own ledger, under
 /// [`fixture_policy_authority`] at the header's issue time.
-pub(crate) fn mint_header(header: &mut Header, binding: &DomainBinding, holds: &[WindowEntry]) {
+pub(crate) fn mint_header(
+    header: &mut Header<crate::Mainnet>,
+    binding: &DomainBinding,
+    holds: &[WindowEntry],
+) {
     let mut authority = fixture_policy_authority(header.issued_at_ms);
     authority.policy_digest = header.policy.digest;
     authority.policy_sequence = header.policy.sequence;
@@ -209,6 +213,23 @@ pub(crate) fn mint_header(header: &mut Header, binding: &DomainBinding, holds: &
     header.bindings_digest = minted.bindings_digest;
 }
 
+/// A real marker retained from a checked mainnet profile for layout fixtures.
+pub(crate) fn mainnet_marker() -> crate::Mainnet {
+    let dir = TempDir::new().unwrap();
+    let name = "header-marker";
+    let profile =
+        Profile::builder_mainnet_named(name, "https://rpc.example", "s", "a", "n", "a").build();
+    stellar_agent_core::profile::loader::save_to_dir(name, &profile, dir.path()).unwrap();
+    crate::NetworkContext::mainnet_write(
+        &profile,
+        &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(name),
+        dir.path(),
+        crate::MainnetEndpointFlags::default(),
+    )
+    .unwrap()
+    .chain_marker()
+}
+
 /// A header with every fact valid at `now`: the mainnet chain, the
 /// `CliPay` consumer, `endpoint`, the fixture's agent signer, an audit proof
 /// over `facts` of `writer`, issued at `now` and expiring after [`TTL_MS`].
@@ -219,8 +240,9 @@ pub(crate) fn header(
     writer: &AuditWriterHandle,
     facts: VerifiedTipFacts,
     now: u64,
-) -> Header {
+) -> Header<crate::Mainnet> {
     Header {
+        chain_marker: mainnet_marker(),
         operation: None,
         intent_digest: None,
         predecessor: None,
@@ -276,7 +298,7 @@ pub(crate) fn approval_header(
     facts: VerifiedTipFacts,
     now: u64,
 ) -> (
-    Header,
+    Header<crate::Mainnet>,
     stellar_agent_test_support::keyring_mock::DefaultStoreGuard,
 ) {
     let store: Arc<keyring_core::CredentialStore> =
@@ -287,15 +309,17 @@ pub(crate) fn approval_header(
 
 /// A transaction authorization over `header` and `binding`.
 pub(crate) fn tx_authorization(
-    header: Header,
+    header: Header<crate::Mainnet>,
     binding: DomainBinding,
 ) -> MainnetTxSignAuthorization {
-    MainnetTxSignAuthorization::for_crate_tests(TxSignInner {
+    MainnetTxSignAuthorization::for_crate_tests(
         header,
-        binding,
-        entries: vec![],
-        _restriction: None,
-    })
+        TxSignInner {
+            binding,
+            entries: vec![],
+            _restriction: None,
+        },
+    )
 }
 
 /// A Soroban intent authorization for `X402Create` over `invocation` on
@@ -351,7 +375,7 @@ fn soroban_facts() -> VerifiedTipFacts {
 /// `X402Create` header, binding `invocation`, `nonce` and
 /// `signature_expiration_ledger`.
 fn soroban_over(
-    mut header: Header,
+    mut header: Header<crate::Mainnet>,
     invocation: &stellar_xdr::SorobanAuthorizedInvocation,
     nonce: i64,
     signature_expiration_ledger: u32,
@@ -362,25 +386,28 @@ fn soroban_over(
     header.consumer = MainnetConsumer::X402Create;
     let mainnet: [u8; 32] = Sha256::digest(MAINNET_PASSPHRASE.as_bytes()).into();
     let intent_digest = super::digest::soroban_intent_digest(&mainnet, invocation).unwrap();
-    MainnetSorobanIntentAuthorization::for_crate_tests(SorobanIntentInner {
-        entries: vec![],
-        facts: BindingFacts {
-            endpoint: None,
-            signer: [0; 32],
-            policy: [0; 32],
-            enablement: [0; 32],
-            witness: None,
-            reservation: None,
-            authority: [0; 32],
-            audit: [0; 32],
-            restriction: None,
-        },
-        authorization_ttl_ms: TTL_MS,
+    MainnetSorobanIntentAuthorization::for_crate_tests(
         header,
-        binding: DomainBinding::Soroban { intent_digest },
-        nonce,
-        signature_expiration_ledger,
-    })
+        SorobanIntentInner {
+            entries: vec![],
+            facts: BindingFacts {
+                endpoint: None,
+                signer: [0; 32],
+                policy: [0; 32],
+                enablement: [0; 32],
+                witness: None,
+                reservation: None,
+                authority: [0; 32],
+                audit: [0; 32],
+                restriction: None,
+            },
+            authorization_ttl_ms: TTL_MS,
+
+            binding: DomainBinding::Soroban { intent_digest },
+            nonce,
+            signature_expiration_ledger,
+        },
+    )
 }
 
 /// An unsigned mainnet transaction envelope from the fixture's source.
@@ -529,9 +556,13 @@ impl LedgerFixture {
             expiration,
             self.now,
         );
-        auth.0.header.profile = self.name.clone();
-        auth.0.entries = vec![hold(&self.name, self.now, amount)];
-        mint_header(&mut auth.0.header, &auth.0.binding, &auth.0.entries);
+        auth.header.profile = self.name.clone();
+        auth.payload.entries = vec![hold(&self.name, self.now, amount)];
+        mint_header(
+            &mut auth.header,
+            &auth.payload.binding,
+            &auth.payload.entries,
+        );
         auth
     }
 
@@ -781,12 +812,14 @@ impl LedgerFixture {
         header.issued_at_ms = minted.issued_at_ms;
         header.expires_at_ms = minted.expires_at_ms;
         header.bindings_digest = minted.bindings_digest;
-        MainnetTxSignAuthorization::for_crate_tests(TxSignInner {
+        MainnetTxSignAuthorization::for_crate_tests(
             header,
-            binding,
-            entries: holds.to_vec(),
-            _restriction: None,
-        })
+            TxSignInner {
+                binding,
+                entries: holds.to_vec(),
+                _restriction: None,
+            },
+        )
     }
 
     /// The wallet recorder of a `stellar_pay_commit` submission sizing

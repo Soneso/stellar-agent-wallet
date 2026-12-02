@@ -269,7 +269,7 @@ pub struct MessageSignRequest<'a> {
 /// Proof that an intent was consumed, retaining its audit lease and debit.
 pub struct IntentUseReceipt {
     #[cfg(feature = "mainnet-write")]
-    header: super::authorization::Header,
+    header: super::authorization::Header<crate::Mainnet>,
     #[cfg(feature = "mainnet-write")]
     intent: [u8; 32],
     #[cfg(feature = "mainnet-write")]
@@ -385,7 +385,7 @@ impl<'a> PendingTxSign<'a> {
     pub(crate) fn finish(
         self,
         minted: crate::policy_state::MintedRecord,
-    ) -> MainnetTxSignAuthorization {
+    ) -> Result<MainnetTxSignAuthorization, MainnetAuthorizationError> {
         #[cfg(feature = "mainnet-write")]
         {
             self.inner.finish(minted)
@@ -1776,14 +1776,14 @@ mod enabled {
                 .store
                 .mint_authorization(self.context.profile(), &self.request)
                 .map_err(mint::store_error)?;
-            Ok(self.finish(minted))
+            self.finish(minted)
         }
 
         /// The authorization over `minted`, a record of this request.
         pub(super) fn finish(
             self,
             minted: crate::policy_state::MintedRecord,
-        ) -> MainnetTxSignAuthorization {
+        ) -> Result<MainnetTxSignAuthorization, MainnetAuthorizationError> {
             let header = mint::header(
                 self.context,
                 self.store,
@@ -1794,12 +1794,14 @@ mod enabled {
                 self.enablement,
                 self.witness,
                 self.audit,
-            );
-            MainnetTxSignAuthorization(TxSignInner {
+            )?;
+            Ok(MainnetTxSignAuthorization {
                 header,
-                binding: self.request.binding,
-                entries: self.request.holds,
-                _restriction: self.restriction,
+                payload: TxSignInner {
+                    binding: self.request.binding,
+                    entries: self.request.holds,
+                    _restriction: self.restriction,
+                },
             })
         }
     }
@@ -1998,16 +2000,18 @@ mod enabled {
             req.enablement,
             req.witness,
             req.audit,
-        );
-        Ok(MainnetSorobanIntentAuthorization(SorobanIntentInner {
+        )?;
+        Ok(MainnetSorobanIntentAuthorization {
             header,
-            binding: request.binding,
-            entries: request.holds,
-            facts: request.bindings,
-            authorization_ttl_ms: request.authorization_ttl_ms,
-            nonce: req.nonce,
-            signature_expiration_ledger: req.signature_expiration_ledger,
-        }))
+            payload: SorobanIntentInner {
+                binding: request.binding,
+                entries: request.holds,
+                facts: request.bindings,
+                authorization_ttl_ms: request.authorization_ttl_ms,
+                nonce: req.nonce,
+                signature_expiration_ledger: req.signature_expiration_ledger,
+            },
+        })
     }
     pub(super) fn message(
         req: MessageSignRequest<'_>,
@@ -2133,7 +2137,7 @@ mod enabled {
             .store
             .mint_authorization(req.context.profile(), &request)
             .map_err(mint::store_error)?;
-        Ok(mint::message(
+        mint::message(
             req.context,
             req.store,
             request,
@@ -2141,7 +2145,7 @@ mod enabled {
             message.ephemeral_public_key,
             req.enablement,
             req.audit,
-        ))
+        )
     }
     pub(super) fn consume_message(
         context: &MainnetWriteContext,
@@ -2150,12 +2154,12 @@ mod enabled {
     ) -> Result<MessageUseReceipt, MainnetAuthorizationError> {
         let id = auth.id();
         let result = (|| {
-            let inner = auth.inner();
+            let inner = &auth;
             let DomainBinding::Message {
                 domain,
                 content_digest: content,
                 ephemeral_public_key,
-            } = &inner.binding
+            } = &inner.payload.binding
             else {
                 return Err(refused(P::BindingMismatch));
             };
@@ -2183,7 +2187,7 @@ mod enabled {
             })
         })();
         match report("consume_message_sign", result) {
-            Ok(facts) => Ok(MessageUseReceipt::new(auth.into_inner(), facts)),
+            Ok(facts) => Ok(MessageUseReceipt::new(auth, facts)),
             Err(error) => {
                 super::invalidate_after_refused_consume(store, context, id);
                 Err(error)
@@ -2196,27 +2200,27 @@ mod enabled {
         intent: &SorobanIntent<'_>,
         store: &PersistedWindowStore,
     ) -> Result<IntentUseReceipt, MainnetAuthorizationError> {
-        // The bound facts are compared through the authorization's checks;
-        // the rebuilt value lives inside this function and signs nothing.
-        let auth = MainnetSorobanIntentAuthorization(signed.into_inner());
+        let auth = signed;
         let digest = soroban_intent_digest(&intent.network_id, intent.root_invocation)
             .map_err(|_| refused(P::IntentShape))?;
-        auth.check_intent_digest(&digest)?;
+        auth.payload.check_intent_digest(&digest)?;
         let root =
             root_invocation_digest(intent.root_invocation).map_err(|_| refused(P::IntentShape))?;
         let facts = RecomputedFacts {
             content_digest: content_digest(AuthorizationDomain::Soroban, &digest),
-            entries_digest: entries_digest(auth.entries()),
-            audit: auth.0.header.audit.fresh_facts()?,
+            entries_digest: entries_digest(&auth.payload.entries),
+            audit: auth.header.audit.fresh_facts()?,
         };
         let id = auth.id();
-        let expect = auth.consume_expect(&facts);
+        let expect = auth
+            .header
+            .consume_expect(auth.payload.binding.clone(), &facts);
         let receipt = IntentUseReceipt {
-            header: auth.0.header,
+            header: auth.header,
             intent: digest,
             root,
-            facts: auth.0.facts,
-            authorization_ttl_ms: auth.0.authorization_ttl_ms,
+            facts: auth.payload.facts,
+            authorization_ttl_ms: auth.payload.authorization_ttl_ms,
         };
         store
             .consume_authorization(
@@ -2306,11 +2310,13 @@ mod enabled {
         header.expires_at_ms = minted.expires_at_ms;
         header.reservation = minted.reservation;
         header.bindings_digest = minted.bindings_digest;
-        Ok(MainnetSubmitAuthorization(SubmitInner {
+        Ok(MainnetSubmitAuthorization {
             header,
-            binding: request.binding,
-            intent_record: parent,
-        }))
+            payload: SubmitInner {
+                binding: request.binding,
+                intent_record: parent,
+            },
+        })
     }
     pub(super) fn consume_submit(
         context: &MainnetWriteContext,
@@ -2323,14 +2329,14 @@ mod enabled {
         let DomainBinding::X402Submit {
             root_invocation_digest: root,
             ..
-        } = &auth.0.binding
+        } = &auth.payload.binding
         else {
             return Err(refused(P::FinalEnvelope));
         };
         let facts = RecomputedFacts {
             content_digest: content_digest(AuthorizationDomain::X402Submit, &digest),
             entries_digest: entries_digest(&[]),
-            audit: auth.0.header.audit.fresh_facts()?,
+            audit: auth.header.audit.fresh_facts()?,
         };
         store
             .consume_authorization(
@@ -2338,7 +2344,7 @@ mod enabled {
                 auth.id(),
                 &auth.consume_expect(&facts),
                 &ConsumptionBinding::PayloadRelease {
-                    intent_record: Some(auth.0.intent_record),
+                    intent_record: Some(auth.payload.intent_record),
                     final_envelope_sha256: digest,
                     root_invocation_digest: Some(*root),
                 },
@@ -2523,7 +2529,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!auth.entries().is_empty());
-        assert_eq!(auth.0.header.issued_at_ms, f.now);
+        assert_eq!(auth.header.issued_at_ms, f.now);
         assert_eq!(auth.expires_at_ms(), f.now + 60_000);
         let wire = f.wire();
         let holds = wire["holds"].as_array().unwrap();
@@ -2538,7 +2544,7 @@ mod tests {
         }
         assert_eq!(
             wire["authorizations"][0]["minted_ms"],
-            auth.0.header.issued_at_ms
+            auth.header.issued_at_ms
         );
         assert_eq!(
             wire["authorizations"][0]["expires_ms"],
@@ -3499,6 +3505,164 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
+    async fn authorization_mainnet_compatibility_contract() {
+        use super::super::authorization::{
+            Authorization, Header, SignerBinding, SorobanIntentInner,
+        };
+        use crate::mainnet::AuthorizationDomain;
+        use crate::mainnet::digest::{BindingFacts, root_invocation_digest};
+        use crate::policy_state::{DomainBinding, MintAuthority, MintRequest};
+        use std::sync::Arc;
+        use stellar_agent_core::approval::subject::{
+            approval_subject_classic, soroban_intent_digest,
+        };
+        {
+            let f = soroban_fixture();
+            let root = root(&f);
+            let intent = intent(&root);
+            let digest = soroban_intent_digest(&intent.network_id, &root).unwrap();
+            let mut authority = super::super::fixtures::fixture_policy_authority(f.now);
+            authority.policy_digest = f.policy.digest();
+            authority.policy_sequence = f.policy.sequence();
+            let request = MintRequest {
+                chain: f.context.chain(),
+                binding: DomainBinding::Soroban {
+                    intent_digest: digest,
+                },
+                consumer: intent.consumer,
+                policy_sequence: f.policy.sequence(),
+                policy_digest: f.policy.digest(),
+                authority: MintAuthority::Policy(authority),
+                operation: None,
+                intent_digest: None,
+                predecessor: None,
+                approval_operation: None,
+                chain_deadline_ms: None,
+                restriction_end_ms: None,
+                authorization_ttl_ms: 90_000,
+                bindings: BindingFacts {
+                    endpoint: None,
+                    signer: [1; 32],
+                    policy: [2; 32],
+                    enablement: [3; 32],
+                    witness: None,
+                    reservation: None,
+                    authority: [4; 32],
+                    audit: [5; 32],
+                    restriction: None,
+                },
+                holds: vec![super::super::fixtures::hold(
+                    f.context.profile_name(),
+                    f.now,
+                    10,
+                )],
+                parent: None,
+                floor: None,
+                native_reservation: None,
+            };
+            let minted = f.window.mint_authorization(&f.profile, &request).unwrap();
+            let id = minted.id;
+            let issued = minted.issued_at_ms;
+            let expires = minted.expires_at_ms;
+            let audit = f.audit();
+            let writer = Arc::clone(audit.writer());
+            let header = Header::assemble(
+                &f.context,
+                &f.window,
+                &request,
+                minted,
+                None,
+                SignerBinding {
+                    public_key: f.signer.public_key(),
+                    role: crate::mainnet::SignerRole::AgentSigner,
+                },
+                *f.enablement.nonce_digest(),
+                None,
+                audit,
+            )
+            .unwrap();
+            let auth = Authorization::<crate::Mainnet, super::super::authorization::SorobanIntent> {
+                header,
+                payload: SorobanIntentInner {
+                    entries: request.holds.clone(),
+                    facts: request.bindings,
+                    authorization_ttl_ms: request.authorization_ttl_ms,
+                    binding: request.binding.clone(),
+                    nonce: -73,
+                    signature_expiration_ledger: 79,
+                },
+            };
+            let receipt =
+                enabled::consume_intent(&f.context, auth.into_signed(), &intent, &f.window);
+            assert!(receipt.is_ok(), "signed intent consumption: {receipt:?}");
+            let mut receipt = receipt.unwrap();
+            assert_eq!(receipt.header.id, id);
+            assert_eq!(receipt.header.issued_at_ms, issued);
+            assert_eq!(receipt.header.expires_at_ms, expires);
+            assert!(Arc::ptr_eq(receipt.header.audit.writer(), &writer));
+            assert_eq!(receipt.intent, digest);
+            assert_eq!(receipt.root, root_invocation_digest(&root).unwrap());
+            assert_eq!(receipt.facts, request.bindings);
+            assert_eq!(receipt.authorization_ttl_ms, request.authorization_ttl_ms);
+            assert_eq!(f.wire()["authorizations"][0]["state"], "used");
+            f.clock.set(f.now + 100);
+            receipt.header.bindings_digest = [0xdd; 32];
+            let (envelope, entries) = final_envelope(&f, &root);
+            let child = enabled::submit(SorobanSubmitRequest {
+                context: &f.context,
+                receipt,
+                final_envelope_xdr: &envelope,
+                signed_auth_entries: &entries,
+                store: &f.window,
+            });
+            assert!(child.is_ok(), "submit mint: {child:?}");
+            let child = child.unwrap();
+            assert_ne!(child.id(), id);
+            assert_eq!(child.header.domain, AuthorizationDomain::X402Submit);
+            assert_eq!(child.header.issued_at_ms, f.now + 100);
+            assert_eq!(
+                child.expires_at_ms(),
+                f.now + 100 + request.authorization_ttl_ms
+            );
+            assert_eq!(
+                child.header.bindings_digest,
+                crate::mainnet::digest::bindings_digest(&request.bindings)
+            );
+            assert!(child.header.reservation.is_none());
+            assert_eq!(child.payload.intent_record, id);
+            assert_eq!(
+                child.payload.binding,
+                DomainBinding::X402Submit {
+                    final_envelope_sha256: approval_subject_classic(&envelope),
+                    root_invocation_digest: root_invocation_digest(&root).unwrap(),
+                }
+            );
+            assert!(Arc::ptr_eq(child.header.audit.writer(), &writer));
+            assert_eq!(
+                f.wire()["authorizations"][1]["parent"],
+                serde_json::to_value(id).unwrap()
+            );
+            let consumed = enabled::consume_submit(&f.context, &child, &envelope, &f.window);
+            assert!(consumed.is_ok(), "submit consumption: {consumed:?}");
+            assert_eq!(f.wire()["authorizations"][1]["state"], "used");
+            assert_eq!(
+                f.wire()["authorizations"][1]["consumption"],
+                serde_json::to_value(ConsumptionBinding::PayloadRelease {
+                    intent_record: Some(id),
+                    final_envelope_sha256: approval_subject_classic(&envelope),
+                    root_invocation_digest: Some(root_invocation_digest(&root).unwrap()),
+                })
+                .unwrap()
+            );
+        }
+        consume_message_receipt_contract();
+        #[cfg(feature = "test-helpers")]
+        super::super::test_support::authorization_restriction_contract().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
     async fn consume_soroban_intent_returns_receipt() {
         let f = soroban_fixture();
         let root = root(&f);
@@ -3577,7 +3741,7 @@ mod tests {
             store: &f.window,
         })
         .unwrap();
-        assert_eq!(child.0.intent_record, id);
+        assert_eq!(child.payload.intent_record, id);
         let wire = f.wire();
         assert_eq!(
             wire["authorizations"][1]["parent"],
@@ -3903,7 +4067,7 @@ mod tests {
             assert_refused(result, expected, &f, &before);
         } else {
             let auth = result.unwrap();
-            assert_eq!(auth.0.header.witness_subject, witness.subject());
+            assert_eq!(auth.header.witness_subject, witness.subject());
             assert_eq!(f.wire()["authorizations"][0]["state"], "open");
         }
     }
@@ -4864,7 +5028,7 @@ mod tests {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             append_audit(&f);
             if repair {
-                assert!(auth.0.header.audit.fresh_facts().is_err());
+                assert!(auth.header.audit.fresh_facts().is_err());
                 f.anchor_failure
                     .store(false, std::sync::atomic::Ordering::SeqCst);
             }
@@ -5630,14 +5794,14 @@ mod tests {
                         source,
                         sequence,
                         ..
-                    } = &auth.0.binding
+                    } = &auth.payload.binding
                     else {
                         unreachable!()
                     };
                     let facts = RecomputedFacts {
                         content_digest: content_digest(AuthorizationDomain::Transaction, tx_hash),
                         entries_digest: entries_digest(auth.entries()),
-                        audit: auth.0.header.audit.fresh_facts().unwrap(),
+                        audit: auth.header.audit.fresh_facts().unwrap(),
                     };
                     f.window
                         .consume_authorization(
@@ -5967,12 +6131,13 @@ mod tests {
             assert_refused(result, expected, &f, &before);
         } else {
             let auth = result.unwrap();
-            assert_eq!(auth.0.header.witness_subject, witness.subject());
+            assert_eq!(auth.header.witness_subject, witness.subject());
         }
     }
     macro_rules! soroban_witness_case_test {
         ($name:ident, $case:literal, $expected:expr) => {
             #[tokio::test]
+            #[serial_test::serial(mainnet_clock)]
             #[serial_test::serial]
             async fn $name() {
                 soroban_witness_case($case, $expected).await;
@@ -6305,7 +6470,7 @@ mod tests {
         let server = f.server().await;
         let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
         let auth = resolved_intent(&f, &context, &root).await;
-        let writer = auth.0.header.audit.writer().clone();
+        let writer = auth.header.audit.writer().clone();
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = writer.lock().unwrap();
             panic!("writer unavailable");
@@ -6391,7 +6556,7 @@ mod tests {
             assert_eq!(auth.signer_public_key(), EPHEMERAL, "{case}");
             assert_eq!(auth.signer_role(), super::super::SignerRole::Sep10Ephemeral);
             assert_eq!(auth.endpoint(), None, "{case}");
-            let header = &auth.inner().header;
+            let header = &auth.header;
             assert_eq!(header.issued_at_ms, minted_at, "{case}");
             let ttl = if case == "default_ttl" {
                 120_000
@@ -6819,6 +6984,10 @@ mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     fn consume_message_sign_returns_the_receipt() {
+        consume_message_receipt_contract();
+    }
+
+    fn consume_message_receipt_contract() {
         for grown in [false, true] {
             let f = x402_fixture();
             let root = x402_root(&f);
@@ -6829,13 +6998,23 @@ mod tests {
                 &intent,
                 &message,
                 &f.approval_authority(&approval),
-            ))
-            .unwrap();
+            ));
+            assert!(auth.is_ok(), "message mint: {auth:?}");
+            let auth = auth.unwrap();
             let id = auth.id();
+            assert_eq!(auth.endpoint(), None);
+            assert_eq!(
+                auth.signer_role(),
+                crate::mainnet::SignerRole::Sep10Ephemeral
+            );
+            assert_eq!(auth.signer_public_key(), message.ephemeral_public_key);
+            auth.check_witness_subject(None).unwrap();
             if grown {
                 append_audit(&f);
             }
-            let receipt = consume_message_sign(&f.context, auth, &f.window).unwrap();
+            let receipt = consume_message_sign(&f.context, auth, &f.window);
+            assert!(receipt.is_ok(), "message consumption: {receipt:?}");
+            let receipt = receipt.unwrap();
             assert_eq!(receipt.id(), id, "{grown}");
             assert_eq!(receipt.home_domain(), MESSAGE_HOME_DOMAIN);
             assert_eq!(receipt.content_digest(), message.content_digest);
@@ -6891,7 +7070,7 @@ mod tests {
                 )
                 .unwrap();
                 let original = std::mem::replace(
-                    &mut *auth.inner().header.audit.writer().lock().unwrap(),
+                    &mut *auth.header.audit.writer().lock().unwrap(),
                     replacement,
                 );
                 drop(original);
@@ -6944,7 +7123,7 @@ mod tests {
         let facts = RecomputedFacts {
             content_digest: content_digest_of_message(&message),
             entries_digest: super::super::digest::entries_digest(&[]),
-            audit: auth.inner().header.audit.fresh_facts().unwrap(),
+            audit: auth.header.audit.fresh_facts().unwrap(),
         };
         f.window
             .consume_authorization(
@@ -7743,7 +7922,7 @@ mod tests {
             crate::policy_state::store::WIRE_VERSION_APPROVAL_PROVENANCE
         );
         auth.check_not_expired(f.now).unwrap();
-        auth.0.header.expires_at_ms = f.now + 30_001;
+        auth.header.expires_at_ms = f.now + 30_001;
         assert_eq!(
             auth.check_not_expired(f.now),
             Err(MainnetAuthorizationError::Refused(P::LifetimeInvalid))
@@ -7956,7 +8135,7 @@ mod tests {
                     auth.check_not_expired(end),
                     Err(MainnetAuthorizationError::Refused(P::Expired))
                 );
-                auth.0.header.expires_at_ms = end + 1;
+                auth.header.expires_at_ms = end + 1;
                 assert_eq!(
                     auth.check_not_expired(end - 1),
                     Err(MainnetAuthorizationError::Refused(P::LifetimeInvalid))

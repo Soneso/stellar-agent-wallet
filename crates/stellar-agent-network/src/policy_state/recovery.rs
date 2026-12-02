@@ -2878,7 +2878,7 @@ pub async fn submission_observation(
 /// The read takes at most half of `authorization`'s remaining lifetime and at
 /// most the one-ledger read timeout, so a slow oracle leaves the
 /// authorization the rest of its lifetime for signing and the send.
-/// Without mainnet writes no authorization exists, so the read gets no time.
+/// Without mainnet writes no mainnet authorization exists, so the read gets no time.
 #[must_use]
 pub fn bound_read_deadline(
     authorization: &crate::mainnet::authorization::MainnetTxSignAuthorization,
@@ -2886,7 +2886,7 @@ pub fn bound_read_deadline(
     #[cfg(feature = "mainnet-write")]
     {
         let remaining_ms = crate::mainnet::clock::now_ms().map_or(0, |now_ms| {
-            authorization.0.header.expires_at_ms.saturating_sub(now_ms)
+            authorization.header.expires_at_ms.saturating_sub(now_ms)
         });
         let share = Duration::from_millis(remaining_ms / 2);
         Instant::now() + share.min(crate::operational::LEDGER_READ_TIMEOUT)

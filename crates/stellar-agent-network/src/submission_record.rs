@@ -10821,7 +10821,7 @@ mod tests {
                 "request",
                 NOW,
             );
-            authorization.0.entries = holds(&fx, 101);
+            authorization.payload.entries = holds(&fx, 101);
             assert_eq!(
                 refused(
                     recorder
@@ -11720,7 +11720,7 @@ mod tests {
                 let (sibling_attempt, sibling_auth) =
                     self.fx
                         .linked_attempt(primary.binding.clone(), &[], "op-sibling-attempt");
-                sibling_auth.0.header.claim().unwrap();
+                sibling_auth.header.claim().unwrap();
                 let mut guard = self.fx.writer.lock().unwrap();
                 let mut ops = crate::policy_state::OperationRecorder::new(
                     &self.fx.window,
@@ -11844,7 +11844,7 @@ mod tests {
                 setup
                     .fx
                     .linked_attempt(sub.binding.clone(), &[], "op-mixed-sending");
-            second_auth.0.header.claim().unwrap();
+            second_auth.header.claim().unwrap();
             {
                 let mut guard = setup.fx.writer.lock().unwrap();
                 crate::policy_state::OperationRecorder::new(

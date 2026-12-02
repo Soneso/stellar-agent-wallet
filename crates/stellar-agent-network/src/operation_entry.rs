@@ -1104,7 +1104,7 @@ pub fn begin_canonical_attempt(
             operation_id: handle.id(),
             attempt_index: started.attempt_index,
         },
-        pending.finish(minted),
+        pending.finish(minted)?,
     ))
 }
 

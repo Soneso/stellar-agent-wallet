@@ -5,8 +5,8 @@
 //! - [`audit_readiness`]: the audit readiness proof and its producer.
 //! - [`authority`]: the authority an action proceeds under, an operator
 //!   approval or the verified policy's own decision.
-//! - [`authorization`]: the five mainnet authorization types and their
-//!   checks.
+//! - [`authorization`]: sealed chain/use authority with shared typed Header
+//!   storage, compatible mainnet aliases, and mainnet operational checks.
 //! - [`canonical`]: the match of a rebuilt classic envelope against its
 //!   stored canonical intent.
 //! - [`clock`]: [`crate::clock`], the clock the ledger, the signing points, and

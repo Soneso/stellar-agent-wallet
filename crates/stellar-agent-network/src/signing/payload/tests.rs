@@ -324,7 +324,7 @@ mod authorized {
         fn minted_soroban(&self) -> MainnetSorobanIntentAuthorization {
             stellar_agent_test_support::keyring_mock::install().unwrap();
             let mut auth = self.soroban();
-            fixtures::mint_header(&mut auth.0.header, &auth.0.binding, &[]);
+            fixtures::mint_header(&mut auth.header, &auth.payload.binding, &[]);
             auth
         }
 
@@ -332,7 +332,10 @@ mod authorized {
         /// mainnet envelope, after `edit`.
         fn transaction(
             &self,
-            edit: impl FnOnce(&mut crate::mainnet::authorization::Header, &mut DomainBinding),
+            edit: impl FnOnce(
+                &mut crate::mainnet::authorization::Header<crate::Mainnet>,
+                &mut DomainBinding,
+            ),
         ) -> MainnetTxSignAuthorization {
             let envelope = fixtures::unsigned_envelope();
             let facts = VerifiedTipFacts {
@@ -797,7 +800,7 @@ mod authorized {
             let case = Case::new();
             stellar_agent_test_support::keyring_mock::install().unwrap();
             let mut auth = case.transaction(|_, _| {});
-            fixtures::mint_header(&mut auth.0.header, &auth.0.binding, &[]);
+            fixtures::mint_header(&mut auth.header, &auth.payload.binding, &[]);
             let signer = ForwardingSigner {
                 target: crate::signing::SoftwareSigningKey::new_from_bytes(seed),
                 signature: Mutex::new(None),

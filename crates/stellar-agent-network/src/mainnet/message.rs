@@ -72,7 +72,7 @@ pub struct MessageUseReceipt(
 /// The consumed authorization and the message facts its binding held.
 #[cfg(feature = "mainnet-write")]
 struct ConsumedMessage {
-    inner: super::authorization::MessageSignInner,
+    inner: super::authorization::MainnetMessageSignAuthorization,
     facts: MessageFacts,
 }
 
@@ -80,7 +80,10 @@ impl MessageUseReceipt {
     /// The receipt of the consumed authorization `inner`, whose message
     /// binding held `facts`.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) fn new(inner: super::authorization::MessageSignInner, facts: MessageFacts) -> Self {
+    pub(crate) fn new(
+        inner: super::authorization::MainnetMessageSignAuthorization,
+        facts: MessageFacts,
+    ) -> Self {
         Self(ConsumedMessage { inner, facts })
     }
 

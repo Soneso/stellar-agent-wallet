@@ -1,8 +1,7 @@
 //! Sealed composition of checked proofs and durable authorization records.
 
 use super::authorization::{
-    AuthorityBinding, ClaimTarget, EndpointBinding, Header, MainnetMessageSignAuthorization,
-    MessageSignInner, PolicyBinding, SignerBinding,
+    EndpointBinding, Header, MainnetMessageSignAuthorization, MessageSignInner, SignerBinding,
 };
 use super::{MainnetAuthorizationError, MainnetPrecondition, SignerRole};
 use crate::policy_state::{MintRequest, MintedRecord, WindowStoreError};
@@ -37,7 +36,7 @@ pub(crate) fn header(
     enablement: &EnablementRecord,
     witness: Option<&crate::cross_check::CrossCheckWitness>,
     audit: super::audit_readiness::AuditReadiness,
-) -> Header {
+) -> Result<Header<crate::Mainnet>, MainnetAuthorizationError> {
     let mut header = assemble(
         context,
         store,
@@ -54,7 +53,7 @@ pub(crate) fn header(
         enablement,
         witness.and_then(|w| w.subject()),
         audit,
-    );
+    )?;
     if let crate::policy_state::DomainBinding::Transaction { tx_hash, .. } = &request.binding {
         header.submission_anchor = witness.and_then(|witness| {
             crate::policy_state::SubmissionAnchor::from_witness(
@@ -65,7 +64,7 @@ pub(crate) fn header(
             )
         });
     }
-    header
+    Ok(header)
 }
 
 /// The Message arm: the authorization of a minted zero-value message record.
@@ -87,7 +86,7 @@ pub(crate) fn message(
     ephemeral_public_key: [u8; 32],
     enablement: &EnablementRecord,
     audit: super::audit_readiness::AuditReadiness,
-) -> MainnetMessageSignAuthorization {
+) -> Result<MainnetMessageSignAuthorization, MainnetAuthorizationError> {
     let header = assemble(
         context,
         store,
@@ -101,18 +100,18 @@ pub(crate) fn message(
         enablement,
         None,
         audit,
-    );
-    MainnetMessageSignAuthorization::from_inner(MessageSignInner {
+    )?;
+    Ok(MainnetMessageSignAuthorization {
         header,
-        binding: request.binding,
+        payload: MessageSignInner {
+            binding: request.binding,
+        },
     })
 }
 
-/// The one assembly of every header: the minted record's identity, lifetime,
-/// reservation, and bindings digest; the context's profile name and chain;
-/// the request's domain, consumer, policy, and authority; the enablement
-/// nonce digest; and the endpoint, signer, witness subject, and audit lease
-/// the caller supplies.
+/// Delegates mainnet assembly to the shared typed Header boundary.
+/// The verified enablement supplies its nonce digest; the remaining proofs
+/// and minted record pass through unchanged.
 #[allow(
     clippy::too_many_arguments,
     reason = "the header binds every independently checked proof"
@@ -127,34 +126,16 @@ fn assemble(
     enablement: &EnablementRecord,
     witness_subject: Option<[u8; 32]>,
     audit: super::audit_readiness::AuditReadiness,
-) -> Header {
-    Header {
-        claim: ClaimTarget {
-            store: store.clone(),
-            profile: context.profile().clone(),
-        },
-        id: minted.id,
-        profile: context.profile_name().to_owned(),
-        chain: context.chain(),
-        domain: request.binding.domain(),
-        consumer: request.consumer,
+) -> Result<Header<crate::Mainnet>, MainnetAuthorizationError> {
+    Header::assemble(
+        context,
+        store,
+        request,
+        minted,
         endpoint,
         signer,
-        policy: PolicyBinding {
-            sequence: request.policy_sequence,
-            digest: request.policy_digest,
-        },
-        enablement_nonce_digest: *enablement.nonce_digest(),
-        authority: AuthorityBinding::of(&request.authority),
-        reservation: minted.reservation,
+        *enablement.nonce_digest(),
         witness_subject,
-        submission_anchor: None,
         audit,
-        issued_at_ms: minted.issued_at_ms,
-        expires_at_ms: minted.expires_at_ms,
-        bindings_digest: minted.bindings_digest,
-        operation: request.operation,
-        intent_digest: request.intent_digest,
-        predecessor: request.predecessor,
-    }
+    )
 }

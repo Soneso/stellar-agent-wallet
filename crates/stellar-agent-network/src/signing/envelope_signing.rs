@@ -1089,7 +1089,7 @@ mod tests {
             /// valid, after `edit`.
             fn authorization(
                 &self,
-                edit: impl FnOnce(&mut Header, &mut DomainBinding),
+                edit: impl FnOnce(&mut Header<crate::Mainnet>, &mut DomainBinding),
             ) -> MainnetTxSignAuthorization {
                 self.authorization_over(&self.unsigned, edit)
             }
@@ -1097,14 +1097,14 @@ mod tests {
             fn minted_authorization(&self) -> MainnetTxSignAuthorization {
                 stellar_agent_test_support::keyring_mock::install().unwrap();
                 let mut auth = self.authorization(|_, _| {});
-                fixtures::mint_header(&mut auth.0.header, &auth.0.binding, &[]);
+                fixtures::mint_header(&mut auth.header, &auth.payload.binding, &[]);
                 auth
             }
 
             fn authorization_over(
                 &self,
                 envelope: &SignedTestEnvelope,
-                edit: impl FnOnce(&mut Header, &mut DomainBinding),
+                edit: impl FnOnce(&mut Header<crate::Mainnet>, &mut DomainBinding),
             ) -> MainnetTxSignAuthorization {
                 let facts = VerifiedTipFacts {
                     segment_start_hash: [0; 32],

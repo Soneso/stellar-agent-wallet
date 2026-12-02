@@ -20,6 +20,8 @@ use stellar_agent_core::error::{WalletError, WalletStateError};
 /// `wallet.clock_error` when the system clock is before the Unix epoch or
 /// its milliseconds do not fit a `u64`.
 pub fn now_ms() -> Result<u64, WalletError> {
+    #[cfg(test)]
+    test_reads::record();
     #[cfg(any(test, feature = "test-hooks", feature = "test-helpers"))]
     if let Some(now) = *test_override::lock() {
         return match now {
@@ -34,6 +36,21 @@ pub fn now_ms() -> Result<u64, WalletError> {
             detail: error.to_string(),
         })
     })
+}
+
+#[cfg(test)]
+pub(crate) mod test_reads {
+    thread_local! {
+        static SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        SAMPLES.set(SAMPLES.get() + 1);
+    }
+
+    pub(crate) fn count() -> usize {
+        SAMPLES.get()
+    }
 }
 
 #[cfg(any(test, feature = "test-hooks", feature = "test-helpers"))]

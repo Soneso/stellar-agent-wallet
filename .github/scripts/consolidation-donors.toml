@@ -16,6 +16,7 @@ landed = [
   "enrollment-signer-ceremony",
   "exposure-accounting",
   "feature-independent-policy-verification",
+  "generic-authorization-representation",
   "integrity-notices-reset",
   "key-scope-signer-binding",
   "operation-provenance-storage",
@@ -28,6 +29,7 @@ landed = [
   "smart-account-definition-validation",
   "strict-funding-entries",
   "toolset-grant-evidence",
+  "typed-authorization-header",
   "witness-readiness-fee-caps",
 ]
 
@@ -65,7 +67,8 @@ change = [
   {key = "refusal-classification-core", depends = ["clock-helper-move"], change = "Share the overlapping store-error refusal classification and generalize the `from_store` helpers, keeping contextual codes and unique vocabulary."},
   {key = "requirement-selected-bounds", depends = ["clock-helper-move", "protection-requirements", "witness-readiness-fee-caps"], change = "Select transaction time bounds from the effective requirements in the builder and its eight classic build and prepare callers."},
   {key = "commit-bounds-trustline-fee-gate", depends = ["requirement-selected-bounds"], change = "Apply the same bounds to the four MCP commits and make the trustline fee gate mandatory under protected requirements."},
-  {key = "generic-authorization-representation", depends = ["checked-write-context", "exposure-accounting", "approval-recovery-migration"], change = "Introduce one authorization representation and header over sealed chain and use markers; the mainnet aliases delegate."},
+  {key = "typed-authorization-header", depends = ["checked-write-context", "exposure-accounting", "approval-recovery-migration"], doctests_removed = { "stellar-agent-network" = 1 }, change = "Share typed Header storage and checked identity assembly while preserving sealed mainnet use wrappers."},
+  {key = "generic-authorization-representation", depends = ["checked-write-context", "exposure-accounting", "approval-recovery-migration", "typed-authorization-header"], change = "Introduce one authorization representation and header over sealed chain and use markers; the mainnet aliases delegate."},
   {key = "authorization-claim-consume-checks", depends = ["generic-authorization-representation", "consent-publication", "passkey-chain-verification"], change = "Share the authorization claim, consume and expiry checks and make `ConsumeExpect::new` available in both builds."},
   {key = "resolver-requests", depends = ["authorization-claim-consume-checks", "commit-bounds-trustline-fee-gate"], change = "Generalize the resolver requests and operation contexts so they carry the checked chain identity."},
   {key = "resolver-endpoint-policy-witness-checks", depends = ["resolver-requests", "key-scope-signer-binding", "policy-views-floors", "passkey-chain-verification"], change = "Share the resolver's endpoint, policy, witness and final checks, parameterize the descriptor chain, and make the approval-bound helper available in both builds."},
@@ -212,6 +215,19 @@ module_form = [
 ]
 
 # Donor rows. Spans are at the baseline commit; deletes is the last deleting change in merge order.
+[[donor]]
+key = "authorization-representation"
+summary = "Sealed chain and use authorization storage and observations."
+owner = "generic-authorization-representation"
+deletes = "generic-authorization-representation"
+kind = "remove"
+spans = ["crates/stellar-agent-network/src/mainnet/authorization.rs:733-818", "crates/stellar-agent-network/src/mainnet/authorization.rs:835-859", "crates/stellar-agent-network/src/mainnet/authorization.rs:1071-1104"]
+symbols = ["Never", "TxSignInner", "SorobanIntentInner", "SubmitInner", "FeeBumpInner", "MessageSignInner", "MainnetTxSignAuthorization", "MainnetSorobanIntentAuthorization", "MainnetSignedSorobanIntent", "MainnetSubmitAuthorization", "MainnetFeeBumpAuthorization", "MainnetMessageSignAuthorization", "debug_impl"]
+scope = ["crates/stellar-agent-network/src/mainnet/authorization.rs"]
+single = "Authorization"
+absent = ["struct MainnetTxSignAuthorization", "struct MainnetSorobanIntentAuthorization", "struct MainnetSignedSorobanIntent", "struct MainnetSubmitAuthorization", "struct MainnetFeeBumpAuthorization", "struct MainnetMessageSignAuthorization", "enum Never", "macro_rules ! debug_impl"]
+reason = "One representation owns the typed Header and associated use payload. Shared observations and Debug replace the gated wrapper implementations. Header assembly retains its existing checked-context boundary."
+
 [[donor]]
 key = "refusal-mapping"
 summary = "The mainnet refusal vocabulary beside the operation and reservation store-error mappings."

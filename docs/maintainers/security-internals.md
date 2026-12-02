@@ -1332,6 +1332,22 @@ Steps 4 and 5 are two reads ahead of the send, so inside the submit layer every 
 
 ### Authorized signing and submission
 
+The private `Header<C>` stores a real checked chain marker in both builds.
+Assembly takes the marker, scalar chain, claim profile, and profile name from
+one checked context. An independently supplied request chain must match it.
+The constructor transfers supplied records, proof bindings, and leases without
+sampling the clock or accessing clients, keys, or the ledger.
+A checked context alone grants no signing authority.
+One `Authorization<C, U>` owns this Header and the sealed use's payload.
+The eight uses retain distinct types, with shared unsigned and signed Soroban payload storage.
+Existing mainnet names are aliases of their corresponding specializations.
+The stored Mainnet marker makes authority uninhabited without mainnet writes.
+Testnet storage and observations work in both builds, with no public authorization factory.
+Only existing mainnet execution is wired; protected Testnet writes remain latched.
+Shared observations expose identity, expiry, signer, and endpoint without claiming authority.
+Signed Soroban exposes only identity and redacted Debug output.
+Its consuming transition relinquishes signing authority and need not produce a signature.
+
 Binding or rebinding an enrolled signer on a profile with mainnet protections
 requires the owner's seed to sign its identity binding.
 The owner key must differ from the signer key. Binding revalidates the stored
