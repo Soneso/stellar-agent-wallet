@@ -8765,7 +8765,7 @@ async fn fetch_entries_by_key(
     let response = client
         .get_ledger_entries(keys)
         .await
-        .map_err(|e| format!("get_ledger_entries failed: {e}"))?;
+        .map_err(|e| e.to_string())?;
 
     let mut by_pos: Vec<Option<LedgerEntryData>> = vec![None; keys.len()];
     for entry_result in response.entries.unwrap_or_default() {

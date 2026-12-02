@@ -1,0 +1,1 @@
+- Name getLedgerEntries once in smart-account ledger-entry fetch errors while preserving the endpoint role, request id, and sanitized diagnostic.
