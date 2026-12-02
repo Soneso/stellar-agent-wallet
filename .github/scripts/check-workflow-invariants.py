@@ -793,6 +793,7 @@ SELFTESTS = {
         "python3 .github/scripts/test-classify-docs-only.py": "scripts",
         "python3 .github/scripts/test-classify-self-tests.py": "scripts",
         "python3 .github/scripts/test-ci-result.py": "scripts",
+        "python3 .github/scripts/test-ci-result.py --mutations": "scripts",
         "python3 .github/scripts/test-check-run-evidence.py --mutations": "scripts",
         "python3 .github/scripts/test-check-docs-reads.py": "scripts",
         "python3 .github/scripts/test-validate-unsigned-archive.py": "scripts",
