@@ -299,8 +299,11 @@ Intents without an authenticated purpose or execution bound never close and coun
 Checked mainnet non-inclusion releases exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
 Checked success keeps the debit and call count as confirmed records, which age out of their recorded window.
 Operator overrides keep timed exposure through its horizon; neither clears nor accounting expiry release `total_budget` debits.
-The classic envelopes the wallet builds on testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear. Classic mainnet envelopes
+The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear. Classic mainnet envelopes
 carry a deadline of at most 120 seconds, which bounds their horizon.
+Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
+The actual network passphrase, stored envelopes, and explicitly presented deadlines remain unchanged.
+Protected-testnet runtime writes remain latched. The existing unsigned CLI pay and claim build-only paths retain their prerequisite checks.
 The count is kept per profile and window, in the profile's window-state store.
 Every `rate_limit` and `bundle_rate_limit` criterion of the profile with the
 same window reads one shared count, whichever rule carries it.

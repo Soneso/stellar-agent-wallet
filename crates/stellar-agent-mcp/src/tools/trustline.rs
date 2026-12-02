@@ -1063,38 +1063,19 @@ impl WalletServer {
             )
         })?;
 
-        let envelope_xdr = match operation
-            .as_ref()
-            .and_then(crate::tools::business_entry::ClassicOperation::stored_envelope)
-        {
-            Some(stored) => stored.to_owned(),
-            None => {
-                let mut builder = ClassicOpBuilder::new(
-                    &args.from,
-                    source_sequence,
-                    self.context.network_passphrase(),
-                    fee_per_op_stroops,
-                );
-                if let Err(err) = builder.change_trust(&asset, limit_stroops) {
-                    return Err(rmcp::ErrorData::internal_error(
-                        format!("envelope_build_error: change_trust: {err}"),
-                        None,
-                    ));
-                }
-                builder.with_mainnet_deadline().map_err(|err| {
-                    rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
-                })?;
-                match builder.build() {
-                    Ok(xdr) => xdr,
-                    Err(err) => {
-                        return Err(rmcp::ErrorData::internal_error(
-                            format!("envelope_build_error: {err}"),
-                            None,
-                        ));
-                    }
-                }
-            }
+        let preparation = TrustlinePreparation {
+            server: self,
+            source: &args.from,
+            asset: &asset,
+            limit: limit_stroops,
+            sequence: source_sequence,
+            fee: fee_per_op_stroops,
         };
+        let envelope_xdr = preparation.assemble(
+            operation
+                .as_ref()
+                .and_then(crate::tools::business_entry::ClassicOperation::stored_envelope),
+        )?;
 
         // The governing decision of this preparation and its commit is the
         // one the record keeps, so it is evaluated before the record opens.
@@ -1439,12 +1420,7 @@ impl WalletServer {
             .ok_or_else(|| {
                 rmcp::ErrorData::internal_error("internal_error: operation count is zero", None)
             })?;
-        if mainnet.is_none()
-            && let Err(err) = self.check_write_fee(
-                fee_per_op_stroops,
-                stellar_agent_core::error::FeeSource::Envelope,
-            )
-        {
+        if let Err(err) = TrustlineFeeStage::Early.check(self, fee_per_op_stroops) {
             return Ok(ledger_err_result(&err));
         }
 
@@ -1624,12 +1600,7 @@ impl WalletServer {
             .mainnet_decision()
             .map(stellar_agent_core::mainnet::decision::MainnetDecision::provenance);
 
-        if mainnet.is_some()
-            && let Err(err) = self.check_write_fee(
-                fee_per_op_stroops,
-                stellar_agent_core::error::FeeSource::Envelope,
-            )
-        {
+        if let Err(err) = TrustlineFeeStage::Late.check(self, fee_per_op_stroops) {
             return Ok(ledger_err_result(&err));
         }
 
@@ -1645,37 +1616,22 @@ impl WalletServer {
             Err(err) => return Ok(commit_path_error_result(err)),
         };
 
-        let presented_deadline = if self.context.chain_id.is_mainnet() {
-            match crate::tools::common::presented_classic_deadline(envelope_xdr) {
-                Ok(max_time) => Some(max_time),
-                Err(result) => return Ok(result),
-            }
-        } else {
-            None
-        };
-        let mut builder = ClassicOpBuilder::new(
-            &args.from,
-            source_sequence,
-            self.context.network_passphrase(),
-            fee_per_op_stroops,
-        );
-        if let Err(err) = builder.change_trust(&asset, auth_limit_stroops) {
-            return Ok(commit_path_error_result(err));
-        }
-        if let Some(max_time) = presented_deadline {
-            builder.with_presented_deadline(max_time);
-        }
-        let rebuilt_envelope_xdr = match builder.build() {
-            Ok(xdr) => xdr,
-            Err(err) => return Ok(commit_path_error_result(err)),
-        };
-
-        if rebuilt_envelope_xdr != envelope_xdr {
-            return Ok(crate::tools::common::business_error_result(
-                "simulation.divergence",
-                "re-built envelope does not match presented envelope_xdr; \
-                 re-simulate to obtain a fresh envelope",
-            ));
+        // Protected rebuilds validate and copy presented bounds; standard rebuilds
+        // remain unbounded. Equality precedes the nonce binding to original bytes.
+        // Canonical commits separately rebuild stored intent with fresh bounds.
+        if let Err(result) = rebuild_commit(
+            crate::tools::common::ClassicCommit {
+                requirements: self.security_profile().protection_requirements(),
+                context: &self.context,
+                source: &args.from,
+                sequence: source_sequence,
+                fee: fee_per_op_stroops,
+            },
+            envelope_xdr,
+            &asset,
+            auth_limit_stroops,
+        ) {
+            return Ok(result);
         }
 
         let issuer_account_view = match self
@@ -1843,6 +1799,89 @@ impl WalletServer {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+/// Standard fees precede source reads; protected fees follow policy and attestation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TrustlineFeeStage {
+    Early,
+    Late,
+}
+
+impl TrustlineFeeStage {
+    fn for_requirements(requirements: stellar_agent_core::profile::ProtectionRequirements) -> Self {
+        if requirements.is_protected() {
+            Self::Late
+        } else {
+            Self::Early
+        }
+    }
+
+    fn check(self, server: &WalletServer, fee: u32) -> Result<(), stellar_agent_core::WalletError> {
+        if self == Self::for_requirements(server.security_profile().protection_requirements()) {
+            server.check_write_fee(fee, stellar_agent_core::error::FeeSource::Envelope)?;
+        }
+        Ok(())
+    }
+}
+
+/// Rebuilds the operation with accepted bounds before equality and nonce verification.
+pub(super) fn rebuild_commit(
+    facts: crate::tools::common::ClassicCommit<'_>,
+    envelope_xdr: &str,
+    asset: &Asset,
+    limit: Option<i64>,
+) -> Result<String, CallToolResult> {
+    let mut builder = facts.builder(envelope_xdr)?;
+    builder
+        .change_trust(asset, limit)
+        .map_err(commit_path_error_result)?;
+    crate::tools::common::ClassicCommit::finish(builder, envelope_xdr)
+}
+
+// Fresh bounds follow the security profile while stored envelopes keep their bytes.
+// The context supplies the actual network for both unsigned and signed payloads.
+struct TrustlinePreparation<'a> {
+    server: &'a WalletServer,
+    source: &'a str,
+    asset: &'a Asset,
+    limit: Option<i64>,
+    sequence: i64,
+    fee: u32,
+}
+
+impl TrustlinePreparation<'_> {
+    fn builder(&self) -> Result<ClassicOpBuilder, rmcp::ErrorData> {
+        let error =
+            |err| rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None);
+        let mut builder = ClassicOpBuilder::new(
+            self.source,
+            self.sequence,
+            self.server.context.network_passphrase(),
+            self.fee,
+        );
+        builder
+            .change_trust(self.asset, self.limit)
+            .map_err(|err| {
+                rmcp::ErrorData::internal_error(
+                    format!("envelope_build_error: change_trust: {err}"),
+                    None,
+                )
+            })?;
+        builder
+            .with_protection_deadline(self.server.security_profile().protection_requirements())
+            .map_err(error)?;
+        Ok(builder)
+    }
+
+    fn assemble(&self, stored: Option<&str>) -> Result<String, rmcp::ErrorData> {
+        match stored {
+            Some(stored) => Ok(stored.to_owned()),
+            None => self.builder()?.build().map_err(|err| {
+                rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
+            }),
+        }
+    }
+}
+
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1884,11 +1923,360 @@ impl WalletServer {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::panic,
         reason = "test-only assertions use panic for explicit failure messages"
     )]
+    #[allow(clippy::unwrap_used, reason = "test fixture")]
+    pub(crate) fn prepare_commit_test(
+        server: &WalletServer,
+        asset: &Asset,
+        limit: Option<i64>,
+    ) -> String {
+        TrustlinePreparation {
+            server,
+            source: &crate::tools::common::bounds_test_support::source(),
+            asset,
+            limit,
+            sequence: 91,
+            fee: 137,
+        }
+        .assemble(None)
+        .unwrap()
+    }
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "bounds regression assertions"
+    )]
+    mod protection_bounds {
+        use super::*;
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn trustline_standard_fee_precedes_source_and_policy() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let mut server = support::server(false);
+            std::sync::Arc::make_mut(&mut server.profile).classic_max_fee_per_op_stroops =
+                Some(100);
+            let asset = Asset::from_code_and_issuer("USD", &support::destination()).unwrap();
+            for limit in [None, Some(12345), Some(0)] {
+                let envelope = super::prepare_commit_test(&server, &asset, limit);
+                let result = server
+                    .call_stellar_trustline_commit(
+                        serde_json::from_value(serde_json::json!({
+                            "chain_id": "stellar:testnet", "from": "invalid", "asset": "USD",
+                            "envelope_xdr": envelope, "nonce": "invalid", "expires_at_unix_ms": 1,
+                        }))
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    crate::tools::common::assert_business_envelope(&result).0,
+                    "fees.percentile_exceeds_cap"
+                );
+                assert!(server.replay_window.lock().await.is_empty());
+            }
+        }
+
+        #[test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        fn trustline_protected_fee_gate_is_mandatory_at_selected_stage() {
+            use crate::tools::common::bounds_test_support as support;
+            use stellar_agent_core::profile::{
+                ProtectionRequirements, ProtectionSetting, caip2::Caip2,
+            };
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            for (chain, setting, expected) in [
+                (
+                    Caip2::Testnet,
+                    ProtectionSetting::Standard,
+                    TrustlineFeeStage::Early,
+                ),
+                (
+                    Caip2::Testnet,
+                    ProtectionSetting::MainnetEquivalent,
+                    TrustlineFeeStage::Late,
+                ),
+                (
+                    Caip2::Mainnet,
+                    ProtectionSetting::MainnetEquivalent,
+                    TrustlineFeeStage::Late,
+                ),
+            ] {
+                let requirements = ProtectionRequirements::derive(chain, Some(setting)).unwrap();
+                assert_eq!(TrustlineFeeStage::for_requirements(requirements), expected);
+                assert_eq!(
+                    [TrustlineFeeStage::Early, TrustlineFeeStage::Late]
+                        .into_iter()
+                        .filter(|stage| *stage == TrustlineFeeStage::for_requirements(requirements))
+                        .count(),
+                    1
+                );
+            }
+            for stored in [None, Some(500)] {
+                let mut server = support::server(true);
+                std::sync::Arc::make_mut(&mut server.profile).classic_max_fee_per_op_stroops =
+                    stored;
+                assert!(server.mainnet_context.is_none());
+                TrustlineFeeStage::Early.check(&server, 501).unwrap();
+                assert_eq!(
+                    TrustlineFeeStage::Late
+                        .check(&server, 100)
+                        .unwrap_err()
+                        .code(),
+                    "validation.mainnet_fee_cap_required"
+                );
+            }
+            let mut standard = support::server(false);
+            std::sync::Arc::make_mut(&mut standard.profile).classic_max_fee_per_op_stroops = None;
+            TrustlineFeeStage::Early.check(&standard, u32::MAX).unwrap();
+            std::sync::Arc::make_mut(&mut standard.profile).classic_max_fee_per_op_stroops =
+                Some(100);
+            assert_eq!(
+                TrustlineFeeStage::Early
+                    .check(&standard, 101)
+                    .unwrap_err()
+                    .code(),
+                "fees.percentile_exceeds_cap"
+            );
+            TrustlineFeeStage::Late.check(&standard, 101).unwrap();
+
+            use stellar_agent_core::policy::v1::{
+                canonical::canonical_bytes,
+                criteria::state_store::PolicyStateStore,
+                signature::{digest, sign},
+                verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+            };
+            let key = ed25519_dalek::SigningKey::from_bytes(&[31; 32]);
+            let public = key.verifying_key().to_bytes();
+            let raw = include_str!("../../../stellar-agent-core/tests/fixtures/policy-v2.toml")
+                .replace("[mainnet]", "[protections]\nchain = \"stellar:testnet\"")
+                .replace(
+                    "[mainnet.cross_check_thresholds]",
+                    "[protections.cross_check_thresholds]",
+                )
+                .replace("stellar:mainnet", "stellar:testnet");
+            let signed = format!(
+                "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+                stellar_strkey::ed25519::PublicKey(public),
+                stellar_agent_core::hex::encode(&sign(
+                    &digest(&canonical_bytes(&raw).unwrap()),
+                    &key
+                ))
+            );
+            let path = home.path().join("fee-policy.toml");
+            std::fs::write(&path, signed).unwrap();
+            let mut server = support::server(true);
+            std::sync::Arc::make_mut(&mut server.profile).rpc_url =
+                "https://rpc.example.invalid".into();
+            std::sync::Arc::make_mut(&mut server.profile).policy.engine =
+                stellar_agent_core::profile::PolicyEngineKind::V1;
+            std::sync::Arc::make_mut(&mut server.profile).oracle_provider_url =
+                Some(url::Url::parse("https://oracle.example.invalid").unwrap());
+            let policy = load_verified_policy(
+                &PolicyLoad {
+                    path: &path,
+                    profile: &server.profile,
+                    profile_name: "operator",
+                    owner_pubkey: &public,
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: &home.path().join("fee-window"),
+                },
+                PolicyStateStore::new(),
+                PinMode::CompareOnly,
+            )
+            .unwrap();
+            server.verified_policy = Some(policy.into());
+            for stored in [None, Some(300), Some(700)] {
+                std::sync::Arc::make_mut(&mut server.profile).classic_max_fee_per_op_stroops =
+                    stored;
+                let cap = stored.map_or(500, |cap| cap.min(500));
+                TrustlineFeeStage::Early.check(&server, cap + 1).unwrap();
+                TrustlineFeeStage::Late.check(&server, cap).unwrap();
+                let error = TrustlineFeeStage::Late.check(&server, cap + 1).unwrap_err();
+                assert_eq!(error.code(), "fees.percentile_exceeds_cap");
+                assert!(error.to_string().contains("envelope"), "{error}");
+            }
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn preparation_operation_errors_keep_their_wrapper() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let source = support::source();
+            let asset = Asset::from_code_and_issuer("USD", &support::destination()).unwrap();
+            let server = support::server(true);
+            let preparation = TrustlinePreparation {
+                server: &server,
+                source: &source,
+                asset: &asset,
+                limit: Some(12345),
+                sequence: 91,
+                fee: 137,
+            };
+            let bad = TrustlinePreparation {
+                asset: &Asset::Native,
+                ..preparation
+            };
+            let result = bad.assemble(None);
+            assert_eq!(
+                result.as_ref().unwrap_err().code,
+                rmcp::model::ErrorCode::INTERNAL_ERROR
+            );
+            assert!(result.is_err(), "invalid operation must fail assembly");
+            assert!(
+                result
+                    .unwrap_err()
+                    .message
+                    .starts_with("envelope_build_error: change_trust:")
+            );
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn preparation_build_errors_keep_their_wrapper() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let source = support::source();
+            let asset = Asset::from_code_and_issuer("USD", &support::destination()).unwrap();
+            let server = support::server(true);
+            let preparation = TrustlinePreparation {
+                server: &server,
+                source: &source,
+                asset: &asset,
+                limit: Some(12345),
+                sequence: 91,
+                fee: 137,
+            };
+            let bad = TrustlinePreparation {
+                source: "invalid",
+                ..preparation
+            };
+            let result = bad.assemble(None);
+            assert_eq!(
+                result.as_ref().unwrap_err().code,
+                rmcp::model::ErrorCode::INTERNAL_ERROR
+            );
+            assert!(
+                result.is_err(),
+                "invalid source must fail envelope building"
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .message
+                    .starts_with("envelope_build_error:")
+            );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn protected_trustline_prepare_uses_profile_bounds() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let source = support::source();
+            let asset = Asset::from_code_and_issuer("USD", &support::destination()).unwrap();
+            let server = support::server(false);
+            let standard = (TrustlinePreparation {
+                server: &server,
+                source: &source,
+                asset: &asset,
+                limit: Some(12345),
+                sequence: 91,
+                fee: 137,
+            })
+            .assemble(None)
+            .unwrap();
+            let server = support::server(true);
+            let preparation = TrustlinePreparation {
+                server: &server,
+                source: &source,
+                asset: &asset,
+                limit: Some(12345),
+                sequence: 91,
+                fee: 137,
+            };
+            let protected = preparation.assemble(None).unwrap();
+            support::terms(&standard, &protected);
+            let mut expected = ClassicOpBuilder::new(
+                &source,
+                91,
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                137,
+            );
+            expected.change_trust(&asset, Some(12345)).unwrap();
+            expected.with_time_bounds(0, support::NOW / 1000 + 120);
+            assert_eq!(
+                support::decode(&protected),
+                support::decode(&expected.build().unwrap())
+            );
+            support::signature(preparation.builder().unwrap(), &protected).await;
+            drop(clock);
+            let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+            let error = preparation.assemble(None).unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+            assert!(
+                error.message.starts_with("envelope_build_error:"),
+                "{error:?}"
+            );
+            assert!(error.message.contains("clock"), "{error:?}");
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn preparation_reuse_and_explicit_deadline_are_not_refreshed() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let source = support::source();
+            let asset = Asset::from_code_and_issuer("USD", &support::destination()).unwrap();
+            let server = support::server(true);
+            let preparation = TrustlinePreparation {
+                server: &server,
+                source: &source,
+                asset: &asset,
+                limit: Some(12345),
+                sequence: 91,
+                fee: 137,
+            };
+            let stored = preparation.assemble(None).unwrap();
+            support::bounds(&stored, support::NOW / 1000 + 120);
+            clock.set(support::NOW + 90_000);
+            assert_eq!(
+                preparation.assemble(Some(&stored)).unwrap(),
+                stored,
+                "stored bytes must survive clock advance"
+            );
+            drop(clock);
+            let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+            assert_eq!(
+                preparation.assemble(Some(&stored)).unwrap(),
+                stored,
+                "stored bytes must not read the bounds clock"
+            );
+        }
+    }
 
     use super::*;
 

@@ -791,17 +791,8 @@ impl WindowStoreError {
     /// adapter reports under its own `policy.total_epoch_*` code.
     #[must_use]
     pub fn total_epoch_error(&self) -> Option<stellar_agent_core::error::ValidationError> {
-        use stellar_agent_core::error::ValidationError;
-        match self {
-            Self::TotalEpochUnavailable { detail } => {
-                Some(ValidationError::TotalEpochUnavailable {
-                    detail: detail.clone(),
-                })
-            }
-            Self::TotalEpochStale => Some(ValidationError::TotalEpochStale),
-            Self::TotalEpochRetired => Some(ValidationError::TotalEpochRetired),
-            _ => None,
-        }
+        crate::mainnet::TotalEpochRefusal::from_store(self)
+            .map(|refusal| refusal.validation_error())
     }
 
     /// The wallet refusal an operation store failure names, when it names
@@ -811,6 +802,12 @@ impl WindowStoreError {
     #[must_use]
     pub fn operation_error(&self) -> Option<stellar_agent_core::error::WalletError> {
         use stellar_agent_core::error::{InternalError, SubmissionError, ValidationError};
+        if let Some(refusal) = self.total_epoch_error() {
+            return Some(refusal.into());
+        }
+        if let Some(refusal) = crate::mainnet::AccountingRefusal::from_store(self) {
+            return Some(refusal.validation_error().into());
+        }
         Some(match self {
             Self::BusinessIdConflict => ValidationError::OperationBusinessIdConflict.into(),
             Self::BusinessIdMismatch => ValidationError::OperationBusinessIdMismatch.into(),
@@ -827,12 +824,6 @@ impl WindowStoreError {
             Self::ApprovalsPending { pending } => {
                 ValidationError::ResetApprovalsPending { pending: *pending }.into()
             }
-            Self::TotalEpochUnavailable { .. }
-            | Self::TotalEpochStale
-            | Self::TotalEpochRetired => self.total_epoch_error()?.into(),
-            Self::UnlistedApprovalRequired => ValidationError::UnlistedApprovalRequired.into(),
-            Self::AccountingOverflow => ValidationError::AccountingOverflow.into(),
-            Self::AccountingInvalid => ValidationError::AccountingInvalid.into(),
             Self::PolicyDenied { reason }
                 if matches!(
                     reason.as_ref(),

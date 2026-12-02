@@ -354,9 +354,13 @@ pub const SHORT_TIMEBOUNDS_DELTA_SECS: u64 = 30;
 /// By default the built transaction carries no time bounds
 /// (`Preconditions::None`). Callers that want mempool-replay protection should
 /// call [`ClassicOpBuilder::with_short_timebounds`] with the current ledger
-/// close time, which sets `max_time = close_time + 30s`. Classic mainnet writes
-/// call [`ClassicOpBuilder::with_mainnet_deadline`] before consent and carry
-/// its on-chain deadline.
+/// close time, which sets `max_time = close_time + 30s`, saturating at
+/// `u64::MAX`. Profile-aware classic
+/// preparation calls [`ClassicOpBuilder::with_protection_deadline`] before
+/// consent. Protected requirements select a fresh 120-second default without
+/// changing the actual network; stored envelopes and presented bounds are
+/// preserved separately. [`ClassicOpBuilder::with_mainnet_deadline`] retains
+/// its passphrase-only selection for compatibility.
 ///
 /// # Signing
 ///
@@ -1055,20 +1059,51 @@ impl ClassicOpBuilder {
     /// mainnet clock's seconds plus
     /// [`MAINNET_CLASSIC_DEADLINE_SECONDS`](crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS);
     /// other passphrases keep their preconditions.
+    /// Profile-aware preparation uses [`Self::with_protection_deadline`].
+    /// This compatibility adapter preserves its passphrase-only selection.
     ///
     /// # Errors
     ///
     /// Returns the mainnet clock error when the current time is unavailable.
     pub fn with_mainnet_deadline(&mut self) -> Result<&mut Self, WalletError> {
         if self.network_passphrase == stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE {
-            let now_ms = crate::mainnet::clock::now_ms()?;
-            self.with_time_bounds(
-                0,
-                (now_ms / 1000)
-                    .saturating_add(crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS),
-            );
+            self.set_classic_deadline()?;
         }
         Ok(self)
+    }
+
+    /// Sets fresh classic bounds from effective protection requirements.
+    ///
+    /// Protected requirements replace existing bounds with a zero minimum and
+    /// the common clock's Unix seconds plus
+    /// [`MAINNET_CLASSIC_DEADLINE_SECONDS`](crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS).
+    /// Standard requirements preserve preconditions without reading the clock.
+    ///
+    /// This pure setter retains the passphrase and accepts mismatched chains.
+    /// Callers must validate their actual profile and context separately.
+    /// Bounds grant no signing or submission authority, including feature-off
+    /// mainnet builds. Preparation callers preserve stored envelopes and
+    /// presented deadlines by bypassing this setter.
+    ///
+    /// # Errors
+    ///
+    /// Returns `wallet.clock_error` without changing bounds if the clock fails.
+    pub fn with_protection_deadline(
+        &mut self,
+        requirements: stellar_agent_core::profile::ProtectionRequirements,
+    ) -> Result<&mut Self, WalletError> {
+        if requirements.is_protected() {
+            self.set_classic_deadline()?;
+        }
+        Ok(self)
+    }
+
+    fn set_classic_deadline(&mut self) -> Result<&mut Self, WalletError> {
+        let now_ms = crate::clock::now_ms()?;
+        Ok(self.with_time_bounds(
+            0,
+            now_ms / 1000 + crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS,
+        ))
     }
 
     /// Sets the time bounds to `0..=max_time`, the deadline the presented
@@ -1521,7 +1556,7 @@ mod tests {
         use stellar_xdr::{Limits, Preconditions, ReadXdr as _, TransactionEnvelope};
         let now = 1_800_000_000_123;
         let _clock = crate::mainnet::clock::set_now_ms_for_test(now);
-        for passphrase in [MAINNET_PASSPHRASE, TESTNET_PASSPHRASE] {
+        for passphrase in [MAINNET_PASSPHRASE, TESTNET_PASSPHRASE, "custom network"] {
             let mut builder = ClassicOpBuilder::new(TEST_SOURCE, 101, passphrase, 100);
             builder
                 .payment(TEST_DEST, StellarAmount::from_stroops(10), &Asset::Native)
@@ -1543,6 +1578,174 @@ mod tests {
                 assert_eq!(tx.tx.cond, Preconditions::None);
             }
         }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn protected_classic_default_bounds_matrix() {
+        use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting, caip2::*};
+        use stellar_xdr::{Preconditions, TimeBounds, TimePoint};
+        for now in [1_800_000_000_123, 0, u64::MAX] {
+            let _clock = crate::clock::set_now_ms_for_test(now);
+            for (chain, setting, protected) in [
+                (
+                    Caip2::Testnet,
+                    Some(ProtectionSetting::MainnetEquivalent),
+                    true,
+                ),
+                (Caip2::Mainnet, None, true),
+                (Caip2::Testnet, None, false),
+                (Caip2::Testnet, Some(ProtectionSetting::Standard), false),
+            ] {
+                let requirements = ProtectionRequirements::derive(chain, setting).unwrap();
+                for passphrase in [TESTNET_PASSPHRASE, MAINNET_PASSPHRASE, "custom network"] {
+                    for existing in [None, Some((17, 91))] {
+                        let mut builder = ClassicOpBuilder::new(TEST_SOURCE, 101, passphrase, 100);
+                        builder
+                            .payment(TEST_DEST, StellarAmount::from_stroops(10), &Asset::Native)
+                            .unwrap();
+                        if let Some((min, max)) = existing {
+                            builder.with_time_bounds(min, max);
+                        }
+                        builder.with_protection_deadline(requirements).unwrap();
+                        assert_eq!(builder.network_passphrase, passphrase);
+                        let TransactionEnvelope::Tx(tx) = TransactionEnvelope::from_xdr_base64(
+                            builder.build().unwrap(),
+                            Limits::none(),
+                        )
+                        .unwrap() else {
+                            panic!("classic envelope expected")
+                        };
+                        let expected = if protected {
+                            Some((0, now / 1000 + 120))
+                        } else {
+                            existing
+                        };
+                        assert_eq!(
+                            tx.tx.cond,
+                            expected.map_or(Preconditions::None, |(min, max)| Preconditions::Time(
+                                TimeBounds {
+                                    min_time: TimePoint(min),
+                                    max_time: TimePoint(max)
+                                }
+                            )),
+                            "requirements={requirements:?}, passphrase={passphrase}, now={now}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn protected_default_clock_failure_is_atomic() {
+        use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting, caip2::*};
+        let _clock = crate::clock::set_clock_error_for_test();
+        for (chain, setting, protected) in [
+            (
+                Caip2::Testnet,
+                Some(ProtectionSetting::MainnetEquivalent),
+                true,
+            ),
+            (Caip2::Mainnet, None, true),
+            (Caip2::Testnet, None, false),
+            (Caip2::Testnet, Some(ProtectionSetting::Standard), false),
+        ] {
+            let requirements = ProtectionRequirements::derive(chain, setting).unwrap();
+            for passphrase in [TESTNET_PASSPHRASE, MAINNET_PASSPHRASE, "custom network"] {
+                for existing in [false, true] {
+                    let mut builder = ClassicOpBuilder::new(TEST_SOURCE, 101, passphrase, 100);
+                    if existing {
+                        builder.with_time_bounds(17, 91);
+                    }
+                    let before = builder.time_bounds.clone();
+                    let result = builder.with_protection_deadline(requirements);
+                    if protected {
+                        assert_eq!(result.err().unwrap().code(), "wallet.clock_error");
+                    } else {
+                        assert!(result.is_ok(), "standard must not read the clock");
+                    }
+                    assert_eq!(builder.time_bounds, before, "clock failure must be atomic");
+                    assert_eq!(builder.network_passphrase, passphrase);
+                    let legacy = builder.with_mainnet_deadline();
+                    if passphrase == MAINNET_PASSPHRASE {
+                        assert_eq!(legacy.err().unwrap().code(), "wallet.clock_error");
+                    } else {
+                        assert!(legacy.is_ok(), "legacy custom/testnet must not read clock");
+                    }
+                    assert_eq!(builder.time_bounds, before);
+                    builder.with_presented_deadline(42);
+                    assert_eq!(builder.time_bounds.as_ref().unwrap().max_time.0, 42);
+                    assert_eq!(builder.time_bounds.as_ref().unwrap().min_time.0, 0);
+                    builder.with_short_timebounds(42);
+                    assert_eq!(builder.time_bounds.as_ref().unwrap().max_time.0, 72);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn protected_bounds_keep_actual_network_and_transaction_terms() {
+        use sha2::{Digest as _, Sha256};
+        use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting, caip2::*};
+        use stellar_xdr::{
+            Hash, Preconditions, TransactionSignaturePayload,
+            TransactionSignaturePayloadTaggedTransaction,
+        };
+        let now = 1_800_000_000_123;
+        let _clock = crate::clock::set_now_ms_for_test(now);
+        let build = |setting| {
+            let mut builder = ClassicOpBuilder::new(TEST_SOURCE, 101, TESTNET_PASSPHRASE, 137);
+            builder
+                .payment(TEST_DEST, StellarAmount::from_stroops(234), &Asset::Native)
+                .unwrap();
+            builder.memo(&stellar_xdr::Memo::Id(45)).unwrap();
+            builder
+                .with_protection_deadline(
+                    ProtectionRequirements::derive(Caip2::Testnet, setting).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(builder.network_passphrase, TESTNET_PASSPHRASE);
+            TransactionEnvelope::from_xdr_base64(builder.build().unwrap(), Limits::none()).unwrap()
+        };
+        let standard = build(None);
+        let protected = build(Some(ProtectionSetting::MainnetEquivalent));
+        let TransactionEnvelope::Tx(mut bounded) = protected.clone() else {
+            panic!("classic")
+        };
+        let Preconditions::Time(bounds) = &bounded.tx.cond else {
+            panic!("protected bounds required")
+        };
+        assert_eq!(
+            (bounds.min_time.0, bounds.max_time.0),
+            (0, now / 1000 + 120)
+        );
+        assert_eq!(bounded.tx.operations.len(), 1);
+        assert!(bounded.signatures.is_empty());
+        let payload = TransactionSignaturePayload {
+            network_id: Hash(Sha256::digest(TESTNET_PASSPHRASE.as_bytes()).into()),
+            tagged_transaction: TransactionSignaturePayloadTaggedTransaction::Tx(
+                bounded.tx.clone(),
+            ),
+        };
+        let expected: String = Sha256::digest(payload.to_xdr(Limits::none()).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let actual =
+            crate::submit::compute_local_tx_hash_hex(&protected, TESTNET_PASSPHRASE).unwrap();
+        assert_eq!(actual, expected);
+        assert_ne!(
+            actual,
+            crate::submit::compute_local_tx_hash_hex(&protected, MAINNET_PASSPHRASE).unwrap()
+        );
+        bounded.tx.cond = Preconditions::None;
+        assert_eq!(TransactionEnvelope::Tx(bounded), standard);
     }
 
     /// `with_short_timebounds(close_time)` produces a `Preconditions::Time` envelope

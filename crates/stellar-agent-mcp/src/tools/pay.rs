@@ -1559,42 +1559,22 @@ impl WalletServer {
         // `Account::increment_sequence_number` internally.
         // An explicit +1 here would produce CURRENT+2 → TxBadSeq.
         // `amount_stroops_i64` is captured earlier in the pre-flight block.
-        // `deadline` replaces the mainnet deadline when it is given.
-        let build = |deadline: Option<u64>| -> Result<String, rmcp::ErrorData> {
-            let build_error = |err: &dyn std::fmt::Display| {
-                rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
-            };
-            let mut builder = ClassicOpBuilder::new(
-                &args.source,
-                source_sequence,
-                self.context.network_passphrase(),
-                fee_per_op_stroops,
-            );
-            builder
-                .payment(&args.destination, payment_amount, &asset)
-                .map_err(|err| build_error(&err))?;
-            builder.memo(&memo).map_err(|err| build_error(&err))?;
-            match deadline {
-                Some(max_time) => {
-                    builder.with_presented_deadline(max_time);
-                }
-                None => {
-                    builder
-                        .with_mainnet_deadline()
-                        .map_err(|err| build_error(&err))?;
-                }
-            }
-            builder.build().map_err(|err| build_error(&err))
+        let preparation = PayPreparation {
+            server: self,
+            args: &args,
+            sequence: source_sequence,
+            fee: fee_per_op_stroops,
+            amount: payment_amount,
+            asset: &asset,
+            memo: &memo,
         };
+        let build = |deadline| preparation.assemble(None, deadline);
         let stored_envelope = operation
             .as_ref()
             .and_then(crate::tools::business_entry::ClassicOperation::stored_envelope)
             .map(str::to_owned);
         let built = stored_envelope.is_none();
-        let envelope_xdr = match stored_envelope {
-            Some(stored) => stored,
-            None => build(None)?,
-        };
+        let envelope_xdr = preparation.assemble(stored_envelope.as_deref(), None)?;
 
         // The governing decision of this preparation and its commit is the
         // one the record keeps, so it is evaluated before the record opens.
@@ -2439,41 +2419,24 @@ impl WalletServer {
         ) {
             return Ok(ledger_err_result(&err));
         }
-        let presented_deadline = if self.context.chain_id.is_mainnet() {
-            match crate::tools::common::presented_classic_deadline(envelope_xdr) {
-                Ok(max_time) => Some(max_time),
-                Err(result) => return Ok(result),
-            }
-        } else {
-            None
-        };
-        let mut builder = ClassicOpBuilder::new(
-            &args.source,
-            source_sequence,
-            self.context.network_passphrase(),
-            fee_per_op_stroops,
-        );
-        if let Err(err) = builder.payment(&args.destination, payment_amount, &asset) {
-            return Ok(commit_path_error_result(err));
-        }
-        if let Err(err) = builder.memo(&memo) {
-            return Ok(commit_path_error_result(err));
-        }
-        if let Some(max_time) = presented_deadline {
-            builder.with_presented_deadline(max_time);
-        }
-        let rebuilt_envelope_xdr = match builder.build() {
-            Ok(xdr) => xdr,
-            Err(err) => return Ok(commit_path_error_result(err)),
-        };
-
-        // ── Envelope divergence check ────────────────────────────────────────
-        if rebuilt_envelope_xdr != envelope_xdr {
-            return Ok(crate::tools::common::business_error_result(
-                "simulation.divergence",
-                "re-built envelope does not match presented envelope_xdr; \
-                 re-simulate to obtain a fresh envelope",
-            ));
+        // Protected rebuilds validate and copy presented bounds; standard rebuilds
+        // remain unbounded. Equality precedes the nonce binding to original bytes.
+        // Canonical commits separately rebuild stored intent with fresh bounds.
+        if let Err(result) = rebuild_commit(
+            crate::tools::common::ClassicCommit {
+                requirements: self.security_profile().protection_requirements(),
+                context: &self.context,
+                source: &args.source,
+                sequence: source_sequence,
+                fee: fee_per_op_stroops,
+            },
+            envelope_xdr,
+            &args.destination,
+            payment_amount,
+            &asset,
+            &memo,
+        ) {
+            return Ok(result);
         }
 
         // `Asset::parse` accepted the authoritative asset above under the same
@@ -2673,6 +2636,78 @@ impl WalletServer {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+/// Rebuilds the operation with accepted bounds before equality and nonce verification.
+pub(super) fn rebuild_commit(
+    facts: crate::tools::common::ClassicCommit<'_>,
+    envelope_xdr: &str,
+    destination: &str,
+    amount: StellarAmount,
+    asset: &stellar_agent_network::Asset,
+    memo: &Memo,
+) -> Result<String, CallToolResult> {
+    let mut builder = facts.builder(envelope_xdr)?;
+    builder
+        .payment(destination, amount, asset)
+        .map_err(commit_path_error_result)?;
+    builder.memo(memo).map_err(commit_path_error_result)?;
+    crate::tools::common::ClassicCommit::finish(builder, envelope_xdr)
+}
+
+// Fresh protection bounds and explicit deadlines share the actual network context.
+// Stored preparation bytes bypass the builder and its clock.
+struct PayPreparation<'a> {
+    server: &'a WalletServer,
+    args: &'a StellarPayArgs,
+    sequence: i64,
+    fee: u32,
+    amount: StellarAmount,
+    asset: &'a stellar_agent_network::Asset,
+    memo: &'a Memo,
+}
+
+impl PayPreparation<'_> {
+    fn builder(&self, deadline: Option<u64>) -> Result<ClassicOpBuilder, rmcp::ErrorData> {
+        let error =
+            |err| rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None);
+        let mut builder = ClassicOpBuilder::new(
+            &self.args.source,
+            self.sequence,
+            self.server.context.network_passphrase(),
+            self.fee,
+        );
+        builder
+            .payment(&self.args.destination, self.amount, self.asset)
+            .map_err(error)?;
+        builder.memo(self.memo).map_err(error)?;
+        match deadline {
+            Some(max_time) => {
+                builder.with_presented_deadline(max_time);
+            }
+            None => {
+                builder
+                    .with_protection_deadline(
+                        self.server.security_profile().protection_requirements(),
+                    )
+                    .map_err(error)?;
+            }
+        }
+        Ok(builder)
+    }
+
+    fn assemble(
+        &self,
+        stored: Option<&str>,
+        deadline: Option<u64>,
+    ) -> Result<String, rmcp::ErrorData> {
+        match stored {
+            Some(stored) => Ok(stored.to_owned()),
+            None => self.builder(deadline)?.build().map_err(|err| {
+                rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
+            }),
+        }
+    }
+}
+
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -2741,11 +2776,300 @@ mod sized_effects_hook {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::panic,
         reason = "test-only assertions use panic for explicit failure messages"
     )]
+    #[allow(clippy::unwrap_used, reason = "test fixture")]
+    pub(crate) fn prepare_commit_test(
+        server: &WalletServer,
+        destination: &str,
+        asset: &stellar_agent_network::Asset,
+        memo: &Memo,
+    ) -> String {
+        let args: StellarPayArgs = serde_json::from_value(serde_json::json!({
+            "chain_id": "stellar:testnet", "source": crate::tools::common::bounds_test_support::source(),
+            "destination": destination, "amount_in_stroops": "234", "asset": "native"
+        })).unwrap();
+        PayPreparation {
+            server,
+            args: &args,
+            sequence: 91,
+            fee: 137,
+            amount: StellarAmount::from_stroops(234),
+            asset,
+            memo,
+        }
+        .assemble(None, None)
+        .unwrap()
+    }
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "bounds regression assertions"
+    )]
+    mod protection_bounds {
+        use super::*;
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn preparation_memo_errors_keep_their_wrapper() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let args: StellarPayArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"amount":"0.0000234 XLM","asset":"native"})).unwrap();
+            let asset = stellar_agent_network::Asset::Native;
+            let memo = Memo::Id(45);
+            let server = support::server(true);
+            let preparation = PayPreparation {
+                server: &server,
+                args: &args,
+                sequence: 91,
+                fee: 137,
+                amount: StellarAmount::from_stroops(234),
+                asset: &asset,
+                memo: &memo,
+            };
+            let bad_memo = Memo::Text(vec![255].try_into().unwrap());
+            let bad = PayPreparation {
+                memo: &bad_memo,
+                ..preparation
+            };
+            let result = bad.assemble(None, None);
+            assert_eq!(
+                result.as_ref().unwrap_err().code,
+                rmcp::model::ErrorCode::INTERNAL_ERROR
+            );
+            assert!(result.is_err(), "invalid UTF-8 memo must fail assembly");
+            assert!(
+                result
+                    .unwrap_err()
+                    .message
+                    .starts_with("envelope_build_error:")
+            );
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn preparation_operation_errors_keep_their_wrapper() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let args: StellarPayArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"amount":"0.0000234 XLM","asset":"native"})).unwrap();
+            let asset = stellar_agent_network::Asset::Native;
+            let memo = Memo::Id(45);
+            let server = support::server(true);
+            let preparation = PayPreparation {
+                server: &server,
+                args: &args,
+                sequence: 91,
+                fee: 137,
+                amount: StellarAmount::from_stroops(234),
+                asset: &asset,
+                memo: &memo,
+            };
+            let mut bad_args = args.clone();
+            bad_args.destination = "invalid".into();
+            let bad = PayPreparation {
+                args: &bad_args,
+                ..preparation
+            };
+            let result = bad.assemble(None, None);
+            assert_eq!(
+                result.as_ref().unwrap_err().code,
+                rmcp::model::ErrorCode::INTERNAL_ERROR
+            );
+            assert!(result.is_err(), "invalid operation must fail assembly");
+            assert!(
+                result
+                    .unwrap_err()
+                    .message
+                    .starts_with("envelope_build_error:")
+            );
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn explicit_deadline_bypasses_default_and_clock() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let args: StellarPayArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"amount":"0.0000234 XLM","asset":"native"})).unwrap();
+            let asset = stellar_agent_network::Asset::Native;
+            let memo = Memo::Id(45);
+            let server = support::server(true);
+            let preparation = PayPreparation {
+                server: &server,
+                args: &args,
+                sequence: 91,
+                fee: 137,
+                amount: StellarAmount::from_stroops(234),
+                asset: &asset,
+                memo: &memo,
+            };
+            let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+            let result = preparation.assemble(None, Some(77));
+            assert!(
+                result.is_ok(),
+                "an explicit deadline must not read the bounds clock"
+            );
+            support::bounds(&result.unwrap(), 77);
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn preparation_build_errors_keep_their_wrapper() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let args: StellarPayArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"amount":"0.0000234 XLM","asset":"native"})).unwrap();
+            let asset = stellar_agent_network::Asset::Native;
+            let memo = Memo::Id(45);
+            let server = support::server(true);
+            let preparation = PayPreparation {
+                server: &server,
+                args: &args,
+                sequence: 91,
+                fee: 137,
+                amount: StellarAmount::from_stroops(234),
+                asset: &asset,
+                memo: &memo,
+            };
+            let mut bad_args = args.clone();
+            bad_args.source = "invalid".into();
+            let bad = PayPreparation {
+                args: &bad_args,
+                ..preparation
+            };
+            let result = bad.assemble(None, None);
+            assert_eq!(
+                result.as_ref().unwrap_err().code,
+                rmcp::model::ErrorCode::INTERNAL_ERROR
+            );
+            assert!(
+                result.is_err(),
+                "invalid source must fail envelope building"
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .message
+                    .starts_with("envelope_build_error:")
+            );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn protected_pay_prepare_uses_profile_bounds() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let args: StellarPayArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"amount":"0.0000234 XLM","asset":"native"})).unwrap();
+            let asset = stellar_agent_network::Asset::Native;
+            let memo = Memo::Id(45);
+            let server = support::server(false);
+            let standard = (PayPreparation {
+                server: &server,
+                args: &args,
+                sequence: 91,
+                fee: 137,
+                amount: StellarAmount::from_stroops(234),
+                asset: &asset,
+                memo: &memo,
+            })
+            .assemble(None, None)
+            .unwrap();
+            let server = support::server(true);
+            let preparation = PayPreparation {
+                server: &server,
+                args: &args,
+                sequence: 91,
+                fee: 137,
+                amount: StellarAmount::from_stroops(234),
+                asset: &asset,
+                memo: &memo,
+            };
+            let protected = preparation.assemble(None, None).unwrap();
+            support::terms(&standard, &protected);
+            let mut expected = ClassicOpBuilder::new(
+                &args.source,
+                91,
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                137,
+            );
+            expected
+                .payment(&args.destination, StellarAmount::from_stroops(234), &asset)
+                .unwrap();
+            expected.memo(&memo).unwrap();
+            expected.with_time_bounds(0, support::NOW / 1000 + 120);
+            assert_eq!(
+                support::decode(&protected),
+                support::decode(&expected.build().unwrap())
+            );
+            support::signature(preparation.builder(None).unwrap(), &protected).await;
+            drop(clock);
+            let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+            let error = preparation.assemble(None, None).unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+            assert!(
+                error.message.starts_with("envelope_build_error:"),
+                "{error:?}"
+            );
+            assert!(error.message.contains("clock"), "{error:?}");
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn preparation_reuse_and_explicit_deadline_are_not_refreshed() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let args: StellarPayArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"amount":"0.0000234 XLM","asset":"native"})).unwrap();
+            let asset = stellar_agent_network::Asset::Native;
+            let memo = Memo::Id(45);
+            let server = support::server(true);
+            let preparation = PayPreparation {
+                server: &server,
+                args: &args,
+                sequence: 91,
+                fee: 137,
+                amount: StellarAmount::from_stroops(234),
+                asset: &asset,
+                memo: &memo,
+            };
+            let stored = preparation.assemble(None, None).unwrap();
+            support::bounds(&stored, support::NOW / 1000 + 120);
+            clock.set(support::NOW + 90_000);
+            assert_eq!(
+                preparation.assemble(Some(&stored), None).unwrap(),
+                stored,
+                "stored bytes must survive clock advance"
+            );
+            drop(clock);
+            let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+            assert_eq!(
+                preparation.assemble(Some(&stored), None).unwrap(),
+                stored,
+                "stored bytes must not read the bounds clock"
+            );
+            let explicit = preparation.assemble(None, Some(77)).unwrap();
+            support::bounds(&explicit, 77);
+        }
+    }
 
     use super::*;
     use stellar_xdr::{Hash, StringM};

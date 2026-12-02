@@ -891,19 +891,19 @@ thread_local! {
 }
 
 /// Clears the test routes of this thread when dropped.
-#[cfg(all(test, feature = "mainnet-write"))]
+#[cfg(test)]
 pub(crate) struct TestRoutesGuard(());
 
-#[cfg(all(test, feature = "mainnet-write"))]
+#[cfg(test)]
 impl Drop for TestRoutesGuard {
     fn drop(&mut self) {
         TEST_ROUTES.with(|routes| routes.borrow_mut().take());
     }
 }
 
-/// Routes the clients of every mainnet context built on this thread by
-/// host, until the guard drops.
-#[cfg(all(test, feature = "mainnet-write"))]
+/// Routes the clients of network contexts built on this thread by host,
+/// until the guard drops. This test transport does not change endpoint identity.
+#[cfg(test)]
 pub(crate) fn set_test_routes(routes: &[(&str, &str)]) -> TestRoutesGuard {
     TEST_ROUTES.with(|slot| {
         *slot.borrow_mut() = Some(

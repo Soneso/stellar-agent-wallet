@@ -1039,6 +1039,7 @@ where
     };
     let envelope_xdr = match build_sponsored_unsigned_envelope(
         context,
+        profile,
         &sponsor,
         sponsor_account_view.sequence_number,
         &new_account.g_strkey,
@@ -1369,6 +1370,7 @@ async fn select_create_fee(
 /// increments it, so passing the sequence plus one yields `TxBadSeq`.
 fn build_sponsored_unsigned_envelope(
     context: &NetworkContext,
+    profile: &Profile,
     sponsor: &str,
     sequence_number: i64,
     new_account: &str,
@@ -1382,7 +1384,8 @@ fn build_sponsored_unsigned_envelope(
         fee_per_op,
     );
     builder.create_account(new_account, starting_balance)?;
-    builder.with_mainnet_deadline()?;
+    // Effective protection selects fresh bounds; the context retains the actual network.
+    builder.with_protection_deadline(profile.protection_requirements())?;
     builder.build()
 }
 
@@ -1662,6 +1665,7 @@ where
 
     let envelope_xdr = match build_sponsored_unsigned_envelope(
         &net_context,
+        profile,
         &sponsor,
         sponsor_account_view.sequence_number,
         &new_account.g_strkey,
@@ -2722,7 +2726,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn accounts_create_cli_explicit_fee_surfaces_metadata() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let server = mount_create_build_rpc("333").await;
         let mut args = minimal_sponsored_args();
         args.fee = Some("250".to_owned());
@@ -2735,6 +2743,7 @@ pub(crate) mod tests {
         let (_, selection) = select_create_fee(&client, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
             SOURCE_G,
             0,
             DEST_G,
@@ -2761,6 +2770,35 @@ pub(crate) mod tests {
         let json = serde_json::to_value(result).expect("CreateAccountResult serialises");
         assert_eq!(json["selected_fee_per_op_stroops"], "250");
         assert_eq!(json["selected_fee_percentile"], "explicit");
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn protected_create_build_uses_profile_bounds() {
+        use crate::test_rpc::bounds;
+        let _home = crate::test_rpc::zero_config();
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(bounds::NOW);
+        let mut profile = Profile::builder_testnet("signer", "default", "nonce", "default").build();
+        let context = NetworkContext::from_profile(&profile);
+        let build = |profile: &Profile| {
+            build_sponsored_unsigned_envelope(
+                &context,
+                profile,
+                SOURCE_G,
+                91,
+                DEST_G,
+                StellarAmount::from_stroops(20_000_000),
+                137,
+            )
+        };
+        let standard = build(&profile).unwrap();
+        profile = bounds::profile(true, SOURCE_G, &context.rpc_url);
+        let protected = build(&profile).unwrap();
+        bounds::terms(&standard, &protected);
+        drop(clock);
+        let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+        assert_eq!(build(&profile).unwrap_err().code(), "wallet.clock_error");
     }
 
     #[test]
@@ -2793,7 +2831,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn accounts_create_cli_default_fee_surfaces_profile_default() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let server = mount_create_build_rpc("333").await;
         let mut args = minimal_sponsored_args();
         args.rpc_url = Some(server.uri());
@@ -2805,6 +2847,7 @@ pub(crate) mod tests {
         let (_, selection) = select_create_fee(&client, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
             SOURCE_G,
             0,
             DEST_G,
@@ -2818,7 +2861,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn accounts_create_cli_auto_fee_surfaces_p95() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let server = mount_create_build_rpc("333").await;
         let mut args = minimal_sponsored_args();
         args.fee = Some("auto".to_owned());
@@ -2831,6 +2878,7 @@ pub(crate) mod tests {
         let (_, selection) = select_create_fee(&client, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
+            &Profile::builder_testnet("signer", "default", "nonce", "default").build(),
             SOURCE_G,
             0,
             DEST_G,
@@ -3442,6 +3490,7 @@ pub(crate) mod tests {
         let (_, selection) = select_create_fee(&client, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
+            &profile,
             &g,
             0,
             DEST_G,
@@ -3529,6 +3578,7 @@ pub(crate) mod tests {
         let (_, selection) = select_create_fee(&client, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
+            &profile,
             &g,
             0,
             DEST_G,
@@ -3600,6 +3650,22 @@ pub(crate) mod tests {
             assert!(
                 methods.iter().any(|m| m == "sendTransaction"),
                 "{methods:?}"
+            );
+            let requests = server.received_requests().await.unwrap();
+            let sent = requests
+                .iter()
+                .map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).unwrap())
+                .find(|body| body["method"] == "sendTransaction")
+                .unwrap();
+            let stellar_xdr::TransactionEnvelope::Tx(envelope) =
+                crate::test_rpc::bounds::decode(sent["params"]["transaction"].as_str().unwrap())
+            else {
+                panic!("classic envelope expected")
+            };
+            assert_eq!(
+                envelope.tx.cond,
+                stellar_xdr::Preconditions::None,
+                "ordinary sponsored-create must use the loaded standard profile"
             );
         }
     }

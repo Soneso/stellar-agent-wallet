@@ -8,17 +8,12 @@ use super::{MainnetAuthorizationError, MainnetPrecondition, SignerRole};
 use crate::policy_state::{MintRequest, MintedRecord, WindowStoreError};
 use stellar_agent_core::mainnet::enablement::EnablementRecord;
 
+/// Uses the shared classification, then the mint's policy denial or `store_unavailable`.
 pub(crate) fn store_error(error: WindowStoreError) -> MainnetAuthorizationError {
-    if let Some(refusal) = super::TotalEpochRefusal::from_store(&error) {
-        return MainnetAuthorizationError::TotalEpoch(refusal);
-    }
-    if let Some(refusal) = super::AccountingRefusal::from_store(&error) {
-        return MainnetAuthorizationError::Accounting(refusal);
+    if let Some(refusal) = MainnetAuthorizationError::from_store(&error) {
+        return refusal;
     }
     match error {
-        WindowStoreError::AuthorizationRefused { precondition } => {
-            MainnetAuthorizationError::Refused(precondition)
-        }
         WindowStoreError::PolicyDenied { reason } => {
             MainnetAuthorizationError::PolicyDenied(reason)
         }

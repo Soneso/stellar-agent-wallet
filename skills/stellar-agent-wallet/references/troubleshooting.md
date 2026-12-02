@@ -575,8 +575,8 @@ The endpoint-report cases below apply without a checked recovery decision.
 
 - On testnet, `chain_status: "SUCCESS"`: the endpoint reports that the payment went
   through. Report it as done. A time-bounded spend keeps counting through the
-  transaction's accounting horizon, and no submitted row is written. A testnet
-  classic envelope carries no time bound, so the hold of a testnet commit that
+  transaction's accounting horizon, and no submitted row is written. A standard-testnet
+  classic envelope carries no time bound, so the hold of a standard-testnet commit that
   reserved spending stays open, with `record.reservation_open: true`, until the
   operator clears it with both acknowledgement flags. A commit that reserved
   nothing answers `record.reservation_open: false`.
@@ -742,7 +742,7 @@ the replay window is wiped on process restart.
 
 | Code | Meaning | Agent action |
 |---|---|---|
-| `nonce.expired` | The nonce passed its expiry, or its HMAC tag does not match (these two are deliberately indistinguishable; the second covers a wrong envelope/tool/chain or a process restart since mint). | Re-run the simulate step to obtain a fresh nonce and envelope, then commit promptly. |
+| `nonce.expired` | The nonce passed its expiry, its HMAC tag does not match, or a classic commit builder failed. HMAC mismatch includes changed envelope bytes or tool, or a process restart since mint. These refusals share one response. | Re-run the simulate step to obtain a fresh nonce and envelope, then commit promptly. |
 | `nonce.replayed` | The nonce was already consumed. Each nonce signs exactly once. | Re-simulate for a new nonce. Do not re-send the same commit. |
 | `nonce.chain_mismatch` | The `chain_id` supplied to commit differs from the profile / the nonce's chain. | Re-issue with the profile's `chain_id` for both simulate and commit. |
 | `nonce.invalid_envelope` | The envelope XDR is empty or cannot be hashed. | Pass the exact `envelope_xdr` returned by the simulate step; do not modify it. |
@@ -756,9 +756,11 @@ the replay window is wiped on process restart.
 | `tool.unknown` | The `tool_name` carried by the nonce is not in the registered catalog. | Use a registered tool name; do not hand-build nonces. |
 | `nonce.unknown_error` | Forward-compatibility fallback for an unrecognized nonce error variant. | Treat as a hard failure; re-simulate. Report to the operator if it persists. |
 
-Note: a wrong, edited, or stale envelope at commit surfaces as `nonce.expired`,
-not a distinct code. The commit step also byte-compares the envelope against a
-fresh rebuild before signing.
+An envelope commit checks protected bounds and compares the rebuilt envelope
+before verifying the nonce. Invalid protected bounds return
+`simulation.deadline_invalid`; rebuilt bytes that differ return
+`simulation.divergence`. Changed bytes that pass both checks still fail the
+original nonce's HMAC with `nonce.expired`, without spending that nonce.
 
 ## Simulation cross-check
 
@@ -774,7 +776,7 @@ signing tools remain uncovered.
 | Code | Meaning | Agent action |
 |---|---|---|
 | `simulation.divergence` | Entry or envelope disagreement. | Re-simulate; see below. |
-| `simulation.deadline_invalid` | The commit's envelope has no valid on-chain deadline, or it has passed. | Simulate again and commit the fresh envelope. |
+| `simulation.deadline_invalid` | The protected envelope rebuild requires zero-minimum Time bounds with more than 30 seconds remaining and at most 120 seconds ahead. | Simulate again and commit the fresh envelope. |
 | `network.witness_unavailable` | Required oracle witness unavailable. | See below. |
 
 For a cross-check, `simulation.divergence` means the primary and oracle disagree

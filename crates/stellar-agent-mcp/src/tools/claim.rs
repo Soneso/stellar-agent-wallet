@@ -613,38 +613,18 @@ impl WalletServer {
         }
 
         // ── Build the unsigned envelope ───────────────────────────────────────
-        let envelope_xdr = match operation
-            .as_ref()
-            .and_then(crate::tools::business_entry::ClassicOperation::stored_envelope)
-        {
-            Some(stored) => stored.to_owned(),
-            None => {
-                let mut builder = ClassicOpBuilder::new(
-                    &source,
-                    source_sequence,
-                    self.context.network_passphrase(),
-                    fee_per_op_stroops,
-                );
-                if let Err(err) = builder.claim_claimable_balance(&id.to_hex64()) {
-                    return Err(rmcp::ErrorData::internal_error(
-                        format!("envelope_build_error: {err}"),
-                        None,
-                    ));
-                }
-                builder.with_mainnet_deadline().map_err(|err| {
-                    rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
-                })?;
-                match builder.build() {
-                    Ok(xdr) => xdr,
-                    Err(err) => {
-                        return Err(rmcp::ErrorData::internal_error(
-                            format!("envelope_build_error: {err}"),
-                            None,
-                        ));
-                    }
-                }
-            }
+        let preparation = ClaimPreparation {
+            server: self,
+            source: &source,
+            id: &id,
+            sequence: source_sequence,
+            fee: fee_per_op_stroops,
         };
+        let envelope_xdr = preparation.assemble(
+            operation
+                .as_ref()
+                .and_then(crate::tools::business_entry::ClassicOperation::stored_envelope),
+        )?;
 
         // The governing decision of this preparation and its commit is the
         // one the record keeps, so it is evaluated before the record opens.
@@ -1191,46 +1171,21 @@ impl WalletServer {
                 rmcp::ErrorData::internal_error("internal_error: operation count is zero", None)
             })?;
 
-        let presented_deadline = if self.context.chain_id.is_mainnet() {
-            match crate::tools::common::presented_classic_deadline(envelope_xdr) {
-                Ok(max_time) => Some(max_time),
-                Err(result) => return Ok(result),
-            }
-        } else {
-            None
-        };
-        let mut builder = ClassicOpBuilder::new(
-            &source,
-            source_sequence,
-            self.context.network_passphrase(),
-            fee_per_op_stroops,
-        );
-        if let Err(err) = builder.claim_claimable_balance(&id.to_hex64()) {
-            return Err(rmcp::ErrorData::internal_error(
-                format!("envelope_build_error: {err}"),
-                None,
-            ));
-        }
-        if let Some(max_time) = presented_deadline {
-            builder.with_presented_deadline(max_time);
-        }
-        let rebuilt_envelope_xdr = match builder.build() {
-            Ok(xdr) => xdr,
-            Err(err) => {
-                return Err(rmcp::ErrorData::internal_error(
-                    format!("envelope_build_error: {err}"),
-                    None,
-                ));
-            }
-        };
-
-        // ── Envelope divergence check ────────────────────────────────────────
-        if rebuilt_envelope_xdr != envelope_xdr {
-            return Ok(crate::tools::common::business_error_result(
-                "simulation.divergence",
-                "re-built envelope does not match presented envelope_xdr; \
-                 re-simulate to obtain a fresh envelope",
-            ));
+        // Protected rebuilds validate and copy presented bounds; standard rebuilds
+        // remain unbounded. Equality precedes the nonce binding to original bytes.
+        // Canonical commits separately rebuild stored intent with fresh bounds.
+        if let Err(result) = rebuild_commit(
+            crate::tools::common::ClassicCommit {
+                requirements: self.security_profile().protection_requirements(),
+                context: &self.context,
+                source: &source,
+                sequence: source_sequence,
+                fee: fee_per_op_stroops,
+            },
+            envelope_xdr,
+            &id,
+        ) {
+            return Ok(result);
         }
 
         // ── Fee cap ──────────────────────────────────────────────────────────
@@ -1426,6 +1381,58 @@ impl WalletServer {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+/// Rebuilds the operation with accepted bounds before equality and nonce verification.
+pub(super) fn rebuild_commit(
+    facts: crate::tools::common::ClassicCommit<'_>,
+    envelope_xdr: &str,
+    id: &BalanceId,
+) -> Result<String, CallToolResult> {
+    let mut builder = facts.builder(envelope_xdr)?;
+    builder
+        .claim_claimable_balance(&id.to_hex64())
+        .map_err(commit_path_error_result)?;
+    crate::tools::common::ClassicCommit::finish(builder, envelope_xdr)
+}
+
+// Fresh bounds follow the security profile while stored envelopes keep their bytes.
+// The context supplies the actual network for both unsigned and signed payloads.
+struct ClaimPreparation<'a> {
+    server: &'a WalletServer,
+    source: &'a str,
+    id: &'a BalanceId,
+    sequence: i64,
+    fee: u32,
+}
+
+impl ClaimPreparation<'_> {
+    fn builder(&self) -> Result<ClassicOpBuilder, rmcp::ErrorData> {
+        let error =
+            |err| rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None);
+        let mut builder = ClassicOpBuilder::new(
+            self.source,
+            self.sequence,
+            self.server.context.network_passphrase(),
+            self.fee,
+        );
+        builder
+            .claim_claimable_balance(&self.id.to_hex64())
+            .map_err(error)?;
+        builder
+            .with_protection_deadline(self.server.security_profile().protection_requirements())
+            .map_err(error)?;
+        Ok(builder)
+    }
+
+    fn assemble(&self, stored: Option<&str>) -> Result<String, rmcp::ErrorData> {
+        match stored {
+            Some(stored) => Ok(stored.to_owned()),
+            None => self.builder()?.build().map_err(|err| {
+                rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
+            }),
+        }
+    }
+}
+
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1469,8 +1476,157 @@ impl WalletServer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, reason = "test-only")]
+    #[allow(clippy::unwrap_used, reason = "test fixture")]
+    pub(crate) fn prepare_commit_test(server: &WalletServer, id: &BalanceId) -> String {
+        ClaimPreparation {
+            server,
+            source: &crate::tools::common::bounds_test_support::source(),
+            id,
+            sequence: 91,
+            fee: 137,
+        }
+        .assemble(None)
+        .unwrap()
+    }
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "bounds regression assertions"
+    )]
+    mod protection_bounds {
+        use super::*;
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn preparation_build_errors_keep_their_wrapper() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let source = support::source();
+            let id = BalanceId::parse(&"01".repeat(32)).unwrap();
+            let server = support::server(true);
+            let preparation = ClaimPreparation {
+                server: &server,
+                source: &source,
+                id: &id,
+                sequence: 91,
+                fee: 137,
+            };
+            let bad = ClaimPreparation {
+                source: "invalid",
+                ..preparation
+            };
+            let result = bad.assemble(None);
+            assert_eq!(
+                result.as_ref().unwrap_err().code,
+                rmcp::model::ErrorCode::INTERNAL_ERROR
+            );
+            assert!(
+                result.is_err(),
+                "invalid source must fail envelope building"
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .message
+                    .starts_with("envelope_build_error:")
+            );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn protected_claim_prepare_uses_profile_bounds() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let source = support::source();
+            let id = BalanceId::parse(&"01".repeat(32)).unwrap();
+            let server = support::server(false);
+            let standard = (ClaimPreparation {
+                server: &server,
+                source: &source,
+                id: &id,
+                sequence: 91,
+                fee: 137,
+            })
+            .assemble(None)
+            .unwrap();
+            let server = support::server(true);
+            let preparation = ClaimPreparation {
+                server: &server,
+                source: &source,
+                id: &id,
+                sequence: 91,
+                fee: 137,
+            };
+            let protected = preparation.assemble(None).unwrap();
+            support::terms(&standard, &protected);
+            let mut expected = ClassicOpBuilder::new(
+                &source,
+                91,
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                137,
+            );
+            expected.claim_claimable_balance(&id.to_hex64()).unwrap();
+            expected.with_time_bounds(0, support::NOW / 1000 + 120);
+            assert_eq!(
+                support::decode(&protected),
+                support::decode(&expected.build().unwrap())
+            );
+            support::signature(preparation.builder().unwrap(), &protected).await;
+            drop(clock);
+            let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+            let error = preparation.assemble(None).unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+            assert!(
+                error.message.starts_with("envelope_build_error:"),
+                "{error:?}"
+            );
+            assert!(error.message.contains("clock"), "{error:?}");
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn preparation_reuse_and_explicit_deadline_are_not_refreshed() {
+            use crate::tools::common::bounds_test_support as support;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
+            let source = support::source();
+            let id = BalanceId::parse(&"01".repeat(32)).unwrap();
+            let server = support::server(true);
+            let preparation = ClaimPreparation {
+                server: &server,
+                source: &source,
+                id: &id,
+                sequence: 91,
+                fee: 137,
+            };
+            let stored = preparation.assemble(None).unwrap();
+            support::bounds(&stored, support::NOW / 1000 + 120);
+            clock.set(support::NOW + 90_000);
+            assert_eq!(
+                preparation.assemble(Some(&stored)).unwrap(),
+                stored,
+                "stored bytes must survive clock advance"
+            );
+            drop(clock);
+            let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+            assert_eq!(
+                preparation.assemble(Some(&stored)).unwrap(),
+                stored,
+                "stored bytes must not read the bounds clock"
+            );
+        }
+    }
 
     use super::*;
 

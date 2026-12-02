@@ -892,8 +892,9 @@ async fn build_change_trust(
     builder
         .change_trust(&asset, args.limit_stroops)
         .map_err(envelope_build_failed)?;
+    // Effective protection selects fresh bounds; the chain retains the actual network.
     builder
-        .with_mainnet_deadline()
+        .with_protection_deadline(profile.protection_requirements())
         .map_err(envelope_build_failed)?;
     let envelope_xdr = builder.build().map_err(envelope_build_failed)?;
 
@@ -1761,6 +1762,89 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_trustline_build_uses_profile_bounds() {
+        use crate::test_rpc::bounds;
+        let _home = crate::test_rpc::zero_config();
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(bounds::NOW);
+        let mut profile = Profile::builder_testnet("s", "a", "n", "a")
+            .with_noop_engine()
+            .build();
+        let from = bounds::source();
+        let issuer = bounds::destination();
+        let mut args = TrustlineArgs {
+            profile: None,
+            from: from.clone(),
+            asset: format!("USD:{issuer}"),
+            limit_stroops: None,
+            classic_base: Some("137".into()),
+            timeout_seconds: None,
+            business_id: None,
+        };
+        let resolved = resolve_denomination(
+            DenominationInput::CodeAndIssuer {
+                code: "USD".into(),
+                issuer,
+            },
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+        )
+        .unwrap();
+        let client = StellarRpcClient::new("http://127.0.0.1:9").unwrap();
+        let source = AccountView::new(
+            from,
+            91,
+            0,
+            vec![],
+            stellar_agent_network::ThresholdsView::new(1, 0, 0, 0),
+            vec![],
+            None,
+            None,
+        );
+        for limit in [None, Some(12345), Some(0)] {
+            args.limit_stroops = limit;
+            profile = bounds::profile(false, &args.from, "https://rpc.example");
+            let standard = build_change_trust(
+                &args,
+                &profile,
+                &client,
+                profile.chain_id,
+                &resolved,
+                &source,
+            )
+            .await
+            .unwrap();
+            profile = bounds::profile(true, &args.from, "https://rpc.example");
+            let protected = build_change_trust(
+                &args,
+                &profile,
+                &client,
+                profile.chain_id,
+                &resolved,
+                &source,
+            )
+            .await
+            .unwrap();
+            bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
+        }
+        drop(clock);
+        let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+        let failure = build_change_trust(
+            &args,
+            &profile,
+            &client,
+            profile.chain_id,
+            &resolved,
+            &source,
+        )
+        .await
+        .err()
+        .unwrap();
+        let value = serde_json::to_value(failure).unwrap();
+        assert_eq!(value["error"]["code"], "trustline.envelope_build_failed");
     }
 
     #[tokio::test]

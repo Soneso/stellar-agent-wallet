@@ -599,6 +599,19 @@ verifies nor spends a proof supplied to `stellar_pay_commit`,
 requires approval, so it verifies and spends its approval under Allow too.
 `stellar_mpp_charge_commit` takes no approval arguments.
 
+The four classic envelope commit rebuilds select deadline checks from the
+security profile's effective protection, in both builds. Protected rebuilds
+require zero-minimum Time bounds and copy the validated maximum unchanged.
+They refuse missing bounds, elapsed deadlines, deadlines within 30 seconds,
+and deadlines more than 120 seconds ahead. Shape decoding precedes the clock;
+a clock failure keeps `wallet.clock_error` before bounds validation.
+Standard rebuilds keep absent preconditions without reading this clock.
+Presented Time or V2 preconditions therefore diverge on standard profiles.
+Exact rebuilt-envelope equality still precedes the protocol nonce check, which
+binds the original presented bytes, expiry, tool, and actual chain.
+These library checks retain the protected-testnet public write latch and grant
+no signing or submission authority.
+
 Classic mainnet previews carry an on-chain deadline 120 seconds after they are
 built; a `stellar_pay` preview carries the earlier of that deadline and the
 last whole second before the end of its preparation's decision. A commit of an operation recorded with its exact envelope, and every
@@ -616,7 +629,7 @@ that does not lie before the end. An approved commit signs until just before
 the consent's execution end, the consent time plus the shorter of the rule's
 lifetime and 900 seconds, which can lie after the approval's
 `expires_at_unix_ms`.
-A commit whose envelope carries no valid deadline refuses
+A protected envelope commit whose envelope carries no valid deadline refuses
 with `simulation.deadline_invalid`; simulate again for a fresh envelope.
 A commit within 30 seconds of the deadline refuses with the same code, so
 commit within 90 seconds of the preview.
@@ -624,7 +637,8 @@ commit within 90 seconds of the preview.
 | Classic commit code | Meaning |
 |---|---|
 | `simulation.divergence` | The rebuilt envelope differs from the presented bytes, or, for a stored intent, the ledger no longer matches it (a claimable balance that changed). |
-| `simulation.deadline_invalid` | The mainnet envelope has no valid on-chain deadline. Simulate again for a fresh envelope. |
+| `simulation.deadline_invalid` | The protected envelope rebuild requires a valid on-chain deadline. Simulate again for a fresh envelope. |
+| `nonce.expired` | Nonce expiry, HMAC mismatch, or classic commit builder failure. Claim preparation retains its separate protocol-error contract. |
 
 Feature-on startup loads the mainnet write context only for an actual-mainnet
 profile with verified enablement. Protected testnet retains verification evidence
@@ -833,7 +847,13 @@ checks effective fees and thresholds when authorizing the action. The commit too
 presented envelope before anything is signed or sent; a
 mainnet commit of a stored intent checks the fee of the envelope its
 preparation returned. A fee
-above the cap returns `fees.percentile_exceeds_cap`. The message names where
+above the cap returns `fees.percentile_exceeds_cap`.
+Trustline envelope commits check fees before source reads on standard profiles.
+Protected trustline checks follow successful policy and attestation, before nonce
+parsing, rebuilding, issuer checks, and audit preflight, even without a mainnet context.
+Pay and create-account check fees before rebuilding; claim checks after equality.
+The protected-testnet public write latch remains in place.
+The message names where
 the fee came from: an auto-selected fee and its percentile, an explicit
 `fee` argument, the profile's `classic_fee_per_op_stroops`, or the envelope.
 On protected profiles, a missing required cap returns `validation.mainnet_fee_cap_required`.
@@ -866,9 +886,9 @@ How a `RequireApproval` verdict is satisfied depends on the tool shape:
   nonce. It records a pending approval when policy requires approval for either
   the simulate tool or its paired commit tool. On mainnet the simulate step
   also opens a durable approval record linked to the operation of its
-  `business_id`. The commit step re-checks the
-  nonce, byte-compares the envelope against a fresh rebuild, verifies the
-  [attestation](./concepts.md), signs from the keyring, and submits. On testnet
+  `business_id`. The envelope commit verifies the
+  [attestation](./concepts.md), byte-compares the envelope against a fresh rebuild,
+  verifies the protocol nonce, signs from the keyring, and submits. On testnet
   it verifies the HMAC-SHA256 attestation minted at approve time. On mainnet it
   verifies the approval witness against the current signed policy. It re-evaluates its own tool name against current
   state and can still deny an approved request. An exhausted cap returns
@@ -1106,9 +1126,9 @@ envelope.
 | Tool | Purpose | Gating |
 | --- | --- | --- |
 | `stellar_pay` | Simulate a payment: build the Payment envelope, run the SEP-29 memo-required check, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
-| `stellar_pay_commit` | Verify the nonce, re-check the envelope, sign from the keyring, submit. A direct mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
+| `stellar_pay_commit` | Re-check the envelope, verify the nonce, sign from the keyring, submit. A direct mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_create_account` | Simulate account creation: build the CreateAccount envelope, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
-| `stellar_create_account_commit` | Verify the nonce, re-check the envelope, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
+| `stellar_create_account_commit` | Re-check the envelope, verify the nonce, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_claim` | Simulate claiming a claimable balance by ID: fetch the entry, run the claimant / predicate / trustline guards, render the typed preview, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
 | `stellar_claim_commit` | Recheck record, witness, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances for an account. | Read-only. |
@@ -1138,8 +1158,8 @@ authorizes no successor. Unknown-submission errors carry
 the shared [recovery guidance](agents.md), including a checked retry
 time or the typed reason that the time is unavailable.
 
-The classic envelopes the wallet builds on testnet carry no time bound, so the
-hold of a testnet commit that reserved spending has no accounting horizon.
+The classic envelopes the wallet builds on standard testnet carry no time bound, so the
+hold of a standard-testnet commit that reserved spending has no accounting horizon.
 After a reported `SUCCESS` the call answers `chain_status: SUCCESS` with
 `record.reservation_open: true`. The hold stays open until the operator runs
 `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge --acknowledge-unbounded`.

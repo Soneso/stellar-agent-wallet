@@ -1989,8 +1989,8 @@ fn refuse_foreign_envelope(
 }
 
 /// The wallet refusal an operation store failure names. It is the failure's own
-/// operation code, a chain validation refusal or a mainnet precondition. A
-/// store the wallet could not read or write gives
+/// operation code, a chain validation refusal, a mainnet precondition or the
+/// store's policy denial. A store the wallet could not read or write gives
 /// `submission.record_unavailable`.
 #[must_use]
 pub fn operation_refusal(error: WindowStoreError) -> WalletError {
@@ -2000,10 +2000,11 @@ pub fn operation_refusal(error: WindowStoreError) -> WalletError {
     if let Some(refusal) = error.chain_validation_error() {
         return refusal.into();
     }
+    if let Some(refusal) = MainnetAuthorizationError::from_store(&error) {
+        return refusal.into();
+    }
     match error {
-        WindowStoreError::AuthorizationRefused { precondition } => {
-            MainnetAuthorizationError::Refused(precondition).into()
-        }
+        WindowStoreError::PolicyDenied { reason } => WalletError::PolicyDenied { reason },
         other => WalletError::Submission(SubmissionError::RecordUnavailable {
             detail: format!(
                 "the operation record could not be read or written: {}",
@@ -2023,8 +2024,205 @@ pub(crate) mod tests {
     )]
 
     use super::*;
+    use crate::mainnet::MainnetPrecondition;
     use crate::policy_state::{OperationId, OperationResult};
     use stellar_agent_core::approval::IntentAsset;
+
+    #[test]
+    fn operation_refusal_keeps_each_store_outcome() {
+        for (error, code) in [
+            (
+                WindowStoreError::BusinessIdConflict,
+                "operation.business_id_conflict",
+            ),
+            (
+                WindowStoreError::ChainMismatch,
+                "policy.window_chain_mismatch",
+            ),
+            (
+                WindowStoreError::TotalEpochStale,
+                "policy.total_epoch_stale",
+            ),
+            (
+                WindowStoreError::AccountingOverflow,
+                "policy.accounting_overflow",
+            ),
+            (
+                WindowStoreError::AuthorizationRefused {
+                    precondition: MainnetPrecondition::NotOpen,
+                },
+                "network.mainnet_authorization_refused",
+            ),
+            (
+                WindowStoreError::AuthorizationRefused {
+                    precondition: MainnetPrecondition::IntentDivergence,
+                },
+                "simulation.divergence",
+            ),
+            (
+                WindowStoreError::DuplicateReservation,
+                "submission.record_unavailable",
+            ),
+            (
+                WindowStoreError::HmacMismatch,
+                "submission.record_unavailable",
+            ),
+        ] {
+            let integrity = matches!(error, WindowStoreError::HmacMismatch);
+            let refused = operation_refusal(error);
+            assert_eq!(refused.code(), code);
+            assert!(!refused.to_string().contains("not_open"));
+            if code == "submission.record_unavailable" {
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("the operation record could not be read or written")
+                );
+            }
+            if integrity {
+                assert!(refused.to_string().contains("No verb recovers such state"));
+            }
+        }
+    }
+
+    #[test]
+    fn operation_refusal_reports_a_policy_denial() {
+        use stellar_agent_core::policy::DenyReason;
+        for reason in [
+            DenyReason::PerPeriodCapExceeded {
+                asset: "native".to_owned(),
+                window: "1d".to_owned(),
+                max_stroops: 100,
+                attempted_stroops: 30,
+                period_used_stroops: 80,
+            },
+            DenyReason::AssetNotAllowlisted,
+            DenyReason::AccountUnread,
+        ] {
+            let expected = WalletError::PolicyDenied {
+                reason: Box::new(reason.clone()),
+            };
+            let refused = operation_refusal(WindowStoreError::PolicyDenied {
+                reason: Box::new(reason),
+            });
+            assert_eq!(refused.code(), expected.code());
+            assert_eq!(refused.to_string(), expected.to_string());
+            assert!(matches!(refused, WalletError::PolicyDenied { .. }));
+            assert!(
+                !refused
+                    .to_string()
+                    .contains("the operation record could not be read or written")
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn an_operation_period_cap_denial_keeps_its_policy_code() {
+        use stellar_agent_core::audit_log::AuditWriter;
+        use stellar_agent_core::audit_log::tip_anchor::{
+            InMemoryTipAnchorStore, KeyedAuditAccess, TipAnchorStore,
+        };
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+        use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = crate::policy_state::operations::tests::Fx::new();
+        let anchors = std::sync::Arc::new(InMemoryTipAnchorStore::new());
+        let writer = AuditWriter::open(
+            fx.profile.audit_log_path.clone(),
+            Some(KeyedAuditAccess::new(
+                zeroize::Zeroizing::new([0x5c; 32]),
+                std::sync::Arc::clone(&anchors) as std::sync::Arc<dyn TipAnchorStore>,
+            )),
+        )
+        .unwrap();
+        let now = crate::mainnet::clock::now_ms().unwrap();
+        let unsigned = SignedTestEnvelope::builder([3; 32])
+            .network_passphrase(MAINNET_PASSPHRASE)
+            .time_bounds(0, now / 1000 + 120)
+            .sequence(101)
+            .unsigned()
+            .build()
+            .envelope_xdr()
+            .to_owned();
+        let opened = fx
+            .recorder()
+            .open(&OpenRequest {
+                business_id: Some(BusinessId::parse("period-cap").unwrap()),
+                tool: crate::policy_state::OperationTool::CliPay,
+                kind: OperationKind::Pay,
+                intent: IntentSlot::Envelope {
+                    unsigned_envelope_sha256: unsigned_envelope_sha256(&unsigned),
+                    intent_digest: [7; 32],
+                    max_time: envelope_max_time(&unsigned).unwrap(),
+                },
+                envelope_xdr: Some(unsigned.clone()),
+                prepared_decision: None,
+                rule_ttl_ms: None,
+            })
+            .unwrap();
+        let OpenOutcome::New(handle) = opened else {
+            panic!("a new operation opens")
+        };
+        let hold = |amount| {
+            WindowEntry::new(
+                StateKey::new("ops", 1, "native", 86_400),
+                now,
+                amount,
+                WindowLimit::Amount {
+                    asset: "native".to_owned(),
+                    window: "1d".to_owned(),
+                    max_stroops: 100,
+                },
+            )
+        };
+        fx.store
+            .record_and_persist(&fx.profile, &[hold(80)])
+            .unwrap();
+        let expected = hold(30).refusal(80, 1).unwrap();
+        let mut mint = fx.mint_request(
+            crate::policy_state::DomainBinding::Transaction {
+                unsigned_envelope_sha256: unsigned_envelope_sha256(&unsigned),
+                tx_hash: [0x81; 32],
+                source: SOURCE.to_owned(),
+                sequence: 101,
+            },
+            fx.policy(),
+            vec![hold(30)],
+        );
+        mint.operation = Some(next_attempt_link(&handle));
+        let before = std::fs::read(fx.store.path()).unwrap();
+        let writer = std::sync::Arc::new(std::sync::Mutex::new(writer));
+        let mut committed = CommittedBatch::default();
+        let refused = begin_envelope_attempt(
+            &fx.store,
+            &fx.profile,
+            &writer,
+            "request",
+            &handle,
+            &unsigned,
+            AttemptAuthorization::Mint(Box::new(mint)),
+            &mut committed,
+        )
+        .unwrap_err();
+        assert_eq!(refused.code(), "policy.deny.per_period_cap_exceeded");
+        assert!(
+            !refused
+                .to_string()
+                .contains("the operation record could not be read or written")
+        );
+        assert!(matches!(refused, WalletError::PolicyDenied { reason } if *reason == expected));
+        // Byte-identical durable state admits neither an attempt nor an authorization.
+        assert_eq!(std::fs::read(fx.store.path()).unwrap(), before);
+        assert!(batch_edges(&committed).is_empty());
+    }
 
     const SOURCE: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
     pub(crate) const DESTINATION: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
