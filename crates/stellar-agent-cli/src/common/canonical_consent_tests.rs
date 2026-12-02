@@ -887,3 +887,705 @@ async fn revoke_after_waiting_expiry_stops_the_recovered_consent() {
     assert!(record.consent.is_none(), "no consent commits after the revocation");
     assert_eq!(record.revoked_at_ms, Some(revoked_at));
 }
+
+#[test]
+#[serial_test::serial]
+fn both_cli_starts_respect_shared_producer() {
+    use stellar_agent_network::operation_entry::{ApprovalProducer, ProducerWait};
+    for integrated in [false, true] {
+        let (fixture, context, envelope) = confirmation_fixture("producer-lock");
+        let summary =
+            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        let handle = prepared_operation(&context, "producer-lock", &envelope);
+        let entry = summary.pending("1000".into(), 300_000).unwrap();
+        let facts = pending_approval_facts(
+            &entry,
+            &handle,
+            summary.kind,
+            approval_subject_classic(&envelope),
+            300_000,
+        );
+        drop(open_store(&fixture.store_path()).unwrap());
+        let producer =
+            ApprovalProducer::acquire(&fixture.store_path(), ProducerWait::Once).unwrap();
+        let result = if integrated {
+            start_integrated(
+                &context,
+                &fixture.store_path(),
+                &handle,
+                entry,
+                &facts,
+                PolicyDecision::RequireApproval,
+            )
+            .map(|(start, _)| start)
+        } else {
+            start_durable(
+                &context,
+                &fixture.store_path(),
+                &handle,
+                entry,
+                &facts,
+                PolicyDecision::RequireApproval,
+            )
+        };
+        assert!(
+            matches!(result, Err(error) if error.code() == "approval.writer_locked"),
+            "both CLI modes enter the shared guard"
+        );
+        assert!(inbox(&fixture).is_empty());
+        let window = PersistedWindowStore::for_profile(context.profile_name());
+        assert!(
+            ApprovalStatus::new(&window, context.profile())
+                .find_by_operation(handle.id())
+                .unwrap()
+                .is_none()
+        );
+        drop(producer);
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn integrated_cli_releases_writer_before_inbox_and_guard_before_return() {
+    use stellar_agent_core::approval::store::persist_test_seam::{self, Step};
+    use stellar_agent_network::operation_entry::{ApprovalProducer, ProducerWait};
+    let (fixture, context, envelope) = confirmation_fixture("producer-order");
+    let summary =
+        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+    let handle = prepared_operation(&context, "producer-order", &envelope);
+    let entry = summary.pending("1000".into(), 300_000).unwrap();
+    let facts = pending_approval_facts(
+        &entry,
+        &handle,
+        summary.kind,
+        approval_subject_classic(&envelope),
+        300_000,
+    );
+    let OperatorRowSink::Writer(writer) =
+        acquire_operator_row_sink(context.profile(), context.profile_name()).unwrap()
+    else {
+        panic!("writer");
+    };
+    let path = fixture.store_path();
+    let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (seen, inbox_path) = (observed.clone(), path.clone());
+    persist_test_seam::on_step(&path, Step::TemporarySynced, move || {
+        assert!(
+            writer.try_lock().is_ok(),
+            "consent can acquire the writer while the producer holds inbox"
+        );
+        assert!(
+            matches!(ApprovalProducer::acquire(&inbox_path, ProducerWait::Once),
+            Err(error) if error.code() == "approval.writer_locked"),
+            "producer stays held through insertion"
+        );
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let admitted = start_integrated(
+        &context,
+        &path,
+        &handle,
+        entry,
+        &facts,
+        PolicyDecision::RequireApproval,
+    );
+    assert!(
+        admitted.is_ok(),
+        "valid committed facts reach inbox presentation"
+    );
+    assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        ApprovalProducer::acquire(&path, ProducerWait::Once).is_ok(),
+        "browser may begin after guard release"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn both_cli_starts_preserve_recovery_bound_work() {
+    use stellar_agent_core::approval::store::PaymentRecoveryContext;
+    for integrated in [false, true] {
+        let (fixture, context, envelope) =
+            confirmation_fixture(&format!("producer-bound-{integrated}"));
+        let summary =
+            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        let handle = prepared_operation(&context, "producer-bound", &envelope);
+        let bound = summary.pending("1000".into(), 300_000).unwrap();
+        let orphan = summary.pending("1000".into(), 300_000).unwrap();
+        let policy = fixture.current_policy();
+        let mut pending = open_store(&fixture.store_path()).unwrap();
+        pending
+            .bind_payment(
+                PaymentRecoveryContext {
+                    profile: context.profile_name(),
+                    chain: context.profile().chain_id,
+                    requirements: context.profile().protection_requirements(),
+                    policy: &policy,
+                    operation: Some((*handle.id().as_bytes(), bound.expires_at_unix_ms + 1000)),
+                },
+                bound.clone(),
+                bound.created_at_unix_ms,
+            )
+            .unwrap();
+        pending
+            .insert(orphan.clone(), orphan.created_at_unix_ms)
+            .unwrap();
+        drop(pending);
+        let entry = summary.pending("1000".into(), 300_000).unwrap();
+        let facts = pending_approval_facts(
+            &entry,
+            &handle,
+            summary.kind,
+            approval_subject_classic(&envelope),
+            300_000,
+        );
+        if integrated {
+            start_integrated(
+                &context,
+                &fixture.store_path(),
+                &handle,
+                entry,
+                &facts,
+                PolicyDecision::RequireApproval,
+            )
+            .unwrap();
+        } else {
+            start_durable(
+                &context,
+                &fixture.store_path(),
+                &handle,
+                entry,
+                &facts,
+                PolicyDecision::RequireApproval,
+            )
+            .unwrap();
+        }
+        let pending = open_store(&fixture.store_path()).unwrap();
+        assert!(pending.get(&orphan.approval_nonce).is_none());
+        assert!(pending.has_recovery_binding(&bound.approval_nonce));
+        assert_eq!(
+            serde_json::to_value(pending.get(&bound.approval_nonce)).unwrap(),
+            serde_json::to_value(Some(bound)).unwrap()
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn cli_insertion_failures_release_store_and_preserve_atomic_image() {
+    use stellar_agent_core::approval::store::persist_test_seam::{self, Step};
+    for integrated in [false, true] {
+        for (step, written) in [(Step::TemporarySynced, false), (Step::Renamed, true)] {
+            let (fixture, context, envelope) =
+                confirmation_fixture(&format!("insert-failure-{integrated}-{written}"));
+            let summary =
+                MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500)
+                    .unwrap();
+            let handle = prepared_operation(&context, "insert-failure", &envelope);
+            let entry = summary.pending("1000".into(), 300_000).unwrap();
+            let facts = pending_approval_facts(
+                &entry,
+                &handle,
+                summary.kind,
+                approval_subject_classic(&envelope),
+                300_000,
+            );
+            let path = fixture.store_path();
+            let parent = path.parent().unwrap().to_path_buf();
+            let moved = fixture.home().join("surviving-inbox");
+            let (from, to) = (parent.clone(), moved.clone());
+            persist_test_seam::on_step(&path, step, move || std::fs::rename(from, to).unwrap());
+            let result = if integrated {
+                start_integrated(
+                    &context,
+                    &path,
+                    &handle,
+                    entry.clone(),
+                    &facts,
+                    PolicyDecision::RequireApproval,
+                )
+                .map(|(start, _)| start)
+            } else {
+                start_durable(
+                    &context,
+                    &path,
+                    &handle,
+                    entry.clone(),
+                    &facts,
+                    PolicyDecision::RequireApproval,
+                )
+            };
+            assert!(result.is_err(), "insertion failure cannot return success");
+            std::fs::rename(moved, parent).unwrap();
+            let reopened = open_store(&path);
+            assert!(reopened.is_ok(), "failed insertion releases the inbox lock");
+            let store = reopened.unwrap();
+            assert_eq!(
+                store.get(&entry.approval_nonce).is_some(),
+                written,
+                "reopen reads the surviving image after the failed store was dropped"
+            );
+            let window = PersistedWindowStore::for_profile(context.profile_name());
+            assert_eq!(
+                ApprovalStatus::new(&window, context.profile())
+                    .find_by_operation(handle.id())
+                    .unwrap()
+                    .is_some(),
+                integrated,
+                "published record/reservation precedes insertion; ordinary opening follows insertion"
+            );
+        }
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn both_cli_starts_fail_before_selection_when_inbox_unreadable() {
+    for integrated in [false, true] {
+        let (fixture, context, envelope) =
+            confirmation_fixture(&format!("unreadable-start-{integrated}"));
+        let summary =
+            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        let handle = prepared_operation(&context, "unreadable-start", &envelope);
+        let entry = summary.pending("1000".into(), 300_000).unwrap();
+        let facts = pending_approval_facts(
+            &entry,
+            &handle,
+            summary.kind,
+            approval_subject_classic(&envelope),
+            300_000,
+        );
+        let path = fixture.store_path();
+        drop(open_store(&path).unwrap());
+        std::fs::write(&path, "invalid inbox document").unwrap();
+        let result = if integrated {
+            start_integrated(
+                &context,
+                &path,
+                &handle,
+                entry,
+                &facts,
+                PolicyDecision::RequireApproval,
+            )
+            .map(|(start, _)| start)
+        } else {
+            start_durable(
+                &context,
+                &path,
+                &handle,
+                entry,
+                &facts,
+                PolicyDecision::RequireApproval,
+            )
+        };
+        assert!(result.is_err());
+        assert!(
+            !path.with_extension("producer.lock").exists(),
+            "directory establishment must succeed before guard creation or selection"
+        );
+        let window = PersistedWindowStore::for_profile(context.profile_name());
+        assert!(
+            ApprovalStatus::new(&window, context.profile())
+                .find_by_operation(handle.id())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "invalid inbox document"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn integrated_cli_returns_the_committed_reservation() {
+    let (mut fixture, context, _) = confirmation_fixture("committed-reservation");
+    fixture.enforce_listed();
+    let (intent, summary, handle) = staged(&fixture, &context, 0, MemoFact::None, 0);
+    let mut entry = summary.pending("1000".into(), 120_000).unwrap();
+    stellar_agent_network::operation_entry::stage_pending(&mut entry, Some(&intent), 120_000)
+        .unwrap();
+    let facts = pending_approval_facts(&entry, &handle, intent.approved_kind(), [0; 32], 120_000);
+    let (_, reservation) = start_integrated(
+        &context,
+        &fixture.store_path(),
+        &handle,
+        entry,
+        &facts,
+        PolicyDecision::RequireApproval,
+    )
+    .unwrap();
+    let record = durable_record(&context, &handle).unwrap();
+    let expected = consent_outbox(context.profile(), context.profile_name())
+        .unwrap()
+        .reserve_evidence(
+            record.id,
+            EvidenceReservation::deadline(record.waiting_expires_at_ms, record.rule_ttl_ms)
+                .unwrap(),
+            clock_now().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        reservation, expected,
+        "admission returns the committed record's exact reservation"
+    );
+    let _driver = driver::install(driver::fixture_credential());
+    let result = confirm_staged(&fixture, &context, &summary, &handle).await;
+    assert!(
+        result.is_ok(),
+        "the returned reservation permits publication of this record's verified consent"
+    );
+}
+#[test]
+#[serial_test::serial]
+fn orphan_cleanup_clock_failure_releases_store() {
+    use stellar_agent_network::operation_entry::{ApprovalProducer, ProducerWait};
+    let (fixture, context, envelope) = confirmation_fixture("cleanup-clock");
+    let summary =
+        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+    let handle = prepared_operation(&context, "cleanup-clock", &envelope);
+    let entry = summary.pending("1000".into(), 300_000).unwrap();
+    let facts = pending_approval_facts(
+        &entry,
+        &handle,
+        summary.kind,
+        approval_subject_classic(&envelope),
+        300_000,
+    );
+    let mut store = open_store(&fixture.store_path()).unwrap();
+    store
+        .insert(entry.clone(), entry.created_at_unix_ms)
+        .unwrap();
+    drop(store);
+    let before = std::fs::read(fixture.store_path()).unwrap();
+    let producer = ApprovalProducer::acquire(&fixture.store_path(), ProducerWait::Once).unwrap();
+    let store = open_store(&fixture.store_path()).unwrap();
+    let clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+        stellar_agent_core::timefmt::MockClock::new(|| {
+            Err(
+                stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                    detail: "cleanup clock unavailable".into(),
+                    source: None,
+                },
+            )
+        }),
+    ));
+    let window = PersistedWindowStore::for_profile(context.profile_name());
+    let result = remove_orphans(
+        &producer,
+        store,
+        &ApprovalStatus::new(&window, context.profile()),
+        &handle,
+        &facts,
+        &context,
+        None,
+    );
+    assert!(
+        result.is_err(),
+        "clock failure refuses cleanup before any removal"
+    );
+    assert_eq!(
+        result.as_ref().err().unwrap().code(),
+        "approval.clock_error"
+    );
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("cleanup clock unavailable")
+    );
+    assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
+    drop(clock);
+    assert!(
+        open_store(&fixture.store_path()).is_ok(),
+        "clock failure releases the owned inbox"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn orphan_cleanup_without_retained_envelope_preserves_store() {
+    use stellar_agent_network::operation_entry::{ApprovalProducer, ProducerWait};
+    use stellar_agent_network::policy_state::{IntentSlot, OpenOutcome, OpenRequest};
+    let (fixture, context, _) = confirmation_fixture("cleanup-prebuild");
+    let (intent, summary, _) = staged(&fixture, &context, 0, MemoFact::None, 0);
+    let window = PersistedWindowStore::for_profile(context.profile_name());
+    let OpenOutcome::New(handle) =
+        OperationRecorder::new(&window, context.profile(), &mut NoRows, "prebuild")
+            .open(&OpenRequest {
+                business_id: Some(BusinessId::parse("prebuild-cleanup").unwrap()),
+                tool: OperationTool::CliPay,
+                kind: OperationKind::Pay,
+                intent: IntentSlot::Canonical {
+                    intent_digest: *intent.digest().as_bytes(),
+                    intent: serde_json::to_value(&intent).unwrap(),
+                },
+                envelope_xdr: None,
+                prepared_decision: Some(
+                    serde_json::to_value(PolicyDecision::RequireApproval).unwrap(),
+                ),
+                rule_ttl_ms: Some(300_000),
+            })
+            .unwrap()
+    else {
+        panic!("new prebuild operation")
+    };
+    let mut entry = summary.pending("1000".into(), 300_000).unwrap();
+    stellar_agent_network::operation_entry::stage_pending(&mut entry, Some(&intent), 300_000)
+        .unwrap();
+    let facts = pending_approval_facts(&entry, &handle, intent.approved_kind(), [0; 32], 300_000);
+    let mut store = open_store(&fixture.store_path()).unwrap();
+    store
+        .insert(entry.clone(), entry.created_at_unix_ms)
+        .unwrap();
+    drop(store);
+    let before = std::fs::read(fixture.store_path()).unwrap();
+    let producer = ApprovalProducer::acquire(&fixture.store_path(), ProducerWait::Once).unwrap();
+    let result = remove_orphans(
+        &producer,
+        open_store(&fixture.store_path()).unwrap(),
+        &ApprovalStatus::new(&window, context.profile()),
+        &handle,
+        &facts,
+        &context,
+        None,
+    );
+    assert!(
+        result.is_ok(),
+        "a prebuild handle cannot select envelope orphans"
+    );
+    assert!(result.unwrap().get(&entry.approval_nonce).is_some());
+    assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn orphan_cleanup_uses_the_current_chain_for_contextual_payments() {
+    use stellar_agent_network::operation_entry::{ApprovalProducer, ProducerWait};
+    let (fixture, context, _) = confirmation_fixture("cleanup-contextual");
+    let entry = stellar_agent_core::approval::fixtures::sac_payment_pending(
+        stellar_agent_core::profile::caip2::Caip2::Mainnet,
+        stellar_agent_core::approval::IntentAsset::Native,
+    );
+    let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
+        envelope_xdr_b64, ..
+    } = &entry.kind
+    else {
+        panic!("payment fixture")
+    };
+    let handle = prepared_operation(&context, "cleanup-contextual", envelope_xdr_b64);
+    let facts = pending_approval_facts(
+        &entry,
+        &handle,
+        ApprovedKind::Payment,
+        approval_subject_classic(envelope_xdr_b64),
+        300_000,
+    );
+    let mut store = open_store(&fixture.store_path()).unwrap();
+    store
+        .insert(entry.clone(), entry.created_at_unix_ms)
+        .unwrap();
+    drop(store);
+    let producer = ApprovalProducer::acquire(&fixture.store_path(), ProducerWait::Once).unwrap();
+    let window = PersistedWindowStore::for_profile(context.profile_name());
+    let store = remove_orphans(
+        &producer,
+        open_store(&fixture.store_path()).unwrap(),
+        &ApprovalStatus::new(&window, context.profile()),
+        &handle,
+        &facts,
+        &context,
+        None,
+    )
+    .unwrap();
+    assert!(
+        store.get(&entry.approval_nonce).is_none(),
+        "current-chain contextual payment is a disposable matching orphan"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn failed_open_cleanup_preserves_protected_work_and_scope() {
+    use stellar_agent_core::approval::store::{
+        PaymentRecoveryContext,
+        persist_test_seam::{self, Step},
+    };
+    use stellar_agent_network::policy_state::store::commit_faults::{
+        COMMIT_FAULT_AFTER_PREPARED, arm_accounting_fault, observe_commit,
+    };
+    for case in [
+        "disposable",
+        "bound",
+        "attested",
+        "referenced",
+        "write-error",
+    ] {
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(
+            "failed-open-cleanup",
+        );
+        let (fixture, context, envelope) = confirmation_fixture("failed-open-cleanup");
+        let handle = prepared_operation(&context, "failed-open", &envelope);
+        let summary =
+            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500)
+                .unwrap();
+        let make = || summary.pending("1000".into(), 300_000).unwrap();
+        let orphan = make();
+        let bystander = make();
+        let mut entry = make();
+        if case == "attested" {
+            entry.attestation_blob_b64 = Some("retained-attestation".into());
+        }
+        let facts = pending_approval_facts(
+            &entry,
+            &handle,
+            summary.kind,
+            approval_subject_classic(&envelope),
+            300_000,
+        );
+        if case == "referenced" {
+            let other = prepared_operation(&context, "reference-owner", &envelope);
+            let window = PersistedWindowStore::for_profile(context.profile_name());
+            ApprovalRecorder::new(&window, context.profile(), &mut NoRows, "reference")
+                .open_pending(other.id(), &facts, PolicyDecision::RequireApproval)
+                .unwrap();
+        }
+        pending_store(&fixture)
+            .insert(orphan.clone(), orphan.created_at_unix_ms)
+            .unwrap();
+        let path = fixture.store_path();
+        let parent = path.parent().unwrap().to_path_buf();
+        let moved = parent.with_file_name("failed-cleanup-image");
+        let cleanup_attempted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attempted = cleanup_attempted.clone();
+        let (from, to) = (parent.clone(), moved.clone());
+        let profile = context.profile().clone();
+        let policy = fixture.current_policy();
+        let operation = *handle.id().as_bytes();
+        let candidate = entry.clone();
+        let late = bystander.clone();
+        let observed = observe_commit(move |point| {
+            if point != COMMIT_FAULT_AFTER_PREPARED {
+                return;
+            }
+            let now = candidate.created_at_unix_ms;
+            let mut inbox = PendingApprovalStore::open(path.clone()).unwrap();
+            inbox.insert(late.clone(), now).unwrap();
+            if case == "bound" {
+                inbox.remove(&candidate.approval_nonce).unwrap();
+                inbox
+                    .bind_payment(
+                        PaymentRecoveryContext {
+                            profile: "failed-open-cleanup",
+                            chain: profile.chain_id,
+                            requirements: profile.protection_requirements(),
+                            policy: &policy,
+                            operation: Some((operation, now + 301_000)),
+                        },
+                        candidate.clone(),
+                        now,
+                    )
+                    .unwrap();
+            }
+            drop(inbox);
+            if case == "write-error" {
+                let (from, to, attempted) = (from.clone(), to.clone(), attempted.clone());
+                persist_test_seam::on_step(&path, Step::TemporarySynced, move || {
+                    attempted.store(true, std::sync::atomic::Ordering::SeqCst);
+                    std::fs::rename(from, to).unwrap();
+                });
+            }
+        });
+        let armed = arm_accounting_fault(COMMIT_FAULT_AFTER_PREPARED);
+        let result = crate::common::mainnet_confirm::start_durable(
+            &context,
+            &fixture.store_path(),
+            &handle,
+            entry.clone(),
+            &facts,
+            PolicyDecision::RequireApproval,
+        );
+        drop(armed);
+        drop(observed);
+        let Err(error) = result else {
+            panic!("the open must fail: {case}");
+        };
+        if case != "referenced" {
+            assert_eq!(error.code(), "submission.record_unavailable", "{case}");
+            assert!(
+                error
+                    .to_string()
+                    .ends_with("policy window-state store I/O error: Interrupted"),
+                "cleanup keeps the original open error: {case}: {error}"
+            );
+        }
+        if case == "write-error" {
+            assert!(cleanup_attempted.load(std::sync::atomic::Ordering::SeqCst));
+            std::fs::rename(&moved, &parent).unwrap();
+        }
+        let inbox = pending_store(&fixture);
+        assert!(
+            inbox.get(&orphan.approval_nonce).is_none(),
+            "pre-insert orphan: {case}"
+        );
+        if case != "referenced" {
+            assert!(
+                inbox.get(&bystander.approval_nonce).is_some(),
+                "late bystander survives: {case}"
+            );
+        }
+        assert_eq!(
+            inbox.get(&entry.approval_nonce).is_some(),
+            case != "disposable",
+            "failed-open cleanup removes only the disposable candidate: {case}"
+        );
+        assert_eq!(
+            inbox.has_recovery_binding(&entry.approval_nonce),
+            case == "bound"
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn cleanup_forwards_trustline_kind() {
+    let (fixture, context, envelope) = confirmation_fixture("cleanup-kind");
+    let envelope = trustline_envelope(&envelope, *b"USD\0", b"");
+    let handle = prepared_operation(&context, "cleanup-kind", &envelope);
+    let summary =
+        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliTrustline, 500)
+            .unwrap();
+    let orphan = summary.pending("1000".into(), 300_000).unwrap();
+    let facts = pending_approval_facts(
+        &orphan,
+        &handle,
+        summary.kind,
+        approval_subject_classic(&envelope),
+        300_000,
+    );
+    let mut inbox = pending_store(&fixture);
+    inbox
+        .insert(orphan.clone(), orphan.created_at_unix_ms)
+        .unwrap();
+    drop(inbox);
+    let producer =
+        stellar_agent_network::operation_entry::approval_producer_lock(&fixture.store_path())
+            .unwrap();
+    let window = PersistedWindowStore::for_profile(context.profile_name());
+    let inbox = crate::common::mainnet_confirm::remove_orphans(
+        &producer,
+        pending_store(&fixture),
+        &ApprovalStatus::new(&window, context.profile()),
+        &handle,
+        &facts,
+        &context,
+        None,
+    )
+    .unwrap();
+    assert!(
+        inbox.get(&orphan.approval_nonce).is_none(),
+        "the CLI forwards the caller's trustline kind"
+    );
+}

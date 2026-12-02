@@ -267,6 +267,14 @@ impl PendingApprovalStore {
         self.payment_recovery.iter().any(|b| b.nonce == nonce)
     }
 
+    /// Whether any recovery binding retains `nonce`, including terminal or
+    /// payload-inconsistent bindings. This read changes no expiry or disposition.
+    /// A bound payload is never an orphan; this query grants no reuse authority.
+    #[must_use]
+    pub fn has_recovery_binding(&self, nonce: &str) -> bool {
+        self.binds_nonce(nonce)
+    }
+
     pub(super) fn close_recovery(&mut self, nonce: &str, disposition: Disposition) {
         if let Some(binding) = self.payment_recovery.iter_mut().find(|b| b.nonce == nonce)
             && (binding.disposition == Disposition::Active || disposition != Disposition::Collected)

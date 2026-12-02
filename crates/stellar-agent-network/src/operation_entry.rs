@@ -51,6 +51,8 @@ use crate::policy_state::{
 };
 use crate::submission_record::{AuditWriterHandle, OperationAttempt};
 
+mod approval_reuse;
+pub use approval_reuse::{ApprovalProducer, ProducerWait};
 mod preparation;
 pub use preparation::{
     Preparation, approval_producer_lock, intent_for_consent, lookup_canonical, preparation_intent,
