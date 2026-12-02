@@ -69,6 +69,79 @@ impl Fixture {
         }
     }
 
+    pub fn protected_testnet_sibling(&self, shared_coordinate: bool) -> Profile {
+        use stellar_agent_core::profile::{ProtectionSetting, schema::PrimaryProviderRecord};
+
+        let signer = KeyringEntryRef::default_signer("protected-test");
+        let nonce = KeyringEntryRef::default_nonce("protected-test");
+        let mut sibling = Profile::builder_testnet_named(
+            "protected-test",
+            &signer.service,
+            &self.account,
+            &nonce.service,
+            &nonce.account,
+        )
+        .rpc_url("https://rpc.example.invalid")
+        .primary_provider(PrimaryProviderRecord::new(
+            "primary-op",
+            "rpc.example.invalid",
+        ))
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .build();
+        if shared_coordinate {
+            sibling.mcp_signer_default = self.profile.mcp_signer_default.clone();
+        }
+        save_to_dir(
+            "protected-test",
+            &sibling,
+            &self.dir.path().join("profiles"),
+        )
+        .unwrap();
+        sibling
+    }
+
+    pub fn invalid_protections_sibling(&self) {
+        let other = stellar_strkey::ed25519::PublicKey([0x77; 32]).to_string();
+        let content = format!(
+            "version = 3\nchain_id = \"stellar:testnet\"\nprotections = \"unknown-level\"\n\
+             [mcp_signer_default]\nservice = \"stellar-agent-signer-bad-prot\"\naccount = \"{other}\"\n"
+        );
+        std::fs::write(
+            self.dir.path().join("profiles").join("bad-prot.toml"),
+            content,
+        )
+        .unwrap();
+    }
+
+    /// Installs keyring read traps on the selected profile's identity, audit,
+    /// and signer seed entries, returning their combined read count.
+    pub fn trap_all_keyring_reads(&self) -> Arc<AtomicUsize> {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let identity = signer_identity_entry_ref(&self.profile.mcp_signer_default);
+        let hooks = [
+            &self.profile.mcp_signer_default,
+            &identity,
+            &self.profile.audit_log_hash_chain_key_id,
+        ]
+        .into_iter()
+        .map(|entry| {
+            let count = Arc::clone(&reads);
+            stellar_agent_test_support::keyring_mock::ReadHook::new(
+                &entry.service,
+                &entry.account,
+                Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+        })
+        .collect();
+        stellar_agent_test_support::keyring_mock::install_with_read_hooks(hooks).unwrap();
+        self.seed_signer();
+        self.seed_audit();
+        reads.store(0, Ordering::SeqCst);
+        reads
+    }
+
     pub fn mainnet_sibling(&self, shared_coordinate: bool) -> Profile {
         let signer = KeyringEntryRef::default_signer("main");
         let nonce = KeyringEntryRef::default_nonce("main");

@@ -776,7 +776,7 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&root, &mut files);
-    let mut actual = BTreeMap::<(String, String), [usize; 4]>::new();
+    let mut actual = BTreeMap::<(String, String), [usize; 5]>::new();
     for path in files {
         let relative = relative_path(&path, &root);
         let source = std::fs::read_to_string(&path).expect("source");
@@ -801,6 +801,7 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
                     "ledger_signer_after_preflight(",
                 ],
                 &["runtime_signer_preflight("],
+                &["runtime_env_signer_preflight("],
                 &["require_enrolled_signer("],
             ]
             .iter()
@@ -820,52 +821,64 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
         (
             "commands/profile/enroll_signer.rs",
             "run_with_dependencies",
-            [1, 0, 0, 0],
+            [1, 0, 0, 0, 0],
         ),
         (
             "commands/profile/enroll_owner_key.rs",
             "run_with_dependencies",
-            [1, 0, 0, 0],
+            [1, 0, 0, 0, 0],
         ),
         (
             "common/signer_ceremony.rs",
             "resolve_software_signer_from_env",
-            [1, 0, 0, 0],
+            [1, 0, 0, 0, 0],
         ),
         (
             "common/signer_ceremony.rs",
             "software_signer_after_preflight",
-            [1, 0, 0, 0],
+            [1, 0, 0, 0, 0],
         ),
         (
             "common/signer_ceremony.rs",
             "hardware_signer_after_preflight",
-            [1, 0, 0, 0],
+            [1, 0, 0, 0, 0],
         ),
         (
             "common/signer_ceremony.rs",
             "ledger_signer_after_preflight",
-            [1, 0, 0, 0],
+            [1, 0, 0, 0, 0],
         ),
-        ("common/signer_ceremony.rs", "ledger_signer", [1, 0, 0, 0]),
-        ("common/signer_ceremony.rs", "mainnet_signer", [1, 0, 0, 0]),
+        (
+            "common/signer_ceremony.rs",
+            "ledger_signer",
+            [1, 0, 0, 0, 0],
+        ),
+        (
+            "common/signer_ceremony.rs",
+            "mainnet_signer",
+            [1, 0, 0, 0, 0],
+        ),
         (
             "common/signer_ceremony.rs",
             "resolve_deployer_keypair",
-            [0, 2, 2, 1],
+            [0, 2, 1, 1, 1],
         ),
-        ("commands/pay.rs", "sign_envelope", [0, 2, 2, 1]),
-        ("commands/claim.rs", "sign_envelope", [0, 2, 2, 1]),
-        ("commands/accounts/create.rs", "sign_envelope", [0, 2, 2, 1]),
+        ("commands/pay.rs", "sign_envelope", [0, 2, 1, 1, 1]),
+        ("commands/claim.rs", "sign_envelope", [0, 2, 1, 1, 1]),
+        (
+            "commands/accounts/create.rs",
+            "sign_envelope",
+            [0, 2, 1, 1, 1],
+        ),
         (
             "commands/smart_account/common.rs",
             "resolve_signer_for_role",
-            [0, 2, 2, 1],
+            [0, 2, 1, 1, 1],
         ),
         (
             "commands/smart_account/execute.rs",
             "resolve_rule_signer",
-            [0, 1, 1, 1],
+            [0, 1, 0, 1, 1],
         ),
     ]
     .into_iter()
@@ -875,6 +888,19 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
         actual, expected,
         "every resolver and enrollment exception has an exact file/function census"
     );
+    let ceremony =
+        std::fs::read_to_string(root.join("common/signer_ceremony.rs")).expect("ceremony source");
+    for entry in [
+        "pub(crate) fn runtime_env_signer_preflight(",
+        "pub(crate) fn from_flags_for(",
+    ] {
+        stellar_agent_test_support::source_order::assert_calls_in_order(
+            "common/signer_ceremony.rs",
+            &ceremony,
+            entry,
+            &["check_runtime_signer_source("],
+        );
+    }
     let file = "commands/smart_account/execute.rs";
     let source = std::fs::read_to_string(root.join(file)).expect("execute source");
     stellar_agent_test_support::source_order::assert_calls_in_order(

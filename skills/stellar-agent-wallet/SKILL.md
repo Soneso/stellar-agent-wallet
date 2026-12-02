@@ -381,10 +381,10 @@ commit actions. See `references/toolsets-feature.md`.
   own risk. Before the first mainnet write of a session, confirm that
   the operator intends mainnet, and suggest a testnet run and a small amount.
 
-- `profile.key_scope_conflict` refuses mainnet startup or CLI reconciliation
-  for shared or invalid key scope; testnet logs a warning. Do not retry under
-  another profile. Follow the named recovery in
-  [troubleshooting](references/troubleshooting.md).
+- `profile.key_scope_conflict` refuses protected-profile startup or CLI
+  reconciliation (mainnet and protected testnet) for shared or invalid key
+  scope; standard testnet logs a warning. Do not retry under another profile.
+  Follow the named recovery in [troubleshooting](references/troubleshooting.md).
 - The submit layer does not trust the declared network. It asks the RPC endpoint
   which network it serves and which protocol it runs, binds the submission to
   that answer, then verifies every signature on the envelope against it. The

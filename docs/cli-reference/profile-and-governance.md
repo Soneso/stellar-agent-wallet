@@ -22,7 +22,7 @@ The loader still applies the overlay classes on that read.
 | `profile.network_flag_mismatch` | `--network` differs from the loaded chain. Remove the flag or select a profile on that chain. |
 | `auth.enrolled_signer_unpinned` | A protected profile's enrolled pin is a placeholder or malformed. Correct a malformed `mcp_signer_default.account`, then run `stellar-agent profile enroll-signer --profile <name>`. |
 | `auth.enrolled_signer_mismatch` | The derived key differs from the enrolled identity. Use the enrolled seed, Ledger account, or keyring entry. |
-| `auth.enrolled_identity_unusable` | The identity is missing, malformed, inconsistent with the pin or stored profile, or fails its binding. `missing` means no record beside the seed, as an interrupted enrollment leaves it; `bound_elsewhere` means another profile or chain; `unbound` means no owner binding for a protected profile; `owner_required` means the protected check ran without an established owner; `owner_mismatch` means another owner; `binding_signature_invalid` means the owner signature does not verify. `public_key_mismatch` means the source is not the enrolled signer; `fee_source_mismatch` means a fee bump's fee source is not. The message names the remedy for its reason. For `public_key_mismatch` and `fee_source_mismatch` it names the enrolled signer address: pass that address as the source. On the CLI it also names the verb's source flag: `--source` on `pay` and `claim`, `--from` on `trustline`, and `--sponsor` on `accounts create`. For `missing`, `malformed`, `unsupported_version`, `malformed_key`, and `unsupported_role` it names `stellar-agent profile enroll-signer --profile <NAME> --repair-identity`. For `unbound`, `owner_mismatch`, and `binding_signature_invalid` it names `stellar-agent profile bind-signer --profile <NAME> --owner-secret-env <VAR>` for mainnet; run it with the established owner. Protected-testnet binding is unavailable until its ceremony is delivered. The other reasons name no command. Use the original profile for a foreign binding. |
+| `auth.enrolled_identity_unusable` | The identity is missing, malformed, inconsistent with the pin or stored profile, or fails its binding. `missing` means no record beside the seed, as an interrupted enrollment leaves it; `bound_elsewhere` means another profile or chain; `unbound` means no owner binding for a protected profile; `owner_required` means the protected check ran without an established owner; `owner_mismatch` means another owner; `binding_signature_invalid` means the owner signature does not verify. `public_key_mismatch` means the source is not the enrolled signer; `fee_source_mismatch` means a fee bump's fee source is not. The message names the remedy for its reason. For `public_key_mismatch` and `fee_source_mismatch` it names the enrolled signer address: pass that address as the source. On the CLI it also names the verb's source flag: `--source` on `pay` and `claim`, `--from` on `trustline`, and `--sponsor` on `accounts create`. For `missing`, `malformed`, `unsupported_version`, `malformed_key`, and `unsupported_role` it names `stellar-agent profile enroll-signer --profile <NAME> --repair-identity`. For `unbound`, `owner_mismatch`, and `binding_signature_invalid` it names `stellar-agent profile bind-signer --profile <NAME> --owner-secret-env <VAR>`; run it with the established owner. The other reasons name no command. Use the original profile for a foreign binding. |
 | `profile.mainnet_requires_explicit_profile` | A mainnet profile or a protected testnet profile was selected by the environment or the default source. Supply `--profile <name>`. |
 | `profile.protected_writes_unavailable` | A protected testnet profile (`protections = "mainnet-equivalent"`) refuses every action that signs or submits, and every MCP tool that is not read-only. |
 
@@ -206,9 +206,9 @@ occupy one memory-locked page when the lock succeeds. The input snapshot itself
 is zeroizing but not locked. The [memory protection limits](../concepts.md#key-custody-and-the-unlock-window)
 apply to the ceremony.
 The seed is never printed, logged, or returned. Locally decidable identity refusals
-(including expected address, raw pin, reserved coordinate, and mainnet service)
-precede keyring initialization. Enrollment remains an operator ceremony in both
-builds and grants no runtime write authority.
+(including expected address, raw pin, reserved coordinate, and canonical protected-profile
+signer service) precede keyring initialization. Enrollment remains an operator ceremony in
+both builds and grants no runtime write authority.
 
 - `--secret-env <VAR>` (required unless `--repair-identity`): name of the environment variable holding the signer's `S...` strkey. The flag takes the variable name, never the secret.
 - `--profile <NAME>`: profile whose `mcp_signer_default` entry is written (default: `STELLAR_AGENT_PROFILE`, else `default`). Loading a mainnet profile or a protected testnet profile requires an explicit `--profile <NAME>`.
@@ -222,9 +222,9 @@ The coordinate's `account` field is the signer identity: `signer_from_keyring` v
 {"ok":true,"data":{"profile":"default","enrolled":true,"public_address":"G...","keyring_service":"stellar-agent-signer-default","keyring_account":"G...","replaced":false,"account_populated":true,"identity_keyring_account":"enrolled-identity"},"request_id":"..."}
 ```
 
-After the seed, enrollment writes the signer identity record `{"v":2,"public_key":"G...","role":"agent","profile":"<name>","chain":"<CAIP-2>"}` at the same keyring service, account `enrolled-identity`. Mainnet authorization reads the enrolled key from this record, never from the seed. Success is reported only after the record is written. When that write fails, the seed and the pin stay as written and the command exits `1` with `profile.enroll_signer_identity_incomplete`, naming the repair below. Before any write, enrollment refuses a record bound to another profile or chain with `enroll_signer.identity_bound_elsewhere`, including with `--force`. Mainnet also requires the canonical signer service, otherwise `enroll_signer.coordinate_not_canonical`. An admitted `--force` replacement removes the identity record before it writes the seed. If the removal succeeds and the seed write fails, the command exits `1` with the same code and leaves the seed coordinate unchanged. A previous seed kept there can be repaired with the repair below when it derives to the pinned address, or replaced by a re-run with `--force`. With no previous seed, a plain re-run enrolls. When the removal finds no record, a failed seed write reports its keyring error code.
+After the seed, enrollment writes the signer identity record `{"v":2,"public_key":"G...","role":"agent","profile":"<name>","chain":"<CAIP-2>"}` at the same keyring service, account `enrolled-identity`. Protected authorization reads the enrolled key from this record, never from the seed. Success is reported only after the record is written. When that write fails, the seed and the pin stay as written and the command exits `1` with `profile.enroll_signer_identity_incomplete`, naming the repair below. Before any write, enrollment refuses a record bound to another profile or chain with `enroll_signer.identity_bound_elsewhere`, including with `--force`. Protected profiles also require the canonical signer service, otherwise `enroll_signer.coordinate_not_canonical`. On protected profiles, successful enrollment includes `profile bind-signer` in `next_steps`. An admitted `--force` replacement removes the identity record before it writes the seed. If the removal succeeds and the seed write fails, the command exits `1` with the same code and leaves the seed coordinate unchanged. A previous seed kept there can be repaired with the repair below when it derives to the pinned address, or replaced by a re-run with `--force`. With no previous seed, a plain re-run enrolls. When the removal finds no record, a failed seed write reports its keyring error code.
 
-`--repair-identity` writes the record for an existing enrollment. It checks the raw pin and any expected address before keyring initialization, then classifies one stored identity snapshot before reading the seed. An absent record or matching v2 record permits the seed check; the seed must derive to the pin. It writes only an absent record; the seed and the profile file are never written. A v2 record that names this profile, chain and pinned key is left as it is, and the command reports `written: false`. A stored record that names another key, another role, or contains malformed data refuses with `enroll_signer.identity_conflict` and is left as it is; the repair writes nothing. Remove that entry, then run the repair again. A version 1 record refuses with `enroll_signer.identity_conflict`, because a seed cannot prove its owner. On standard testnet it needs a new enrollment with `--force`; on mainnet it needs `profile bind-signer`. Enrollment on protected testnet can also create a fresh owner-free record, but owner binding and runtime writes remain unavailable. A keyring read failure retains its keyring error code.
+`--repair-identity` writes the record for an existing enrollment. It checks the canonical protected signer service, raw pin, and any expected address before keyring initialization, then classifies one stored identity snapshot before reading the seed. An absent record or matching v2 record permits the seed check; the seed must derive to the pin. It writes only an absent record; the seed and the profile file are never written. A v2 record that names this profile, chain and pinned key is left as it is, and the command reports `written: false`. A stored record that names another key, another role, or contains malformed data refuses with `enroll_signer.identity_conflict` and is left as it is; the repair writes nothing. Remove that entry, then run the repair again. A version 1 record refuses with `enroll_signer.identity_conflict`, because a seed cannot prove its owner. On standard testnet it needs a new enrollment with `--force`; on protected profiles it needs `profile bind-signer`. Protected-testnet enrollment and binding remain operator ceremonies in both builds, while runtime writes remain latched. A keyring read failure retains its keyring error code.
 
 ```bash
 stellar-agent profile enroll-signer --profile default --repair-identity
@@ -248,12 +248,13 @@ Exits `1` on refusal:
 - A keyring error: the platform keyring is unavailable, or `--repair-identity` found no stored seed.
 
 Both protected chains require enrolled identity at runtime signer resolution.
-Mainnet `pay`, `claim` and
+Protected profiles refuse runtime environment seeds with `validation.mainnet_secret_env_refused`
+before identity preflight, keyring reads, or requests. Mainnet `pay`, `claim`, and
 `accounts create` sign with the enrolled seed in the keyring when no signer flag
-is given and refuse `--secret-env`. `profile enroll-signer` accepts
-`--secret-env` only. It derives the public address and stores the seed from one
-zeroizing environment snapshot; unset the variable afterward. A Ledger key cannot
-be enrolled as the mainnet signer.
+is given; protected-testnet runtime writes remain latched. `profile enroll-signer`
+accepts `--secret-env` only. It derives the public address and stores the seed from
+one zeroizing environment snapshot; unset the variable afterward. A Ledger key cannot
+be enrolled as a protected signer.
 `auth.enrolled_identity_unusable` identifies an unusable enrolled proof.
 
 ### `profile bind-signer`
@@ -263,22 +264,31 @@ stellar-agent profile bind-signer --profile operator --owner-secret-env WALLET_O
 unset WALLET_OWNER_SK
 ```
 
-Binds an enrolled mainnet signer to its profile, chain, seed coordinate and
-established owner. Both flags are required: `--profile <NAME>` selects the
-profile and `--owner-secret-env <VAR>` names the environment variable holding
-the owner's S-strkey. The owner signs the binding through the protected seed
-ceremony. The agent seed is never read. A valid binding to this owner stays
-unchanged and returns `bound: false`; a write returns `bound: true`.
+Binds an enrolled signer on a profile with mainnet protections (mainnet or protected
+testnet) to its profile, chain, seed coordinate, and established owner. Both flags
+are required: `--profile <NAME>` selects the profile and `--owner-secret-env <VAR>`
+names the environment variable holding the owner's S-strkey. Binding is an operator
+ceremony available in both builds and grants no runtime write authority;
+protected-testnet runtime writes remain latched.
+
+Validation of profile protection, canonical signer service, and pinned G-strkey
+precedes keyring initialization, owner-env reads, metadata reads, and locking. The
+owner signs the binding through the protected seed ceremony, and legacy owner-entry
+bytes stay in zeroizing memory. The agent seed is never read. The command reads the
+identity record before locking for early conflict refusal, then rereads and
+revalidates it under the window-state lock before idempotency checks or writes. A
+valid binding to this owner stays unchanged and returns `bound: false`; a write
+returns `bound: true`.
 
 The signer service must be `stellar-agent-signer-<NAME>` and its account must
 pin a G-strkey. The record must name that key, and any v2 binding must name
 this profile and chain. The owner seed must match the policy pin's owner when
-a pin exists, otherwise the enrolled owner public key. A profile rename or
-copy cannot adopt the signer's binding.
+a pin exists; the enrolled owner public key is used only when no pin exists. A
+profile rename or copy cannot adopt the signer's binding.
 
 The five binding refusals are:
 
-- `profile.bind_signer_mainnet_required`: the profile is not mainnet.
+- `profile.bind_signer_mainnet_required`: the profile does not have mainnet protections.
 - `profile.bind_signer_coordinate_not_canonical`: the signer service is not canonical.
 - `profile.bind_signer_record_conflict`: the account is not a G-strkey pin, the record is absent or malformed, or it names another key, profile or chain.
 - `profile.bind_signer_owner_mismatch`: the owner seed differs from the established owner.
@@ -296,7 +306,8 @@ Mainnet setup runs `enroll-signer`, `enroll-owner-key`, `sign-policy`,
 `enable-mainnet` checks the signer binding: an unbound signer fails its
 `enrolled_signer` check, which names the `bind-signer` command. Existing
 mainnet enrollments need `bind-signer` once before signing or starting an
-enabled MCP server.
+enabled MCP server. Protected testnet also admits `bind-signer` after signer
+and owner enrollment, while runtime writes stay latched.
 
 ### `profile enroll-rpc-credential`
 
@@ -909,7 +920,7 @@ A further rotation subcommand, `profile rotate-counterparty-key <NAME>`, rotates
 Each rotation exits `1` with `validation.profile_not_found` if the profile does not exist, or with a keyring error if the platform keyring is unavailable.
 
 Keyring references also pass the [profile key-scope check](../profiles.md#file-location-and-selection).
-It refuses mainnet conflicts with `profile.key_scope_conflict` and warns on testnet.
+It refuses protected profiles (mainnet and protected testnet) with `profile.key_scope_conflict` and warns on standard testnet.
 
 ### `profile reset-window-state <NAME> --reason <REASON>`
 

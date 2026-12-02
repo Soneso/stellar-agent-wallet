@@ -56,16 +56,17 @@ value or either profile name. Recover by creating the second profile with
 profile: it is what you read to find the offending field.
 
 After name reconciliation, the CLI and the MCP server compare keyring entries with sibling
-profile files in the same profiles directory. Mainnet conflicts refuse with
-`profile.key_scope_conflict`; testnet conflicts warn and keep the verb's behavior.
+profile files in the same profiles directory. Protected profile conflicts (mainnet and
+protected testnet) refuse with `profile.key_scope_conflict`; standard testnet conflicts
+warn and keep the verb's behavior.
 The check includes wallet keys, provider credentials and derived entries.
 Provider credentials may share with other provider credentials, but cannot share
 with wallet or derived entries. Two fields in one profile cannot name one entry,
 and the owner account must be `default`. Explicit wallet references must be set
 in the file; an out-of-scope overlay is a conflict.
-A mainnet profile's `policy_window_state_key_id` must name its default entry,
+A protected profile's `policy_window_state_key_id` must name its default entry,
 `stellar-agent-policy-window-<name>` with account `default`, even when the file
-sets it explicitly. The policy pin and the mainnet enablement nonce sit beside
+sets it explicitly. The policy pin and enablement continuity entries sit beside
 that entry, so another entry would start from an empty pin and nonce.
 Profile commands report [`validation.installation_key_coordinate`](toolsets.md)
 with the field and reserved service for an installation key write, or
@@ -78,14 +79,14 @@ If the sibling claims this profile's canonical entry, correct the sibling file.
 Moving an enrolled reference orphans its stored key; enroll or rotate at the new
 entry before use. An unreadable sibling warns and is skipped on both chains, except for message
 signing, which refuses it with `profile.key_scope_conflict` on every chain.
-An unreadable selected document or profiles directory refuses on mainnet and
-warns on testnet. `profile show` still displays the document for diagnosis.
+An unreadable selected document or profiles directory refuses on protected profiles and
+warns on standard testnet. `profile show` still displays the document for diagnosis.
 
 Message signing refuses signer-scope conflicts on every chain with
 `profile.key_scope_conflict`. This includes the signer's enrolled identity entry
-and a signer account matching a mainnet sibling (`mainnet_signer_identity`).
-An unreadable sibling, selected document, or profiles directory also refuses
-message signing. Both message tools reject an `mcp_signer_default` overlay with
+and a signer account matching a sibling profile with mainnet protections (`mainnet_signer_identity`).
+An unreadable sibling (including one with an invalid `protections` setting), selected document,
+or profiles directory also refuses message signing. Both message tools reject an `mcp_signer_default` overlay with
 `profile.non_overlayable_field`, even on testnet. Other tools on a standard
 testnet profile retain the overlay behavior. The comparison covers the selected data root; the keyring
 entry remains the custody boundary for keys accessible outside that root.
@@ -95,7 +96,7 @@ caps (`per_period_cap`, `rate_limit`, and their bundle forms) accumulate in a
 per-profile store keyed on the profile's `policy_window_state_key_id`. A copy
 that keeps that field shares the original's anti-rollback counter while
 pointing at a store file that does not exist, so every value-moving command
-can refuse on its generation check. Mainnet key-scope reconciliation already
+can refuse on its generation check. Protected-profile key-scope reconciliation already
 refuses the shared entry. A copy without the field starts a fresh, empty window;
 the original's spend does not count against it. Neither is a way to inherit or reset a spend window on
 purpose. Use `profile init` for a new profile and `profile reset-window-state`
@@ -304,7 +305,8 @@ The identity beside the seed names its profile and actual chain. Both protected
 chains require an independently established owner and that owner's signature
 over the binding and seed coordinate before signer access, in either build.
 Message signing on every chain refuses a binding to another profile or chain.
-Binding or rebinding an enrolled mainnet signer requires the owner's seed to sign its identity binding.
+Binding or rebinding an enrolled signer on a profile with mainnet protections
+requires the owner's seed to sign its identity binding.
 The owner key must differ from the signer key.
 
 ### Thresholds and fees
@@ -648,7 +650,7 @@ They hold public data; the pool master seed stays in the keyring.
 
 ### `[wallet]` block
 
-These controls apply to every CLI seed read from a `--*-secret-env` variable, including testnet `pay`, `claim`, and `accounts create`; on a mainnet profile those verbs refuse `--secret-env` and sign with the enrolled seed in the keyring. Keyring signers, the Ledger, and the MCP server never enter the unlock window. The zero-config testnet profile uses the `"warn"` posture and a 30-second TTL.
+These controls apply to every CLI seed read from a `--*-secret-env` variable on standard testnet profiles, including `pay`, `claim`, and `accounts create`. Runtime signing on protected profiles (mainnet and protected testnet) refuses environment seeds; mainnet `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is passed. Keyring signers, the Ledger, and the MCP server never enter the unlock window. The zero-config testnet profile uses the `"warn"` posture and a 30-second TTL.
 
 Controls the [unlock window](concepts.md): the period in which the unlocked
 wallet hands out its 32-byte signing seed. The seed stays in its zeroize-on-drop
@@ -1002,12 +1004,13 @@ unset WALLET_SK
 
 Enrollment derives the public address and stores the seed from one zeroizing
 environment snapshot, with a v2 identity naming the actual profile and chain.
-On mainnet, after `sign-policy`,
-run `profile bind-signer --profile <name> --owner-secret-env <VAR>` before
-`enable-mainnet` to add the established owner's signature. Version 1 identities
-need this owner ceremony on mainnet; standard testnet warns until enrollment
-writes a profile binding. Protected testnet requires owner-bound runtime evidence
-in both builds, but its binding ceremony and runtime writes remain unavailable. What happens to `[mcp_signer_default] account` depends on its current
+On protected profiles (mainnet and protected testnet), run
+`profile bind-signer --profile <name> --owner-secret-env <VAR>` with the
+established owner's seed to add the owner's signature; on mainnet run it before
+`enable-mainnet`. Version 1 identities need this owner ceremony on protected
+profiles; standard testnet warns until enrollment writes a profile binding.
+Binding is an operator ceremony in both builds and grants no runtime write
+authority; protected testnet runtime writes remain latched. What happens to `[mcp_signer_default] account` depends on its current
 value: a profile fresh from `profile init` (and a v1-migrated profile that
 still carries it) holds the
 placeholder `"default"`, which enrollment overwrites in place with the derived

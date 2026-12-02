@@ -6,9 +6,10 @@
 //! ## Mode A — sponsored `CreateAccount`
 //!
 //! Required flags: `--sponsor <G-strkey>` and `--starting-balance <amount>`.
-//! On testnet a signer source (`--secret-env <VAR>` or `--sign-with-ledger`)
-//! is required; on a mainnet profile no signer flag signs with the enrolled
-//! seed in the keyring and `--secret-env` is refused.
+//! On standard testnet a signer source (`--secret-env <VAR>` or
+//! `--sign-with-ledger`) is required. Protected profiles refuse
+//! `--secret-env` before identity preflight; on mainnet, omitting signer
+//! flags signs with the enrolled seed in the keyring.
 //!
 //! The new account public key is supplied as a positional `<new-G-strkey>`
 //! argument OR generated in-process with `--generate`. The sponsor's public
@@ -181,7 +182,8 @@ use crate::common::profile_access::{
 use crate::common::render::{render_json, sanitize_for_table};
 use crate::common::signer_ceremony::{
     MainnetSignerChoice, SignerCeremonyOutcome, ledger_signer_after_preflight,
-    require_enrolled_signer, runtime_signer_preflight, software_signer_after_preflight,
+    require_enrolled_signer, runtime_env_signer_preflight, runtime_signer_preflight,
+    software_signer_after_preflight,
 };
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 use stellar_agent_network::operational::read_within_readiness_deadline;
@@ -1228,22 +1230,12 @@ async fn sign_envelope(
                     .await?
             }
             (false, Some(var_name)) => {
-                let identity = runtime_signer_preflight(
-                    profile_name,
-                    profile,
-                    stellar_agent_network::keyring::EnrolledRole::Agent,
-                    Some((sponsor, "--sponsor")),
-                )?;
+                let identity = runtime_env_signer_preflight(profile)?;
                 let SignerCeremonyOutcome {
                     signer,
                     mlock_degradation: _,
-                } = software_signer_after_preflight(
-                    &identity,
-                    var_name,
-                    "create-account-commit",
-                    profile,
-                )
-                .await?;
+                } = software_signer_after_preflight(&identity, var_name, "create-account-commit")
+                    .await?;
                 let derived = signer.public_key().await?.to_string().to_string();
                 if derived != sponsor {
                     return Err(AuthError::SignerKeyMismatch {
@@ -2009,7 +2001,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::common::signer_ceremony::test_fixtures::{
         EnrolledPin, assert_enrolled_mainnet_signing_outcome, enrolled_mainnet_profile,
-        enrolled_test_g, enrolled_test_secret,
+        enrolled_test_g,
     };
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
 
@@ -3417,14 +3409,20 @@ pub(crate) mod tests {
         );
     }
 
-    #[allow(unsafe_code, reason = "serialized test seed variable")]
     async fn enrolled_signing_case(pin: EnrolledPin) {
+        use crate::common::signer_ceremony::{
+            set_ledger_signer_factory, test_fixtures::enrolled_test_ledger_factory,
+        };
+
         let g = enrolled_test_g();
-        let var = "ENROLLED_ACCOUNTS_CREATE_TEST_SEED";
-        unsafe {
-            std::env::set_var(var, enrolled_test_secret());
-        }
         let profile = enrolled_mainnet_profile(pin);
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let observed = calls.clone();
+        let base = enrolled_test_ledger_factory();
+        let _ledger = set_ledger_signer_factory(std::rc::Rc::new(move |idx, src| {
+            observed.set(observed.get() + 1);
+            base(idx, src)
+        }));
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(CreateBuildRpcResponder::new(
@@ -3438,7 +3436,7 @@ pub(crate) mod tests {
             .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
         let mut args = minimal_sponsored_args();
         args.sponsor = Some(g.clone());
-        args.secret_env = Some(var.into());
+        args.sign_with_ledger = true;
         args.fee = Some("100".into());
         let client = context.primary_client().expect("routed mock client");
         let (_, selection) = select_create_fee(&client, &args).await.unwrap();
@@ -3452,9 +3450,10 @@ pub(crate) mod tests {
         )
         .expect("build against mock");
         let result = sign_envelope(&context, &args, &built, &g, &profile, "enrolled").await;
-        unsafe {
-            std::env::remove_var(var);
-        }
+        assert_eq!(
+            calls.get(),
+            usize::from(matches!(pin, EnrolledPin::Derived))
+        );
         assert_enrolled_mainnet_signing_outcome(pin, result);
     }
 
@@ -3487,11 +3486,13 @@ pub(crate) mod tests {
 
     /// A sponsor that disagrees with public enrollment refuses before key access,
     /// and the message names `--sponsor`.
-    #[allow(unsafe_code, reason = "serialized test seed variable")]
     #[tokio::test]
     #[serial_test::serial]
     async fn signer_key_mismatch_names_sponsor() {
-        use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
+        use crate::common::signer_ceremony::{
+            set_ledger_signer_factory, signer_resolutions_on_this_thread,
+            test_fixtures::enrolled_test_ledger_factory,
+        };
 
         let resolutions = signer_resolutions_on_this_thread();
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3501,11 +3502,14 @@ pub(crate) mod tests {
         let other = stellar_strkey::ed25519::PublicKey([7; 32])
             .to_string()
             .to_string();
-        let var = "SIGNER_MISMATCH_ACCOUNTS_CREATE_TEST_SEED";
-        unsafe {
-            std::env::set_var(var, enrolled_test_secret());
-        }
         let profile = enrolled_mainnet_profile(EnrolledPin::Derived);
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let observed = calls.clone();
+        let base = enrolled_test_ledger_factory();
+        let _ledger = set_ledger_signer_factory(std::rc::Rc::new(move |idx, src| {
+            observed.set(observed.get() + 1);
+            base(idx, src)
+        }));
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(CreateBuildRpcResponder::new(
@@ -3519,7 +3523,7 @@ pub(crate) mod tests {
             .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
         let mut args = minimal_sponsored_args();
         args.sponsor = Some(g.clone());
-        args.secret_env = Some(var.into());
+        args.sign_with_ledger = true;
         args.fee = Some("100".into());
         let client = context.primary_client().expect("routed mock client");
         let (_, selection) = select_create_fee(&client, &args).await.unwrap();
@@ -3533,11 +3537,9 @@ pub(crate) mod tests {
         )
         .expect("build against mock");
         let result = sign_envelope(&context, &args, &built, &other, &profile, "enrolled").await;
-        unsafe {
-            std::env::remove_var(var);
-        }
         let err = result.expect_err("a source outside the enrolled evidence must be refused");
         assert_eq!(signer_resolutions_on_this_thread(), resolutions);
+        assert_eq!(calls.get(), 0);
         assert!(matches!(
             err,
             WalletError::Auth(AuthError::EnrolledIdentityUnusable {

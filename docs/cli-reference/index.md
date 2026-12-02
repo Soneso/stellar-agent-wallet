@@ -95,7 +95,7 @@ A `NOT_FOUND` answer alone neither allows a retry nor releases the spending rese
 
 Signing commands take a mutually exclusive signer-source group. Exactly one source is selected:
 
-- The secret-env flag: the name of an environment variable holding the source account S-strkey. Set the variable as [Pass a secret seed](../getting-started.md#pass-a-secret-seed) shows; pass the variable name, never the secret itself. Its spelling is `--secret-env` on `pay`, `claim` and `accounts create`, `--deployer-secret-env` on `accounts deploy-c`, and `--signer-secret-env` on the `smart-account` commands; the per-group pages give the exact spelling. On a mainnet profile `pay`, `claim` and `accounts create` refuse `--secret-env` with `validation.mainnet_secret_env_refused` and, without a signer flag, sign with the enrolled seed in the keyring.
+- The secret-env flag: the name of an environment variable holding the source account S-strkey. Set the variable as [Pass a secret seed](../getting-started.md#pass-a-secret-seed) shows; pass the variable name, never the secret itself. Its spelling is `--secret-env` on `pay`, `claim`, and `accounts create`, `--deployer-secret-env` on `accounts deploy-c` and `smart-account deploy-*`, `--signer-secret-env` on the `smart-account` commands, and `--rule-signer-ed25519-secret-env` on `smart-account execute`; the per-group pages give the exact spelling. Protected profiles (mainnet and protected testnet) refuse runtime environment seeds with `validation.mainnet_secret_env_refused` before identity preflight, keyring reads, or requests. On mainnet, `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is given; protected-testnet runtime writes remain latched.
 - `--sign-with-ledger`: sign with a connected Ledger hardware device.
 - `--account-index <INDEX>`: the BIP-44 account index for the Ledger derivation path. Default `0`.
 
@@ -117,10 +117,11 @@ A signing command refuses before any signature or send when its signer source fa
 - the named variable holds no valid S-strkey: `validation.secret_env_invalid`, which names the variable and never its value;
 - the key's public key is not the account or key the command expects: `auth.signer_key_mismatch`, which reports the derived public key beside the expected value.
 
-`profile.key_scope_conflict` reports shared, self-colliding or out-of-scope
-keyring entries, a non-default owner account, a mainnet window-state entry other
-than the profile's default, or an unreadable comparison input.
-It refuses mainnet reconciliation and warns on testnet. An unreadable sibling
+`profile.key_scope_conflict` reports shared, self-colliding, or out-of-scope
+keyring entries, a non-default owner account, a protected profile's window-state
+entry other than its default, or an unreadable comparison input.
+It refuses reconciliation on protected profiles (mainnet and protected testnet)
+and warns on standard testnet. An unreadable sibling
 only warns. See [profile key scoping](../profiles.md#file-location-and-selection)
 for the two recovery paths. `profile show` remains available for diagnosis.
 

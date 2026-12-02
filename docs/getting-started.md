@@ -295,12 +295,13 @@ unset WALLET_SK
 Every program the shell starts while the variable is set inherits it, so unset
 it before you start anything else from that shell, such as an MCP client.
 
-Mainnet transaction signing never reads an exported seed: on a mainnet
-profile, `pay`, `claim`, and `accounts create` refuse `--secret-env` with
-`validation.mainnet_secret_env_refused` and sign with the enrolled seed in the
-keyring. On a mainnet host, export a seed only for `profile enroll-signer` and
-the owner ceremonies, such as `profile sign-policy` and `profile bind-signer`,
-and unset it when the ceremony is done.
+Runtime signing on protected profiles (mainnet and protected testnet) never reads
+an exported seed and refuses environment-seed flags with
+`validation.mainnet_secret_env_refused`. On a mainnet profile, `pay`, `claim`,
+and `accounts create` sign with the enrolled seed in the keyring when no signer
+flag is given. Export a seed only for `profile enroll-signer` and the owner
+ceremonies, such as `profile sign-policy` and `profile bind-signer`, and unset it
+when the ceremony is done.
 
 In PowerShell 7.1 and later:
 
@@ -659,9 +660,10 @@ Use a build whose version marker is `STELLAR_AGENT_BUILD_MAINNET_WRITE=on`.
 Create a dedicated mainnet profile with its HTTPS endpoint stored in the file.
 Initialize the audit, nonce, attestation, and policy-owner keys, then enroll the
 signer with `profile enroll-signer --secret-env` and unset the variable
-afterward. Mainnet `pay`, `claim`, and `accounts create` take no signer flag,
-which signs with the enrolled seed in the keyring, or `--sign-with-ledger`;
-they refuse `--secret-env`. Mainnet `pay`, `claim`, `trustline`, and sponsored
+afterward. Protected profiles refuse runtime environment seeds. Mainnet `pay`,
+`claim`, and `accounts create` take no signer flag, which signs with the enrolled
+seed in the keyring, or `--sign-with-ledger`. Mainnet `pay`, `claim`, `trustline`,
+and sponsored
 `accounts create` require `--business-id`. A retry with the same id prints the
 stored operation.
 
@@ -876,9 +878,9 @@ Drop zeroizes before unlocking and freeing. The `--sign-with-ledger` path holds 
 
 The window covers the wallet's own copies only. The exported variable stays in
 the environment of the process and of every process the shell starts, for
-their whole life. Mainnet transaction signing therefore refuses `--secret-env` and signs
-with the enrolled seed in the keyring or with a Ledger that holds the enrolled
-key. On Linux the CLI marks
+their whole life. Runtime signing on protected profiles therefore refuses
+environment seeds; mainnet signs with the enrolled seed in the keyring or with a
+Ledger that holds the enrolled key. On Linux the CLI marks
 itself non-dumpable before it starts any thread, so other processes of the same
 user cannot read its memory or environment; the exporting shell is not
 protected. On macOS and Windows the CLI sets no such flag.
@@ -966,9 +968,9 @@ run `profile enable-mainnet`, complete the policy, then run `profile sign-policy
 Then restart the MCP server. CLI entry checks can refuse missing engine,
 verified policy, or enablement before the resolver runs.
 
-Mainnet transaction signing refuses `--secret-env` with
-`validation.mainnet_secret_env_refused`; without a signer flag it signs with the
-enrolled seed in the keyring. A Ledger signer must satisfy the enrolled-identity
+Runtime signing on protected profiles refuses environment seeds with
+`validation.mainnet_secret_env_refused`; on mainnet, omitting a signer flag signs
+with the enrolled seed in the keyring. A Ledger signer must satisfy the enrolled-identity
 requirement. `profile enroll-signer` accepts `--secret-env` only and cannot
 enroll a Ledger key. It derives the public address and stores the seed from one
 zeroizing environment snapshot; unset the variable afterward. Whatever the signer,
