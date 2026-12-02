@@ -864,22 +864,14 @@ impl clap::builder::TypedValueParser for RuleSignerHexFlag {
         arg: Option<&clap::Arg>,
         value: &std::ffi::OsStr,
     ) -> Result<String, clap::Error> {
-        use clap::error::{ContextKind, ContextValue, ErrorKind};
         let flag = arg
             .and_then(clap::Arg::get_long)
             .unwrap_or("expect-rule-signer");
         let refusal = || {
-            let mut error = clap::Error::raw(
-                ErrorKind::ValueValidation,
+            crate::common::usage_refusal(
                 format!("--{flag} must be exactly 64 hexadecimal characters"),
-            );
-            if let Some(long) = arg.and_then(clap::Arg::get_long) {
-                error.insert(
-                    ContextKind::InvalidArg,
-                    ContextValue::String(format!("--{long}")),
-                );
-            }
-            error
+                arg,
+            )
         };
         let value = match value.to_str() {
             Some(value) => value,
