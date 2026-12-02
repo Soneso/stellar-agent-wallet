@@ -199,12 +199,7 @@ async fn consumed_resolver_refusals_precede_expiry_for_another_operation() {
             "consumed nonce reuse precedes expiry: {case}"
         );
         assert_eq!(
-            enabled::check_approval_facts(
-                Some(&facts),
-                &witness,
-                Some(link.operation_id),
-                now
-            ),
+            enabled::check_approval_facts(Some(&facts), &witness, Some(link.operation_id), now),
             Err(MainnetAuthorizationError::Refused(P::ApprovalExpired)),
             "the same operation keeps its expiry refusal: {case}"
         );
@@ -664,7 +659,7 @@ async fn policy_path_reads_no_record() {
 #[test]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
-fn header_preserves_bindings_and_bounds() {
+fn authorization_typed_header_mainnet_compatibility_contract() {
     use super::super::digest::BindingFacts;
     use crate::policy_state::{DomainBinding, MintAuthority, MintRequest};
     let f = current_record_fixture(false);
@@ -730,7 +725,8 @@ fn header_preserves_bindings_and_bounds() {
         &f.enablement,
         None,
         audit,
-    );
+    )
+    .unwrap();
     let mut digest = Sha256::new();
     digest.update(b"stellar-agent-authz-bindings:v1");
     digest.update([1]);
@@ -755,6 +751,23 @@ fn header_preserves_bindings_and_bounds() {
     assert_eq!(header.id, id);
     assert_eq!(header.policy.digest, f.policy.digest());
     assert_eq!(header.signer.public_key, f.signer.public_key());
+    assert_eq!(header.signer.role, super::super::SignerRole::AgentSigner);
+    assert_eq!(
+        header
+            .endpoint
+            .as_ref()
+            .map(|bound| (bound.authority.as_str(), bound.client_id)),
+        Some((endpoint.authority(), endpoint.client_id()))
+    );
+    let _: &crate::Mainnet = &header.chain_marker;
+    assert_eq!(header.chain, f.context.chain());
+    assert_eq!(header.profile, f.context.profile_name());
+    assert_eq!(header.claim.store.path(), f.window.path());
+    assert_eq!(
+        serde_json::to_value(&header.claim.profile).unwrap(),
+        serde_json::to_value(f.context.profile()).unwrap()
+    );
+    assert_eq!(header.enablement_nonce_digest, *f.enablement.nonce_digest());
     let bytes = std::fs::read(f.window.path()).unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
     let record = &value["authorizations"][0];
@@ -841,13 +854,7 @@ fn intent_restart_seam() {
         attempt_index: 1,
     };
     assert!(
-        enabled::check_approval_facts(
-            Some(&facts),
-            &witness,
-            Some(link.operation_id),
-            now
-        )
-        .is_ok()
+        enabled::check_approval_facts(Some(&facts), &witness, Some(link.operation_id), now).is_ok()
     );
     let mint = MintRequest {
         intent_digest: Some(facts.record().intent_digest),
@@ -900,9 +907,11 @@ fn intent_restart_seam() {
         assert!(
             matches!(
                 store.mint_authorization(fx.fixture.profile(), raw),
-                Err(crate::policy_state::WindowStoreError::AuthorizationRefused {
-                    precondition: P::IntentMismatch,
-                })
+                Err(
+                    crate::policy_state::WindowStoreError::AuthorizationRefused {
+                        precondition: P::IntentMismatch,
+                    }
+                )
             ),
             "a public canonical mint refuses IntentMismatch (digest {:?})",
             raw.intent_digest.is_some()
@@ -1024,12 +1033,7 @@ async fn missing_record_refuses_with_its_own_precondition() {
         for _ in 0..2 {
             let mut req = request(&f, &context, &client, &authority);
             req.operation = operation;
-            assert_refused(
-                resolve_tx_sign(req).await,
-                P::ApprovalNotFound,
-                &f,
-                &before,
-            );
+            assert_refused(resolve_tx_sign(req).await, P::ApprovalNotFound, &f, &before);
             assert_eq!(
                 std::fs::read(f.window_path()).ok(),
                 bytes,
@@ -1039,7 +1043,10 @@ async fn missing_record_refuses_with_its_own_precondition() {
     }
     // The entry an older build left keeps its inbox lifecycle.
     let mut store = PendingApprovalStore::open(inbox).unwrap();
-    assert!(store.get(witness.nonce()).is_some(), "the entry stays listed");
+    assert!(
+        store.get(witness.nonce()).is_some(),
+        "the entry stays listed"
+    );
     assert!(
         store
             .reject(
@@ -1237,7 +1244,10 @@ async fn message_branch_state_matrix() {
             }
             Some(expected) => assert_refused(result, expected, &f, &before),
         }
-        let expected_reads = usize::from(!matches!(case, "waiting-ended" | "revoked-expired" | "expired"));
+        let expected_reads = usize::from(!matches!(
+            case,
+            "waiting-ended" | "revoked-expired" | "expired"
+        ));
         assert_eq!(
             facade_calls::count(f.window.path()) - reads,
             expected_reads,
@@ -1432,7 +1442,9 @@ async fn message_mint_leaves_the_operation_waiting() {
         .unwrap()
         .clone();
     assert!(
-        message.get("operation").is_none_or(serde_json::Value::is_null),
+        message
+            .get("operation")
+            .is_none_or(serde_json::Value::is_null),
         "the message authorization stores no operation link"
     );
     let waiting = |f: &ResolverFixture| {
@@ -1452,12 +1464,12 @@ async fn message_mint_leaves_the_operation_waiting() {
         record["state"],
         serde_json::to_value(OperationState::AwaitingApproval).unwrap()
     );
-    assert!(record.get("authority").is_none_or(serde_json::Value::is_null));
     assert!(
-        record["attempts"]
-            .as_array()
-            .is_none_or(Vec::is_empty)
+        record
+            .get("authority")
+            .is_none_or(serde_json::Value::is_null)
     );
+    assert!(record["attempts"].as_array().is_none_or(Vec::is_empty));
     let cap = facts
         .record()
         .consent

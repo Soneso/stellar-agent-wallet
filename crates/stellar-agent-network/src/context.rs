@@ -217,7 +217,7 @@ pub struct MainnetEndpointFlags {
 }
 
 mod sealed {
-    pub trait Chain {}
+    pub trait Chain: Clone {}
 }
 
 /// A sealed actual chain supported by a checked profile snapshot.
@@ -227,12 +227,14 @@ pub trait CheckedChain: sealed::Chain {
 }
 
 /// Stellar Testnet, available in both feature states.
+#[derive(Clone)]
 pub struct Testnet {
     _private: (),
 }
 
 /// Stellar Mainnet, whose value can only be minted by checked construction.
 #[cfg(feature = "mainnet-write")]
+#[derive(Clone)]
 pub struct Mainnet {
     _private: (),
 }
@@ -249,7 +251,16 @@ pub struct Mainnet {
 /// use stellar_agent_network::Mainnet;
 /// fn impossible(value: Mainnet) -> ! { match value {} }
 /// ```
+/// Mainnet test helpers remain absent in this build:
+/// ```compile_fail,E0432
+/// use stellar_agent_network::mainnet::test_support;
+/// ```
+/// ```compile_fail,E0599
+/// use stellar_agent_network::mainnet::authorization::MainnetTxSignAuthorization;
+/// let _ = MainnetTxSignAuthorization::for_crate_tests;
+/// ```
 #[cfg(not(feature = "mainnet-write"))]
+#[derive(Clone)]
 pub enum Mainnet {}
 
 impl sealed::Chain for Testnet {}
@@ -435,6 +446,11 @@ impl MainnetWriteContext {
 }
 
 impl<C: CheckedChain> CheckedWriteContext<C> {
+    /// Retains the checked chain evidence for an owned authorization header.
+    pub(crate) fn chain_marker(&self) -> C {
+        self._chain.clone()
+    }
+
     fn from_selected(
         chain: C,
         merged: &Profile,

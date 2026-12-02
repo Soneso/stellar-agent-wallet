@@ -670,7 +670,7 @@ async fn unrestricted_resolution_keeps_literal_singleton_facts() {
     assert_eq!(auth.expires_at_ms(), f.now + 60_000);
     assert_eq!(
         f.wire()["authorizations"][0]["bindings_digest"],
-        stellar_agent_core::hex::encode(&auth.0.header.bindings_digest),
+        stellar_agent_core::hex::encode(&auth.header.bindings_digest),
         "the unrestricted stored binding is the returned authorization binding"
     );
     assert_eq!(

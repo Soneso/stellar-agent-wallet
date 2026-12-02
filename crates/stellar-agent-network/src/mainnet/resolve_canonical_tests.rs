@@ -486,11 +486,11 @@ async fn canonical_resolver_binds_intent_and_envelope() {
         .await
         .unwrap();
     assert_eq!(
-        auth.0.header.intent_digest,
+        auth.header.intent_digest,
         Some(*fx.intent.digest().as_bytes())
     );
-    assert_eq!(auth.0.header.operation, Some(fx.link));
-    assert_eq!(auth.0.header.predecessor, None);
+    assert_eq!(auth.header.operation, Some(fx.link));
+    assert_eq!(auth.header.predecessor, None);
     auth.check_unsigned_envelope(&approval_subject_classic(&fx.f.envelope))
         .unwrap();
     let other = fx.envelope_at(fx.f.now, 2);
@@ -794,7 +794,7 @@ async fn rebuilt_policy_governs() {
             let auth = result.unwrap();
             assert_eq!(
                 matches!(
-                    auth.0.header.authority,
+                    auth.header.authority,
                     super::super::super::authorization::AuthorityBinding::Approval(_)
                 ),
                 approval,
@@ -1034,21 +1034,21 @@ async fn canonical_header_binds_attempt_and_intent() {
             .unwrap();
         let expected = match field {
             "intent" => {
-                auth.0.header.intent_digest = Some([0xff; 32]);
+                auth.header.intent_digest = Some([0xff; 32]);
                 P::IntentMismatch
             }
             "operation" => {
-                auth.0.header.operation = None;
+                auth.header.operation = None;
                 P::BindingMismatch
             }
             _ => {
-                auth.0.header.predecessor = Some(AuthorizationId::from_bytes([0xff; 32]));
+                auth.header.predecessor = Some(AuthorizationId::from_bytes([0xff; 32]));
                 P::PredecessorMismatch
             }
         };
         let before = fx.f.wire();
         assert!(
-            matches!(auth.0.header.claim(), Err(MainnetAuthorizationError::Refused(p)) if p == expected),
+            matches!(auth.header.claim(), Err(MainnetAuthorizationError::Refused(p)) if p == expected),
             "header lineage claim: {field}"
         );
         assert_eq!(fx.f.wire(), before);
@@ -1067,7 +1067,7 @@ async fn canonical_header_binds_attempt_and_intent() {
     fx.sign(&context, &fx.f.envelope, &first).await;
     let crate::policy_state::DomainBinding::Transaction {
         tx_hash, sequence, ..
-    } = &first.0.binding
+    } = &first.payload.binding
     else {
         panic!("transaction")
     };
@@ -1130,13 +1130,13 @@ async fn canonical_header_binds_attempt_and_intent() {
         .await
         .unwrap();
     assert_eq!(
-        next.0.header.predecessor,
-        Some(first.0.header.id),
+        next.header.predecessor,
+        Some(first.header.id),
         "second header names the prior attempt"
     );
-    assert_eq!(next.0.header.operation, Some(fx.link));
+    assert_eq!(next.header.operation, Some(fx.link));
     assert_eq!(
-        next.0.header.intent_digest,
+        next.header.intent_digest,
         Some(*fx.intent.digest().as_bytes())
     );
     fx.sign(&context, &envelope, &next).await;
@@ -1219,8 +1219,8 @@ async fn legacy_binding_is_never_promoted() {
             continue;
         }
         let auth = resolved.unwrap();
-        assert_eq!(auth.0.header.intent_digest, None);
-        assert_eq!(auth.0.header.predecessor, None);
+        assert_eq!(auth.header.intent_digest, None);
+        assert_eq!(auth.header.predecessor, None);
         let signer = crate::signing::test_doubles::CountingSigner::new(
             super::super::super::fixtures::SIGNER_SEED,
         );
