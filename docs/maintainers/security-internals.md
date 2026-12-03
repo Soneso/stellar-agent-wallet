@@ -1493,8 +1493,9 @@ Under a policy that signs `approval_origin`, the local inbox and a command's
 consent page refuse to start, and every loopback challenge, page and assertion
 refuses, with `approval.origin_signed_remote`. The consent routes of a
 signed-origin listener load the current policy for each challenge and issue
-it under the listener's `ListenerIdentity`. A policy re-sign after capture
-refuses with `approval.listener_policy_stale` and mints nothing.
+it under the listener's `ListenerIdentity`. A same-pin policy re-sign after capture
+refuses consent with `approval.listener_policy_stale` and mints nothing.
+A changed pin fails the session gate first with redacted HTTP 404.
 They attribute an inbox consent to the `serve-remote` surface with the mainnet
 passkey approver. A rejection there needs a fresh assertion over the entry's
 challenge, verified as a consent assertion is; the session cookie and the
@@ -1504,6 +1505,11 @@ the policy and before the row, it refuses every receipt whose listener
 identity names a policy digest or pin other than the current policy's with
 `approval.listener_policy_stale`.
 The HTTPS listener verifies the served leaf SPKI against the startup identity before binding.
+Mainnet and protected Stellar Testnet use this signed transport in the library.
+Prepared remote serving repeats admission of stored scope and configuration; standalone one-shot presence retains its admission snapshots through preparation and startup.
+Startup rebuilds the actual TLS configuration from the supplied PEM bytes.
+Live authorization retains the admitted chain, protection, profile, RP, origin and leaf pin.
+Standard-testnet listeners refuse authorization after protection is enabled and require restart into signed mode.
 Signed Host and Origin checks use the public authority, never forwarded headers or the backend port.
 Policy credentials alone authorize login and actions; enrolled keys and profile allowlists grant no trust.
 The store checks counters under its lock once after each verified login, approval or rejection.
@@ -2272,7 +2278,7 @@ signature verification precedes semantic validation and pin advancement.
 The minimum and unsigned bootstrap extraction share the pairing check.
 Bootstrap extraction checks the closed mainnet key set without requiring
 credentials or a signature. Profile settings cannot supply or override these
-signed values. Mainnet presence reads them: both fields select the
+signed values. Protected presence reads them: both fields select the
 relying-party ID, the exact origin, and the certificate pin that a ceremony
 binds, and their absence selects `localhost`.
 

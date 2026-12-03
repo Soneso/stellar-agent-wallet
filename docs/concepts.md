@@ -556,7 +556,7 @@ The receipt holds a consent request ID, the random challenge input, the policy s
 The consent request ID names one ceremony; the approval nonce names the pending action.
 The commit witness verifies the receipt again: it recomputes the challenge from the stored record and binding, checks the raw assertion under the credential key of the current signed policy, and requires that policy to be the one the receipt names.
 A version 4 blob never verifies as version 5.
-Signed-origin mainnet consent persists version 5 for an envelope and version 6 for a canonical intent digest, each with a version 2 presence receipt and the listener's verified policy identity.
+Signed-origin protected consent persists version 5 for an envelope and version 6 for a canonical intent digest, each with a version 2 presence receipt and the listener's verified policy identity.
 User verification is the authenticator's signed statement that its configured verification ceremony succeeded.
 The browser displays the transaction.
 The authenticator need not display it.

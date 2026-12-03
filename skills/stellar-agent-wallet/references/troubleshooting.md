@@ -432,8 +432,8 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.presence_required` | Protected consent requires a verified assertion from an approval credential in the owner-signed policy. Protected testnet refuses `approve --yes` with this code before store access. |
 | `approval.presence_policy_unavailable` | The current owner-signed protected policy cannot be verified, lists no approval credential, or changed since the consent was recorded. |
 | `approval.presence_policy_busy` | `approval.presence_policy_busy` means the required policy-state lock stays busy; the listener returns retriable HTTP 503 `store_busy`; retry the operation. |
-| `approval.listener_policy_stale` | The approval listener serves an earlier owner-signed mainnet policy; restart it under the current policy. |
-| `approval.origin_signed_remote` | The owner-signed policy serves mainnet consent at its approval origin; approve there. |
+| `approval.listener_policy_stale` | The approval listener serves an earlier owner-signed protected policy; restart it under the current policy. |
+| `approval.origin_signed_remote` | The owner-signed policy serves protected consent at its approval origin; approve there. |
 | `approval.mainnet_remote_unsupported` | Remote mainnet approval requires a signed approval origin. |
 | `approve.remote_tls_unavailable` | Configure both TLS paths and a readable, matching PEM pair; the message names the field. |
 | `approval.cert_pin_mismatch` | The served leaf key differs from the policy's SPKI pin. |

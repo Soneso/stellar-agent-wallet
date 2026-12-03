@@ -85,6 +85,17 @@ impl Fixture {
     /// attestation key. The hooked store replaces the plain one before the
     /// fixture seeds its keys.
     fn with_attestation_key_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self::on_chain_with_hook(stellar_agent_core::profile::caip2::Caip2::Mainnet, hook)
+    }
+
+    fn on_chain(chain: stellar_agent_core::profile::caip2::Caip2) -> Self {
+        Self::on_chain_with_hook(chain, None)
+    }
+
+    fn on_chain_with_hook(
+        chain: stellar_agent_core::profile::caip2::Caip2,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let files = tempfile::tempdir().unwrap();
         let leaf = pinned_leaf(SIGNED_RP_ID, &rcgen::PKCS_ECDSA_P256_SHA256);
         std::fs::write(files.path().join("cert.pem"), leaf.chain_pem()).unwrap();
@@ -99,6 +110,13 @@ impl Fixture {
             .unwrap();
         }
         let mut fixture = MainnetConsentFixture::with_profile("signed-listener", |profile| {
+            // Use the fixture's real actual-chain signed-policy support.
+            let mut value = serde_json::to_value(&*profile).unwrap();
+            value["chain_id"] = json!(chain.caip2_str());
+            value["network_passphrase"] = json!(chain.network_passphrase());
+            value["protections"] = json!("mainnet-equivalent");
+            value["version"] = json!(if chain.is_mainnet() { 2 } else { 3 });
+            *profile = serde_json::from_value(value).unwrap();
             if let Some(hook) = hook {
                 let key = &profile.attestation_key_id;
                 keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
@@ -168,15 +186,26 @@ impl Fixture {
             .unwrap()
             .profile()
             .clone();
+        self.unauthorized_parts_for_profile(&profile)
+    }
+
+    fn unauthorized_parts_for_profile(
+        &self,
+        profile: &stellar_agent_core::profile::schema::Profile,
+    ) -> (
+        stellar_agent_core::profile::schema::RemoteApprovalConfig,
+        ApprovalContext,
+        DecisionContext,
+    ) {
         let remote = profile.remote_approval.clone().unwrap();
-        let context = ApprovalContext::from_profile(self.fixture.name(), &profile);
+        let context = ApprovalContext::from_profile(self.fixture.name(), profile);
         let decision = DecisionContext::new(
             context.clone(),
             self.fixture.store_path(),
             profile.attestation_key_id.clone(),
             stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(
                 self.fixture.name(),
-                &profile,
+                profile,
             ),
             self.audit
                 .clone()
@@ -387,6 +416,1079 @@ impl Browser {
 fn now() -> u64 {
     stellar_agent_core::timefmt::now_unix_ms().unwrap()
 }
+fn edit_profile(
+    f: &Fixture,
+    edit: impl FnOnce(&mut Value),
+) -> stellar_agent_core::profile::schema::Profile {
+    let profile = stellar_agent_core::profile::loader::load_from_dir_without_overlays(
+        f.fixture.name(),
+        &f.fixture.home().join("profiles"),
+        None,
+    )
+    .unwrap();
+    let mut value = serde_json::to_value(profile).unwrap();
+    edit(&mut value);
+    let profile = serde_json::from_value(value).unwrap();
+    stellar_agent_core::profile::loader::save_to_dir(
+        f.fixture.name(),
+        &profile,
+        &f.fixture.home().join("profiles"),
+    )
+    .unwrap();
+    profile
+}
+
+fn one_shot(f: &Fixture) -> MainnetPresenceConfig {
+    MainnetPresenceConfig {
+        intent: None,
+        entry: f.entry.clone(),
+        context: ApprovalContext::from_profile(f.fixture.name(), f.fixture.profile()),
+        authority: f.fixture.authority(),
+        store_path: f.fixture.store_path(),
+        page_identity: PageIdentity::neutral(),
+    }
+}
+
+/// A second loadable signed profile, so name refusals cannot hide a missing file.
+fn provision_foreign(f: &Fixture) {
+    use stellar_agent_core::{approval::mainnet_fixtures, profile::schema::KeyringEntryRef};
+    let mut profile = f.fixture.profile().clone();
+    profile.policy_owner_key_id = KeyringEntryRef::default_owner_key("foreign");
+    profile.policy_window_state_key_id =
+        KeyringEntryRef::default_policy_window_state_key("foreign");
+    let owner = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+    keyring_core::Entry::new(
+        &profile.policy_owner_key_id.service,
+        &profile.policy_owner_key_id.account,
+    )
+    .unwrap()
+    .set_password(&stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()).to_string())
+    .unwrap();
+    stellar_agent_core::profile::loader::save_to_dir(
+        "foreign",
+        &profile,
+        &f.fixture.home().join("profiles"),
+    )
+    .unwrap();
+    let body = mainnet_fixtures::policy_body_with_origin(
+        "foreign",
+        mainnet_fixtures::ENDPOINT_HOST,
+        1,
+        &[&fixture_authenticator()],
+        Some((SIGNED_ORIGIN, &f.leaf.pin)),
+    );
+    let body = if profile.chain_id.is_mainnet() {
+        body
+    } else {
+        body.replace("stellar:mainnet", "stellar:testnet")
+            .replace("[mainnet]\n", "[mainnet]\nchain = \"stellar:testnet\"\n")
+    };
+    std::fs::write(
+        f.fixture.home().join("policies/foreign.toml"),
+        mainnet_fixtures::signed_policy_text(&body, &owner),
+    )
+    .unwrap();
+    stellar_agent_core::policy::v1::verified::load_verified_policy(
+        &stellar_agent_core::policy::v1::verified::PolicyLoad {
+            path: &f.fixture.home().join("policies/foreign.toml"),
+            profile: &profile,
+            profile_name: "foreign",
+            owner_pubkey: &owner.verifying_key().to_bytes(),
+            owner_source: stellar_agent_core::policy::v1::verified::OwnerKeySource::Keyring,
+            window_path: &stellar_agent_core::profile::schema::default_policy_window_state_path_for(
+                "foreign",
+            ),
+        },
+        stellar_agent_core::policy::v1::PolicyStateStore::new(),
+        stellar_agent_core::policy::v1::verified::PinMode::Advance,
+    )
+    .unwrap();
+    let enablement = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+        &profile.policy_window_state_key_id,
+    );
+    keyring_core::Entry::new(&enablement.service, &enablement.account)
+        .unwrap()
+        .set_password(mainnet_fixtures::ENABLEMENT_NONCE)
+        .unwrap();
+    RemoteApprovalAuthority::for_profile("foreign")
+        .unwrap()
+        .load_current()
+        .unwrap();
+    stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("foreign")
+        .unwrap()
+        .load_current()
+        .unwrap();
+}
+
+async fn refuses_without_bind(config: RemoteServeConfig, expected: &str) {
+    let before = stellar_agent_approval_remote::consent_bind_attempts();
+    let error = start_remote_serve(config)
+        .await
+        .unwrap_err()
+        .into_wallet_error();
+    assert_eq!(error.code(), expected, "{error}");
+    assert_eq!(
+        stellar_agent_approval_remote::consent_bind_attempts(),
+        before
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_start_checks_every_profile_before_bind() {
+    use stellar_agent_core::profile::caip2::Caip2;
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        for prepared in [false, true] {
+            for single in [false, true] {
+                for change in [
+                    "remote name",
+                    "remote directory",
+                    "counter path",
+                    "authority",
+                    "missing authority",
+                    "chain",
+                    "unsupported",
+                    "endpoint",
+                    "signer",
+                    "rp",
+                    "invalid rp",
+                    "stored bind",
+                    "stored empty rp",
+                    "stored ip rp",
+                    "stored malformed rp",
+                    "disabled",
+                    "missing profile",
+                    "malformed profile",
+                    "inner context",
+                    "inner authority",
+                    "inner store",
+                    "entry",
+                ] {
+                    if !single
+                        && matches!(
+                            change,
+                            "inner context" | "inner authority" | "inner store" | "entry"
+                        )
+                    {
+                        continue;
+                    }
+                    let f = Fixture::on_chain(chain);
+                    provision_foreign(&f);
+                    let mut config = f.config(false).await.unwrap();
+                    if !prepared {
+                        config = RemoteServeConfig::new(
+                            config.bind_addr,
+                            config.rp_id,
+                            config.authority,
+                            config.decision_context,
+                            config.tls,
+                        );
+                    }
+                    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    config.bind_addr = held.local_addr().unwrap();
+                    let mut one = one_shot(&f);
+                    let mut expected = "approval.presence_policy_unavailable";
+                    match change {
+                        "remote name" => {
+                            config.authority = RemoteApprovalAuthority::from_paths(
+                                "foreign".into(),
+                                f.fixture.home().join("profiles"),
+                                config.authority.credentials_path().to_path_buf(),
+                            )
+                            .unwrap();
+                        }
+                        "remote directory" => {
+                            let mut profile = f.fixture.profile().clone();
+                            profile.policy_owner_key_id.account = "foreign".into();
+                            let dir = f.files.path().join("foreign-profiles");
+                            stellar_agent_core::profile::loader::save_to_dir(
+                                f.fixture.name(),
+                                &profile,
+                                &dir,
+                            )
+                            .unwrap();
+                            config.authority = RemoteApprovalAuthority::from_paths(
+                                f.fixture.name().into(),
+                                dir,
+                                config.authority.credentials_path().to_path_buf(),
+                            )
+                            .unwrap();
+                        }
+                        "counter path" => {
+                            config.authority = RemoteApprovalAuthority::from_paths(
+                                f.fixture.name().into(),
+                                f.fixture.home().join("profiles"),
+                                f.files.path().join("empty.toml"),
+                            )
+                            .unwrap()
+                        }
+                        "authority" => config.decision_context.mainnet_authority = Some(
+                            stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(
+                                "foreign",
+                            )
+                            .unwrap(),
+                        ),
+                        "missing authority" => {
+                            config.decision_context.mainnet_authority = None;
+                            if chain.is_mainnet() {
+                                expected = "internal.unexpected_state";
+                            }
+                        }
+                        "chain" => {
+                            config.decision_context.context.chain_id = if chain.is_mainnet() {
+                                "stellar:testnet"
+                            } else {
+                                "stellar:mainnet"
+                            }
+                            .into();
+                            expected = "approval.binding_mismatch";
+                        }
+                        "unsupported" => {
+                            config.decision_context.context.chain_id = "stellar:future".into();
+                            expected = "internal.unexpected_state";
+                        }
+                        "endpoint" => {
+                            config.decision_context.context.endpoint_host = "foreign.example".into()
+                        }
+                        "signer" => {
+                            config.decision_context.context.signer_account = Some("foreign".into())
+                        }
+                        "rp" => {
+                            config.rp_id = "foreign.example".into();
+                            expected = "approval.origin_profile_mismatch";
+                        }
+                        "invalid rp" => {
+                            config.rp_id = "127.0.0.1".into();
+                            expected = "internal.unexpected_state";
+                        }
+                        "stored bind" => {
+                            f.edit_remote(|r| r["bind"] = json!("localhost:0"));
+                            expected = "internal.unexpected_state";
+                        }
+                        "stored empty rp" | "stored ip rp" | "stored malformed rp" => {
+                            f.edit_remote(|r| {
+                                r["rp_id"] = json!(match change {
+                                    "stored empty rp" => "",
+                                    "stored ip rp" => "127.0.0.1",
+                                    _ => "bad..example",
+                                })
+                            });
+                            expected = "internal.unexpected_state";
+                        }
+                        "disabled" => {
+                            f.edit_remote(|r| r["enabled"] = json!(false));
+                            expected = "approval.remote_authorization_unavailable";
+                        }
+                        "missing profile" => {
+                            std::fs::remove_file(
+                                f.fixture
+                                    .home()
+                                    .join("profiles")
+                                    .join(format!("{}.toml", f.fixture.name())),
+                            )
+                            .unwrap();
+                            expected = "approval.remote_authorization_unavailable";
+                        }
+                        "malformed profile" => {
+                            std::fs::write(
+                                f.fixture
+                                    .home()
+                                    .join("profiles")
+                                    .join(format!("{}.toml", f.fixture.name())),
+                                "invalid = [",
+                            )
+                            .unwrap();
+                            expected = "approval.remote_authorization_unavailable";
+                        }
+                        "inner context" => one.context.profile_name = "foreign".into(),
+                        "inner authority" => {
+                            one.authority = stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("foreign").unwrap();
+                        }
+                        "inner store" => one.store_path = f.files.path().join("foreign.json"),
+                        "entry" => {
+                            one.entry.expires_at_unix_ms -= 1;
+                            expected = "approval.presence_changed";
+                        }
+                        _ => unreachable!(),
+                    }
+                    if single {
+                        config = config.with_one_shot(one);
+                    }
+                    refuses_without_bind(config, expected).await;
+                    drop(held);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_profile_directory_refuses_identical_copy() {
+    use stellar_agent_core::profile::caip2::Caip2;
+    for protected in [false, true] {
+        let f = Fixture::on_chain(Caip2::Testnet);
+        let profile = if protected {
+            f.fixture.profile().clone()
+        } else {
+            edit_profile(&f, |p| {
+                p["protections"] = json!("standard");
+                p["version"] = json!(2);
+            })
+        };
+        let (_, _, mut decision) = f.unauthorized_parts_for_profile(&profile);
+        decision.mainnet_authority = protected.then(|| f.fixture.authority());
+        let dir = f.files.path().join("foreign-profiles");
+        stellar_agent_core::profile::loader::save_to_dir(f.fixture.name(), &profile, &dir).unwrap();
+        let canonical = RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap();
+        let authority = RemoteApprovalAuthority::from_paths(
+            f.fixture.name().into(),
+            dir,
+            canonical.credentials_path().to_path_buf(),
+        )
+        .unwrap();
+        authority.load_current().unwrap();
+        let remote = profile.remote_approval.as_ref().unwrap();
+        let before = stellar_agent_approval_remote::consent_bind_attempts();
+        let error = RemoteServeConfig::from_profile(
+            "127.0.0.1:0".parse().unwrap(),
+            remote,
+            authority,
+            decision,
+        )
+        .await
+        .err()
+        .expect("a copied profile is not the installed profile")
+        .into_wallet_error();
+        assert_eq!(error.code(), "approval.presence_policy_unavailable");
+        assert_eq!(
+            stellar_agent_approval_remote::consent_bind_attempts(),
+            before
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_standard_one_shot_reports_unsupported_before_inner_checks() {
+    let f = Fixture::on_chain(stellar_agent_core::profile::caip2::Caip2::Testnet);
+    let mut config = f.config(false).await.unwrap();
+    let profile = edit_profile(&f, |p| {
+        p["protections"] = json!("standard");
+        p["version"] = json!(2);
+    });
+    config.decision_context.context = ApprovalContext::from_profile(f.fixture.name(), &profile);
+    config.decision_context.mainnet_authority = None;
+    let before = stellar_agent_approval_remote::consent_bind_attempts();
+    let result = start_remote_serve(config.with_one_shot(one_shot(&f))).await;
+    assert!(matches!(
+        result,
+        Err(RemoteServeStartError::MainnetPresenceUnsupported)
+    ));
+    assert_eq!(
+        stellar_agent_approval_remote::consent_bind_attempts(),
+        before
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_preparation_checks_admitted_pin() {
+    let mut f = Fixture::on_chain(stellar_agent_core::profile::caip2::Caip2::Testnet);
+    let config = f.config(false).await.unwrap();
+    assert_eq!(config.tls.cert_pem, f.leaf.chain_pem().as_bytes());
+    drop(config);
+    f.fixture
+        .sign_signed_origin_policy(&[&fixture_authenticator()], &[9; 32]);
+    let error = f
+        .config(false)
+        .await
+        .err()
+        .expect("preparation checks the admitted pin")
+        .into_wallet_error();
+    assert_eq!(error.code(), "approval.cert_pin_mismatch");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_start_checks_admitted_pin() {
+    let mut f = Fixture::on_chain(stellar_agent_core::profile::caip2::Caip2::Testnet);
+    let config = f.config(false).await.unwrap();
+    f.fixture
+        .sign_signed_origin_policy(&[&fixture_authenticator()], &[9; 32]);
+    refuses_without_bind(config, "approval.cert_pin_mismatch").await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_preparation_refuses_before_provisioning() {
+    use stellar_agent_core::profile::caip2::Caip2;
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        for change in [
+            "missing authority",
+            "missing origin",
+            "enablement",
+            "rp",
+            "paths",
+            "stale remote",
+            "invalid rp",
+            "stored bind",
+            "stored rp",
+            "checked bind",
+            "source bind",
+            "context profile",
+            "context endpoint",
+            "context signer",
+            "context chain",
+            "foreign authority",
+            "counter path",
+        ] {
+            let mut f = Fixture::on_chain(chain);
+            provision_foreign(&f);
+            let (mut remote, _, mut decision) = f.unauthorized_parts();
+            let mut authority = RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap();
+            decision.mainnet_authority = Some(f.fixture.authority());
+            let mut expected = "approval.presence_policy_unavailable";
+            match change {
+                "missing authority" => {
+                    decision.mainnet_authority = None;
+                    if chain.is_mainnet() {
+                        expected = "internal.unexpected_state";
+                    }
+                }
+                "missing origin" => {
+                    f.fixture.sign_policy(&[&fixture_authenticator()]);
+                    expected = "internal.unexpected_state";
+                }
+                "enablement" => {
+                    let entry = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                        &f.fixture.profile().policy_window_state_key_id,
+                    );
+                    keyring_core::Entry::new(&entry.service, &entry.account)
+                        .unwrap()
+                        .delete_credential()
+                        .unwrap();
+                }
+                "rp" => {
+                    f.edit_remote(|r| r["rp_id"] = json!("foreign.example"));
+                    remote.rp_id = "foreign.example".into();
+                    expected = "approval.origin_profile_mismatch";
+                }
+                "paths" => {
+                    f.edit_remote(|r| {
+                        r["cert_path"] = Value::Null;
+                        r["key_path"] = Value::Null;
+                    });
+                    remote.cert_path = None;
+                    remote.key_path = None;
+                    expected = "approve.remote_tls_unavailable";
+                }
+                "stale remote" => remote.allowed_credentials.push("stale".into()),
+                "invalid rp" => {
+                    remote.rp_id = "127.0.0.1".into();
+                    expected = "internal.unexpected_state";
+                }
+                "stored bind" => {
+                    f.edit_remote(|r| r["bind"] = json!("localhost:0"));
+                    expected = "internal.unexpected_state";
+                }
+                "stored rp" => {
+                    f.edit_remote(|r| r["rp_id"] = json!("bad..example"));
+                    expected = "internal.unexpected_state";
+                }
+                "checked bind" | "source bind" => {
+                    let dir = f.files.path().join("same-identity");
+                    let mut profile = f.fixture.profile().clone();
+                    if change == "source bind" {
+                        profile.remote_approval.as_mut().unwrap().bind = "localhost:0".into();
+                    }
+                    stellar_agent_core::profile::loader::save_to_dir(
+                        f.fixture.name(),
+                        &profile,
+                        &dir,
+                    )
+                    .unwrap();
+                    authority = RemoteApprovalAuthority::from_paths(
+                        f.fixture.name().into(),
+                        dir,
+                        authority.credentials_path().to_path_buf(),
+                    )
+                    .unwrap();
+                    if change == "checked bind" {
+                        f.edit_remote(|r| r["bind"] = json!("localhost:0"));
+                    }
+                }
+                "context profile" => decision.context.profile_name = "foreign".into(),
+                "context endpoint" => decision.context.endpoint_host = "foreign.example".into(),
+                "context signer" => decision.context.signer_account = Some("foreign".into()),
+                "context chain" => {
+                    decision.context.chain_id = "stellar:future".into();
+                    expected = "internal.unexpected_state";
+                }
+                "foreign authority" => {
+                    decision.mainnet_authority = Some(
+                        stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(
+                            "foreign",
+                        )
+                        .unwrap(),
+                    );
+                }
+                "counter path" => {
+                    authority = RemoteApprovalAuthority::from_paths(
+                        f.fixture.name().into(),
+                        authority.profile_dir().to_path_buf(),
+                        f.files.path().join("empty-counters.toml"),
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = stellar_agent_approval_remote::consent_bind_attempts();
+            let result = RemoteServeConfig::from_profile(
+                "127.0.0.1:0".parse().unwrap(),
+                &remote,
+                authority,
+                decision,
+            )
+            .await;
+            let error = result.err().expect(change).into_wallet_error();
+            assert_eq!(error.code(), expected, "{chain:?} {change}: {error}");
+            if matches!(change, "invalid rp" | "stored bind" | "stored rp") {
+                assert!(error.to_string().contains("approve.remote_config_invalid"));
+            }
+            assert_eq!(
+                stellar_agent_approval_remote::consent_bind_attempts(),
+                before
+            );
+            let (cert, key) = tls::tls_file_paths(f.fixture.name()).unwrap();
+            assert!(!cert.exists() && !key.exists());
+        }
+    }
+    let f = Fixture::on_chain(Caip2::Testnet);
+    let (remote, _, mut decision) = f.unauthorized_parts();
+    edit_profile(&f, |profile| {
+        profile["protections"] = json!("standard");
+        profile["version"] = json!(2);
+    });
+    let authority = RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap();
+    decision.context = ApprovalContext::from_profile(
+        f.fixture.name(),
+        authority.load_current().unwrap().profile(),
+    );
+    decision.mainnet_authority = Some(f.fixture.authority());
+    let before = stellar_agent_approval_remote::consent_bind_attempts();
+    let error = RemoteServeConfig::from_profile(
+        "127.0.0.1:0".parse().unwrap(),
+        &remote,
+        authority,
+        decision,
+    )
+    .await
+    .err()
+    .expect("stray protected authority")
+    .into_wallet_error();
+    assert_eq!(error.code(), "approval.presence_policy_unavailable");
+    assert_eq!(
+        stellar_agent_approval_remote::consent_bind_attempts(),
+        before
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_prepared_start_rechecks_profile_policy_and_leaf() {
+    use stellar_agent_core::profile::caip2::Caip2;
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        for change in [
+            "standard",
+            "chain",
+            "rp",
+            "disabled",
+            "enablement",
+            "pin",
+            "origin",
+            "tls",
+            "key",
+            "authority",
+        ] {
+            if chain.is_mainnet() && change == "standard" {
+                continue;
+            }
+            let mut f = Fixture::on_chain(chain);
+            let mut config = f.config(false).await.unwrap();
+            let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            config.bind_addr = held.local_addr().unwrap();
+            match change {
+                "standard" => {
+                    edit_profile(&f, |p| {
+                        p["protections"] = json!("standard");
+                        p["version"] = json!(2);
+                    });
+                }
+                "chain" => {
+                    edit_profile(&f, |p| {
+                        let other = if chain.is_mainnet() {
+                            Caip2::Testnet
+                        } else {
+                            Caip2::Mainnet
+                        };
+                        p["chain_id"] = json!(other.caip2_str());
+                        p["version"] = json!(if other.is_mainnet() { 2 } else { 3 });
+                        p["network_passphrase"] = json!(other.network_passphrase());
+                    });
+                }
+                "rp" => f.edit_remote(|r| r["rp_id"] = json!("foreign.example")),
+                "disabled" => f.edit_remote(|r| r["enabled"] = json!(false)),
+                "enablement" => {
+                    let entry = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                        &f.fixture.profile().policy_window_state_key_id,
+                    );
+                    keyring_core::Entry::new(&entry.service, &entry.account)
+                        .unwrap()
+                        .delete_credential()
+                        .unwrap();
+                }
+                "pin" => f
+                    .fixture
+                    .sign_signed_origin_policy(&[&fixture_authenticator()], &[7; 32]),
+                "origin" => {
+                    f.fixture.sign_policy(&[&fixture_authenticator()]);
+                }
+                "tls" => {
+                    config.tls.cert_pem = pinned_leaf(SIGNED_RP_ID, &rcgen::PKCS_ECDSA_P256_SHA256)
+                        .cert_pem
+                        .into_bytes()
+                }
+                "key" => {
+                    config.tls.key_pem = pinned_leaf(SIGNED_RP_ID, &rcgen::PKCS_ECDSA_P256_SHA256)
+                        .key_pem
+                        .into_bytes()
+                }
+                "authority" => config.decision_context.mainnet_authority = None,
+                _ => unreachable!(),
+            }
+            let before = stellar_agent_approval_remote::consent_bind_attempts();
+            let error = start_remote_serve(config).await.unwrap_err();
+            assert!(
+                !matches!(error, RemoteServeStartError::Bind { .. }),
+                "{change}"
+            );
+            assert_eq!(
+                stellar_agent_approval_remote::consent_bind_attempts(),
+                before,
+                "{change}"
+            );
+            drop(held);
+        }
+        let mut f = Fixture::on_chain(chain);
+        let config = f.config(true).await.unwrap();
+        f.fixture
+            .sign_signed_origin_policy(&[&fixture_authenticator()], &f.leaf.pin);
+        let handle = start_remote_serve(config).await.unwrap();
+        assert_eq!(handle.public_origin(), SIGNED_ORIGIN);
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_standard_prepared_tls_uses_current_bytes() {
+    for change in ["pair", "invalid", "stray authority"] {
+        let f = Fixture::on_chain(stellar_agent_core::profile::caip2::Caip2::Testnet);
+        let (_, _, mut decision) = f.unauthorized_parts();
+        let profile = edit_profile(&f, |p| {
+            p["protections"] = json!("standard");
+            p["version"] = json!(2);
+        });
+        decision.context = ApprovalContext::from_profile(f.fixture.name(), &profile);
+        let mut config = RemoteServeConfig::from_profile(
+            "127.0.0.1:0".parse().unwrap(),
+            profile.remote_approval.as_ref().unwrap(),
+            RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap(),
+            decision,
+        )
+        .await
+        .unwrap();
+        let replacement = pinned_leaf(SIGNED_RP_ID, &rcgen::PKCS_ECDSA_P256_SHA256);
+        config.tls.cert_pem = replacement.cert_pem.as_bytes().to_vec();
+        config.tls.key_pem = replacement.key_pem.as_bytes().to_vec();
+        if change == "invalid" {
+            config.tls.key_pem.clear();
+            refuses_without_bind(config, "internal.unexpected_state").await;
+        } else if change == "stray authority" {
+            config.decision_context.mainnet_authority = Some(f.fixture.authority());
+            refuses_without_bind(config, "approval.presence_policy_unavailable").await;
+        } else {
+            let handle = start_remote_serve(config).await.unwrap();
+            assert_eq!(
+                handle.public_origin(),
+                format!("https://{SIGNED_RP_ID}:{}", handle.local_addr().port())
+            );
+            Browser::new(handle.local_addr(), handle.public_origin())
+                .assert_leaf(&replacement.cert_pem)
+                .await;
+            handle.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_validated_backend_override_keeps_signed_origin() {
+    let f = Fixture::on_chain(stellar_agent_core::profile::caip2::Caip2::Testnet);
+    let mut config = f.config(true).await.unwrap();
+    f.edit_remote(|r| r["bind"] = json!("127.0.0.1:12345"));
+    config.bind_addr = "127.0.0.1:0".parse().unwrap();
+    let handle = start_remote_serve(config).await.unwrap();
+    assert_eq!(handle.public_origin(), SIGNED_ORIGIN);
+    handle.shutdown().await.unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    for bad_pin in [true, false] {
+        let mut config = f.config(true).await.unwrap();
+        config.bind_addr = held.local_addr().unwrap();
+        if bad_pin {
+            config.tls.cert_pem = pinned_leaf(SIGNED_RP_ID, &rcgen::PKCS_ECDSA_P256_SHA256)
+                .cert_pem
+                .into_bytes();
+        }
+        let before = stellar_agent_approval_remote::consent_bind_attempts();
+        let error = start_remote_serve(config)
+            .await
+            .unwrap_err()
+            .into_wallet_error();
+        assert_eq!(
+            error.code(),
+            if bad_pin {
+                "approval.cert_pin_mismatch"
+            } else {
+                "approval.listener_busy"
+            }
+        );
+        assert_eq!(
+            stellar_agent_approval_remote::consent_bind_attempts() - before,
+            usize::from(!bad_pin)
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_protected_one_shot_admits_actual_scope() {
+    for standalone in [false, true] {
+        let f = Fixture::on_chain(stellar_agent_core::profile::caip2::Caip2::Testnet);
+        let mut handle = if standalone {
+            stellar_agent_approval_remote::start_remote_presence(one_shot(&f))
+                .await
+                .unwrap()
+        } else {
+            f.listen(true).await.unwrap()
+        };
+        let mut browser = Browser::new(handle.local_addr(), SIGNED_ORIGIN);
+        browser.login(1).await;
+        let (csrf, assertion) = browser.assertion(&f.entry.approval_nonce, 2).await;
+        assert_eq!(
+            browser
+                .action(&f.entry.approval_nonce, &csrf, "assertion", &assertion)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let completion = handle.take_completion().unwrap();
+        let presence = completion
+            .await_presence(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(presence.approval_nonce(), f.entry.approval_nonce);
+        assert!(f.stored().attestation_blob_b64.is_none());
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_standalone_presence_refuses_before_bind() {
+    use stellar_agent_core::profile::caip2::Caip2;
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        for change in ["context", "chain", "authority", "rp", "disabled", "entry"] {
+            let f = Fixture::on_chain(chain);
+            provision_foreign(&f);
+            let mut one = one_shot(&f);
+            let expected = match change {
+                "context" => {
+                    one.context.signer_account = Some("foreign".into());
+                    "approval.presence_policy_unavailable"
+                }
+                "chain" => {
+                    one.context.chain_id = if chain.is_mainnet() {
+                        "stellar:testnet"
+                    } else {
+                        "stellar:mainnet"
+                    }
+                    .into();
+                    "approval.binding_mismatch"
+                }
+                "authority" => {
+                    one.authority =
+                        stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(
+                            "foreign",
+                        )
+                        .unwrap();
+                    "approval.presence_policy_unavailable"
+                }
+                "rp" => {
+                    f.edit_remote(|r| r["rp_id"] = json!("foreign.example"));
+                    "approval.origin_profile_mismatch"
+                }
+                "disabled" => {
+                    f.edit_remote(|r| r["enabled"] = json!(false));
+                    "approval.remote_authorization_unavailable"
+                }
+                "entry" => {
+                    one.entry.expires_at_unix_ms -= 1;
+                    "approval.presence_changed"
+                }
+                _ => unreachable!(),
+            };
+            let before = stellar_agent_approval_remote::consent_bind_attempts();
+            let error = stellar_agent_approval_remote::start_remote_presence(one)
+                .await
+                .unwrap_err()
+                .into_wallet_error();
+            assert_eq!(error.code(), expected, "{chain:?} {change}: {error}");
+            assert_eq!(
+                stellar_agent_approval_remote::consent_bind_attempts(),
+                before
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_canonical_store_preserves_counter_on_restart() {
+    use stellar_agent_core::profile::caip2::Caip2;
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        let f = Fixture::on_chain(chain);
+        let (handle, mut browser) = f.start(false).await;
+        browser.login(100).await;
+        let before = f.counter_bytes();
+        handle.shutdown().await.unwrap();
+        let (handle, mut browser) = f.start(false).await;
+        assert_eq!(
+            browser.login_with(&fixture_authenticator(), 99).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(f.counter_bytes(), before);
+        assert!(handle.session_for_test().lock().unwrap().is_none());
+        browser.login(101).await;
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_live_authorization_keeps_captured_scope() {
+    use stellar_agent_core::profile::caip2::Caip2;
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        for change in ["rp", "pin", "disabled", "standard", "profile", "credential"] {
+            if chain.is_mainnet() && change == "standard" {
+                continue;
+            }
+            let mut f = Fixture::on_chain(chain);
+            let (handle, mut browser) = f.start(false).await;
+            browser.login(10).await;
+            let counter = f.counter_bytes();
+            let audit = std::fs::read(f.fixture.audit_path()).unwrap();
+            match change {
+                "rp" => f.edit_remote(|r| r["rp_id"] = json!("foreign.example")),
+                "pin" => f
+                    .fixture
+                    .sign_signed_origin_policy(&[&fixture_authenticator()], &[8; 32]),
+                "disabled" => f.edit_remote(|r| r["enabled"] = json!(false)),
+                "standard" => {
+                    edit_profile(&f, |p| {
+                        p["protections"] = json!("standard");
+                        p["version"] = json!(2);
+                    });
+                }
+                "profile" => {
+                    std::fs::remove_file(
+                        f.fixture
+                            .home()
+                            .join("profiles")
+                            .join(format!("{}.toml", f.fixture.name())),
+                    )
+                    .unwrap();
+                }
+                "credential" => f.fixture.sign_signed_origin_policy(
+                    &[&TestAuthenticator::from_seed([9; 32], vec![9; 16])],
+                    &f.leaf.pin,
+                ),
+                _ => unreachable!(),
+            }
+            if change != "credential" {
+                let response = browser
+                    .request("POST", "/login/challenge")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{change}");
+                assert!(
+                    response
+                        .json::<Value>()
+                        .await
+                        .unwrap()
+                        .get("challenge")
+                        .is_none()
+                );
+            }
+            assert_eq!(
+                browser
+                    .request("GET", "/pending.json")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND,
+                "{change}"
+            );
+            assert!(handle.session_for_test().lock().unwrap().is_none());
+            assert_eq!(f.counter_bytes(), counter);
+            assert_eq!(std::fs::read(f.fixture.audit_path()).unwrap(), audit);
+            assert!(f.stored().attestation_blob_b64.is_none());
+            handle.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn protected_remote_transport_uses_signed_authority() {
+    for single in [false, true] {
+        let f = Fixture::on_chain(stellar_agent_core::profile::caip2::Caip2::Testnet);
+        let other = f.fixture.payment(600_000);
+        PendingApprovalStore::open(f.fixture.store_path())
+            .unwrap()
+            .insert(other.clone(), now())
+            .unwrap();
+        let mut config = f.config(single).await.unwrap();
+        if !single {
+            let decision = config.decision_context;
+            config.decision_context = DecisionContext::new(
+                decision.context,
+                decision.store_path,
+                decision.attestation_key_entry_ref,
+                decision.owner,
+                decision.audit_writer,
+                None,
+            )
+            .with_mainnet_authority(f.fixture.authority());
+        }
+        let handle = start_remote_serve(config).await.unwrap();
+        let mut browser = Browser::new(handle.local_addr(), SIGNED_ORIGIN);
+        assert_http1_only(&f, handle.local_addr().port(), "protected testnet").await;
+        let response = browser
+            .request("POST", "/login/challenge")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key("content-security-policy"));
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        for field in ["host", "origin"] {
+            for foreign in [false, true] {
+                let mut request = browser
+                    .request("POST", "/login/challenge")
+                    .header("forwarded", format!("host={SIGNED_RP_ID}:8443;proto=https"))
+                    .header("x-forwarded-host", format!("{SIGNED_RP_ID}:8443"))
+                    .header("x-forwarded-proto", "https")
+                    .build()
+                    .unwrap();
+                if foreign {
+                    request.headers_mut().insert(
+                        field,
+                        if field == "host" {
+                            "foreign.example:8443"
+                        } else {
+                            "https://foreign.example:8443"
+                        }
+                        .parse()
+                        .unwrap(),
+                    );
+                } else {
+                    request.headers_mut().remove(field);
+                }
+                assert_eq!(
+                    browser.client.execute(request).await.unwrap().status(),
+                    if field == "host" {
+                        StatusCode::MISDIRECTED_REQUEST
+                    } else {
+                        StatusCode::FORBIDDEN
+                    },
+                    "{field}, foreign={foreign}"
+                );
+            }
+        }
+        browser.login(1).await;
+        for path in ["/enroll", "/static/enroll.js"] {
+            assert_eq!(
+                browser.request("GET", path).send().await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let response = browser
+            .request("POST", "/login/challenge")
+            .body(vec![
+                b'x';
+                stellar_agent_approval_remote::BODY_LIMIT_BYTES + 1
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let before = serde_json::to_value(f.stored()).unwrap();
+        if single {
+            browser.page(&f.entry.approval_nonce).await;
+            let response = browser
+                .request("GET", &format!("/approval/{}", other.approval_nonce))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert!(!response.text().await.unwrap().contains("presence-data"));
+            let body = browser
+                .request("GET", "/pending.json")
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(body.contains(&f.entry.approval_nonce));
+            assert!(!body.contains(&other.approval_nonce));
+        } else {
+            let page = browser.page(&f.entry.approval_nonce).await;
+            // Inbox consent needs recording before it can issue a challenge.
+            let response = browser
+                .action(
+                    &f.entry.approval_nonce,
+                    page["csrf"].as_str().unwrap(),
+                    "challenge",
+                    &json!({"consent_view_digest": page["consent_view_digest"]}),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["error"],
+                "approval.presence_unavailable"
+            );
+        }
+        assert_eq!(serde_json::to_value(f.stored()).unwrap(), before);
+        assert!(f.stored().attestation_blob_b64.is_none());
+        handle.shutdown().await.unwrap();
+    }
+}
+
 fn island(html: &str, id: &str) -> Value {
     let after = html.split(&format!("id=\"{id}\"")).nth(1).unwrap();
     serde_json::from_str(
@@ -540,7 +1642,8 @@ async fn signed_origin_serves_at_a_nondefault_port() {
 #[tokio::test]
 #[serial_test::serial]
 async fn signed_origin_refuses_profile_and_header_substitution() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    f.audit = Some(Arc::new(Mutex::new(f.fixture.audit_writer())));
     let mut config = f.config(false).await.unwrap();
     config.rp_id = "foreign.example".into();
     assert_eq!(
@@ -551,9 +1654,18 @@ async fn signed_origin_refuses_profile_and_header_substitution() {
             .code(),
         "approval.origin_profile_mismatch"
     );
+    let config = f.config(false).await.unwrap();
     f.edit_remote(|remote| remote["rp_id"] = json!("foreign.example"));
-    let mut config = f.config(false).await.unwrap();
-    config.rp_id = SIGNED_RP_ID.to_owned();
+    assert_eq!(
+        f.config(false)
+            .await
+            .err()
+            .unwrap()
+            .into_wallet_error()
+            .code(),
+        "approval.origin_profile_mismatch"
+    );
+    assert!(!f.fixture.home().join("remote-approval-tls").exists());
     assert_eq!(
         start_remote_serve(config)
             .await
@@ -685,11 +1797,11 @@ async fn signed_origin_refuses_missing_pem_without_fallback() {
 /// offers `h2` and `http/1.1` gets `http/1.1` and the sign-in page, and a
 /// client that offers only `h2` fails the handshake. This holds for a
 /// prepared configuration, for one built from a loaded PEM pair, and for a
-/// prepared configuration that receives mainnet authority afterwards.
+/// prepared configuration whose public TLS bytes are replaced afterwards.
 #[tokio::test]
 #[serial_test::serial]
 async fn signed_origin_offers_only_http1_over_alpn() {
-    for construction in ["prepared", "unprepared", "late authority"] {
+    for construction in ["prepared", "unprepared", "late TLS"] {
         let f = Fixture::new();
         let config = if construction == "prepared" {
             f.config(false).await.unwrap()
@@ -702,8 +1814,7 @@ async fn signed_origin_offers_only_http1_over_alpn() {
     }
 }
 
-/// A configuration built from the loaded PEM pair, or one prepared without
-/// mainnet authority that receives it afterwards.
+/// A direct configuration, or valid preparation followed by a public PEM edit.
 async fn unprepared_or_late_config(f: &Fixture, construction: &str) -> RemoteServeConfig {
     let (remote, _, decision) = f.unauthorized_parts();
     let bind = remote.bind.parse().unwrap();
@@ -723,10 +1834,16 @@ async fn unprepared_or_late_config(f: &Fixture, construction: &str) -> RemoteSer
             tls,
         );
     }
-    let mut config = RemoteServeConfig::from_profile(bind, &remote, authority, decision)
-        .await
-        .unwrap();
-    config.decision_context.mainnet_authority = Some(f.fixture.authority());
+    assert!(matches!(
+        RemoteServeConfig::from_profile(bind, &remote, authority, decision).await,
+        Err(RemoteServeStartError::MainnetPresenceUnsupported)
+    ));
+    let mut config = f.config(false).await.unwrap();
+    config.tls = tls::ProvisionedTls {
+        cert_pem: f.leaf.cert_pem.as_bytes().to_vec(),
+        key_pem: f.leaf.key_pem.as_bytes().to_vec(),
+        fingerprint_sha256_hex: String::new(),
+    };
     config
 }
 
@@ -890,10 +2007,21 @@ async fn signed_origin_resign_before_challenge_refuses_stale_listener() {
                 &json!({"consent_view_digest": page["consent_view_digest"]}),
             )
             .await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let body: Value = response.json().await.unwrap();
-        assert_eq!(body["error"], "approval.listener_policy_stale");
-        assert!(body.get("challenge").is_none());
+        assert_eq!(
+            response.status(),
+            if changed_pin {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        );
+        if changed_pin {
+            assert!(response.bytes().await.unwrap().is_empty());
+        } else {
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"], "approval.listener_policy_stale");
+            assert!(body.get("challenge").is_none());
+        }
         assert!(f.stored().attestation_blob_b64.is_none());
         handle.shutdown().await.unwrap();
     }
@@ -1409,93 +2537,98 @@ async fn signed_login_advances_once_and_session_reads_compare_only() {
 #[tokio::test]
 #[serial_test::serial]
 async fn signed_origin_trust_comes_from_policy_alone() {
-    let mut f = Fixture::new();
-    let (handle, mut browser) = f.start(false).await;
-    browser.login(1).await;
-    f.edit_remote(|remote| remote["allowed_credentials"] = json!(["foreign-credential"]));
-    let authority = RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap();
-    let foreign = TestAuthenticator::from_seed([0x22; 32], vec![0x5a; 16]);
-    stellar_agent_core::approval::OperatorApprovalCredentialStore::new(
-        authority.credentials_path().to_path_buf(),
-    )
-    .enroll(stellar_agent_core::approval::OperatorApprovalCredential {
-        credential_id_b64url: fixture_authenticator().credential_id_b64url(),
-        public_key_sec1_b64: foreign.public_key_sec1_b64url(),
-        rp_id: SIGNED_RP_ID.to_owned(),
-        label: "conflicting enrollment".to_owned(),
-        registered_at_unix_ms: now(),
-        sign_count: Some(99),
-        source: Default::default(),
-    })
-    .unwrap();
-    browser.login(2).await;
-    let foreign = TestAuthenticator::from_seed([0x22; 32], vec![0x5a; 16]);
-    assert_eq!(
-        browser.login_with(&foreign, 3).await,
-        StatusCode::BAD_REQUEST
-    );
-    let profile_only = TestAuthenticator::from_seed([0x23; 32], vec![0x5b; 16]);
-    let store_only = TestAuthenticator::from_seed([0x24; 32], vec![0x5c; 16]);
-    let both = TestAuthenticator::from_seed([0x25; 32], vec![0x5d; 16]);
-    f.edit_remote(|remote| {
-        remote["allowed_credentials"] = json!([
-            profile_only.credential_id_b64url(),
-            both.credential_id_b64url()
-        ]);
-    });
-    let credentials = stellar_agent_core::approval::OperatorApprovalCredentialStore::new(
-        authority.credentials_path().to_path_buf(),
-    );
-    for auth in [&store_only, &both] {
-        credentials
-            .enroll(stellar_agent_core::approval::OperatorApprovalCredential {
-                credential_id_b64url: auth.credential_id_b64url(),
-                public_key_sec1_b64: auth.public_key_sec1_b64url(),
-                rp_id: SIGNED_RP_ID.to_owned(),
-                label: "unsigned credential".to_owned(),
-                registered_at_unix_ms: now(),
-                sign_count: Some(0),
-                source: Default::default(),
-            })
-            .unwrap();
-    }
-    let before = f.counter_bytes();
-    for (label, auth) in [
-        ("profile only", &profile_only),
-        ("store only", &store_only),
-        ("both", &both),
+    for chain in [
+        stellar_agent_core::profile::caip2::Caip2::Mainnet,
+        stellar_agent_core::profile::caip2::Caip2::Testnet,
     ] {
+        let mut f = Fixture::on_chain(chain);
+        let (handle, mut browser) = f.start(false).await;
+        browser.login(1).await;
+        f.edit_remote(|remote| remote["allowed_credentials"] = json!(["foreign-credential"]));
+        let authority = RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap();
+        let foreign = TestAuthenticator::from_seed([0x22; 32], vec![0x5a; 16]);
+        stellar_agent_core::approval::OperatorApprovalCredentialStore::new(
+            authority.credentials_path().to_path_buf(),
+        )
+        .enroll(stellar_agent_core::approval::OperatorApprovalCredential {
+            credential_id_b64url: fixture_authenticator().credential_id_b64url(),
+            public_key_sec1_b64: foreign.public_key_sec1_b64url(),
+            rp_id: SIGNED_RP_ID.to_owned(),
+            label: "conflicting enrollment".to_owned(),
+            registered_at_unix_ms: now(),
+            sign_count: Some(99),
+            source: Default::default(),
+        })
+        .unwrap();
+        browser.login(2).await;
+        let foreign = TestAuthenticator::from_seed([0x22; 32], vec![0x5a; 16]);
         assert_eq!(
-            browser.login_with(auth, 1).await,
-            StatusCode::BAD_REQUEST,
-            "{label}"
+            browser.login_with(&foreign, 3).await,
+            StatusCode::BAD_REQUEST
+        );
+        let profile_only = TestAuthenticator::from_seed([0x23; 32], vec![0x5b; 16]);
+        let store_only = TestAuthenticator::from_seed([0x24; 32], vec![0x5c; 16]);
+        let both = TestAuthenticator::from_seed([0x25; 32], vec![0x5d; 16]);
+        f.edit_remote(|remote| {
+            remote["allowed_credentials"] = json!([
+                profile_only.credential_id_b64url(),
+                both.credential_id_b64url()
+            ]);
+        });
+        let credentials = stellar_agent_core::approval::OperatorApprovalCredentialStore::new(
+            authority.credentials_path().to_path_buf(),
+        );
+        for auth in [&store_only, &both] {
+            credentials
+                .enroll(stellar_agent_core::approval::OperatorApprovalCredential {
+                    credential_id_b64url: auth.credential_id_b64url(),
+                    public_key_sec1_b64: auth.public_key_sec1_b64url(),
+                    rp_id: SIGNED_RP_ID.to_owned(),
+                    label: "unsigned credential".to_owned(),
+                    registered_at_unix_ms: now(),
+                    sign_count: Some(0),
+                    source: Default::default(),
+                })
+                .unwrap();
+        }
+        let before = f.counter_bytes();
+        for (label, auth) in [
+            ("profile only", &profile_only),
+            ("store only", &store_only),
+            ("both", &both),
+        ] {
+            assert_eq!(
+                browser.login_with(auth, 1).await,
+                StatusCode::BAD_REQUEST,
+                "{label}"
+            );
+            assert_eq!(
+                f.counter_bytes(),
+                before,
+                "{label}: refusal writes no counter"
+            );
+            assert!(f.stored().mainnet_presence.is_none(), "{label}");
+        }
+        browser.login(3).await;
+        f.fixture.sign_signed_origin_policy(
+            &[&TestAuthenticator::from_seed([0x22; 32], vec![0x6b; 16])],
+            &f.leaf.pin,
         );
         assert_eq!(
-            f.counter_bytes(),
-            before,
-            "{label}: refusal writes no counter"
+            browser.login_with(&fixture_authenticator(), 4).await,
+            StatusCode::BAD_REQUEST
         );
-        assert!(f.stored().mainnet_presence.is_none(), "{label}");
+        assert_eq!(
+            browser
+                .request("GET", "/inbox")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        handle.shutdown().await.unwrap();
     }
-    browser.login(3).await;
-    f.fixture.sign_signed_origin_policy(
-        &[&TestAuthenticator::from_seed([0x22; 32], vec![0x6b; 16])],
-        &f.leaf.pin,
-    );
-    assert_eq!(
-        browser.login_with(&fixture_authenticator(), 4).await,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        browser
-            .request("GET", "/inbox")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    handle.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1728,9 +2861,14 @@ fn public_remote_approval_docs_cover_signed_origin_and_counters() {
         ),
         (
             "docs/remote-approval.md",
-            "## Signed-origin mainnet consent",
+            "## Signed-origin protected consent",
             &[
                 "SPKI",
+                "actual stored requirements",
+                "before binding",
+                "canonical profile",
+                "redacted HTTP 404",
+                "CLI serving, enrollment and complete provisioning remain unavailable",
                 "fingerprint",
                 "allowlist",
                 "zero",
@@ -1753,7 +2891,7 @@ fn public_remote_approval_docs_cover_signed_origin_and_counters() {
         ),
         (
             "docs/remote-approval.md",
-            "## Starting the testnet listener",
+            "## Starting the standard-testnet listener",
             &["absent", "provisions"],
         ),
         (
@@ -2104,106 +3242,111 @@ fn session_paths(nonce: &str) -> [String; 9] {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn signed_origin_routes_answer_busy_beside_a_policy_writer() {
-    let f = Fixture::new();
-    let second_entry = f.fixture.payment(600_000);
-    PendingApprovalStore::open(f.fixture.store_path())
-        .unwrap()
-        .insert(second_entry.clone(), now())
-        .unwrap();
-    let (handle, mut browser) = f.start(false).await;
-    browser.login(1).await;
-    let nonce = f.entry.approval_nonce.clone();
-    let (csrf, consent) = browser.assertion(&nonce, 2).await;
-    let second = &second_entry.approval_nonce;
-    let second_page = browser.page(second).await;
-    let second_csrf = second_page["csrf"].as_str().unwrap().to_owned();
-    let second_challenge = json!({"consent_view_digest": second_page["consent_view_digest"]});
-    let other = Browser::new(handle.local_addr(), SIGNED_ORIGIN);
-    let login = other.login_body(&fixture_authenticator(), 3).await;
-    let counters = f.counter_bytes();
-    let stored = serde_json::to_value(f.stored()).unwrap();
-    let session = browser.cookie.clone();
+    for chain in [
+        stellar_agent_core::profile::caip2::Caip2::Mainnet,
+        stellar_agent_core::profile::caip2::Caip2::Testnet,
+    ] {
+        let f = Fixture::on_chain(chain);
+        let second_entry = f.fixture.payment(600_000);
+        PendingApprovalStore::open(f.fixture.store_path())
+            .unwrap()
+            .insert(second_entry.clone(), now())
+            .unwrap();
+        let (handle, mut browser) = f.start(false).await;
+        browser.login(1).await;
+        let nonce = f.entry.approval_nonce.clone();
+        let (csrf, consent) = browser.assertion(&nonce, 2).await;
+        let second = &second_entry.approval_nonce;
+        let second_page = browser.page(second).await;
+        let second_csrf = second_page["csrf"].as_str().unwrap().to_owned();
+        let second_challenge = json!({"consent_view_digest": second_page["consent_view_digest"]});
+        let other = Browser::new(handle.local_addr(), SIGNED_ORIGIN);
+        let login = other.login_body(&fixture_authenticator(), 3).await;
+        let counters = f.counter_bytes();
+        let stored = serde_json::to_value(f.stored()).unwrap();
+        let session = browser.cookie.clone();
 
-    let writer = policy_writer(&f);
-    assert_busy(
-        other
-            .request("POST", "/login/challenge")
-            .send()
-            .await
-            .unwrap(),
-        "login challenge",
-    )
-    .await;
-    assert_busy(
-        other
+        let writer = policy_writer(&f);
+        assert_busy(
+            other
+                .request("POST", "/login/challenge")
+                .send()
+                .await
+                .unwrap(),
+            "login challenge",
+        )
+        .await;
+        assert_busy(
+            other
+                .request("POST", "/login/assertion")
+                .json(&login)
+                .send()
+                .await
+                .unwrap(),
+            "login assertion",
+        )
+        .await;
+        for path in session_paths(&nonce) {
+            assert_busy(browser.request("GET", &path).send().await.unwrap(), &path).await;
+        }
+        assert_busy(
+            browser
+                .action(second, &second_csrf, "challenge", &second_challenge)
+                .await,
+            "consent challenge",
+        )
+        .await;
+        for action in ["assertion", "reject", "revoke", "cancel"] {
+            assert_busy(
+                browser.action(&nonce, &csrf, action, &consent).await,
+                action,
+            )
+            .await;
+        }
+        assert_eq!(f.counter_bytes(), counters);
+        assert_eq!(serde_json::to_value(f.stored()).unwrap(), stored);
+        assert_eq!(browser.cookie, session);
+        drop(writer);
+
+        for path in session_paths(&nonce) {
+            let status = browser.request("GET", &path).send().await.unwrap().status();
+            assert!(
+                status == StatusCode::OK || status == StatusCode::TEMPORARY_REDIRECT,
+                "{path}: {status}"
+            );
+        }
+        let response = browser
+            .action(second, &second_csrf, "challenge", &second_challenge)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "consent challenge");
+        let response = browser.action(&nonce, &csrf, "assertion", &consent).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            response.text().await.unwrap()
+        );
+        assert!(f.stored().attestation_blob_b64.is_some());
+        assert_eq!(
+            other
+                .request("POST", "/login/challenge")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let response = other
             .request("POST", "/login/assertion")
             .json(&login)
             .send()
             .await
-            .unwrap(),
-        "login assertion",
-    )
-    .await;
-    for path in session_paths(&nonce) {
-        assert_busy(browser.request("GET", &path).send().await.unwrap(), &path).await;
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "login assertion");
+        let counters = String::from_utf8(f.counter_bytes()).unwrap();
+        assert!(counters.contains("sign_count = 3"), "{counters}");
+        handle.shutdown().await.unwrap();
     }
-    assert_busy(
-        browser
-            .action(second, &second_csrf, "challenge", &second_challenge)
-            .await,
-        "consent challenge",
-    )
-    .await;
-    for action in ["assertion", "reject", "revoke", "cancel"] {
-        assert_busy(
-            browser.action(&nonce, &csrf, action, &consent).await,
-            action,
-        )
-        .await;
-    }
-    assert_eq!(f.counter_bytes(), counters);
-    assert_eq!(serde_json::to_value(f.stored()).unwrap(), stored);
-    assert_eq!(browser.cookie, session);
-    drop(writer);
-
-    for path in session_paths(&nonce) {
-        let status = browser.request("GET", &path).send().await.unwrap().status();
-        assert!(
-            status == StatusCode::OK || status == StatusCode::TEMPORARY_REDIRECT,
-            "{path}: {status}"
-        );
-    }
-    let response = browser
-        .action(second, &second_csrf, "challenge", &second_challenge)
-        .await;
-    assert_eq!(response.status(), StatusCode::OK, "consent challenge");
-    let response = browser.action(&nonce, &csrf, "assertion", &consent).await;
-    assert_eq!(
-        response.status(),
-        StatusCode::OK,
-        "{}",
-        response.text().await.unwrap()
-    );
-    assert!(f.stored().attestation_blob_b64.is_some());
-    assert_eq!(
-        other
-            .request("POST", "/login/challenge")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    let response = other
-        .request("POST", "/login/assertion")
-        .json(&login)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK, "login assertion");
-    let counters = String::from_utf8(f.counter_bytes()).unwrap();
-    assert!(counters.contains("sign_count = 3"), "{counters}");
-    handle.shutdown().await.unwrap();
 }
 
 /// An invalid, a missing and a rolled-back policy keep their answers on the

@@ -2,19 +2,25 @@
 
 TLS-protected, passkey-authenticated approval from another device.
 
-Testnet authorization checks the live profile allowlist and enrolled operator key.
-Mainnet requires a signed approval origin and leaf SPKI pin from the verified policy.
-Mainnet login and decisions trust policy credentials alone; the operator store supplies counters.
+Standard-testnet authorization checks the live profile allowlist and enrolled operator key.
+Mainnet and protected Stellar Testnet require a signed approval origin and leaf SPKI pin.
+Signed login and decisions trust current policy credentials alone; the canonical operator store supplies counters.
+Preparation and startup reread stored scope, profile identity, enabled remote configuration and RP.
+Startup checks the actual TLS bytes and one-shot binding before opening the socket.
+An ordinary listener refuses consent after protection is enabled; it requires a restart into signed mode.
 Each verified login, approval or rejection enforces the counter once, allowing zero after zero.
 Receipt verification and commit do not update counters.
 
-Configure explicit `cert_path` and `key_path` for mainnet.
+Configure explicit `cert_path` and `key_path` for protected profiles.
+Standard testnet alone can provision default certificates.
 The SPKI pin hashes the leaf key structure, not the full certificate fingerprint.
 The browser separately trusts a public CA or an installed private CA.
 Restart after policy signing or certificate replacement; running listeners never reload TLS.
 Issuance, renewal automation and TLS-terminating proxies are outside this crate's scope.
 
 Persistent serving uses `approve serve --remote --confirm-remote-exposure`.
+Protected-testnet remote admission is a library boundary. Its CLI serving, enrollment
+and provisioning ceremonies remain unavailable; runtime writes remain latched.
 Signed-origin serving accepts `--no-open` and needs no display or browser opener.
 One-shot consent requires enabled remote configuration and prints the signed approval link without a token.
 It scopes every route to one entry and closes on completion, cancellation, expiry or interruption.

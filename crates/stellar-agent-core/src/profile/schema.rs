@@ -684,7 +684,7 @@ const fn default_unlock_ttl_seconds() -> u32 {
 /// ```
 /// `Debug` redacts every URL-typed field: `rpc_url`, `secondary_rpc_url`,
 /// and `oracle_provider_url`. Other persisted fields use their derived `Debug` output.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Profile {
     /// Top-level fields supplied by the loader overlay; never persisted.

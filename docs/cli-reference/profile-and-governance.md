@@ -1385,8 +1385,8 @@ Other codes include `approval.writer_locked`, `approval.store_open_failed`, `app
 `approval.presence_unavailable`: The presence ceremony cannot complete; check the local browser and authenticator.
 `approval.presence_canceled`: The presence ceremony is canceled; no approval is recorded.
 `approval.presence_browser_required`: The ceremony requires a local browser; no approval is recorded.
-`approval.listener_policy_stale`: The approval listener serves an earlier owner-signed mainnet policy; restart it under the current policy.
-`approval.origin_signed_remote`: The owner-signed policy serves mainnet consent at its approval origin; approve there.
+`approval.listener_policy_stale`: The approval listener serves an earlier owner-signed protected policy; restart it under the current policy.
+`approval.origin_signed_remote`: The owner-signed policy serves protected consent at its approval origin; approve there.
 `approval.gc_failed` reports a collection failure from `approve gc`.
 `approval.operator_credential_revoked` reports a remote approval whose operator credential is missing from the profile's `allowed_credentials` list or from the operator-credential store; `approval.remote_authorization_unavailable` reports that the profile's remote-approval authorization or the operator-credential store could not be read, or that the profile does not enable remote approval for that chain.
 `approval.spent_record_unavailable`: The protected spent record is shared by rule approvals, testnet x402, and SEP-43 sign-only. Its cap is 16 markers. An x402 or SEP-43 spend needs one free marker and a rule approval needs two. An unreadable, unwritable or malformed record, or one without those free markers, refuses before releasing a signature or installing a rule. A matching protected nonce marker reports `policy.approval_consumed` on both rule-commit routes and toolset invoke, even while another commit holds the spent-record or pending-store lock. Without that evidence, an unavailable lock reports `approval.spent_record_unavailable`.
@@ -1717,10 +1717,11 @@ consent flag; either alone refuses to start. See
 [Remote approval](../remote-approval.md) for the full setup, trust model, and
 walkthrough. Mainnet requires an origin and SPKI pin in the verified policy.
 Without them, startup refuses with `approval.mainnet_remote_unsupported`.
+Protected-testnet remote serving remains unavailable through the CLI; its signed listener admission is a library capability.
 
 Use absolute paths for `cert_path` and `key_path`; relative values resolve against the process working directory.
 Signed-origin serving requires explicit `cert_path` and `key_path`, enabled remote configuration, and a profile RP matching the signed host.
-The listener trusts current policy credentials and enforces their counters once per login or decision.
+Signed listeners trust current policy credentials and enforce their counters once per login or decision.
 Restart it after policy signing or TLS replacement.
 Persistent serve requires `--confirm-remote-exposure`, accepts `--no-open`, and uses no display or browser opener.
 One-shot consent needs no exposure flag and prints `<signed-origin>/approvals/<id>` to stderr without a token.
