@@ -792,6 +792,18 @@ fn validate_amount(amount: String) -> Result<String, Sep7Error> {
             }
         }
     }
+    if !trimmed.bytes().any(|b| b.is_ascii_digit()) {
+        return Err(Sep7Error::InvalidParamValue {
+            param: "amount",
+            detail: "amount must contain at least one digit".to_owned(),
+        });
+    }
+    if !trimmed.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+        return Err(Sep7Error::InvalidParamValue {
+            param: "amount",
+            detail: "amount must be greater than zero".to_owned(),
+        });
+    }
     Ok(amount)
 }
 
@@ -1567,6 +1579,45 @@ mod tests {
             ),
             "amount with two decimal points must fail, got: {err:?}"
         );
+    }
+
+    // validate_amount: requires a digit and a nonzero value
+    #[test]
+    fn pay_amount_requires_digits_and_positive_value() {
+        const DEST: &str = "GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO";
+        for (bad, expected_detail) in [
+            (".", "amount must contain at least one digit"),
+            ("0", "amount must be greater than zero"),
+            ("00", "amount must be greater than zero"),
+            ("0.0000000", "amount must be greater than zero"),
+            (".0", "amount must be greater than zero"),
+            ("0.", "amount must be greater than zero"),
+        ] {
+            let uri = format!("web+stellar:pay?destination={DEST}&amount={bad}");
+            let result = parse_sep7_uri(&uri);
+            assert!(
+                matches!(
+                    result,
+                    Err(Sep7Error::InvalidParamValue {
+                        param: "amount",
+                        ref detail
+                    }) if detail == expected_detail
+                ),
+                "amount {bad:?} must fail with {expected_detail:?}, got: {result:?}"
+            );
+        }
+        for good in ["1", "120.1234567", "0.0000001", ".5", "01"] {
+            let uri = format!("web+stellar:pay?destination={DEST}&amount={good}");
+            match parse_sep7_uri(&uri).unwrap() {
+                Sep7Request::Pay(p) => assert_eq!(p.amount.as_deref(), Some(good)),
+                Sep7Request::Tx(_) => panic!("expected Pay"),
+            }
+        }
+        let uri = format!("web+stellar:pay?destination={DEST}");
+        match parse_sep7_uri(&uri).unwrap() {
+            Sep7Request::Pay(p) => assert_eq!(p.amount.as_deref(), None),
+            Sep7Request::Tx(_) => panic!("expected Pay"),
+        }
     }
 
     // validate_asset_code: empty asset_code fails
