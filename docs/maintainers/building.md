@@ -550,11 +550,13 @@ gate except `shellcheck-changed`, which needs a changed shell script.
    - `test-install-packages.py`: `install-packages.sh`, or any workflow that calls it
    - `test-check-production-surface.py`: `check-production-surface.py`
    - `test-check-test-results.py`: `check-test-results.py`, `ci.yml`, or `release-rehearsal.yml`
-   - `test-check-docs-reads.py`: `check-docs-reads.py`
-   - `test-check-docs-style.py`: `check-docs-style.py`
+   - `test-check-docs-reads.py`: `check-docs-reads.py` or `docs_paths.py`
+   - `test-check-docs-style.py` and its separate `--mutations` row:
+     `check-docs-style.py`
    - `test-check-gate-tool-versions.sh`: `check-gate-tool-versions.sh`
-   - `test-check-install-surface.py`: `check-install-surface.py`, or a file
-     that check reads
+   - `test-check-install-surface.py` and its separate `--mutations` row:
+     `check-install-surface.py`. Changes to other files that check reads select
+     only the main self-test.
    - `test-check-no-direct-sasignersetbaselined-emit.sh`:
      `check-no-direct-sasignersetbaselined-emit.sh`
    - `test-check-proof-matrix.py`: `check-proof-matrix.py`
@@ -576,7 +578,8 @@ gate except `shellcheck-changed`, which needs a changed shell script.
      `check-provenance.py`, `fixtures/SHA256SUMS`, or the provenance fixture
      in `fixtures/`. Its registry row requires `jq`; CI and preflight each run
      it in its own step.
-   - `test-rebuild-vendored-wasm.sh`: `rebuild-vendored-wasm.sh`
+   - `test-rebuild-vendored-wasm.sh` and its separate `--mutations` row:
+     `rebuild-vendored-wasm.sh`
    - `test-run-testnet-acceptance.sh`: `run-testnet-acceptance.sh` or
      `check-payment-evidence.py`
    - `test-sync-labels.py`: `sync-labels.py`, `.github/labels.yml`, or

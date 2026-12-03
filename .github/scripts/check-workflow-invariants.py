@@ -2831,7 +2831,9 @@ class Checker:
 
     def check_ci_result(self):
         workflow, rule = "ci.yml", "ci-result"
-        jobs = self.docs.get(workflow, {}).get("jobs", {})
+        # check_apt_bounds reports jobs that are not mappings.
+        jobs = {name: job for name, job in self.docs.get(workflow, {}).get("jobs", {}).items()
+                if isinstance(job, dict)}
         job = jobs.get("ci-result", {})
         expected = set(jobs) - {"ci-result"}
         if job.get("name") != "ci-result (${{ github.base_ref || github.ref_name }})":
@@ -3064,7 +3066,17 @@ class Checker:
                 continue
             for name, job in (doc.get("jobs") or {}).items():
                 calls = []
-                for index, step in enumerate(job.get("steps", [])):
+                if not isinstance(job, dict):
+                    self.report(f"{path.name}:{name}", "apt-bounds", "job must be a mapping")
+                    continue
+                steps = job.get("steps", [])
+                if not isinstance(steps, list):
+                    self.report(f"{path.name}:{name}", "apt-bounds", "steps must be a list")
+                    continue
+                for index, step in enumerate(steps):
+                    if not isinstance(step, dict):
+                        self.report(f"{path.name}:{name} step {index + 1}", "apt-bounds", "step must be a mapping")
+                        continue
                     for line in self.logical_lines(self.run_text(step)):
                         line = re.split(r"(?<![^ \t])#", line, maxsplit=1)[0]
                         if APT_GET_CALL.search(line):
@@ -3166,7 +3178,9 @@ class Checker:
         if workflow == REHEARSAL_WORKFLOW:
             self.check_rehearsal_credentials(workflow, doc, jobs)
         for job_id, job in jobs.items():
-            self.check_job(workflow, doc, job_id, job)
+            # check_apt_bounds reports jobs that are not mappings.
+            if isinstance(job, dict):
+                self.check_job(workflow, doc, job_id, job)
 
     def check_composite_expressions(self):
         relative = COMPOSITE / "action.yml"

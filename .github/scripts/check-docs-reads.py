@@ -661,10 +661,12 @@ def check(root, registry_path, listing=False):
         package = instances[0].package
         if kind == "crate-doc include":
             legitimate.update((read.package.name, "doc", "-") for read in instances)
-            if (package.name, "doc", "-") not in registered:
-                uncovered.append(f"{where}: crate docs include {path}; add: {package.name}\tdoc\t-")
+            covered = [read for read in instances if (read.package.name, "doc", "-") in registered]
+            if not covered:
+                wanted = "; ".join(f"{read.package.name}\tdoc\t-" for read in instances)
+                uncovered.append(f"{where}: crate docs include {path}; add: {wanted}")
             elif listing:
-                print(f"{where}: {path}: doctests of {package.name}")
+                print(f"{where}: {path}: doctests of {covered[0].package.name}")
             continue
         if kind != "string literal" and not any(r.in_test for r in instances):
             uncovered.append(f"{where}: {kind} of {path} outside test code; a documentation change must "
@@ -680,11 +682,13 @@ def check(root, registry_path, listing=False):
             continue
         for (test_file, test_line, test_name), variants in sorted(tests.items()):
             legitimate.update((v.package.name, v.target, v.full) for v in variants)
-            if any((package.name, v.target, v.full) in registered for v in variants):
+            covered = [v for v in variants if (v.package.name, v.target, v.full) in registered]
+            if covered:
                 if listing:
-                    print(f"{where}: {path}: {package.name} {variants[0].target} {variants[0].full}")
+                    v = covered[0]
+                    print(f"{where}: {path}: {v.package.name} {v.target} {v.full}")
                 continue
-            wanted = "; ".join(f"{package.name}\t{v.target}\t{v.full}" for v in variants)
+            wanted = "; ".join(f"{v.package.name}\t{v.target}\t{v.full}" for v in variants)
             uncovered.append(f"{where}: {kind} of {path} in test {test_name} ({test_file}:{test_line}) "
                              f"has no registry row; add: {wanted}")
     for package, target, name, number, manual in rows:

@@ -4628,6 +4628,15 @@ CASES.extend([
         (TESTNET, APT_LIBUDEV_RUN, APT_LIBUDEV_RUN.replace(" libnss3-tools", ""), 2)]),
     ("package extra workflow", "apt-bounds", "direct apt-get call", [
         (CACHE_FIXTURE, CACHE_FIXTURE_TEXT, "name: Fixture\non: [push]\njobs:\n  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: sudo apt-get update\n", 1)]),
+    ("package null job", "apt-bounds", "job must be a mapping", [
+        (CACHE_FIXTURE, CACHE_FIXTURE_TEXT,
+         "on: workflow_dispatch\njobs:\n  fixture: null\n", 1)], 1),
+    ("package null steps", "apt-bounds", "steps must be a list", [
+        (CACHE_FIXTURE, "    steps:\n      - run: 'true'\n", "    steps: null\n", 1)], 1),
+    ("package null step", "apt-bounds", "step must be a mapping", [
+        (CACHE_FIXTURE, "      - run: 'true'\n", "      - null\n", 1)], 1),
+    ("checked workflow null job", "apt-bounds", "job must be a mapping", [
+        (CI, "jobs:\n", "jobs:\n  fixture: null\n", 1)], 1),
 ])
 RELEASE_SHAPE_BLOCK = live_text(CI, re.compile(r"^  release-shape:\n.*?(?=^  [a-z])", re.M | re.S), "release shape")
 RELEASE_SHAPE_CACHE_BLOCK = re.search(r"^      - uses: Swatinem/rust-cache@.*?save-if: [^\n]*\n", RELEASE_SHAPE_BLOCK, re.M | re.S)[0]

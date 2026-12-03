@@ -359,6 +359,13 @@ CASES = [
     ("registry row for an absent package", COVERED_TEST, None, None,
      [("alpha", "lib", "tests::guide_names_the_value"), ("beta", "lib", "x")], 1,
      ["beta is not a workspace member"]),
+    ("nested crates share reads covered by the second package", "", None,
+     {"Cargo.toml": '[workspace]\nmembers = ["a", "a/b"]\nresolver = "2"\n',
+      "a/Cargo.toml": PACKAGE.format(name="alpha") + '\n[lib]\npath = "b/src/lib.rs"\n',
+      "a/b/Cargo.toml": PACKAGE.format(name="beta"),
+      "a/b/src/lib.rs": CRATE_DOC + COVERED_TEST},
+     [("beta", "doc", "-"), ("beta", "lib", "tests::guide_names_the_value")], 0,
+     ["2 documentation reads covered by 2 registry rows"]),
 ]
 
 
