@@ -8,47 +8,17 @@ metadata:
 
 # Contributing to Stellar Agent Wallet
 
-Use this procedure from the repository checkout. Resolve the repository paths
-in these steps from the checkout root.
+Follow [Your first pull request](../../CONTRIBUTING.md#your-first-pull-request) from the repository checkout.
+Use [Contributing with a coding agent](../../CONTRIBUTING.md#contributing-with-a-coding-agent) for the agent prompt.
 
-1. Choose an unassigned issue labeled `good first issue` or `help wanted`,
-   prioritizing `agent-ready` tasks. Read its Where, Acceptance, and Gates fields
-   in [.github/ISSUE_TEMPLATE/contribution_task.md](../../.github/ISSUE_TEMPLATE/contribution_task.md).
-   An issue states Gates only when it needs a check beyond
-   `bash .github/scripts/preflight.sh`. When the issue has no Gates section,
-   its Acceptance section holds the gate commands.
-   See [CONTRIBUTING.md](../../CONTRIBUTING.md#contributing-with-a-coding-agent)
-   for the labels and suitable first changes.
-2. Claim the issue by commenting "I'll take this". Hold one open assignment at a
-   time, following [CONTRIBUTING.md](../../CONTRIBUTING.md#contributing-with-a-coding-agent).
-3. Fork the repository and create a branch whose name says what the change
-   does, such as `fix/claim-refusal-codes`. Start it from the current upstream
-   `next` with `git fetch upstream` and `git switch -c <branch> upstream/next`,
-   following [CONTRIBUTING.md](../../CONTRIBUTING.md#contributing-with-a-coding-agent).
-4. Implement the acceptance criteria to
-   [The bar for changes in CONTRIBUTING.md](../../CONTRIBUTING.md#the-bar-for-changes).
-   Apply [Writing style](../../CONTRIBUTING.md#writing-style) to the edits.
-5. Start local verification with `bash .github/scripts/preflight.sh`, then run
-   the issue's Acceptance and Gates commands.
-   Use `bash .github/scripts/preflight.sh --list` to inspect the selection.
-   `bash .github/scripts/preflight.sh --full` runs the complete local registry,
-   including coverage. Local coverage, machete, and deny are optional reproductions.
-   CI runs the offline gates on every pull request; a docs-only pull request
-   into `mainnet-write` runs the reduced set that
-   [docs/maintainers/building.md](../../docs/maintainers/building.md) describes.
-   Pull-request coverage requires the `coverage` label; live acceptance uses its separate workflow.
-   Follow [docs/maintainers/building.md](../../docs/maintainers/building.md#preflight)
-   for the gates, and record each exit code and unavailable gate.
-6. Complete the self-review in
-   [docs/maintainers/review-checklist.md](../../docs/maintainers/review-checklist.md#self-review-before-you-open-a-pull-request).
-   Confirm each new test fails when you revert the behavior it checks, and name
-   the tests you probe in the pull request.
-7. Fill in [.github/PULL_REQUEST_TEMPLATE.md](../../.github/PULL_REQUEST_TEMPLATE.md),
-   including the preflight table and the issue it closes. Open the pull request
-   with `gh pr create --base next`. Follow the commit and
-   pull request conventions in
-   [CONTRIBUTING.md](../../CONTRIBUTING.md#commit-and-pull-request-conventions).
-8. Answer review questions and make requested revisions when the pull request
-   carries `waiting on author`; `waiting on maintainer` means the maintainer acts
-   next. Follow the response expectations in
-   [CONTRIBUTING.md](../../CONTRIBUTING.md#review-process).
+The guide owns these instructions:
+
+- [Getting set up](../../CONTRIBUTING.md#getting-set-up)
+- [The bar for changes](../../CONTRIBUTING.md#the-bar-for-changes)
+- [Gate suite](../../CONTRIBUTING.md#gate-suite)
+- [Changelog entries](../../CONTRIBUTING.md#changelog-entries)
+- [Writing style](../../CONTRIBUTING.md#writing-style)
+- [Commit and pull request conventions](../../CONTRIBUTING.md#commit-and-pull-request-conventions)
+- [Review process](../../CONTRIBUTING.md#review-process)
+
+Complete [Self-review before you open a pull request](../../docs/maintainers/review-checklist.md#self-review-before-you-open-a-pull-request).
