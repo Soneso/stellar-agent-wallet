@@ -792,6 +792,18 @@ fn validate_amount(amount: String) -> Result<String, Sep7Error> {
             }
         }
     }
+    if !trimmed.bytes().any(|b| b.is_ascii_digit()) {
+        return Err(Sep7Error::InvalidParamValue {
+            param: "amount",
+            detail: "amount must contain at least one digit".to_owned(),
+        });
+    }
+    if !trimmed.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+        return Err(Sep7Error::InvalidParamValue {
+            param: "amount",
+            detail: "amount must be greater than zero".to_owned(),
+        });
+    }
     Ok(amount)
 }
 
@@ -1567,6 +1579,32 @@ mod tests {
             ),
             "amount with two decimal points must fail, got: {err:?}"
         );
+    }
+
+    // validate_amount: requires a digit and a nonzero value
+    #[test]
+    fn pay_amount_requires_digits_and_positive_value() {
+        const DEST: &str = "GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO";
+        for bad in [".", "0", "00", "0.0000000"] {
+            let uri = format!("web+stellar:pay?destination={DEST}&amount={bad}");
+            let err = parse_sep7_uri(&uri).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Sep7Error::InvalidParamValue {
+                        param: "amount",
+                        ..
+                    }
+                ),
+                "amount {bad:?} must fail, got: {err:?}"
+            );
+        }
+        for good in ["1", "120.1234567", "0.0000001"] {
+            let uri = format!("web+stellar:pay?destination={DEST}&amount={good}");
+            assert!(parse_sep7_uri(&uri).is_ok(), "amount {good:?} must parse");
+        }
+        let uri = format!("web+stellar:pay?destination={DEST}");
+        assert!(parse_sep7_uri(&uri).is_ok(), "omitted amount must parse");
     }
 
     // validate_asset_code: empty asset_code fails
