@@ -91,7 +91,6 @@
 //!   `submission.hash_mismatch`: `SaError::SubmissionUnresolved`, by kind
 //! - `network.rpc_divergence`: `SaError::NetworkRpcDivergence`
 
-use base64::Engine as _;
 use clap::{ArgGroup, Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use stellar_agent_core::audit_log::signer_set::{SignerIdentityV2, SignerPubkey, SignerSetView};
@@ -100,7 +99,9 @@ use stellar_agent_core::error::{CapKind, NetworkError, ValidationError, WalletEr
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_network::NetworkContext;
 use stellar_agent_smart_account::error::SaError;
-use stellar_agent_smart_account::managers::credentials::CredentialsManager;
+use stellar_agent_smart_account::managers::credentials::{
+    CredentialsManager, webauthn_signer_key_data,
+};
 use stellar_agent_smart_account::managers::rules::{
     OZ_MAX_SIGNERS, decode_signer_count_from_scval, parse_c_strkey_to_smart_account,
 };
@@ -996,316 +997,11 @@ async fn add_run(args: &AddArgs) -> i32 {
     // ArgGroup at parse time. The manager decodes the signer's identity from
     // the ScVal itself.
 
-    let (new_signer_scval, signer_source_label, new_signer_display) = if let Some(g_strkey) =
-        &args.signer_delegated
-    {
-        // ── Delegated (ed25519) ───────────────────────────────────────────
-        // Encoded as OZ `Signer::Delegated(Address)`.
-        let scval = match build_delegated_signer_scval(g_strkey) {
-            Ok(v) => v,
-            Err(e) => {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(format!(
-                        "--signer-delegated: {e}"
-                    ))),
-                    &request_id,
-                );
-            }
+    let (new_signer_scval, signer_source_label, new_signer_display) =
+        match resolve_add_signer_source(args, &context, &resolved.name) {
+            Ok(resolved_signer) => resolved_signer,
+            Err(e) => return emit_error(&e, &request_id),
         };
-        (scval, "delegated".to_owned(), g_strkey.clone())
-    } else if let Some(verifier_c_strkey) = &args.signer_external {
-        // ── External (custom verifier) ────────────────────────────────────
-        // Encoded as OZ `Signer::External(Address, Bytes)`.
-        // key_data is operator-supplied raw hex; no canonicalisation applied here
-        // (operator takes responsibility for correct layout matching the verifier).
-        let key_data_hex = args.signer_key_data.as_deref().unwrap_or("");
-        let key_data = match hex::decode(key_data_hex) {
-            Ok(b) => b,
-            Err(_) => {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(
-                        "--signer-key-data is not valid hex",
-                    )),
-                    &request_id,
-                );
-            }
-        };
-        if key_data.is_empty() {
-            return emit_error(
-                &WalletError::Validation(ValidationError::address_check(
-                    "--signer-key-data must be non-empty",
-                )),
-                &request_id,
-            );
-        }
-        let verifier_sc_addr = match parse_c_strkey_to_smart_account(verifier_c_strkey) {
-            Ok(addr) => addr,
-            Err(e) => {
-                return emit_error(
-                    &WalletError::SmartAccount {
-                        wire_code: e.wire_code(),
-                        message: format!("--signer-external: {e}"),
-                    },
-                    &request_id,
-                );
-            }
-        };
-        let scval = match build_external_signer_scval(verifier_sc_addr, &key_data) {
-            Ok(v) => v,
-            Err(e) => {
-                return emit_error(
-                    &WalletError::SmartAccount {
-                        wire_code: e.wire_code(),
-                        message: format!("--signer-external ScVal encode: {e}"),
-                    },
-                    &request_id,
-                );
-            }
-        };
-        (scval, "external".to_owned(), verifier_c_strkey.clone())
-    } else if let Some(credential_name) = &args.signer_webauthn {
-        // ── WebAuthn passkey ──────────────────────────────────────────────
-        // key_data = pubkey_65_bytes || credential_id_bytes, matching the OZ
-        // WebAuthn verifier (`canonicalize_key` strips the credential-ID
-        // suffix at verify time; the full concat is stored on-chain).
-        // Verifier address is read from `VerifierRegistry` for the target network.
-
-        let verifier_registry = match open_verifier_registry() {
-            Ok(r) => r,
-            Err(e) => {
-                return emit_error(&e, &request_id);
-            }
-        };
-
-        let network_passphrase = context.network_passphrase();
-        let verifier_entry = match verifier_registry.webauthn_verifier_for(network_passphrase) {
-            Some(e) => e,
-            None => {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(
-                        "network: no WebAuthn verifier deployed; run: smart-account deploy-webauthn-verifier",
-                    )),
-                    &request_id,
-                );
-            }
-        };
-
-        let verifier_sc_addr = match parse_c_strkey_to_smart_account(&verifier_entry.address) {
-            Ok(addr) => addr,
-            Err(e) => {
-                return emit_error(
-                    &WalletError::SmartAccount {
-                        wire_code: e.wire_code(),
-                        message: VERIFIER_REGISTRY_ADDRESS_INVALID.to_owned(),
-                    },
-                    &request_id,
-                );
-            }
-        };
-
-        let profile = resolved.name.clone();
-        if let Err(reason) = validate_path_component_ascii_safe(&profile) {
-            return emit_error(
-                &WalletError::Validation(ValidationError::address_check(format!(
-                    "the profile name is not a valid profile name: {reason}"
-                ))),
-                &request_id,
-            );
-        }
-
-        let creds_mgr = match CredentialsManager::from_defaults_readonly(&profile, "localhost") {
-            Ok(m) => m,
-            Err(e) => {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(format!(
-                        "could not open passkeys registry: {e}"
-                    ))),
-                    &request_id,
-                );
-            }
-        };
-
-        let metadata = match creds_mgr.show(credential_name) {
-            Ok(m) => m,
-            Err(_) => {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(
-                        "--signer-webauthn names a passkey credential that cannot be read; `stellar-agent credentials list` shows the registered credentials",
-                    )),
-                    &request_id,
-                );
-            }
-        };
-
-        if metadata.public_key_sec1_b64.is_empty() {
-            return emit_error(
-                &WalletError::Validation(ValidationError::address_check(
-                    "--signer-webauthn: credential is missing public_key_sec1_b64 (delete and re-register)",
-                )),
-                &request_id,
-            );
-        }
-
-        // Decode public key (65-byte uncompressed SEC1 P-256 point).
-        let pubkey_bytes = match base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&metadata.public_key_sec1_b64)
-        {
-            Ok(b) => b,
-            Err(_) => {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(
-                        "--signer-webauthn: public_key_sec1_b64 is not valid base64url",
-                    )),
-                    &request_id,
-                );
-            }
-        };
-        if pubkey_bytes.len() != 65 {
-            return emit_error(
-                &WalletError::Validation(ValidationError::address_check(format!(
-                    "--signer-webauthn: public_key_sec1_b64 decodes to {} bytes, expected 65",
-                    pubkey_bytes.len()
-                ))),
-                &request_id,
-            );
-        }
-
-        // Decode credential_id bytes.
-        let credential_id_bytes = match base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&metadata.credential_id_b64url)
-        {
-            Ok(b) => b,
-            Err(_) => {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(
-                        "--signer-webauthn: credential_id_b64url is not valid base64url",
-                    )),
-                    &request_id,
-                );
-            }
-        };
-        if credential_id_bytes.is_empty() {
-            return emit_error(
-                &WalletError::Validation(ValidationError::address_check(
-                    "--signer-webauthn: credential_id_b64url is empty (corrupted credential store entry; delete and re-register)",
-                )),
-                &request_id,
-            );
-        }
-
-        // key_data = pubkey_65_bytes || credential_id_bytes.
-        // Canonical layout expected by the OZ WebAuthn verifier:
-        //   `canonicalize_key` reads bytes 0..65 as the public key; the credential-ID
-        //   suffix at bytes 65+ is metadata used for credential lookup on the off-chain
-        //   side and ignored by the on-chain verifier.
-        let mut key_data = Vec::with_capacity(65 + credential_id_bytes.len());
-        key_data.extend_from_slice(&pubkey_bytes);
-        key_data.extend_from_slice(&credential_id_bytes);
-
-        let scval = match build_external_signer_scval(verifier_sc_addr, &key_data) {
-            Ok(v) => v,
-            Err(e) => {
-                return emit_error(
-                    &WalletError::SmartAccount {
-                        wire_code: e.wire_code(),
-                        message: format!("--signer-webauthn ScVal encode: {e}"),
-                    },
-                    &request_id,
-                );
-            }
-        };
-
-        (scval, "webauthn".to_owned(), credential_name.clone())
-    } else if let Some(hex_pubkey) = &args.signer_ed25519 {
-        // ── First-class Ed25519 external signer ───────────────────────────
-        // key_data is the raw 32-byte Ed25519 public key; encoded as OZ
-        // `Signer::External(verifier, key_data)`: the same on-chain shape as
-        // `--signer-external`, resolved through the same
-        // `build_external_signer_scval`. The OZ Ed25519 verifier's
-        // `canonicalize_key` returns the 32-byte key verbatim
-        // (`packages/accounts/src/verifiers/ed25519.rs`, SHA `a9c4216`).
-
-        // Decode exactly 32 bytes; fail closed on invalid hex or wrong length.
-        let key_data = match hex::decode(hex_pubkey) {
-            Ok(b) => b,
-            Err(_) => {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(
-                        "--signer-ed25519 is not valid hex",
-                    )),
-                    &request_id,
-                );
-            }
-        };
-        if key_data.len() != 32 {
-            return emit_error(
-                &WalletError::Validation(ValidationError::address_check(format!(
-                    "--signer-ed25519 must decode to exactly 32 bytes (a raw Ed25519 \
-                             public key), got {} bytes",
-                    key_data.len()
-                ))),
-                &request_id,
-            );
-        }
-
-        // Resolve the verifier address: explicit `--verifier` override, else
-        // the network's registered Ed25519 verifier. Fail closed if neither
-        // is available.
-        let verifier_c_strkey = if let Some(explicit) = &args.verifier {
-            explicit.clone()
-        } else {
-            let verifier_registry = match open_verifier_registry() {
-                Ok(r) => r,
-                Err(e) => {
-                    return emit_error(&e, &request_id);
-                }
-            };
-            let network_passphrase = context.network_passphrase();
-            match verifier_registry.ed25519_verifier_for(network_passphrase) {
-                Some(entry) => entry.address.clone(),
-                None => {
-                    return emit_error(
-                        &WalletError::Validation(ValidationError::address_check(
-                            "network: no Ed25519 verifier registered; run: smart-account deploy-ed25519-verifier (or pass --verifier)",
-                        )),
-                        &request_id,
-                    );
-                }
-            }
-        };
-
-        let verifier_sc_addr = match parse_c_strkey_to_smart_account(&verifier_c_strkey) {
-            Ok(addr) => addr,
-            Err(e) => {
-                return emit_error(
-                    &WalletError::SmartAccount {
-                        wire_code: e.wire_code(),
-                        message: ED25519_VERIFIER_ADDRESS_INVALID.to_owned(),
-                    },
-                    &request_id,
-                );
-            }
-        };
-
-        let scval = match build_external_signer_scval(verifier_sc_addr, &key_data) {
-            Ok(v) => v,
-            Err(e) => {
-                return emit_error(
-                    &WalletError::SmartAccount {
-                        wire_code: e.wire_code(),
-                        message: format!("--signer-ed25519 ScVal encode: {e}"),
-                    },
-                    &request_id,
-                );
-            }
-        };
-
-        (scval, "ed25519".to_owned(), verifier_c_strkey)
-    } else {
-        // ArgGroup enforces that one of the four is always set; this branch
-        // is unreachable at runtime but required for exhaustive match.
-        unreachable!("ArgGroup `new_signer_source` guarantees one signer-source flag is set")
-    };
 
     let ctx = match CommonHandlerContext::new_admitted(
         args,
@@ -2034,9 +1730,7 @@ async fn set_signer_weight_run(args: &SetSignerWeightArgs) -> i32 {
         },
         &context,
         &resolved.name,
-    )
-    .await
-    {
+    ) {
         Ok(input) => input,
         Err(e) => return emit_error(&e, &request_id),
     };
@@ -2244,7 +1938,7 @@ async fn batch_add_run(args: &BatchAddArgs) -> i32 {
             ed25519_hex_pubkey: None,
             ed25519_verifier_override: None,
         };
-        match resolve_batch_signer_scval(spec, &context, &resolved.name).await {
+        match resolve_batch_signer_scval(spec, &context, &resolved.name) {
             Ok(scval) => new_signers.push(scval),
             Err(e) => return emit_error(&e, &request_id),
         }
@@ -2258,7 +1952,7 @@ async fn batch_add_run(args: &BatchAddArgs) -> i32 {
             ed25519_hex_pubkey: None,
             ed25519_verifier_override: None,
         };
-        match resolve_batch_signer_scval(spec, &context, &resolved.name).await {
+        match resolve_batch_signer_scval(spec, &context, &resolved.name) {
             Ok(scval) => new_signers.push(scval),
             Err(e) => return emit_error(&e, &request_id),
         }
@@ -2272,7 +1966,7 @@ async fn batch_add_run(args: &BatchAddArgs) -> i32 {
             ed25519_hex_pubkey: Some(hex_pubkey.as_str()),
             ed25519_verifier_override: args.verifier.as_deref(),
         };
-        match resolve_batch_signer_scval(spec, &context, &resolved.name).await {
+        match resolve_batch_signer_scval(spec, &context, &resolved.name) {
             Ok(scval) => new_signers.push(scval),
             Err(e) => return emit_error(&e, &request_id),
         }
@@ -2327,12 +2021,118 @@ async fn batch_add_run(args: &BatchAddArgs) -> i32 {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Shared signer-source resolution (set-signer-weight target + batch-add)
+// Shared signer-source resolution (rules create, signers add, set-signer-weight, batch-add)
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Resolves the single signer-source flag of `smart-account signers add` into
+/// `(scval, signer_source_label, display_label)`.
+///
+/// The WebAuthn arm delegates to [`resolve_webauthn_source`] and encodes the
+/// resulting `(verifier, key_data)` via `build_external_signer_scval`.
+fn resolve_add_signer_source(
+    args: &AddArgs,
+    context: &NetworkContext,
+    profile_name: &str,
+) -> Result<(stellar_xdr::ScVal, String, String), WalletError> {
+    if let Some(g_strkey) = &args.signer_delegated {
+        let scval = build_delegated_signer_scval(g_strkey).map_err(|e| {
+            WalletError::Validation(ValidationError::address_check(format!(
+                "--signer-delegated: {e}"
+            )))
+        })?;
+        return Ok((scval, "delegated".to_owned(), g_strkey.clone()));
+    }
+    if let Some(verifier_c_strkey) = &args.signer_external {
+        let key_data_hex = args.signer_key_data.as_deref().unwrap_or("");
+        let key_data = hex::decode(key_data_hex).map_err(|_| {
+            WalletError::Validation(ValidationError::address_check(
+                "--signer-key-data is not valid hex",
+            ))
+        })?;
+        if key_data.is_empty() {
+            return Err(WalletError::Validation(ValidationError::address_check(
+                "--signer-key-data must be non-empty",
+            )));
+        }
+        let verifier_sc_addr = parse_c_strkey_to_smart_account(verifier_c_strkey).map_err(|e| {
+            WalletError::SmartAccount {
+                wire_code: e.wire_code(),
+                message: format!("--signer-external: {e}"),
+            }
+        })?;
+        let scval = build_external_signer_scval(verifier_sc_addr, &key_data).map_err(|e| {
+            WalletError::SmartAccount {
+                wire_code: e.wire_code(),
+                message: format!("--signer-external ScVal encode: {e}"),
+            }
+        })?;
+        return Ok((scval, "external".to_owned(), verifier_c_strkey.clone()));
+    }
+    if let Some(credential_name) = &args.signer_webauthn {
+        let (verifier_sc_addr, key_data) =
+            resolve_webauthn_source(credential_name, context, profile_name)?;
+        let scval = build_external_signer_scval(verifier_sc_addr, &key_data).map_err(|e| {
+            WalletError::SmartAccount {
+                wire_code: e.wire_code(),
+                message: format!("--signer-webauthn ScVal encode: {e}"),
+            }
+        })?;
+        return Ok((scval, "webauthn".to_owned(), credential_name.clone()));
+    }
+    if let Some(hex_pubkey) = &args.signer_ed25519 {
+        let key_data = hex::decode(hex_pubkey).map_err(|_| {
+            WalletError::Validation(ValidationError::address_check(
+                "--signer-ed25519 is not valid hex",
+            ))
+        })?;
+        if key_data.len() != 32 {
+            return Err(WalletError::Validation(ValidationError::address_check(
+                format!(
+                    "--signer-ed25519 must decode to exactly 32 bytes (a raw Ed25519 \
+                             public key), got {} bytes",
+                    key_data.len()
+                ),
+            )));
+        }
+        let verifier_c_strkey = if let Some(explicit) = &args.verifier {
+            explicit.clone()
+        } else {
+            let verifier_registry = open_verifier_registry()?;
+            let network_passphrase = context.network_passphrase();
+            verifier_registry
+                .ed25519_verifier_for(network_passphrase)
+                .map(|entry| entry.address.clone())
+                .ok_or_else(|| {
+                    WalletError::Validation(ValidationError::address_check(
+                        "network: no Ed25519 verifier registered; run: smart-account deploy-ed25519-verifier (or pass --verifier)",
+                    ))
+                })?
+        };
+        let verifier_sc_addr =
+            parse_c_strkey_to_smart_account(&verifier_c_strkey).map_err(|e| {
+                WalletError::SmartAccount {
+                    wire_code: e.wire_code(),
+                    message: ED25519_VERIFIER_ADDRESS_INVALID.to_owned(),
+                }
+            })?;
+        let scval = build_external_signer_scval(verifier_sc_addr, &key_data).map_err(|e| {
+            WalletError::SmartAccount {
+                wire_code: e.wire_code(),
+                message: format!("--signer-ed25519 ScVal encode: {e}"),
+            }
+        })?;
+        return Ok((scval, "ed25519".to_owned(), verifier_c_strkey));
+    }
+
+    // ArgGroup enforces that one of the four is always set; this branch
+    // is unreachable at runtime but required for exhaustive match.
+    unreachable!("ArgGroup `new_signer_source` guarantees one signer-source flag is set")
+}
 
 /// One signer-source specification, mirroring `AddArgs`'s four mutually
 /// exclusive flag kinds. Exactly one field group should be populated by the
 /// caller (delegated / external / webauthn / ed25519).
+#[derive(Clone, Copy)]
 struct WeightedSignerSourceSpec<'a> {
     delegated: Option<&'a str>,
     external_verifier: Option<&'a str>,
@@ -2342,9 +2142,10 @@ struct WeightedSignerSourceSpec<'a> {
     ed25519_verifier_override: Option<&'a str>,
 }
 
-/// Resolves a webauthn-credential-name signer source to `(verifier_sc_addr,
-/// key_data)`, shared by `set-signer-weight` and `batch-add`.
-async fn resolve_webauthn_source(
+/// Resolves a WebAuthn credential-name signer source to `(verifier_sc_addr,
+/// key_data)` through [`webauthn_signer_key_data`], shared by `rules create`,
+/// `signers add`, `set-signer-weight`, and `batch-add`.
+pub(super) fn resolve_webauthn_source(
     credential_name: &str,
     context: &NetworkContext,
     profile_name: &str,
@@ -2378,42 +2179,17 @@ async fn resolve_webauthn_source(
     let metadata = creds_mgr.show(credential_name).map_err(|_| {
         WalletError::Validation(ValidationError::address_check("--signer-webauthn names a passkey credential that cannot be read; `stellar-agent credentials list` shows the registered credentials"))
     })?;
-    if metadata.public_key_sec1_b64.is_empty() {
-        return Err(WalletError::Validation(ValidationError::address_check(
-            "--signer-webauthn: credential is missing public_key_sec1_b64 (delete and re-register)",
-        )));
-    }
-    let pubkey_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&metadata.public_key_sec1_b64)
-        .map_err(|_| {
-            WalletError::Validation(ValidationError::address_check(
-                "--signer-webauthn: public_key_sec1_b64 is not valid base64url",
-            ))
-        })?;
-    if pubkey_bytes.len() != 65 {
-        return Err(WalletError::Validation(ValidationError::address_check(
-            format!(
-                "--signer-webauthn: public_key_sec1_b64 decodes to {} bytes, expected 65",
-                pubkey_bytes.len()
-            ),
-        )));
-    }
-    let credential_id_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&metadata.credential_id_b64url)
-        .map_err(|_| {
-            WalletError::Validation(ValidationError::address_check(
-                "--signer-webauthn: credential_id_b64url is not valid base64url",
-            ))
-        })?;
-    let mut key_data = Vec::with_capacity(65 + credential_id_bytes.len());
-    key_data.extend_from_slice(&pubkey_bytes);
-    key_data.extend_from_slice(&credential_id_bytes);
+    let key_data = webauthn_signer_key_data(&metadata).map_err(|error| {
+        WalletError::Validation(ValidationError::address_check(format!(
+            "--signer-webauthn: {error}"
+        )))
+    })?;
     Ok((verifier_sc_addr, key_data))
 }
 
-/// Resolves an ed25519-hex-pubkey signer source to `(verifier_sc_addr,
-/// key_data)`, shared by `set-signer-weight` and `batch-add`.
-fn resolve_ed25519_source(
+/// Resolves an Ed25519 hex-pubkey signer source to `(verifier_sc_addr,
+/// key_data)`, shared by `rules create`, `set-signer-weight`, and `batch-add`.
+pub(super) fn resolve_ed25519_source(
     hex_pubkey: &str,
     verifier_override: Option<&str>,
     context: &NetworkContext,
@@ -2456,7 +2232,7 @@ fn resolve_ed25519_source(
 /// Resolves a [`WeightedSignerSourceSpec`] to a
 /// [`stellar_agent_smart_account::weighted_threshold_policy::WeightedThresholdSignerInput`]
 /// for `set-signer-weight`'s TARGET-signer identification.
-async fn resolve_weighted_signer_input(
+fn resolve_weighted_signer_input(
     spec: WeightedSignerSourceSpec<'_>,
     context: &NetworkContext,
     profile_name: &str,
@@ -2500,8 +2276,7 @@ async fn resolve_weighted_signer_input(
         });
     }
     if let Some(credential_name) = spec.webauthn_credential {
-        let (verifier, key_data) =
-            resolve_webauthn_source(credential_name, context, profile_name).await?;
+        let (verifier, key_data) = resolve_webauthn_source(credential_name, context, profile_name)?;
         return Ok(WeightedThresholdSignerInput::External { verifier, key_data });
     }
     if let Some(hex_pubkey) = spec.ed25519_hex_pubkey {
@@ -2519,7 +2294,7 @@ async fn resolve_weighted_signer_input(
 /// Resolves a [`WeightedSignerSourceSpec`] to the signer `ScVal` for
 /// `batch-add`'s per-flag signer resolution; the manager decodes each
 /// signer's identity and verifier from it.
-async fn resolve_batch_signer_scval(
+fn resolve_batch_signer_scval(
     spec: WeightedSignerSourceSpec<'_>,
     context: &NetworkContext,
     profile_name: &str,
@@ -2531,8 +2306,7 @@ async fn resolve_batch_signer_scval(
         });
     }
     if let Some(credential_name) = spec.webauthn_credential {
-        let (verifier, key_data) =
-            resolve_webauthn_source(credential_name, context, profile_name).await?;
+        let (verifier, key_data) = resolve_webauthn_source(credential_name, context, profile_name)?;
         return build_external_signer_scval(verifier, &key_data).map_err(|e| {
             WalletError::SmartAccount {
                 wire_code: e.wire_code(),
@@ -4351,6 +4125,368 @@ mod tests {
                 "no Ed25519 verifier registered",
                 "smart-account deploy-ed25519-verifier",
             ],
+        );
+    }
+
+    fn write_test_passkey(
+        home: &std::path::Path,
+        profile: &str,
+        name: &str,
+        key_b64: Option<&str>,
+        id_b64: &str,
+    ) {
+        let dir = home.join("passkeys");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut toml = format!(
+            "[[credentials]]\ncredential_name = \"{name}\"\ncredential_id_b64url = \"{id_b64}\"\n\
+             rp_id = \"localhost\"\ntransports = \"\"\nregistered_at_unix_ms = 0\n"
+        );
+        if let Some(key) = key_b64 {
+            toml.push_str(&format!("public_key_sec1_b64 = \"{key}\"\n"));
+        }
+        std::fs::write(dir.join(format!("{profile}.toml")), toml).unwrap();
+    }
+
+    fn add_args_webauthn(credential_name: &str, profile: Option<String>) -> AddArgs {
+        AddArgs {
+            account: stellar_strkey::Contract([7; 32])
+                .to_string()
+                .as_str()
+                .to_owned(),
+            rule_id: 1,
+            signer_delegated: None,
+            signer_external: None,
+            signer_key_data: None,
+            signer_webauthn: Some(credential_name.to_owned()),
+            signer_ed25519: None,
+            verifier: None,
+            accept_mutable_verifier: false,
+            accept_unknown_verifier: false,
+            profile,
+            signer_source: SignerSourceFlags {
+                signer_secret_env: Some("__STELLAR_AGENT_SIGNERS_WEBAUTHN_UNSET".to_owned()),
+                sign_with_ledger: false,
+                account_index: Some(0),
+            },
+            network: Some(TargetNetwork::Testnet),
+            rpc_url: Some(crate::common::network::TESTNET_RPC_URL.to_owned()),
+            secondary_rpc_url: None,
+            timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+        }
+    }
+
+    /// `signers add` reuses the shared `resolve_webauthn_source` byte helper
+    /// (selected profile, verifier lookup, metadata decode) and preserves its
+    /// External ScVal encoding and `"webauthn"` / credential-name result labels.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn signers_add_uses_shared_webauthn_source() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use stellar_agent_smart_account::verifiers::VerifierRegistry;
+        use stellar_xdr::ScBytes;
+
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let selected_profile = "ops-add-webauthn";
+        let verifier_str = stellar_strkey::Contract([0x33; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+
+        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            selected_profile,
+            "svc",
+            selected_profile,
+            "n-svc",
+            selected_profile,
+        )
+        .rpc_url(fixture.rpc.https_uri())
+        .build();
+        let profiles_dir = fixture.sandbox.path().join("profiles");
+        std::fs::create_dir_all(&profiles_dir).unwrap();
+        std::fs::write(
+            profiles_dir.join(format!("{selected_profile}.toml")),
+            toml::to_string(&profile).unwrap(),
+        )
+        .unwrap();
+        let net_ctx = NetworkContext::from_profile(&profile);
+
+        let mut registry =
+            VerifierRegistry::open_at(fixture.sandbox.path().join("networks.toml")).unwrap();
+        registry
+            .record_webauthn_verifier(
+                net_ctx.network_passphrase(),
+                verifier_str.clone(),
+                "wa-hash".into(),
+            )
+            .unwrap();
+        registry.persist().unwrap();
+
+        let mut key = [0x55_u8; 65];
+        key[0] = 0x04;
+        let id = [0x66_u8; 16];
+        let expected_bytes = [key.as_slice(), id.as_slice()].concat();
+
+        let mut decoy_key = [0xaa_u8; 65];
+        decoy_key[0] = 0x04;
+        write_test_passkey(
+            fixture.sandbox.path(),
+            "default",
+            "fixture-passkey",
+            Some(&URL_SAFE_NO_PAD.encode(decoy_key)),
+            &URL_SAFE_NO_PAD.encode([0xbb_u8; 16]),
+        );
+        write_test_passkey(
+            fixture.sandbox.path(),
+            selected_profile,
+            "fixture-passkey",
+            Some(&URL_SAFE_NO_PAD.encode(key)),
+            &URL_SAFE_NO_PAD.encode(id),
+        );
+
+        let mut args = add_args_webauthn("fixture-passkey", Some(selected_profile.to_owned()));
+        args.rpc_url = Some(fixture.rpc.https_uri());
+
+        let (scval, source_label, display) =
+            resolve_add_signer_source(&args, &net_ctx, selected_profile)
+                .expect("resolve_add_signer_source must accept valid passkey");
+        assert_eq!(source_label, "webauthn");
+        assert_eq!(display, "fixture-passkey");
+
+        let expected_verifier = parse_c_strkey_to_smart_account(&verifier_str).unwrap();
+        let ScVal::Vec(Some(ScVec(elems))) = &scval else {
+            panic!("expected ScVal::Vec, got {scval:?}");
+        };
+        assert_eq!(elems.len(), 3);
+        assert!(matches!(&elems[0], ScVal::Symbol(s) if s.to_utf8_string_lossy() == "External"));
+        assert!(matches!(&elems[1], ScVal::Address(a) if *a == expected_verifier));
+        let ScVal::Bytes(ScBytes(actual_bytes)) = &elems[2] else {
+            panic!("expected ScVal::Bytes, got {:?}", elems[2]);
+        };
+        assert_eq!(actual_bytes.as_slice(), expected_bytes.as_slice());
+
+        // Exercise the production `add_run` handler with the valid passkey: it
+        // must pass `resolve_add_signer_source` and reach audit-key admission
+        // (not refuse during WebAuthn resolution).
+        let code = add_run(&args).await;
+        assert_eq!(code, 1);
+        fixture.assert_refusal(Some("audit.chain_key_unavailable"), &[]);
+    }
+
+    /// Every WebAuthn signer source in `signers.rs` accepts 1-byte and
+    /// 191-byte credential ids and produces exact `key || id` bytes.
+    #[test]
+    #[serial_test::serial]
+    fn signers_webauthn_sources_accept_1_and_191_byte_ids() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use stellar_agent_smart_account::verifiers::VerifierRegistry;
+        use stellar_xdr::ScBytes;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile_name = "bounds-signers";
+        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            profile_name,
+            "svc",
+            profile_name,
+            "n-svc",
+            profile_name,
+        )
+        .build();
+        let net_ctx = NetworkContext::from_profile(&profile);
+        let verifier_str = stellar_strkey::Contract([0x34; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+        let expected_verifier = parse_c_strkey_to_smart_account(&verifier_str).unwrap();
+
+        let mut registry = VerifierRegistry::open_at(sandbox.path().join("networks.toml")).unwrap();
+        registry
+            .record_webauthn_verifier(net_ctx.network_passphrase(), verifier_str, "h".into())
+            .unwrap();
+        registry.persist().unwrap();
+
+        let mut key = [0x55_u8; 65];
+        key[0] = 0x04;
+        let key_b64 = URL_SAFE_NO_PAD.encode(key);
+
+        for id_len in [1_usize, 191_usize] {
+            let id = vec![0x67_u8; id_len];
+            let id_b64 = URL_SAFE_NO_PAD.encode(&id);
+            let expected_bytes = [key.as_slice(), id.as_slice()].concat();
+            write_test_passkey(sandbox.path(), profile_name, "pk", Some(&key_b64), &id_b64);
+
+            let (addr, raw_bytes) = resolve_webauthn_source("pk", &net_ctx, profile_name).unwrap();
+            assert_eq!(addr, expected_verifier, "shared helper id_len={id_len}");
+            assert_eq!(raw_bytes, expected_bytes, "shared helper id_len={id_len}");
+
+            let add_args = add_args_webauthn("pk", Some(profile_name.to_owned()));
+            let (add_scval, _, _) =
+                resolve_add_signer_source(&add_args, &net_ctx, profile_name).unwrap();
+            let ScVal::Vec(Some(ScVec(add_elems))) = add_scval else {
+                panic!("add ScVal must be Vec");
+            };
+            assert!(matches!(&add_elems[1], ScVal::Address(a) if *a == expected_verifier));
+            assert!(
+                matches!(&add_elems[2], ScVal::Bytes(ScBytes(b)) if b.as_slice() == expected_bytes.as_slice()),
+                "add id_len={id_len}"
+            );
+
+            let make_wa_spec = || WeightedSignerSourceSpec {
+                delegated: None,
+                external_verifier: None,
+                external_key_data_hex: None,
+                webauthn_credential: Some("pk"),
+                ed25519_hex_pubkey: None,
+                ed25519_verifier_override: None,
+            };
+            let weighted =
+                resolve_weighted_signer_input(make_wa_spec(), &net_ctx, profile_name).unwrap();
+            let stellar_agent_smart_account::weighted_threshold_policy::WeightedThresholdSignerInput::External {
+                verifier,
+                key_data,
+            } = weighted
+            else {
+                panic!("set-signer-weight must return External for WebAuthn");
+            };
+            assert_eq!(
+                verifier, expected_verifier,
+                "set-signer-weight id_len={id_len}"
+            );
+            assert_eq!(
+                key_data, expected_bytes,
+                "set-signer-weight id_len={id_len}"
+            );
+
+            let batch_scval =
+                resolve_batch_signer_scval(make_wa_spec(), &net_ctx, profile_name).unwrap();
+            let ScVal::Vec(Some(ScVec(batch_elems))) = batch_scval else {
+                panic!("batch ScVal must be Vec");
+            };
+            assert!(matches!(&batch_elems[1], ScVal::Address(a) if *a == expected_verifier));
+            assert!(
+                matches!(&batch_elems[2], ScVal::Bytes(ScBytes(b)) if b.as_slice() == expected_bytes.as_slice()),
+                "batch-add id_len={id_len}"
+            );
+        }
+    }
+
+    /// `resolve_ed25519_source` (reached by `set-signer-weight` and
+    /// `batch-add`) checks each entry's key before resolving its verifier,
+    /// and multi-entry resolution resolves entry 0's verifier before examining
+    /// entry 1.
+    #[test]
+    #[serial_test::serial]
+    fn ed25519_source_failure_precedence() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            "ed-prec", "svc", "ed-prec", "n-svc", "ed-prec",
+        )
+        .build();
+        let net_ctx = NetworkContext::from_profile(&profile);
+        let valid_hex = "ab".repeat(32);
+        let bad_hex = "zz".repeat(32);
+        let short_hex = "ab".repeat(31);
+
+        fn make_spec<'a>(
+            hex_pubkey: &'a str,
+            verifier: Option<&'a str>,
+        ) -> WeightedSignerSourceSpec<'a> {
+            WeightedSignerSourceSpec {
+                delegated: None,
+                external_verifier: None,
+                external_key_data_hex: None,
+                webauthn_credential: None,
+                ed25519_hex_pubkey: Some(hex_pubkey),
+                ed25519_verifier_override: verifier,
+            }
+        }
+
+        // 1. Malformed hex + absent registry -> key hex error wins.
+        for err in [
+            resolve_weighted_signer_input(make_spec(&bad_hex, None), &net_ctx, "ed-prec")
+                .unwrap_err(),
+            resolve_batch_signer_scval(make_spec(&bad_hex, None), &net_ctx, "ed-prec").unwrap_err(),
+        ] {
+            assert_eq!(err.code(), "validation.address_invalid");
+            assert_eq!(err.to_string(), "--signer-ed25519 is not valid hex");
+        }
+
+        // 2. 31-byte key + malformed explicit verifier -> key length error wins.
+        for err in [
+            resolve_weighted_signer_input(
+                make_spec(&short_hex, Some("NOT_A_VERIFIER")),
+                &net_ctx,
+                "ed-prec",
+            )
+            .unwrap_err(),
+            resolve_batch_signer_scval(
+                make_spec(&short_hex, Some("NOT_A_VERIFIER")),
+                &net_ctx,
+                "ed-prec",
+            )
+            .unwrap_err(),
+        ] {
+            assert_eq!(err.code(), "validation.address_invalid");
+            assert!(
+                err.to_string().contains(
+                    "--signer-ed25519 must decode to exactly 32 bytes (a raw Ed25519 public key), got 31 bytes"
+                ),
+                "{err}"
+            );
+        }
+
+        // 3. Valid key + bad verifier -> verifier error.
+        for err in [
+            resolve_weighted_signer_input(
+                make_spec(&valid_hex, Some("NOT_A_VERIFIER")),
+                &net_ctx,
+                "ed-prec",
+            )
+            .unwrap_err(),
+            resolve_batch_signer_scval(
+                make_spec(&valid_hex, Some("NOT_A_VERIFIER")),
+                &net_ctx,
+                "ed-prec",
+            )
+            .unwrap_err(),
+        ] {
+            let WalletError::SmartAccount { wire_code, message } = err else {
+                panic!("expected WalletError::SmartAccount, got {err:?}");
+            };
+            assert_eq!(wire_code, "sa.auth_entry_construction_failed");
+            assert_eq!(message, ED25519_VERIFIER_ADDRESS_INVALID);
+        }
+
+        // 4. Valid entry 0 + bad verifier before malformed entry 1 -> entry 0
+        //    fails on verifier before entry 1 is examined.
+        let entries = [valid_hex.as_str(), bad_hex.as_str()];
+        let first_err = entries
+            .iter()
+            .find_map(|entry| {
+                resolve_batch_signer_scval(
+                    WeightedSignerSourceSpec {
+                        delegated: None,
+                        external_verifier: None,
+                        external_key_data_hex: None,
+                        webauthn_credential: None,
+                        ed25519_hex_pubkey: Some(entry),
+                        ed25519_verifier_override: None,
+                    },
+                    &net_ctx,
+                    "ed-prec",
+                )
+                .err()
+            })
+            .expect("entry 0 must fail on missing registry");
+        assert_eq!(first_err.code(), "validation.address_invalid");
+        assert!(
+            first_err
+                .to_string()
+                .contains("no Ed25519 verifier registered"),
+            "{first_err}"
         );
     }
 }
