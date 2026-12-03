@@ -274,29 +274,28 @@ const MAINNET_CONFIRM: &str = include_str!("../../src/common/mainnet_confirm.rs"
 
 #[test]
 fn the_committed_consent_is_verified_from_the_captured_proof_after_the_commit() {
-    assert_called_between(
+    use stellar_agent_test_support::source_order::assert_calls_in_order;
+    assert_calls_in_order(
         "common/mainnet_confirm.rs",
         MAINNET_CONFIRM,
         "fn commit_durable(",
-        "persisted_attestation(&pending, nonce)",
-        "publication_completion(",
-        "drop(pending)",
+        &[
+            "persisted_attestation(&pending, nonce)",
+            "publication_completion(",
+            "drop(pending)",
+            "commit_consent(&window, profile, &completion)",
+            "verify_committed(context, policy, nonce, &presented, check)",
+        ],
     );
-    assert_called_between(
-        "common/mainnet_confirm.rs",
-        MAINNET_CONFIRM,
-        "fn commit_durable(",
-        "commit_consent(&window, profile, &completion)",
-        "verify_committed(context, policy, nonce, &presented, check)",
-        "fn verify_committed(",
-    );
-    assert_called_between(
+    assert_calls_in_order(
         "common/mainnet_confirm.rs",
         MAINNET_CONFIRM,
         "fn verify_committed(",
-        "find_approval_holder(nonce, &lineage)",
-        "facts_by_nonce(nonce)",
-        "verify_durable_approval(",
+        &[
+            "find_approval_holder(nonce, &lineage)",
+            "facts_by_nonce(nonce)",
+            "verify_durable_approval(",
+        ],
     );
 }
 

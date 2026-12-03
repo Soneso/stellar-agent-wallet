@@ -438,7 +438,8 @@ async fn consecutive_canonical_commits_wait_for_the_sequence_floor() {
 /// moved mainnet clock. Its operations are the operations the stored intent
 /// builds.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_late_canonical_commit_takes_a_fresh_sequence_and_deadline() {
     use std::sync::atomic::Ordering;
@@ -526,7 +527,8 @@ async fn transaction_status(run: &ClassicRun, tx_hash: &str) -> Value {
 /// writes the tombstone: the inbox approval is spent on the sent
 /// transaction's hash.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn the_status_call_writes_the_owed_tombstone() {
     use super::common::tests::mainnet::{is_consumed, stored_approval};
@@ -607,7 +609,8 @@ fn stored_record(run: &ClassicRun) -> Value {
 /// first id then admits a successor attempt under the same approval nonce
 /// and sends it. The row runs for the four tools under both authorities.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_same_nonce_successor_admits_after_a_checked_non_inclusion() {
     use std::sync::atomic::Ordering;
@@ -693,7 +696,8 @@ async fn a_same_nonce_successor_admits_after_a_checked_non_inclusion() {
 /// sends nothing, and the record keeps one attempt. The row runs for the
 /// four tools under both authorities.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_commit_before_the_first_deadline_sends_nothing() {
     use std::sync::atomic::Ordering;
@@ -790,7 +794,8 @@ fn clock_at_millis(millis: u64) -> stellar_agent_core::timefmt::test_clock::Guar
 /// so that end, falls half a second past a whole second: a commit 60 seconds
 /// before the end sends an envelope whose deadline is that whole second.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn the_rebuilt_deadline_never_passes_the_approval_authority() {
     let _wallet_clock = clock_at_millis(500);
@@ -826,7 +831,8 @@ async fn the_rebuilt_deadline_never_passes_the_approval_authority() {
 /// stands 540 seconds later. The rebuild runs 60 seconds before an end of
 /// whole seconds, so the sent deadline is one second before that end.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn the_rebuilt_deadline_never_passes_the_policy_authority() {
     let _wallet_clock = clock_at_millis(0);
@@ -864,7 +870,8 @@ async fn the_rebuilt_deadline_never_passes_the_policy_authority() {
 /// policy clock stands still at a whole second during the commit, so the
 /// governing end is known before it.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_first_rebuild_at_the_authority_end_rebuilds_under_it() {
     for tool in Tool::ALL {
@@ -906,7 +913,8 @@ fn frozen_wallet_clock(now_ms: u64) -> stellar_agent_core::timefmt::test_clock::
 /// end lies 10 seconds past the record's. Begun 60 seconds before the
 /// record's end, the successor sends the second before that end.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_successor_stays_inside_the_record_execution_window() {
     use std::sync::atomic::Ordering;
@@ -975,7 +983,8 @@ async fn a_successor_stays_inside_the_record_execution_window() {
 /// before the consent's execution end. A commit 60 seconds before that end
 /// sends the whole second before it.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn the_rebuilt_deadline_is_the_last_whole_second_before_the_authority_end() {
     for tool in Tool::ALL {

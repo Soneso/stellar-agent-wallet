@@ -437,43 +437,43 @@ async fn check_refusal(refusal: PayRefusal) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn pay_total_budget_exhausted_wire_text() {
     check_refusal(PayRefusal::TotalBudgetExhausted).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn pay_unlisted_budget_exceeded_wire_text() {
     check_refusal(PayRefusal::UnlistedBudgetExceeded).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn pay_memo_binding_mismatch_wire_text() {
     check_refusal(PayRefusal::MemoBindingMismatch).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn pay_account_floor_refused_wire_text() {
     check_refusal(PayRefusal::AccountFloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn pay_account_unread_wire_text() {
     check_refusal(PayRefusal::AccountUnread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn pay_account_stale_wire_text() {
     check_refusal(PayRefusal::AccountStale).await;
 }
@@ -779,106 +779,106 @@ async fn check_route_floor(route: FloorRoute, kind: FloorKind) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn pay_sign_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::PaySignOnly, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn pay_submit_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::PaySubmitOnly, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn pay_sign_only_account_unread_wire_text() {
     check_route_floor(FloorRoute::PaySignOnly, FloorKind::Unread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn claim_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::Claim, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn claim_account_unread_wire_text() {
     check_route_floor(FloorRoute::Claim, FloorKind::Unread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn claim_sign_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::ClaimSignOnly, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn claim_submit_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::ClaimSubmitOnly, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn claim_sign_only_account_unread_wire_text() {
     check_route_floor(FloorRoute::ClaimSignOnly, FloorKind::Unread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn trustline_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::Trustline, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn trustline_account_unread_wire_text() {
     check_route_floor(FloorRoute::Trustline, FloorKind::Unread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn create_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::Create, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn create_account_unread_wire_text() {
     check_route_floor(FloorRoute::Create, FloorKind::Unread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn pay_build_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::PayBuildOnly, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn claim_build_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::ClaimBuildOnly, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn trustline_held_under_floor_and_reserve_passes_wire_text() {
     let signer = Keypair::from_seed(SIGNER_SEED);
     let owner = Keypair::from_seed(OWNER_SEED);
@@ -937,8 +937,8 @@ async fn trustline_held_under_floor_and_reserve_passes_wire_text() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(mainnet_clock)]
 #[serial]
-#[serial(mainnet_clock)]
 async fn sign_observer_panics_when_counter_path_is_directory() {
     let signer = Keypair::from_seed(SIGNER_SEED);
     let owner = Keypair::from_seed(OWNER_SEED);

@@ -814,22 +814,22 @@ impl WalletServer {
                 let DispatchOutcome::RequireApproval(approval) = &dispatch else {
                     return Ok(approval_required_indistinguishable(name));
                 };
-                let entry = self.x402_pending_approval(
-                    entry.as_ref(),
-                    approval_subject_x402(&digest),
-                    dispatch.audit_decision(),
-                    crate::tools::business_entry::Staged {
-                        build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
-                            self.x402_pending_entry(&root, None, approval)
-                        },
-                        insert: |entry| {
-                            self.insert_x402_pending(
-                                entry,
-                                stellar_agent_network::mainnet::clock::now_ms,
-                            )
-                        },
-                    },
-                );
+                let entry = self
+                    .x402_pending_entry(&root, None, approval)
+                    .and_then(|pending| {
+                        self.x402_pending_approval(
+                            entry.as_ref(),
+                            approval_subject_x402(&digest),
+                            dispatch.audit_decision(),
+                            |now| crate::tools::business_entry::Staged {
+                                build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                                    Ok(pending.clone())
+                                },
+                                insert: move |entry| self.insert_x402_pending(entry, || Ok(now)),
+                            },
+                        )
+                    });
+
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
@@ -2816,7 +2816,7 @@ pub(super) mod approval_tests {
             calls.set(calls.get() + 1);
             Ok(0)
         });
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().code(), "approval.record_failed");
         assert_eq!(
             calls.get(),
             0,
@@ -4857,7 +4857,8 @@ mod tests {
     /// pending approval.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn x402_preparation_reserve_and_floor_matrix() {
         use crate::tools::common::tests::mainnet::{
@@ -4920,7 +4921,8 @@ mod tests {
     /// records the native debit.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn x402_native_sac_floor_and_allow_rows() {
         use crate::tools::common::tests::mainnet::{
@@ -5104,7 +5106,8 @@ mod tests {
     }
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn mainnet_x402_gate_refuses_changed_intents_and_authenticated_subjects() {
         use crate::tools::common::{

@@ -622,8 +622,9 @@ The x402 payment capability is enabled, so both x402 tools reserve, publish, and
 When enabled, an MCP producer opens or selects the committed record and reserves before it stores the inbox entry or returns an approval block.
 The audited open borrows the held value audit writer, and the entry is stored only after that writer is released.
 A conflicting open answers with the committed winner's entry and never stores the loser.
-A retry reacquires the committed record's slot before it returns the linked approval block, so a full scope still answers the retry.
-A revoked record refuses with `approval.revoked` before that reacquisition.
+A retry validates the retained winner before reacquiring the committed record's slot and returning the linked approval block, so a full scope still answers a valid retry.
+Revoked, consumed and expired records return their approval refusal before reacquisition; ended operation links also refuse before evidence changes.
+Reservation rereads and checks the current authenticated record.
 A refusal keeps its wire code, such as `approval.evidence_capacity` or `audit.outbox_evidence_unusable`, and exposes no approval block.
 The payment producer binds its recovery entry after the reservation; a retained binding of the same payment refuses with `approval.entry_inconsistent`.
 A crash between the reservation and the inbox insert leaves a reserved record without an entry, and a retry refuses with `approval.not_found`.
@@ -643,7 +644,8 @@ A missing winner inbox entry refuses; it never supplies authority to release evi
 A crash after the consent row but before inbox persistence leaves no authenticated grant.
 A present Queued row and a Delivered row cannot be retargeted to a different consent digest.
 A missing queued row permits the existing retry protocol; direct row-only recovery can append another row.
-An attested inbox entry without window publication retries its original receipt, sink, reference, and clocks without another ceremony or row.
+Within the record's waiting interval, an attested inbox entry without window publication retries its original receipt, sink, reference, and clocks without another ceremony or row.
+Once waiting expires, integrated reacquisition refuses unless authenticated consent supplies an execution interval.
 Missing, edited, or foreign handoffs refuse publication.
 A pre-counter commit failure returns no success; an exact authenticated post-counter record completes successfully even if compaction fails.
 Recoverable failures retry the same CLI command. Unrecoverable row-only bindings wait for expiry and a fresh preparation, or use `approve revoke --id` to end the grant.

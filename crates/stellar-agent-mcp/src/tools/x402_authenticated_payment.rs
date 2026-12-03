@@ -1221,22 +1221,22 @@ impl WalletServer {
                 let DispatchOutcome::RequireApproval(approval) = &dispatch else {
                     return Ok(approval_required_indistinguishable(name));
                 };
-                let entry = self.x402_pending_approval(
-                    entry.as_ref(),
-                    approval_subject_x402_authenticated(&digest, &args.home_domain),
-                    dispatch.audit_decision(),
-                    crate::tools::business_entry::Staged {
-                        build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
-                            self.x402_pending_entry(&root, Some(args.home_domain.clone()), approval)
-                        },
-                        insert: |entry| {
-                            self.insert_x402_pending(
-                                entry,
-                                stellar_agent_network::mainnet::clock::now_ms,
-                            )
-                        },
-                    },
-                );
+                let entry = self
+                    .x402_pending_entry(&root, Some(args.home_domain.clone()), approval)
+                    .and_then(|pending| {
+                        self.x402_pending_approval(
+                            entry.as_ref(),
+                            approval_subject_x402_authenticated(&digest, &args.home_domain),
+                            dispatch.audit_decision(),
+                            |now| crate::tools::business_entry::Staged {
+                                build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                                    Ok(pending.clone())
+                                },
+                                insert: move |entry| self.insert_x402_pending(entry, || Ok(now)),
+                            },
+                        )
+                    });
+
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {

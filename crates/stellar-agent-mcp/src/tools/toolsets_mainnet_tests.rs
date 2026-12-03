@@ -310,7 +310,8 @@ impl Run {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn toolset_preparation_composes_before_exposure() {
     for outer in ["allow", "require_approval", "deny"] {
@@ -372,7 +373,8 @@ async fn toolset_preparation_composes_before_exposure() {
 /// recipient after admission and before the outer gate, any approval, record,
 /// nonce read, or send.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_contract_payment_refuses_after_mainnet_admission() {
     use stellar_xdr::WriteXdr as _;
@@ -424,7 +426,8 @@ async fn public_contract_payment_refuses_after_mainnet_admission() {
 /// answers a C recipient with its mainnet refusal, not the contract code, on
 /// the toolset route and on direct commit.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mainnet_refusals_precede_the_contract_payment_refusal() {
     use stellar_xdr::WriteXdr as _;
@@ -499,7 +502,8 @@ async fn mainnet_refusals_precede_the_contract_payment_refusal() {
 /// (muxed contract) recipient with and without a memo, after admission and
 /// before the outer gate, any approval, record, nonce read, or send.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_muxed_contract_payment_refuses_after_mainnet_admission() {
     let run = Run::new("allow", "allow", &["propose-transaction", "sign-payment"]).await;
@@ -546,7 +550,8 @@ async fn public_muxed_contract_payment_refuses_after_mainnet_admission() {
 /// answers a W recipient with its mainnet refusal, not the contract code, on
 /// the toolset route and on direct commit.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mainnet_refusals_precede_the_muxed_contract_payment_refusal() {
     let destination =
@@ -611,7 +616,8 @@ async fn mainnet_refusals_precede_the_muxed_contract_payment_refusal() {
 /// on `stellar_pay` alone refuses the commit with `account.unread`, nothing
 /// is sent or minted; equal floors on both names commit and submit once.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn toolset_commit_keeps_the_commit_floor_rule() {
     use super::common::tests::mainnet::{cover_native_history, with_floor};
@@ -656,7 +662,8 @@ async fn toolset_commit_keeps_the_commit_floor_rule() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_commit_is_unattended_or_queues_before_nonce_use() {
     for outer in ["allow", "require_approval", "deny"] {
@@ -849,7 +856,8 @@ fn prepared_operation(run: &Run, args: &Value) -> stellar_agent_network::policy_
 /// approval record for the prepared operation, and proof delivery reads
 /// that record while consent evidence is enforced.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
     use stellar_agent_core::approval::witness::ApprovedKind;
@@ -1033,7 +1041,8 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
 /// A store failure while the mainnet toolset commit queues its consent
 /// refuses with the direct preparation's store refusal and queues nothing.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_commit_queue_store_failure_refuses_without_queueing() {
     let run = Run::new(
@@ -1114,7 +1123,8 @@ async fn public_commit_queue_store_failure_refuses_without_queueing() {
 /// send, grant revocation and the install lock refuse busy with the grant
 /// bytes unchanged, and both succeed once the commit returns.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_mainnet_commit_holds_the_lease_through_submission() {
     let run = Run::new("allow", "allow", &["propose-transaction", "sign-payment"]).await;
@@ -1166,7 +1176,8 @@ async fn public_mainnet_commit_holds_the_lease_through_submission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn exact_payment_actions_require_complete_mainnet_context() {
     for missing in [
@@ -1458,7 +1469,8 @@ fn recorded_amount(run: &Run, bucket: &str) -> (i128, usize) {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_composed_cap_debits_once_and_preserves_exact_headroom() {
     use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -1533,7 +1545,8 @@ async fn public_composed_cap_debits_once_and_preserves_exact_headroom() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_outer_unlisted_classification_controls_threshold_and_holds() {
     use super::common::tests::mainnet::{ledger, observe};
@@ -1649,7 +1662,8 @@ async fn public_outer_unlisted_classification_controls_threshold_and_holds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn exact_muxed_mainnet_grant_preserves_its_id() {
     for (granted, wrong) in [
@@ -1704,7 +1718,8 @@ async fn exact_muxed_mainnet_grant_preserves_its_id() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn simultaneous_public_proofs_have_one_payment_effect() {
     let mut run = Run::new(
@@ -1769,7 +1784,8 @@ async fn simultaneous_public_proofs_have_one_payment_effect() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_outer_cap_uses_payment_value_at_both_boundaries() {
     for cap in [9, 10] {
@@ -1831,7 +1847,8 @@ async fn public_outer_cap_uses_payment_value_at_both_boundaries() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn signed_policy_composition_reuses_consent_across_public_routes() {
     for (outer, routed, outer_ttl, routed_ttl, reason, ttl) in [
@@ -1968,7 +1985,8 @@ async fn signed_policy_composition_reuses_consent_across_public_routes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn granted_mainnet_payment_preserves_six_complete_destinations() {
     for (outer, routed) in [
@@ -2134,7 +2152,8 @@ async fn granted_mainnet_destination_matrix(outer: &str, routed: &str) {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_payment_recovery_refuses_malformed_store_and_isolates_broken_links() {
     for case in ["duplicate", "missing", "unknown", "broken link"] {
@@ -2262,7 +2281,8 @@ async fn public_payment_recovery_refuses_malformed_store_and_isolates_broken_lin
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_payment_reuses_consent_at_approval_capacity() {
     let run = Run::new("require_approval", "allow", &["propose-transaction"]).await;
@@ -2342,7 +2362,8 @@ async fn public_payment_reuses_consent_at_approval_capacity() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_muxed_business_conflict_keeps_the_original_payment() {
     let run = Run::new("allow", "allow", &["propose-transaction", "sign-payment"]).await;
@@ -2383,7 +2404,8 @@ async fn public_muxed_business_conflict_keeps_the_original_payment() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_classic_payments_share_contract_named_accounting_in_both_route_orders() {
     use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -2502,7 +2524,8 @@ async fn public_classic_payments_share_contract_named_accounting_in_both_route_o
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_outer_reserve_uses_authoritative_fee_for_native_and_issued() {
     use stellar_agent_test_support::xdr_fixtures::{
@@ -2627,7 +2650,8 @@ async fn public_outer_reserve_uses_authoritative_fee_for_native_and_issued() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_toolset_pairs_share_one_frame_and_leave_direct_calls_independent() {
     async fn account_reads(rpc: &wiremock::MockServer, account: &str) -> usize {
@@ -2710,7 +2734,8 @@ async fn public_toolset_pairs_share_one_frame_and_leave_direct_calls_independent
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_toolset_commit_refreshes_reset_history_and_protects_open_operations() {
     use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -2839,7 +2864,8 @@ async fn public_toolset_commit_refreshes_reset_history_and_protects_open_operati
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_mainnet_terminal_consent_survives_restart_and_clock_rollback() {
     use stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test;
@@ -3057,7 +3083,8 @@ async fn public_mainnet_terminal_consent_survives_restart_and_clock_rollback() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_direct_and_toolset_payment_audit_bodies_match() {
     let now = now_unix_ms().unwrap();
@@ -3125,7 +3152,8 @@ async fn public_direct_and_toolset_payment_audit_bodies_match() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_composed_rate_counts_once_across_routes_and_restart() {
     for first_toolset in [false, true] {
@@ -3180,7 +3208,8 @@ async fn public_composed_rate_counts_once_across_routes_and_restart() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_amount_boundaries_refuse_before_consent_or_nonce_use() {
     use stellar_xdr::{Limits, OperationBody, ReadXdr, TransactionEnvelope, WriteXdr};
@@ -3282,7 +3311,8 @@ async fn public_amount_boundaries_refuse_before_consent_or_nonce_use() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_grant_schema_and_legacy_lifecycle_preserve_other_payments() {
     use stellar_agent_core::approval::ToolsetGrantStore;
@@ -3448,7 +3478,8 @@ async fn public_grant_schema_and_legacy_lifecycle_preserve_other_payments() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_composed_total_epoch_survives_aging_reset_and_restart() {
     use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -3557,7 +3588,8 @@ async fn public_composed_total_epoch_survives_aging_reset_and_restart() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_operation_capacity_expires_waiting_without_releasing_uncertainty() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
@@ -3631,7 +3663,8 @@ async fn public_operation_capacity_expires_waiting_without_releasing_uncertainty
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_grant_replacement_after_proof_requires_fresh_resolution() {
     use stellar_agent_core::approval::ToolsetGrantStore;
@@ -3702,7 +3735,8 @@ async fn public_grant_replacement_after_proof_requires_fresh_resolution() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_toolset_memo_policy_applies_to_every_destination_and_asset() {
     for issued in [false, true] {
@@ -3775,7 +3809,8 @@ async fn public_toolset_memo_policy_applies_to_every_destination_and_asset() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_toolset_tombstone_replay_is_status_only() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
@@ -3852,7 +3887,8 @@ async fn public_toolset_tombstone_replay_is_status_only() {
 /// another id, refuses the conflict with either commit arguments and sends
 /// nothing.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_toolset_commit_of_another_intent_under_a_canonical_id_refuses() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus, SlotKind};
@@ -3910,7 +3946,8 @@ async fn public_toolset_commit_of_another_intent_under_a_canonical_id_refuses() 
 /// either route sends and leaves its outcome unknown, a commit of the same id
 /// on the other route sends nothing and keeps the one attempt.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_open_attempt_is_one_across_routes() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
@@ -3978,7 +4015,8 @@ fn fill_inbox(run: &Run) -> (std::path::PathBuf, String) {
 /// admits the commit. On an envelope record the entry starts at the retry and
 /// ends with the window.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_retry_after_a_lost_first_entry_completes() {
     use stellar_agent_network::policy_state::{
@@ -4138,7 +4176,8 @@ fn envelope_deadline(xdr: &str) -> u64 {
 /// second before it, which every authority its commit resolves outlasts. The
 /// toolset commit of that envelope under the consent signs it unchanged.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_canonical_preparation_stores_a_deadline_its_toolset_commit_signs() {
     let run = Run::new(
@@ -4179,7 +4218,8 @@ async fn public_canonical_preparation_stores_a_deadline_its_toolset_commit_signs
 /// 60-second rule has a decision that ends on a whole second. The stored
 /// deadline is that second minus one, strictly before the end.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_canonical_preparation_ending_on_a_whole_second_stores_the_second_before() {
     let run = Run::new(
@@ -4215,7 +4255,8 @@ async fn public_canonical_preparation_ending_on_a_whole_second_stores_the_second
 /// commit then refuses before signing with the resolver's code and sends
 /// nothing, and the direct commit of the same record sends.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_toolset_commit_under_a_shorter_later_authority_refuses_and_direct_sends() {
     let run = Run::new(

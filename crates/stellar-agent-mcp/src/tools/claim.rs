@@ -712,27 +712,23 @@ impl WalletServer {
         let approval_block =
             if let DispatchOutcome::RequireApproval(ref approval) = dispatch_outcome {
                 let profile_name = self.profile_name_for_approval();
-                match self.classic_pending_approval(
+                match self.built_classic_pending_approval(
                     prepared.handle.as_ref(),
                     stellar_agent_core::approval::witness::ApprovedKind::Claim,
                     dispatch_outcome.audit_decision(),
-                    super::business_entry::Staged {
-                        build: |intent: Option<&stellar_agent_core::approval::ClassicIntent>| {
-                            Self::claim_pending_entry(
-                                &envelope_xdr,
-                                &preview.balance_id_hex72,
-                                &preview.balance_id_strkey,
-                                &asset_str,
-                                preview.amount_stroops,
-                                &source,
-                                total_fee_stroops,
-                                source_sequence.saturating_add(1),
-                                &approval.request,
-                                intent,
-                            )
-                        },
-                        insert: |entry| self.insert_classic_pending(&profile_name, entry),
-                    },
+                    u64::from(approval.request.ttl_seconds) * 1000,
+                    Self::claim_pending_entry(
+                        &envelope_xdr,
+                        &preview.balance_id_hex72,
+                        &preview.balance_id_strkey,
+                        &asset_str,
+                        preview.amount_stroops,
+                        &source,
+                        total_fee_stroops,
+                        source_sequence.saturating_add(1),
+                        &approval.request,
+                        None,
+                    ),
                 ) {
                     Ok(entry) => Some(json!({
                         "approval_nonce": entry.approval_nonce,

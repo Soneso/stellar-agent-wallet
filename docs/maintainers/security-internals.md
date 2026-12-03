@@ -395,6 +395,10 @@ before the approval store opens. No network call, signing key read, or operation
 write runs under the approval lock.
 Producer cleanup preserves every recovery-bound nonce, including terminal or
 payload-inconsistent bindings. The read-only binding query grants no reuse authority.
+After selecting a durable winner, producers compare any retained binding's
+profile, chain, operation and approval subject before observing expiry.
+Bindings without an operation compare the other three fields. This read-only
+check selects no entry and leaves policy metadata to existing recovery checks.
 
 Opening the store refuses a malformed binding and duplicate keys or nonces.
 Each binding's creation time, expiry, and subject are checked against its
@@ -3263,16 +3267,25 @@ outcome is unresolved, so a retry recovers the same nonce and clocks. Entries
 without a recovery binding, or bound under another identity, are never
 adopted. Other bindings keep their list, reject, expiry and collection paths;
 unbound entries remain subject to the shared orphan classifier. Before a
-payment producer returns a linked or newly opened entry, it rereads the entry
+CLI or MCP producer returns a durable winner, it rereads the entry
 under the inbox lock. The entry must be unique, live and unrejected, and its
-kind, subject and signed clocks must match the record. The operation's
-retained envelope must have the same subject, or the producer refuses with
-`approval.entry_inconsistent`. That check persists an observed binding expiry
-before it refuses, also for a record already expired, so a restart or clock
+kind, subject and signed clocks must match the record.
+Classic approvals check the operation's retained envelope subject.
+X402 approvals check the request subject, including `home_domain` for authenticated payments.
+A mismatch refuses with `approval.entry_inconsistent` for MCP or `approval.attestation_invalid` for CLI.
+Unattested work uses its signed waiting interval. Attested recovery uses the
+authenticated consent's execution interval. A blob alone cannot extend waiting.
+An optional captured caller interval adds a bound; every interval includes its
+start and excludes its end. Payment's captured interval also keeps binding expiry
+checks after authenticated consent. The check persists an observed waiting
+binding expiry before it refuses, also for a record already expired, so a restart or clock
 rollback keeps the refusal. CLI preparation takes the producer
 lock in both ordinary and integrated admission. It shares MCP's guard, and
-both surfaces preserve recovery-bound entries. Winner validation remains
-specific to each adapter; this coordination does not generalize those checks.
+both surfaces preserve recovery-bound entries. Both starts and every durable
+MCP adapter delegate winner validation to the shared network owner.
+
+Selected recovery bindings follow the identity check in
+[Payment approval recovery](#payment-approval-recovery) before expiry persistence.
 
 `approve --id` and both inbox challenge routes require a durable record for
 mainnet value entries before presence starts. A missing record refuses with
@@ -3291,10 +3304,12 @@ original timestamp and `recovered` provenance. It then returns
 not match the inbox entry, refuses with its approval code before presence and
 before recovery, and writes nothing. An expired record of an envelope entry,
 or of an intent entry not yet attested, also refuses with `approval.expired`
-before presence and before recovery, and writes nothing. For an attested
-intent entry of a canonical record the order is the reverse: the command first
-attempts to complete the missing consent from the stored receipt before answering
-`approval.expired`. The consent recorder requires a nonterminal full operation
+before presence and before recovery, and writes nothing. Integrated recovery of
+an attested intent entry also refuses after waiting expiry when authenticated
+consent is absent: its evidence reacquisition checks the record's interval.
+Within that interval, recovery completes missing consent from the stored receipt.
+Authenticated consent supplies the execution interval for later reuse.
+The consent recorder requires a nonterminal full operation
 and no approval closure marker, even when the receipt predates waiting expiry.
 After a revocation the command
 refuses with `approval.revoked` and commits no consent. An already consented record
@@ -3366,8 +3381,10 @@ Published admission keeps record and evidence reservation before new inbox inser
 
 The six MCP producers select publication through the same capability. An
 enabled producer reserves the committed record's slot before it stores the
-inbox entry or returns an approval block, and a retry reacquires that slot
-first. A retry of a revoked record refuses with `approval.revoked`. The audited open borrows the held value audit writer. The entry is
+inbox entry or returns an approval block. A retry validates its winner before
+reacquiring that slot. Revoked, consumed, expired and ended-link records refuse before evidence
+effects. Reservation rereads authenticated state and repeats these checks.
+The audited open borrows the held value audit writer. The entry is
 stored after that writer is released, and a conflicting open answers with the
 winner's entry. The payment producer binds its recovery entry only after the
 reservation.

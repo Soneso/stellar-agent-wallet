@@ -428,11 +428,11 @@ pub(crate) fn render_authority_refusal(
 /// # Errors
 ///
 /// `internal.unexpected_state` for an approval rule without `operation`, or
-/// an operation outside `Prepared` without a record; for an integrated kind,
+/// an operation outside `Prepared` without a record;
+/// `approval.attestation_invalid` in either start for a linked entry whose
+/// signed facts differ from the record; for an integrated kind,
 /// `audit.outbox_evidence_unusable` for an unready scope, uninitialized
-/// evidence or an unresolved migration pin, `approval.evidence_capacity` for
-/// a full scope, and `approval.attestation_invalid` for a linked entry whose
-/// signed facts differ from the record;
+/// evidence or an unresolved migration pin, and `approval.evidence_capacity` for a full scope;
 /// `approval.presence_unavailable` when the summary cannot be shown; the
 /// summary's, the attestation key's and the consent sink's refusals before
 /// anything is parked; the store refusals of the record's read, open and
@@ -616,18 +616,20 @@ fn start_integrated(
     let window = PersistedWindowStore::for_profile(name);
     let status = ApprovalStatus::new(&window, profile);
     let outbox = consent_outbox(profile, name)?;
+    #[cfg(test)]
+    tests::producer_stage("selected");
     let present = |record: &stellar_agent_network::policy_state::WireApproval,
                    reservation: &EvidenceReservation| {
+        #[cfg(test)]
+        tests::producer_stage("present");
         let mut pending = open_store(store_path)?;
-        let linked = match pending.get(&record.nonce) {
-            Some(linked) => linked.clone(),
+        match pending.get(&record.nonce) {
+            Some(_) => {}
             None if record.facts() == *facts => {
                 pending =
                     remove_orphans(&producer, pending, &status, handle, facts, context, None)?;
-                pending
-                    .insert(entry.clone(), entry.created_at_unix_ms)
-                    .map_err(store_error)?;
-                entry
+                let created = entry.created_at_unix_ms;
+                pending.insert(entry, created).map_err(store_error)?;
             }
             None => {
                 return Err(WalletError::Approval(ApprovalFailure::NotFound {
@@ -636,49 +638,13 @@ fn start_integrated(
                         .to_owned(),
                 }));
             }
-        };
-        // The entry's subject kind selects the subject, as the approver does.
-        // An intent entry's record subject is the intent digest; its
-        // challenge is the operation's stored envelope. An envelope entry's
-        // challenge is the record subject itself.
-        let view = stellar_agent_core::approval::mainnet_consent_subject(
-            &linked,
-            &AttestationBinding::new(name, profile.chain_id.caip2_str()),
-        )?;
-        let (subject, challenge) = if linked.subject_kind
-            == stellar_agent_core::approval::subject::SubjectKind::IntentDigest
-        {
-            (
-                handle.intent().intent_digest(),
-                handle.envelope_xdr().map(approval_subject_classic),
-            )
-        } else {
-            (view, Some(record.subject))
-        };
-        if pending_approval_facts(
-            &linked,
-            handle,
-            record.kind,
-            record.subject,
-            record.rule_ttl_ms,
-        ) != record.facts()
-            || subject != record.subject
-            || Some(view) != challenge
-        {
-            return Err(WalletError::Approval(ApprovalFailure::AttestationInvalid {
-                detail: "the approval does not match the signed inbox facts".to_owned(),
-            }));
         }
-        let start = if linked.attestation_blob_b64.is_some() {
-            DurableStart::Recover(linked.approval_nonce)
-        } else {
-            DurableStart::Ceremony(Box::new(linked))
-        };
+        let start = linked_durable_start(&mut pending, context, handle, facts)?;
         Ok((start, reservation.clone()))
     };
     match acquire_operator_row_sink(profile, name)? {
         OperatorRowSink::Writer(writer) => {
-            let mut writer = writer.lock().map_err(|_| {
+            let mut guard = writer.lock().map_err(|_| {
                 WalletError::from(ValidationError::AuditWriterOpenFailed {
                     profile: name.to_owned(),
                 })
@@ -686,7 +652,7 @@ fn start_integrated(
             let (record, reservation) = ConsentAdmission {
                 store: &window,
                 profile,
-                writer: &mut writer,
+                writer: &mut guard,
                 outbox: &outbox,
             }
             .admit(
@@ -707,7 +673,7 @@ fn start_integrated(
                 },
                 |record, reservation| Ok((record.clone(), reservation.clone())),
             )?;
-            drop(writer);
+            drop(guard);
             present(&record, &reservation)
         }
         OperatorRowSink::Outbox(outbox) => {
@@ -750,15 +716,18 @@ fn start_durable(
     let producer = stellar_agent_network::operation_entry::approval_producer_lock(store_path)?;
     let window = PersistedWindowStore::for_profile(context.profile_name());
     let status = ApprovalStatus::new(&window, context.profile());
-    if let Some(view) = status
+    if status
         .find_by_operation(handle.id())
         .map_err(operation_refusal)?
+        .is_some()
     {
-        return linked_durable_start(store_path, &view.record.nonce);
+        return linked_durable_start(&mut open_store(store_path)?, context, handle, facts);
     }
     if handle.state() != OperationState::Prepared {
         return Err(approval_requires_prepared());
     }
+    let nonce = entry.approval_nonce.clone();
+    let created = entry.created_at_unix_ms;
     {
         let mut store = remove_orphans(
             &producer,
@@ -769,9 +738,7 @@ fn start_durable(
             context,
             None,
         )?;
-        store
-            .insert(entry.clone(), entry.created_at_unix_ms)
-            .map_err(store_error)?;
+        store.insert(entry, created).map_err(store_error)?;
     }
     let opened = approval_step(context, |recorder| {
         recorder
@@ -780,7 +747,7 @@ fn start_durable(
     });
     if let Err(error) = opened {
         let linked = status.find_by_operation(handle.id());
-        if matches!(&linked, Ok(view) if view.as_ref().is_none_or(|v| v.record.nonce != entry.approval_nonce))
+        if matches!(&linked, Ok(view) if view.as_ref().is_none_or(|v| v.record.nonce != nonce))
             && let Ok(store) = open_store(store_path)
         {
             let _ = remove_orphans(
@@ -790,21 +757,58 @@ fn start_durable(
                 handle,
                 facts,
                 context,
-                Some(&entry.approval_nonce),
+                Some(&nonce),
             );
         }
         return Err(error);
     }
-    Ok(DurableStart::Ceremony(Box::new(entry)))
+    linked_durable_start(&mut open_store(store_path)?, context, handle, facts)
 }
 
-fn linked_durable_start(store_path: &Path, nonce: &str) -> Result<DurableStart, WalletError> {
-    let linked = open_store(store_path)?.get(nonce).cloned().ok_or_else(|| {
-        WalletError::Approval(ApprovalFailure::NotFound {
-            detail: "the operation's approval entry is gone; prepare the operation again under \
-                     a new --business-id"
+/// Maps shared validation to CLI refusals and missing-payload guidance.
+fn linked_durable_start(
+    pending: &mut PendingApprovalStore,
+    context: &MainnetWriteContext,
+    handle: &OperationHandle,
+    facts: &PendingApprovalFacts,
+) -> Result<DurableStart, WalletError> {
+    let window = PersistedWindowStore::for_profile(context.profile_name());
+    let subject = handle
+        .envelope_xdr()
+        .map(approval_subject_classic)
+        .ok_or_else(approval_requires_prepared)?;
+    let linked = stellar_agent_network::operation_entry::validate_approval_winner(
+        pending,
+        &ApprovalStatus::new(&window, context.profile()),
+        handle,
+        ApprovalExpectation {
+            kind: facts.kind,
+            subject,
+        },
+        &AttestationBinding::new(
+            context.profile_name(),
+            context.profile().chain_id.caip2_str(),
+        ),
+        None,
+        clock_now()?,
+    )
+    .map_err(|error| match error {
+        stellar_agent_network::operation_entry::ApprovalWinnerError::Durable(
+            WalletError::Approval(ApprovalFailure::NotFound { .. }),
+        ) => WalletError::Approval(ApprovalFailure::NotFound {
+            detail: "the operation's approval entry is gone; prepare the operation \
+                     again under a new --business-id"
                 .to_owned(),
-        })
+        }),
+        stellar_agent_network::operation_entry::ApprovalWinnerError::Durable(error) => error,
+        stellar_agent_network::operation_entry::ApprovalWinnerError::Inbox(
+            ApprovalError::RecoveryInconsistent,
+        ) => WalletError::Approval(ApprovalFailure::AttestationInvalid {
+            detail: "the approval does not match the signed inbox facts".to_owned(),
+        }),
+        stellar_agent_network::operation_entry::ApprovalWinnerError::Inbox(error) => {
+            store_error(error)
+        }
     })?;
     Ok(if linked.attestation_blob_b64.is_some() {
         DurableStart::Recover(linked.approval_nonce)
@@ -1202,6 +1206,17 @@ fn persist_confirmation(
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, reason = "test assertions")]
+    type ProducerHook = Box<dyn FnMut(&str)>;
+    thread_local! {
+        static PRODUCER_STAGE: std::cell::RefCell<Option<ProducerHook>> = const { std::cell::RefCell::new(None) };
+    }
+    pub(super) fn producer_stage(stage: &str) {
+        PRODUCER_STAGE.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(stage);
+            }
+        });
+    }
     #[cfg(feature = "mainnet-write")]
     #[allow(clippy::expect_used, reason = "behavior assertions")]
     pub(crate) mod canonical_consent_tests {

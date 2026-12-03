@@ -10,7 +10,7 @@
 use rmcp::model::{CallToolResult, Content};
 use serde_json::Value;
 use stellar_agent_core::approval::{
-    ApprovalError, ApprovalKind, PendingApproval, PendingApprovalStore,
+    ApprovalError, PendingApproval, PendingApprovalStore,
     attest::record_error,
     retry::{DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry},
     witness::ApprovedKind,
@@ -25,12 +25,14 @@ use stellar_agent_network::operation_entry::{
     IntentBaseFacts, OpenedEntry, Preparation,
 };
 use stellar_agent_network::policy_state::{
-    ApprovalRecorder, ApprovalState, ApprovalStatus, ApprovalView, BusinessId, OperationHandle,
-    OperationId, OperationKind, OperationRecorder, OperationState, OperationTool,
+    ApprovalRecorder, ApprovalStatus, ApprovalView, BusinessId, OperationHandle, OperationId,
+    OperationKind, OperationRecorder, OperationState, OperationTool,
     approvals::PendingApprovalFacts,
 };
 
 use crate::server::WalletServer;
+#[cfg(test)]
+use stellar_agent_core::approval::ApprovalKind;
 
 /// A classic preparation under a business id.
 #[derive(Debug)]
@@ -143,23 +145,6 @@ fn open_inbox(path: &std::path::Path) -> Result<PendingApprovalStore, WalletErro
         .map_err(|error| record_error(&error))
 }
 
-fn linked_entry(path: &std::path::Path, nonce: &str) -> Result<PendingApproval, WalletError> {
-    linked_entry_in(&open_inbox(path)?, nonce)
-}
-
-fn linked_entry_in(
-    inbox: &PendingApprovalStore,
-    nonce: &str,
-) -> Result<PendingApproval, WalletError> {
-    inbox.get(nonce).cloned().ok_or_else(|| {
-        WalletError::Approval(ApprovalFailure::NotFound {
-            detail: "the operation's approval entry is gone; prepare the operation again under \
-                     a new business_id"
-                .to_owned(),
-        })
-    })
-}
-
 /// How a durable producer treats an inbox entry that no durable record names.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Unlinked {
@@ -242,25 +227,60 @@ impl From<WalletError> for ProducerError {
 }
 
 impl WalletServer {
+    /// Runs the classic producer for deterministic cross-surface concurrency tests.
+    ///
+    /// # Errors
+    /// Returns the producer's wallet or protocol refusal as test diagnostics.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn approval_producer_for_test(
+        &self,
+        handle: &OperationHandle,
+        kind: ApprovedKind,
+        entry: &PendingApproval,
+    ) -> Result<PendingApproval, String> {
+        self.classic_pending_approval(Some(handle), kind, PolicyDecision::RequireApproval, |now| {
+            Staged {
+                build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| Ok(entry.clone()),
+                insert: move |entry| {
+                    self.insert_classic_pending(&self.profile_name_for_approval(), entry, now)
+                },
+            }
+        })
+        .map_err(|error| format!("{error:?}"))
+    }
+
     /// Reuses or opens the durable approval for an x402 operation.
     /// `subject` comes from the request, including its protocol and home domain;
     /// the operation's intent digest cannot reconstruct it.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) fn x402_pending_approval(
+    pub(crate) fn x402_pending_approval<W: InboxWrite<Error = WalletError>>(
         &self,
         handle: Option<&OperationHandle>,
         subject: [u8; 32],
         decision: PolicyDecision,
-        write: impl InboxWrite<Error = WalletError>,
+        write: impl FnOnce(u64) -> W,
     ) -> Result<PendingApproval, WalletError> {
+        let now = stellar_agent_network::clock::now_ms()?;
         self.start_approval(
             handle,
             ApprovedKind::X402Payment,
             Some(subject),
             decision,
             Unlinked::Replace,
-            |path, view, _| linked_entry(path, &view.record.nonce).map(Ok),
-            write,
+            |path, handle| {
+                self.linked_winner(
+                    path,
+                    handle,
+                    ApprovedKind::X402Payment,
+                    Some(subject),
+                    None,
+                    now,
+                )
+                .and_then(|entry| entry.map_err(|error| record_error(&error)))
+                .map(Ok)
+            },
+            write(now),
         )
         .map_err(|error| match error {
             ProducerError::Inbox(error) => record_error(&error),
@@ -268,25 +288,66 @@ impl WalletServer {
         })?
     }
 
-    /// Reuses the linked approval or persists and opens it for `handle`.
+    /// Reuses the linked approval or stages and stores the already built candidate.
+    /// Construction precedes the insertion clock so a new entry's start is not later.
     /// Inbox insertion retains the tool's protocol-error format. Durable
     /// recorder refusals use the wallet error envelope.
-    pub(crate) fn classic_pending_approval(
+    pub(crate) fn built_classic_pending_approval(
         &self,
         handle: Option<&OperationHandle>,
         kind: ApprovedKind,
         decision: PolicyDecision,
-        write: impl InboxWrite<Error = String>,
+        ttl_ms: u64,
+        entry: Result<PendingApproval, String>,
+    ) -> Result<PendingApproval, crate::tools::common::ToolError> {
+        let entry = entry.map_err(|error| {
+            crate::tools::common::ToolError::Protocol(rmcp::ErrorData::internal_error(
+                format!("approval.store_error: {error}"),
+                None,
+            ))
+        })?;
+        self.classic_pending_approval(handle, kind, decision, |now| Staged {
+            build: |intent: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                let mut entry = entry.clone();
+                operation_entry::stage_pending(&mut entry, intent, ttl_ms)
+                    .map_err(|error| error.to_string())?;
+                Ok(entry)
+            },
+            insert: move |entry| {
+                self.insert_classic_pending(&self.profile_name_for_approval(), entry, now)
+            },
+        })
+    }
+
+    /// Captures the classic insertion clock before the durable producer flow.
+    pub(crate) fn classic_pending_approval<W: InboxWrite<Error = String>>(
+        &self,
+        handle: Option<&OperationHandle>,
+        kind: ApprovedKind,
+        decision: PolicyDecision,
+        write: impl FnOnce(u64) -> W,
     ) -> Result<PendingApproval, crate::tools::common::ToolError> {
         use crate::tools::common::ToolError;
+        let now = stellar_agent_core::timefmt::now_unix_ms().map_err(|error| {
+            ToolError::Protocol(rmcp::ErrorData::internal_error(
+                format!(
+                    "approval.store_error: approval store insert: current time unavailable: {error}"
+                ),
+                None,
+            ))
+        })?;
         self.start_approval(
             handle,
             kind,
             None,
             decision,
             Unlinked::Replace,
-            |path, view, _| linked_entry(path, &view.record.nonce).map(Ok),
-            write,
+            |path, handle| {
+                self.linked_winner(path, handle, kind, None, None, now)
+                    .and_then(|entry| entry.map_err(|error| record_error(&error)))
+                    .map(Ok)
+            },
+            write(now),
         )
         .map_err(|error| match error {
             ProducerError::Inbox(error) => ToolError::Protocol(rmcp::ErrorData::internal_error(
@@ -314,21 +375,34 @@ impl WalletServer {
     /// The outer error is a durable or lock refusal for the wallet error
     /// envelope. The inner error is an inbox refusal for the payment
     /// recovery mapping.
-    pub(crate) fn payment_pending_approval(
+    pub(crate) fn payment_pending_approval<W: InboxWrite<Error = ApprovalError>>(
         &self,
         handle: Option<&OperationHandle>,
         decision: PolicyDecision,
         interval: (u64, u64),
-        write: impl InboxWrite<Error = ApprovalError>,
+        write: impl FnOnce(u64) -> W,
     ) -> Result<Result<PendingApproval, ApprovalError>, WalletError> {
+        let now = match self.clock.now_unix_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(Err(crate::tools::pay::approval_storage_error(error))),
+        };
         match self.start_approval(
             handle,
             ApprovedKind::Payment,
             None,
             decision,
             Unlinked::Recover,
-            |path, view, handle| self.linked_payment(path, view, handle, interval),
-            write,
+            |path, handle| {
+                self.linked_winner(
+                    path,
+                    handle,
+                    ApprovedKind::Payment,
+                    None,
+                    Some(interval),
+                    now,
+                )
+            },
+            write(now),
         ) {
             Ok(result) => Ok(result),
             Err(ProducerError::Inbox(error)) => Ok(Err(ApprovalError::Io {
@@ -339,119 +413,51 @@ impl WalletServer {
         }
     }
 
-    /// The linked payment entry of `view`, read and checked under one inbox
-    /// lock.
-    ///
-    /// The record must be pending, unexpired and match the entry's kind,
-    /// subject and signed clocks. The entry must be unique and live, and
-    /// any recovery binding must be active; an observed expiry persists first.
-    ///
-    /// The subject of `handle`'s retained envelope must equal the entry's.
-    /// An envelope slot's record binds that subject as envelope text. A
-    /// canonical slot's entry and record bind the intent digest, and the
-    /// record's subject is the slot's intent digest, as consent requires.
-    fn linked_payment(
+    /// Validates the retained winner under one inbox lock, preserving payment's error channels.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the winner uses the producer's captured insertion time"
+    )]
+    fn linked_winner(
         &self,
         path: &std::path::Path,
-        view: &ApprovalView,
         handle: &OperationHandle,
-        (created, expires): (u64, u64),
+        kind: ApprovedKind,
+        subject: Option<[u8; 32]>,
+        interval: Option<(u64, u64)>,
+        now: u64,
     ) -> Result<Result<PendingApproval, ApprovalError>, WalletError> {
-        let record = &view.record;
-        let clock = || {
-            self.clock.now_unix_ms().map_err(|error| {
-                WalletError::Approval(ApprovalFailure::ClockError {
-                    detail: error.to_string(),
-                })
+        let subject = subject
+            .or_else(|| {
+                handle
+                    .envelope_xdr()
+                    .map(stellar_agent_core::approval::subject::approval_subject_classic)
             })
-        };
-        match record.state {
-            ApprovalState::Revoked => {
-                return Err(WalletError::Approval(ApprovalFailure::Revoked {
-                    detail: "the operation's approval has been revoked".to_owned(),
-                }));
-            }
-            ApprovalState::Consumed => return Ok(Err(ApprovalError::Consumed)),
-            ApprovalState::Pending if view.expired => {
-                // The linked check persists the observed binding expiry, so
-                // a later restart or clock rollback keeps this refusal.
-                let now = clock()?;
-                return Ok(
-                    match open_inbox(path)?.check_payment_recovery_at(&record.nonce, now) {
-                        Ok(())
-                        | Err(
-                            ApprovalError::Expired
-                            | ApprovalError::Rejected
-                            | ApprovalError::Consumed,
-                        ) => Err(ApprovalError::Expired),
-                        Err(error) => Err(error),
-                    },
-                );
-            }
-            ApprovalState::Pending => {}
-        }
-        let now = clock()?;
-        let mut inbox = open_inbox(path)?;
-        let copies = inbox
-            .snapshot(now)
-            .iter()
-            .filter(|entry| entry.approval_nonce == record.nonce)
-            .count();
-        if copies > 1 {
-            return Ok(Err(ApprovalError::RecoveryInconsistent));
-        }
-        let entry = linked_entry_in(&inbox, &record.nonce)?;
-        if let Err(error) = inbox.check_payment_recovery_at(&record.nonce, now) {
-            return Ok(Err(error));
-        }
-        drop(inbox);
-        match entry.kind {
-            ApprovalKind::Rejected { .. } => return Ok(Err(ApprovalError::Rejected)),
-            ApprovalKind::Consumed { .. } => return Ok(Err(ApprovalError::Consumed)),
-            ApprovalKind::PaymentSimulated { .. } => {}
-            _ => return Ok(Err(ApprovalError::RecoveryInconsistent)),
-        }
-        if now < entry.created_at_unix_ms
-            || now >= entry.expires_at_unix_ms
-            || now < created
-            || now >= expires
-        {
-            return Ok(Err(ApprovalError::Expired));
-        }
-        let subject = stellar_agent_core::approval::mainnet_consent_subject(
-            &entry,
+            .ok_or_else(operation_entry::approval_requires_prepared)?;
+        match operation_entry::validate_approval_winner(
+            &mut open_inbox(path)?,
+            &ApprovalStatus::new(&self.window_store, self.security_profile()),
+            handle,
+            stellar_agent_core::approval::witness::ApprovalExpectation { kind, subject },
             &stellar_agent_core::approval::AttestationBinding::new(
                 &self.profile_name_for_approval(),
                 self.context.chain_id.caip2_str(),
             ),
-        )?;
-        let (retained, subject_kind, record_subject) =
-            if handle.intent().kind() == stellar_agent_network::policy_state::SlotKind::Canonical {
-                (
-                    handle
-                        .envelope_xdr()
-                        .map(stellar_agent_core::approval::subject::approval_subject_classic),
-                    stellar_agent_core::approval::subject::SubjectKind::IntentDigest,
-                    handle.intent().intent_digest(),
-                )
-            } else {
-                (
-                    handle.unsigned_envelope_sha256(),
-                    stellar_agent_core::approval::subject::SubjectKind::EnvelopeText,
-                    subject,
-                )
-            };
-        if record.kind != ApprovedKind::Payment
-            || entry.subject_kind != subject_kind
-            || record.subject_kind != subject_kind
-            || record.subject != record_subject
-            || retained != Some(subject)
-            || (record.created_at_ms, record.waiting_expires_at_ms)
-                != (entry.created_at_unix_ms, entry.expires_at_unix_ms)
-        {
-            return Ok(Err(ApprovalError::RecoveryInconsistent));
+            interval,
+            now,
+        ) {
+            Ok(entry) => Ok(Ok(entry)),
+            Err(operation_entry::ApprovalWinnerError::Inbox(error)) => Ok(Err(error)),
+            Err(operation_entry::ApprovalWinnerError::Durable(WalletError::Approval(
+                ApprovalFailure::NotFound { .. },
+            ))) => Err(WalletError::Approval(ApprovalFailure::NotFound {
+                detail:
+                    "the operation's approval entry is gone; prepare the operation again under \
+                         a new business_id"
+                        .to_owned(),
+            })),
+            Err(operation_entry::ApprovalWinnerError::Durable(error)) => Err(error),
         }
-        Ok(Ok(entry))
     }
 
     /// Runs the durable producer flow for `handle` under the producer lock.
@@ -459,9 +465,9 @@ impl WalletServer {
     /// `write` stores the entry this call opens a record for.
     ///
     /// For a kind whose consent is published, every returned entry holds an
-    /// evidence reservation: an existing record reacquires its slot before
-    /// `linked` runs, a revoked record refuses with `approval.revoked`
-    /// before the reacquisition, and a new entry is stored only after its record opens
+    /// evidence reservation: an existing record validates its payload before
+    /// reacquiring its slot. Revoked, consumed, expired and ended-link records refuse
+    /// before evidence effects. A new entry is stored only after its record opens
     /// and reserves (see [`Self::admit_approval`]).
     #[allow(
         clippy::too_many_arguments,
@@ -476,7 +482,6 @@ impl WalletServer {
         unlinked: Unlinked,
         linked: impl Fn(
             &std::path::Path,
-            &ApprovalView,
             &OperationHandle,
         ) -> Result<Result<PendingApproval, E>, WalletError>,
         write: W,
@@ -521,7 +526,7 @@ impl WalletServer {
                 stellar_agent_core::approval::subject::SubjectKind::EnvelopeText
             };
             let inbox = open_inbox(&path)?;
-            // An empty inbox needs no cleanup clock; insertion reads its own clock.
+            // An empty inbox needs no cleanup clock; insertion uses the time captured before admission.
             if inbox.is_empty() {
                 return Ok(());
             }
@@ -551,18 +556,11 @@ impl WalletServer {
             .find_by_operation(handle.id())
             .map_err(operation_entry::operation_refusal)?
         {
-            if published {
-                // A revoked record holds no slot to reacquire; it answers
-                // with its state, as the unpublished route does.
-                if view.record.state == ApprovalState::Revoked {
-                    return Err(WalletError::Approval(ApprovalFailure::Revoked {
-                        detail: "the operation's approval has been revoked".to_owned(),
-                    })
-                    .into());
-                }
+            let entry = linked(&path, handle)?;
+            if entry.is_ok() && published {
                 self.reacquire_reservation(&view)?;
             }
-            return linked(&path, &view, handle).map_err(Into::into);
+            return Ok(entry);
         }
         if handle.state() != OperationState::Prepared {
             return Err(operation_entry::approval_requires_prepared().into());
@@ -585,7 +583,6 @@ impl WalletServer {
                 handle,
                 kind,
                 decision,
-                unlinked,
                 linked,
                 write,
                 intent.as_ref(),
@@ -604,10 +601,9 @@ impl WalletServer {
             })
         })();
         let error = match opened {
-            Ok(view) if unlinked == Unlinked::Recover => {
-                return linked(&path, &view, handle).map_err(Into::into);
+            Ok(_) => {
+                return linked(&path, handle).map_err(Into::into);
             }
-            Ok(_) => return Ok(Ok(entry)),
             Err(error) => error,
         };
         match status.find_by_operation(handle.id()) {
@@ -615,7 +611,7 @@ impl WalletServer {
                 if cleanup(Some(&entry.approval_nonce)).is_err() {
                     return Err(error.into());
                 }
-                return linked(&path, &view, handle).map_err(Into::into);
+                return linked(&path, handle).map_err(Into::into);
             }
             Ok(None) if unlinked == Unlinked::Replace => {
                 // Discard a failed cleanup; the next attempt reopens the surviving image.
@@ -702,10 +698,8 @@ impl WalletServer {
         handle: &OperationHandle,
         kind: ApprovedKind,
         decision: PolicyDecision,
-        unlinked: Unlinked,
         linked: impl Fn(
             &std::path::Path,
-            &ApprovalView,
             &OperationHandle,
         ) -> Result<Result<PendingApproval, E>, WalletError>,
         write: W,
@@ -760,16 +754,12 @@ impl WalletServer {
                 })
             })?;
         if view.record.nonce != entry.approval_nonce {
-            return linked(path, &view, handle).map_err(Into::into);
+            return linked(path, handle).map_err(Into::into);
         }
-        let entry = match write.insert(entry) {
-            Ok(entry) => entry,
-            Err(error) => return Ok(Err(error)),
-        };
-        if unlinked == Unlinked::Recover {
-            return linked(path, &view, handle).map_err(Into::into);
+        if let Err(error) = write.insert(entry) {
+            return Ok(Err(error));
         }
-        Ok(Ok(entry))
+        linked(path, handle).map_err(Into::into)
     }
 
     /// Stores a built classic value `entry` in the approval store of
@@ -777,12 +767,12 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// Returns a string error description on any I/O, store-lock, or clock
-    /// failure.
+    /// Returns a string error description on any I/O or store-lock failure.
     pub(crate) fn insert_classic_pending(
         &self,
         profile_name: &str,
         entry: PendingApproval,
+        now_ms: u64,
     ) -> Result<PendingApproval, String> {
         let approvals_dir = self
             .resolve_approval_dir()
@@ -792,8 +782,6 @@ impl WalletServer {
         let store_path = approvals_dir.join(format!("{profile_name}.toml"));
         let mut store = open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
             .map_err(|e| format!("approval store open failed: {e}"))?;
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms()
-            .map_err(|e| format!("approval store insert: current time unavailable: {e}"))?;
         store
             .insert(entry.clone(), now_ms)
             .map_err(|e| format!("approval store insert failed: {e}"))?;
@@ -1683,6 +1671,599 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
 
     use super::*;
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn classic_writer_uses_one_captured_time() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        let fixture = MainnetConsentFixture::new("classic-clock");
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name());
+        let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
+        use base64::Engine as _;
+        keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+            .unwrap()
+            .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([4_u8; 32]))
+            .unwrap();
+        let server = WalletServer::new(fixture.profile().clone()).unwrap();
+        // The off-mainnet storage path isolates insertion from network status clocks.
+        let mut server = server;
+        server.context.chain_id = stellar_agent_core::profile::caip2::Caip2::Testnet;
+        let entry = fixture.entry(ApprovedKind::Claim, 300_000);
+        let now = entry.created_at_unix_ms;
+        let path = server
+            .resolve_approval_dir()
+            .unwrap()
+            .join(format!("{}.toml", fixture.name()));
+        let mut expired = fixture.entry(ApprovedKind::Claim, 300_000);
+        let expired_nonce = expired.approval_nonce.clone();
+        expired.created_at_unix_ms = now - 1;
+        expired.expires_at_unix_ms = now;
+        open_inbox(&path).unwrap().insert(expired, now - 1).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || {
+                if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(now)
+                } else {
+                    Err(
+                        stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                            detail: "second core read".into(),
+                            source: None,
+                        },
+                    )
+                }
+            }),
+        ));
+        let result = server
+            .built_classic_pending_approval(
+                None,
+                ApprovedKind::Claim,
+                PolicyDecision::RequireApproval,
+                300_000,
+                Ok(entry.clone()),
+            )
+            .unwrap();
+        assert_eq!(result.approval_nonce, entry.approval_nonce);
+        assert!(
+            open_inbox(&path).unwrap().get(&expired_nonce).is_none(),
+            "insertion prunes against the captured time"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "classic insertion reuses the captured time"
+        );
+        let error = server.built_classic_pending_approval(
+            None,
+            ApprovedKind::Claim,
+            PolicyDecision::RequireApproval,
+            300_000,
+            Err("draft refused".into()),
+        );
+        assert!(
+            matches!(error, Err(crate::tools::common::ToolError::Protocol(error)) if error.message == "approval.store_error: draft refused")
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "draft failure precedes the insertion clock"
+        );
+
+        server.context.chain_id = stellar_agent_core::profile::caip2::Caip2::Mainnet;
+        server.set_approval_dir_for_test(fixture.home().join("classic-mainnet-clock"));
+        let ApprovalKind::ClaimSimulated {
+            envelope_xdr_b64, ..
+        } = &entry.kind
+        else {
+            unreachable!()
+        };
+
+        let _network_clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let envelope = envelope_xdr_b64;
+        let stellar_agent_network::policy_state::OpenOutcome::New(handle) = server
+            .with_operation_recorder(|recorder| {
+                recorder
+                    .open(&stellar_agent_network::policy_state::OpenRequest {
+                        business_id: Some(
+                            stellar_agent_network::policy_state::BusinessId::parse("one-read")
+                                .unwrap(),
+                        ),
+                        tool: stellar_agent_network::policy_state::OperationTool::StellarClaim,
+                        kind: stellar_agent_network::policy_state::OperationKind::Claim,
+                        intent: stellar_agent_network::policy_state::IntentSlot::Envelope {
+                            intent_digest: [9; 32],
+                            unsigned_envelope_sha256:
+                                stellar_agent_core::approval::subject::approval_subject_classic(
+                                    envelope,
+                                ),
+                            max_time: 0,
+                        },
+                        envelope_xdr: Some(envelope.to_owned()),
+                        prepared_decision: None,
+                        rule_ttl_ms: Some(300_000),
+                    })
+                    .map_err(stellar_agent_network::operation_entry::operation_refusal)
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+
+        for retry in [false, true] {
+            calls.store(0, Ordering::SeqCst);
+            let result = server.built_classic_pending_approval(
+                Some(&handle),
+                ApprovedKind::Claim,
+                PolicyDecision::RequireApproval,
+                300_000,
+                Ok(entry.clone()),
+            );
+            assert!(
+                result.is_ok(),
+                "mainnet classic producer reuses captured time, retry={retry}: {result:?}"
+            );
+            assert_eq!(result.unwrap().approval_nonce, entry.approval_nonce);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "mainnet classic insertion and linked validation share one read"
+            );
+        }
+    }
+
+    fn retained_winner_adapter(kind: ApprovedKind, competing: bool) {
+        retained_winner_adapter_with::<StorageX402>(kind, competing);
+    }
+
+    trait X402Adapter {
+        fn run(
+            server: &WalletServer,
+            handle: &OperationHandle,
+            subject: [u8; 32],
+            staged: impl InboxWrite<Error = WalletError>,
+        ) -> Result<PendingApproval, WalletError>;
+    }
+
+    #[derive(Debug)]
+    enum AdapterError {
+        Classic(crate::tools::common::ToolError),
+        Inbox(ApprovalError),
+        Wallet(WalletError),
+    }
+
+    impl AdapterError {
+        #[allow(clippy::panic, reason = "test assertion")]
+        fn assert_inconsistent(self, kind: ApprovedKind) {
+            match (kind, self) {
+                (ApprovedKind::Payment, Self::Inbox(ApprovalError::RecoveryInconsistent))
+                | (
+                    ApprovedKind::X402Payment,
+                    Self::Wallet(WalletError::Approval(ApprovalFailure::EntryInconsistent {
+                        ..
+                    })),
+                ) => {}
+                (
+                    ApprovedKind::Claim | ApprovedKind::Trustline,
+                    Self::Classic(crate::tools::common::ToolError::Business(result)),
+                ) => assert_eq!(
+                    crate::tools::common::assert_business_envelope(&result).0,
+                    "approval.entry_inconsistent"
+                ),
+                (kind, error) => panic!("wrong refusal for {kind:?}: {error:?}"),
+            }
+        }
+    }
+
+    struct StorageX402;
+    impl X402Adapter for StorageX402 {
+        fn run(
+            server: &WalletServer,
+            handle: &OperationHandle,
+            subject: [u8; 32],
+            staged: impl InboxWrite<Error = WalletError>,
+        ) -> Result<PendingApproval, WalletError> {
+            // Exercise the storage path in both builds.
+            server
+                .start_approval(
+                    Some(handle),
+                    ApprovedKind::X402Payment,
+                    Some(subject),
+                    PolicyDecision::RequireApproval,
+                    Unlinked::Replace,
+                    |path, handle| {
+                        server
+                            .linked_winner(
+                                path,
+                                handle,
+                                ApprovedKind::X402Payment,
+                                Some(subject),
+                                None,
+                                stellar_agent_network::clock::now_ms().unwrap(),
+                            )
+                            .and_then(|entry| entry.map_err(|error| record_error(&error)))
+                            .map(Ok)
+                    },
+                    staged,
+                )
+                .map_err(|error| match error {
+                    ProducerError::Inbox(error) => record_error(&error),
+                    ProducerError::Durable(error) => error,
+                })?
+        }
+    }
+
+    #[allow(clippy::panic, reason = "test assertions")]
+    fn retained_winner_adapter_with<A: X402Adapter>(kind: ApprovedKind, competing: bool) {
+        use stellar_agent_core::approval::{
+            AttestationBinding, mainnet_consent_subject, mainnet_fixtures::MainnetConsentFixture,
+        };
+        use stellar_agent_network::policy_state::{IntentSlot, OpenOutcome, OpenRequest};
+        for published in [false, true] {
+            let fixture = MainnetConsentFixture::new("winner-mcp");
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name());
+            let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
+            use base64::Engine as _;
+            keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+                .unwrap()
+                .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([4_u8; 32]))
+                .unwrap();
+            let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
+            let insertion_time = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let clock_time = insertion_time.clone();
+            server.set_clock_for_test(std::sync::Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || {
+                    let now = clock_time.load(std::sync::atomic::Ordering::SeqCst);
+                    Ok(if now == 0 {
+                        stellar_agent_network::clock::now_ms().unwrap()
+                    } else {
+                        now
+                    })
+                }),
+            ));
+            let _unpublished = (!published).then(|| stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(fixture.name()));
+            let mut entry = fixture.entry(kind, 300_000);
+            if let ApprovalKind::X402Payment { home_domain, .. } = &mut entry.kind {
+                *home_domain = Some("merchant.example".into());
+            }
+            let subject = mainnet_consent_subject(
+                &entry,
+                &AttestationBinding::new(fixture.name(), "stellar:mainnet"),
+            )
+            .unwrap();
+            let (tool, operation_kind, envelope) = match &entry.kind {
+                ApprovalKind::PaymentSimulated {
+                    envelope_xdr_b64, ..
+                } => (
+                    OperationTool::StellarPay,
+                    OperationKind::Pay,
+                    Some(envelope_xdr_b64.clone()),
+                ),
+                ApprovalKind::ClaimSimulated {
+                    envelope_xdr_b64, ..
+                } => (
+                    OperationTool::StellarClaim,
+                    OperationKind::Claim,
+                    Some(envelope_xdr_b64.clone()),
+                ),
+                ApprovalKind::TrustlineSimulated {
+                    envelope_xdr_b64, ..
+                } => (
+                    OperationTool::StellarTrustline,
+                    OperationKind::Trustline,
+                    Some(envelope_xdr_b64.clone()),
+                ),
+                ApprovalKind::X402Payment { .. } => (
+                    OperationTool::X402CreatePayment,
+                    OperationKind::X402Payment,
+                    None,
+                ),
+                _ => unreachable!(),
+            };
+            let intent = if let ApprovalKind::X402Payment {
+                intent_digest,
+                asset,
+                payee,
+                amount,
+                ..
+            } = &entry.kind
+            {
+                IntentSlot::X402 {
+                    intent_digest: *intent_digest,
+                    intent: stellar_agent_network::policy_state::X402Intent {
+                        network: "stellar:mainnet".into(),
+                        asset: asset.clone(),
+                        payer: MainnetConsentFixture::x402_payer(),
+                        pay_to: payee.clone(),
+                        amount: amount.clone(),
+                    },
+                }
+            } else {
+                IntentSlot::Envelope {
+                    intent_digest: [9; 32],
+                    unsigned_envelope_sha256: subject,
+                    max_time: 0,
+                }
+            };
+            let OpenOutcome::New(handle) = server
+                .with_operation_recorder(|recorder| {
+                    recorder
+                        .open(&OpenRequest {
+                            business_id: Some(BusinessId::parse("winner").unwrap()),
+                            tool,
+                            kind: operation_kind,
+                            intent,
+                            envelope_xdr: envelope,
+                            prepared_decision: None,
+                            rule_ttl_ms: Some(300_000),
+                        })
+                        .map_err(operation_entry::operation_refusal)
+                })
+                .unwrap()
+            else {
+                panic!("new operation")
+            };
+            let path = server
+                .resolve_approval_dir()
+                .unwrap()
+                .join(format!("{}.toml", fixture.name()));
+            let produce = |corrupt: bool, subject| {
+                let build = || {
+                    if competing {
+                        let mut winner = fixture.entry(kind, 300_000);
+                        winner.kind = entry.kind.clone();
+                        let facts = operation_entry::pending_approval_facts(
+                            &winner, &handle, kind, subject, 300_000,
+                        );
+                        server
+                            .approval_step(|recorder| {
+                                recorder
+                                    .open_pending(
+                                        handle.id(),
+                                        &facts,
+                                        PolicyDecision::RequireApproval,
+                                    )
+                                    .map_err(operation_entry::operation_refusal)
+                            })
+                            .unwrap();
+                        winner.created_at_unix_ms -= 1;
+                        open_inbox(&path)
+                            .unwrap()
+                            .insert(winner, entry.created_at_unix_ms)
+                            .unwrap();
+                    }
+                    entry.clone()
+                };
+                let insert = |value: PendingApproval| {
+                    let mut stored = value.clone();
+                    if corrupt {
+                        stored.created_at_unix_ms -= 1;
+                    }
+                    open_inbox(&path)
+                        .unwrap()
+                        .insert(stored, entry.created_at_unix_ms)?;
+                    Ok::<_, ApprovalError>(value)
+                };
+                if kind == ApprovedKind::X402Payment {
+                    A::run(
+                        &server,
+                        &handle,
+                        subject,
+                        Staged {
+                            build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                                Ok(build())
+                            },
+                            insert: |value| insert(value).map_err(|e| record_error(&e)),
+                        },
+                    )
+                    .map_err(AdapterError::Wallet)
+                } else if kind == ApprovedKind::Payment {
+                    let result = server.payment_pending_approval(
+                        Some(&handle),
+                        PolicyDecision::RequireApproval,
+                        (entry.created_at_unix_ms, entry.expires_at_unix_ms),
+                        |_now| Staged {
+                            build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                                Ok(build())
+                            },
+                            insert,
+                        },
+                    );
+                    result
+                        .map_err(AdapterError::Wallet)?
+                        .map_err(AdapterError::Inbox)
+                } else {
+                    server
+                        .classic_pending_approval(
+                            Some(&handle),
+                            kind,
+                            PolicyDecision::RequireApproval,
+                            |_now| Staged {
+                                build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                                    Ok(build())
+                                },
+                                insert: |value| insert(value).map_err(|e| format!("{e:?}")),
+                            },
+                        )
+                        .map_err(AdapterError::Classic)
+                }
+            };
+            let result = produce(true, subject);
+            result.unwrap_err().assert_inconsistent(kind);
+            if competing {
+                let record = ApprovalStatus::new(&server.window_store, server.security_profile())
+                    .find_by_operation(handle.id())
+                    .unwrap()
+                    .unwrap()
+                    .record;
+                assert_ne!(record.nonce, entry.approval_nonce);
+                assert!(
+                    open_inbox(&path).unwrap().get(&record.nonce).is_some(),
+                    "refused winner remains retained"
+                );
+                continue;
+            }
+            let mut inbox = open_inbox(&path).unwrap();
+            inbox.remove(&entry.approval_nonce).unwrap();
+            inbox
+                .insert(entry.clone(), entry.created_at_unix_ms)
+                .unwrap();
+            drop(inbox);
+            assert_eq!(
+                produce(false, subject).unwrap().approval_nonce,
+                entry.approval_nonce
+            );
+            if kind == ApprovedKind::Payment {
+                insertion_time.store(
+                    entry.created_at_unix_ms - 1,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                let before = std::fs::read(&path).unwrap();
+                assert!(
+                    matches!(
+                        produce(false, subject),
+                        Err(AdapterError::Inbox(ApprovalError::Expired))
+                    ),
+                    "payment retry checks its server insertion time"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                insertion_time.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+            if let ApprovalKind::X402Payment { intent_digest, .. } = &entry.kind {
+                let before = std::fs::read(&path).unwrap();
+                let foreign =
+                    stellar_agent_core::approval::subject::approval_subject_x402_authenticated(
+                        intent_digest,
+                        "foreign.example",
+                    );
+                produce(false, foreign)
+                    .unwrap_err()
+                    .assert_inconsistent(kind);
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+            if kind != ApprovedKind::X402Payment {
+                let before = std::fs::read(&path).unwrap();
+                let _network_clock =
+                    stellar_agent_network::clock::set_now_ms_for_test(entry.created_at_unix_ms + 1);
+                let early = entry.created_at_unix_ms - 1;
+                let _clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+                    stellar_agent_core::timefmt::MockClock::new(move || Ok(early)),
+                ));
+                // Payment also exercises the classic create-account adapter.
+                let Err(crate::tools::common::ToolError::Business(result)) = server
+                    .classic_pending_approval(
+                        Some(&handle),
+                        kind,
+                        PolicyDecision::RequireApproval,
+                        |_now| Staged {
+                            build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                                Err("a pre-start retry does not build".into())
+                            },
+                            insert: |_: PendingApproval| {
+                                Err("a pre-start retry does not insert".into())
+                            },
+                        },
+                    )
+                else {
+                    panic!("pre-start retry must return a business refusal");
+                };
+                assert_eq!(
+                    crate::tools::common::assert_business_envelope(&result).0,
+                    "approval.expired"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+            let mut inbox = open_inbox(&path).unwrap();
+            inbox.remove(&entry.approval_nonce).unwrap();
+            let mut changed = entry.clone();
+            changed.created_at_unix_ms -= 1;
+            inbox.insert(changed, entry.created_at_unix_ms).unwrap();
+            drop(inbox);
+            let before = std::fs::read(&path).unwrap();
+            let result = produce(false, subject);
+            result.unwrap_err().assert_inconsistent(kind);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            if matches!(kind, ApprovedKind::Claim | ApprovedKind::Trustline) {
+                open_inbox(&path)
+                    .unwrap()
+                    .remove(&entry.approval_nonce)
+                    .unwrap();
+                let Err(AdapterError::Classic(crate::tools::common::ToolError::Business(result))) =
+                    produce(false, subject)
+                else {
+                    panic!("missing winner must return a business refusal");
+                };
+                let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
+                assert_eq!(code, "approval.not_found");
+                assert_eq!(
+                    message,
+                    "the operation's approval entry is gone; prepare the operation again under a new business_id"
+                );
+            }
+            if kind == ApprovedKind::Payment {
+                let record = ApprovalStatus::new(&server.window_store, server.security_profile())
+                    .find_by_operation(handle.id())
+                    .unwrap()
+                    .unwrap()
+                    .record;
+                server
+                    .approval_step(|recorder| {
+                        recorder
+                            .revoke(record.id)
+                            .map_err(operation_entry::operation_refusal)
+                    })
+                    .unwrap();
+                let result = server.payment_pending_approval(
+                    Some(&handle),
+                    PolicyDecision::RequireApproval,
+                    (entry.created_at_unix_ms, entry.expires_at_unix_ms),
+                    |_now| Staged {
+                        build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                            Err(ApprovalError::Rejected)
+                        },
+                        insert: |_: PendingApproval| Err(ApprovalError::Rejected),
+                    },
+                );
+                assert!(
+                    matches!(
+                        result,
+                        Err(WalletError::Approval(ApprovalFailure::Revoked { .. }))
+                    ),
+                    "durable refusal stays in the outer result: {result:?}"
+                );
+            }
+        }
+    }
+
+    macro_rules! winner_adapter {
+        ($name:ident, $kind:ident) => {
+            #[test]
+            #[serial_test::serial(keyring)]
+            #[serial_test::serial(mainnet_clock)]
+            #[serial_test::serial]
+            fn $name() {
+                retained_winner_adapter(ApprovedKind::$kind, false);
+            }
+        };
+    }
+    winner_adapter!(payment_winner_validates_fresh_and_existing, Payment);
+    winner_adapter!(claim_winner_validates_fresh_and_existing, Claim);
+    winner_adapter!(trustline_winner_validates_fresh_and_existing, Trustline);
+    winner_adapter!(x402_winner_validates_fresh_and_existing, X402Payment);
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn competing_winner_validates_before_return() {
+        retained_winner_adapter(ApprovedKind::Payment, true);
+    }
+
     #[cfg(feature = "mainnet-write")]
     #[allow(clippy::expect_used, reason = "behavior assertions")]
     mod canonical_consent_tests {
@@ -2103,7 +2684,16 @@ mod tests {
             None,
             PolicyDecision::RequireApproval,
             Unlinked::Replace,
-            |path, view, _| linked_entry(path, &view.record.nonce).map(Ok::<_, ApprovalError>),
+            |path, handle| {
+                server.linked_winner(
+                    path,
+                    handle,
+                    ApprovedKind::Payment,
+                    None,
+                    None,
+                    stellar_agent_network::clock::now_ms().unwrap(),
+                )
+            },
             Staged {
                 build: |stored: Option<&stellar_agent_core::approval::ClassicIntent>| {
                     let mut entry = make();
@@ -2124,33 +2714,34 @@ mod tests {
             "MCP start uses the shared inbox sibling lock before selection"
         );
         drop(held);
+        let mut candidate = make();
+        candidate.expires_at_unix_ms = candidate.created_at_unix_ms + 120_000;
         let result = server.classic_pending_approval(
             Some(&handle),
             ApprovedKind::Payment,
             PolicyDecision::RequireApproval,
-            Staged {
+            |now| Staged {
                 build: |stored: Option<&stellar_agent_core::approval::ClassicIntent>| {
                     assert_eq!(
                         stored,
                         Some(&intent),
                         "producer receives validated stored intent"
                     );
-                    let mut entry = make();
-                    entry.expires_at_unix_ms = entry.created_at_unix_ms + 120_000;
+                    let mut entry = candidate.clone();
                     operation_entry::stage_pending(&mut entry, stored, 300_000).unwrap();
                     Ok(entry)
                 },
-                insert: |entry: PendingApproval| {
-                    assert!(matches!(operation_entry::ApprovalProducer::acquire(&path, operation_entry::ProducerWait::Once), Err(error) if error.code() == "approval.writer_locked"), "MCP holds the shared producer through insertion");
+                insert: { let path = &path; move |entry: PendingApproval| {
+                    assert!(matches!(operation_entry::ApprovalProducer::acquire(path, operation_entry::ProducerWait::Once), Err(error) if error.code() == "approval.writer_locked"), "MCP holds the shared producer through insertion");
                     let writer = crate::tools::value_audit::require_value_audit_writer(server.security_profile(), &server.profile_name_for_approval(), server.audit_binding).unwrap();
                     assert!(writer.try_lock().is_ok(), "MCP releases its writer before opening inbox");
-                    let inbox = open_inbox(&path);
+                    let inbox = open_inbox(path);
                     assert!(inbox.is_ok(), "cleanup releases its inbox before insertion");
                     inbox.unwrap()
-                        .insert(entry.clone(), entry.created_at_unix_ms)
+                        .insert(entry.clone(), now)
                         .unwrap();
                     Ok(entry)
-                },
+                } },
             },
         );
         assert!(
@@ -2189,7 +2780,8 @@ mod tests {
                 Some(&handle),
                 ApprovedKind::Payment,
                 PolicyDecision::RequireApproval,
-                Staged {
+                |_now| {
+                    Staged {
                     build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| -> Result<
                         PendingApproval,
                         String,
@@ -2199,6 +2791,7 @@ mod tests {
                     insert: |_: PendingApproval| -> Result<PendingApproval, String> {
                         unreachable!("retry must reuse the linked entry")
                     },
+                }
                 },
             )
             .unwrap();
@@ -2266,8 +2859,15 @@ mod tests {
                         None,
                         PolicyDecision::RequireApproval,
                         mode,
-                        |path, view, _| {
-                            linked_entry(path, &view.record.nonce).map(Ok::<_, ApprovalError>)
+                        |path, handle| {
+                            server.linked_winner(
+                                path,
+                                handle,
+                                ApprovedKind::Payment,
+                                None,
+                                None,
+                                stellar_agent_network::clock::now_ms().unwrap(),
+                            )
                         },
                         Staged {
                             build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
@@ -2458,7 +3058,11 @@ mod tests {
                 None,
                 PolicyDecision::RequireApproval,
                 Unlinked::Replace,
-                |path, view, _| linked_entry(path, &view.record.nonce).map(Ok::<_, &'static str>),
+                |path, handle| {
+                    server
+                        .linked_winner(path, handle, ApprovedKind::X402Payment, None, None, now)
+                        .and_then(|entry| entry.map(Ok).map_err(|e| record_error(&e)))
+                },
                 Staged {
                     build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
                         Err::<PendingApproval, _>("missing expectation")
@@ -2478,7 +3082,18 @@ mod tests {
                 Some(subject),
                 PolicyDecision::RequireApproval,
                 Unlinked::Replace,
-                |path, view, _| linked_entry(path, &view.record.nonce).map(Ok::<_, &'static str>),
+                |path, handle| {
+                    server
+                        .linked_winner(
+                            path,
+                            handle,
+                            ApprovedKind::X402Payment,
+                            Some(subject),
+                            None,
+                            now,
+                        )
+                        .and_then(|entry| entry.map(Ok).map_err(|e| record_error(&e)))
+                },
                 Staged {
                     build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
                         Err::<PendingApproval, _>("clock must refuse before build")
@@ -2492,20 +3107,24 @@ mod tests {
             );
             assert_eq!(std::fs::read(&path).unwrap(), before);
             fail_clock.store(false, std::sync::atomic::Ordering::SeqCst);
+            let candidate = make(domain.clone());
             let result = server.x402_pending_approval(
                 Some(&handle),
                 subject,
                 PolicyDecision::RequireApproval,
-                Staged {
+                |now| Staged {
                     build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
-                        Ok::<_, WalletError>(make(domain.clone()))
+                        Ok::<_, WalletError>(candidate.clone())
                     },
-                    insert: |entry: PendingApproval| {
-                        open_inbox(&path)
-                            .unwrap()
-                            .insert(entry.clone(), now)
-                            .unwrap();
-                        Ok(entry)
+                    insert: {
+                        let path = &path;
+                        move |entry: PendingApproval| {
+                            open_inbox(path)
+                                .unwrap()
+                                .insert(entry.clone(), now)
+                                .unwrap();
+                            Ok(entry)
+                        }
                     },
                 },
             );

@@ -616,8 +616,14 @@ A missing id returns `validation.business_id_required` and a malformed one
 `validation.business_id_invalid`. A retry under a retained id answers with the
 stored operation and does no new work. Its `data` holds `status: "replayed"`,
 `business_id`, `operation` (`id`, `state`, `tx_hash`, `ledger`, `error_code`)
-and `next` (`none`, `wait`, `approve` or `retry`). A waiting record returns
-its stored envelope. Another intent under the same id returns
+and `next` (`none`, `wait`, `approve` or `retry`). An eligible waiting record
+returns its stored envelope.
+A preparation retried before its retained approval interval starts leaves the inbox unchanged.
+`stellar_create_account`, `stellar_claim`, `stellar_trustline`, and both x402 tools return `approval.expired`.
+`stellar_pay` returns `policy.approval_required`.
+If its linked approval is gone, it returns
+`approval.not_found` and asks to prepare again under a new `business_id`.
+Another intent under the same id returns
 `operation.business_id_conflict`, and so does a commit of an envelope the id's
 record does not bind. A commit under another id than its preparation's
 returns `operation.business_id_mismatch`. A sent attempt reads

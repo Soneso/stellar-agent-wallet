@@ -958,6 +958,7 @@ pub(super) mod bounds_test_support {
 
         #[test]
         #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
         fn presented_bounds_extraction_is_clock_free() {
             let _clock = stellar_agent_network::clock::set_clock_error_for_test();
             for condition in conditions() {
@@ -977,6 +978,7 @@ pub(super) mod bounds_test_support {
 
         #[test]
         #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
         fn protected_commit_deadline_boundary_matrix() {
             let now = NOW - NOW % 1000;
             let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
@@ -1475,7 +1477,8 @@ pub(super) mod bounds_test_support {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock, keyring)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn protected_commit_deadlines_do_not_spend_protocol_nonce() {
             {
@@ -1507,7 +1510,8 @@ pub(super) mod bounds_test_support {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock, keyring)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn classic_commit_changed_deadline_keeps_nonce_binding() {
             nonce_case(false).await;
@@ -1515,7 +1519,8 @@ pub(super) mod bounds_test_support {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock, keyring)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn routed_pay_changed_deadline_keeps_nonce_binding() {
             nonce_case(true).await;
@@ -2322,8 +2327,9 @@ pub(crate) fn approval_consumed_error() -> rmcp::model::CallToolResult {
 /// Maps a payment recovery refusal to its wire result.
 ///
 /// Expiry and absence keep the uniform `policy.approval_required`; only an
-/// inconsistent recovery binding is `approval.entry_inconsistent`. Every other
-/// error returns `None`, and the caller keeps its own refusal for it.
+/// inconsistent recovery binding is `approval.entry_inconsistent`. Rejected and
+/// consumed approvals map to their policy refusals. Other errors return `None`,
+/// and the caller keeps its own refusal for them.
 pub(crate) fn payment_recovery_wire_error(
     error: &stellar_agent_core::approval::ApprovalError,
     profile_name: &str,
@@ -5491,7 +5497,8 @@ mod signed_intent_observation_tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn dispatch_observation_is_optional_but_verification_is_required() {
         use stellar_agent_core::policy::v1::criteria::{
@@ -5961,8 +5968,10 @@ pub(crate) mod tests {
     /// Bytes that do not decode as an envelope, and an envelope that is not a
     /// classic `Tx` one although its time bounds are valid, refuse naming the
     /// envelope's shape, before the clock is read.
+    /// The default guard also excludes clock readers serialized by that key.
     #[test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
     fn a_presented_envelope_of_the_wrong_shape_names_the_shape() {
         use stellar_xdr::{
             Limits, Memo, SequenceNumber, TimeBounds, TimePoint, TransactionEnvelope,
@@ -5998,7 +6007,8 @@ pub(crate) mod tests {
     /// none or a minimum time, an elapsed one, one beyond the ceiling. A
     /// valid one returns its `max_time`.
     #[test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
     fn a_presented_deadline_refuses_with_its_label() {
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
         let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
@@ -6030,7 +6040,8 @@ pub(crate) mod tests {
     /// A deadline the send margin reaches refuses naming
     /// `deadline_within_margin`; one just outside the margin passes.
     #[test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
     fn a_presented_deadline_refuses_inside_the_margin() {
         use stellar_agent_network::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
@@ -6056,7 +6067,8 @@ pub(crate) mod tests {
     /// A mainnet clock that cannot be read refuses with the wallet's clock
     /// error, not a deadline label.
     #[test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
     fn a_presented_deadline_keeps_the_clock_error() {
         let now_s = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000;
         let _failing = stellar_agent_network::mainnet::clock::set_clock_error_for_test();
@@ -10330,7 +10342,7 @@ pub(crate) mod tests {
                         )
                         .unwrap(),
                         stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
-                        crate::tools::business_entry::Staged {
+                        |_now| crate::tools::business_entry::Staged {
                             build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
                                 Ok(entry.clone())
                             },
@@ -11340,7 +11352,8 @@ pub(crate) mod tests {
         /// `Allow` keeps the routed decision. Mainnet loading refuses a
         /// toolset rule, so the rules are substituted below the validator.
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn toolset_outer_rule_evaluates_in_the_routed_frame() {
             use ed25519_dalek::Signer as _;
@@ -12119,7 +12132,8 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_gate_checks_kind_age_terminal_states_and_keys() {
             use stellar_agent_core::approval::{ConsumedOutcome, PendingApprovalStore};
@@ -13909,7 +13923,7 @@ pub(crate) mod tests {
                         Some(&handle),
                         kind,
                         stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
-                        crate::tools::business_entry::Staged {
+                        |_now| crate::tools::business_entry::Staged {
                             build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
                                 Ok(entry.clone())
                             },
@@ -14204,7 +14218,8 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_delivery_gate_precedes_seed() {
             use base64::Engine as _;
@@ -14983,7 +14998,8 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn pay_preparation_caps_the_deadline_to_its_governing_interval() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -15020,7 +15036,8 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_previews_carry_the_deadline() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
@@ -15035,7 +15052,8 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_prepare_and_commit_preserve_the_deadline() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -15078,7 +15096,8 @@ pub(crate) mod tests {
         /// `simulation.deadline_invalid` naming `deadline_elapsed`; a proven
         /// commit refuses at the approval gate.
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_commit_after_the_deadline_signs_nothing() {
             use stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS;
@@ -15123,7 +15142,8 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn commit_refuses_an_untimed_envelope() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -15154,7 +15174,8 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_process_recovery_and_replay() {
             use stellar_agent_core::approval::fixtures::{
@@ -15681,7 +15702,8 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn preparation_refusal_preserves_prior_settlement() {
             use stellar_agent_network::policy_state::{
@@ -15839,7 +15861,8 @@ pub(crate) mod tests {
         /// commit refuses with the uniform envelope, reads no seed and sends
         /// nothing.
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_recovery_mainnet_witness_refuses_at_the_signed_expiry() {
             use base64::Engine as _;
@@ -16497,7 +16520,8 @@ pub(crate) mod tests {
         /// observed balance below a floor at that balance; a funded floor
         /// prepares. A preparation neither mints nor sends.
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_preparations_read_the_floor_source() {
             preparation_floor_matrix(&[Tool::Claim, Tool::CreateAccount, Tool::Trustline]).await;
@@ -16555,7 +16579,8 @@ pub(crate) mod tests {
         /// the trustline: 1.6 XLM against a reserve of 1.5 XLM. Its removal
         /// prepares, commits and sends once.
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_floored_removal_of_a_held_trustline_adds_no_reserve() {
             use stellar_agent_test_support::xdr_fixtures::{
@@ -16762,7 +16787,8 @@ pub(crate) mod tests {
         /// once for its gate and paired check: a low balance refuses
         /// `account.floor_refused`, and a funded one prepares.
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_pay_preparation_reads_the_floor_source() {
             // The floor reads the source, not the payee: the payee holds
@@ -16879,7 +16905,8 @@ pub(crate) mod tests {
         /// first's debit and fee, which refuses `account.floor_refused`
         /// before signing.
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_pay_commit_reads_its_own_floor_source() {
             // Balance, minus payments of 10 and 9 and their 100 fees, falls
@@ -17009,7 +17036,8 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_pay_commit_reads_prepare_floor_source_on_mainnet() {
             // Mainnet keeps reading floor facts when only the prepare rule carries balance_floor.
@@ -17106,7 +17134,8 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock, keyring)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn deadline_refusals_keep_handler_nonce() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
@@ -17787,7 +17816,8 @@ pub(crate) mod tests {
         /// at signing; its claimed holds become confirmed spend dated at the
         /// claim.
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_submit_expiry_refuses_before_pre_send() {
             for tool in Tool::ALL {
@@ -21014,14 +21044,16 @@ mod restricted_nonce_tests {
     /// fresh clock: the refusal records nothing and repeats, and a live grant
     /// records the nonce once.
     #[tokio::test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn restricted_nonce_expiry_does_not_consume_replay_state() {
         nonce_wait_case(false).await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn restricted_nonce_expiry_during_hmac_does_not_consume_replay_state() {
         nonce_wait_case(true).await;

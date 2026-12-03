@@ -1649,7 +1649,7 @@ tests = [
 [[cell]]
 claim = "approval.binds_intent"
 rows = ["mcp.toolset_pay_commit"]
-not_applicable = "a toolset-first record binds the exact envelope its consent signed, which fixes every operation of the intent: the toolset preparation opens an envelope record (crates/stellar-agent-mcp/src/tools/pay.rs:1304-1308), its approval binds the envelope text (crates/stellar-agent-mcp/src/tools/business_entry.rs:437-442), and the commit verifies the consent against that envelope (crates/stellar-agent-mcp/src/tools/pay.rs:2322-2324); a direct-first canonical record it continues binds the intent digest (pay.rs:2317-2321). tools::toolsets_mainnet_tests::proof_rows::a_toolset_first_record_binds_the_exact_envelope_text pins the envelope binding, and tools::toolsets_mainnet_tests::public_commit_queue_opens_the_durable_record_proof_delivery_reads pins the direct-first half."
+not_applicable = "a toolset-first record binds the exact envelope its consent signed, which fixes every operation of the intent: the toolset preparation opens an envelope record (crates/stellar-agent-mcp/src/tools/pay.rs:1337-1341), the shared validate_approval_winner checks the envelope subject and convention (crates/stellar-agent-network/src/operation_entry/approval_reuse.rs:100-126), and the commit verifies the consent against that envelope (crates/stellar-agent-mcp/src/tools/pay.rs:2332-2334); a direct-first canonical record it continues binds the intent digest (pay.rs:2328-2331). tools::toolsets_mainnet_tests::proof_rows::a_toolset_first_record_binds_the_exact_envelope_text pins the envelope binding, and tools::toolsets_mainnet_tests::public_commit_queue_opens_the_durable_record_proof_delivery_reads pins the direct-first half."
 
 [[cell]]
 claim = "approval.rebuild_from_intent"

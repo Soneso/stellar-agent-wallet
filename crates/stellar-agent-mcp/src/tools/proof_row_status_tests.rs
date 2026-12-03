@@ -948,7 +948,8 @@ impl Accounting {
 /// two calls. Every bucket of the window keeps the one record of each sent
 /// call, and the refusal adds none.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn every_mcp_row_sizes_its_second_call_from_persisted_accounting() {
     let mut checks = Checks::default();

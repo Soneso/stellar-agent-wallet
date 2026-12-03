@@ -198,6 +198,33 @@ impl Recovery {
 }
 
 impl PendingApprovalStore {
+    /// Validates the identity of a recovery binding for an already selected nonce.
+    /// An absent binding succeeds. A binding without an operation compares only
+    /// profile, chain and subject. This read selects no payload and changes no state.
+    /// Link and terminal-status checks remain the caller's separate obligations.
+    ///
+    /// # Errors
+    /// Returns [`ApprovalError::RecoveryInconsistent`] for a foreign retained identity.
+    pub fn check_payment_recovery_identity(
+        &self,
+        nonce: &str,
+        profile: &str,
+        chain: Caip2,
+        operation: [u8; 16],
+        subject: [u8; 32],
+    ) -> Result<(), ApprovalError> {
+        if self.payment_recovery.iter().any(|binding| {
+            binding.nonce == nonce
+                && (binding.key.profile != profile
+                    || binding.key.chain != chain
+                    || binding.key.operation.is_some_and(|id| id != operation)
+                    || binding.key.subject != subject)
+        }) {
+            return Err(ApprovalError::RecoveryInconsistent);
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_recovery(&self) -> Result<(), ApprovalError> {
         for (i, binding) in self.payment_recovery.iter().enumerate() {
             binding.check_shape()?;

@@ -562,8 +562,8 @@ mod tests {
     // ── --include-consumed selects the combined collection ───────────────────
 
     #[tokio::test]
-    #[serial]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial]
     async fn protected_nonce_evidence_collects_only_its_bound_payload() {
         use stellar_agent_core::approval::{
             ConsumedOutcome, RuleApprovalSpentStore, SpentSet, approval_nonce_spent_marker,
@@ -885,8 +885,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial]
     async fn a_lapsed_x402_tombstone_is_collected_and_its_restored_payload_refused() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = StellarAgentHomeGuard::new(home.path());
@@ -902,8 +902,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial]
     async fn a_lapsed_rule_tombstone_is_collected_and_its_restored_payload_refused() {
         use base64::Engine as _;
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -943,8 +943,8 @@ mod tests {
     /// `stellar_sep43_sign_transaction` refuses the restored payload. A claim
     /// tombstone stays: its consumer does not read the floor.
     #[tokio::test]
-    #[serial]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial]
     async fn lapsed_classic_kind_tombstones_are_collected() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = StellarAgentHomeGuard::new(home.path());
@@ -968,9 +968,9 @@ mod tests {
 
     /// A mainnet tombstone at the floor stays; a testnet one in the same home goes.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
     async fn a_lapsed_mainnet_tombstone_stays() {
         use stellar_agent_core::approval::{RuleApprovalSpentStore, SpentSet};
         let mut fixture = super::super::revoke::tests::Fixture::new();
