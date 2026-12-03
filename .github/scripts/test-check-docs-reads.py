@@ -271,6 +271,16 @@ CASES = [
      {"crates/alpha/Cargo.toml": PACKAGE.format(name="alpha") + '\n[[bin]]\nname="other"\npath="src/lib.rs"\n'},
      [("alpha", "lib", "tests::guide_names_the_value"), ("alpha", "bin:other", "tests::guide_names_the_value")],
      0, ["1 documentation reads covered by 2 registry rows"]),
+    ("shared crate doc suggests one row", "", None,
+     {"crates/alpha/Cargo.toml": PACKAGE.format(name="alpha") + '\n[[bin]]\nname="other"\npath="src/lib.rs"\n',
+      "crates/alpha/src/lib.rs": CRATE_DOC + LIB_HEAD}, [], 1,
+     ["crate docs include docs/guide.md; add: alpha\tdoc\t-\n"]),
+    ("shared test suggestions keep target order", COVERED_TEST, None,
+     {"crates/alpha/Cargo.toml": PACKAGE.format(name="alpha") + '\n[[bin]]\nname="other"\npath="src/lib.rs"\n'},
+     [], 1, ["add: alpha\tlib\ttests::guide_names_the_value; alpha\tbin:other\ttests::guide_names_the_value\n"]),
+    ("same-line reads suggest one test row", '#[test]\nfn repeated() { let _ = '
+     '(include_str!("../../../docs/guide.md"), include_str!("../../../docs/guide.md")); }\n',
+     None, None, [], 1, ["add: alpha\tlib\trepeated\n", "1 uncovered read(s)"]),
     ("conservative display literal", '#[test] fn display() { let hint = "docs/guide.md"; }', None, None,
      [("alpha", "lib", "display")], 0, ["1 documentation reads covered"]),
     ("covered read", COVERED_TEST, None, None,
@@ -367,6 +377,20 @@ CASES = [
      [("beta", "doc", "-"), ("beta", "lib", "tests::guide_names_the_value")], 0,
      ["2 documentation reads covered by 2 registry rows"]),
 ]
+
+# Path order pins first-seen suggestions and sorted diagnostic package names.
+for label, source, fragment in (
+        ("shared crate doc keeps package order", CRATE_DOC,
+         "crate docs include docs/guide.md; add: zeta\tdoc\t-; alpha\tdoc\t-\n"),
+        ("shared unreachable read names both packages", '#[cfg(test)]\nfn unused() { let path = "docs/guide.md"; }\n',
+         "which no test of alpha, zeta reaches"),
+        ("shared untested read names both packages", PRODUCTION_INCLUDE,
+         "never change a built artifact (packages: alpha, zeta)")):
+    CASES.append((label, "", None,
+                  {"Cargo.toml": '[workspace]\nmembers = ["a", "a/b"]\nresolver = "2"\n',
+                   "a/Cargo.toml": PACKAGE.format(name="zeta") + '\n[lib]\npath = "b/src/lib.rs"\n',
+                   "a/b/Cargo.toml": PACKAGE.format(name="alpha"),
+                   "a/b/src/lib.rs": source}, [], 1, [fragment, "1 uncovered read(s)"]))
 
 
 def main():

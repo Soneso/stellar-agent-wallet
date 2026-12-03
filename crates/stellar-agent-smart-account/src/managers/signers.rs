@@ -9180,6 +9180,41 @@ pub(crate) async fn simulate_read_only_described(
     outcome.map(|return_val| (return_val, latest_ledger))
 }
 
+/// Selects a simulation source without imposing a caller's timeout policy.
+/// `None` uses the sentinel and sequence zero without an account lookup;
+/// `Some(G)` fetches the existing account's sequence.
+pub(crate) async fn read_only_source<'a>(
+    rpc_client: &StellarRpcClient,
+    source: Option<&'a str>,
+) -> Result<(&'a str, String), SaError> {
+    if let Some(source) = source {
+        let view = fetch_account(rpc_client, source, &[]).await.map_err(|e| {
+            SaError::AuthEntryConstructionFailed {
+                stage: "auth_payload",
+                redacted_reason: format!("source-account fetch failed: {e}"),
+            }
+        })?;
+        Ok((source, view.sequence_number.to_string()))
+    } else {
+        Ok((SIMULATE_SENTINEL_G, "0".to_owned()))
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn absent_read_only_source_is_sentinel_with_zero_sequence() -> Result<(), SaError> {
+    let client = StellarRpcClient::new("http://127.0.0.1:1").map_err(|e| {
+        SaError::AuthEntryConstructionFailed {
+            stage: "auth_payload",
+            redacted_reason: e.to_string(),
+        }
+    })?;
+    let (source, sequence) = read_only_source(&client, None).await?;
+    assert_eq!(source, SIMULATE_SENTINEL_G);
+    assert_eq!(sequence, "0");
+    Ok(())
+}
+
 /// Read-only simulate helper (no auth, no signing) that returns the
 /// simulation's outcome beside the `latestLedger` its response reported.
 ///
@@ -9234,21 +9269,12 @@ async fn simulate_read_only_at_ledger(
     let rpc_client = StellarRpcClient::new(rpc_url)
         .map_err(|e| auth_payload_err(format!("StellarRpcClient construction failed: {e}")))?;
 
-    let (effective_source, sequence) = if let Some(source_account_strkey) = source_account_strkey {
-        let source_view = tokio::time::timeout(
-            timeout,
-            fetch_account(&rpc_client, source_account_strkey, &[]),
-        )
-        .await
-        .map_err(|_| auth_payload_err("source-account fetch timed out".to_owned()))?
-        .map_err(|e| auth_payload_err(format!("source-account fetch failed: {e}")))?;
-        (
-            source_account_strkey,
-            source_view.sequence_number.to_string(),
-        )
-    } else {
-        (SIMULATE_SENTINEL_G, "0".to_owned())
-    };
+    let (effective_source, sequence) = tokio::time::timeout(
+        timeout,
+        read_only_source(&rpc_client, source_account_strkey),
+    )
+    .await
+    .map_err(|_| auth_payload_err("source-account fetch timed out".to_owned()))??;
 
     let mut source_account = BaselibAccount::new(effective_source, &sequence)
         .map_err(|e| auth_payload_err(format!("BaselibAccount::new failed: {e:?}")))?;

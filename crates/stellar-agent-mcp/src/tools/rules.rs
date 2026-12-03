@@ -370,7 +370,7 @@ impl WalletServer {
         };
 
         let enumeration = match manager
-            .list_active_context_rules(smart_account.clone(), &source, DEFAULT_MAX_SCAN_ID)
+            .list_active_context_rules(smart_account.clone(), Some(&source), DEFAULT_MAX_SCAN_ID)
             .await
         {
             Ok(e) => e,
@@ -601,7 +601,7 @@ impl WalletServer {
             .smart_account_max_context_rule_scan_id
             .unwrap_or(DEFAULT_MAX_SCAN_ID);
         let enumeration = match manager
-            .list_active_context_rules(smart_account.clone(), &source, max_scan_id)
+            .list_active_context_rules(smart_account.clone(), Some(&source), max_scan_id)
             .await
         {
             Ok(e) => e,

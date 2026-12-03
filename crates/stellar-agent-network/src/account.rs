@@ -943,6 +943,8 @@ pub(crate) async fn fetch_account_recovery(
 /// - [`WalletError::Network`] wrapping [`NetworkError::AccountNotFound`] if any
 ///   requested account has no entry in the ledger. An account that does not
 ///   exist has no signer set, so its signatures cannot be bound to a network.
+/// - [`WalletError::Network`] wrapping [`NetworkError::RpcCredentialRejected`]
+///   if the endpoint answers HTTP 401 or 403 (not retried).
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if the
 ///   query does not complete before `deadline`.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcResponseMalformed`]
@@ -956,7 +958,7 @@ pub async fn fetch_account_signers(
 
     use stellar_xdr::SignerKey;
 
-    use crate::retry::{RetryPolicy, is_retryable_send_error, retry_with_backoff};
+    use crate::retry::{RetryPolicy, is_retryable_identity_error, retry_with_backoff};
 
     // Request each distinct account once; the caller may name the same account
     // as both the transaction source and an operation source.
@@ -976,7 +978,7 @@ pub async fn fetch_account_signers(
     }
 
     let policy = RetryPolicy::default();
-    let response = retry_with_backoff(&policy, deadline, is_retryable_send_error, || async {
+    let response = retry_with_backoff(&policy, deadline, is_retryable_identity_error, || async {
         client.inner.get_ledger_entries(&keys).await
     })
     .await
@@ -1785,29 +1787,59 @@ mod tests {
         }
     }
 
-    /// A signer-set read answered with HTTP 401 refuses with the credential
-    /// code, and one answered with HTTP 500 keeps the unreachable code.
+    /// A signer-set read answered with HTTP 401 refuses on the first request
+    /// with the credential code. A transient HTTP 500 followed by success
+    /// recovers on exactly the second request.
     #[tokio::test]
     async fn signer_set_read_refuses_a_rejected_credential() {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
         const OWNER: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-        for (status, code) in [
-            (401, "network.rpc_credential_refused"),
-            (500, "network.rpc_unreachable"),
-        ] {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(ResponseTemplate::new(status))
-                .mount(&server)
-                .await;
-            let client = StellarRpcClient::new(&server.uri()).unwrap();
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
-            let error = fetch_account_signers(&client, &[OWNER.to_owned()], deadline)
-                .await
-                .unwrap_err();
-            assert_eq!(error.code(), code, "HTTP {status}: {error}");
-        }
+        let rejected = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&rejected)
+            .await;
+        let client = StellarRpcClient::new(&rejected.uri()).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let error = fetch_account_signers(&client, &[OWNER.to_owned()], deadline)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "network.rpc_credential_refused");
+        rejected.verify().await;
+
+        let recovering = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&recovering)
+            .await;
+        let owner = stellar_strkey::ed25519::PublicKey::from_string(OWNER)
+            .unwrap()
+            .0;
+        Mock::given(method("POST"))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({
+                    "entries": [entry_json(owner, &signed_account_entry(owner, vec![]))],
+                    "latestLedger": 100,
+                }),
+            ))
+            .expect(1)
+            .mount(&recovering)
+            .await;
+        let client = StellarRpcClient::new(&recovering.uri()).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let recovered = fetch_account_signers(&client, &[OWNER.to_owned()], deadline)
+            .await
+            .expect("a transient HTTP 500 followed by HTTP 200 must recover");
+        assert_eq!(
+            recovered,
+            (BTreeMap::from([(OWNER.to_owned(), vec![owner])]), 100)
+        );
+        assert_eq!(recovering.received_requests().await.unwrap().len(), 2);
+        recovering.verify().await;
     }
 
     /// An account entry of `owner` that lists `signers` with their weights.

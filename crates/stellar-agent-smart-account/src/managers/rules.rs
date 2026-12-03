@@ -47,8 +47,8 @@ use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
 use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
+use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::signing::Signer;
-use stellar_agent_network::{StellarRpcClient, fetch_account};
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
@@ -83,8 +83,8 @@ use crate::submit::{
 /// Configuration for [`ContextRuleManager`].
 ///
 /// Constructed once per CLI / MCP invocation; carries network identity and
-/// timeout policy. The manager itself is cheap to clone and holds an RPC
-/// client for the `submit_transaction_and_wait` primitive.
+/// timeout policy. The manager itself holds an RPC
+/// client for source-account reads.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ContextRuleManagerConfig {
@@ -2421,6 +2421,16 @@ impl ContextRuleManager {
         rule_id: u32,
         source_account_strkey: &str,
     ) -> Result<Option<ScVal>, SaError> {
+        self.get_rule_with_source(smart_account, rule_id, Some(source_account_strkey))
+            .await
+    }
+
+    async fn get_rule_with_source(
+        &self,
+        smart_account: ScAddress,
+        rule_id: u32,
+        source_account_strkey: Option<&str>,
+    ) -> Result<Option<ScVal>, SaError> {
         let invoke_args = vec![ScVal::U32(rule_id)];
         match self
             .simulate_read_only(
@@ -2470,6 +2480,15 @@ impl ContextRuleManager {
         &self,
         smart_account: ScAddress,
         source_account_strkey: &str,
+    ) -> Result<u32, SaError> {
+        self.get_rules_count_with_source(smart_account, Some(source_account_strkey))
+            .await
+    }
+
+    async fn get_rules_count_with_source(
+        &self,
+        smart_account: ScAddress,
+        source_account_strkey: Option<&str>,
     ) -> Result<u32, SaError> {
         let scval = self
             .simulate_read_only(
@@ -2587,10 +2606,9 @@ impl ContextRuleManager {
     ///      read the rule's signer-set baseline state ([`BaselineState`]) in
     ///      one audit-log scan and check the scan budget after it; increment
     ///      `returned`.
-    ///    - `Ok(None)` → gap (deleted or never allocated); increment `skipped`.
-    ///    - `Err(_)` → propagate immediately.
-    ///    - Early-exit when `returned + skipped >= active_count` (enough IDs
-    ///      processed to account for all allocated IDs).
+    ///    - `Ok(None)` → gap (deleted or never allocated); increment `gaps_seen`.
+    ///    - `Err(_)` → log the failure, increment `skipped`, and continue.
+    ///    - Early-exit when `returned >= active_count`.
     /// 4. If `max_scan_id` is exhausted before all rules are found, return
     ///    `SaError::DeploymentFailed` with `phase = "simulate"` (`"simulate"` is
     ///    the correct closed-set value for scan-bound exhaustion —
@@ -2601,10 +2619,20 @@ impl ContextRuleManager {
     ///    audit log but absent from the on-chain enumeration populate
     ///    `audit_log_missing`.
     ///
+    /// # Source account
+    ///
+    /// `source_account_strkey` is the source of the `get_context_rules_count`
+    /// and `get_context_rule` simulations. `None` simulates from
+    /// [`SIMULATE_SENTINEL_G`] with a synthetic sequence and no account lookup.
+    /// `Some(G)` fetches the account `G`, which must exist, and simulates from
+    /// it. No path signs or submits a transaction.
+    ///
+    /// [`SIMULATE_SENTINEL_G`]: stellar_agent_core::constants::SIMULATE_SENTINEL_G
+    ///
     /// # Errors
     ///
-    /// - [`SaError::DeploymentFailed`] (`phase = "simulate"`) — any RPC failure
-    ///   during the scan, `max_scan_id` exhausted before all active rules
+    /// - [`SaError::DeploymentFailed`] (`phase = "simulate"`) — invalid rule
+    ///   data, `max_scan_id` exhausted before all active rules
     ///   were found, or the scan budget (`timeout`) elapsed, the baseline
     ///   reads included.
     /// - [`SaError::AuditLog`] — audit-log integrity violation during the
@@ -2614,7 +2642,7 @@ impl ContextRuleManager {
     pub async fn list_active_context_rules(
         &self,
         smart_account: ScAddress,
-        source_account_strkey: &str,
+        source_account_strkey: Option<&str>,
         max_scan_id: u32,
     ) -> Result<ActiveContextRuleEnumeration, SaError> {
         let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
@@ -2622,7 +2650,7 @@ impl ContextRuleManager {
 
         // ── Step 1: fetch active rule count ───────────────────────────────────
         let active_count = self
-            .get_rules_count(smart_account.clone(), source_account_strkey)
+            .get_rules_count_with_source(smart_account.clone(), source_account_strkey)
             .await?;
 
         // ── Step 2: early-exit on empty ───────────────────────────────────────
@@ -2641,7 +2669,7 @@ impl ContextRuleManager {
         // `skipped` counts only ANOMALOUS skips (`Err(_)` from `get_rule`).
         // `gaps_seen` counts LEGITIMATE sparse gaps (`Ok(None)` — deleted
         // rules).  Operator-facing envelope shows `rules_skipped` only;
-        // early-exit and planner accounting use the sum.
+        // early-exit counts only returned rules.
         //
         // `scan_budget` bounds the WALL-CLOCK TOTAL of this loop, independent
         // of `max_scan_id`: `max_scan_id` bounds the ITERATION COUNT (up to
@@ -2697,7 +2725,7 @@ impl ContextRuleManager {
             let scval_opt = match stellar_agent_core::rpc_budget::bound_stage(
                 scan_budget,
                 "get_rule",
-                self.get_rule(smart_account.clone(), rule_id, source_account_strkey),
+                self.get_rule_with_source(smart_account.clone(), rule_id, source_account_strkey),
             )
             .await
             {
@@ -3155,13 +3183,28 @@ impl ContextRuleManager {
     /// Read-only invocation: simulate the entrypoint without signing.
     /// Used by `get_rule` and `get_rules_count` for OZ view methods that do
     /// not call `require_auth`.
+    /// Real-source reads use transport bounds; enumeration adds its scan budget.
+    /// Sentinel reads use the signers helper's configured timeout.
     async fn simulate_read_only(
         &self,
         smart_account: ScAddress,
         entrypoint: &'static str,
         invoke_args: Vec<ScVal>,
-        source_account_strkey: &str,
+        source_account_strkey: Option<&str>,
     ) -> Result<ScVal, SimulationFailure> {
+        if source_account_strkey.is_none() {
+            return crate::managers::signers::simulate_read_only_described(
+                &self.primary_rpc_url,
+                smart_account,
+                entrypoint,
+                invoke_args,
+                None,
+                &self.network_passphrase,
+                self.timeout,
+            )
+            .await
+            .map(|(value, _)| value);
+        }
         let auth_payload_err = |reason: String| SaError::AuthEntryConstructionFailed {
             stage: "auth_payload",
             redacted_reason: reason,
@@ -3186,14 +3229,11 @@ impl ContextRuleManager {
             }),
         };
 
-        let source_view = fetch_account(&self.rpc_client, source_account_strkey, &[])
-            .await
-            .map_err(|e| auth_payload_err(format!("source-account fetch failed: {e}")))?;
-        let mut source_account = BaselibAccount::new(
-            source_account_strkey,
-            &source_view.sequence_number.to_string(),
-        )
-        .map_err(|e| auth_payload_err(format!("BaselibAccount::new failed: {e:?}")))?;
+        let (effective_source, sequence) =
+            crate::managers::signers::read_only_source(&self.rpc_client, source_account_strkey)
+                .await?;
+        let mut source_account = BaselibAccount::new(effective_source, &sequence)
+            .map_err(|e| auth_payload_err(format!("BaselibAccount::new failed: {e:?}")))?;
 
         let mut tx_builder =
             TransactionBuilder::new(&mut source_account, &self.network_passphrase, None);
@@ -3827,9 +3867,8 @@ impl BaselineState {
 
 /// Output of [`ContextRuleManager::list_active_context_rules`].
 ///
-/// Contains the list of rules returned by the scan, the number of IDs skipped
-/// during enumeration (sparse-gap indicators), and the result of the
-/// audit-log cross-check.
+/// Contains the returned rules, separate counts of anomalous skips and sparse
+/// gaps, and the audit-log cross-check.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ActiveContextRuleEnumeration {
@@ -3839,11 +3878,8 @@ pub struct ActiveContextRuleEnumeration {
     ///
     /// Authoritative active-rule count per the OZ contract
     /// (`storage.rs:212-213`, SHA `a9c4216` — decremented at delete).
-    /// Distinct from `rules.len()` which is the count this enumeration
-    /// successfully decoded.  When `active_count_on_chain` exceeds
-    /// `rules.len() as u32 + rules_skipped + gaps_seen` the scan
-    /// disagrees with the on-chain count — typically a malicious-RPC
-    /// drop signal complementary to `audit_log_missing`.
+    /// A successful enumeration returns this many rules. Gaps and failed
+    /// probes never satisfy the active count.
     pub active_count_on_chain: u32,
     /// Number of rule IDs in `[0, scanned_id_range_end)` that returned
     /// `Err(_)` during simulate — anomalous skips that the operator
@@ -3853,9 +3889,8 @@ pub struct ActiveContextRuleEnumeration {
     /// `get_rule`) — those are tracked in `gaps_seen` and are normal
     /// for any account that has had rules deleted.
     ///
-    /// The operator-facing skip surface is anomalous-only. Migration-planner
-    /// early-exit accounting uses the sum `rules_skipped + gaps_seen`
-    /// (see `scanned_id_range_end`).
+    /// The operator-facing skip surface is anomalous-only. The migration
+    /// plan reports the sum `rules_skipped + gaps_seen` as its skipped count.
     pub rules_skipped: usize,
     /// Number of rule IDs in `[0, scanned_id_range_end)` that returned
     /// `Ok(None)` from `get_rule` — legitimate sparse-gap signals.

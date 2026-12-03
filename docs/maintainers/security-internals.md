@@ -1883,7 +1883,7 @@ envelope they return.
 
 ### Endpoint identity is authoritative
 
-The declaration states which network the caller intends; the probe states which network the endpoint is, and the second decides. Transport failures are retried with bounded exponential backoff under the caller's own deadline, the pre-send budget inside a submission, using the retryability classification of `sendTransaction` with one exception. An answer whose body does not deserialize, such as one without `protocolVersion` or with a value of the wrong type, is not retried. The endpoint answered, and a retry would only spend the deadline on the same answer. A passphrase mismatch is a verdict rather than a transport fault and is not retried. An HTTP 401 or 403 answer is not retried either: the endpoint refused the request's credential, and the same request gets the same answer. `get_health_within` shares this classification. The probe is fail closed: it never falls back to the declaration.
+The declaration states which network the caller intends; the probe states which network the endpoint is, and the second decides. Transport failures are retried with bounded exponential backoff under the caller's own deadline, the pre-send budget inside a submission, using the retryability classification of `sendTransaction` with one exception. An answer whose body does not deserialize, such as one without `protocolVersion` or with a value of the wrong type, is not retried. The endpoint answered, and a retry would only spend the deadline on the same answer. A passphrase mismatch is a verdict rather than a transport fault and is not retried. An HTTP 401 or 403 answer is not retried either: the endpoint refused the request's credential, and the same request gets the same answer. `get_health_within` and `fetch_account_signers` share this classification. The probe is fail closed: it never falls back to the declaration.
 
 The outcomes, in the order the check reaches them:
 
@@ -1923,7 +1923,7 @@ start. Pauses before retries are 250 ms and 500 ms. The check requires each
 pause to fit before the caller's deadline and checks the deadline again after
 the pause. If the deadline has passed, it returns the refusal from the
 preceding attempt without starting another. JSON-RPC error answers, decode
-errors, and close-time validation failures are not retried.
+errors, close-time validation failures, and HTTP 401/403 are not retried.
 `operational_check_single` reads the ledger at most once.
 
 The check accepts the answer under the rule the window store applies to the
