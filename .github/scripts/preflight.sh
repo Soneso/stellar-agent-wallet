@@ -16,9 +16,9 @@
 #
 # Outside --quick, the changed set unites paths that differ from the merge base
 # and the paths git status lists, untracked files included. Deleted paths stay
-# in the set: they select gates, but they are never a shellcheck operand or a
-# self-test trigger of their own. Each path selects the gates of every scope
-# class it matches:
+# in the set and select gates, including scope self-tests and shellcheck-preflight.
+# Only shellcheck-changed operands and self-tests selected by their own changed
+# path require that file to exist. Each path selects every scope it matches:
 #
 #   workflows  .github/workflows/*.yml or *.yaml, .github/actions/, .github/labels.yml
 #   scripts    .github/scripts/
