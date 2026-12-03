@@ -1230,7 +1230,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     assert_called_between(
         "rule_create.rs",
         include_str!("../../src/tools/rule_create.rs"),
-        "pub(crate) async fn stellar_rule_create_commit_impl(",
+        "async fn stellar_rule_create_commit_impl(",
         "coordinate_rule_creation::<RuleCommitError>(",
         "verify_rule_proposal_gate(",
         "enrolled_keyring_signer(",
@@ -1262,7 +1262,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     assert_called_between(
         "rule_create.rs",
         include_str!("../../src/tools/rule_create.rs"),
-        "pub(crate) async fn stellar_rule_create_commit_impl(",
+        "async fn stellar_rule_create_commit_impl(",
         "verify_rule_proposal_gate(",
         "require_value_audit_writer(",
         "enrolled_keyring_signer(",
