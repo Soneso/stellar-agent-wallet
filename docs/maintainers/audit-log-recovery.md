@@ -621,16 +621,24 @@ The MCP payment, account creation, claim, trustline, and both x402 producers sel
 The x402 payment capability is enabled, so both x402 tools reserve, publish, and consume through the integrated route.
 When enabled, an MCP producer opens or selects the committed record and reserves before it stores the inbox entry or returns an approval block.
 The audited open borrows the held value audit writer, and the entry is stored only after that writer is released.
-A conflicting open answers with the committed winner's entry and never stores the loser.
+A conflicting open answers with the validated winner. Only authenticated disposable
+losing work is eligible for removal.
 A retry validates the retained winner before reacquiring the committed record's slot and returning the linked approval block, so a full scope still answers a valid retry.
 Revoked, consumed and expired records return their approval refusal before reacquisition; ended operation links also refuse before evidence changes.
 Reservation rereads and checks the current authenticated record.
 A refusal keeps its wire code, such as `approval.evidence_capacity` or `audit.outbox_evidence_unusable`, and exposes no approval block.
-The payment producer binds its recovery entry after the reservation; a retained binding of the same payment refuses with `approval.entry_inconsistent`.
+Direct and Toolset payments select an exact retained binding before build or admission.
+A matching binding keeps its payload and clocks. A fresh payment binds only
+after reservation.
 A crash between the reservation and the inbox insert leaves a reserved record without an entry, and a retry refuses with `approval.not_found`.
-No route, MCP or CLI, rebuilds the entry: its absence is indistinguishable from an entry that was rejected and then deleted, and a rejection lives only in the unauthenticated inbox. Collection retains a rejected payload until its expiry.
+After authenticated status and recovery identity checks, a missing or collected
+linked payload returns `approval.not_found`, including after its waiting expiry.
+Within the same invocation, only its original complete candidate can fill
+that gap, and only if its facts match the authenticated record.
+Collection retains a rejected payload until its expiry.
 A lost entry of an outer toolset approval leaves the operation open when the payment's own rules allow it.
-A toolset preparation of that record refuses with `approval.not_found`, and so does a toolset commit whose nonce the running server still holds; after a restart that commit refuses with `nonce.expired`.
+A toolset preparation of that live record refuses with `approval.not_found`.
+A toolset commit whose nonce the running server still holds also refuses; after a restart that commit refuses with `nonce.expired`.
 A direct `stellar_pay_commit` still completes it under policy authority, because the allowing rule needs no approval.
 A record that `stellar_pay` prepared directly completes this way within its window.
 A record that a toolset preparation opened completes by a direct `stellar_pay` preparation under the same business id, which returns the stored envelope with a fresh nonce.
@@ -640,7 +648,7 @@ That operation ends at its waiting expiry; prepare the operation again under a n
 The readiness proof precedes every admission and every reacquisition.
 
 A crash after the pending open retains its identity even if reservation or insertion fails.
-A missing winner inbox entry refuses; it never supplies authority to release evidence or create a replacement grant.
+A missing winner on retry refuses. It releases no evidence and creates no replacement grant.
 A crash after the consent row but before inbox persistence leaves no authenticated grant.
 A present Queued row and a Delivered row cannot be retargeted to a different consent digest.
 A missing queued row permits the existing retry protocol; direct row-only recovery can append another row.

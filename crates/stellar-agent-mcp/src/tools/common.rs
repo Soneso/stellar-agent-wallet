@@ -10347,13 +10347,15 @@ pub(crate) mod tests {
                                 Ok(entry.clone())
                             },
                             insert: |entry: stellar_agent_core::approval::PendingApproval| {
-                                stellar_agent_core::approval::PendingApprovalStore::open(path)
-                                    .unwrap()
-                                    .insert(
-                                        entry.clone(),
-                                        stellar_agent_core::timefmt::now_unix_ms().unwrap(),
-                                    )
-                                    .unwrap();
+                                stellar_agent_core::approval::PendingApprovalStore::open(
+                                    path.clone(),
+                                )
+                                .unwrap()
+                                .insert(
+                                    entry.clone(),
+                                    stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                                )
+                                .unwrap();
                                 Ok(entry)
                             },
                         },
@@ -13928,13 +13930,15 @@ pub(crate) mod tests {
                                 Ok(entry.clone())
                             },
                             insert: |entry: stellar_agent_core::approval::PendingApproval| {
-                                stellar_agent_core::approval::PendingApprovalStore::open(path)
-                                    .unwrap()
-                                    .insert(
-                                        entry.clone(),
-                                        stellar_agent_core::timefmt::now_unix_ms().unwrap(),
-                                    )
-                                    .unwrap();
+                                stellar_agent_core::approval::PendingApprovalStore::open(
+                                    path.clone(),
+                                )
+                                .unwrap()
+                                .insert(
+                                    entry.clone(),
+                                    stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                                )
+                                .unwrap();
                                 Ok(entry)
                             },
                         },

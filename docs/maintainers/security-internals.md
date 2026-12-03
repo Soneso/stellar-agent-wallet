@@ -389,6 +389,13 @@ Without an operation, retention equals the signed expiry.
 Retry validation checks incoming profile, policy sequence and interval before
 lookup. A changed setting for the same identity refuses before expiry writes.
 
+Published Direct and Toolset payments look up the exact binding before building,
+opening a durable approval, or reserving evidence. A live match supplies its
+original payload, nonce, and clocks. A matching terminal, elapsed, or inconsistent
+binding refuses without an expiry write. Only absence permits a fresh candidate.
+The inbox lock drops before record opening. Admission binds only a fresh entry,
+after reservation, and rereads a retained entry through the shared validator.
+
 The existing sidecar lock covers lookup and insertion. Both sections share the
 synced temporary file and atomic replacement. Operation maintenance completes
 before the approval store opens. No network call, signing key read, or operation
@@ -404,8 +411,9 @@ Opening the store refuses a malformed binding and duplicate keys or nonces.
 Each binding's creation time, expiry, and subject are checked against its
 payload at use, so a broken link refuses only its own payment.
 
-Lookup precedes pruning and capacity checks. A binding past its retention end
-is absent, and the new entry's write drops it with any expired unconsumed payload.
+Lookup precedes pruning and capacity checks. Unpublished recovery treats a
+binding past retention as absent and prunes it on the next insertion.
+Published selection refuses a matching elapsed binding while it remains stored.
 Consumed payloads require independent durable evidence for collection. A
 retained terminal binding refuses replacement even after its payload is
 collected. Proof consumers check recorded
@@ -3179,8 +3187,9 @@ It then parks the new entry and opens the record with the
 prepare decision. The open commit sets the operation's waiting expiry to the
 earlier of the signed waiting expiry and the envelope's end.
 After a refused open, readable status naming no record or another nonce permits
-the same classifier to check only this call's candidate. Cleanup preserves the
-original open error. A record that names an unattested
+the same classifier to check only this call's candidate. Failed cleanup preserves
+the original open error. Successful cleanup allows a validated competing winner
+to return. A record that names an unattested
 entry runs the ceremony on that entry. A record that names an attested entry
 attempts to complete consent from the stored receipt without a ceremony.
 Consent requires a nonterminal linked operation and no approval closure marker. After the
@@ -3209,7 +3218,9 @@ nothing. Each refusal exits 1 before the consent drain and the signer.
 MCP payment, create-account, trustline and claim preparations under an
 approval rule also open durable records. Each durable producer carries
 the retained operation through envelope reuse and returns its linked approval
-on retry. A missing linked entry refuses with `approval.not_found`. Without a
+on retry. After authenticated status and recovery identity checks, a missing or
+collected linked entry refuses with `approval.not_found`, including after its waiting expiry.
+Without a
 link, the create-account, trustline and claim producers remove live unattested
 orphans of the expected kind, envelope subject and subject convention.
 Unpublished modes then insert the entry, release the inbox, and open the record.
@@ -3228,17 +3239,28 @@ the MCP protocol error channel with `approval.store_error`, as inbox insertion
 failures do. An unresolved data root refuses at admission with the business
 code `profile.halt_unreadable`, before approval-directory resolution.
 The open retains the prepare decision and the entry's signed interval as its rule
-lifetime. After an unpublished MCP open error, authenticated status determines
-whether cleanup is safe. A committed record keeps its nonce; a competing record
-returns its winner after successful candidate cleanup. Both Replace and Recover
-classify only the losing candidate when a competing record names another nonce.
-Without a record, only Replace classifies its candidate; Recover keeps it.
-Bound or attested candidates remain retained work.
-Published CLI and MCP admission open the record and reserve evidence before
-insertion. They never insert or classify losing candidates.
-An unreadable status keeps the entry for retry. Cleanup errors preserve the
-original open failure. A failed inbox write discards the store; another attempt
-must reopen the surviving atomic image. Rejection creates no
+lifetime. CLI and MCP use one authenticated reconciliation table after opening
+or an inbox write failure. Published starts open and reserve before fresh insertion.
+
+| Authenticated outcome | Producer action |
+|---|---|
+| Neither a record nor a persisted candidate | Return the refusal. A later admitted request may retry. |
+| No record, disposable candidate | Replace removes only the candidate classified under authenticated status. Cleanup failure preserves the original refusal. |
+| No record, matching recovery binding | Keep the binding and payload. Published payment retry selects their original nonce and clocks read-only. |
+| Matching committed record and payload | Keep both after an ambiguous failure. A retry validates the same identity. |
+| Another committed winner | Validate the winner, then classify only the losing nonce. Keep bound or attested work. |
+| Committed record without its payload | Preserve its record and reservation. Only the original candidate with all matching facts can fill the gap in the same invocation. When winner validation is reached, a missing or collected payload refuses with `approval.not_found` after authenticated status and recovery identity checks, including after its waiting expiry. |
+| Status unreadable or outcome unresolved | Preserve potentially referenced work and return the read or open refusal. |
+
+Integrated CLI starts run consent admission before winner validation. An
+authenticated expiry refusal from admission remains `approval.expired`, even
+when the payload is missing. Admission may reserve evidence before a live
+record's missing payload is detected; winner validation does not undo that reservation.
+
+A failed inbox write drops the store and reopens the surviving atomic image.
+A failed reopen ends the attempt without another write. Recovery never
+compensates from old memory or releases an operation, reservation, exposure,
+or spent marker. The two stores have no shared atomic commit. Rejection creates no
 durable consent, and signed expiry ends the waiting window. Allow, testnet and
 clawback opt-ins keep their existing paths without the approval facade.
 
@@ -3248,8 +3270,8 @@ caller-supplied approval subject before insertion. Authenticated payment subject
 also bind the home domain. Another domain or the other x402 protocol survives cleanup.
 MCP cleanup opens the inbox under the producer guard and skips an empty inbox
 without reading the cleanup clock. A populated inbox still requires that clock
-and authenticated classification. The x402 writer reads its insertion clock after
-opening the inbox.
+and authenticated classification. The x402 writer captures its insertion clock
+before the producer flow and reuses it for insertion and winner validation.
 The message mint carries the call-one operation as its approval identity,
 without storing an operation link or authorizing an operation attempt.
 Every mint record check and consumption uses the request's operation link,
@@ -3282,7 +3304,8 @@ binding expiry before it refuses, also for a record already expired, so a restar
 rollback keeps the refusal. CLI preparation takes the producer
 lock in both ordinary and integrated admission. It shares MCP's guard, and
 both surfaces preserve recovery-bound entries. Both starts and every durable
-MCP adapter delegate winner validation to the shared network owner.
+MCP adapter delegate winner validation and reconciliation to the shared network owner.
+The inbox entry is work awaiting verification. It grants no consent authority.
 
 Selected recovery bindings follow the identity check in
 [Payment approval recovery](#payment-approval-recovery) before expiry persistence.
@@ -3386,8 +3409,8 @@ reacquiring that slot. Revoked, consumed, expired and ended-link records refuse 
 effects. Reservation rereads authenticated state and repeats these checks.
 The audited open borrows the held value audit writer. The entry is
 stored after that writer is released, and a conflicting open answers with the
-winner's entry. The payment producer binds its recovery entry only after the
-reservation.
+winner's entry after validation. The payment producer binds a fresh entry
+only after reservation. A retained entry keeps its existing binding.
 
 Consent retains the attestation, receipt and signed process identifier for
 reconstruction. The record supplies the signed nonce, kind, subject and

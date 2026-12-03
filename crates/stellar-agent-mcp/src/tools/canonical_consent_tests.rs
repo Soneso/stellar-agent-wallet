@@ -4,6 +4,180 @@ use super::*;
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
+fn published_direct_selects_canonical_payment() {
+    use crate::tools::common::tests::mainnet::Fixture;
+    use crate::tools::pay::{PaymentQueue, PaymentWrite};
+    use std::{
+        cell::Cell,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use stellar_agent_core::approval::{
+        IntentAsset, IntentPayload, MemoFact, store::PaymentRecoveryContext,
+    };
+    let mut f = Fixture::new(|raw| raw);
+    let now = stellar_agent_network::clock::now_ms().unwrap();
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = reads.clone();
+    f.server
+        .set_clock_for_test(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+            move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok(now)
+            },
+        )));
+    let server = &f.server;
+    let name = server.profile_name_for_approval();
+    let policy = server.current_mainnet_policy().unwrap();
+    let intent = operation_entry::classic_intent(
+        IntentBaseFacts::new(
+            server.security_profile(),
+            f.envelope.source(),
+            policy,
+            ClassicFeeChoice::Explicit(100),
+            MemoFact::None,
+        ),
+        IntentPayload::Pay {
+            destination: f.envelope.destination().into(),
+            asset: IntentAsset::Native,
+            amount_stroops: 10,
+        },
+    )
+    .unwrap();
+    let prepared = server
+        .prepare_entry(
+            BusinessId::parse("canonical-selection").unwrap(),
+            Preparation::Canonical {
+                intent: Box::new(intent.clone()),
+                decision: PolicyDecision::RequireApproval,
+                rule_ttl_ms: Some(60_000),
+            },
+        )
+        .unwrap();
+    let envelope = operation_entry::intent_envelope(
+        &intent,
+        server.context.network_passphrase(),
+        2,
+        100,
+        now / 1000 + 60,
+    )
+    .unwrap();
+    let handle = server
+        .prepared_envelope(
+            Some(&prepared),
+            OperationTool::StellarPay,
+            OperationKind::Pay,
+            envelope.clone(),
+        )
+        .unwrap()
+        .handle
+        .unwrap();
+    let operation = Some((*handle.id().as_bytes(), handle.waiting_expires_at_ms()));
+    let interval = (now, now + 60_000);
+    let request = stellar_agent_core::policy::ApprovalRequest::new("original".into(), 60)
+        .with_reason("original request".into());
+    let make = |now_ms| PaymentWrite {
+        now_ms,
+        server,
+        envelope_xdr: &envelope,
+        interval,
+        profile_name: &name,
+        request: &request,
+        queue: PaymentQueue::Direct(operation),
+    };
+    let original = make(now).build(Some(&intent)).unwrap();
+    let path = server
+        .resolve_approval_dir()
+        .unwrap()
+        .join(format!("{name}.toml"));
+    PendingApprovalStore::open(path.clone())
+        .unwrap()
+        .bind_payment(
+            PaymentRecoveryContext {
+                profile: &name,
+                chain: server.context.chain_id,
+                requirements: server.security_profile().protection_requirements(),
+                policy,
+                operation,
+            },
+            original.clone(),
+            now,
+        )
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let _published =
+        stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard::new(
+            &name,
+            ApprovedKind::Payment,
+        );
+    struct Retained<'a> {
+        write: PaymentWrite<'a>,
+        effects: &'a Cell<(usize, usize)>,
+    }
+    impl InboxWrite for Retained<'_> {
+        type Error = ApprovalError;
+        fn select(
+            &self,
+            path: &std::path::Path,
+            intent: Option<&stellar_agent_core::approval::ClassicIntent>,
+        ) -> Result<Option<PendingApproval>, ApprovalError> {
+            self.write.select(path, intent)
+        }
+        fn build(
+            &self,
+            intent: Option<&stellar_agent_core::approval::ClassicIntent>,
+        ) -> Result<PendingApproval, ApprovalError> {
+            let (builds, writes) = self.effects.get();
+            self.effects.set((builds + 1, writes));
+            self.write.build(intent)
+        }
+        fn insert(&self, entry: PendingApproval) -> Result<PendingApproval, ApprovalError> {
+            let (builds, writes) = self.effects.get();
+            self.effects.set((builds, writes + 1));
+            self.write.insert(entry)
+        }
+    }
+    let effects = Cell::new((0, 0));
+    reads.store(0, Ordering::SeqCst);
+    let result = server.payment_pending_approval(
+        Some(&handle),
+        PolicyDecision::RequireApproval,
+        interval,
+        |now_ms| Retained {
+            write: make(now_ms),
+            effects: &effects,
+        },
+    );
+    assert!(
+        matches!(&result, Ok(Ok(_))),
+        "canonical recovery through payment_pending_approval: {result:?}"
+    );
+    let entry = result.unwrap().unwrap();
+    assert_eq!(
+        entry.subject_kind,
+        stellar_agent_core::approval::subject::SubjectKind::IntentDigest
+    );
+    assert_eq!(
+        serde_json::to_value(&entry).unwrap(),
+        serde_json::to_value(&original).unwrap()
+    );
+    assert_eq!(effects.get(), (0, 0));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    let record = ApprovalStatus::new(&server.window_store, server.security_profile())
+        .find_by_operation(handle.id())
+        .unwrap()
+        .unwrap()
+        .record;
+    assert_eq!(record.nonce, original.approval_nonce);
+}
+#[test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
 fn producer_clock_failures_precede_writes() {
     use std::sync::Arc;
     use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
@@ -486,8 +660,9 @@ fn failed_open_without_record_cleans_only_disposable_candidate() {
             None,
             PolicyDecision::RequireApproval,
             Unlinked::Replace,
-            |path, handle| {
-                server.linked_winner(path, handle, ApprovedKind::Payment, None, None, now)
+            now,
+            |inbox, handle| {
+                server.linked_winner(inbox, handle, ApprovedKind::Payment, None, None, now)
             },
             Staged {
                 build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
@@ -612,9 +787,10 @@ fn replace_preserves_bound_work_before_insert() {
         None,
         PolicyDecision::RequireApproval,
         Unlinked::Replace,
-        |path, handle| {
+        now,
+        |inbox, handle| {
             server
-                .linked_winner(path, handle, ApprovedKind::Payment, None, None, now)
+                .linked_winner(inbox, handle, ApprovedKind::Payment, None, None, now)
                 .and_then(|entry| entry.map(Ok).map_err(|e| record_error(&e)))
         },
         Staged {

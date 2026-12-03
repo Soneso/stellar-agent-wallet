@@ -734,6 +734,17 @@ mod tests {
         use stellar_agent_core::approval::{
             AttestedApprover, ConsumedOutcome, RuleApprovalSpentStore, SpentSet,
         };
+        // Creation, insertion and collection share a local clock so scheduler
+        // delays cannot expire the short-lived payload before insertion.
+        let time = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            approval_gc_now_unix_ms().unwrap(),
+        ));
+        let observed = time.clone();
+        let _clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || {
+                Ok(observed.load(std::sync::atomic::Ordering::SeqCst))
+            }),
+        ));
         let signer = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
         let mut profile =
             stellar_agent_core::profile::Profile::builder_testnet(name, signer, name, name)
@@ -789,7 +800,7 @@ mod tests {
         )
         .store(&spent.encode())
         .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        time.fetch_add(60, std::sync::atomic::Ordering::SeqCst);
         let present = || {
             let store = PendingApprovalStore::open(path.clone()).unwrap();
             nonces.clone().map(|nonce| store.get(&nonce).is_some())

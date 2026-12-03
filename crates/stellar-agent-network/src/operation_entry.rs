@@ -53,7 +53,7 @@ use crate::submission_record::{AuditWriterHandle, OperationAttempt};
 
 mod approval_reuse;
 pub use approval_reuse::{
-    ApprovalProducer, ApprovalWinnerError, ProducerWait, validate_approval_winner,
+    ApprovalAttempt, ApprovalProducer, ApprovalWinnerError, ProducerWait, validate_approval_winner,
 };
 mod preparation;
 pub use preparation::{

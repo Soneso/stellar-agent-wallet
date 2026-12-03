@@ -14,6 +14,277 @@ const START: u64 = 1_800_000_000_000;
 const END: u64 = START + 1_001;
 const RETAIN: u64 = START + 10_000;
 
+fn exact_selection(case: &str) {
+    let fixture = MainnetConsentFixture::new("recovery");
+    let policy = fixture.current_policy();
+    let path = fixture.store_path();
+    let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+    let chain = Caip2::Testnet;
+    let mut context = PaymentRecoveryContext {
+        profile: "recovery",
+        chain,
+        requirements: ProtectionRequirements::derive(chain, None).unwrap(),
+        policy: &policy,
+        operation: Some(([7; 16], RETAIN)),
+    };
+    let mut envelope = envelope();
+    let entry = store
+        .recover_payment(
+            context,
+            &envelope,
+            "1000".into(),
+            START,
+            END,
+            START,
+            &ApprovalRequest::new("original".into(), 600),
+            SubjectKind::EnvelopeText,
+        )
+        .unwrap();
+    let mut interval = (START, RETAIN);
+    let mut now = START;
+    let mut convention = SubjectKind::EnvelopeText;
+    match case {
+        "absent" => context.operation = Some(([8; 16], RETAIN)),
+        "context" => context.chain = Caip2::Mainnet,
+        "setting" => {
+            context.requirements =
+                ProtectionRequirements::derive(chain, Some(ProtectionSetting::MainnetEquivalent))
+                    .unwrap()
+        }
+        "retention" => context.operation = Some(([7; 16], RETAIN + 1)),
+        "no-operation" => {
+            context.operation = None;
+            store.payment_recovery[0].key.operation = None;
+            store.payment_recovery[0].retain_until = END;
+            interval.1 = END;
+        }
+        "missing" => store.entries.clear(),
+        "bad-link" => store.entries[0].created_at_unix_ms -= 1,
+        "rejected" => {
+            store.entries.clear();
+            store.payment_recovery[0].disposition = Disposition::Rejected;
+        }
+        "recorded-expiry" => store.payment_recovery[0].disposition = Disposition::Expired,
+        "retained-start" => {
+            now = START - 1;
+            interval.0 = now;
+        }
+        "retained-end" => now = END,
+        "caller-start" => interval.0 += 1,
+        "caller-end" => {
+            now = START + 1;
+            interval.1 = now;
+        }
+        "convention" => convention = SubjectKind::IntentDigest,
+        "invalid-envelope" => {
+            envelope = "not xdr".into();
+            let subject = crate::approval::subject::approval_subject_classic(&envelope);
+            store.payment_recovery[0].key.subject = subject;
+            let ApprovalKind::PaymentSimulated {
+                envelope_xdr_b64,
+                envelope_sha256_hex,
+                ..
+            } = &mut store.entries[0].kind
+            else {
+                unreachable!()
+            };
+            *envelope_xdr_b64 = envelope.clone();
+            *envelope_sha256_hex = crate::hex::encode(&subject);
+        }
+        "duplicate-binding" => store
+            .payment_recovery
+            .push(store.payment_recovery[0].clone()),
+        "live" => {}
+        _ => unreachable!(),
+    }
+    let before = std::fs::read(&path).unwrap();
+    let result = store.select_payment_recovery(context, &envelope, interval, convention, now);
+    match case {
+        "live" | "no-operation" => {
+            assert_eq!(
+                serde_json::to_value(result.unwrap().unwrap()).unwrap(),
+                serde_json::to_value(&entry).unwrap(),
+                "{case}"
+            );
+        }
+        "absent" => assert!(matches!(result, Ok(None)), "{result:?}"),
+        "context" | "duplicate-binding" => assert!(
+            matches!(result, Err(ApprovalError::InvalidEntry { .. })),
+            "{result:?}"
+        ),
+        "recorded-expiry" | "retained-start" | "retained-end" | "caller-start" | "caller-end" => {
+            assert!(
+                matches!(result, Err(ApprovalError::Expired)),
+                "{case}: {result:?}"
+            )
+        }
+        "rejected" => assert!(matches!(result, Err(ApprovalError::Rejected)), "{result:?}"),
+        _ => assert!(
+            matches!(result, Err(ApprovalError::RecoveryInconsistent)),
+            "{case}: {result:?}"
+        ),
+    }
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        before,
+        "selection is read-only"
+    );
+}
+
+macro_rules! exact {
+    ($name:ident, $case:literal) => {
+        #[test]
+        #[serial_test::serial]
+        fn $name() {
+            exact_selection($case);
+        }
+    };
+}
+exact!(exact_payment_recovery_live, "live");
+exact!(exact_payment_recovery_absent, "absent");
+exact!(exact_payment_recovery_context, "context");
+exact!(exact_payment_recovery_setting, "setting");
+exact!(exact_payment_recovery_retention, "retention");
+exact!(exact_payment_recovery_no_operation, "no-operation");
+exact!(exact_payment_recovery_missing, "missing");
+exact!(exact_payment_recovery_bad_link, "bad-link");
+exact!(exact_payment_recovery_rejected, "rejected");
+exact!(exact_payment_recovery_recorded_expiry, "recorded-expiry");
+exact!(exact_payment_recovery_retained_start, "retained-start");
+exact!(exact_payment_recovery_retained_end, "retained-end");
+exact!(exact_payment_recovery_caller_start, "caller-start");
+exact!(exact_payment_recovery_caller_end, "caller-end");
+exact!(exact_payment_recovery_convention, "convention");
+exact!(exact_payment_recovery_invalid_envelope, "invalid-envelope");
+exact!(
+    exact_payment_recovery_duplicate_binding,
+    "duplicate-binding"
+);
+
+fn contextual_selection(chain: Caip2, matches_chain: bool) {
+    use crate::approval::{IntentAsset, fixtures};
+    let fixture = MainnetConsentFixture::new("recovery");
+    let policy = fixture.current_policy();
+    let path = fixture.store_path();
+    let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+    let mut entry = fixtures::sac_payment_pending(chain, IntentAsset::Native);
+    entry.created_at_unix_ms = START;
+    entry.expires_at_unix_ms = END;
+    let ApprovalKind::PaymentSimulated {
+        envelope_xdr_b64, ..
+    } = &entry.kind
+    else {
+        unreachable!()
+    };
+    let envelope = envelope_xdr_b64.clone();
+    let context = PaymentRecoveryContext {
+        profile: "recovery",
+        chain: Caip2::Testnet,
+        requirements: ProtectionRequirements::derive(Caip2::Testnet, None).unwrap(),
+        policy: &policy,
+        operation: Some(([7; 16], RETAIN)),
+    };
+    store.bind_payment(context, entry, START).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let result = store.select_payment_recovery(
+        context,
+        &envelope,
+        (START, END),
+        SubjectKind::EnvelopeText,
+        START,
+    );
+    if matches_chain {
+        assert!(matches!(result, Ok(Some(_))), "{result:?}");
+    } else {
+        assert!(
+            matches!(result, Err(ApprovalError::RecoveryInconsistent)),
+            "{result:?}"
+        );
+    }
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn exact_payment_recovery_checks_contextual_chain() {
+    contextual_selection(Caip2::Mainnet, false);
+}
+
+#[test]
+#[serial_test::serial]
+fn exact_payment_recovery_keeps_matching_contextual_payment() {
+    contextual_selection(Caip2::Testnet, true);
+}
+
+#[test]
+#[serial_test::serial]
+fn exact_payment_recovery_keeps_muxed_credit_payment() {
+    use stellar_strkey::ed25519::{MuxedAccount, PublicKey};
+    let fixture = MainnetConsentFixture::new("recovery");
+    let policy = fixture.current_policy();
+    let path = fixture.store_path();
+    let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+    let source = PublicKey([1; 32]).to_string();
+    let destination = MuxedAccount {
+        ed25519: [9; 32],
+        id: 7,
+    }
+    .to_string()
+    .to_string();
+    let asset = format!("USD:{}", PublicKey([4; 32]));
+    let envelope = crate::approval::fixtures::payment_envelope(
+        &source,
+        &destination,
+        &asset,
+        10,
+        None,
+        100,
+        1,
+    );
+    let context = PaymentRecoveryContext {
+        profile: "recovery",
+        chain: Caip2::Testnet,
+        requirements: ProtectionRequirements::derive(Caip2::Testnet, None).unwrap(),
+        policy: &policy,
+        operation: None,
+    };
+    let entry = store
+        .recover_payment(
+            context,
+            &envelope,
+            "1000".into(),
+            START,
+            END,
+            START,
+            &ApprovalRequest::new("fixture".into(), 1),
+            SubjectKind::EnvelopeText,
+        )
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let found = store
+        .select_payment_recovery(
+            context,
+            &envelope,
+            (START, END),
+            SubjectKind::EnvelopeText,
+            START,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.approval_nonce, entry.approval_nonce);
+    let ApprovalKind::PaymentSimulated {
+        summary_to,
+        summary_asset,
+        ..
+    } = found.kind
+    else {
+        panic!("payment")
+    };
+    assert_eq!(summary_to, destination);
+    assert_eq!(summary_asset, asset);
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
 fn selected_identity_case(case: &str) {
     let fixture = MainnetConsentFixture::new("recovery");
     let policy = fixture.current_policy();
