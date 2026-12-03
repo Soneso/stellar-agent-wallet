@@ -95,10 +95,15 @@ fn no_production_code_derives_the_default_audit_path() {
     );
 }
 
+struct CallSite {
+    pos: usize,
+    from_macro: bool,
+}
+
 struct AuditOrderPositions {
-    acquire: Option<usize>,
-    signers: Vec<usize>,
-    submit: Option<usize>,
+    acquires: Vec<CallSite>,
+    signers: Vec<CallSite>,
+    submits: Vec<CallSite>,
 }
 
 fn scan_audit_order(source: &str, signer_load: &str, submit_call: &str) -> AuditOrderPositions {
@@ -108,9 +113,60 @@ fn scan_audit_order(source: &str, signer_load: &str, submit_call: &str) -> Audit
         signer_load: &'a str,
         submit_call: &'a str,
         step: usize,
-        acquire: Option<usize>,
-        signers: Vec<usize>,
-        submit: Option<usize>,
+        acquires: Vec<CallSite>,
+        signers: Vec<CallSite>,
+        submits: Vec<CallSite>,
+    }
+
+    impl Visitor<'_> {
+        fn record_call(&mut self, ident: &syn::Ident, from_macro: bool) {
+            let site = CallSite {
+                pos: self.step,
+                from_macro,
+            };
+            self.step += 1;
+            if ident == "open_audit_writer" {
+                self.acquires.push(site);
+            } else if ident == self.signer_load {
+                self.signers.push(site);
+            } else if ident == self.submit_call {
+                self.submits.push(site);
+            }
+        }
+
+        fn walk_macro_tokens(&mut self, input: syn::parse::ParseStream<'_>) -> syn::Result<()> {
+            while !input.is_empty() {
+                if input.peek(syn::Ident) {
+                    let ident: syn::Ident = input.parse()?;
+                    if input.peek(syn::token::Paren) {
+                        self.record_call(&ident, true);
+                        let content;
+                        syn::parenthesized!(content in input);
+                        self.walk_macro_tokens(&content)?;
+                    }
+                } else if input.peek(syn::token::Paren) {
+                    let content;
+                    syn::parenthesized!(content in input);
+                    self.walk_macro_tokens(&content)?;
+                } else if input.peek(syn::token::Brace) {
+                    let content;
+                    syn::braced!(content in input);
+                    self.walk_macro_tokens(&content)?;
+                } else if input.peek(syn::token::Bracket) {
+                    let content;
+                    syn::bracketed!(content in input);
+                    self.walk_macro_tokens(&content)?;
+                } else {
+                    input.step(|cursor| {
+                        cursor
+                            .token_tree()
+                            .map(|(_, next)| ((), next))
+                            .ok_or_else(|| cursor.error("unexpected end of macro tokens"))
+                    })?;
+                }
+            }
+            Ok(())
+        }
     }
 
     impl<'ast> syn::visit::Visit<'ast> for Visitor<'_> {
@@ -118,17 +174,31 @@ fn scan_audit_order(source: &str, signer_load: &str, submit_call: &str) -> Audit
             if let syn::Expr::Path(path) = &*node.func
                 && let Some(segment) = path.path.segments.last()
             {
-                let pos = self.step;
-                self.step += 1;
-                if segment.ident == "open_audit_writer" {
-                    self.acquire.get_or_insert(pos);
-                } else if segment.ident == self.signer_load {
-                    self.signers.push(pos);
-                } else if segment.ident == self.submit_call {
-                    self.submit.get_or_insert(pos);
-                }
+                self.record_call(&segment.ident, false);
             }
             syn::visit::visit_expr_call(self, node);
+        }
+
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            for attr in &node.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_expr(&node.receiver);
+            self.record_call(&node.method, false);
+            if let Some(turbofish) = &node.turbofish {
+                self.visit_angle_bracketed_generic_arguments(turbofish);
+            }
+            for arg in &node.args {
+                self.visit_expr(arg);
+            }
+        }
+
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            node.parse_body_with(|input: syn::parse::ParseStream<'_>| {
+                self.walk_macro_tokens(input)
+            })
+            .expect("walk macro tokens");
+            syn::visit::visit_macro(self, node);
         }
     }
 
@@ -137,15 +207,15 @@ fn scan_audit_order(source: &str, signer_load: &str, submit_call: &str) -> Audit
         signer_load,
         submit_call,
         step: 0,
-        acquire: None,
+        acquires: Vec::new(),
         signers: Vec::new(),
-        submit: None,
+        submits: Vec::new(),
     };
     visitor.visit_file(&parsed);
     AuditOrderPositions {
-        acquire: visitor.acquire,
+        acquires: visitor.acquires,
         signers: visitor.signers,
-        submit: visitor.submit,
+        submits: visitor.submits,
     }
 }
 
@@ -158,14 +228,26 @@ fn check_audit_order(
 ) -> Result<(), String> {
     let pos = scan_audit_order(source, signer_load, submit_call);
     let acquire = pos
-        .acquire
+        .acquires
+        .iter()
+        .find(|call| !call.from_macro)
+        .map(|call| call.pos)
         .ok_or_else(|| format!("{file}: missing the audit pre-flight"))?;
-    let signer = *pos
+    let first_direct_signer = pos
+        .signers
+        .iter()
+        .find(|call| !call.from_macro)
+        .map(|call| call.pos)
+        .ok_or_else(|| format!("{file}: missing the signer load"))?;
+    let signer = pos
         .signers
         .first()
-        .ok_or_else(|| format!("{file}: missing the signer load"))?;
+        .map_or(first_direct_signer, |call| call.pos);
     let submit = pos
-        .submit
+        .submits
+        .iter()
+        .find(|call| !call.from_macro)
+        .map(|call| call.pos)
         .ok_or_else(|| format!("{file}: missing the submit call"))?;
     if acquire >= signer {
         return Err(format!(
@@ -179,7 +261,12 @@ fn check_audit_order(
              (fail-closed pre-flight), not after"
         ));
     }
-    if all_signers_between && !pos.signers.iter().all(|&s| acquire < s && s < submit) {
+    if all_signers_between
+        && !pos
+            .signers
+            .iter()
+            .all(|call| acquire < call.pos && call.pos < submit)
+    {
         return Err(format!(
             "{file}: every rule signer call must follow the first audit acquisition \
              and precede the first submit call"
@@ -300,6 +387,204 @@ fn audit_order_scan_rejects_noncode_decoys() {
             )
             .is_err(),
             "{label}: decoy must be refused"
+        );
+    }
+}
+
+#[test]
+fn audit_order_scan_tracks_method_and_macro_calls() {
+    for (label, snippet) in [
+        (
+            "macro-body signer before acquisition",
+            r#"
+                fn run() {
+                    tokio::join!(resolve_rule_signer());
+                    open_audit_writer();
+                    resolve_rule_signer();
+                    submit_signed_invoke();
+                }
+            "#,
+        ),
+        (
+            "nested-group macro signer before acquisition",
+            r#"
+                fn run() {
+                    tokio::select! {
+                        _ = async { vec![(resolve_rule_signer())] } => {}
+                    }
+                    open_audit_writer();
+                    resolve_rule_signer();
+                    submit_signed_invoke();
+                }
+            "#,
+        ),
+        (
+            "method-call signer before acquisition",
+            r#"
+                fn run() {
+                    ctx.resolve_rule_signer();
+                    open_audit_writer();
+                    resolve_rule_signer();
+                    submit_signed_invoke();
+                }
+            "#,
+        ),
+        (
+            "macro-body signer after submit",
+            r#"
+                fn run() {
+                    open_audit_writer();
+                    resolve_rule_signer();
+                    submit_signed_invoke();
+                    tokio::join!(resolve_rule_signer());
+                }
+            "#,
+        ),
+        (
+            "method-call signer after submit",
+            r#"
+                fn run() {
+                    open_audit_writer();
+                    resolve_rule_signer();
+                    submit_signed_invoke();
+                    ctx.resolve_rule_signer();
+                }
+            "#,
+        ),
+        (
+            "macro string literal acquisition",
+            r#"
+                fn run() {
+                    tracing::info!("open_audit_writer()");
+                    resolve_rule_signer();
+                    submit_signed_invoke();
+                }
+            "#,
+        ),
+    ] {
+        assert!(
+            check_audit_order(
+                label,
+                snippet,
+                "resolve_rule_signer",
+                "submit_signed_invoke",
+                true
+            )
+            .is_err(),
+            "{label}: must be refused"
+        );
+    }
+
+    let macro_string_literal_signer = r#"
+        fn run() {
+            tracing::info!("resolve_rule_signer()");
+            open_audit_writer();
+            resolve_rule_signer();
+            submit_signed_invoke();
+        }
+    "#;
+    assert!(
+        check_audit_order(
+            "macro string literal signer",
+            macro_string_literal_signer,
+            "resolve_rule_signer",
+            "submit_signed_invoke",
+            true
+        )
+        .is_ok(),
+        "signer named only inside a macro string literal must be ignored"
+    );
+}
+
+#[test]
+fn audit_order_scan_macro_tokens_cannot_satisfy_acquire_or_submit() {
+    for (label, snippet) in [
+        (
+            "stringify acquisition before late real acquisition",
+            r#"
+                fn run() {
+                    let _ = stringify!(open_audit_writer());
+                    resolve_rule_signer();
+                    open_audit_writer();
+                    submit_signed_invoke();
+                }
+            "#,
+        ),
+        (
+            "stringify-only acquisition",
+            r#"
+                fn run() {
+                    let _ = stringify!(open_audit_writer());
+                    resolve_rule_signer();
+                    submit_signed_invoke();
+                }
+            "#,
+        ),
+        (
+            "macro-only submit",
+            r#"
+                fn run() {
+                    open_audit_writer();
+                    resolve_rule_signer();
+                    tokio::join!(submit_signed_invoke());
+                }
+            "#,
+        ),
+        (
+            "stringify-only submit",
+            r#"
+                fn run() {
+                    open_audit_writer();
+                    resolve_rule_signer();
+                    let _ = stringify!(submit_signed_invoke());
+                }
+            "#,
+        ),
+        (
+            "stringify-only signer",
+            r#"
+                fn run() {
+                    open_audit_writer();
+                    let _ = stringify!(resolve_rule_signer());
+                    submit_signed_invoke();
+                }
+            "#,
+        ),
+    ] {
+        for all_signers_between in [false, true] {
+            assert!(
+                check_audit_order(
+                    label,
+                    snippet,
+                    "resolve_rule_signer",
+                    "submit_signed_invoke",
+                    all_signers_between
+                )
+                .is_err(),
+                "{label} (all_signers_between={all_signers_between}): must be refused"
+            );
+        }
+    }
+
+    let method_calls = r#"
+        fn run() {
+            ctx.open_audit_writer();
+            ctx.resolve_rule_signer();
+            ctx.submit_signed_invoke();
+        }
+    "#;
+    for all_signers_between in [false, true] {
+        assert!(
+            check_audit_order(
+                "method calls outside macros",
+                method_calls,
+                "resolve_rule_signer",
+                "submit_signed_invoke",
+                all_signers_between
+            )
+            .is_ok(),
+            "direct method calls outside macros must satisfy the order check \
+             (all_signers_between={all_signers_between})"
         );
     }
 }
