@@ -593,7 +593,7 @@ Toolset-routed payments use two distinct controls, and only one of them is suppr
 
 A matching grant requires a version 3 HMAC that verifies under the profile's attestation key and profile/chain binding. It must be unexpired, with a lifetime of at most 30 days, and issued no later than the current time and at or after the second following the current installation. An invalid install time honors no grant. Consent issued in the install second re-prompts once. A forged or edited grant suppresses nothing.
 
-The **per-action payment approval** (`PaymentSimulated`) is required when the routed payment or outer toolset policy requires consent, and binds the actual executed envelope. On mainnet, for a payment that `stellar_pay` prepared, it binds that payment's stored intent instead. A composed `Allow` uses a current first-invoke grant without another payment approval. See [Toolsets](toolsets.md) for how toolsets route payments.
+The **per-action payment approval** (`PaymentSimulated`) is required when the routed payment or outer toolset policy requires consent. Both direct and toolset mainnet preparations bind the payment's stored intent; their commits rebuild the candidate from that intent. An existing envelope-only record retains consent to its exact envelope. A composed `Allow` uses a current first-invoke grant without another payment approval. See [Toolsets](toolsets.md) for how toolsets route payments.
 
 ## The hash-chained audit log
 

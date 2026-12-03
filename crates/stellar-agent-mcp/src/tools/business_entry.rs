@@ -938,53 +938,6 @@ impl WalletServer {
         self.operation_step(step).map_err(|error| refusal(&error))
     }
 
-    /// Looks up `business_id` before a toolset preparation does any work,
-    /// with the canonical lookup of [`Self::canonical_prepare_entry`]: a
-    /// canonical record of the same intent and an envelope record of the same
-    /// identity resume or replay, so either route continues the record the
-    /// first preparation opened. A new id opens an envelope record of the
-    /// request's [`operation_entry::operation_identity`], whose commit
-    /// verifies the toolset's protocol nonce.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Self::canonical_prepare_entry`].
-    pub(crate) fn toolset_prepare_entry(
-        &self,
-        business_id: BusinessId,
-        consumer: MainnetConsumer,
-        source: &str,
-        fee_choice: ClassicFeeChoice,
-        memo: &stellar_xdr::Memo,
-        facts: IdentityFacts,
-    ) -> Result<ClassicOperation, CallToolResult> {
-        let mut operation = self.canonical_prepare_entry(
-            business_id,
-            consumer,
-            source,
-            fee_choice,
-            memo,
-            facts.clone(),
-        )?;
-        if operation.resume.is_none() {
-            let guard = self.mainnet_write_admission(consumer)?;
-            let identity = operation_entry::operation_identity(
-                IntentBaseFacts::new(
-                    self.security_profile(),
-                    source,
-                    guard.policy,
-                    fee_choice,
-                    operation_entry::memo_fact(memo),
-                ),
-                facts,
-            )
-            .map_err(|error| refusal(&error))?;
-            operation.preparation = Some(Preparation::Envelope(identity));
-            operation.canonical = None;
-        }
-        Ok(operation)
-    }
-
     /// Looks up `business_id` before a classic preparation of a lasting
     /// canonical intent does any work, with the canonical lookup of the
     /// request's `facts` under the verified mainnet policy.
@@ -1328,19 +1281,6 @@ impl WalletServer {
             ))),
             Err(error) => CommitRoute::Answer(crate::tools::common::window_refresh_refusal(&error)),
         }
-    }
-
-    /// The business id of a record holding a canonical intent, read without
-    /// a lock; `None` for a malformed id, an id without a record, an
-    /// envelope record and a window the read cannot read, so an envelope
-    /// record is never looked up under the recorder.
-    pub(crate) fn canonical_slot_id(&self, business_id: Option<&str>) -> Option<BusinessId> {
-        use stellar_agent_network::policy_state::{OperationStatus, SlotKind};
-        let id = business_id.and_then(|raw| BusinessId::parse(raw).ok())?;
-        OperationStatus::new(&self.window_store, self.security_profile())
-            .view(&id)
-            .is_ok_and(|view| view.is_some_and(|view| view.slot_kind == SlotKind::Canonical))
-            .then_some(id)
     }
 
     /// Admits a commit of the unsigned `envelope_xdr` for the canonical

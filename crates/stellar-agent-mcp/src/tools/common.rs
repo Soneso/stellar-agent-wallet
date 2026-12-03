@@ -12453,9 +12453,10 @@ pub(crate) mod tests {
             /// How many ledgers the `getLatestLedger` answer trails ledger
             /// 100, the ledger of the double's other answers.
             pub latest_ledger_behind: AtomicU32,
-            /// How many seconds after the request the latest ledger closed in
-            /// the `getHealth` answers, for a test clock ahead of the system
-            /// clock; `getLedgers` keeps the system clock.
+            /// Seconds added to the active wall clock in `getHealth` close
+            /// times, and in `getLedgers` entry and `getTransaction` `NOT_FOUND`
+            /// close times when `ledger_history` is set. `getLedgers` keeps the
+            /// active wall clock for `latestLedgerCloseTime`.
             pub health_lead_secs: std::sync::atomic::AtomicU64,
             /// Ledger entries that replace the fixture's.
             pub entries: std::sync::Mutex<Option<Vec<serde_json::Value>>>,
@@ -12469,8 +12470,52 @@ pub(crate) mod tests {
             /// clock, and an unknown transaction's `NOT_FOUND` carries its
             /// close times, so recovery can prove a non-inclusion.
             pub ledger_history: AtomicBool,
+            /// Shared wall-clock slot for close times; `None` inside reads the
+            /// host clock.
+            pub wall_clock: WallClockSlot,
             /// Runs before each answer with the request method.
             pub on_request: std::sync::Mutex<Option<RequestHook>>,
+        }
+
+        /// Shared wall-clock cell read by [`MainnetRpc`] responders mounted on
+        /// the owning thread; `None` inside reads the host clock.
+        pub(crate) type WallClockSlot =
+            Arc<std::sync::Mutex<Option<Arc<dyn stellar_agent_core::timefmt::Clock>>>>;
+
+        thread_local! {
+            static FIXTURE_WALL_CLOCK: WallClockSlot = Arc::new(std::sync::Mutex::new(None));
+        }
+
+        /// Restores the thread-local wall clock and the wall clock of every
+        /// `MainnetRpc` responder mounted through `mount_rpc` from this thread on drop.
+        #[must_use = "the override lasts only while the guard lives"]
+        pub(crate) struct WallClockGuard {
+            _core: stellar_agent_core::timefmt::test_clock::Guard,
+            previous: Option<Arc<dyn stellar_agent_core::timefmt::Clock>>,
+        }
+
+        impl Drop for WallClockGuard {
+            fn drop(&mut self) {
+                FIXTURE_WALL_CLOCK.with(|slot| {
+                    *slot.lock().unwrap() = self.previous.take();
+                });
+            }
+        }
+
+        /// Installs `clock` on this thread and on every `MainnetRpc` mounted through `mount_rpc`
+        /// from this thread, whether mounted before or after this call, until
+        /// the guard drops. Dropping the guard restores the previous clock on
+        /// this thread and on every still-mounted responder.
+        pub(crate) fn install_wall_clock(
+            clock: Arc<dyn stellar_agent_core::timefmt::Clock>,
+        ) -> WallClockGuard {
+            let previous =
+                FIXTURE_WALL_CLOCK.with(|slot| slot.lock().unwrap().replace(Arc::clone(&clock)));
+            let core = stellar_agent_core::timefmt::test_clock::install(clock);
+            WallClockGuard {
+                _core: core,
+                previous,
+            }
         }
 
         /// A callback the RPC double runs before it answers a request.
@@ -12553,6 +12598,16 @@ pub(crate) mod tests {
         }
 
         impl MainnetRpc {
+            fn host_secs(&self) -> u64 {
+                let clock = self.control.wall_clock.lock().unwrap().clone();
+                let now_ms = match clock {
+                    Some(clock) => clock.now_unix_ms(),
+                    None => stellar_agent_core::timefmt::now_unix_ms(),
+                }
+                .unwrap();
+                now_ms / 1_000
+            }
+
             fn state(&self) -> serde_json::Value {
                 std::fs::read(&self.state_path)
                     .ok()
@@ -12801,11 +12856,11 @@ pub(crate) mod tests {
                     "getHealth" => answer(
                         serde_json::json!({"status":"healthy", "latestLedger":100, "oldestLedger":1,
                             "ledgerRetentionWindow":100, "oldestLedgerCloseTime":1,
-                            "latestLedgerCloseTime":stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000
+                            "latestLedgerCloseTime":self.host_secs()
                                 + self.control.health_lead_secs.load(Ordering::SeqCst)}),
                     ),
                     "getLedgers" => {
-                        let host_secs = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000;
+                        let host_secs = self.host_secs();
                         // With `ledger_history`, the page holds the requested
                         // ledger, closed at the moved clock.
                         let ledgers = if self.control.ledger_history.load(Ordering::SeqCst) {
@@ -12847,7 +12902,7 @@ pub(crate) mod tests {
                         if self.control.ledger_history.load(Ordering::SeqCst) {
                             absent["oldestLedgerCloseTime"] = serde_json::json!("1");
                             absent["latestLedgerCloseTime"] = serde_json::json!(
-                                (stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000
+                                (self.host_secs()
                                     + self.control.health_lead_secs.load(Ordering::SeqCst))
                                 .to_string()
                             );
@@ -12856,8 +12911,7 @@ pub(crate) mod tests {
                     }
                     "getTransaction" => answer(serde_json::json!({
                         "status":"SUCCESS", "ledger":101, "txHash":body["params"]["hash"],
-                        "createdAt":(stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000)
-                            .to_string()
+                        "createdAt":self.host_secs().to_string()
                     })),
                     "simulateTransaction" => answer(self.simulate(&body)),
                     "getLatestLedger" => answer(serde_json::json!({
@@ -12917,7 +12971,10 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn mount_rpc(f: &Fixture, rpc: &wiremock::MockServer) -> Arc<RpcControl> {
-            let control = Arc::new(RpcControl::default());
+            let control = Arc::new(RpcControl {
+                wall_clock: FIXTURE_WALL_CLOCK.with(Arc::clone),
+                ..RpcControl::default()
+            });
             wiremock::Mock::given(wiremock::matchers::method("POST"))
                 .respond_with(MainnetRpc {
                     entries: fixture_entries(f),
@@ -15051,7 +15108,7 @@ pub(crate) mod tests {
         async fn pay_preparation_caps_the_deadline_to_its_governing_interval() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
-            let _wall_clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            let _wall_clock = install_wall_clock(Arc::new(
                 stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
             ));
             let run = ClassicRun::with(
@@ -15107,11 +15164,10 @@ pub(crate) mod tests {
             let held = Arc::new(std::sync::atomic::AtomicU64::new(now));
             let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
             let wall = Arc::clone(&held);
-            let _wall_clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
-                stellar_agent_core::timefmt::MockClock::new(
+            let _wall_clock =
+                install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
                     move || Ok(wall.load(Ordering::SeqCst)),
-                ),
-            ));
+                )));
             let set_now = |ms: u64| {
                 held.store(ms, Ordering::SeqCst);
                 clock.set(ms);
@@ -15195,7 +15251,7 @@ pub(crate) mod tests {
         async fn commit_refuses_an_untimed_envelope() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
             let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
-            let _wall_clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            let _wall_clock = install_wall_clock(Arc::new(
                 stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
             ));
             for tool in Tool::ALL {
@@ -15210,6 +15266,105 @@ pub(crate) mod tests {
                         .contains("deadline_missing")
                 );
             }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        async fn fixture_wall_clock_drives_mounted_responders_and_restores_real_time() {
+            let real_before = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let frozen_ms = real_before - 90_000;
+            let frozen_secs = frozen_ms / 1_000;
+
+            let rpc_before = wiremock::MockServer::start().await;
+            let f = Fixture::new(|raw| raw);
+            let _control_before = mount_rpc(&f, &rpc_before).await;
+            let client_before =
+                stellar_agent_network::StellarRpcClient::new(&rpc_before.uri()).unwrap();
+
+            let guard = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+                move || Ok(frozen_ms),
+            )));
+
+            // A responder mounted before the guard follows the installed clock.
+            let report_before = stellar_agent_network::operational::operational_check(
+                &client_before,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report_before.close_time_unix, frozen_secs);
+
+            // A responder mounted while the guard lives follows the same clock.
+            let rpc_during = wiremock::MockServer::start().await;
+            let _control_during = mount_rpc(&f, &rpc_during).await;
+            let client_during =
+                stellar_agent_network::StellarRpcClient::new(&rpc_during.uri()).unwrap();
+            let report_during = stellar_agent_network::operational::operational_check(
+                &client_during,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report_during.close_time_unix, frozen_secs);
+
+            // A nested guard overrides mounted responders and restores the
+            // outer clock on drop.
+            let nested_ms = real_before - 180_000;
+            let nested_guard = install_wall_clock(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || Ok(nested_ms)),
+            ));
+            let report_nested = stellar_agent_network::operational::operational_check(
+                &client_before,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report_nested.close_time_unix, nested_ms / 1_000);
+            drop(nested_guard);
+            let report_restored = stellar_agent_network::operational::operational_check(
+                &client_before,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report_restored.close_time_unix, frozen_secs);
+
+            drop(guard);
+
+            // After the guard drops, both the existing responder and a newly
+            // mounted responder serve real time again.
+            let real_existing_start = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+            let report_existing_after = stellar_agent_network::operational::operational_check(
+                &client_before,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .unwrap();
+            let real_existing_end = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+            assert!(
+                (real_existing_start..=real_existing_end)
+                    .contains(&report_existing_after.close_time_unix),
+                "existing responder must serve real time: {report_existing_after:?}"
+            );
+
+            let rpc_after = wiremock::MockServer::start().await;
+            let _control_after = mount_rpc(&f, &rpc_after).await;
+            let client_after =
+                stellar_agent_network::StellarRpcClient::new(&rpc_after.uri()).unwrap();
+            let real_new_start = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+            let report_after = stellar_agent_network::operational::operational_check(
+                &client_after,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .unwrap();
+            let real_new_end = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+            assert!(
+                (real_new_start..=real_new_end).contains(&report_after.close_time_unix),
+                "new responder must serve real time: {report_after:?}"
+            );
+            assert!(report_after.close_time_unix >= frozen_secs + 80);
         }
 
         #[tokio::test]
@@ -15313,7 +15468,7 @@ pub(crate) mod tests {
                     .parse()
                     .unwrap();
                 let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
-                let _wall_clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                let _wall_clock = install_wall_clock(Arc::new(
                     stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
                 ));
                 // Each process legacy-attests, so it runs unenforced for every kind.
@@ -15504,17 +15659,22 @@ pub(crate) mod tests {
                 drop(f.server);
                 stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("operator");
                 let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                let child_clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
+                let wall = Arc::clone(&child_clock);
+                let _wall_clock =
+                    install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+                        move || Ok(wall.load(Ordering::SeqCst)),
+                    )));
                 let run_child = |mode: &str| {
+                    let child_time = if mode == "settle" { now + 180_000 } else { now };
+                    child_clock.store(child_time, Ordering::SeqCst);
                     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
                     cmd.arg("--exact")
                         .arg("tools::common::tests::mainnet::payment_process_recovery_and_replay")
                         .env("MAINNET_PAYMENT_PROCESS_ROOT", &root)
                         .env("MAINNET_PAYMENT_PRIMARY", primary.uri())
                         .env("MAINNET_PAYMENT_ORACLE", oracle.uri())
-                        .env(
-                            "MAINNET_PAYMENT_TIME",
-                            (if mode == "settle" { now + 180_000 } else { now }).to_string(),
-                        )
+                        .env("MAINNET_PAYMENT_TIME", child_time.to_string())
                         .env("MAINNET_PAYMENT_FIRST_TOOLSET", first_toolset.to_string())
                         .env("MAINNET_PAYMENT_UNKNOWN", unknown.to_string())
                         .env("MAINNET_PAYMENT_MODE", mode);
@@ -15649,18 +15809,11 @@ pub(crate) mod tests {
                 let mut inbox =
                     stellar_agent_core::approval::PendingApprovalStore::open(approval_path.clone())
                         .unwrap();
-                // A canonical attempt's receipt owes its inbox tombstone while
-                // the operation is neither terminal nor past its execution end
-                // (approval_kept_for_retry, operations.rs:6300-6319, read at
-                // submission_record.rs:1038-1045), so a direct-first payment of
-                // unknown outcome keeps its entry. An envelope record's
-                // tombstone is written at the send.
-                let owed = unknown && !first_toolset;
                 assert_eq!(
                     inbox.gc_expired_and_consumed(now).unwrap(),
-                    usize::from(!owed)
+                    usize::from(!unknown)
                 );
-                if owed {
+                if unknown {
                     assert_eq!(inbox.len(), 1, "the owed tombstone keeps the entry");
                 } else {
                     assert!(
@@ -15722,7 +15875,7 @@ pub(crate) mod tests {
                     answer["data"]["destination"], DESTINATION,
                     "retained replay carries the literal stored destination"
                 );
-                if owed {
+                if unknown {
                     // The settled outcome ends the operation, so the status
                     // call completes the owed tombstone and the entry is
                     // collected.

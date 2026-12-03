@@ -647,8 +647,9 @@ A toolset preparation of that live record refuses with `approval.not_found`.
 A toolset commit whose nonce the running server still holds also refuses; after a restart that commit refuses with `nonce.expired`.
 A direct `stellar_pay_commit` still completes it under policy authority, because the allowing rule needs no approval.
 A record that `stellar_pay` prepared directly completes this way within its window.
-A record that a toolset preparation opened completes by a direct `stellar_pay` preparation under the same business id, which returns the stored envelope with a fresh nonce.
-A direct `stellar_pay_commit` of that envelope with that nonce and expiry then completes it, more than 30 seconds before the envelope's deadline.
+A canonical record from either preparation route completes directly under its stored intent.
+A legacy envelope-only record needs its retained envelope, a live nonce and expiry.
+Its commit must leave more than 30 seconds before the envelope's deadline.
 For every other lost entry the business id ends there.
 That operation ends at its waiting expiry; prepare the operation again under a new business id.
 The readiness proof precedes every admission and every reacquisition.

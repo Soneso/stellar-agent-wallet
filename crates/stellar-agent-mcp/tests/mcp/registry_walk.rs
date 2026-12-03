@@ -1085,6 +1085,16 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
             "\"stellar_rule_create_commit\" =>",
         ],
     );
+    assert_calls_in_order(
+        "canonical_commit.rs",
+        include_str!("../../src/tools/canonical_commit.rs"),
+        "pub(crate) async fn canonical_commit(",
+        &[
+            "mainnet_authority(",
+            ".write_audit()",
+            "sign_and_submit_classic(",
+        ],
+    );
     let pay = include_str!("../../src/tools/pay.rs");
     for read in ["mainnet_authority(", "verify_attestation_gate("] {
         assert_called_between(

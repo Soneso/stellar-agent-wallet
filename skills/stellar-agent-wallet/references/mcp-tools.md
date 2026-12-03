@@ -378,13 +378,15 @@ Protected-testnet public writes remain latched; these library checks grant no au
 Classic mainnet previews carry an on-chain deadline 120 seconds after they are
 built, or for `stellar_pay` the last whole second before its decision's end
 when that comes first, bound into consent and the protocol nonce. A commit of
-an exact-envelope record and every toolset payment commit copy this deadline
-into the rebuild; a direct commit of a stored intent sets a fresh one. A protected envelope commit whose envelope carries no valid deadline refuses
+an exact-envelope record copies this deadline into its rebuild.
+Canonical commits, including toolset payments, set a fresh deadline bounded by
+authority, retained execution and any grant expiry. Toolset commits retain the
+original invocation proof and its 120-second nonce lifetime. A protected envelope commit whose envelope carries no valid deadline refuses
 with `simulation.deadline_invalid`; simulate again for a fresh envelope.
 
 | Classic commit code | Meaning |
 |---|---|
-| `simulation.divergence` | The rebuilt envelope differs from the presented bytes. |
+| `simulation.divergence` | An envelope-only rebuild differs from presented bytes, or canonical intent matching fails after the preceding restriction, source and fee checks pass. |
 | `simulation.deadline_invalid` | The protected envelope rebuild requires a valid on-chain deadline. Simulate again for a fresh envelope. |
 | `nonce.expired` | Nonce expiry, HMAC mismatch, or classic commit builder failure. Claim preparation keeps its protocol-error contract. |
 
@@ -695,9 +697,9 @@ the binding triple and the optional approval pair:
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `nonce` | string | except on a mainnet commit of an intent stored under `business_id` | Base64-url-no-pad nonce from simulate; HMAC-verified against `envelope_xdr`, `expires_at_unix_ms`, and the chain. |
-| `expires_at_unix_ms` | integer (u64) | except on a mainnet commit of an intent stored under `business_id` | Unix milliseconds at which the nonce expires. |
-| `envelope_xdr` | string | except on a mainnet commit of an intent stored under `business_id` | Base64 envelope from simulate; byte-compared against a fresh rebuild. |
+| `nonce` | string | except on a direct mainnet commit of stored intent | Base64-url-no-pad nonce from simulate; HMAC-verified against `envelope_xdr`, `expires_at_unix_ms`, and the chain. |
+| `expires_at_unix_ms` | integer (u64) | except on a direct mainnet commit of stored intent | Unix milliseconds at which the nonce expires. |
+| `envelope_xdr` | string | except on a direct mainnet commit of stored intent | Original invocation proof; canonical toolset commits rebuild from stored intent. Envelope-only commits require byte equality. |
 | `approval_nonce` | string | when approval required | Wallet-issued approval nonce from the simulate-step `approval` block. |
 | `approval_attestation` | string | when approval required | The attestation `approve` returned, verified alongside `approval_nonce`. Testnet compares the HMAC-SHA256 tag in constant time. Mainnet verifies it through the approval witness, also when the rule allows. |
 | `business_id` | string | on mainnet | The preparation's business id; another id returns `operation.business_id_mismatch`. |

@@ -1191,6 +1191,7 @@ impl ResolverFixture {
                 let tool = match rule["match"]["tool"].as_str().unwrap() {
                     "stellar_pay" => "stellar_pay",
                     "stellar_pay_commit" => "stellar_pay_commit",
+                    "stellar_toolset_invoke" => "stellar_toolset_invoke",
                     "stellar_claim" => "stellar_claim",
                     "stellar_x402_create_payment" => "stellar_x402_create_payment",
                     "stellar_x402_authenticated_payment" => "stellar_x402_authenticated_payment",

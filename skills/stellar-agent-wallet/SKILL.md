@@ -492,13 +492,16 @@ with a unit), not a JSON number. `asset` is `"native"` or `"XLM"` for XLM, or
 a nonce. It signs nothing. Funds move only when `stellar_pay_commit` succeeds.
 Do not treat a successful `stellar_pay` as a sent payment.
 
-**The envelope is authoritative at commit.** `stellar_pay_commit` decodes the
-destination, asset, and amount from `envelope_xdr`, not from re-supplied
-arguments. Altered commits are refused. An early policy or envelope-divergence
+**The signing candidate is authoritative at commit.** Canonical mainnet
+`stellar_pay_commit` rebuilds from stored intent and evaluates the candidate's
+decoded arguments. Envelope-only commits decode the presented envelope.
+Altered commits are refused. An early policy or envelope-divergence
 refusal returns before submission audit recording.
 
-**Each build mints a fresh single-use nonce.** You cannot reuse a `nonce` across
-commits or call commit twice with the same one. Build again to get a new nonce.
+**Each build mints a fresh single-use nonce.** Envelope-only and canonical
+toolset commits verify the original invocation nonce before signing.
+Direct canonical mainnet commits need no nonce. Keep the business ID when
+checking or retrying a retained operation; a replay creates no second payment.
 
 **An MPP credential is one-shot.** Never retry MPP commit, replace its stored
 terms, switch transport, or create an x402/classic fallback after an ambiguous

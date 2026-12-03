@@ -1382,7 +1382,7 @@ mod enabled {
         }
     }
 
-    struct CanonicalResolution {
+    pub(super) struct CanonicalResolution {
         digest: [u8; 32],
         intent: stellar_agent_core::approval::ClassicIntent,
         predecessor: Option<super::super::AuthorizationId>,
@@ -1390,7 +1390,7 @@ mod enabled {
         execution_end_ms: Option<u64>,
     }
 
-    async fn canonical_resolution(
+    pub(super) async fn canonical_resolution(
         req: &TxSignRequest<'_>,
         tx: &stellar_xdr::TransactionV1Envelope,
         source: &str,
@@ -1666,7 +1666,7 @@ mod enabled {
         // A canonical envelope signs only when its deadline lies strictly
         // before the end of the live authority, which holds strictly before
         // that end: a ledger closing at the deadline can still include it.
-        // A record whose execution window stands bounds a successor too.
+        // The record's execution window and the bound grant also limit validity.
         if let Some(resolution) = &canonical {
             let end_ms = match req.authority {
                 crate::mainnet::authority::MainnetAuthority::Approval(approval) => {
@@ -1676,7 +1676,8 @@ mod enabled {
                     policy.governing_until_ms()
                 }
             }
-            .min(resolution.execution_end_ms.unwrap_or(u64::MAX));
+            .min(resolution.execution_end_ms.unwrap_or(u64::MAX))
+            .min(bound.as_ref().map_or(u64::MAX, |bound| bound.end_ms));
             require(
                 chain_deadline.saturating_mul(1000) < end_ms,
                 P::DeadlineTooFar,

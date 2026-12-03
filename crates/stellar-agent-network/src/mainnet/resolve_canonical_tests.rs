@@ -23,11 +23,211 @@ struct CanonicalFx {
     claim: Option<stellar_xdr::ClaimableBalanceEntry>,
 }
 
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_resolver_refuses_stored_chain_mismatch_without_sockets() {
+    use stellar_xdr::{ReadXdr, TransactionEnvelope};
+    for chain in ["stellar:mainnet", "stellar:testnet"] {
+        let fx = CanonicalFx::new(false, 900_000, str::to_owned);
+        let intent = classic_intent(
+            IntentBaseFacts {
+                chain_id: chain,
+                source: fx.f.source.source(),
+                policy_digest: fx.f.policy.digest(),
+                signed_fee_cap: Some(500),
+                profile_fee_cap: None,
+                fee_choice: crate::fees::ClassicFeeChoice::ProfileDefault,
+                memo: MemoFact::Text("approved".to_owned()),
+            },
+            fx.intent.payload().clone(),
+        ).unwrap();
+        let mut rows = ApprovalRows;
+        let OpenOutcome::New(handle) =
+            OperationRecorder::new(&fx.f.window, &fx.f.profile, &mut rows, "chain-check")
+                .open(&OpenRequest {
+                    business_id: Some(BusinessId::parse("chain-check").unwrap()),
+                    tool: OperationTool::StellarPay,
+                    kind: OperationKind::Pay,
+                    intent: IntentSlot::Canonical {
+                        intent_digest: *intent.digest().as_bytes(),
+                        intent: serde_json::to_value(&intent).unwrap(),
+                    },
+                    envelope_xdr: None,
+                    prepared_decision: None,
+                    rule_ttl_ms: Some(900_000),
+                }).unwrap()
+        else {
+            panic!("new canonical operation")
+        };
+        let context = &fx.f.context;
+        let client = context.primary_client().unwrap();
+        let decision = CanonicalFx::decision_for(&fx.f, 900_000, fx.f.now);
+        let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
+        let TransactionEnvelope::Tx(tx) =
+            TransactionEnvelope::from_xdr_base64(&fx.f.envelope, Limits::none()).unwrap()
+        else {
+            panic!("classic payment")
+        };
+        let mut req = request(&fx.f, context, &client, &authority);
+        req.consumer = MainnetConsumer::McpPay;
+        req.operation = Some(OperationLink { operation_id: handle.id(), attempt_index: 1 });
+        let before = fx.f.wire();
+        let result = super::super::enabled::canonical_resolution(
+            &req, &tx, fx.f.source.source(), 500, fx.f.now,
+        ).await;
+        if chain == "stellar:mainnet" {
+            assert!(matches!(result, Ok(Some(_))), "matching chain resolves");
+        } else {
+            assert!(
+                matches!(result, Err(MainnetAuthorizationError::Refused(P::IntentMismatch))),
+                "the resolver refuses the stored chain before minting"
+            );
+        }
+        assert_eq!(fx.f.wire(), before, "chain checking mints no attempt");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn final_canonical_match_refuses_changed_payment_without_sockets() {
+    use stellar_xdr::{OperationBody, ReadXdr, TransactionEnvelope, WriteXdr};
+    let fx = CanonicalFx::new(false, 900_000, str::to_owned);
+    let context = &fx.f.context;
+    let client = context.primary_client().unwrap();
+    let decision = CanonicalFx::decision_for(&fx.f, 900_000, fx.f.now);
+    let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
+    for changed in [false, true] {
+        let mut envelope = TransactionEnvelope::from_xdr_base64(&fx.f.envelope, Limits::none()).unwrap();
+        let TransactionEnvelope::Tx(tx) = &mut envelope else { panic!("classic") };
+        if changed {
+            let mut operations = tx.tx.operations.to_vec();
+            let OperationBody::Payment(payment) = &mut operations[0].body else { panic!("payment") };
+            payment.amount += 1;
+            tx.tx.operations = operations.try_into().unwrap();
+        }
+        let tx = tx.clone();
+        let envelope = envelope.to_xdr_base64(Limits::none()).unwrap();
+        let mut req = request(&fx.f, context, &client, &authority);
+        req.consumer = MainnetConsumer::McpPay;
+        req.unsigned_envelope_xdr = &envelope;
+        req.operation = Some(fx.link);
+        let before = fx.f.wire();
+        let result = super::super::enabled::canonical_resolution(&req, &tx, fx.f.source.source(), 500, fx.f.now).await;
+        if changed {
+            assert!(matches!(result, Err(MainnetAuthorizationError::Refused(P::IntentDivergence))), "changed amount must fail final canonical matching");
+        } else {
+            assert!(matches!(result, Ok(Some(_))), "matching candidate resolves the retained intent");
+        }
+        assert_eq!(fx.f.wire(), before, "comparison alone mints no attempt");
+    }
+}
+
+#[test]
+fn clipped_canonical_deadline_has_a_strict_millisecond_margin_without_sockets() {
+    use stellar_xdr::{Preconditions, TimeBounds, TimePoint};
+    let now = 1_000_999;
+    for (end, expected) in [(1_031_000, Err(P::DeadlineWithinMargin)), (1_031_001, Ok(1_031))] {
+        let maximum = crate::operation_entry::canonical_max_time_s(now, end);
+        assert_eq!(maximum, (end - 1) / 1000);
+        let cond = Preconditions::Time(TimeBounds { min_time: TimePoint(0), max_time: TimePoint(maximum) });
+        assert_eq!(check_classic_deadline(&cond, now), expected);
+    }
+    let cond = Preconditions::Time(TimeBounds { min_time: TimePoint(0), max_time: TimePoint(1_031) });
+    assert_eq!(check_classic_deadline(&cond, now), Ok(1_031));
+    assert_eq!(1_031_000 - now, 30_001);
+    assert_eq!(check_classic_deadline(&cond, now + 1), Err(P::DeadlineWithinMargin));
+}
+
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_toolset_deadline_past_grant_refuses_before_mint() {
+    use stellar_agent_core::mainnet::toolset_grant::{ToolsetGrantEvidence, ToolsetGrantFacts};
+    struct Evidence {
+        end: u64,
+        destination: String,
+        profile: String,
+        requirements: stellar_agent_core::profile::ProtectionRequirements,
+    }
+    impl ToolsetGrantEvidence for Evidence {
+        fn facts(&self) -> ToolsetGrantFacts<'_> {
+            ToolsetGrantFacts {
+                grant_id: "deadline-grant", expires_at_unix_ms: self.end,
+                install_id: "installation", package_version: "1", package_shasum: "digest",
+                profile_name: &self.profile, chain_id: "stellar:mainnet",
+                toolset_name: "payments", action: "stellar_pay_commit",
+                destination: &self.destination, asset: "XLM", amount_stroops: 10,
+            }
+        }
+        fn requirements(&self) -> stellar_agent_core::profile::ProtectionRequirements {
+            self.requirements
+        }
+    }
+    for offset in [-1, 0, 1] {
+        let fx = CanonicalFx::new(false, 900_000, |raw| {
+            let rules = &raw[raw.find("[[rules]]").unwrap()..];
+            format!(
+                "{raw}\n{}\n{}",
+                rules.replace("\"stellar_pay\"", "\"stellar_pay_commit\""),
+                rules.replace("\"stellar_pay\"", "\"stellar_toolset_invoke\""),
+            )
+        });
+        let server = fx.f.server().await;
+        let context = fx.context(&server);
+        let end = (fx.f.now / 1000 + 45) * 1000;
+        let envelope = fx.envelope_until((end / 1000).checked_add_signed(offset).unwrap(), 1);
+        let decision = CanonicalFx::decision_for(&fx.f, 900_000, fx.f.now);
+        let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
+        let client = context.primary_client().unwrap();
+        let mut req = request(&fx.f, &context, &client, &authority);
+        req.consumer = MainnetConsumer::McpPay;
+        req.unsigned_envelope_xdr = &envelope;
+        req.operation = Some(fx.link);
+        req.restriction = Some(crate::mainnet::restriction::ToolsetRestriction::new(Box::new(Evidence {
+            end, destination: fx.f.source.destination().to_owned(),
+            profile: context.profile_name().to_owned(), requirements: fx.f.profile.protection_requirements(),
+        })));
+        let before = fx.f.wire();
+        let result = resolve_canonical_tx_sign(req).await;
+        if offset < 0 {
+            let pending = result.unwrap();
+            let _authorization = fx.begin(&envelope, pending);
+        } else {
+            assert!(matches!(result, Err(MainnetAuthorizationError::Refused(P::DeadlineTooFar))));
+            assert_eq!(fx.f.wire(), before, "refusal mints no authorization or attempt");
+        }
+    }
+}
+
 fn claim_policy(raw: &str) -> String {
     raw.lines()
         .filter(|line| !line.contains("kind = \"asset_allowlist\""))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_signed_fee_cap_refuses_before_intent_comparison() {
+    let fx = CanonicalFx::new(false, 900_000, str::to_owned);
+    assert_eq!(fx.f.profile.classic_max_fee_per_op_stroops, None);
+    assert_eq!(fx.f.policy.mainnet().unwrap().classic_max_fee_per_op_stroops, 500);
+    let server = fx.f.server().await;
+    let context = fx.context(&server);
+    for fee in [500, 501] {
+        let envelope = intent_envelope(&fx.intent, context.network_passphrase(), 1, fee, fx.f.now / 1000 + 120).unwrap();
+        let before = fx.f.wire();
+        let result = fx.resolve_with(&context, &envelope, fx.f.now, false, |_| ()).await;
+        if fee == 500 {
+            assert!(result.is_ok(), "valid signed policy permits its cap: {result:?}");
+        } else {
+            assert!(matches!(result, Err(MainnetAuthorizationError::Refused(P::FeeAboveCap))), "signed cap must precede intent comparison: {result:?}");
+        }
+        assert_eq!(fx.f.wire(), before, "resolution mints no attempt");
+    }
 }
 
 impl CanonicalFx {

@@ -442,6 +442,8 @@ address with its ID), the asset, the amount and the memo. A payment through a
 toolset, a commit of an operation recorded with its exact envelope, and every
 commit off mainnet require all three fields; an omitted one answers the
 tool's fixed argument refusal.
+Canonical toolset commits verify that triple against the original bytes, then
+sign a fresh candidate from the stored intent under the exact grant.
 
 A retried mainnet preparation, and a commit of an operation recorded with its
 exact envelope, use the retained envelope, including the original sequence.
@@ -470,7 +472,9 @@ approval, still completes by a direct `stellar_pay_commit`. Its toolset
 preparation of a live approval refuses
 with `approval.not_found`, and its toolset commit too
 while the running server holds its nonce; after a restart that commit refuses
-with `nonce.expired`. A record a toolset preparation opened needs the stored
+with `nonce.expired` when queueing has not completed. After queueing, complete
+approval proof can use the durable entry while the invocation proof remains live.
+A legacy envelope-only record needs the stored
 envelope, a live nonce and its expiry for the direct commit; a direct
 `stellar_pay` preparation under the same `business_id` returns them. Commit
 it, or let the record's window or, for such a record, its envelope's deadline
@@ -612,7 +616,7 @@ verifies nor spends a proof supplied to `stellar_pay_commit`,
 requires approval, so it verifies and spends its approval under Allow too.
 `stellar_mpp_charge_commit` takes no approval arguments.
 
-The four classic envelope commit rebuilds select deadline checks from the
+Legacy mainnet and off-mainnet classic envelope commit rebuilds select deadline checks from the
 security profile's effective protection, in both builds. Protected rebuilds
 require zero-minimum Time bounds and copy the validated maximum unchanged.
 They refuse missing bounds, elapsed deadlines, deadlines within 30 seconds,
@@ -627,18 +631,18 @@ no signing or submission authority.
 
 Classic mainnet previews carry an on-chain deadline 120 seconds after they are
 built; a `stellar_pay` preview carries the earlier of that deadline and the
-last whole second before the end of its preparation's decision. A commit of an operation recorded with its exact envelope, and every
-toolset commit of `stellar_pay_commit`, copies this deadline into the
-rebuild; the deadline is bound into consent and the protocol nonce. A
-mainnet direct commit of a stored intent, which `stellar_pay`,
-`stellar_create_account`, `stellar_trustline` and `stellar_claim` store,
+last whole second before the end of its preparation's decision.
+A legacy envelope-only commit copies its bound and requires byte equality.
+A mainnet commit of intent stored by `stellar_pay`, `stellar_create_account`,
+`stellar_trustline` or `stellar_claim`, including a toolset payment commit,
 sets a new deadline at the earlier of 120 seconds after the commit and the
 last whole second strictly before the end of its authority: an approval's
 execution end, or a policy decision's governing end. The authority holds
 strictly before its end, and a ledger that closes at the deadline still
 includes the transaction. A successor attempt's deadline also stays before
 the execution end the first attempt set, and the signing refuses a deadline
-that does not lie before the end. An approved commit signs until just before
+that does not lie before the end. A toolset grant also bounds the rebuilt
+deadline and final resolution independently enforces that limit. An approved commit signs until just before
 the consent's execution end, the consent time plus the shorter of the rule's
 lifetime and 900 seconds, which can lie after the approval's
 `expires_at_unix_ms`.
@@ -649,7 +653,7 @@ commit within 90 seconds of the preview.
 
 | Classic commit code | Meaning |
 |---|---|
-| `simulation.divergence` | The rebuilt envelope differs from the presented bytes, or, for a stored intent, the ledger no longer matches it (a claimable balance that changed). |
+| `simulation.divergence` | An envelope-only rebuild differs from presented bytes, or canonical intent matching fails after the preceding restriction, source and fee checks pass. |
 | `simulation.deadline_invalid` | The protected envelope rebuild requires a valid on-chain deadline. Simulate again for a fresh envelope. |
 | `nonce.expired` | Nonce expiry, HMAC mismatch, or classic commit builder failure. Claim preparation retains its separate protocol-error contract. |
 
@@ -883,7 +887,12 @@ the endpoint refusal is an error result instead. Checks that need no request
 come first: argument and envelope decoding and the structural mainnet refusal.
 Toolset payment approval follows the composed policies and precedes nonce
 consumption. On mainnet a read-only lookup of the issued nonce supplies its
-prepared operation identity before consent is queued.
+prepared operation identity before consent is queued. This lookup is process-local.
+If its clock cannot be read, it returns `wallet.clock_error` without queueing or consuming the nonce.
+That identity must equal the supplied operation target, even when two records store identical envelopes.
+Canonical toolset business-ID lookup follows the endpoint probe.
+Queueing retains the record's full signed lifetime and original waiting end.
+After queueing, complete approval proof can resolve the durable record after restart.
 
 The two [policy engines](./concepts.md) are Noop (testnet allow-all; mainnet
 non-destructive tools allowed, mainnet destructive refused) and V1 (signature-verified typed
@@ -1157,7 +1166,7 @@ envelope.
 | Tool | Purpose | Gating |
 | --- | --- | --- |
 | `stellar_pay` | Simulate a payment: build the Payment envelope, run the SEP-29 memo-required check, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
-| `stellar_pay_commit` | Re-check the envelope, verify the nonce, sign from the keyring, submit. A direct mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
+| `stellar_pay_commit` | Re-check the envelope, verify the nonce, sign from the keyring, submit. Mainnet commits of stored intent rebuild the signing envelope. Direct commits need no nonce; toolset commits verify the original invocation proof and retain the grant lease. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_create_account` | Simulate account creation: build the CreateAccount envelope, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |
 | `stellar_create_account_commit` | Re-check the envelope, verify the nonce, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_claim` | Simulate claiming a claimable balance by ID: fetch the entry, run the claimant / predicate / trustline guards, render the typed preview, mint a single-use nonce. | No signing; no submission. Not annotated read-only (mints the single-use nonce the commit step consumes). |

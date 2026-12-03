@@ -186,6 +186,33 @@ async fn direct_entries_share_build_halt_precedence() {
     direct_entry_cases(None).await;
 }
 
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn toolset_refresh_feature_off_refuses_before_effects() {
+    for tool in [
+        "stellar_toolset_invoke:stellar_pay",
+        "stellar_toolset_invoke:stellar_pay_commit",
+    ] {
+        direct_entry_cases(Some(tool)).await;
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn classic_refresh_feature_off_refuses_before_effects() {
+    for tool in [
+        "stellar_pay",
+        "stellar_pay_commit",
+        "stellar_claim_commit",
+        "stellar_trustline_commit",
+        "stellar_create_account_commit",
+    ] {
+        direct_entry_cases(Some(tool)).await;
+    }
+}
+
 macro_rules! direct_entry_test {
     ($name:ident, $tool:literal) => {
         #[tokio::test]
