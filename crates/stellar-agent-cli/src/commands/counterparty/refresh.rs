@@ -60,8 +60,10 @@ use crate::common::{render, resolve_profile_name};
 pub(crate) struct RefreshArgs {
     /// The home domain to refresh (e.g. `circle.com`).
     ///
-    /// Must be strict ASCII (no Unicode), 1-32 characters.  Homoglyph or IDN
-    /// domains are rejected to prevent counterparty-binding spoofing.
+    /// Must be lowercase LDH ASCII (letters, digits, hyphens, and dots), 1 to
+    /// 255 bytes, with each label 1 to 63 bytes. No leading or trailing dot, and
+    /// no label starts or ends with a hyphen. Homoglyph or IDN domains are
+    /// rejected to prevent counterparty-binding spoofing.
     #[arg(value_name = "HOME_DOMAIN")]
     pub(crate) home_domain: String,
 
