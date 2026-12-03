@@ -921,6 +921,15 @@ async fn prove_absence(run: &Run) {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_consumed_preparation_refuses_before_queueing() {
+    let now = now_unix_ms().unwrap() / 1000 * 1000 + 500;
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
+    let wall = clock.clone();
+    let _wall = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+        move || Ok(wall.load(Ordering::SeqCst)),
+    )));
+    let network = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+    let policy =
+        stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
     let run = Run::with_recording("require_approval", "allow", &["propose-transaction", "sign-payment"],
         |raw| super::outer_lifetime(&raw, 120) +"\n[[rules]]\nmatch = { tool = \"stellar_transaction_status\", chain = \"stellar:mainnet\" }\ncriteria = []\ndecision = \"allow\"\n", true).await;
     let args = Tool::Pay.prepare_args(&run.f);
@@ -938,6 +947,10 @@ async fn public_consumed_preparation_refuses_before_queueing() {
     );
     let entry = run.pending().remove(0);
     let mut commit = proofless.clone();
+    // Cross a whole second so the refreshed envelope differs from the preparation.
+    clock.store(now + 2_000, Ordering::SeqCst);
+    network.set(now + 2_000);
+    policy.set(now + 2_000);
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
     commit["approval_attestation"] = run.f.attest(&entry).into();
     let sent = run.invoke("stellar_pay_commit", commit).await;

@@ -305,7 +305,8 @@ earliest policy or grant end. Limits from both policies account for one payment.
 Both direct and toolset mainnet payment preparations store canonical intent.
 Either route resumes the same record and retains its approval interval.
 A toolset commit probes the endpoint before resolving its business ID.
-Its original envelope must belong to that record.
+A matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.
+Otherwise its original envelope must belong to that record.
 Proofless queueing also requires the nonce's prepared operation to equal the supplied operation target.
 Identical envelopes under different business IDs do not satisfy this check.
 An unreadable nonce-lookup clock returns `wallet.clock_error` without queueing or consuming the nonce.

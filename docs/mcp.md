@@ -891,6 +891,7 @@ prepared operation identity before consent is queued. This lookup is process-loc
 If its clock cannot be read, it returns `wallet.clock_error` without queueing or consuming the nonce.
 That identity must equal the supplied operation target, even when two records store identical envelopes.
 Canonical toolset business-ID lookup follows the endpoint probe.
+A matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.
 Queueing retains the record's full signed lifetime and original waiting end.
 After queueing, complete approval proof can resolve the durable record after restart.
 
@@ -1277,7 +1278,9 @@ record unchanged. A new record past the store's bounds refuses with
 refuses with `operation.business_id_mismatch` before anything signs or sends.
 The commit looks the id up before it verifies the approval, rebuilds the
 envelope or consumes the nonce. A commit of an envelope that the id's record
-does not bind refuses there with `operation.business_id_conflict`. A retried
+does not bind refuses there with `operation.business_id_conflict`.
+For resumed canonical toolset payments, a matching live consumed preparation first refuses with `nonce.replayed`.
+A retried
 commit of a retained operation thus answers with its stored state. A claim names its balance id and claimant. A
 retry answers with the stored claim after the balance left the ledger or its
 predicate expired, and another balance under the id refuses as a conflict.
