@@ -13,6 +13,7 @@ landed = [
   "chain-aware-endpoint-probes",
   "checked-write-context",
   "commit-bounds-trustline-fee-gate",
+  "consent-publication",
   "consolidation-donors",
   "consolidation-gates",
   "enrollment-signer-ceremony",
@@ -292,10 +293,93 @@ kind = "retain"
 spans = ["crates/stellar-agent-core/src/approval/attest.rs:652-1065", "crates/stellar-agent-core/src/approval/attest.rs:1219-1599", "crates/stellar-agent-core/src/approval/attest.rs:1646-1753"]
 symbols = ["attest_and_persist", "attest_and_persist_with_row", "attest_and_persist_impl", "attest_mainnet_confirmation", "attest_mainnet_presence", "attest_envelope_and_persist", "record_attestation_on_store", "emit_attested_audit"]
 scope = ["crates/stellar-agent-core/src/approval/attest.rs"]
-retain = ["fn attest_and_persist", "fn attest_mainnet_confirmation"]
-delegates_to = "pending"
-reason = "Distinct public contracts and the selected passkey check."
-pending_expansion = "Unresolved: the one validation, audit and HMAC persistence body that the persistence arms delegate to; consent-publication names it and its sequence."
+single = "persist_consent"
+retain = ["fn persist_standard_consent", "fn attest_mainnet_presence"]
+delegates_to = "persist_consent"
+sequences = [["compute_attestation_v4", "emit_attested_audit"], ["compute_attestation_v5", "record_mainnet_attestation_at"], ["compute_attestation_v6", "record_mainnet_attestation_at"]]
+reason = "Validated standard and protected adapters reach one HMAC, row acceptance and persistence transaction. The passkey verifier retains its current chain contract."
+
+[[donor]]
+key = "consent-standard-public-adapters"
+summary = "Standard public attestation contracts."
+owner = "consent-publication"
+deletes = "passkey-chain-verification"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-core/src/approval/attest.rs"]
+retain = ["fn attest_and_persist", "fn attest_and_persist_with_row"]
+delegates_to = "attest_and_persist_impl"
+reason = "Compatibility and reference-returning contracts select their strictness explicitly."
+
+[[donor]]
+key = "consent-confirmation-public-adapters"
+summary = "Classic confirmation contracts."
+owner = "consent-publication"
+deletes = "passkey-chain-verification"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-core/src/approval/attest.rs"]
+retain = ["fn attest_mainnet_confirmation", "fn attest_mainnet_confirmation_admitted_with_row"]
+delegates_to = "attest_mainnet_confirmation_impl"
+reason = "Classic confirmation keeps its supported tool contract and held admission."
+
+[[donor]]
+key = "consent-protected-adapters"
+summary = "Protected attestation preparation."
+owner = "consent-publication"
+deletes = "passkey-chain-verification"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-core/src/approval/attest.rs"]
+retain = ["fn attest_and_persist_impl", "fn attest_mainnet_confirmation_impl"]
+delegates_to = "attest_mainnet_presence"
+reason = "Both protected entry paths preserve the selected receipt and policy verifier."
+
+[[donor]]
+key = "consent-publication-completion"
+summary = "Admitted and non-admitted publication verification."
+owner = "consent-publication"
+deletes = "execution-approval-wrapper-removal"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/operation_entry.rs", "crates/stellar-agent-cli/src/common/consent.rs"]
+single = "complete_publication"
+retain = ["fn complete_publication"]
+delegates_to = "complete"
+sequences = [["persisted_attestation", "verify_consent_publication"], ["verify_intent_consent_admitted", "verify_consent_publication"]]
+reason = "Publication verifies the handoff against the same entry and durable subject after shared consent verification."
+
+[[donor]]
+key = "consent-publication-cli-adapter"
+summary = "CLI publication under its held admission."
+owner = "consent-publication"
+deletes = "execution-approval-wrapper-removal"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-cli/src/common/consent.rs"]
+retain = ["fn publication_completion"]
+delegates_to = "publication_completion_admitted"
+reason = "The CLI releases inbox and policy admission before returning a completion for commit."
+
+[[donor]]
+key = "consent-delivery"
+summary = "Authenticated delivery before authorization."
+owner = "consent-publication"
+deletes = "execution-approval-wrapper-removal"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/operation_entry.rs", "crates/stellar-agent-cli/src/common/mainnet_write.rs", "crates/stellar-agent-mcp/src/tools/common.rs"]
+single = "require_consent_delivery"
+retain = ["fn consent_delivered", "fn mainnet_proof_gate"]
+delegates_to = "require_consent_delivery"
+sequences = [["consent_delivery", "require_consent_delivered"], ["require_consent_delivered", "require_consent_evidence_time"]]
+reason = "Surfaces keep acquisition and rendering; the network owner classifies delivery and invokes core delivery and floor checks."
 
 [[donor]]
 key = "mcp-canonical-commit-helper"

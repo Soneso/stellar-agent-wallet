@@ -1681,6 +1681,54 @@ mod producers {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn x402_shared_delivery_refusal_precedes_seed() {
+        use super::super::common::tests::mainnet::approval_business_id;
+        use super::super::x402_authenticated_mainnet_tests::{call_muxed, records};
+        use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
+        for authenticated in [false, true] {
+            let run = AuthenticatedRun::build(|raw| x402_approval_policy(&raw)).await;
+            let _published = publish_scope(&run.f.server, ApprovedKind::X402Payment, true, 0);
+            let prepared = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            let nonce = prepared["data"]["approval"]["approval_nonce"]
+                .as_str()
+                .unwrap();
+            let entry = stored_approval(&run.f, nonce).unwrap();
+            let attestation = run.f.attest_unrecorded(&entry);
+            ClassicRun::deliver_consent(
+                &run.f,
+                &approval_business_id(&run.f, nonce).unwrap(),
+                nonce,
+                ApprovedKind::X402Payment,
+                if authenticated {
+                    "stellar_x402_authenticated_payment"
+                } else {
+                    "stellar_x402_create_payment"
+                },
+                false,
+                false,
+            );
+            let fault = refuse_once(&run.f.server.profile_name_for_approval(), Stage::Delivery);
+            let paid = call_muxed(
+                &run,
+                authenticated,
+                run.args(HOME, Some((nonce, &attestation))),
+            )
+            .await;
+            assert!(fault.was_used(), "{authenticated}: {paid}");
+            assert_eq!(paid["error"]["code"], "policy.approval_required", "{paid}");
+            assert_eq!(
+                run.f.seed_reads.load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            assert!(records(&run.f, "soroban").is_empty());
+            assert!(signings().is_empty());
+            assert!(run.control.sent().is_empty());
+        }
+    }
+
     /// Both x402 tool names require approval for 300 seconds.
     fn x402_approval_policy(raw: &str) -> String {
         super::super::common::tests::mainnet::require_approval_rules(

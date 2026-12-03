@@ -9,10 +9,20 @@
 
 #![allow(clippy::panic, clippy::unwrap_used, reason = "source scan assertions")]
 
-use stellar_agent_test_support::source_order::{assert_called_between, production_half};
+use stellar_agent_test_support::source_order::{
+    assert_called_between, function_body, production_half,
+};
 
 /// The shared mainnet steps, from the signer choice to the submit.
 const MAINNET_WRITE: &str = include_str!("../../src/common/mainnet_write.rs");
+
+fn mainnet_write_pipeline() -> &'static str {
+    function_body(
+        "common/mainnet_write.rs",
+        production_half(MAINNET_WRITE),
+        "pub(crate) async fn authorize_and_submit(",
+    )
+}
 
 #[test]
 fn confirm_mainnet_write_has_one_production_caller() {
@@ -240,7 +250,7 @@ fn trustline_acquires_the_writer_between_the_opt_in_read_and_the_signer() {
 fn the_mainnet_confirmation_follows_the_enrolled_proof() {
     assert_called_between(
         "common/mainnet_write.rs",
-        MAINNET_WRITE,
+        mainnet_write_pipeline(),
         "async fn authorize_and_submit(",
         "enrolled_signer(",
         "cli_mainnet_authority(",
@@ -250,9 +260,17 @@ fn the_mainnet_confirmation_follows_the_enrolled_proof() {
 
 #[test]
 fn the_mainnet_drain_sits_between_the_confirmation_and_the_readiness_proof() {
+    let delivery = function_body(
+        "common/mainnet_write.rs",
+        production_half(MAINNET_WRITE),
+        "fn consent_delivered(",
+    );
+    assert!(delivery.contains("operation_entry::require_consent_delivery("));
+    assert!(!delivery.contains(".consent_delivery("));
+    assert!(!delivery.contains("require_consent_delivered("));
     assert_called_between(
         "common/mainnet_write.rs",
-        MAINNET_WRITE,
+        mainnet_write_pipeline(),
         "async fn authorize_and_submit(",
         "cli_mainnet_authority(",
         "drain_consent_rows_before_signing(",
@@ -260,7 +278,7 @@ fn the_mainnet_drain_sits_between_the_confirmation_and_the_readiness_proof() {
     );
     assert_called_between(
         "common/mainnet_write.rs",
-        MAINNET_WRITE,
+        mainnet_write_pipeline(),
         "async fn authorize_and_submit(",
         "drain_consent_rows_before_signing(",
         "consent_delivered(",
@@ -309,7 +327,7 @@ fn the_committed_consent_is_verified_from_the_captured_proof_after_the_commit() 
 fn the_mainnet_recorder_is_prepared_between_the_readiness_proof_and_the_mint() {
     assert_called_between(
         "common/mainnet_write.rs",
-        MAINNET_WRITE,
+        mainnet_write_pipeline(),
         "async fn authorize_and_submit(",
         "audit_readiness(",
         "prepare_mainnet_recorder(",
@@ -321,7 +339,7 @@ fn the_mainnet_recorder_is_prepared_between_the_readiness_proof_and_the_mint() {
 fn the_mainnet_signer_is_built_between_the_mint_and_the_attach() {
     assert_called_between(
         "common/mainnet_write.rs",
-        MAINNET_WRITE,
+        mainnet_write_pipeline(),
         "async fn authorize_and_submit(",
         "resolve_tx_sign(",
         "mainnet_signer(",

@@ -94,71 +94,21 @@ fn consent_delivered(
     name: &str,
     witness: Option<&ApprovalWitness>,
 ) -> Result<(), WalletError> {
-    use stellar_agent_network::policy_state::approvals::{
-        ApprovalStatus, VerifiedConsentDelivery, require_consent_evidence_time,
-    };
     let Some(witness) = witness else {
         return Ok(());
     };
-    #[cfg(all(test, feature = "mainnet-write"))]
     consent_test::run(profile, name, witness);
     let store = PersistedWindowStore::for_profile(name);
-    let delivery = ApprovalStatus::new(&store, profile)
-        .consent_delivery(witness)
-        .map_err(stellar_agent_network::operation_entry::operation_refusal)?;
-    let (identity, reference) = match &delivery {
-        VerifiedConsentDelivery::Unenforced => return Ok(()),
-        VerifiedConsentDelivery::Queued {
-            identity,
-            reference,
-        } => (identity, Some(reference)),
-        VerifiedConsentDelivery::DirectAnchored { identity }
-        | VerifiedConsentDelivery::Ended { identity } => (identity, None),
-    };
-    let writer = crate::commands::value_audit::require_value_audit_writer(profile, name)?;
-    let mut writer = writer
-        .lock()
-        .map_err(|_| crate::commands::value_audit::audit_writer_open_failed(name))?;
-    let floor = stellar_agent_core::audit_log::require_consent_delivered(
-        &mut writer,
-        identity,
-        reference,
+    stellar_agent_network::operation_entry::require_consent_delivery(
+        &store,
+        profile,
         name,
-    )?;
-    require_consent_evidence_time(witness, floor)
-}
-
-#[cfg(all(test, feature = "mainnet-write"))]
-pub(crate) mod consent_test {
-    use super::*;
-    use std::cell::RefCell;
-    type Hook = Box<dyn FnOnce(&Profile, &ApprovalWitness)>;
-    thread_local! { static HOOK: RefCell<Option<(String, Hook)>> = const { RefCell::new(None) }; }
-    pub(crate) struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            HOOK.with_borrow_mut(|hook| *hook = None);
-        }
-    }
-    pub(crate) fn on_witness(
-        name: &str,
-        hook: impl FnOnce(&Profile, &ApprovalWitness) + 'static,
-    ) -> Guard {
-        HOOK.with_borrow_mut(|slot| *slot = Some((name.to_owned(), Box::new(hook))));
-        Guard
-    }
-    pub(super) fn run(profile: &Profile, name: &str, witness: &ApprovalWitness) {
-        let hook = HOOK.with_borrow_mut(|slot| {
-            if slot.as_ref().is_some_and(|(armed, _)| armed == name) {
-                slot.take()
-            } else {
-                None
-            }
-        });
-        if let Some((_, hook)) = hook {
-            hook(profile, witness);
-        }
-    }
+        witness,
+        || {
+            crate::commands::value_audit::require_value_audit_writer(profile, name)
+                .map(|writer| (writer, ()))
+        },
+    )
 }
 
 /// The directory holding the stored profile files.
@@ -873,6 +823,103 @@ fn record_bound_recorder(_recorder: &crate::commands::submission_record::StageMa
 /// seam; production does nothing.
 #[cfg(not(test))]
 fn record_submission_kind(_kind: stellar_agent_network::SubmissionSignerKind) {}
+
+/// The production hook leaves consent delivery unchanged.
+#[cfg(not(test))]
+mod consent_test {
+    pub(super) fn run(_profile: &super::Profile, _name: &str, _witness: &super::ApprovalWitness) {}
+}
+
+#[cfg(test)]
+pub(crate) mod consent_test {
+    use super::*;
+    use std::cell::RefCell;
+    type Hook = Box<dyn FnOnce(&Profile, &ApprovalWitness)>;
+    thread_local! { static HOOK: RefCell<Option<(String, Hook)>> = const { RefCell::new(None) }; }
+    pub(crate) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOK.with_borrow_mut(|hook| *hook = None);
+        }
+    }
+    pub(crate) fn on_witness(
+        name: &str,
+        hook: impl FnOnce(&Profile, &ApprovalWitness) + 'static,
+    ) -> Guard {
+        HOOK.with_borrow_mut(|slot| *slot = Some((name.to_owned(), Box::new(hook))));
+        Guard
+    }
+    pub(super) fn run(profile: &Profile, name: &str, witness: &ApprovalWitness) {
+        let hook = HOOK.with_borrow_mut(|slot| {
+            if slot.as_ref().is_some_and(|(armed, _)| armed == name) {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some((_, hook)) = hook {
+            hook(profile, witness);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn consent_delivery_policy_and_unenforced_bypasses_are_explicit() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::witness::{
+            ApprovalExpectation, ApprovedKind, verify_approval,
+        };
+        use stellar_agent_network::policy_state::approvals::{
+            ConsentEvidenceDisableGuard, ConsentEvidenceEnforcementGuard,
+        };
+        let fixture = MainnetConsentFixture::new("delivery-delegate");
+        let entry = fixture.payment(300_000);
+        let policy = fixture.current_policy();
+        let (pending, _) = fixture.consent(&entry);
+        let blob = stellar_agent_network::operation_entry::persisted_attestation(
+            &pending,
+            &entry.approval_nonce,
+        )
+        .unwrap();
+        let witness = verify_approval(
+            &pending,
+            fixture.profile(),
+            fixture.name(),
+            &entry.approval_nonce,
+            &blob,
+            &ApprovalExpectation {
+                kind: ApprovedKind::Payment,
+                subject: stellar_agent_core::approval::mainnet_consent_subject(
+                    &entry,
+                    &fixture.binding(),
+                )
+                .unwrap(),
+            },
+            &policy,
+            stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+        )
+        .unwrap();
+        drop(pending);
+        let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = observed.clone();
+        let _hook = on_witness(fixture.name(), move |_, _| flag.set(true));
+        consent_delivered(fixture.profile(), fixture.name(), None).unwrap();
+        assert!(!observed.get(), "policy authority reads no witness");
+        let disabled = ConsentEvidenceDisableGuard::every_kind(fixture.name());
+        consent_delivered(fixture.profile(), fixture.name(), Some(&witness)).unwrap();
+        assert!(observed.get());
+        drop(disabled);
+        let _enabled = ConsentEvidenceEnforcementGuard::new(fixture.name(), ApprovedKind::Payment);
+        assert_eq!(
+            consent_delivered(fixture.profile(), fixture.name(), Some(&witness))
+                .unwrap_err()
+                .code(),
+            "network.mainnet_authorization_refused",
+            "an enforced proof cannot fall back to the explicit bypass"
+        );
+    }
+}
 
 #[cfg(test)]
 thread_local! {

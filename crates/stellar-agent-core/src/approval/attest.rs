@@ -3,8 +3,8 @@
 //! The `stellar-agent approve --id <nonce> --profile <name>` CLI command and
 //! server-driven approval surfaces share this canonical path.
 //! [`load_and_validate_entry`] checks the nonce, expiry, attestation state, and
-//! process UID. [`attest_and_persist`] dispatches each kind to its HMAC and
-//! persistence path. The CLI crate owns the tty prompt, exit-code mapping,
+//! process UID. [`attest_and_persist`] sends validated HMAC subjects through
+//! one row acceptance and persistence transaction. The CLI crate owns the tty prompt, exit-code mapping,
 //! and JSON rendering.
 //!
 //! # Layering note: the `ToolsetFirstInvokeGate` grant step
@@ -33,6 +33,10 @@
 //! `approval.presence_required` before the key is read, a row is written or
 //! anything is persisted, in every build. The mainnet path rechecks the
 //! locked entry against the challenged snapshot and reloads the current policy.
+//! The caller and presence must agree on kind, subject convention, UID and
+//! signed lifetime before audit acquisition. A changed snapshot refuses with
+//! `approval.presence_changed`; profile, chain and nonce binding failures retain
+//! `approval.binding_mismatch`.
 //! It refuses a receipt whose signed-origin listener serves another policy.
 //! It verifies the receipt again and checks both challenge deadlines immediately
 //! before the row. It records a version 5 attestation on an envelope-text
@@ -535,14 +539,185 @@ impl PreparedConsentAudit<'_> {
     }
 }
 
-/// The sink arm that accepted a mainnet consent row.
+/// The sink arm that accepted a consent row.
 enum WrittenConsentRow {
     /// The strict direct writer anchored the row.
     Anchored,
     /// The strict keyed outbox queued the row under this reference.
     Queued(OutboxRowRef),
-    /// A compatibility sink wrote the row; no handoff is sealed.
+    /// An ordinary or compatibility sink wrote the row; no handoff is sealed.
     Unsealed,
+}
+
+/// The existing atomic replacement selected by a validated approval kind.
+#[derive(Clone, Copy)]
+enum AttestationPersistence<'a> {
+    Entry,
+    Clawback,
+    Rule,
+    Mainnet(&'a super::presence::MainnetPresenceReceipt),
+}
+
+/// Computes the signed blob, accepts its row, and replaces the pending image.
+/// The acceptance step preserves each mode's sink and clock contract.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "validated attestation facts and acceptance are explicit"
+)]
+fn persist_consent<const STRICT: bool>(
+    store: &mut PendingApprovalStore,
+    entry: &PendingApproval,
+    key: &[u8; 32],
+    binding: &super::AttestationBinding<'_>,
+    subject: [u8; 32],
+    approver: AttestedApprover,
+    persistence: AttestationPersistence<'_>,
+    accept: impl FnOnce() -> Result<(WrittenConsentRow, u64), WalletError>,
+) -> Result<(Option<String>, Option<OutboxRowRef>), WalletError> {
+    let receipt = match &persistence {
+        AttestationPersistence::Mainnet(receipt) => Some(*receipt),
+        _ => None,
+    };
+    let lifetime = entry.attested_lifetime();
+    let blob = match (receipt, entry.subject_kind) {
+        (None, _) => compute_attestation_v4(
+            key,
+            binding,
+            &entry.approval_nonce,
+            &subject,
+            &entry.process_uid,
+            &lifetime,
+            &approver,
+        ),
+        (Some(receipt), SubjectKind::EnvelopeText) => compute_attestation_v5(
+            key,
+            binding,
+            &entry.approval_nonce,
+            &subject,
+            &entry.process_uid,
+            &lifetime,
+            &approver,
+            receipt,
+        ),
+        (Some(receipt), SubjectKind::IntentDigest) => compute_attestation_v6(
+            key,
+            binding,
+            &entry.approval_nonce,
+            &subject,
+            &entry.process_uid,
+            &lifetime,
+            &approver,
+            receipt,
+        ),
+    };
+    let surfaced = !matches!(entry.kind, ApprovalKind::TrustlineClawbackOptIn { .. });
+    let sealed_receipt = if STRICT && surfaced {
+        receipt
+            .map(|receipt| {
+                receipt
+                    .digest()
+                    .ok_or(WalletError::Approval(ApprovalFailure::PresenceInvalid))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let (written, now) = accept()?;
+    let (outbox_row, sink) = match written {
+        WrittenConsentRow::Anchored => (None, Some(PublicationSink::DirectAnchored)),
+        WrittenConsentRow::Queued(reference) => (Some(reference), Some(PublicationSink::Queued)),
+        WrittenConsentRow::Unsealed => (None, None),
+    };
+    let publication = sink.zip(sealed_receipt).map(|(sink, receipt)| {
+        ConsentPublicationV1::seal(
+            key,
+            &PublicationFacts {
+                binding,
+                entry,
+                subject,
+                attestation: blob,
+                receipt,
+            },
+            sink,
+            outbox_row,
+        )
+    });
+    #[cfg(any(test, feature = "test-helpers"))]
+    consent_test_seam::run(store.path());
+    match persistence {
+        AttestationPersistence::Entry => {
+            record_attestation_on_store(store, &entry.approval_nonce, blob, &approver, now)?
+        }
+        AttestationPersistence::Clawback => store
+            .record_trustline_clawback_opt_in_attestation_at(
+                &entry.approval_nonce,
+                blob,
+                approver,
+                now,
+            )
+            .map_err(|e| record_error(&e))?,
+        AttestationPersistence::Rule => store
+            .record_rule_proposal_attestation_at(&entry.approval_nonce, blob, approver, now)
+            .map_err(|e| record_error(&e))?,
+        AttestationPersistence::Mainnet(receipt) => store
+            .record_mainnet_attestation_at(
+                &entry.approval_nonce,
+                blob,
+                approver,
+                receipt.clone(),
+                publication,
+                now,
+            )
+            .map_err(|e| record_error(&e))?,
+    }
+    Ok((surfaced.then(|| URL_SAFE_NO_PAD.encode(blob)), outbox_row))
+}
+
+/// Supplies a validated standard subject and its ordinary consent row.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the standard sink retains its captured clock"
+)]
+fn persist_standard_consent<const STRICT: bool>(
+    store: &mut PendingApprovalStore,
+    entry: &PendingApproval,
+    key: &[u8; 32],
+    binding: &super::AttestationBinding<'_>,
+    audit: &mut ConsentAudit<'_>,
+    surface: Surface,
+    approver: &AttestedApprover,
+    credential: Option<&str>,
+    now: u64,
+    subject: [u8; 32],
+    digest_hex: Option<String>,
+    tool: &str,
+    persistence: AttestationPersistence<'_>,
+) -> Result<(Option<String>, Option<OutboxRowRef>), WalletError> {
+    persist_consent::<STRICT>(
+        store,
+        entry,
+        key,
+        binding,
+        subject,
+        approver.clone(),
+        persistence,
+        || {
+            let reference = emit_attested_audit::<STRICT>(
+                audit,
+                binding.profile_name,
+                entry.kind.kind_name(),
+                tool,
+                digest_hex,
+                &entry.approval_nonce,
+                surface,
+                credential,
+            )?;
+            Ok((
+                reference.map_or(WrittenConsentRow::Unsealed, WrittenConsentRow::Queued),
+                now,
+            ))
+        },
+    )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -609,10 +784,10 @@ pub enum ConsentAuthorization<'a> {
 ///    [`AttestedApprover::Remote`] one. The row is fatal: when the sink
 ///    refuses, nothing is persisted and the sink's error is returned.
 /// 3. Persist the attestation, the grant, or the consent. A pending-record
-///    attestation is the version 4 HMAC over the record and `approver`,
-///    stored together with `approver` in one replacement. A persist failure
-///    after the row returns that failure, and the row then records a consent
-///    that did not take effect.
+///    attestation uses version 4 for Standard and version 5 or 6 for protected
+///    consent, stored with its approver and any receipt and handoff in one
+///    replacement. A persist failure returns no success. Recovery reopens
+///    the durable image because a failed write may have reached disk.
 ///
 /// `authorization` is what the approving surface verified, never a value
 /// read from request input. For [`ConsentAuthorization::Standard`],
@@ -664,10 +839,6 @@ pub enum ConsentAuthorization<'a> {
     clippy::too_many_arguments,
     reason = "every attester passes the store, the entry, the key, the binding and the surface explicitly"
 )]
-#[allow(
-    clippy::too_many_lines,
-    reason = "one arm per attestable kind, each in the re-read, row, persist order"
-)]
 pub fn attest_and_persist(
     store: &mut PendingApprovalStore,
     entry: &PendingApproval,
@@ -702,10 +873,6 @@ pub fn attest_and_persist(
 #[allow(
     clippy::too_many_arguments,
     reason = "every attester passes the store, entry, key, binding and surface explicitly"
-)]
-#[allow(
-    clippy::too_many_lines,
-    reason = "one arm per attestable kind, each in the re-read, row, persist order"
 )]
 pub fn attest_and_persist_with_row(
     store: &mut PendingApprovalStore,
@@ -809,9 +976,9 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 &mut audit,
                 surface,
                 approver,
+                operator_credential_id_b64url,
                 now_ms,
                 &crate::hex::encode(&subject),
-                "X402Payment",
                 "stellar_x402_create_payment",
             )?
         }
@@ -827,9 +994,9 @@ fn attest_and_persist_impl<const STRICT: bool>(
             &mut audit,
             surface,
             approver,
+            operator_credential_id_b64url,
             now_ms,
             envelope_sha256_hex,
-            "PaymentSimulated",
             "stellar_pay_commit",
         )?,
         ApprovalKind::TrustlineSimulated {
@@ -843,9 +1010,9 @@ fn attest_and_persist_impl<const STRICT: bool>(
             &mut audit,
             surface,
             approver,
+            operator_credential_id_b64url,
             now_ms,
             envelope_sha256_hex,
-            "TrustlineSimulated",
             "stellar_trustline_commit",
         )?,
         ApprovalKind::ClaimSimulated {
@@ -859,9 +1026,9 @@ fn attest_and_persist_impl<const STRICT: bool>(
             &mut audit,
             surface,
             approver,
+            operator_credential_id_b64url,
             now_ms,
             envelope_sha256_hex,
-            "ClaimSimulated",
             "stellar_claim_commit",
         )?,
         ApprovalKind::ToolsetFirstInvokeGate {
@@ -943,85 +1110,42 @@ fn attest_and_persist_impl<const STRICT: bool>(
             code,
             issuer,
         } => {
-            // The commitment is the domain-separated SHA-256 of the
-            // (network, code, issuer) triple — same domain-tag discipline as
-            // ToolsetFirstInvokeGate.  The HMAC blob is written to
-            // `attestation_blob_b64` on the pending entry; the trustline gate
-            // clears only when `verify_attested_trustline_clawback_opt_in`
-            // recomputes the digest and verifies this blob against the keyring key.
-            let digest = compute_trustline_clawback_opt_in_digest(network, code, issuer);
-            let attestation_blob = compute_attestation_v4(
+            let subject = compute_trustline_clawback_opt_in_digest(network, code, issuer);
+            persist_standard_consent::<STRICT>(
+                store,
+                entry,
                 key_arr,
                 binding,
-                &entry.approval_nonce,
-                &digest,
-                &entry.process_uid,
-                &entry.attested_lifetime(),
-                approver,
-            );
-            let outbox_row = emit_attested_audit::<STRICT>(
                 &mut audit,
-                profile,
-                "TrustlineClawbackOptIn",
-                "stellar_trustline_commit",
-                None,
-                &entry.approval_nonce,
                 surface,
+                approver,
                 operator_credential_id_b64url,
-            )?;
-            store
-                .record_trustline_clawback_opt_in_attestation_at(
-                    &entry.approval_nonce,
-                    attestation_blob,
-                    approver.clone(),
-                    now_ms,
-                )
-                .map_err(|e| record_error(&e))?;
-
-            // The trustline clawback opt-in gate recomputes the digest and
-            // verifies the stored blob; the agent presents no attestation here.
-            (None, outbox_row)
+                now_ms,
+                subject,
+                None,
+                "stellar_trustline_commit",
+                AttestationPersistence::Clawback,
+            )?
         }
         ApprovalKind::RuleProposalSimulated {
             proposal_sha256, ..
         } => {
             super::verify_rule_proposal_entry_terms(&entry.kind)?;
-            // RuleProposalSimulated shares the digest-HMAC attestation path
-            // with PaymentSimulated/ClaimSimulated: the blob binds
-            // `proposal_sha256`, the nonce, and the process UID, and is
-            // surfaced to `stellar_rule_create_commit`.
-            let attestation_blob = compute_attestation_v4(
+            persist_standard_consent::<STRICT>(
+                store,
+                entry,
                 key_arr,
                 binding,
-                &entry.approval_nonce,
-                proposal_sha256,
-                &entry.process_uid,
-                &entry.attested_lifetime(),
-                approver,
-            );
-            let proposal_sha256_hex = proposal_sha256
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let outbox_row = emit_attested_audit::<STRICT>(
                 &mut audit,
-                profile,
-                "RuleProposalSimulated",
-                "stellar_rule_create_commit",
-                Some(proposal_sha256_hex),
-                &entry.approval_nonce,
                 surface,
+                approver,
                 operator_credential_id_b64url,
-            )?;
-            store
-                .record_rule_proposal_attestation_at(
-                    &entry.approval_nonce,
-                    attestation_blob,
-                    approver.clone(),
-                    now_ms,
-                )
-                .map_err(|e| record_error(&e))?;
-            (Some(URL_SAFE_NO_PAD.encode(attestation_blob)), outbox_row)
+                now_ms,
+                *proposal_sha256,
+                Some(crate::hex::encode(proposal_sha256)),
+                "stellar_rule_create_commit",
+                AttestationPersistence::Rule,
+            )?
         }
         ApprovalKind::MppChargeSimulated {
             prepared_artifact_hash,
@@ -1029,38 +1153,21 @@ fn attest_and_persist_impl<const STRICT: bool>(
             ..
         } => {
             super::mpp::verify_mpp_entry_terms(&entry.kind)?;
-            let attestation_blob = compute_attestation_v4(
+            persist_standard_consent::<STRICT>(
+                store,
+                entry,
                 key_arr,
                 binding,
-                &entry.approval_nonce,
-                &super::mpp::approval_subject(authorization_fingerprint, prepared_artifact_hash),
-                &entry.process_uid,
-                &entry.attested_lifetime(),
-                approver,
-            );
-            let outbox_row = emit_attested_audit::<STRICT>(
                 &mut audit,
-                profile,
-                "MppChargeSimulated",
-                "stellar_mpp_charge_commit",
-                Some(
-                    prepared_artifact_hash
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect(),
-                ),
-                &entry.approval_nonce,
                 surface,
-                operator_credential_id_b64url,
-            )?;
-            record_attestation_on_store(
-                store,
-                &entry.approval_nonce,
-                attestation_blob,
                 approver,
+                operator_credential_id_b64url,
                 now_ms,
-            )?;
-            (Some(URL_SAFE_NO_PAD.encode(attestation_blob)), outbox_row)
+                super::mpp::approval_subject(authorization_fingerprint, prepared_artifact_hash),
+                Some(crate::hex::encode(prepared_artifact_hash)),
+                "stellar_mpp_charge_commit",
+                AttestationPersistence::Entry,
+            )?
         }
         ApprovalKind::Rejected { .. } => {
             return Err(rejected_error());
@@ -1435,6 +1542,14 @@ fn attest_mainnet_presence<const STRICT: bool>(
     {
         return Err(mismatch());
     }
+    if parts.entry.kind != entry.kind
+        || parts.entry.subject_kind != entry.subject_kind
+        || parts.entry.process_uid != entry.process_uid
+        || parts.entry.created_at_unix_ms != entry.created_at_unix_ms
+        || parts.entry.expires_at_unix_ms != entry.expires_at_unix_ms
+    {
+        return Err(WalletError::Approval(ApprovalFailure::PresenceChanged));
+    }
     let key: &[u8; 32] = key_bytes.try_into().map_err(|_| {
         WalletError::Approval(ApprovalFailure::KeyLengthError {
             detail: format!("attestation key must be 32 bytes, got {}", key_bytes.len()),
@@ -1474,22 +1589,12 @@ fn attest_mainnet_presence<const STRICT: bool>(
     let approver = AttestedApprover::MainnetPasskey {
         credential_id_b64url: parts.receipt.credential_id_b64url(),
     };
-    let (subject, stored, attestation_blob) = match current.subject_kind {
+    let (subject, stored) = match current.subject_kind {
         SubjectKind::EnvelopeText => {
             let subject = super::presence::mainnet_consent_subject(&current, binding)?;
             let stored =
                 super::presence::verify_receipt(&current, &parts.receipt, binding, policy, now_ms)?;
-            let attestation_blob = compute_attestation_v5(
-                key,
-                binding,
-                &current.approval_nonce,
-                &subject,
-                &current.process_uid,
-                &current.attested_lifetime(),
-                &approver,
-                &parts.receipt,
-            );
-            (subject, stored, attestation_blob)
+            (subject, stored)
         }
         SubjectKind::IntentDigest => {
             if !matches!(
@@ -1514,17 +1619,7 @@ fn attest_mainnet_presence<const STRICT: bool>(
                 Some(intent),
                 now_ms,
             )?;
-            let attestation_blob = compute_attestation_v6(
-                key,
-                binding,
-                &current.approval_nonce,
-                &subject,
-                &current.process_uid,
-                &current.attested_lifetime(),
-                &approver,
-                &parts.receipt,
-            );
-            (subject, stored, attestation_blob)
+            (subject, stored)
         }
     };
     let envelope_sha256_hex = match &current.kind {
@@ -1544,77 +1639,46 @@ fn attest_mainnet_presence<const STRICT: bool>(
         _ => None,
     };
 
-    let row_ms = timefmt::now_unix_ms().map_err(|e| map_clock_error(&e))?;
-    let row_instant = std::time::Instant::now();
-    #[cfg(test)]
-    let row_instant = consent_test_seam::row_instant(&current.approval_nonce, row_instant);
-    if row_instant >= parts.deadline
-        || row_ms < parts.receipt.issued_at_unix_ms()
-        || row_ms >= parts.receipt.expires_at_unix_ms()
-    {
-        return Err(WalletError::Approval(ApprovalFailure::PresenceExpired));
-    }
-    let row = AuditEntry::new_mainnet_approval_attested(
-        current.kind.kind_name(),
-        gated_tool,
-        envelope_sha256_hex,
-        &current.approval_nonce,
-        surface.as_str(),
-        parts.receipt.request_id(),
-        binding.chain_id,
-        super::presence::presence_audit(&stored, &parts.receipt),
-    );
-    // A clawback opt-in has no approval record to publish into.
-    let sealed_receipt = match current.kind {
-        ApprovalKind::TrustlineClawbackOptIn { .. } => None,
-        _ if STRICT => Some(
-            parts
-                .receipt
-                .digest()
-                .ok_or(WalletError::Approval(ApprovalFailure::PresenceInvalid))?,
-        ),
-        _ => None,
-    };
-    let written = audit.write(row, STRICT).map_err(|e| {
-        tracing::warn!(
-            error = %e,
-            approval_kind = current.kind.kind_name(),
-            "mainnet approval attest: the consent sink refuses; nothing is persisted"
-        );
-        audit_writer_refusal(binding.profile_name, &e)
-    })?;
-    let (outbox_row, sink) = match written {
-        WrittenConsentRow::Anchored => (None, Some(PublicationSink::DirectAnchored)),
-        WrittenConsentRow::Queued(reference) => (Some(reference), Some(PublicationSink::Queued)),
-        WrittenConsentRow::Unsealed => (None, None),
-    };
-    let publication = sink.zip(sealed_receipt).map(|(sink, receipt)| {
-        let facts = PublicationFacts {
-            binding,
-            entry: &current,
-            subject,
-            attestation: attestation_blob,
-            receipt,
-        };
-        ConsentPublicationV1::seal(key, &facts, sink, outbox_row)
-    });
-    #[cfg(any(test, feature = "test-helpers"))]
-    consent_test_seam::run(store.path());
-    store
-        .record_mainnet_attestation_at(
-            &current.approval_nonce,
-            attestation_blob,
-            approver,
-            parts.receipt,
-            publication,
-            row_ms,
-        )
-        .map_err(|e| record_error(&e))?;
-    let attestation = match current.kind {
-        ApprovalKind::TrustlineClawbackOptIn { .. } => None,
-        _ => Some(URL_SAFE_NO_PAD.encode(attestation_blob)),
-    };
-    Ok((attestation, outbox_row))
+    persist_consent::<STRICT>(
+        store,
+        &current,
+        key,
+        binding,
+        subject,
+        approver,
+        AttestationPersistence::Mainnet(&parts.receipt),
+        || {
+            let row_ms = timefmt::now_unix_ms().map_err(|e| map_clock_error(&e))?;
+            let row_instant = std::time::Instant::now();
+            #[cfg(test)]
+            let row_instant = consent_test_seam::row_instant(&current.approval_nonce, row_instant);
+            if row_instant >= parts.deadline
+                || row_ms < parts.receipt.issued_at_unix_ms()
+                || row_ms >= parts.receipt.expires_at_unix_ms()
+            {
+                return Err(WalletError::Approval(ApprovalFailure::PresenceExpired));
+            }
+            let row = AuditEntry::new_mainnet_approval_attested(
+                current.kind.kind_name(),
+                gated_tool,
+                envelope_sha256_hex,
+                &current.approval_nonce,
+                surface.as_str(),
+                parts.receipt.request_id(),
+                binding.chain_id,
+                super::presence::presence_audit(&stored, &parts.receipt),
+            );
+            let written = audit.write(row, STRICT).map_err(|e| {
+                tracing::warn!(
+                    error = %e,
+                    approval_kind = current.kind.kind_name(),
+                    "mainnet approval attest: the consent sink refuses; nothing is persisted"
+                );
+                audit_writer_refusal(binding.profile_name, &e)
+            })?;
+            Ok((written, row_ms))
+        },
+    )
 }
 
 /// Maps a pending-store failure to its `approval.*` refusal.
@@ -1670,43 +1734,30 @@ fn attest_envelope_and_persist<const STRICT: bool>(
     audit: &mut ConsentAudit<'_>,
     surface: Surface,
     approver: &AttestedApprover,
+    credential: Option<&str>,
     now_ms: u64,
     envelope_sha256_hex: &str,
-    kind_name: &str,
     gated_tool: &str,
 ) -> Result<(Option<String>, Option<OutboxRowRef>), WalletError> {
-    let operator_credential_id_b64url = approver_matches_surface(surface, approver)?;
     if let Some(consistency) = classic_entry_summary(&entry.kind) {
         consistency?;
     }
-    let presented_sha256 = decode_sha256_hex(envelope_sha256_hex)?;
-    let attestation_blob = compute_attestation_v4(
+    let subject = decode_sha256_hex(envelope_sha256_hex)?;
+    persist_standard_consent::<STRICT>(
+        store,
+        entry,
         key,
         binding,
-        &entry.approval_nonce,
-        &presented_sha256,
-        &entry.process_uid,
-        &entry.attested_lifetime(),
-        approver,
-    );
-    let outbox_row = emit_attested_audit::<STRICT>(
         audit,
-        binding.profile_name,
-        kind_name,
-        gated_tool,
-        Some(envelope_sha256_hex.to_owned()),
-        &entry.approval_nonce,
         surface,
-        operator_credential_id_b64url,
-    )?;
-    record_attestation_on_store(
-        store,
-        &entry.approval_nonce,
-        attestation_blob,
         approver,
+        credential,
         now_ms,
-    )?;
-    Ok((Some(URL_SAFE_NO_PAD.encode(attestation_blob)), outbox_row))
+        subject,
+        Some(envelope_sha256_hex.to_owned()),
+        gated_tool,
+        AttestationPersistence::Entry,
+    )
 }
 
 /// Helper: records an HMAC attestation blob and its approver on the store
@@ -3061,6 +3112,546 @@ mod tests {
         ]
     }
 
+    fn standard_kind_transaction(kind: &str) {
+        let (_, entry) = every_attestable_kind()
+            .into_iter()
+            .find(|(name, _)| *name == kind)
+            .unwrap();
+        let (subject, digest, tool) = match &entry.kind {
+            ApprovalKind::PaymentSimulated {
+                envelope_sha256_hex,
+                ..
+            }
+            | ApprovalKind::TrustlineSimulated {
+                envelope_sha256_hex,
+                ..
+            }
+            | ApprovalKind::ClaimSimulated {
+                envelope_sha256_hex,
+                ..
+            } => (
+                decode_sha256_hex(envelope_sha256_hex).unwrap(),
+                Some(envelope_sha256_hex.clone()),
+                match kind {
+                    "PaymentSimulated" => "stellar_pay_commit",
+                    "TrustlineSimulated" => "stellar_trustline_commit",
+                    _ => "stellar_claim_commit",
+                },
+            ),
+            ApprovalKind::X402Payment { .. } => {
+                let subject = x402_stored_subject(&entry).unwrap();
+                (
+                    subject,
+                    Some(crate::hex::encode(&subject)),
+                    "stellar_x402_create_payment",
+                )
+            }
+            ApprovalKind::TrustlineClawbackOptIn {
+                network,
+                code,
+                issuer,
+            } => (
+                compute_trustline_clawback_opt_in_digest(network, code, issuer),
+                None,
+                "stellar_trustline_commit",
+            ),
+            ApprovalKind::RuleProposalSimulated {
+                proposal_sha256, ..
+            } => (
+                *proposal_sha256,
+                Some(crate::hex::encode(proposal_sha256)),
+                "stellar_rule_create_commit",
+            ),
+            ApprovalKind::MppChargeSimulated {
+                authorization_fingerprint,
+                prepared_artifact_hash,
+                ..
+            } => (
+                crate::approval::mpp::approval_subject(
+                    authorization_fingerprint,
+                    prepared_artifact_hash,
+                ),
+                Some(crate::hex::encode(prepared_artifact_hash)),
+                "stellar_mpp_charge_commit",
+            ),
+            _ => panic!("HMAC kind"),
+        };
+        for remote in [false, true] {
+            if remote && kind == "X402Payment" {
+                continue;
+            }
+            for strict in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().join("pending.toml");
+                let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+                store
+                    .insert(entry.clone(), entry.created_at_unix_ms)
+                    .unwrap();
+                let mut writer = test_audit_writer(&dir);
+                let approver = if remote {
+                    AttestedApprover::Remote {
+                        credential_id_b64url: "AQID".to_owned(),
+                    }
+                } else {
+                    AttestedApprover::Local
+                };
+                let surface = if remote {
+                    Surface::ServeRemote
+                } else {
+                    Surface::Cli
+                };
+                let (blob, row) = if strict {
+                    attest_and_persist_with_row(
+                        &mut store,
+                        &entry,
+                        &[42; 32],
+                        &binding(),
+                        surface,
+                        ConsentAudit::Writer(&mut writer),
+                        ConsentAuthorization::Standard(&approver),
+                        |_, _| panic!("HMAC kind"),
+                    )
+                    .unwrap()
+                } else {
+                    (
+                        attest_and_persist(
+                            &mut store,
+                            &entry,
+                            &[42; 32],
+                            &binding(),
+                            surface,
+                            ConsentAudit::Writer(&mut writer),
+                            ConsentAuthorization::Standard(&approver),
+                            |_, _| panic!("HMAC kind"),
+                        )
+                        .unwrap(),
+                        None,
+                    )
+                };
+                drop(store);
+                let reopened = PendingApprovalStore::open(path).unwrap();
+                let stored = reopened.get(&entry.approval_nonce).unwrap();
+                let expected = URL_SAFE_NO_PAD.encode(compute_attestation_v4(
+                    &[42; 32],
+                    &binding(),
+                    &entry.approval_nonce,
+                    &subject,
+                    &entry.process_uid,
+                    &entry.attested_lifetime(),
+                    &approver,
+                ));
+                assert_eq!(
+                    stored.attestation_blob_b64.as_deref(),
+                    Some(expected.as_str())
+                );
+                assert_eq!(stored.attestation_version, 4);
+                assert_eq!(stored.attested_approver.as_ref(), Some(&approver));
+                assert!(stored.mainnet_presence.is_none());
+                assert!(stored.consent_publication.is_none());
+                assert_eq!(blob, (kind != "TrustlineClawbackOptIn").then_some(expected));
+                assert!(row.is_none());
+                let rows: Vec<serde_json::Value> =
+                    std::fs::read_to_string(dir.path().join("audit/audit.jsonl"))
+                        .unwrap()
+                        .lines()
+                        .map(|line| serde_json::from_str(line).unwrap())
+                        .filter(|row: &serde_json::Value| row["tool"] == "approval.attested")
+                        .collect();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0]["kind"],
+                    if remote {
+                        "approval_attested_remote"
+                    } else {
+                        "approval_attested"
+                    }
+                );
+                assert_eq!(rows[0]["approval_kind"], kind);
+                assert_eq!(rows[0]["gated_tool"], tool);
+                assert_eq!(
+                    rows[0]["operator_credential_id_redacted"],
+                    if remote {
+                        serde_json::Value::String(crate::hex::encode(
+                            &crate::approval::envelope_sha256(b"AQID")[..4],
+                        ))
+                    } else {
+                        serde_json::Value::Null
+                    }
+                );
+                assert_eq!(
+                    rows[0]["envelope_sha256_hex"],
+                    serde_json::to_value(&digest).unwrap()
+                );
+            }
+        }
+    }
+
+    macro_rules! standard_kind_tests {
+        ($($name:ident => $kind:literal),+ $(,)?) => {$(
+            #[test]
+            fn $name() { standard_kind_transaction($kind); }
+        )+};
+    }
+
+    standard_kind_tests! {
+        standard_payment_bytes_and_row => "PaymentSimulated",
+        standard_claim_bytes_and_row => "ClaimSimulated",
+        standard_trustline_bytes_and_row => "TrustlineSimulated",
+        standard_x402_bytes_and_row => "X402Payment",
+        standard_clawback_bytes_and_row => "TrustlineClawbackOptIn",
+        standard_rule_bytes_and_row => "RuleProposalSimulated",
+        standard_mpp_bytes_and_row => "MppChargeSimulated",
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_consent_preserves_v5_blob_and_seal_policy() {
+        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
+        use crate::approval::witness::ApprovedKind;
+        use crate::audit_log::{KeyedAuditAccess, tip_anchor::InMemoryTipAnchorStore};
+        let fixture = MainnetConsentFixture::new("protected-bytes");
+        let policy = fixture.current_policy();
+        let mut entries: Vec<_> = [
+            ApprovedKind::Payment,
+            ApprovedKind::Claim,
+            ApprovedKind::Trustline,
+            ApprovedKind::X402Payment,
+        ]
+        .into_iter()
+        .map(|kind| fixture.entry(kind, DEFAULT_TTL_MS))
+        .collect();
+        entries.push(
+            PendingApproval::new_trustline_clawback_opt_in_pending(
+                MAINNET_CHAIN_ID.to_owned(),
+                "USD".to_owned(),
+                USDC_ISSUER.to_owned(),
+                process_uid_for_attestation().unwrap(),
+                DEFAULT_TTL_MS,
+            )
+            .unwrap(),
+        );
+        for entry in entries {
+            for strict in [false, true] {
+                for queued in [false, true] {
+                    let dir = TempDir::new().unwrap();
+                    let path = dir.path().join("pending.toml");
+                    let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+                    store
+                        .insert(entry.clone(), entry.created_at_unix_ms)
+                        .unwrap();
+                    let anchor = std::sync::Arc::new(InMemoryTipAnchorStore::new());
+                    let log = dir.path().join("audit.jsonl");
+                    let mut writer = AuditWriter::open(
+                        log.clone(),
+                        Some(KeyedAuditAccess::new(
+                            Zeroizing::new(ATTESTATION_KEY),
+                            anchor.clone(),
+                        )),
+                    )
+                    .unwrap();
+                    let outbox =
+                        AuditOutbox::for_log_keyed(&log, anchor, Zeroizing::new(ATTESTATION_KEY));
+                    let sink = if queued {
+                        ConsentAudit::Outbox(&outbox)
+                    } else {
+                        ConsentAudit::Writer(&mut writer)
+                    };
+                    let auth = ConsentAuthorization::Mainnet {
+                        presence: fixture.presence(&entry, &policy),
+                        policy: &policy,
+                    };
+                    let (surfaced, row) = if strict {
+                        attest_and_persist_with_row(
+                            &mut store,
+                            &entry,
+                            &ATTESTATION_KEY,
+                            &fixture.binding(),
+                            Surface::Cli,
+                            sink,
+                            auth,
+                            |_, _| panic!("no grant"),
+                        )
+                        .unwrap()
+                    } else {
+                        (
+                            attest_and_persist(
+                                &mut store,
+                                &entry,
+                                &ATTESTATION_KEY,
+                                &fixture.binding(),
+                                Surface::Cli,
+                                sink,
+                                auth,
+                                |_, _| panic!("no grant"),
+                            )
+                            .unwrap(),
+                            None,
+                        )
+                    };
+                    drop(store);
+                    let reopened = PendingApprovalStore::open(path).unwrap();
+                    let stored = reopened.get(&entry.approval_nonce).unwrap();
+                    let subject =
+                        super::super::mainnet_consent_subject(&entry, &fixture.binding()).unwrap();
+                    let expected = compute_attestation_v5(
+                        &ATTESTATION_KEY,
+                        &fixture.binding(),
+                        &entry.approval_nonce,
+                        &subject,
+                        &entry.process_uid,
+                        &entry.attested_lifetime(),
+                        stored.attested_approver.as_ref().unwrap(),
+                        stored.mainnet_presence.as_ref().unwrap(),
+                    );
+                    assert_eq!(
+                        stored.attestation_blob_b64.as_deref(),
+                        Some(URL_SAFE_NO_PAD.encode(expected).as_str())
+                    );
+                    assert_eq!(stored.attestation_version, 5);
+                    let clawback =
+                        matches!(entry.kind, ApprovalKind::TrustlineClawbackOptIn { .. });
+                    assert_eq!(surfaced.is_some(), !clawback);
+                    assert_eq!(row.is_some(), strict && queued);
+                    assert_eq!(stored.consent_publication.is_some(), strict && !clawback);
+                    if strict && !clawback {
+                        let publication = super::super::verify_consent_publication(
+                            stored,
+                            &ATTESTATION_KEY,
+                            &fixture.binding(),
+                        )
+                        .unwrap();
+                        assert_eq!(publication.outbox_row(), row.as_ref());
+                        assert_eq!(publication.is_direct_anchored(), !queued);
+                    }
+                }
+            }
+        }
+    }
+
+    fn protected_row_clock_case(case: &str) {
+        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
+        use crate::approval::presence::{issue_mainnet_presence, verify_mainnet_presence};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let fixture = MainnetConsentFixture::new("row-clock");
+        let policy = fixture.current_policy();
+        let entry = fixture.payment(DEFAULT_TTL_MS);
+        let issued = entry.created_at_unix_ms + 1;
+        let instant = std::time::Instant::now();
+        let pending = issue_mainnet_presence(
+            &entry,
+            &fixture.binding(),
+            &policy,
+            &MainnetConsentFixture::origin(),
+            issued,
+            instant,
+        )
+        .unwrap();
+        let assertion = MainnetConsentFixture::sign(
+            &stellar_agent_test_support::webauthn::fixture_authenticator(),
+            &pending,
+        );
+        let presence = verify_mainnet_presence(
+            pending,
+            MainnetConsentFixture::input(&assertion),
+            issued,
+            instant,
+        )
+        .unwrap();
+        let expires = issued + crate::approval::presence::MAINNET_PRESENCE_CHALLENGE_TTL_MS;
+        let row_time = match case {
+            "before" => issued - 1,
+            "start" => issued,
+            "last" => expires - 1,
+            "end" => expires,
+            "monotonic" => issued,
+            _ => panic!("clock case"),
+        };
+        if case == "monotonic" {
+            consent_test_seam::advance_clock(
+                &entry.approval_nonce,
+                instant + std::time::Duration::from_millis(expires - issued),
+            );
+        }
+        let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+        store.insert(entry.clone(), issued).unwrap();
+        let before = std::fs::read(fixture.store_path()).unwrap();
+        let mut writer = fixture.audit_writer();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let _clock = timefmt::test_clock::install(Arc::new(timefmt::MockClock::new(move || {
+            Ok(if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                issued
+            } else {
+                row_time
+            })
+        })));
+        let result = attest_and_persist_with_row(
+            &mut store,
+            &entry,
+            &ATTESTATION_KEY,
+            &fixture.binding(),
+            Surface::Cli,
+            ConsentAudit::Writer(&mut writer),
+            ConsentAuthorization::Mainnet {
+                presence,
+                policy: &policy,
+            },
+            |_, _| panic!("value consent"),
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "preparation and pre-row clocks"
+        );
+        if matches!(case, "start" | "last") {
+            result.unwrap();
+            assert!(
+                store
+                    .get(&entry.approval_nonce)
+                    .unwrap()
+                    .consent_publication
+                    .is_some()
+            );
+        } else {
+            assert_eq!(result.unwrap_err().code(), "approval.presence_expired");
+            drop(store);
+            assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
+            let rows = std::fs::read_to_string(fixture.audit_path()).unwrap();
+            assert!(!rows.contains("approval_attested"));
+        }
+    }
+
+    macro_rules! protected_row_clock_tests {
+        ($($name:ident => $case:literal),+ $(,)?) => {$(
+            #[test]
+            #[serial_test::serial]
+            fn $name() { protected_row_clock_case($case); }
+        )+};
+    }
+
+    protected_row_clock_tests! {
+        protected_row_refuses_before_issue => "before",
+        protected_row_accepts_issue_equality => "start",
+        protected_row_accepts_before_expiry => "last",
+        protected_row_refuses_expiry_equality => "end",
+        protected_row_refuses_monotonic_equality => "monotonic",
+    }
+
+    #[test]
+    fn standard_transaction_keeps_its_captured_clock() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        let entry = make_entry(DEFAULT_TTL_MS);
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pending.toml");
+        let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+        store
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        let now = Arc::new(AtomicU64::new(entry.created_at_unix_ms));
+        let clock = now.clone();
+        let _clock = timefmt::test_clock::install(Arc::new(timefmt::MockClock::new(move || {
+            Ok(clock.load(Ordering::SeqCst))
+        })));
+        let expires = entry.expires_at_unix_ms;
+        consent_test_seam::on_written(&path, move || now.store(expires, Ordering::SeqCst));
+        let mut writer = test_audit_writer(&dir);
+        let (blob, row) = attest_and_persist_with_row(
+            &mut store,
+            &entry,
+            &[42; 32],
+            &binding(),
+            Surface::Cli,
+            ConsentAudit::Writer(&mut writer),
+            ConsentAuthorization::Standard(&AttestedApprover::Local),
+            |_, _| panic!("value consent"),
+        )
+        .unwrap();
+        assert!(blob.is_some());
+        assert!(row.is_none());
+        drop(store);
+        let reopened = PendingApprovalStore::open(path).unwrap();
+        assert_eq!(
+            reopened
+                .get(&entry.approval_nonce)
+                .unwrap()
+                .attestation_blob_b64,
+            blob
+        );
+        assert_eq!(consent_rows(&dir).len(), 1);
+    }
+
+    #[test]
+    fn standard_transaction_crashes_leave_whole_images() {
+        use super::super::store::persist_test_seam::{self, Step};
+        for (kind, entry) in every_attestable_kind() {
+            if matches!(entry.kind, ApprovalKind::ToolsetFirstInvokeGate { .. }) {
+                continue;
+            }
+            for step in [
+                None,
+                Some(Step::TemporarySynced),
+                Some(Step::Renamed),
+                Some(Step::FileSynced),
+            ] {
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().join("pending.toml");
+                let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+                store
+                    .insert(entry.clone(), entry.created_at_unix_ms)
+                    .unwrap();
+                let before = std::fs::read(&path).unwrap();
+                let stop = || panic!("interrupted at persistence boundary");
+                if let Some(step) = step {
+                    persist_test_seam::on_step(&path, step, stop);
+                } else {
+                    consent_test_seam::on_written(&path, stop);
+                }
+                let mut writer = test_audit_writer(&dir);
+                let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    attest_and_persist(
+                        &mut store,
+                        &entry,
+                        &[42; 32],
+                        &binding(),
+                        Surface::Cli,
+                        ConsentAudit::Writer(&mut writer),
+                        ConsentAuthorization::Standard(&AttestedApprover::Local),
+                        |_, _| panic!("no grant"),
+                    )
+                }));
+                let interruption =
+                    attempt.expect_err("the common transaction reaches the boundary");
+                assert_eq!(
+                    interruption.downcast_ref::<&str>(),
+                    Some(&"interrupted at persistence boundary"),
+                    "{kind}, {step:?}"
+                );
+                drop(store);
+                let reopened = PendingApprovalStore::open(path.clone()).unwrap();
+                let stored = reopened.get(&entry.approval_nonce).unwrap();
+                let replaced = matches!(step, Some(Step::Renamed | Step::FileSynced));
+                assert_eq!(
+                    stored.attestation_blob_b64.is_some(),
+                    replaced,
+                    "{kind}, {step:?}"
+                );
+                assert_eq!(stored.attested_approver.is_some(), replaced);
+                assert!(stored.mainnet_presence.is_none());
+                assert!(stored.consent_publication.is_none());
+                assert_eq!(consent_rows(&dir).len(), 1);
+                if !replaced {
+                    assert_eq!(std::fs::read(path).unwrap(), before);
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_attester_returns_the_queued_reference() {
         for (kind, entry) in every_attestable_kind() {
@@ -4031,6 +4622,176 @@ mod tests {
         }
     }
 
+    /// Every wrapper compares the caller with the signed presence before audit waits.
+    fn caller_snapshot_case(field: &str) {
+        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
+        use crate::audit_log::{KeyedAuditAccess, tip_anchor::InMemoryTipAnchorStore};
+        let fixture = MainnetConsentFixture::new("caller-snapshot");
+        let policy = fixture.current_policy();
+        for mode in 0..7 {
+            let mut caller = fixture.payment(DEFAULT_TTL_MS);
+            let mut entry = caller.clone();
+            match field {
+                "uid" => caller.process_uid.push('9'),
+                "created" => caller.created_at_unix_ms -= 1,
+                "expires" => caller.expires_at_unix_ms += 1,
+                "subject" => caller.subject_kind = SubjectKind::IntentDigest,
+                "kind" => caller.kind = classic_entries().pop().unwrap().1.kind,
+                "x402" => entry.kind = MainnetConsentFixture::x402(DEFAULT_TTL_MS).kind,
+                "clawback" => {
+                    entry.kind = ApprovalKind::TrustlineClawbackOptIn {
+                        network: MAINNET_CHAIN_ID.to_owned(),
+                        code: "USD".to_owned(),
+                        issuer: USDC_ISSUER.to_owned(),
+                    }
+                }
+                "matching" => {}
+                _ => panic!("unknown snapshot field"),
+            }
+            let presence = fixture.presence(&entry, &policy);
+            let admission = matches!(mode, 2 | 3 | 6).then(|| fixture.authority().admit().unwrap());
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("pending.toml");
+            let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+            store
+                .insert(entry.clone(), entry.created_at_unix_ms)
+                .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let mut writer = AuditWriter::open(
+                dir.path().join("audit/audit.jsonl"),
+                Some(KeyedAuditAccess::new(
+                    Zeroizing::new(ATTESTATION_KEY),
+                    std::sync::Arc::new(InMemoryTipAnchorStore::new()),
+                )),
+            )
+            .unwrap();
+            if field != "matching" {
+                writer.set_appends_before_fault(Some(0));
+                assert!(
+                    writer.prepare_entry().is_err(),
+                    "the audit preparation must refuse"
+                );
+            }
+            let result = if mode < 4 {
+                let authorization = match admission.as_ref() {
+                    Some(admission) => ConsentAuthorization::MainnetAdmitted {
+                        presence,
+                        policy: &policy,
+                        admission,
+                    },
+                    None => ConsentAuthorization::Mainnet {
+                        presence,
+                        policy: &policy,
+                    },
+                };
+                if mode % 2 == 0 {
+                    attest_and_persist(
+                        &mut store,
+                        &caller,
+                        &ATTESTATION_KEY,
+                        &fixture.binding(),
+                        Surface::Cli,
+                        ConsentAudit::Writer(&mut writer),
+                        authorization,
+                        |_, _| panic!("a value consent does not grant toolsets"),
+                    )
+                    .map(|_| ())
+                } else {
+                    attest_and_persist_with_row(
+                        &mut store,
+                        &caller,
+                        &ATTESTATION_KEY,
+                        &fixture.binding(),
+                        Surface::Cli,
+                        ConsentAudit::Writer(&mut writer),
+                        authorization,
+                        |_, _| panic!("a value consent does not grant toolsets"),
+                    )
+                    .map(|_| ())
+                }
+            } else if let Some(admission) = admission.as_ref() {
+                attest_mainnet_confirmation_admitted_with_row(
+                    &mut store,
+                    &caller,
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    ConsentAudit::Writer(&mut writer),
+                    "stellar_pay",
+                    &policy,
+                    presence,
+                    admission,
+                )
+                .map(|_| ())
+            } else if mode == 4 {
+                attest_mainnet_confirmation(
+                    &mut store,
+                    &caller,
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    ConsentAudit::Writer(&mut writer),
+                    "stellar_pay",
+                    &policy,
+                    presence,
+                )
+            } else {
+                attest_mainnet_confirmation_with_row(
+                    &mut store,
+                    &caller,
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    ConsentAudit::Writer(&mut writer),
+                    "stellar_pay",
+                    &policy,
+                    presence,
+                )
+                .map(|_| ())
+            };
+            if field == "matching" {
+                result.unwrap();
+                assert!(
+                    store
+                        .get(&entry.approval_nonce)
+                        .unwrap()
+                        .attestation_blob_b64
+                        .is_some()
+                );
+                assert_eq!(consent_rows(&dir).len(), 1);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "approval.presence_changed",
+                    "{field}, wrapper {mode}"
+                );
+                assert!(consent_rows(&dir).is_empty(), "{field}, wrapper {mode}");
+                drop(store);
+                assert_eq!(
+                    std::fs::read(path).unwrap(),
+                    before,
+                    "{field}, wrapper {mode}"
+                );
+            }
+        }
+    }
+
+    macro_rules! caller_snapshot_tests {
+        ($($name:ident => $field:literal),+ $(,)?) => {$(
+            #[test]
+            #[serial_test::serial]
+            fn $name() { caller_snapshot_case($field); }
+        )+};
+    }
+
+    caller_snapshot_tests! {
+        caller_presence_uid_must_match => "uid",
+        caller_presence_creation_must_match => "created",
+        caller_presence_expiry_must_match => "expires",
+        caller_presence_subject_convention_must_match => "subject",
+        caller_presence_kind_must_match => "kind",
+        caller_presence_x402_substitution_refuses => "x402",
+        caller_presence_clawback_substitution_refuses => "clawback",
+        matching_caller_presence_reaches_every_wrapper => "matching",
+    }
+
     /// An intent ceremony on an intent-digest record stores version 6. An
     /// intent ceremony on an envelope record, an envelope ceremony on an
     /// intent record, and a subject-kind edit before the attest each refuse
@@ -4115,6 +4876,22 @@ mod tests {
                     result.unwrap();
                     assert_eq!(recorded.attestation_version, 6, "{label}");
                     assert_eq!(recorded.subject_kind, SubjectKind::IntentDigest, "{label}");
+                    let receipt = recorded.mainnet_presence.as_ref().unwrap();
+                    let expected = compute_attestation_v6(
+                        &ATTESTATION_KEY,
+                        &fixture.binding(),
+                        &challenged.approval_nonce,
+                        intent.digest().as_bytes(),
+                        &challenged.process_uid,
+                        &challenged.attested_lifetime(),
+                        recorded.attested_approver.as_ref().unwrap(),
+                        receipt,
+                    );
+                    assert_eq!(
+                        recorded.attestation_blob_b64.as_deref(),
+                        Some(URL_SAFE_NO_PAD.encode(expected).as_str()),
+                        "{label}: the signed bytes keep their layout"
+                    );
                     assert_eq!(consent_rows(&dir).len(), 1, "{label}");
                 }
                 Some(code) => {

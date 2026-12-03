@@ -4801,9 +4801,6 @@ async fn mainnet_proof_gate(
     operation: Option<stellar_agent_network::policy_state::OperationId>,
     tool_name: &'static str,
 ) -> Result<stellar_agent_core::approval::witness::ApprovalWitness, rmcp::model::CallToolResult> {
-    use stellar_agent_network::policy_state::approvals::{
-        ApprovalStatus, VerifiedConsentDelivery, require_consent_evidence_time,
-    };
     let profile_name = server.profile_name_for_approval();
     // Preserve the key-loader's indistinguishable rendering and operator diagnostics.
     let _key = load_attestation_key(server.security_profile())?;
@@ -4852,35 +4849,13 @@ async fn mainnet_proof_gate(
     }
     #[cfg(all(test, feature = "mainnet-write"))]
     tests::mainnet::delivery_fault(&profile_name);
-    let delivery = ApprovalStatus::new(&server.window_store, server.security_profile())
-        .consent_delivery(&witness)
-        .map_err(|_| approval_required_indistinguishable(&profile_name))?;
-    let (identity, reference) = match &delivery {
-        VerifiedConsentDelivery::Unenforced => return Ok(witness),
-        VerifiedConsentDelivery::Queued {
-            identity,
-            reference,
-        } => (identity, Some(reference)),
-        VerifiedConsentDelivery::DirectAnchored { identity }
-        | VerifiedConsentDelivery::Ended { identity } => (identity, None),
-    };
-    let checked = (|| -> Result<(), stellar_agent_core::WalletError> {
-        let (writer, _readiness) = server.write_audit()?;
-        let mut writer = writer.lock().map_err(|_| {
-            stellar_agent_core::WalletError::from(
-                stellar_agent_core::error::ValidationError::AuditWriterOpenFailed {
-                    profile: profile_name.clone(),
-                },
-            )
-        })?;
-        let floor = stellar_agent_core::audit_log::require_consent_delivered(
-            &mut writer,
-            identity,
-            reference,
-            &profile_name,
-        )?;
-        require_consent_evidence_time(&witness, floor)
-    })();
+    let checked = stellar_agent_network::operation_entry::require_consent_delivery(
+        &server.window_store,
+        server.security_profile(),
+        &profile_name,
+        &witness,
+        || server.write_audit(),
+    );
     checked.map_err(|error| {
         if matches!(
             error,
@@ -14218,6 +14193,42 @@ pub(crate) mod tests {
             });
             if let Some((_, fault)) = fault {
                 fault();
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn mcp_shared_delivery_refusal_precedes_seed() {
+            use stellar_agent_core::approval::witness::ApprovedKind;
+            use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
+            use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            for tool in Tool::ALL {
+                let run = ClassicRun::unconsented(tool).await;
+                run.canonical_delivery_fixture(true, false).unwrap();
+                let name = run.f.server.profile_name_for_approval();
+                let kind = match tool {
+                    Tool::Pay | Tool::CreateAccount => ApprovedKind::Payment,
+                    Tool::Claim => ApprovedKind::Claim,
+                    Tool::Trustline => ApprovedKind::Trustline,
+                };
+                let _enabled = ConsentEvidenceEnforcementGuard::new(&name, kind);
+                let fault = refuse_once(&name, Stage::Delivery);
+                let mut args = run.args.clone();
+                for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                    args.as_object_mut().unwrap().remove(field);
+                }
+                let result = run.commit_with(args).await;
+                assert!(fault.was_used(), "the shared delivery boundary ran");
+                assert_eq!(
+                    result["error"]["code"], "policy.approval_required",
+                    "{result}"
+                );
+                assert_eq!(run.seed_reads(), 0);
+                assert!(run.control.sent().is_empty());
             }
         }
 

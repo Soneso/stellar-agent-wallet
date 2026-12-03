@@ -114,6 +114,74 @@ pub(super) fn publish(
     reference
 }
 
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn shared_delivery_requires_the_full_queued_reference() {
+    for field in ["g", "s", "digest"] {
+        let mut fx = Fx::new(300_000);
+        let name = fx.fixture.name().to_owned();
+        let (mut writer, outbox) = keyed_evidence(fx.fixture.profile(), &name);
+        let reference = publish(&mut fx, &mut writer, &outbox, true).unwrap();
+        let _enabled = ConsentEvidenceEnforcementGuard::new(&name, fx.witness.kind());
+        assert!(matches!(
+            ApprovalStatus::new(&fx.store, fx.fixture.profile())
+                .consent_delivery(&fx.witness)
+                .unwrap(),
+            VerifiedConsentDelivery::Queued { .. }
+        ));
+        let writer = Arc::new(Mutex::new(writer));
+        crate::operation_entry::require_consent_delivery(
+            &fx.store,
+            fx.fixture.profile(),
+            &name,
+            &fx.witness,
+            || Ok((writer.clone(), ())),
+        )
+        .unwrap();
+        let mut changed = serde_json::to_value(reference).unwrap();
+        changed[field] = match field {
+            "g" => (reference.generation() + 1).into(),
+            "s" => (reference.sequence() + 1).into(),
+            "digest" => format!("sha256:{}", "00".repeat(32)).into(),
+            _ => unreachable!(),
+        };
+        fx.edit(|wire| {
+            wire.approvals.as_mut().unwrap().records[0]
+                .consent
+                .as_mut()
+                .unwrap()
+                .payload
+                .as_mut()
+                .unwrap()
+                .outbox_row = Some(serde_json::from_value(changed).unwrap());
+        });
+        let delivery = ApprovalStatus::new(&fx.store, fx.fixture.profile())
+            .consent_delivery(&fx.witness)
+            .unwrap();
+        match delivery {
+            VerifiedConsentDelivery::Queued {
+                reference: altered, ..
+            } => {
+                assert_ne!(altered, reference, "{field}");
+            }
+            other => panic!("expected queued consent, got {other:?}"),
+        }
+        let checked = crate::operation_entry::require_consent_delivery(
+            &fx.store,
+            fx.fixture.profile(),
+            &name,
+            &fx.witness,
+            || Ok((writer.clone(), ())),
+        );
+        assert_eq!(
+            checked.unwrap_err().code(),
+            "approval.consent_undelivered",
+            "{field}"
+        );
+    }
+}
+
 fn holds(outbox: &AuditOutbox, id: &[u8; 32]) -> bool {
     outbox.evidence().unwrap().unwrap().holds_record(id)
 }
@@ -811,7 +879,6 @@ fn every_enforced_kind_reads_the_floor() {
             "{kind:?}: the kind is listed"
         );
         assert!(enforces_any_kind(&name), "{kind:?}");
-        #[cfg(feature = "mainnet-write")]
         assert_eq!(
             fx.store
                 .approval_decision_time(fx.fixture.profile(), &fx.facts.nonce, now)
@@ -819,15 +886,214 @@ fn every_enforced_kind_reads_the_floor() {
             now + 1_000,
             "{kind:?}: the header decides at the floor"
         );
+        for wall in [now + 999, now + 1_000, now + 1_001] {
+            assert_eq!(
+                fx.store
+                    .approval_decision_time(fx.fixture.profile(), &fx.facts.nonce, wall)
+                    .unwrap(),
+                wall.max(now + 1_000),
+                "{kind:?}: wall and evidence use the later time"
+            );
+        }
+        advance_floor(fx.fixture.profile(), &name, now + 2_000);
+        assert_eq!(
+            fx.store
+                .approval_decision_time(fx.fixture.profile(), &fx.facts.nonce, now)
+                .unwrap(),
+            now + 2_000,
+            "{kind:?}: each call reads the new floor"
+        );
+        assert_eq!(
+            fx.store
+                .approval_decision_time(fx.fixture.profile(), "another-nonce", now)
+                .unwrap(),
+            now,
+            "{kind:?}: unrelated approvals do not select a floor"
+        );
         corrupt_evidence(fx.fixture.profile());
         assert!(
-            consent_evidence_maintenance(&fx.store, fx.fixture.profile()).is_err(),
+            matches!(
+                fx.store
+                    .approval_decision_time(fx.fixture.profile(), &fx.facts.nonce, now),
+                Err(WindowStoreError::Keyring { .. })
+            ),
+            "{kind:?}: corrupt evidence remains a storage refusal"
+        );
+        assert_eq!(
+            consent_evidence_maintenance(&fx.store, fx.fixture.profile())
+                .unwrap_err()
+                .code(),
+            "audit.outbox_evidence_unusable",
             "{kind:?}: maintenance reads the evidence"
         );
     }
     for &kind in ENFORCED_KINDS {
         assert!(consent_evidence_enforced(kind));
         assert!(enforces_any_kind("unguarded"), "{kind:?}");
+    }
+}
+
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn decision_time_selects_the_records_enforced_kind() {
+    for kind in ENFORCED_KINDS {
+        let mut fx = Fx::new(300_000);
+        fx.unpublished = None;
+        fx.open();
+        fx.edit(|wire| wire.approvals.as_mut().unwrap().records[0].kind = *kind);
+        let name = fx.fixture.name();
+        let _evidence = keyed_evidence(fx.fixture.profile(), name);
+        corrupt_evidence(fx.fixture.profile());
+        let _disabled = ConsentEvidenceDisableGuard::every_kind(name);
+        let other = if *kind == ApprovedKind::Payment {
+            ApprovedKind::Claim
+        } else {
+            ApprovedKind::Payment
+        };
+        let _enabled = ConsentEvidenceEnforcementGuard::new(name, other);
+        assert!(enforces_any_kind(name));
+        assert_eq!(
+            fx.store
+                .approval_decision_time(fx.fixture.profile(), &fx.facts.nonce, 123)
+                .unwrap(),
+            123
+        );
+    }
+}
+
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn decision_time_reads_protected_storage_and_absent_ownership() {
+    use super::super::operations::OperationProvenance;
+    use super::super::store::ChainScope;
+    use stellar_agent_core::audit_log::TipAnchorStore;
+    use stellar_agent_core::profile::{ProtectionSetting, caip2::Caip2};
+    for protected_testnet in [false, true] {
+        let mut fx = Fx::new(300_000);
+        fx.unpublished = None;
+        fx.open();
+        let mut profile = if protected_testnet {
+            Profile::builder_testnet_named(
+                fx.fixture.name(),
+                "stellar-agent-signer-approvals",
+                "acct",
+                "nonce",
+                "acct",
+            )
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build()
+        } else {
+            fx.fixture.profile().clone()
+        };
+        profile.policy_window_state_key_id =
+            fx.fixture.profile().policy_window_state_key_id.clone();
+        profile.audit_log_path = fx.fixture.profile().audit_log_path.clone();
+        profile.audit_log_hash_chain_key_id =
+            fx.fixture.profile().audit_log_hash_chain_key_id.clone();
+        let name = fx.fixture.name();
+        let empty_profile = Profile::builder_testnet_named(
+            "empty-decision",
+            "empty-decision",
+            "acct",
+            "nonce",
+            "acct",
+        )
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .build();
+        let empty = PersistedWindowStore::for_profile("empty-decision");
+        assert_eq!(
+            empty
+                .approval_decision_time(&empty_profile, "absent", 123)
+                .unwrap(),
+            123
+        );
+        assert!(!empty.path().exists(), "an absent image remains absent");
+        let mut wire = fx.wire();
+        if protected_testnet {
+            let origin = OperationProvenance::for_requirements(profile.protection_requirements());
+            wire.chain_scope = Some(ChainScope::for_chain(Caip2::Testnet));
+            wire.approvals.as_mut().unwrap().records[0].provenance = Some(origin);
+            let operation = &mut wire.operations.as_mut().unwrap().records[0];
+            operation.chain_id = Caip2::Testnet;
+            operation.provenance = Some(origin);
+        }
+        store_audit_key(&profile);
+        let access =
+            crate::keyring::keyed_audit_access(&profile, name, BindingCheck::Enforce).unwrap();
+        let _writer = AuditWriter::open(profile.audit_log_path.clone(), Some(access)).unwrap();
+        let now = fx.witness.consent_at_ms();
+        for kind in ENFORCED_KINDS {
+            wire.approvals.as_mut().unwrap().records[0].kind = *kind;
+            fx.store.seal_unchecked_for_test(&profile, &wire);
+            assert!(fx.store.read_for_inspection(&profile).unwrap().is_some());
+            assert_eq!(
+                fx.store
+                    .approval_decision_time(&profile, &fx.facts.nonce, now)
+                    .unwrap(),
+                now
+            );
+        }
+        let anchors = crate::keyring::KeyringTipAnchorStore::new(
+            &profile.audit_log_hash_chain_key_id,
+            &profile.audit_log_path,
+        );
+        anchors
+            .store_outbox_owner_state(
+                1,
+                &stellar_agent_core::audit_log::outbox::test_seam::owner_value(1, None),
+            )
+            .unwrap();
+        assert_eq!(
+            fx.store
+                .approval_decision_time(&profile, &fx.facts.nonce, now)
+                .unwrap(),
+            now
+        );
+        for slot in [0, 1] {
+            let mut path = outbox_path(&profile.audit_log_path).into_os_string();
+            path.push(format!(".evidence.{slot}"));
+            std::fs::write(&path, b"orphan slot").unwrap();
+            assert!(matches!(
+                fx.store
+                    .approval_decision_time(&profile, &fx.facts.nonce, now),
+                Err(WindowStoreError::Keyring { .. })
+            ));
+            std::fs::remove_file(path).unwrap();
+        }
+        let queue = outbox_path(&profile.audit_log_path);
+        std::fs::write(
+            &queue,
+            stellar_agent_core::audit_log::outbox::test_seam::fence_line(1),
+        )
+        .unwrap();
+        assert!(matches!(
+            fx.store
+                .approval_decision_time(&profile, &fx.facts.nonce, now),
+            Err(WindowStoreError::Keyring { .. })
+        ));
+        assert_eq!(
+            fx.store
+                .approval_decision_time(&profile, "missing-nonce", now)
+                .unwrap(),
+            now
+        );
+        std::fs::write(fx.store.path(), b"corrupt authenticated image").unwrap();
+        assert!(matches!(
+            fx.store
+                .approval_decision_time(&profile, &fx.facts.nonce, now),
+            Err(WindowStoreError::MainnetStateUnverifiable {
+                defect: crate::policy_state::StateDefect::Malformed
+            })
+        ));
+        let _disabled = ConsentEvidenceDisableGuard::every_kind(name);
+        assert_eq!(
+            fx.store
+                .approval_decision_time(&profile, &fx.facts.nonce, now)
+                .unwrap(),
+            now
+        );
     }
 }
 

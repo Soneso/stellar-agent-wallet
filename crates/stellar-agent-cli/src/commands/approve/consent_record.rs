@@ -92,9 +92,8 @@ impl ConsentRecording for DurableConsents {
     /// Reads the record that names the consent's nonce, then commits the
     /// consent under the window lock alone; the commit checks the witness
     /// against the record. A verified publication handoff supplies the
-    /// delivery and the queued reference. An entry without a record keeps the
-    /// path of an approval prepared before records existed, so nothing is
-    /// written.
+    /// delivery and the queued reference, and requires a durable record.
+    /// Compatibility consent without a record succeeds without writing.
     fn complete(&self, consent: VerifiedConsent, row: ConsentRowSource) -> Result<(), WalletError> {
         let payload = ConsentPayload::new(
             consent.attestation,
@@ -289,6 +288,30 @@ mod tests {
         .unwrap();
         assert!(reference.is_none(), "the direct writer anchors the row");
         store.get(&f.entry.approval_nonce).unwrap().clone()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn durable_consents_uses_shared_completion_refusal() {
+        use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
+        let mut f = Fixture::new();
+        let _published = publish(&mut f, true).await;
+        for _ in 0..2 {
+            let fault = refuse_once(f.core.name(), Stage::Completion);
+            assert_eq!(approve(&f, &f.entry), Outcome::Unavailable);
+            assert!(fault.was_used());
+            assert!(f.view().record.consent.is_none());
+            let pending = PendingApprovalStore::open(f.core.store_path()).unwrap();
+            assert!(
+                pending
+                    .get(&f.entry.approval_nonce)
+                    .unwrap()
+                    .consent_publication
+                    .is_some()
+            );
+            assert_eq!(attested_rows(&f), 1);
+        }
     }
 
     /// The window file's bytes.
