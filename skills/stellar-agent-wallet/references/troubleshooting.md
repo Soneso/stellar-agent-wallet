@@ -429,8 +429,8 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `reset.approvals_pending` | Pending approvals prevent reset until each ends. |
 | `profile.reset_window_state_signature_invalid` | The owner's signature does not verify over this reset. Run the reset again with the selected owner's seed in `--owner-secret-env`. |
 | `policy.reset_consent_replayed` | The latest reset already consumes this request id. Run the reset again; each run signs a fresh reset statement with a fresh request id. |
-| `approval.presence_required` | Mainnet consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page. |
-| `approval.presence_policy_unavailable` | The current owner-signed mainnet policy cannot be verified, lists no approval credential, or changed since the consent was recorded. |
+| `approval.presence_required` | Protected consent requires a verified assertion from an approval credential in the owner-signed policy. Protected testnet refuses `approve --yes` with this code before store access. |
+| `approval.presence_policy_unavailable` | The current owner-signed protected policy cannot be verified, lists no approval credential, or changed since the consent was recorded. |
 | `approval.presence_policy_busy` | `approval.presence_policy_busy` means the required policy-state lock stays busy; the listener returns retriable HTTP 503 `store_busy`; retry the operation. |
 | `approval.listener_policy_stale` | The approval listener serves an earlier owner-signed mainnet policy; restart it under the current policy. |
 | `approval.origin_signed_remote` | The owner-signed policy serves mainnet consent at its approval origin; approve there. |

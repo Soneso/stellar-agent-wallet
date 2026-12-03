@@ -1,5 +1,5 @@
-//! Tests of the mainnet presence ceremony: the challenge, the assertion
-//! checks, the receipt, the attester's mainnet path and the stored record.
+//! Tests of the protected presence ceremony: the challenge, the assertion
+//! checks, the receipt, the attester's protected path and the stored record.
 
 #![allow(
     clippy::unwrap_used,
@@ -43,6 +43,527 @@ const ORIGIN: &str = "http://localhost:4100";
 const PROFILE: &str = "main";
 const ISSUER: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 
+#[test]
+#[serial]
+fn protected_presence_policy_scope_matches_actual_chain() {
+    use crate::profile::caip2::Caip2;
+    use crate::profile::protections::ProtectionSetting;
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        let fixture = MainnetConsentFixture::on_chain("scope-presence", chain);
+        let authority = fixture.authority();
+        let policy = authority.load_current().unwrap().into_policy();
+        assert_eq!(
+            policy.checked_requirements(),
+            Some(fixture.profile().protection_requirements())
+        );
+        let digest = policy.digest();
+        let fact_digest = policy.fact_digest();
+        assert!(authority.load_current_compare_only().unwrap().is(&policy));
+        for exclusive in [false, true] {
+            let admission = if exclusive {
+                authority.admit_exclusive()
+            } else {
+                authority.admit()
+            }
+            .unwrap();
+            let loaded = authority.load_admitted(&admission).unwrap();
+            assert!(loaded.is(&policy));
+            assert_eq!(loaded.policy().digest(), digest);
+            assert_eq!(loaded.policy().fact_digest(), fact_digest);
+        }
+        assert_eq!(
+            policy.with_engine_for_test(engine()).checked_requirements(),
+            policy.checked_requirements()
+        );
+        let entry = fixture.payment(DEFAULT_TTL_MS);
+        let binding = fixture.binding();
+        // A released projection has no receipt. Scope refusal still precedes payload decoding.
+        let facts = crate::approval::witness::ApprovalFacts::new(
+            fixture.name().to_owned(),
+            chain,
+            crate::approval::witness::ApprovalRecordFacts {
+                id: [0; 32],
+                operation_id: [0; 16],
+                nonce: entry.approval_nonce.clone(),
+                disposition: crate::approval::witness::ApprovalDisposition::Pending,
+                consumed_at_ms: None,
+                revoked_at_ms: None,
+                kind: crate::approval::witness::ApprovedKind::Payment,
+                subject_kind: entry.subject_kind,
+                subject: [0; 32],
+                intent_digest: [0; 32],
+                created_at_ms: entry.created_at_unix_ms,
+                expires_at_ms: entry.expires_at_unix_ms,
+                rule_ttl_ms: DEFAULT_TTL_MS,
+                consent: None,
+            },
+        );
+        let pending = fixture.challenge(&entry, &policy);
+        let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+        let presence = verify_mainnet_presence(
+            pending,
+            MainnetConsentFixture::input(&assertion),
+            now_ms(),
+            Instant::now(),
+        )
+        .unwrap();
+        let receipt = presence.into_parts().receipt;
+        assert!(mainnet_consent_view_digest(&entry, &binding, &policy).is_ok());
+        assert!(mainnet_intent_consent_view_digest(&entry, &binding, &policy, None).is_ok());
+        let other_chain = if chain.is_mainnet() {
+            Caip2::Testnet
+        } else {
+            Caip2::Mainnet
+        };
+        let unbound = VerifiedPolicy::for_test(policy.digest(), policy.engine());
+        assert_eq!(unbound.checked_requirements(), None);
+        assert_eq!(
+            ListenerIdentity::capture(&unbound).unwrap_err().code(),
+            "approval.presence_policy_unavailable"
+        );
+        for (binding, policy, expected) in [
+            (
+                AttestationBinding::new(fixture.name(), other_chain.caip2_str()),
+                &policy,
+                "approval.presence_policy_unavailable",
+            ),
+            (
+                AttestationBinding::new("foreign", chain.caip2_str()),
+                &policy,
+                "approval.presence_policy_unavailable",
+            ),
+            (
+                fixture.binding(),
+                &unbound,
+                "approval.presence_policy_unavailable",
+            ),
+            (
+                AttestationBinding::new(fixture.name(), "stellar:futurenet"),
+                &policy,
+                "approval.binding_mismatch",
+            ),
+            (
+                AttestationBinding::new(fixture.name(), "STELLAR:TESTNET"),
+                &policy,
+                "approval.binding_mismatch",
+            ),
+        ] {
+            assert_eq!(
+                issue_mainnet_presence(&entry, &binding, policy, ORIGIN, now_ms(), Instant::now())
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+            let mut malformed_entry = entry.clone();
+            malformed_entry.subject_kind = crate::approval::subject::SubjectKind::IntentDigest;
+            assert_eq!(
+                issue_mainnet_intent_presence(
+                    &malformed_entry,
+                    &binding,
+                    policy,
+                    PresenceListener::Loopback(ORIGIN),
+                    None,
+                    now_ms(),
+                    Instant::now(),
+                )
+                .unwrap_err()
+                .code(),
+                expected,
+                "scope precedes an entry without its required intent",
+            );
+            assert_eq!(
+                mainnet_consent_view_digest(&entry, &binding, policy)
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+            assert_eq!(
+                mainnet_intent_consent_view_digest(&entry, &binding, policy, None)
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+            let mut malformed = receipt.clone();
+            malformed.version = 99;
+            assert_eq!(
+                verify_receipt(&entry, &malformed, &binding, policy, now_ms())
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+            assert_eq!(
+                verify_receipt_for_intent(&entry, &malformed, &binding, policy, None, now_ms())
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+            assert_eq!(
+                verify_receipt_for_inspection(&entry, &malformed, &binding, policy, None, now_ms())
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+            assert_eq!(
+                verify_receipt_for_facts(&facts, &binding, policy, None, now_ms())
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+        }
+        if chain == Caip2::Testnet {
+            let mut standard = fixture.profile().clone();
+            standard.protections = Some(ProtectionSetting::Standard);
+            standard.version = standard.protection_requirements().schema_version();
+            let dir = fixture.home().join("profiles");
+            crate::profile::loader::save_to_dir(fixture.name(), &standard, &dir).unwrap();
+            let error = crate::mainnet::enablement::verify_enablement_bindings(
+                &policy,
+                fixture.name(),
+                fixture.profile(),
+                &dir,
+                &crate::mainnet::enablement::read_enablement_nonce,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                crate::error::ValidationError::MainnetEnablementInvalid {
+                    binding: "chain_id"
+                }
+            ));
+            assert_eq!(
+                authority.load_current_compare_only().unwrap_err().code(),
+                "approval.presence_policy_unavailable"
+            );
+            let path = dir.join(format!("{}.toml", fixture.name()));
+            let bytes = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, bytes.replace("\"standard\"", "\"unsupported\"")).unwrap();
+            let error = crate::mainnet::enablement::verify_enablement_bindings(
+                &policy,
+                fixture.name(),
+                fixture.profile(),
+                &dir,
+                &crate::mainnet::enablement::read_enablement_nonce,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                crate::error::ValidationError::MainnetEnablementInvalid {
+                    binding: "chain_id"
+                }
+            ));
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn protected_presence_rejects_substitution_and_replay() {
+    use crate::profile::caip2::Caip2;
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        let mut fixture = MainnetConsentFixture::on_chain("actual-presence", chain);
+        let policy = fixture.current_policy();
+        let entry = fixture.payment(DEFAULT_TTL_MS);
+        let first = fixture.challenge(&entry, &policy);
+        let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &first);
+        let second = fixture.challenge(&entry, &policy);
+        assert_ne!(first.options().challenge, second.options().challenge);
+        assert_eq!(
+            verify_mainnet_presence(
+                second,
+                MainnetConsentFixture::input(&assertion),
+                now_ms(),
+                Instant::now()
+            )
+            .unwrap_err()
+            .code(),
+            "approval.presence_invalid"
+        );
+        assert!(
+            verify_mainnet_presence(
+                first,
+                MainnetConsentFixture::input(&assertion),
+                now_ms(),
+                Instant::now()
+            )
+            .is_ok()
+        );
+        for origin in ["https://wrong.example.invalid", "http://localhost:4101"] {
+            let pending = fixture.challenge(&entry, &policy);
+            let assertion = fixture_authenticator().assert(
+                MainnetConsentFixture::challenge_bytes(&pending),
+                origin,
+                MAINNET_APPROVAL_RP_ID,
+                FLAG_UP | FLAG_UV,
+                1,
+            );
+            assert_eq!(
+                verify_mainnet_presence(
+                    pending,
+                    MainnetConsentFixture::input(&assertion),
+                    now_ms(),
+                    Instant::now()
+                )
+                .unwrap_err()
+                .code(),
+                "approval.presence_invalid"
+            );
+        }
+        for (rp, flags) in [
+            ("wrong.example.invalid", FLAG_UP | FLAG_UV),
+            (MAINNET_APPROVAL_RP_ID, FLAG_UP),
+            (MAINNET_APPROVAL_RP_ID, FLAG_UV),
+            (MAINNET_APPROVAL_RP_ID, FLAG_UP | FLAG_UV | FLAG_AT),
+        ] {
+            let pending = fixture.challenge(&entry, &policy);
+            let assertion = fixture_authenticator().assert(
+                MainnetConsentFixture::challenge_bytes(&pending),
+                &MainnetConsentFixture::origin(),
+                rp,
+                flags,
+                1,
+            );
+            assert_eq!(
+                code(verify_mainnet_presence(
+                    pending,
+                    MainnetConsentFixture::input(&assertion),
+                    now_ms(),
+                    Instant::now()
+                )),
+                "approval.presence_invalid"
+            );
+        }
+        for which in ["credential", "signature", "json"] {
+            let pending = fixture.challenge(&entry, &policy);
+            let mut assertion =
+                MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+            match which {
+                "credential" => assertion.credential_id[0] ^= 1,
+                "signature" => assertion.signature_compact[0] ^= 1,
+                _ => assertion.client_data_json.push(b' '),
+            }
+            assert_eq!(
+                code(verify_mainnet_presence(
+                    pending,
+                    MainnetConsentFixture::input(&assertion),
+                    now_ms(),
+                    Instant::now()
+                )),
+                "approval.presence_invalid",
+                "{which}"
+            );
+        }
+        for clock in [
+            "wall-before",
+            "wall-at",
+            "wall-after",
+            "mono-at",
+            "mono-after",
+            "live",
+        ] {
+            let pending = fixture.challenge(&entry, &policy);
+            let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+            let wall = match clock {
+                "wall-before" => pending.issued_at_unix_ms - 1,
+                "wall-at" => pending.expires_at_unix_ms,
+                "wall-after" => pending.expires_at_unix_ms + 1,
+                _ => pending.expires_at_unix_ms - 1,
+            };
+            let mono = match clock {
+                "mono-at" => pending.deadline,
+                "mono-after" => pending.deadline + std::time::Duration::from_nanos(1),
+                _ => pending.deadline - std::time::Duration::from_nanos(1),
+            };
+            let result = verify_mainnet_presence(
+                pending,
+                MainnetConsentFixture::input(&assertion),
+                wall,
+                mono,
+            );
+            if clock == "live" {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(code(result), "approval.presence_expired", "{clock}");
+            }
+        }
+        fixture.sign_signed_origin_policy(
+            &[&fixture_authenticator()],
+            &crate::approval::mainnet_fixtures::SIGNED_CERT_SPKI_SHA256,
+        );
+        let policy = fixture.current_policy();
+        let identity = ListenerIdentity::capture(&policy).unwrap();
+        for canonical in [false, true] {
+            let (entry, intent) = fixture.intent_payment(DEFAULT_TTL_MS);
+            let entry = if canonical {
+                entry
+            } else {
+                fixture.payment(DEFAULT_TTL_MS)
+            };
+            let intent = canonical.then_some(&intent);
+            let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+            store.insert(entry.clone(), now_ms()).unwrap();
+            let pending = issue_mainnet_intent_presence(
+                &entry,
+                &fixture.binding(),
+                &policy,
+                PresenceListener::SignedOrigin(&identity),
+                intent,
+                now_ms(),
+                Instant::now(),
+            )
+            .unwrap();
+            let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+            let mut presence = verify_mainnet_presence(
+                pending,
+                MainnetConsentFixture::input(&assertion),
+                now_ms(),
+                Instant::now(),
+            )
+            .unwrap();
+            assert!(
+                presence
+                    .revalidate_rejection(&store, &fixture.binding(), &policy)
+                    .is_ok(),
+                "{chain} canonical={canonical}"
+            );
+            let unavailable = VerifiedPolicy::for_test(policy.digest(), policy.engine());
+            let empty =
+                PendingApprovalStore::open(fixture.home().join("scope-order.toml")).unwrap();
+            assert_eq!(
+                code(presence.revalidate_rejection(&empty, &fixture.binding(), &unavailable)),
+                "approval.presence_policy_unavailable",
+                "scope refusal precedes the missing captured entry"
+            );
+            let foreign = if chain == Caip2::Mainnet {
+                "stellar:testnet"
+            } else {
+                "stellar:mainnet"
+            };
+            assert_eq!(
+                code(presence.revalidate_rejection(
+                    &store,
+                    &AttestationBinding::new(fixture.name(), foreign),
+                    &policy
+                )),
+                "approval.binding_mismatch"
+            );
+            if canonical {
+                let original = presence.intent.take();
+                assert_eq!(
+                    code(presence.revalidate_rejection(&store, &fixture.binding(), &policy)),
+                    "approval.presence_invalid"
+                );
+                let intent = original.as_ref().unwrap();
+                let mut payload = intent.payload().clone();
+                let crate::approval::IntentPayload::Pay { amount_stroops, .. } = &mut payload
+                else {
+                    panic!("payment intent");
+                };
+                *amount_stroops += 1;
+                let other_intent = ClassicIntent::new(intent.base().clone(), payload).unwrap();
+                assert_ne!(other_intent.digest(), intent.digest());
+                presence.intent = Some(other_intent);
+                assert_eq!(
+                    code(presence.revalidate_rejection(&store, &fixture.binding(), &policy)),
+                    "approval.presence_invalid",
+                    "another captured intent must refuse"
+                );
+                presence.intent = original;
+                assert!(
+                    presence
+                        .revalidate_rejection(&store, &fixture.binding(), &policy)
+                        .is_ok()
+                );
+            }
+            if !canonical {
+                continue;
+            }
+            for credentials in [
+                vec![fixture_authenticator()],
+                vec![TestAuthenticator::from_seed([42; 32], vec![77; 32])],
+            ] {
+                fixture.sign_signed_origin_policy(
+                    &credentials.iter().collect::<Vec<_>>(),
+                    &crate::approval::mainnet_fixtures::SIGNED_CERT_SPKI_SHA256,
+                );
+                let changed = fixture.current_policy();
+                assert_eq!(
+                    code(presence.revalidate_rejection(&store, &fixture.binding(), &changed)),
+                    "approval.listener_policy_stale",
+                    "a changed policy or removed credential requires fresh consent"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn checked_policy_scope_is_required_independently_of_signed_body() {
+    use crate::profile::caip2::Caip2;
+    use crate::profile::protections::{ProtectionRequirements, ProtectionSetting};
+    let mut fixture = MainnetConsentFixture::on_chain("scope-body", Caip2::Testnet);
+    fixture.sign_signed_origin_policy(
+        &[&fixture_authenticator()],
+        &crate::approval::mainnet_fixtures::SIGNED_CERT_SPKI_SHA256,
+    );
+    let policy = fixture.current_policy();
+    let canonical = crate::policy::v1::canonical::canonical_bytes(
+        &std::fs::read_to_string(fixture.policy_path()).unwrap(),
+    )
+    .unwrap();
+    let entry = fixture.payment(DEFAULT_TTL_MS);
+    for scope in [
+        None,
+        Some(
+            ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::Standard))
+                .unwrap(),
+        ),
+        Some(ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap()),
+    ] {
+        // Only the negative fixture's retained scope differs from the signed loader result.
+        let changed = VerifiedPolicy::from_verified(
+            policy.sequence(),
+            &canonical,
+            policy.owner(),
+            policy.engine(),
+            policy.mainnet().cloned(),
+            policy.contract_transfer_max_fee_stroops(),
+            scope,
+        );
+        assert_eq!(changed.digest(), policy.digest());
+        assert_eq!(changed.fact_digest(), policy.fact_digest());
+        assert!(!crate::approval::presence_policy::same_policy(
+            &changed, &policy
+        ));
+        assert_eq!(
+            mainnet_consent_view_digest(&entry, &fixture.binding(), &changed)
+                .unwrap_err()
+                .code(),
+            "approval.presence_policy_unavailable"
+        );
+        if scope.is_none_or(|scope| !scope.is_protected()) {
+            assert_eq!(
+                ListenerIdentity::capture(&changed).unwrap_err().code(),
+                "approval.presence_policy_unavailable"
+            );
+        }
+        let error = crate::mainnet::enablement::verify_enablement_bindings(
+            &changed,
+            fixture.name(),
+            fixture.profile(),
+            &fixture.home().join("profiles"),
+            &crate::mainnet::enablement::read_enablement_nonce,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::error::ValidationError::MainnetEnablementInvalid {
+                binding: "chain_id"
+            }
+        ));
+    }
+}
+
 fn engine() -> Arc<PolicyEngineV1> {
     Arc::new(PolicyEngineV1::new(
         PolicyDocument {
@@ -53,6 +574,278 @@ fn engine() -> Arc<PolicyEngineV1> {
         },
         PROFILE.to_owned(),
     ))
+}
+
+#[test]
+#[serial]
+fn protected_testnet_opt_in_reverifies_consent() {
+    use crate::profile::caip2::Caip2;
+    for chain in [Caip2::Testnet, Caip2::Mainnet] {
+        let fixture = MainnetConsentFixture::on_chain("actual-opt-in", chain);
+        let policy = fixture.current_policy();
+        let entry = opt_in(chain.caip2_str());
+        let (store, blob) = fixture.consent(&entry);
+        assert!(blob.is_none());
+        assert!(!store.verify_attested_trustline_clawback_opt_in(
+            &ATTESTATION_KEY,
+            &fixture.binding(),
+            chain.caip2_str(),
+            "USDC",
+            ISSUER,
+            now_ms()
+        ));
+        assert!(
+            store
+                .verify_mainnet_trustline_clawback_opt_in(
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    "USDC",
+                    ISSUER,
+                    &policy,
+                    now_ms()
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .verify_mainnet_trustline_clawback_opt_in(
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    "USD",
+                    ISSUER,
+                    &policy,
+                    now_ms()
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .verify_mainnet_trustline_clawback_opt_in(
+                    &[0; 32],
+                    &fixture.binding(),
+                    "USDC",
+                    ISSUER,
+                    &policy,
+                    now_ms()
+                )
+                .unwrap()
+        );
+        let admission = fixture.authority().admit().unwrap();
+        assert!(
+            store
+                .verify_mainnet_trustline_clawback_opt_in_admitted(
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    "USDC",
+                    ISSUER,
+                    &policy,
+                    now_ms(),
+                    &admission
+                )
+                .unwrap()
+        );
+        for wrong in ["stellar:futurenet", "STELLAR:TESTNET"] {
+            let binding = AttestationBinding::new(fixture.name(), wrong);
+            assert_eq!(
+                store
+                    .verify_mainnet_trustline_clawback_opt_in(
+                        &ATTESTATION_KEY,
+                        &binding,
+                        "USDC",
+                        ISSUER,
+                        &policy,
+                        now_ms()
+                    )
+                    .unwrap_err()
+                    .code(),
+                "approval.binding_mismatch"
+            );
+            assert_eq!(
+                store
+                    .verify_mainnet_trustline_clawback_opt_in_admitted(
+                        &ATTESTATION_KEY,
+                        &binding,
+                        "USDC",
+                        ISSUER,
+                        &policy,
+                        now_ms(),
+                        &admission
+                    )
+                    .unwrap_err()
+                    .code(),
+                "approval.binding_mismatch"
+            );
+        }
+        let other = if chain.is_mainnet() {
+            Caip2::Testnet
+        } else {
+            Caip2::Mainnet
+        };
+        let binding = AttestationBinding::new(fixture.name(), other.caip2_str());
+        assert_eq!(
+            store
+                .verify_mainnet_trustline_clawback_opt_in(
+                    &ATTESTATION_KEY,
+                    &binding,
+                    "USDC",
+                    ISSUER,
+                    &policy,
+                    now_ms()
+                )
+                .unwrap_err()
+                .code(),
+            "approval.presence_policy_unavailable"
+        );
+        assert_eq!(
+            store
+                .verify_mainnet_trustline_clawback_opt_in_admitted(
+                    &ATTESTATION_KEY,
+                    &binding,
+                    "USDC",
+                    ISSUER,
+                    &policy,
+                    now_ms(),
+                    &admission
+                )
+                .unwrap_err()
+                .code(),
+            "approval.presence_policy_unavailable"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn protected_testnet_refuses_genuine_standard_attestations() {
+    use crate::approval::witness::{
+        ApprovalExpectation, ApprovedKind, verify_approval, verify_approval_admitted,
+    };
+    let fixture =
+        MainnetConsentFixture::on_chain("standard-proof", crate::profile::caip2::Caip2::Testnet);
+    let policy = fixture.current_policy();
+    for (approver, surface) in [
+        (AttestedApprover::Local, Surface::Cli),
+        (
+            AttestedApprover::Remote {
+                credential_id_b64url: "AAECAw".into(),
+            },
+            Surface::ServeRemote,
+        ),
+    ] {
+        let admission = fixture.authority().admit().unwrap();
+        let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+        let mut writer = fixture.audit_writer();
+        for entry in [
+            fixture.payment(DEFAULT_TTL_MS),
+            opt_in(fixture.binding().chain_id),
+        ] {
+            store.insert(entry.clone(), now_ms()).unwrap();
+            let surfaced = attest_and_persist(
+                &mut store,
+                &entry,
+                &ATTESTATION_KEY,
+                &fixture.binding(),
+                surface,
+                ConsentAudit::Writer(&mut writer),
+                ConsentAuthorization::Standard(&approver),
+                |_, _| panic!("value consent"),
+            )
+            .unwrap();
+            assert_eq!(
+                store
+                    .get(&entry.approval_nonce)
+                    .unwrap()
+                    .attestation_version,
+                4
+            );
+            if let Some(blob) = surfaced {
+                assert_eq!(
+                    crate::approval::inspection::inspect_stored_approval(
+                        crate::approval::inspection::InspectionEntry::Pending(
+                            store.get(&entry.approval_nonce).unwrap()
+                        ),
+                        now_ms(),
+                        fixture.name(),
+                        fixture.profile(),
+                        None,
+                    )
+                    .unwrap()
+                    .reason,
+                    crate::approval::inspection::InspectionReason::AttestationInvalid,
+                );
+                let blob = URL_SAFE_NO_PAD.decode(blob).unwrap().try_into().unwrap();
+                let expected = ApprovalExpectation {
+                    kind: ApprovedKind::Payment,
+                    subject: mainnet_consent_subject(&entry, &fixture.binding()).unwrap(),
+                };
+                assert_eq!(
+                    verify_approval_admitted(
+                        &store,
+                        fixture.profile(),
+                        fixture.name(),
+                        &entry.approval_nonce,
+                        &blob,
+                        &expected,
+                        &policy,
+                        now_ms(),
+                        &admission
+                    )
+                    .unwrap_err()
+                    .code(),
+                    "approval.presence_required"
+                );
+                assert_eq!(
+                    verify_approval(
+                        &store,
+                        fixture.profile(),
+                        fixture.name(),
+                        &entry.approval_nonce,
+                        &blob,
+                        &expected,
+                        &policy,
+                        now_ms()
+                    )
+                    .unwrap_err()
+                    .code(),
+                    "approval.presence_required"
+                );
+            } else {
+                assert!(store.verify_attested_trustline_clawback_opt_in(
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    fixture.binding().chain_id,
+                    "USDC",
+                    ISSUER,
+                    now_ms()
+                ));
+                assert!(
+                    !store
+                        .verify_mainnet_trustline_clawback_opt_in_admitted(
+                            &ATTESTATION_KEY,
+                            &fixture.binding(),
+                            "USDC",
+                            ISSUER,
+                            &policy,
+                            now_ms(),
+                            &admission
+                        )
+                        .unwrap()
+                );
+                assert!(
+                    !store
+                        .verify_mainnet_trustline_clawback_opt_in(
+                            &ATTESTATION_KEY,
+                            &fixture.binding(),
+                            "USDC",
+                            ISSUER,
+                            &policy,
+                            now_ms()
+                        )
+                        .unwrap()
+                );
+            }
+        }
+    }
 }
 
 fn credential_of(authenticator: &TestAuthenticator) -> MainnetApprovalCredential {
@@ -93,6 +886,13 @@ fn policy_at(
             approval_cert_spki_sha256: None,
         }),
         None,
+        Some(
+            crate::profile::protections::ProtectionRequirements::derive(
+                crate::profile::caip2::Caip2::Mainnet,
+                None,
+            )
+            .unwrap(),
+        ),
     )
 }
 
@@ -418,9 +1218,9 @@ fn issue_refuses_unusable_inputs_and_bounds_the_challenge() {
             &policy,
             ORIGIN
         )),
-        "approval.binding_mismatch"
+        "approval.presence_policy_unavailable"
     );
-    let no_mainnet = VerifiedPolicy::from_verified(7, b"", [9; 32], engine(), None, None);
+    let no_mainnet = VerifiedPolicy::from_verified(7, b"", [9; 32], engine(), None, None, None);
     assert_eq!(no_mainnet.contract_transfer_max_fee_stroops(), None);
     let no_credentials = policy_with(&[]);
     for refused in [&no_mainnet, &no_credentials] {
@@ -1349,6 +2149,16 @@ fn consent_rows(path: &std::path::Path) -> Vec<serde_json::Value> {
 #[test]
 #[serial]
 fn consent_store_crashes_preserve_atomic_replacement() {
+    consent_store_crashes_on_chain(crate::profile::caip2::Caip2::Mainnet);
+}
+
+#[test]
+#[serial]
+fn protected_testnet_consent_store_crashes_preserve_atomic_replacement() {
+    consent_store_crashes_on_chain(crate::profile::caip2::Caip2::Testnet);
+}
+
+fn consent_store_crashes_on_chain(chain: crate::profile::caip2::Caip2) {
     for signed in [true, false] {
         use crate::approval::store::persist_test_seam::{self, Step};
         use crate::audit_log::{
@@ -1361,7 +2171,7 @@ fn consent_store_crashes_preserve_atomic_replacement() {
                 Step::FileSynced,
                 Step::DirectorySynced,
             ] {
-                let mut fixture = MainnetConsentFixture::new(PROFILE);
+                let mut fixture = MainnetConsentFixture::on_chain(PROFILE, chain);
                 if signed {
                     fixture.sign_signed_origin_policy(
                         &[&fixture_authenticator()],
@@ -3489,6 +4299,13 @@ fn signed_policy_at(
             approval_cert_spki_sha256: Some(pin),
         }),
         None,
+        Some(
+            crate::profile::protections::ProtectionRequirements::derive(
+                crate::profile::caip2::Caip2::Mainnet,
+                None,
+            )
+            .unwrap(),
+        ),
     )
 }
 
@@ -3686,6 +4503,68 @@ fn intent_challenge_matches_independent_preimage() {
     }
 }
 
+/// Fixed testnet fields use the same domains and length prefixes as mainnet.
+/// This checks hash preimages directly; it does not construct consent authority.
+#[test]
+fn testnet_challenges_match_independent_preimages() {
+    use sha2::{Digest as _, Sha256};
+    let mut facts = intent_facts();
+    facts.facts.chain = "stellar:testnet".to_owned();
+    facts.facts.entry = frozen(opt_in("stellar:testnet"));
+    facts.facts.subject = mainnet_consent_subject(
+        &facts.facts.entry,
+        &AttestationBinding::new(PROFILE, "stellar:testnet"),
+    )
+    .unwrap();
+    for canonical in [false, true] {
+        let f = &facts.facts;
+        let mut preimage = if canonical {
+            b"stellar-agent-wallet/intent-challenge/v1".to_vec()
+        } else {
+            b"stellar-agent-mainnet-presence:v1".to_vec()
+        };
+        preimage.extend([1; 32]);
+        lp(&mut preimage, b"00000000-0000-4000-8000-000000000001");
+        lp(&mut preimage, f.entry.approval_nonce.as_bytes());
+        lp(&mut preimage, PROFILE.as_bytes());
+        lp(&mut preimage, b"stellar:testnet");
+        lp(&mut preimage, b"TrustlineClawbackOptIn");
+        preimage.extend(f.subject);
+        lp(&mut preimage, f.entry.process_uid.as_bytes());
+        preimage.extend(1_000_u64.to_be_bytes());
+        preimage.extend(2_000_000_u64.to_be_bytes());
+        preimage.extend(7_i64.to_be_bytes());
+        preimage.extend(f.policy.digest());
+        preimage.extend([9; 32]);
+        if canonical {
+            tag(&mut preimage, facts.intent.as_ref());
+        }
+        lp(
+            &mut preimage,
+            if canonical {
+                b"approve.example.invalid"
+            } else {
+                b"localhost"
+            },
+        );
+        lp(&mut preimage, b"https://approve.example.invalid:8443");
+        if canonical {
+            tag(&mut preimage, facts.pin.as_ref());
+        }
+        preimage.extend(5_000_u64.to_be_bytes());
+        preimage.extend(65_000_u64.to_be_bytes());
+        let independent: [u8; 32] = Sha256::digest(&preimage).into();
+        assert_eq!(
+            if canonical {
+                facts.challenge()
+            } else {
+                f.challenge()
+            },
+            independent
+        );
+    }
+}
+
 /// Every consent field of the legacy layout, and the intent digest, the RP
 /// ID, the origin and the pin, change the intent challenge.
 #[test]
@@ -3699,6 +4578,7 @@ fn intent_challenge_binds_every_consent_field() {
             engine(),
             signed_policy().mainnet().cloned(),
             None,
+            signed_policy().checked_requirements(),
         )
     };
     let canonical = signed_canonical(7, SIGNED_ORIGIN, &SIGNED_CERT_SPKI_SHA256);
@@ -3863,6 +4743,13 @@ fn policy_with_site(origin: Option<ApprovalOrigin>, pin: Option<[u8; 32]>) -> Ve
             approval_cert_spki_sha256: pin,
         }),
         None,
+        Some(
+            crate::profile::protections::ProtectionRequirements::derive(
+                crate::profile::caip2::Caip2::Mainnet,
+                None,
+            )
+            .unwrap(),
+        ),
     )
 }
 
@@ -4691,7 +5578,11 @@ fn serve_remote_admits_only_signed_origin_receipts() {
 #[test]
 #[serial]
 fn signed_origin_persistence_refuses_a_same_pin_resign() {
-    let mut fixture = MainnetConsentFixture::new(PROFILE);
+    signed_origin_resign_on_chain(crate::profile::caip2::Caip2::Mainnet);
+}
+
+fn signed_origin_resign_on_chain(chain: crate::profile::caip2::Caip2) {
+    let mut fixture = MainnetConsentFixture::on_chain(PROFILE, chain);
     fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
     let policy = fixture.current_policy();
     let identity = ListenerIdentity::capture(&policy).unwrap();
@@ -4763,7 +5654,11 @@ fn signed_origin_persistence_refuses_a_same_pin_resign() {
 #[test]
 #[serial]
 fn signed_origin_persistence_refuses_a_stale_listener() {
-    let mut fixture = MainnetConsentFixture::new(PROFILE);
+    signed_origin_stale_on_chain(crate::profile::caip2::Caip2::Mainnet);
+}
+
+fn signed_origin_stale_on_chain(chain: crate::profile::caip2::Caip2) {
+    let mut fixture = MainnetConsentFixture::on_chain(PROFILE, chain);
     fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
     let policy = fixture.current_policy();
     let identity = ListenerIdentity::capture(&policy).unwrap();
@@ -4821,4 +5716,11 @@ fn signed_origin_persistence_refuses_a_stale_listener() {
         assert!(stored.mainnet_presence.is_none(), "{surface:?}");
     }
     assert!(consent_rows(&fixture.audit_path()).is_empty());
+}
+
+#[test]
+#[serial]
+fn protected_testnet_signed_origin_policy_changes_refuse() {
+    signed_origin_resign_on_chain(crate::profile::caip2::Caip2::Testnet);
+    signed_origin_stale_on_chain(crate::profile::caip2::Caip2::Testnet);
 }

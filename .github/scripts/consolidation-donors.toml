@@ -24,6 +24,7 @@ landed = [
   "integrity-notices-reset",
   "key-scope-signer-binding",
   "operation-provenance-storage",
+  "passkey-chain-verification",
   "policy-views-floors",
   "pre-send-recorder-core",
   "protection-requirements",
@@ -210,7 +211,7 @@ scanner = [
 # Module forms the checker does not resolve: an out-of-line mod inside an
 # inline module block. Each row names the file Rust loads and its class.
 module_form = [
-  {file = "crates/stellar-agent-cli/src/commands/approve/run.rs", line = 1719, target = "crates/stellar-agent-cli/src/commands/approve/run/tests/durable/publication.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/commands/approve/run.rs", line = 1726, target = "crates/stellar-agent-cli/src/commands/approve/run/tests/durable/publication.rs", class = "test"},
   {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1268, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
   {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1270, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
   {file = "crates/stellar-agent-mpp/src/store.rs", line = 1801, target = "crates/stellar-agent-mpp/src/store/tests/generation.rs", class = "test"},
@@ -299,7 +300,7 @@ single = "persist_consent"
 retain = ["fn persist_standard_consent", "fn attest_mainnet_presence"]
 delegates_to = "persist_consent"
 sequences = [["compute_attestation_v4", "emit_attested_audit"], ["compute_attestation_v5", "record_mainnet_attestation_at"], ["compute_attestation_v6", "record_mainnet_attestation_at"]]
-reason = "Validated standard and protected adapters reach one HMAC, row acceptance and persistence transaction. The passkey verifier retains its current chain contract."
+reason = "Validated standard and protected adapters reach one HMAC, row acceptance and persistence transaction. Protected verification binds the actual chain to the loader-checked policy requirements in both builds."
 
 [[donor]]
 key = "consent-standard-public-adapters"
@@ -313,6 +314,20 @@ scope = ["crates/stellar-agent-core/src/approval/attest.rs"]
 retain = ["fn attest_and_persist", "fn attest_and_persist_with_row"]
 delegates_to = "attest_and_persist_impl"
 reason = "Compatibility and reference-returning contracts select their strictness explicitly."
+
+[[donor]]
+key = "protected-consent-policy-scope"
+summary = "The checked policy scope shared by consent issuance, views and stored receipts."
+owner = "passkey-chain-verification"
+deletes = "execution-approval-wrapper-removal"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-core/src/approval/presence_policy.rs", "crates/stellar-agent-core/src/approval/presence.rs"]
+single = "require_policy_scope"
+retain = ["fn issue_mainnet_intent_presence", "fn mainnet_intent_consent_view_digest", "fn verify_receipt_bound"]
+delegates_to = "require_policy_scope"
+reason = "Each distinct consent contract checks the loader-retained protected chain and profile before interpreting its payload."
 
 [[donor]]
 key = "consent-confirmation-public-adapters"

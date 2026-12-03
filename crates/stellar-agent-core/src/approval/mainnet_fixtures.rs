@@ -1,4 +1,4 @@
-//! Test fixture: an enabled mainnet profile whose owner-signed policy admits
+//! Test fixture: an enabled protected profile whose owner-signed policy admits
 //! one WebAuthn approval credential, under a temporary `STELLAR_AGENT_HOME`.
 //!
 //! Compiled only under `#[cfg(test)]` or the `test-helpers` feature.
@@ -82,7 +82,7 @@ pub const SIGNED_RP_ID: &str = "approve.example.invalid";
 /// The certificate pin of the fixture's signed-origin policies.
 pub const SIGNED_CERT_SPKI_SHA256: [u8; 32] = [0xab; 32];
 
-/// An enabled mainnet profile with a signed policy, under a temporary home.
+/// An enabled protected profile with a signed policy, under a temporary home.
 pub struct MainnetConsentFixture {
     _guard: StellarAgentHomeGuard,
     home: stellar_agent_test_support::sandbox::StateSandbox,
@@ -101,8 +101,8 @@ impl std::fmt::Debug for MainnetConsentFixture {
     }
 }
 
-/// Gives the mainnet `profile` the oracle on [`ORACLE_HOST`], the host the
-/// fixture policies sign, with the provider records a mainnet profile with
+/// Gives the protected `profile` the oracle on [`ORACLE_HOST`], the host the
+/// fixture policies sign, with the provider records a protected profile with
 /// an oracle needs. A present primary record is kept.
 ///
 /// # Panics
@@ -246,6 +246,21 @@ impl MainnetConsentFixture {
         Self::with_profile(name, |_| {})
     }
 
+    /// An enabled protected fixture on the selected actual chain.
+    ///
+    /// # Panics
+    /// Panics when a setup step fails.
+    #[must_use]
+    pub fn on_chain(name: &str, chain: crate::profile::caip2::Caip2) -> Self {
+        Self::with_profile(name, |profile| {
+            profile.chain_id = chain;
+            profile.network_passphrase = chain.network_passphrase().to_owned();
+            profile.protections =
+                Some(crate::profile::protections::ProtectionSetting::MainnetEquivalent);
+            profile.version = profile.protection_requirements().schema_version();
+        })
+    }
+
     /// [`Self::new`] with `edit` applied to the profile before it is saved.
     ///
     /// # Panics
@@ -345,10 +360,10 @@ impl MainnetConsentFixture {
         self.sequence
     }
 
-    /// The binding of the fixture profile on mainnet.
+    /// The binding of the fixture profile on its actual chain.
     #[must_use]
     pub fn binding(&self) -> AttestationBinding<'_> {
-        AttestationBinding::new(&self.name, super::presence::MAINNET_CHAIN_ID)
+        AttestationBinding::new(&self.name, self.profile.chain_id.caip2_str())
     }
 
     /// The expected origin of the fixture's ceremonies.
@@ -417,7 +432,21 @@ impl MainnetConsentFixture {
     /// The unsigned policy body at `sequence` admitting `credentials`.
     #[must_use]
     pub fn policy_body(&self, sequence: i64, credentials: &[&TestAuthenticator]) -> String {
-        policy_body_for(&self.name, ENDPOINT_HOST, sequence, credentials)
+        self.chain_policy_body(policy_body_for(
+            &self.name,
+            ENDPOINT_HOST,
+            sequence,
+            credentials,
+        ))
+    }
+
+    fn chain_policy_body(&self, body: String) -> String {
+        if self.profile.chain_id.is_mainnet() {
+            body
+        } else {
+            body.replace("stellar:mainnet", self.profile.chain_id.caip2_str())
+                .replace("[mainnet]\n", "[mainnet]\nchain = \"stellar:testnet\"\n")
+        }
     }
 
     /// Signs `body` with the fixture owner and writes it as the policy file.
@@ -457,13 +486,13 @@ impl MainnetConsentFixture {
         pin: &[u8; 32],
     ) {
         self.sequence += 1;
-        let body = policy_body_with_origin(
+        let body = self.chain_policy_body(policy_body_with_origin(
             &self.name,
             ENDPOINT_HOST,
             self.sequence,
             credentials,
             Some((SIGNED_ORIGIN, pin)),
-        );
+        ));
         self.write_signed(&body);
     }
 
@@ -524,7 +553,7 @@ impl MainnetConsentFixture {
                 uid(),
                 ttl_ms,
             ),
-            ApprovedKind::X402Payment => Self::x402(ttl_ms),
+            ApprovedKind::X402Payment => Self::x402_on_chain(ttl_ms, self.profile.chain_id),
         }
     }
 
@@ -537,6 +566,10 @@ impl MainnetConsentFixture {
     /// Panics when the process UID cannot be read.
     #[must_use]
     pub fn x402(ttl_ms: u64) -> PendingApproval {
+        Self::x402_on_chain(ttl_ms, crate::profile::caip2::Caip2::Mainnet)
+    }
+
+    fn x402_on_chain(ttl_ms: u64, chain: crate::profile::caip2::Caip2) -> PendingApproval {
         use stellar_xdr::{
             ContractId, Hash, Int128Parts, InvokeContractArgs, ScAddress, ScVal,
             SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
@@ -557,7 +590,7 @@ impl MainnetConsentFixture {
             sub_invocations: vec![].try_into().expect("no sub-invocations"),
         };
         PendingApproval::new_x402_pending(
-            &sha2::Sha256::digest(crate::profile::caip2::MAINNET_PASSPHRASE.as_bytes()).into(),
+            &sha2::Sha256::digest(chain.network_passphrase().as_bytes()).into(),
             &root,
             None,
             super::process_uid_for_attestation().expect("process uid"),
@@ -588,7 +621,7 @@ impl MainnetConsentFixture {
         entry.subject_kind = SubjectKind::IntentDigest;
         let intent = ClassicIntent::new(
             IntentBase::new(
-                super::presence::MAINNET_CHAIN_ID.to_owned(),
+                self.profile.chain_id.caip2_str().to_owned(),
                 stellar_strkey::ed25519::PublicKey([1; 32])
                     .to_string()
                     .to_string(),
@@ -604,6 +637,55 @@ impl MainnetConsentFixture {
             },
         )
         .expect("fixture intent");
+        (entry, intent)
+    }
+
+    /// A canonical classic entry of `kind` on this fixture's chain.
+    ///
+    /// # Panics
+    /// Panics for x402 or an invalid fixture intent.
+    #[must_use]
+    pub fn intent_entry(
+        &self,
+        kind: super::witness::ApprovedKind,
+        ttl_ms: u64,
+    ) -> (PendingApproval, ClassicIntent) {
+        use super::witness::ApprovedKind;
+        if kind == ApprovedKind::Payment {
+            return self.intent_payment(ttl_ms);
+        }
+        let source = stellar_strkey::ed25519::PublicKey([1; 32])
+            .to_string()
+            .to_string();
+        let payload = match kind {
+            ApprovedKind::Claim => Some(IntentPayload::Claim {
+                balance_id: format!("00000000{}", crate::hex::encode(&[3; 32])),
+                asset: IntentAsset::Native,
+                amount_stroops: 10,
+                claimant: source.clone(),
+            }),
+            ApprovedKind::Trustline => Some(IntentPayload::Trustline {
+                issuer: TRUSTLINE_ISSUER.to_owned(),
+                code: "USD".to_owned(),
+                limit_stroops: 10,
+            }),
+            _ => None,
+        }
+        .expect("classic kind");
+        let intent = ClassicIntent::new(
+            IntentBase::new(
+                self.profile.chain_id.caip2_str().to_owned(),
+                source,
+                self.current_policy().digest(),
+                100,
+                MemoFact::None,
+            )
+            .expect("intent base"),
+            payload,
+        )
+        .expect("classic intent");
+        let mut entry = self.entry(kind, ttl_ms);
+        entry.subject_kind = SubjectKind::IntentDigest;
         (entry, intent)
     }
 
@@ -660,7 +742,7 @@ impl MainnetConsentFixture {
     }
 
     /// The `RequireApproval` decision the current policy records for the
-    /// fixture profile on mainnet, governing `governing_ttl_ms`.
+    /// fixture profile on its actual chain, governing `governing_ttl_ms`.
     ///
     /// # Panics
     ///
@@ -678,7 +760,7 @@ impl MainnetConsentFixture {
             policy.sequence(),
             0,
             &self.name,
-            super::presence::MAINNET_CHAIN_ID,
+            self.profile.chain_id.caip2_str(),
             crate::timefmt::now_unix_ms().expect("clock"),
             governing_ttl_ms,
             AuthorityScope::Classic,

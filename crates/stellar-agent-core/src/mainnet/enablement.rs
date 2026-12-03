@@ -358,7 +358,7 @@ pub fn verify_enablement(
 /// Verifies the installation bindings of a cryptographically verified policy
 /// for the persisted profile `profile_name`: the policy's protections table
 /// names it, it is not `default`, its supplied requirements are protected,
-/// its stored and supplied chains agree,
+/// its stored, supplied and verified requirements agree,
 /// both endpoints match the signed host, both oracle URLs match the signed
 /// oracle host, and the keyring nonce matches the signed digest.
 ///
@@ -389,8 +389,13 @@ pub(crate) fn verify_enablement_bindings(
     }
     let disk = crate::profile::loader::read_mainnet_view_on_disk(profile_name, profile_dir)
         .map_err(|_| invalid("on_disk"))?;
-    if !profile.protection_requirements().is_protected()
-        || disk.chain_id != profile.protection_requirements().chain()
+    let requirements = profile.protection_requirements();
+    let stored = crate::profile::loader::read_protections_on_disk(profile_name, profile_dir)
+        .map_err(|_| invalid("chain_id"))?;
+    if !requirements.is_protected()
+        || stored != requirements
+        || disk.chain_id != requirements.chain()
+        || policy.checked_requirements() != Some(requirements)
     {
         return Err(invalid("chain_id"));
     }

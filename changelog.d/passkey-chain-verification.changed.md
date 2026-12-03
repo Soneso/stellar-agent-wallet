@@ -1,0 +1,3 @@
+- Verify protected approval assertions and attestations against the profile's actual chain and current signed credentials in both builds. Refuse `approve --yes` on protected testnet with `approval.presence_required`. Public protected-testnet execution remains unavailable.
+- Standard testnet MCP commits accept only version 4 attestations and refuse retained protected consent after a profile switches to standard protection.
+- Protected approval inspection reads policy authority from the persisted profile and refuses a caller whose chain or protection requirements differ. Standard callers do not load the policy.

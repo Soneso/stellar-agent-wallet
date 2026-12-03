@@ -81,7 +81,7 @@ CLI `approve serve` runs the local inbox, or the remote inbox with `--remote`; `
 | Boundary | What crosses it | Component that checks it |
 | --- | --- | --- |
 | Agent to wallet | Tool names and arguments | MCP transport limits each line to 1 MiB; handlers validate arguments and invoke policy gates. |
-| Agent running CLI commands as the operator's OS user | Command arguments and approval requests | On testnet, `approve --yes` checks only the OS user, so such an agent can approve its own requests. Mainnet refuses `--yes` with `approve.yes_refused_on_mainnet`. |
+| Agent running CLI commands as the operator's OS user | Command arguments and approval requests | On standard testnet, `approve --yes` checks only the OS user, so such an agent can approve its own requests. Mainnet refuses `--yes` with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`. |
 | Terminal to wallet | Approval identifier and confirmation | CLI renders the stored request and checks the operating-system user identity. |
 | Local browser to wallet | Approval decisions and WebAuthn, the browser passkey protocol | Listeners bound to the host check Host and Origin headers; approval and passkey handlers validate the request. |
 | Remote device to wallet | Encrypted requests and passkey assertions | Remote inbox requires TLS, a passkey session from an allowlisted credential, and a fresh assertion bound to the action. |

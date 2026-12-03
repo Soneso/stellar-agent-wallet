@@ -187,11 +187,15 @@ with `policy.approval_required`.
 Each challenge lasts at most 120 seconds. The command waits until pending
 expiry. A canceled authenticator prompt ends the ceremony; retry the command
 for a fresh challenge.
-Testnet approvals retain version 4 and their terminal and remote paths.
+Standard testnet approvals retain version 4 and their terminal and remote paths.
 
 `approval.presence_required`: `Mainnet consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.`
 
 `approve.yes_refused_on_mainnet`: `approve --yes is refused on a mainnet profile; approve with a pinned passkey in the local browser.`
+
+Protected testnet refuses `--yes` with `approval.presence_required`:
+`approve --yes is refused on a protected testnet profile; approval requires a verified assertion from a passkey in the owner-signed policy.`
+Protected-testnet execution remains unavailable.
 
 `network.mainnet_write_forbidden` means the build, operation, or selected context
 has no admitted path. Missing CLI engine, verified policy, or enablement is an

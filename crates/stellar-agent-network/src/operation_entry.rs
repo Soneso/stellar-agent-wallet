@@ -2229,6 +2229,29 @@ pub(crate) mod tests {
 
     impl PublicationFixture {
         fn new(canonical: bool, queued: bool) -> Self {
+            Self::on_chain(
+                canonical,
+                queued,
+                stellar_agent_core::profile::caip2::Caip2::Mainnet,
+            )
+        }
+
+        fn on_chain(
+            canonical: bool,
+            queued: bool,
+            chain: stellar_agent_core::profile::caip2::Caip2,
+        ) -> Self {
+            Self::for_kind(canonical, queued, chain, ApprovedKind::Payment)
+        }
+
+        fn for_kind(
+            canonical: bool,
+            queued: bool,
+            chain: stellar_agent_core::profile::caip2::Caip2,
+            kind: ApprovedKind,
+        ) -> Self {
+            use crate::policy_state::OperationTool;
+            use stellar_agent_core::approval::ApprovalKind;
             use stellar_agent_core::approval::attest::{
                 ConsentAudit, ConsentAuthorization, Surface, attest_and_persist_with_row,
             };
@@ -2241,42 +2264,75 @@ pub(crate) mod tests {
                     Ok(())
                 }
             }
-            let fixture = MainnetConsentFixture::new("publication-completion");
+            let fixture = MainnetConsentFixture::on_chain("publication-completion", chain);
             let policy = fixture.current_policy();
             let (entry, intent) = if canonical {
-                let (entry, intent) = fixture.intent_payment(300_000);
+                let (entry, intent) = fixture.intent_entry(kind, 300_000);
                 (entry, Some(intent))
             } else {
-                (fixture.payment(300_000), None)
+                (fixture.entry(kind, 300_000), None)
             };
-            let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
-                envelope_xdr_b64: envelope,
-                ..
-            } = &entry.kind
-            else {
-                panic!("payment fixture")
+            let envelope = match &entry.kind {
+                ApprovalKind::PaymentSimulated {
+                    envelope_xdr_b64, ..
+                }
+                | ApprovalKind::ClaimSimulated {
+                    envelope_xdr_b64, ..
+                }
+                | ApprovalKind::TrustlineSimulated {
+                    envelope_xdr_b64, ..
+                } => Some(envelope_xdr_b64.clone()),
+                _ => None,
             };
-            let subject = stellar_agent_core::approval::subject::approval_subject_classic(envelope);
+            let subject = stellar_agent_core::approval::presence::mainnet_consent_subject(
+                &entry,
+                &fixture.binding(),
+            )
+            .unwrap();
             let slot = intent.as_ref().map_or_else(
-                || IntentSlot::Envelope {
-                    intent_digest: [9; 32],
-                    unsigned_envelope_sha256: subject,
-                    max_time: 0,
+                || {
+                    if kind == ApprovedKind::X402Payment {
+                        IntentSlot::X402 {
+                            intent_digest: subject,
+                            intent: crate::policy_state::X402Intent {
+                                network: chain.caip2_str().to_owned(),
+                                asset: stellar_strkey::Contract([3; 32]).to_string().to_string(),
+                                payer: MainnetConsentFixture::x402_payer(),
+                                pay_to: stellar_strkey::Contract([5; 32]).to_string().to_string(),
+                                amount: "10".into(),
+                            },
+                        }
+                    } else {
+                        IntentSlot::Envelope {
+                            intent_digest: [9; 32],
+                            unsigned_envelope_sha256: subject,
+                            max_time: 0,
+                        }
+                    }
                 },
                 |intent| IntentSlot::Canonical {
                     intent_digest: *intent.digest().as_bytes(),
                     intent: serde_json::to_value(intent).unwrap(),
                 },
             );
+            let (tool, operation_kind) = match kind {
+                ApprovedKind::Payment => (OperationTool::CliPay, OperationKind::Pay),
+                ApprovedKind::Claim => (OperationTool::CliClaim, OperationKind::Claim),
+                ApprovedKind::Trustline => (OperationTool::CliTrustline, OperationKind::Trustline),
+                ApprovedKind::X402Payment => {
+                    (OperationTool::X402CreatePayment, OperationKind::X402Payment)
+                }
+                _ => panic!("unsupported fixture kind"),
+            };
             let store = PersistedWindowStore::for_profile(fixture.name());
             let OpenOutcome::New(handle) =
                 OperationRecorder::new(&store, fixture.profile(), &mut Rows, "open")
                     .open(&OpenRequest {
                         business_id: Some(BusinessId::parse("publication").unwrap()),
-                        tool: crate::policy_state::OperationTool::CliPay,
-                        kind: OperationKind::Pay,
+                        tool,
+                        kind: operation_kind,
                         intent: slot,
-                        envelope_xdr: Some(envelope.clone()),
+                        envelope_xdr: envelope,
                         prepared_decision: None,
                         rule_ttl_ms: Some(300_000),
                     })
@@ -2284,8 +2340,7 @@ pub(crate) mod tests {
             else {
                 panic!("new operation")
             };
-            let facts =
-                pending_approval_facts(&entry, &handle, ApprovedKind::Payment, subject, 300_000);
+            let facts = pending_approval_facts(&entry, &handle, kind, subject, 300_000);
             ApprovalRecorder::new(&store, fixture.profile(), &mut Rows, "approval")
                 .open_pending(
                     handle.id(),
@@ -2398,6 +2453,280 @@ pub(crate) mod tests {
                 committed.record,
             );
             assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn protected_testnet_consent_restart_keeps_one_authority() {
+        use stellar_agent_core::approval::inspection::{
+            InspectionEntry, InspectionReason, inspect_stored_approval,
+        };
+        use stellar_agent_core::approval::witness::{
+            ApprovalFacts, verify_durable_approval, verify_durable_intent_approval,
+        };
+        use stellar_agent_core::profile::caip2::Caip2;
+        for (canonical, kind) in [
+            (false, ApprovedKind::Payment),
+            (false, ApprovedKind::Claim),
+            (false, ApprovedKind::Trustline),
+            (false, ApprovedKind::X402Payment),
+            (true, ApprovedKind::Payment),
+            (true, ApprovedKind::Claim),
+            (true, ApprovedKind::Trustline),
+        ] {
+            for queued in [false, true] {
+                let fx = PublicationFixture::for_kind(canonical, queued, Caip2::Testnet, kind);
+                let before = std::fs::read(fx.fixture.store_path()).unwrap();
+                let fault = consent_test_seam::refuse_once(
+                    fx.fixture.name(),
+                    consent_test_seam::Stage::Completion,
+                );
+                assert_eq!(
+                    fx.completion(true).unwrap_err().code(),
+                    "approval.presence_changed"
+                );
+                assert!(fault.was_used());
+                assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+                if canonical {
+                    assert_eq!(
+                        fx.completion(false).unwrap_err().code(),
+                        "approval.wrong_kind"
+                    );
+                } else {
+                    assert_eq!(
+                        fx.completion(false).unwrap().witness.chain(),
+                        Caip2::Testnet
+                    );
+                }
+                let first = fx.completion(true).unwrap();
+                assert_eq!(first.witness.chain(), Caip2::Testnet);
+                let committed = commit_consent(&fx.store, fx.fixture.profile(), &first).unwrap();
+                let store = PersistedWindowStore::for_profile(fx.fixture.name());
+                let retry = fx.completion(true).unwrap();
+                assert_eq!(retry.payload, first.payload);
+                assert_eq!(retry.delivery, first.delivery);
+                assert_eq!(retry.witness.fact_digest(), first.witness.fact_digest());
+                assert_eq!(
+                    commit_consent(&store, fx.fixture.profile(), &retry)
+                        .unwrap()
+                        .record,
+                    committed.record
+                );
+                assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+                let facts = ApprovalStatus::new(&store, fx.fixture.profile())
+                    .facts_by_nonce(&fx.entry.approval_nonce)
+                    .unwrap()
+                    .unwrap();
+                let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                let presented = facts
+                    .record()
+                    .consent
+                    .as_ref()
+                    .unwrap()
+                    .payload
+                    .as_ref()
+                    .unwrap()
+                    .attestation;
+                let intent = canonical.then(|| fx.fixture.intent_entry(kind, 300_000).1);
+                let decision = fx.fixture.decision(300_000);
+                let verify = |facts: &ApprovalFacts, presented: &[u8; 32], operation| {
+                    if canonical {
+                        verify_durable_intent_approval(
+                            Some(facts),
+                            operation,
+                            presented,
+                            fx.fixture.profile(),
+                            fx.fixture.name(),
+                            intent.as_ref().unwrap(),
+                            &decision,
+                            &fx.policy,
+                            now,
+                        )
+                    } else {
+                        verify_durable_approval(
+                            Some(facts),
+                            operation,
+                            presented,
+                            fx.fixture.profile(),
+                            fx.fixture.name(),
+                            &ApprovalExpectation {
+                                kind,
+                                subject: facts.record().subject,
+                            },
+                            &fx.policy,
+                            now,
+                        )
+                    }
+                };
+                let witness =
+                    verify(&facts, &presented, Some(&facts.record().operation_id)).unwrap();
+                assert_eq!(witness.chain(), Caip2::Testnet);
+                assert_eq!(
+                    verify(&facts, &presented, None).unwrap_err().code(),
+                    "approval.binding_mismatch"
+                );
+                assert_eq!(
+                    verify(&facts, &presented, Some(&[55; 16]))
+                        .unwrap_err()
+                        .code(),
+                    "approval.consumed"
+                );
+                for (index, (approver, surface)) in [
+                    (
+                        stellar_agent_core::approval::AttestedApprover::Local,
+                        stellar_agent_core::approval::attest::Surface::Cli,
+                    ),
+                    (
+                        stellar_agent_core::approval::AttestedApprover::Remote {
+                            credential_id_b64url: "AAECAw".into(),
+                        },
+                        stellar_agent_core::approval::attest::Surface::ServeRemote,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut plain = fx.entry.clone();
+                    plain.subject_kind =
+                        stellar_agent_core::approval::subject::SubjectKind::EnvelopeText;
+                    let mut ordinary = PendingApprovalStore::open(
+                        fx.fixture.home().join(format!("v4-{index}.toml")),
+                    )
+                    .unwrap();
+                    ordinary
+                        .insert(plain.clone(), plain.created_at_unix_ms)
+                        .unwrap();
+                    let recorded = stellar_agent_core::approval::attest::attest_and_persist(
+                        &mut ordinary,
+                        &plain,
+                        &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+                        &fx.fixture.binding(),
+                        surface,
+                        stellar_agent_core::approval::attest::ConsentAudit::Writer(
+                            &mut fx.writer.lock().unwrap(),
+                        ),
+                        stellar_agent_core::approval::attest::ConsentAuthorization::Standard(
+                            &approver,
+                        ),
+                        |_, _| panic!("value consent"),
+                    );
+                    if kind == ApprovedKind::X402Payment && index == 1 {
+                        assert_eq!(recorded.unwrap_err().code(), "approval.wrong_kind");
+                        assert!(
+                            ordinary
+                                .get(&plain.approval_nonce)
+                                .unwrap()
+                                .attestation_blob_b64
+                                .is_none()
+                        );
+                        continue;
+                    }
+                    let _ = recorded.unwrap();
+                    assert_eq!(
+                        ordinary
+                            .get(&plain.approval_nonce)
+                            .unwrap()
+                            .attestation_version,
+                        4
+                    );
+                    let v4 = persisted_attestation(&ordinary, &plain.approval_nonce).unwrap();
+                    let mut record = facts.record().clone();
+                    record
+                        .consent
+                        .as_mut()
+                        .unwrap()
+                        .payload
+                        .as_mut()
+                        .unwrap()
+                        .attestation = v4;
+                    let hmac_only =
+                        ApprovalFacts::new(fx.fixture.name().into(), Caip2::Testnet, record);
+                    assert_eq!(
+                        verify(&hmac_only, &v4, Some(&facts.record().operation_id))
+                            .unwrap_err()
+                            .code(),
+                        "approval.attestation_invalid",
+                    );
+                }
+                assert!(
+                    inspect_stored_approval(
+                        InspectionEntry::Durable(&facts),
+                        now,
+                        fx.fixture.name(),
+                        fx.fixture.profile(),
+                        None
+                    )
+                    .unwrap()
+                    .valid
+                );
+                let dir = fx.fixture.home().join("profiles");
+                let path = dir.join(format!("{}.toml", fx.fixture.name()));
+                let saved = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(
+                    &path,
+                    saved
+                        .replace("mainnet-equivalent", "standard")
+                        .replace("version = 3", "version = 2"),
+                )
+                .unwrap();
+                let standard = stellar_agent_core::profile::loader::load_from_dir_without_overlays(
+                    fx.fixture.name(),
+                    &dir,
+                    None,
+                )
+                .unwrap();
+                let inspect = |facts, profile| {
+                    inspect_stored_approval(
+                        InspectionEntry::Durable(facts),
+                        now,
+                        fx.fixture.name(),
+                        profile,
+                        None,
+                    )
+                    .unwrap()
+                    .reason
+                };
+                assert_eq!(
+                    inspect(&facts, fx.fixture.profile()),
+                    InspectionReason::VerificationUnavailable,
+                    "stale supplied profile"
+                );
+                assert_eq!(
+                    inspect(&facts, &standard),
+                    InspectionReason::VerificationUnavailable,
+                    "retained actual-chain proof"
+                );
+                let mut binding_changed = facts.record().clone();
+                binding_changed.consent.as_mut().unwrap().receipt_sha256[0] ^= 1;
+                let binding_changed =
+                    ApprovalFacts::new(fx.fixture.name().into(), Caip2::Testnet, binding_changed);
+                assert_eq!(
+                    inspect(&binding_changed, &standard),
+                    InspectionReason::AttestationInvalid,
+                    "durable bindings precede unavailable policy even with a valid HMAC",
+                );
+                let mut corrupt = facts.record().clone();
+                corrupt
+                    .consent
+                    .as_mut()
+                    .unwrap()
+                    .payload
+                    .as_mut()
+                    .unwrap()
+                    .attestation[0] ^= 1;
+                let corrupt = stellar_agent_core::approval::witness::ApprovalFacts::new(
+                    fx.fixture.name().into(),
+                    Caip2::Testnet,
+                    corrupt,
+                );
+                assert_eq!(
+                    inspect(&corrupt, &standard),
+                    InspectionReason::AttestationInvalid
+                );
+                assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+            }
         }
     }
 
@@ -2519,6 +2848,9 @@ pub(crate) mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     fn publication_row_refuses_a_foreign_subject() {
+        use stellar_agent_core::approval::attest::{
+            ConsentAudit, ConsentAuthorization, Surface, attest_and_persist_with_row,
+        };
         use stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY;
         let fx = PublicationFixture::new(false, false);
         let pending = PendingApprovalStore::open(fx.fixture.store_path()).unwrap();
@@ -2536,6 +2868,48 @@ pub(crate) mod tests {
         record.subject[0] ^= 1;
         assert_eq!(
             publication_row(&record, &publication).unwrap_err().code(),
+            "approval.attestation_invalid"
+        );
+        drop(pending);
+        let entry = fx.fixture.entry(ApprovedKind::Claim, 300_000);
+        let presence = fx.fixture.presence(&entry, &fx.policy);
+        let mut pending = PendingApprovalStore::open(fx.fixture.store_path()).unwrap();
+        pending
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        attest_and_persist_with_row(
+            &mut pending,
+            &entry,
+            &ATTESTATION_KEY,
+            &fx.fixture.binding(),
+            Surface::Cli,
+            ConsentAudit::Writer(&mut fx.writer.lock().unwrap()),
+            ConsentAuthorization::Mainnet {
+                presence,
+                policy: &fx.policy,
+            },
+            |_, _| panic!("value consent"),
+        )
+        .unwrap();
+        let foreign = verify_consent_publication(
+            pending.get(&entry.approval_nonce).unwrap(),
+            &ATTESTATION_KEY,
+            &fx.fixture.binding(),
+        )
+        .unwrap();
+        drop(pending);
+        let original = fx.completion(true).unwrap();
+        assert_ne!(foreign.subject(), publication.subject());
+        assert_eq!(
+            witnessed_publication_completion(
+                &fx.store,
+                fx.fixture.profile(),
+                original.witness,
+                original.payload,
+                &foreign,
+            )
+            .unwrap_err()
+            .code(),
             "approval.attestation_invalid"
         );
     }
@@ -2626,13 +3000,18 @@ pub(crate) mod tests {
     }
 
     fn shared_delivery_case(case: &str) {
+        shared_delivery_on_chain(case, stellar_agent_core::profile::caip2::Caip2::Mainnet);
+    }
+
+    fn shared_delivery_on_chain(case: &str, chain: stellar_agent_core::profile::caip2::Caip2) {
         struct Rows;
         impl OperationAudit for Rows {
             fn append(&mut self, _: AuditEntry) -> Result<(), String> {
                 Ok(())
             }
         }
-        let fx = PublicationFixture::new(false, case != "direct");
+        let fx =
+            PublicationFixture::for_kind(false, case != "direct", chain, ApprovedKind::Payment);
         let completion = fx.completion(true).unwrap();
         commit_consent(&fx.store, fx.fixture.profile(), &completion).unwrap();
         let shared = (case == "shared").then(|| {
@@ -2642,6 +3021,12 @@ pub(crate) mod tests {
             ApprovalRecorder::new(&fx.store, fx.fixture.profile(), &mut Rows, "revoke")
                 .revoke(completion.id)
                 .unwrap();
+            assert_eq!(
+                commit_consent(&fx.store, fx.fixture.profile(), &completion)
+                    .unwrap_err()
+                    .code(),
+                "approval.revoked"
+            );
             crate::policy_state::approvals::release_ended_consent_evidence(
                 &fx.store,
                 fx.fixture.profile(),
@@ -2723,6 +3108,25 @@ pub(crate) mod tests {
                 || Ok((std::sync::Arc::clone(&fx.writer), ())),
             );
             repeated.unwrap();
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn protected_testnet_delivery_preserves_refusals() {
+        for case in [
+            "queued",
+            "direct",
+            "floor",
+            "corrupt",
+            "acquisition",
+            "unenforced",
+            "poisoned",
+            "ended",
+            "shared",
+        ] {
+            shared_delivery_on_chain(case, stellar_agent_core::profile::caip2::Caip2::Testnet);
         }
     }
 

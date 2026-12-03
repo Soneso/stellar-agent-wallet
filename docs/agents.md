@@ -331,7 +331,7 @@ An MCP-only host reaches only wallet tools: signed policy applies where
 evaluated, approval separates agent and operator, and the halt and audit log
 hold. The MCP server exposes paired request and commit tools over the core the
 CLI also uses.
-On testnet, CLI approval checks the local OS identity; it reads consent from
+On standard testnet, CLI approval checks the local OS identity; it reads consent from
 standard input or `--yes` and does not establish that a human confirmed. On
 mainnet it refuses `--yes` and terminal input and runs the passkey ceremony,
 which requires a verified passkey assertion from an approval credential in the

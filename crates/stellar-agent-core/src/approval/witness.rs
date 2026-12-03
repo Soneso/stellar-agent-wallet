@@ -1,4 +1,4 @@
-//! The approval witness proves that a pending mainnet approval record
+//! The approval witness proves that a pending protected approval record
 //! approves one subject. The record carries a version 5 or 6 attestation
 //! with a verified WebAuthn presence: version 5 on an envelope-text record,
 //! version 6 on an intent-digest record. When the witness is produced, the
@@ -58,10 +58,10 @@
 //! need::<ApprovalWitness>();
 //! ```
 //!
-//! # Mainnet only, versions 5 and 6 only
+//! # Protected consent, versions 5 and 6 only
 //!
-//! A witness is mainnet proof, and both producers refuse every binding that
-//! is not mainnet. The record must carry a mainnet passkey approver and its
+//! A witness proves consent on the protected profile's actual chain in both
+//! builds. The record must carry a mainnet passkey approver and its
 //! presence receipt under the layout its subject kind selects. That is
 //! version 5 for the envelope text and version 6 for the intent digest. A
 //! version 4 local or remote approval, which a terminal, a same-user process
@@ -98,6 +98,7 @@ use super::attest::{decode_sha256_hex, load_attestation_key};
 mod durable;
 use super::attestation::{AttestationBinding, AttestationScope, verify_attestation};
 use super::intent::ClassicIntent;
+#[cfg(test)]
 use super::presence::MAINNET_CHAIN_ID;
 use super::presence_policy::{CurrentMainnetApprovalPolicy, MainnetApprovalAuthority};
 use super::store::{ApprovalKind, PendingApproval, PendingApprovalStore};
@@ -116,11 +117,11 @@ pub use durable::{
     verify_durable_intent_approval,
 };
 
-/// The approval kinds a mainnet proof accepts, each a classic transaction
+/// The approval kinds a protected proof accepts, each a classic transaction
 /// whose subject is [`approval_subject_classic`] of the record's envelope.
 ///
 /// Account creation shares the payment kind, as its approval record does.
-/// Every other record kind refuses as mainnet proof.
+/// Every other record kind refuses as protected proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApprovedKind {
@@ -460,12 +461,12 @@ fn invalid(detail: &str) -> WalletError {
     })
 }
 
-/// Verifies the approval `nonce` as mainnet proof for `expected` under
+/// Verifies the approval `nonce` as protected proof for `expected` under
 /// `policy` and returns its witness.
 ///
 /// In order:
 ///
-/// 1. `profile` must be a mainnet profile; every other chain refuses.
+/// 1. `profile` must require protected consent on its actual supported chain.
 /// 2. The record is read from `pending` by `nonce`. A rejected or consumed
 ///    record refuses. So does a kind other than the [`ApprovedKind`]s or
 ///    other than `expected.kind`, and a record whose subject kind is not the
@@ -480,8 +481,8 @@ fn invalid(detail: &str) -> WalletError {
 ///    nonce, subject, process UID, kind, lifetime, approver and receipt.
 /// 6. `created_at <= now_ms < expires_at` on the stored, attested times.
 /// 7. The current owner-signed policy of `profile_name` is loaded again
-///    without advancing the pin; it must be a mainnet policy for the same
-///    chain and be `policy` (sequence, digest and owner).
+///    without advancing the pin; it must be a protected policy for the same
+///    chain and be `policy` (sequence, digest, owner and checked scope).
 /// 8. The receipt must name `policy`, its times must satisfy the challenge
 ///    bounds, and its raw assertion must verify again under the key `policy`
 ///    signs for the credential, over the challenge recomputed from the
@@ -495,7 +496,7 @@ fn invalid(detail: &str) -> WalletError {
 ///
 /// # Errors
 ///
-/// - `approval.binding_mismatch` for a profile that is not mainnet.
+/// - `approval.binding_mismatch` for a profile that does not require protection.
 /// - `approval.not_found`, `approval.rejected`, `approval.consumed`, or
 ///   `approval.wrong_kind` for the record.
 /// - `approval.presence_required` for a record without a version 5
@@ -650,12 +651,12 @@ pub(crate) fn verify_approval_with(
     })
 }
 
-/// Verifies the approval `nonce` as mainnet proof for the canonical
+/// Verifies the approval `nonce` as protected proof for the canonical
 /// `intent` governed by `decision` under `policy`, and returns its witness.
 ///
 /// In order:
 ///
-/// 1. The first steps of [`verify_approval`] run unchanged: a mainnet
+/// 1. The first steps of [`verify_approval`] run unchanged: a protected
 ///    profile, the record by `nonce`, its summary consistency, and a
 ///    rejected, consumed or unsupported kind. An x402 record refuses.
 /// 2. The record's subject kind must be the intent digest, and its kind
@@ -666,7 +667,7 @@ pub(crate) fn verify_approval_with(
 ///    [`verify_approval`], and the attestation must verify under version 6
 ///    over `intent`'s digest.
 /// 4. `decision` must be `RequireApproval` with classic scope for this
-///    profile, the mainnet chain and `policy`'s digest, which `intent` must
+///    profile, the actual chain and `policy`'s digest, which `intent` must
 ///    also name. Its governing lifetime must equal the signed lifetime.
 /// 5. The clocks of [`intent_clocks`] must hold at `now_ms`, with the
 ///    receipt's verified time as the consent time. No pending-expiry check
@@ -912,9 +913,9 @@ struct RecordFacts<'a> {
     stored_digest: [u8; 32],
 }
 
-/// The shared first steps of both producers, in order: a mainnet profile,
+/// The shared first steps of both producers, in order: a protected profile,
 /// the record by `nonce`, its summary consistency, and its kind. A rejected
-/// or consumed record and a kind that is no mainnet proof refuse. The
+/// or consumed record and a kind that is no protected proof refuse. The
 /// subject is recomputed from the record: the envelope text's digest for a
 /// classic kind, the verified x402 subject for an x402 payment.
 fn read_mainnet_record<'a>(
@@ -927,9 +928,9 @@ fn read_mainnet_record<'a>(
         .check_payment_recovery(nonce)
         .map_err(|e| super::attest::record_error(&e))?;
     let chain_id = profile.chain_id.caip2_str();
-    if chain_id != MAINNET_CHAIN_ID || !profile.chain_id.is_mainnet() {
+    if !profile.protection_requirements().is_protected() {
         return Err(WalletError::Approval(ApprovalFailure::BindingMismatch {
-            detail: "an approval witness is mainnet proof only".to_owned(),
+            detail: "an approval witness requires a protected profile".to_owned(),
         }));
     }
     let binding = AttestationBinding::new(profile_name, chain_id);
@@ -1008,7 +1009,7 @@ fn read_mainnet_record<'a>(
         }
         other => {
             return Err(WalletError::Approval(ApprovalFailure::WrongKind {
-                detail: format!("{} approvals are no mainnet proof", other.kind_name()),
+                detail: format!("{} approvals are no protected proof", other.kind_name()),
             }));
         }
     };
@@ -1076,6 +1077,28 @@ mod tests {
 
     const NAME: &str = "witness";
 
+    #[test]
+    #[serial]
+    fn protected_record_wrong_kind_names_protected_proof() {
+        let fixture = MainnetConsentFixture::on_chain(NAME, crate::profile::caip2::Caip2::Testnet);
+        let mut entry = fixture.payment(DEFAULT_TTL_MS);
+        entry.kind = ApprovalKind::TrustlineClawbackOptIn {
+            network: "stellar:testnet".to_owned(),
+            code: "USD".to_owned(),
+            issuer: crate::approval::mainnet_fixtures::TRUSTLINE_ISSUER.to_owned(),
+        };
+        let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+        store
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        let error = read_mainnet_record(&store, fixture.profile(), NAME, &entry.approval_nonce)
+            .err()
+            .expect("an opt-in supplies no transaction proof");
+        assert!(
+            matches!(error, WalletError::Approval(ApprovalFailure::WrongKind { detail }) if detail == "TrustlineClawbackOptIn approvals are no protected proof")
+        );
+    }
+
     /// A mainnet consent to `entry` through the production attester: the
     /// store holding it, the nonce, the surfaced blob, and the policy the
     /// consent bound.
@@ -1136,6 +1159,109 @@ mod tests {
 
     fn now() -> u64 {
         crate::timefmt::now_unix_ms().unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn protected_testnet_witnesses_reverify_consent() {
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            let fixture = MainnetConsentFixture::on_chain(NAME, chain);
+            for kind in [
+                ApprovedKind::Payment,
+                ApprovedKind::Claim,
+                ApprovedKind::Trustline,
+                ApprovedKind::X402Payment,
+            ] {
+                let entry = fixture.entry(kind, DEFAULT_TTL_MS);
+                let consented = consent(&fixture, &entry);
+                let expected = ApprovalExpectation {
+                    kind,
+                    subject: super::super::presence::mainnet_consent_subject(
+                        &entry,
+                        &fixture.binding(),
+                    )
+                    .unwrap(),
+                };
+                let witness =
+                    verify(&fixture, &consented, &expected, &consented.policy, now()).unwrap();
+                assert_eq!(witness.chain(), chain);
+                assert_eq!(witness.subject(), expected.subject);
+                assert_eq!(witness.nonce(), entry.approval_nonce);
+                let admission = fixture.authority().admit().unwrap();
+                assert_eq!(
+                    verify_approval_admitted(
+                        &consented.store,
+                        fixture.profile(),
+                        fixture.name(),
+                        &consented.nonce,
+                        &consented.blob,
+                        &expected,
+                        &consented.policy,
+                        now(),
+                        &admission,
+                    )
+                    .unwrap()
+                    .fact_digest(),
+                    witness.fact_digest()
+                );
+                assert_eq!(
+                    verify_approval_admitted(
+                        &consented.store,
+                        fixture.profile(),
+                        fixture.name(),
+                        &consented.nonce,
+                        &[0; 32],
+                        &expected,
+                        &consented.policy,
+                        now(),
+                        &admission,
+                    )
+                    .unwrap_err()
+                    .code(),
+                    "approval.attestation_invalid"
+                );
+            }
+            let consented = intent_consent(&fixture, DEFAULT_TTL_MS, |_| {});
+            let decision = fixture.decision(DEFAULT_TTL_MS);
+            let witness =
+                verify_intent(&fixture, &consented, &consented.intent, &decision, now()).unwrap();
+            assert_eq!(witness.chain(), chain);
+            assert_eq!(
+                verify(
+                    &fixture,
+                    &Consented {
+                        store: consented.store,
+                        nonce: consented.entry.approval_nonce.clone(),
+                        blob: consented.blob,
+                        policy: consented.policy.clone(),
+                    },
+                    &payment_expectation(&consented.entry),
+                    &consented.policy,
+                    now()
+                )
+                .unwrap_err()
+                .code(),
+                "approval.wrong_kind"
+            );
+            let admission = fixture.authority().admit().unwrap();
+            let pending = PendingApprovalStore::open(fixture.store_path()).unwrap();
+            assert_eq!(
+                verify_intent_consent_admitted(
+                    &pending,
+                    fixture.profile(),
+                    fixture.name(),
+                    &consented.entry.approval_nonce,
+                    &consented.blob,
+                    &consented.intent,
+                    &consented.policy,
+                    now(),
+                    &admission,
+                )
+                .unwrap()
+                .chain(),
+                chain
+            );
+        }
     }
 
     fn receipt_of(store: &PendingApprovalStore, nonce: &str) -> MainnetPresenceReceipt {
@@ -1756,7 +1882,11 @@ mod tests {
     #[test]
     #[serial]
     fn mainnet_witness_reverifies_the_assertion() {
-        let fixture = MainnetConsentFixture::new(NAME);
+        witness_assertion_on_chain(Caip2::Mainnet);
+    }
+
+    fn witness_assertion_on_chain(chain: Caip2) {
+        let fixture = MainnetConsentFixture::on_chain(NAME, chain);
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let consented = consent(&fixture, &entry);
         let expected = payment_expectation(&entry);
@@ -1821,6 +1951,10 @@ mod tests {
     #[test]
     #[serial]
     fn mainnet_witness_reloads_current_policy() {
+        witness_policy_on_chain(Caip2::Mainnet);
+    }
+
+    fn witness_policy_on_chain(chain: Caip2) {
         let other = TestAuthenticator::from_seed([0x33; 32], vec![0x44; 16]);
         let fixture_auth = stellar_agent_test_support::webauthn::fixture_authenticator();
         type Change = fn(&mut MainnetConsentFixture, &TestAuthenticator, &TestAuthenticator);
@@ -1843,7 +1977,7 @@ mod tests {
             }),
         ];
         for (label, change) in changes {
-            let mut fixture = MainnetConsentFixture::new(NAME);
+            let mut fixture = MainnetConsentFixture::on_chain(NAME, chain);
             let entry = fixture.payment(DEFAULT_TTL_MS);
             let consented = consent(&fixture, &entry);
             let expected = payment_expectation(&entry);
@@ -1870,6 +2004,13 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[serial]
+    fn protected_testnet_witness_rejects_receipt_and_policy_changes() {
+        witness_assertion_on_chain(Caip2::Testnet);
+        witness_policy_on_chain(Caip2::Testnet);
     }
 
     /// A mainnet consent to an intent-digest record through the production

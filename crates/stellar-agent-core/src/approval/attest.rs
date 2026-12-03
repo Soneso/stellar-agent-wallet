@@ -42,7 +42,7 @@
 //! before the row. It records a version 5 attestation on an envelope-text
 //! record and a version 6 attestation on an intent-digest record, each with
 //! its receipt. The
-//! remote surface records mainnet consent only from the signed-origin
+//! remote surface records protected consent only from the signed-origin
 //! listener.
 //! After the row is durable, the keyring anchor advance and store record can
 //! wait on the keyring. Every consumer rechecks the entry's expiry and
@@ -89,7 +89,7 @@ use crate::mainnet::verified_policy::VerifiedPolicy;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Surface {
-    /// Interactive typed-profile mainnet confirmation.
+    /// Interactive typed-profile protected confirmation.
     CliMainnetConfirm,
     /// The `stellar-agent approve --id <nonce> --profile <name>` CLI command.
     Cli,
@@ -479,7 +479,7 @@ pub const ATTESTATION_KEY_FIELD: &str = "attestation_key_id";
 ///
 /// The row is durable in the log or in the log's outbox before the approval
 /// takes effect, and a sink that refuses refuses the approval.
-/// Reference-returning mainnet attesters require a current direct anchor.
+/// Reference-returning protected attesters require a current direct anchor.
 /// Compatibility wrappers use the writer's best-effort anchor.
 /// Durable producers retain queued references so consumers can refuse consent without delivery evidence.
 /// Only reference-returning attesters request queued delivery evidence.
@@ -739,7 +739,7 @@ pub enum ConsentAuthorization<'a> {
     /// A mainnet binding refuses it with `approval.presence_required`.
     Standard(&'a AttestedApprover),
     /// A verified WebAuthn presence and the current owner-signed policy the
-    /// caller loaded after its waits, for a mainnet binding.
+    /// caller loaded after its waits, for the policy's actual protected chain.
     Mainnet {
         /// The verified ceremony, consumed by the attestation.
         presence: VerifiedMainnetPresence,
@@ -796,7 +796,7 @@ pub enum ConsentAuthorization<'a> {
 /// pairing refuses with `approval.user_mismatch` before anything is written.
 /// A mainnet binding refuses `Standard` with `approval.presence_required`
 /// before anything else. [`ConsentAuthorization::Mainnet`] is admitted on a
-/// mainnet binding only, for a payment, claim, trustline, x402 payment or
+/// matching protected chain, for a payment, claim, trustline, x402 payment or
 /// trustline clawback opt-in; the module documentation describes its checks.
 /// From [`Surface::ServeRemote`] it is admitted only for a receipt that names
 /// a signed-origin listener's identity. Every receipt that names one must
@@ -824,17 +824,18 @@ pub enum ConsentAuthorization<'a> {
 ///   `approval.consumed`, or `approval.wrong_kind`.
 /// - A refused consent row, with the `audit.*` code of the refusal.
 /// - A store or `persist_toolset_grant` failure after the row.
-/// - On mainnet: `approval.presence_required` for a standard approver,
-///   `approval.mainnet_remote_unsupported` from the remote surface with a
-///   receipt of a loopback ceremony.
+/// - A mainnet binding with a standard approver: `approval.presence_required`.
+///   Protected consent on either chain: `approval.mainnet_remote_unsupported`
+///   from the remote surface with a receipt of a loopback ceremony.
 ///   `approval.listener_policy_stale` applies to a
 ///   receipt whose listener identity names a policy digest or certificate
 ///   pin other than the current policy's.
 ///   `approval.presence_policy_unavailable` applies when the current policy cannot be
 ///   loaded or differs from the challenged one. `approval.presence_expired`
 ///   applies past a challenge deadline, and `approval.presence_invalid` for a receipt
-///   that does not verify again. A mainnet authorization on another chain
-///   refuses with `approval.binding_mismatch`.
+///   that does not verify again. A captured authorization of another profile or
+///   chain refuses with `approval.binding_mismatch`; a policy whose checked scope
+///   differs from the binding refuses with `approval.presence_policy_unavailable`.
 #[allow(
     clippy::too_many_arguments,
     reason = "every attester passes the store, the entry, the key, the binding and the surface explicitly"
@@ -1324,7 +1325,7 @@ pub(crate) fn refuse_unless_still_pending(
     Ok(())
 }
 
-/// Attests a direct mainnet confirmation of a classic transaction with its
+/// Attests a direct protected confirmation of a classic transaction with its
 /// verified presence, after rechecking the pending record.
 ///
 /// The consent is the attestation [`attest_and_persist`] records for
@@ -1358,7 +1359,7 @@ pub fn attest_mainnet_confirmation(
     .map(|_| ())
 }
 
-/// Attests a direct mainnet confirmation and returns its optional queued consent reference.
+/// Attests a direct protected confirmation and returns its optional queued consent reference.
 ///
 /// Durable producers retain the reference for delivery enforcement by consumers.
 ///
@@ -1385,7 +1386,7 @@ pub(crate) fn attest_mainnet_confirmation_with_row(
     )
 }
 
-/// Strict mainnet confirmation under an already held policy admission.
+/// Strict protected confirmation under an already held policy admission.
 /// The caller acquires admission before opening the pending store.
 ///
 /// # Errors
@@ -1441,7 +1442,7 @@ fn attest_mainnet_confirmation_impl<const STRICT: bool>(
             | ApprovalKind::TrustlineSimulated { .. }
     ) {
         return Err(WalletError::Approval(ApprovalFailure::WrongKind {
-            detail: "mainnet confirmation requires a classic transaction".to_owned(),
+            detail: "protected confirmation requires a classic transaction".to_owned(),
         }));
     }
     super::verify_stored_destination(&entry.kind)?;
@@ -1460,7 +1461,7 @@ fn attest_mainnet_confirmation_impl<const STRICT: bool>(
     .map(|(_, outbox_row)| outbox_row)
 }
 
-/// The commit tool a mainnet consent to `kind` gates.
+/// The commit tool a protected consent to `kind` gates.
 fn mainnet_gated_tool(kind: &ApprovalKind) -> Result<&'static str, WalletError> {
     match kind {
         ApprovalKind::PaymentSimulated { .. } => Ok("stellar_pay_commit"),
@@ -1477,12 +1478,12 @@ fn mainnet_gated_tool(kind: &ApprovalKind) -> Result<&'static str, WalletError> 
     }
 }
 
-/// The mainnet consent path of [`attest_and_persist`].
+/// The protected consent path of [`attest_and_persist`].
 ///
 /// In order, all before the row:
 ///
 /// 1. The surface is local or [`Surface::ServeRemote`] with a signed-origin receipt.
-///    The mainnet binding matches the challenged profile and chain.
+///    The binding matches the challenged profile and actual protected chain.
 ///    The entry matches the challenged entry.
 /// 2. The key is 32 bytes, and the audit sink completes its acquisition,
 ///    drain and state waits. The locked store still holds the challenged
@@ -1520,7 +1521,7 @@ fn attest_mainnet_presence<const STRICT: bool>(
     admission: Option<&super::presence_policy::PolicyAdmission>,
 ) -> Result<(Option<String>, Option<OutboxRowRef>), WalletError> {
     let parts = presence.into_parts();
-    // A remote surface records mainnet consent only from the listener of the
+    // A remote surface records protected consent only from the listener of the
     // signed origin, whose receipts carry its identity.
     let listener = parts.receipt.identity();
     if surface == Surface::ServeRemote && listener.is_none() {
@@ -1533,15 +1534,13 @@ fn attest_mainnet_presence<const STRICT: bool>(
             detail: "this request belongs to another profile or network".to_owned(),
         })
     };
-    if binding.chain_id != MAINNET_CHAIN_ID {
-        return Err(mismatch());
-    }
     if parts.profile_name != binding.profile_name
         || parts.chain_id != binding.chain_id
         || parts.entry.approval_nonce != entry.approval_nonce
     {
         return Err(mismatch());
     }
+    super::presence_policy::require_policy_scope(policy, binding)?;
     if parts.entry.kind != entry.kind
         || parts.entry.subject_kind != entry.subject_kind
         || parts.entry.process_uid != entry.process_uid
@@ -1580,7 +1579,10 @@ fn attest_mainnet_presence<const STRICT: bool>(
             return Err(WalletError::Approval(ApprovalFailure::ListenerPolicyStale));
         }
     }
-    if !loaded.is(policy) || !super::presence_policy::same_policy(policy, &parts.policy) {
+    if loaded.profile().chain_id.caip2_str() != binding.chain_id
+        || !loaded.is(policy)
+        || !super::presence_policy::same_policy(policy, &parts.policy)
+    {
         return Err(WalletError::Approval(
             ApprovalFailure::PresencePolicyUnavailable,
         ));
@@ -4624,23 +4626,34 @@ mod tests {
 
     /// Every wrapper compares the caller with the signed presence before audit waits.
     fn caller_snapshot_case(field: &str) {
+        caller_snapshot_on_chain(field, crate::profile::caip2::Caip2::Mainnet);
+    }
+
+    fn caller_snapshot_on_chain(field: &str, chain: crate::profile::caip2::Caip2) {
         use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
         use crate::audit_log::{KeyedAuditAccess, tip_anchor::InMemoryTipAnchorStore};
-        let fixture = MainnetConsentFixture::new("caller-snapshot");
+        let fixture = MainnetConsentFixture::on_chain("caller-snapshot", chain);
         let policy = fixture.current_policy();
         for mode in 0..7 {
             let mut caller = fixture.payment(DEFAULT_TTL_MS);
             let mut entry = caller.clone();
             match field {
-                "uid" => caller.process_uid.push('9'),
+                "uid" | "scope" => caller.process_uid.push('9'),
                 "created" => caller.created_at_unix_ms -= 1,
                 "expires" => caller.expires_at_unix_ms += 1,
                 "subject" => caller.subject_kind = SubjectKind::IntentDigest,
                 "kind" => caller.kind = classic_entries().pop().unwrap().1.kind,
-                "x402" => entry.kind = MainnetConsentFixture::x402(DEFAULT_TTL_MS).kind,
+                "x402" => {
+                    entry.kind = fixture
+                        .entry(
+                            crate::approval::witness::ApprovedKind::X402Payment,
+                            DEFAULT_TTL_MS,
+                        )
+                        .kind
+                }
                 "clawback" => {
                     entry.kind = ApprovalKind::TrustlineClawbackOptIn {
-                        network: MAINNET_CHAIN_ID.to_owned(),
+                        network: chain.caip2_str().to_owned(),
                         code: "USD".to_owned(),
                         issuer: USDC_ISSUER.to_owned(),
                     }
@@ -4649,6 +4662,11 @@ mod tests {
                 _ => panic!("unknown snapshot field"),
             }
             let presence = fixture.presence(&entry, &policy);
+            let policy = if field == "scope" {
+                VerifiedPolicy::for_test(policy.digest(), policy.engine())
+            } else {
+                policy.clone()
+            };
             let admission = matches!(mode, 2 | 3 | 6).then(|| fixture.authority().admit().unwrap());
             let dir = TempDir::new().unwrap();
             let path = dir.path().join("pending.toml");
@@ -4759,7 +4777,11 @@ mod tests {
             } else {
                 assert_eq!(
                     result.unwrap_err().code(),
-                    "approval.presence_changed",
+                    if field == "scope" {
+                        "approval.presence_policy_unavailable"
+                    } else {
+                        "approval.presence_changed"
+                    },
                     "{field}, wrapper {mode}"
                 );
                 assert!(consent_rows(&dir).is_empty(), "{field}, wrapper {mode}");
@@ -4770,6 +4792,101 @@ mod tests {
                     "{field}, wrapper {mode}"
                 );
             }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_testnet_attestation_reopens_receipt_and_handoff() {
+        use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
+        use crate::audit_log::{KeyedAuditAccess, tip_anchor::InMemoryTipAnchorStore};
+        let fixture = MainnetConsentFixture::on_chain(
+            "reopened-consent",
+            crate::profile::caip2::Caip2::Testnet,
+        );
+        let policy = fixture.current_policy();
+        let entry = fixture.payment(DEFAULT_TTL_MS);
+        let presence = fixture.presence(&entry, &policy);
+        let request_id = presence.request_id().to_owned();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pending.toml");
+        let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+        store
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        let mut writer = AuditWriter::open(
+            dir.path().join("audit/audit.jsonl"),
+            Some(KeyedAuditAccess::new(
+                Zeroizing::new(ATTESTATION_KEY),
+                std::sync::Arc::new(InMemoryTipAnchorStore::new()),
+            )),
+        )
+        .unwrap();
+        let (blob, row) = attest_and_persist_with_row(
+            &mut store,
+            &entry,
+            &ATTESTATION_KEY,
+            &fixture.binding(),
+            Surface::Cli,
+            ConsentAudit::Writer(&mut writer),
+            ConsentAuthorization::Mainnet {
+                presence,
+                policy: &policy,
+            },
+            |_, _| panic!("no toolset grant"),
+        )
+        .unwrap();
+        assert!(row.is_none());
+        let persisted = store.get(&entry.approval_nonce).unwrap().clone();
+        drop(store);
+        let reopened = PendingApprovalStore::open(path).unwrap();
+        let stored = reopened.get(&entry.approval_nonce).unwrap();
+        assert_eq!(stored.attestation_version, 5);
+        assert_eq!(stored.attestation_blob_b64, blob);
+        let receipt = stored.mainnet_presence.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(receipt).unwrap()["request_id"],
+            request_id
+        );
+        assert_eq!(
+            serde_json::to_value(receipt).unwrap(),
+            serde_json::to_value(persisted.mainnet_presence.unwrap()).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&stored.consent_publication).unwrap(),
+            serde_json::to_value(&persisted.consent_publication).unwrap()
+        );
+        let handoff = crate::approval::verify_consent_publication(
+            stored,
+            &ATTESTATION_KEY,
+            &fixture.binding(),
+        )
+        .unwrap();
+        assert!(handoff.is_direct_anchored());
+        assert!(handoff.outbox_row().is_none());
+        let rows = consent_rows(&dir);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["chain_id"], "stellar:testnet");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_testnet_attestation_uses_shared_transaction() {
+        for field in [
+            "matching", "uid", "created", "expires", "subject", "kind", "x402", "clawback",
+        ] {
+            caller_snapshot_on_chain(field, crate::profile::caip2::Caip2::Testnet);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_attestation_scope_precedes_changed_caller() {
+        for chain in [
+            crate::profile::caip2::Caip2::Mainnet,
+            crate::profile::caip2::Caip2::Testnet,
+        ] {
+            caller_snapshot_on_chain("scope", chain);
         }
     }
 
@@ -5008,6 +5125,9 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code(), "approval.wrong_kind");
+        assert!(
+            matches!(error, WalletError::Approval(ApprovalFailure::WrongKind { detail }) if detail == "protected confirmation requires a classic transaction")
+        );
         assert!(consent_rows(&dir).is_empty());
     }
 

@@ -1,10 +1,13 @@
-//! Mainnet consent by a WebAuthn assertion from an owner-pinned credential.
+//! Protected consent by a WebAuthn assertion from an owner-pinned credential.
 //!
-//! A mainnet approval takes effect only with a fresh WebAuthn assertion, with
+//! A protected approval takes effect only with a fresh WebAuthn assertion, with
 //! user presence (UP) and user verification (UV), from a credential the
 //! owner-signed policy lists in `mainnet.approval_credentials`
 //! ([`MainnetApprovalCredential`]). Terminal input, a process identity, and
-//! the attestation HMAC key alone produce no mainnet consent.
+//! the attestation HMAC key alone produce no protected consent.
+//! The policy loader's checked requirements bind the actual mainnet or testnet
+//! chain. Verification is available in both builds; public protected-testnet
+//! execution remains latched, and listeners retain their own admission rules.
 //!
 //! # Ceremony
 //!
@@ -191,7 +194,7 @@ pub const MAINNET_APPROVAL_CREDENTIALS_MAX: usize = 16;
 
 pub use super::registration_input::{CREDENTIAL_ID_MAX_BYTES, CREDENTIAL_ID_MIN_BYTES};
 
-/// The only authenticator-data length a mainnet consent accepts: the RP-ID
+/// The only authenticator-data length a protected consent accepts: the RP-ID
 /// hash, the flags byte and the counter, with no attested credential data and
 /// no extensions.
 pub const MAINNET_AUTHENTICATOR_DATA_BYTES: usize = 37;
@@ -235,7 +238,7 @@ const APPROVAL_VIEW_DOMAIN: &[u8] = b"stellar-agent-approval-view:v1";
 const RECEIPT_DOMAIN: &[u8] = b"stellar-agent-mainnet-presence-receipt:v1";
 const CREDENTIAL_FINGERPRINT_DOMAIN: &[u8] = b"stellar-agent-mainnet-approval-credential:v1";
 
-/// Authenticator flag bits a mainnet consent refuses: the reserved bits
+/// Authenticator flag bits a protected consent refuses: the reserved bits
 /// 0x02 and 0x20, attested credential data (AT, 0x40) and extension data
 /// (ED, 0x80). The page requests no extensions and an assertion carries no
 /// credential data.
@@ -512,10 +515,10 @@ impl std::fmt::Display for ApprovalCredentialError {
 
 impl std::error::Error for ApprovalCredentialError {}
 
-/// One approval credential the owner admits in the signed mainnet policy: a
+/// One approval credential the owner admits in the signed protected policy: a
 /// WebAuthn credential ID and its P-256 public key.
 ///
-/// The signed list is the whole mainnet approval authority: the remote
+/// The signed list is the whole protected approval authority: the remote
 /// allowlist, the operator-credential store and the smart-account passkey
 /// registry add none. Every constructor validates both fields, so a value
 /// always holds a 16 to 64 byte ID and a valid uncompressed point.
@@ -761,9 +764,9 @@ pub fn approval_view_subject(
     }
 }
 
-/// The subject a mainnet consent to `entry` approves.
+/// The subject a protected consent to `entry` approves.
 ///
-/// The kinds with a mainnet consent path approve their
+/// The kinds with a protected consent path approve their
 /// [`approval_view_subject`]: payment, claim, trustline, x402, and a
 /// trustline clawback opt-in, whose network must be the binding's chain.
 /// Every other kind refuses: no zero or placeholder subject exists.
@@ -880,7 +883,7 @@ fn entry_fields(
         .u64(entry.expires);
 }
 
-/// The consent fields every mainnet challenge and consent view digest binds,
+/// The consent fields every protected challenge and consent view digest binds,
 /// in order: the entry fields, then the policy.
 fn consent_fields(
     preimage: &mut Preimage,
@@ -984,15 +987,17 @@ pub fn mainnet_consent_view_digest(
 /// # Errors
 ///
 /// The errors of [`mainnet_consent_subject`],
-/// `approval.presence_policy_unavailable` for a policy whose origin and pin
-/// are not paired, and `approval.presence_invalid` for a field longer than
-/// `u32::MAX` bytes.
+/// `approval.binding_mismatch` for an unsupported binding chain, and
+/// `approval.presence_policy_unavailable` for an unchecked, unprotected or
+/// mismatched policy scope, or a policy whose origin and pin are not paired.
+/// `approval.presence_invalid` applies to a field longer than `u32::MAX` bytes.
 pub fn mainnet_intent_consent_view_digest(
     entry: &PendingApproval,
     binding: &AttestationBinding<'_>,
     policy: &VerifiedPolicy,
     intent: Option<&ClassicIntent>,
 ) -> Result<[u8; 32], WalletError> {
+    super::presence_policy::require_policy_scope(policy, binding)?;
     let subject = mainnet_consent_subject(entry, binding)?;
     let site = PresenceSite::of(policy)?;
     let intent_digest = intent.map(|intent| *intent.digest().as_bytes());
@@ -1094,7 +1099,7 @@ pub(crate) struct AssertionFacts {
     pub(crate) sign_count: u32,
 }
 
-/// Verifies `assertion` as a mainnet consent to `challenge` at
+/// Verifies `assertion` as a protected consent to `challenge` at
 /// `expected_origin`, under the key `policy` signs for its credential ID.
 ///
 /// `policy` selects the RP ID and the admitted origin. The original bytes
@@ -1364,9 +1369,18 @@ impl ListenerIdentity {
     ///
     /// # Errors
     ///
-    /// `approval.presence_policy_unavailable` for a policy without a mainnet
-    /// section, without `approval_origin`, or with an unpaired origin or pin.
+    /// `approval.presence_policy_unavailable` for an unchecked, unprotected or
+    /// mismatched policy scope, a missing protected section or `approval_origin`,
+    /// or an unpaired origin or pin.
     pub fn capture(policy: &VerifiedPolicy) -> Result<Self, WalletError> {
+        let scope = policy
+            .checked_requirements()
+            .ok_or_else(policy_unavailable)?;
+        let body = policy.mainnet().ok_or_else(policy_unavailable)?;
+        super::presence_policy::require_policy_scope(
+            policy,
+            &AttestationBinding::new(&body.profile, scope.chain().caip2_str()),
+        )?;
         match PresenceSite::of(policy)? {
             PresenceSite::Signed { pin, .. } => Ok(Self {
                 policy_digest: policy.digest(),
@@ -1435,8 +1449,8 @@ pub fn issue_mainnet_presence(
 /// Issues a presence challenge for `entry` under `policy` on `listener`,
 /// binding `intent` when one is given.
 ///
-/// Requires a mainnet `binding`, a `policy` whose mainnet section names the
-/// binding's profile and lists approval credentials, and a live and unattested
+/// Requires a supported `binding`, a checked protected `policy` whose section names the
+/// binding's actual chain and profile and lists credentials, and a live and unattested
 /// `entry` of a supported kind. An `intent` must name the binding's chain and
 /// the entry's record kind. A loopback listener requires a policy without
 /// `approval_origin` and an `expected_origin` of the form
@@ -1450,9 +1464,9 @@ pub fn issue_mainnet_presence(
 ///
 /// # Errors
 ///
-/// - `approval.binding_mismatch` for another chain.
-/// - `approval.presence_policy_unavailable` for a policy without a mainnet
-///   section for the binding's profile, without credentials, or with an
+/// - `approval.binding_mismatch` for an unsupported binding chain.
+/// - `approval.presence_policy_unavailable` for a policy without a protected
+///   section for the binding's profile and chain, without protected scope or credentials, or with an
 ///   unpaired origin or pin.
 /// - `approval.listener_policy_stale` for a listener identity whose policy
 ///   digest or pin differs from `policy`.
@@ -1470,13 +1484,7 @@ pub fn issue_mainnet_intent_presence(
     now_ms: u64,
     now: Instant,
 ) -> Result<PendingMainnetPresence, WalletError> {
-    if binding.chain_id != MAINNET_CHAIN_ID {
-        return Err(binding_mismatch());
-    }
-    let body = policy.mainnet().ok_or_else(policy_unavailable)?;
-    if body.profile != binding.profile_name || body.approval_credentials.is_empty() {
-        return Err(policy_unavailable());
-    }
+    super::presence_policy::require_policy_scope(policy, binding)?;
     let site = PresenceSite::of(policy)?;
     if !intent_describes(entry, binding, intent) {
         return Err(presence_invalid());
@@ -1571,7 +1579,7 @@ pub fn issue_mainnet_intent_presence(
 // Verify
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A verified mainnet presence: an assertion with UP and UV from a signed
+/// A verified protected presence: an assertion with UP and UV from a signed
 /// credential, over the challenge of one consent snapshot.
 ///
 /// [`verify_mainnet_presence`] is its only producer. Surfaces read the
@@ -1662,14 +1670,12 @@ impl VerifiedMainnetPresence {
         binding: &AttestationBinding<'_>,
         policy: &VerifiedPolicy,
     ) -> Result<(), WalletError> {
-        if binding.chain_id != MAINNET_CHAIN_ID
-            || self.profile_name != binding.profile_name
-            || self.chain_id != binding.chain_id
-        {
+        if self.profile_name != binding.profile_name || self.chain_id != binding.chain_id {
             return Err(WalletError::Approval(ApprovalFailure::BindingMismatch {
                 detail: "this request belongs to another profile or network".to_owned(),
             }));
         }
+        super::presence_policy::require_policy_scope(policy, binding)?;
         let now_ms =
             crate::timefmt::now_unix_ms().map_err(|e| super::attest::map_clock_error(&e))?;
         super::attest::refuse_unless_still_pending(store, &self.entry, now_ms)?;
@@ -1686,7 +1692,14 @@ impl VerifiedMainnetPresence {
         if !super::presence_policy::same_policy(policy, &self.policy) {
             return Err(policy_unavailable());
         }
-        verify_receipt(current, &self.receipt, binding, policy, now_ms)?;
+        verify_receipt_for_intent(
+            current,
+            &self.receipt,
+            binding,
+            policy,
+            self.intent.as_ref(),
+            now_ms,
+        )?;
         let row_ms =
             crate::timefmt::now_unix_ms().map_err(|e| super::attest::map_clock_error(&e))?;
         if Instant::now() >= self.deadline
@@ -2291,7 +2304,8 @@ pub(crate) fn verify_receipt(
 ///
 /// # Errors
 ///
-/// `approval.presence_policy_unavailable` for a receipt bound to another
+/// `approval.binding_mismatch` for an unsupported chain, and
+/// `approval.presence_policy_unavailable` for absent or mismatched protected scope or a receipt bound to another
 /// policy, `approval.presence_invalid` for every other defect, including a
 /// policy whose origin and pin are not paired and an intent for another
 /// chain or record kind, and the subject errors of [`mainnet_consent_subject`].
@@ -2313,6 +2327,7 @@ pub(crate) fn verify_receipt_for_facts(
     intent: Option<&ClassicIntent>,
     now_ms: u64,
 ) -> Result<StoredPresence, WalletError> {
+    super::presence_policy::require_policy_scope(policy, binding)?;
     let payload = facts
         .record()
         .consent
@@ -2364,6 +2379,7 @@ fn verify_receipt_bound(
     intent: Option<&ClassicIntent>,
     now_ms: u64,
 ) -> Result<StoredPresence, WalletError> {
+    super::presence_policy::require_policy_scope(policy, binding)?;
     if !receipt.is_well_formed() {
         return Err(presence_invalid());
     }

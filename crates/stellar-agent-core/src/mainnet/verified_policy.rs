@@ -1,4 +1,4 @@
-//! The verified signed policy of a mainnet profile.
+//! The verified signed policy and loader-checked scope of a profile.
 //!
 //! A [`VerifiedPolicy`](crate::mainnet::verified_policy::VerifiedPolicy) is produced by the policy
 //! loader after it has checked
@@ -55,7 +55,7 @@ use crate::policy::v1::approval_origin::ApprovalOrigin;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MainnetBody {
-    /// The profile name the document enables mainnet writes for.
+    /// The protected profile name bound by the document's installation checks.
     pub profile: String,
     /// The RPC endpoint host the document allows.
     pub endpoint_host: String,
@@ -72,7 +72,7 @@ pub struct MainnetBody {
     /// Per-asset cross-check thresholds, in base units, when the document
     /// sets them.
     pub cross_check_thresholds: Option<BTreeMap<String, i128>>,
-    /// The approval credentials the owner admits for mainnet consent, 1 to
+    /// The approval credentials the owner admits for protected consent, 1 to
     /// 16 entries with unique IDs, in ascending order of their raw IDs.
     pub approval_credentials: Vec<MainnetApprovalCredential>,
     /// The canonical HTTPS approval origin, when the document sets one.
@@ -157,6 +157,7 @@ pub struct VerifiedPolicy {
     owner: [u8; 32],
     engine: Arc<PolicyEngineV1>,
     mainnet: Option<MainnetBody>,
+    checked_requirements: Option<crate::profile::protections::ProtectionRequirements>,
     contract_transfer_max_fee_stroops: Option<u32>,
 }
 
@@ -196,6 +197,7 @@ impl VerifiedPolicy {
         engine: Arc<PolicyEngineV1>,
         mainnet: Option<MainnetBody>,
         contract_transfer_max_fee_stroops: Option<u32>,
+        checked_requirements: Option<crate::profile::protections::ProtectionRequirements>,
     ) -> Self {
         Self {
             sequence,
@@ -204,6 +206,7 @@ impl VerifiedPolicy {
             engine,
             mainnet,
             contract_transfer_max_fee_stroops,
+            checked_requirements,
         }
     }
 
@@ -219,6 +222,7 @@ impl VerifiedPolicy {
             engine,
             mainnet: None,
             contract_transfer_max_fee_stroops: None,
+            checked_requirements: None,
         }
     }
 
@@ -262,6 +266,15 @@ impl VerifiedPolicy {
     #[must_use]
     pub fn mainnet(&self) -> Option<&MainnetBody> {
         self.mainnet.as_ref()
+    }
+
+    /// The actual chain and requirements checked by the signed-policy loader.
+    /// Unbound test fixtures carry no checked scope.
+    #[must_use]
+    pub fn checked_requirements(
+        &self,
+    ) -> Option<crate::profile::protections::ProtectionRequirements> {
+        self.checked_requirements
     }
 
     /// The optional full transaction fee bound verified with the owner signature.
@@ -372,7 +385,7 @@ mod tests {
     #[test]
     fn getters_and_fact_digest_follow_the_contract() {
         let policy =
-            VerifiedPolicy::from_verified(4, b"", [9; 32], engine(), Some(body()), Some(0));
+            VerifiedPolicy::from_verified(4, b"", [9; 32], engine(), Some(body()), Some(0), None);
         assert_eq!(policy.contract_transfer_max_fee_stroops(), Some(0));
         assert_eq!(policy.sequence(), 4);
         assert_eq!(
@@ -413,7 +426,8 @@ mod tests {
             "1de9d5c8d749b4077eecbd02f0bc63f5be21b41852809b2ccf184b322ad93900"
         );
 
-        let bare = VerifiedPolicy::from_verified(0, b"canonical", [9; 32], engine(), None, None);
+        let bare =
+            VerifiedPolicy::from_verified(0, b"canonical", [9; 32], engine(), None, None, None);
         assert_eq!(bare.contract_transfer_max_fee_stroops(), None);
         assert_eq!(bare.sequence(), 0);
         assert_eq!(bare.digest(), *blake3::hash(b"canonical").as_bytes());
@@ -439,7 +453,7 @@ mod tests {
             let mut changed = body();
             changed.approval_credentials = credentials;
             let changed =
-                VerifiedPolicy::from_verified(4, b"", [9; 32], engine(), Some(changed), None);
+                VerifiedPolicy::from_verified(4, b"", [9; 32], engine(), Some(changed), None, None);
             assert_ne!(changed.fact_digest(), policy.fact_digest());
         }
     }
