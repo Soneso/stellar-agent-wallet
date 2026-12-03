@@ -2,10 +2,11 @@
 //! production function.
 //!
 //! A test reads a source file with `include_str!` and asserts that one call
-//! follows another inside a named function. The scan is textual.
-//! [`assert_called_between`] covers the production half of the file, the text
-//! before its first `#[cfg(test)]`. The function-scoped helpers cover the
-//! named function's own text, from its signature to its closing brace.
+//! follows another inside a named function. The scan is textual. Every helper
+//! covers only the named function's own text, from its signature to its
+//! closing brace (see [`function_body`]). [`assert_called_between`] also stops
+//! at the first `#[cfg(test)]` inside that text, so a test-only block does not
+//! count. A call in a later function never satisfies a check.
 
 #![allow(clippy::panic, reason = "assertion helpers panic to fail the test")]
 
@@ -19,13 +20,14 @@ pub fn production_half(source: &str) -> &str {
 /// Asserts that, inside the function starting at `function`, a call to
 /// `middle` follows the first `first` and precedes the first `last`.
 ///
-/// `file` names the source in failure messages. Only the production half of
-/// `source` is scanned.
+/// `file` names the source in failure messages. Only the function's own text
+/// is scanned (see [`function_body`]), up to the first `#[cfg(test)]` inside
+/// it, so a call in a later function or in a test-only block does not count.
 ///
 /// # Panics
 ///
-/// When `function`, `first`, or `last` is missing, when no `middle` follows
-/// `first`, or when that `middle` does not precede `last`.
+/// When `function`, its closing brace, `first`, or `last` is missing, when no
+/// `middle` follows `first`, or when that `middle` does not precede `last`.
 pub fn assert_called_between(
     file: &str,
     source: &str,
@@ -34,11 +36,7 @@ pub fn assert_called_between(
     middle: &str,
     last: &str,
 ) {
-    let source = production_half(source);
-    let start = source
-        .find(function)
-        .unwrap_or_else(|| panic!("{file}: `{function}` not found"));
-    let body = &source[start..];
+    let body = production_half(function_body(file, source, function));
     let first_at = body
         .find(first)
         .unwrap_or_else(|| panic!("{file}: `{first}` not found after `{function}`"));
@@ -155,6 +153,41 @@ mod tests {
     #[test]
     fn a_call_between_the_two_others_passes() {
         assert_called_between("s.rs", SOURCE, "fn run(", "read(", "drain(", "sign(");
+    }
+
+    #[test]
+    fn between_calls_cannot_come_from_later_functions() {
+        let in_function = "fn run() {\n    read();\n    drain();\n    sign();\n}\n";
+        assert_called_between("s.rs", in_function, "fn run(", "read(", "drain(", "sign(");
+
+        let middle_later =
+            "fn run() {\n    read();\n    sign();\n}\n\nfn next() {\n    drain();\n}\n";
+        let outcome = std::panic::catch_unwind(|| {
+            assert_called_between("s.rs", middle_later, "fn run(", "read(", "drain(", "sign(");
+        });
+        assert!(
+            outcome.is_err(),
+            "a `middle` in a later function must not count"
+        );
+
+        let last_later =
+            "fn run() {\n    read();\n    drain();\n}\n\nfn next() {\n    sign();\n}\n";
+        let outcome = std::panic::catch_unwind(|| {
+            assert_called_between("s.rs", last_later, "fn run(", "read(", "drain(", "sign(");
+        });
+        assert!(
+            outcome.is_err(),
+            "a `last` in a later function must not count"
+        );
+    }
+
+    #[test]
+    fn a_call_in_a_test_only_block_of_the_function_does_not_count() {
+        let source = "fn run() {\n    read();\n    #[cfg(test)]\n    drain();\n    sign();\n}\n";
+        let outcome = std::panic::catch_unwind(|| {
+            assert_called_between("s.rs", source, "fn run(", "read(", "drain(", "sign(");
+        });
+        assert!(outcome.is_err(), "a test-only call must not count");
     }
 
     #[test]
