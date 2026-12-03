@@ -157,6 +157,7 @@ mod tests {
                 Arc::clone(&engine),
                 None,
                 None,
+                None,
             );
             assert_eq!(policy.contract_transfer_max_fee_stroops(), None);
             let evaluate = |snapshot: &PolicyEvaluationSnapshot| {

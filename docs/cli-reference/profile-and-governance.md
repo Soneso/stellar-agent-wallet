@@ -1409,7 +1409,7 @@ With `--open-by-operator`, a signed-origin policy refuses before store access wi
 - `--id <NONCE>` (required in this form): the approval nonce printed in the agent surface's simulate response.
 - `--profile <NAME>`: the profile whose attestation key and pending-approval store to use. Optional; resolves from `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
 - `--yes`: non-interactive auto-approve. Bypasses the stdin prompt; the wallet-controlled summary is still printed so there is a visible record. Intended for trusted automation and tests, not routine operator use.
-  It applies to a testnet profile only: a mainnet profile refuses it before store access with `approve.yes_refused_on_mainnet`.
+  It applies to standard testnet only. Mainnet refuses it before store access with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`.
 
 On mainnet the command prints the summary and reads no terminal input.
 It opens the local passkey page, or prints the signed-origin approval link to stderr when policy configures that origin. On a testnet profile, interactively, the command prints the summary and prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. It exits `1` when the nonce is unknown, expired, already attested, created by a different local user, inconsistent, denied at the prompt, or on an I/O error.

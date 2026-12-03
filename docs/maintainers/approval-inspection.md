@@ -17,8 +17,12 @@ unsupported verification and null validity. Missing or malformed proof is invali
 Unknown accepted provenance and unavailable keys or policy produce unavailable
 verification. Strict decoding failures remain opening failures.
 
-The context loads the same HMAC key as commit verification. Mainnet loads one
-signed policy through compare-only inspection. Testnet does not load policy.
+The context loads the same HMAC key as commit verification. A protected profile
+on either supported chain loads one signed policy through compare-only inspection,
+with the authority's V1 engine, owner namespace and stored-scope checks.
+Policy bindings come from the persisted profile; a caller with different chain
+or protection requirements supplies no verified policy.
+Standard profiles do not load a policy.
 The receipt verifier checks the retained WebAuthn assertion with the policy's
 credential key. Credential membership alone is insufficient.
 
@@ -26,6 +30,12 @@ The reason order is stored consumption, rejection or revocation, structure,
 context availability, expiry, policy signature, credential membership, kind,
 execution window, cryptography, and success. A policy signature change precedes
 credential removal. Persisted tombstones precede clock-based expiry.
+
+A genuine retained testnet passkey proof after disabling protection reports
+unavailable verification. Its HMAC and durable bindings are checked first, so
+corruption still reports invalid proof. A foreign mainnet proof on standard
+testnet remains invalid. These checks are available in both builds and do not
+enable public protected-testnet execution or listener routing.
 
 Expiry is a view at the supplied time, so a backward clock can revive an
 observational expiry because inspection stores no durable watermark.

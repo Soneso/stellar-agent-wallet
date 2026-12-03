@@ -1726,6 +1726,8 @@ mod producers {
             assert!(records(&run.f, "soroban").is_empty());
             assert!(signings().is_empty());
             assert!(run.control.sent().is_empty());
+            assert_eq!(run.control.count("simulateTransaction"), 0);
+            assert_eq!(run.double.requests().await, 0);
         }
     }
 

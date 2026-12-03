@@ -1400,12 +1400,12 @@ transaction binding, and signatures. `SubmissionRecorder::pre_send_authorized`
 durably consumes authorization before `sendTransaction`. Refusal after signing
 withholds submission; it does not establish that no signature exists.
 
-Pending-approval attestations on testnet use version 4: the version 3 fields
+Pending-approval attestations on standard testnet use version 4: the version 3 fields
 (approval kind, creation time, and expiry) plus the approver, either the local
 operator or the remote operator credential the listener verified. Every
-testnet pending-approval consumer requires `attestation_version = 4` with a
-well-formed approver; a record under version 2 or 3, or without an approver,
-verifies nothing. Toolset grants keep their own versions.
+standard testnet MCP commit requires `attestation_version = 4` with a
+well-formed approver. Any other version, including retained protected consent,
+verifies nothing on that path. Toolset grants keep their own versions.
 `approval.attestation_invalid` covers missing coverage or a mismatched
 subject. MCP reports failed approval proofs as `policy.approval_required`.
 
@@ -1429,6 +1429,25 @@ prompts for and attests one copy of the entry, and the mainnet ceremonies bind
 their own consent view digest.
 
 #### Mainnet presence consent
+
+Core presence, attestation, pending witnesses, durable witnesses and receipt
+inspection verify protected consent on the profile's actual chain in both builds.
+The signed-policy loader retains checked requirements privately. Stored profile,
+supplied profile and verified policy must agree on chain and protection.
+An unbound policy supplies no protected consent. Signed bytes, receipt versions
+and signature domains remain unchanged.
+
+Protected-testnet execution remains latched. Public listener admission and
+positive CLI testnet ceremony selection retain their existing boundaries.
+`approve --yes` refuses protected testnet before inbox access with
+`approval.presence_required`; standard testnet retains non-interactive approval.
+
+Inspection validates retained passkey layout, HMAC and durable bindings even
+after protection is disabled. Authentic retained testnet proof then reports
+`VerificationUnavailable`; corrupt proof reports `AttestationInvalid`.
+Inspection reads current signed credentials without advancing pins or creating
+a witness. Ordinary clawback readers refuse passkey layouts; protected readers
+reverify the receipt against the current policy and exact asset tuple.
 
 A mainnet consent is a version 5 attestation, or version 6 for a canonical
 intent, with a mainnet passkey approver
@@ -1622,9 +1641,9 @@ under (`approval_policy_mismatch`).
 
 The authority loads the policy with `PinMode::Advance` at challenge issue, so
 an observed credential removal cannot be rolled back through wallet commands,
-and with `PinMode::CompareOnly` at the witness. Lock order: the pending store,
-then the window state; no presence code runs while the window-state lock is
-held.
+and with `PinMode::CompareOnly` at the witness. An admitted request takes the
+policy guard before the inbox lock and reuses that guard for later reads.
+Consent commit runs after releasing the inbox, writer and admission.
 
 The `approval_attested` row of a mainnet consent carries `mainnet_presence`:
 the credential fingerprint, the challenge and receipt digests, the policy
@@ -3418,11 +3437,11 @@ Strict publication without a record refuses with `approval.not_found`.
 Clawback opt-in entries and other chains never reach
 the recording.
 
-A strict mainnet consent also stores a publication handoff in its inbox
+A strict protected consent also stores a publication handoff in its inbox
 entry, in the replacement that stores the blob and receipt. Its HMAC under the
 attestation key binds the profile, chain, nonce, kind, subject, signed clocks,
 process identifier, attestation and receipt digests, and the successful sink
-with any queued reference. Compatibility, testnet and clawback opt-in consents
+with any queued reference. Compatibility, standard and clawback opt-in consents
 store none. The integrated completion takes the sink only from a verified
 handoff and commits it as the record's delivery facts. Integrated admission
 first proves the owner scope ready from stored state: no sibling profile names

@@ -1492,8 +1492,8 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.evidence_capacity` | All 4,096 evidence slots are occupied. Retry after an existing approval ends; capacity refusal evicts no live grant. |
 | `audit.outbox_evidence_unusable` | The authenticated evidence image cannot be selected or used. Preserve both images and keyring state; repair the named condition, then retry the existing grant. |
 | `audit.outbox_queued` | Consent succeeded and its audit row is queued. Exit status is zero; consumers establish delivery before use when the kind enforces it. |
-| `approval.presence_required` | Mainnet consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page. |
-| `approval.presence_policy_unavailable` | The current owner-signed mainnet policy cannot be verified, lists no approval credential, or changed since the consent was recorded. |
+| `approval.presence_required` | Protected consent requires a verified assertion from an approval credential in the owner-signed policy. On protected testnet, `approve --yes` refuses before store access in either build. |
+| `approval.presence_policy_unavailable` | The current owner-signed protected policy cannot be verified, lists no approval credential, or changed since the consent was recorded. |
 | `approval.presence_policy_busy` | The required policy-state lock stays busy through the retries. Freshness cannot be checked; retry the operation. A writer causes it, and so does a reader when the load must advance the pin. The signature and body checks may already have passed. The approval listener returns HTTP 503 `store_busy`. No busy answer grants a session, a consent, or a pin change. |
 | `approval.listener_policy_stale` | The approval listener serves an earlier owner-signed mainnet policy; restart it under the current policy. |
 | `approval.origin_signed_remote` | The owner-signed policy serves mainnet consent at its approval origin; approve there. |

@@ -99,6 +99,72 @@ const NAME: &str = "presence-mainnet";
 const SIGNER: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
 const PROTECTION_KEY: [u8; 32] = [9; 32];
 
+#[test]
+#[serial]
+fn approve_yes_refuses_protected_testnet_before_effects() {
+    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+    use stellar_agent_core::profile::caip2::Caip2;
+    let fixture = MainnetConsentFixture::on_chain(NAME, Caip2::Testnet);
+    let entry = fixture.payment(DEFAULT_TTL_MS);
+    for state in ["missing", "pending", "attested"] {
+        if state == "pending" {
+            let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+            store
+                .insert(entry.clone(), entry.created_at_unix_ms)
+                .unwrap();
+        } else if state == "attested" {
+            let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+            let policy = fixture.current_policy();
+            let presence = fixture.presence(&entry, &policy);
+            let mut writer = fixture.audit_writer();
+            stellar_agent_core::approval::attest::attest_and_persist(
+                &mut store,
+                &entry,
+                &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+                &fixture.binding(),
+                stellar_agent_core::approval::attest::Surface::Cli,
+                stellar_agent_core::approval::attest::ConsentAudit::Writer(&mut writer),
+                stellar_agent_core::approval::attest::ConsentAuthorization::Mainnet {
+                    presence,
+                    policy: &policy,
+                },
+                |_, _| panic!("value consent"),
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(fixture.store_path()).ok();
+        let audit = std::fs::read(fixture.audit_path()).ok();
+        let output = stellar_agent_test_support::cli_child::cli_command(
+            env!("CARGO_BIN_EXE_stellar-agent"),
+            fixture.home(),
+        )
+        .unwrap()
+        .args([
+            "approve",
+            "--profile",
+            NAME,
+            "--id",
+            &entry.approval_nonce,
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{state}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            json["error"]["code"], "approval.presence_required",
+            "{state}: {json}"
+        );
+        assert_eq!(
+            json["error"]["message"],
+            "approve --yes is refused on a protected testnet profile; approval requires a verified assertion from a passkey in the owner-signed policy."
+        );
+        assert_eq!(std::fs::read(fixture.store_path()).ok(), before);
+        assert_eq!(std::fs::read(fixture.audit_path()).ok(), audit);
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("[y/N]"));
+    }
+}
+
 /// The seed of the owner who signs the presence policy.
 const OWNER_SEED: [u8; 32] = [11; 32];
 

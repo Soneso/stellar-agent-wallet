@@ -60,7 +60,7 @@ refusal.
 Reads, key, policy, and approval ceremonies, and CLI state recording and
 reconciliation stay usable while halted or on a protected testnet profile.
 
-On testnet, CLI approval checks the local OS identity; it reads consent from
+On standard testnet, CLI approval checks the local OS identity; it reads consent from
 standard input or `--yes` and does not establish that a human confirmed. On
 mainnet it refuses `--yes` and terminal input and requires a verified passkey
 assertion from an approval credential in the owner-signed policy.
@@ -198,11 +198,15 @@ with `policy.approval_required`.
 Each challenge lasts at most 120 seconds. The command waits until pending
 expiry. A canceled authenticator prompt ends the ceremony; retry the command
 for a fresh challenge.
-Testnet approvals retain version 4 and their terminal and remote paths.
+Standard testnet approvals retain version 4 and their terminal and remote paths.
 
 `approval.presence_required`: `Mainnet consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.`
 
 `approve.yes_refused_on_mainnet`: `approve --yes is refused on a mainnet profile; approve with a pinned passkey in the local browser.`
+
+Protected testnet refuses `--yes` with `approval.presence_required`:
+`approve --yes is refused on a protected testnet profile; approval requires a verified assertion from a passkey in the owner-signed policy.`
+Protected-testnet execution remains unavailable.
 
 `network.mainnet_write_forbidden` means the build, operation, or selected context
 has no admitted path. Missing CLI engine, verified policy, or enablement is an
@@ -1473,7 +1477,7 @@ With `--open-by-operator`, a signed-origin policy refuses before store access wi
 | `--open-by-operator` | Mainnet only. Prints the presence URL once on stderr; conflicts with `--yes`. |
 | `--id <NONCE>` (required in this form) | Approval nonce from the agent surface's simulate response |
 | `--profile <NAME>` | Profile whose attestation key + pending-approval store to use (resolves `--profile` → env → `default`) |
-| `--yes` | Non-interactive auto-approve on a testnet profile; the summary is still printed. A mainnet profile refuses it before store access with `approve.yes_refused_on_mainnet` |
+| `--yes` | Non-interactive auto-approve on a standard testnet profile; the summary is still printed. Mainnet refuses with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`. Both refuse before store access. |
 
 On a mainnet profile the command prints the summary and reads no terminal input. It opens the local passkey page, or prints the signed-origin approval link to stderr when policy configures that origin. On a testnet profile it interactively prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. Exits `1` when the nonce is unknown, expired, already attested, created by a different local user, denied, or on I/O error. On mainnet, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`. A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`. For payment-style approvals the response returns `approval_attestation` (the HMAC blob the agent must pass as the `approval_attestation` argument to the matching `*_commit` tool); omitted for kinds whose gate reads recorded consent directly (toolset first-invoke grants, trustline clawback opt-ins).
 

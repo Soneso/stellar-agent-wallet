@@ -258,7 +258,7 @@ fn verify(
             detail: "no durable approval record for that nonce".to_owned(),
         })
     })?;
-    if !profile.chain_id.is_mainnet()
+    if !profile.protection_requirements().is_protected()
         || facts.chain != profile.chain_id
         || facts.profile != profile_name
     {

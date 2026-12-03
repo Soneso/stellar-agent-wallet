@@ -598,6 +598,7 @@ fn into_verified(
         engine,
         body.mainnet,
         body.contract_transfer_max_fee_stroops,
+        Some(load.profile.protection_requirements()),
     )
 }
 

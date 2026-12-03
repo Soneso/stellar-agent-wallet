@@ -45,7 +45,7 @@ Use these MCP pairs for agent payments, trustlines, and claims. The CLI serves
 reads, setup, and operator ceremonies. An agent limited to MCP cannot approve
 its own request. A process running as the operator's OS user holds the
 operator's authority; the wallet does not distinguish it from the operator.
-On testnet, CLI approval checks the local OS identity; it reads consent from
+On standard testnet, CLI approval checks the local OS identity; it reads consent from
 standard input or `--yes` and does not establish that a human confirmed. On
 mainnet it refuses `--yes` and terminal input and runs the passkey ceremony.
 Same-user processes can read keyring entries on Linux (Secret Service) and
@@ -89,10 +89,10 @@ and key-scope checks.
 
 ### Classic mainnet confirmation
 
-Testnet pending-approval attestations use version 4: approval kind, creation
+Standard testnet pending-approval attestations use version 4: approval kind, creation
 time, expiry, and the approver (the local operator or the remote operator
 credential the listener verified); an approval recorded under version 2 or 3
-needs fresh consent. A mainnet consent uses version 5 for an envelope subject
+needs fresh consent. Protected consent uses version 5 for an envelope subject
 and version 6 for an intent digest subject. Both bind a verified WebAuthn
 presence receipt from an approval credential in the owner-signed policy. `approval.attestation_invalid` covers missing coverage or
 a mismatched subject. MCP reports failed approval proofs as
@@ -138,9 +138,12 @@ invalidation, or expiry releases or converts them. Consumption is single-use
 within retained history and checks the policy pin under the state lock.
 
 On mainnet, CLI `approve` refuses `--yes` before store access in both builds
-with `approve.yes_refused_on_mainnet`. Testnet approvals keep the CLI y/n
+with `approve.yes_refused_on_mainnet`. Standard testnet approvals keep the CLI y/n
 prompt, the local inbox, and the remote listener. CLI approval errors use
-`approval.*` codes.
+`approval.*` codes. Protected testnet refuses `--yes` with
+`approval.presence_required`: consent requires a verified assertion from a
+passkey in the owner-signed policy. Public protected-testnet execution remains
+unavailable.
 
 On testnet a live consumed approval or an approval held by a submission receipt
 uses `policy.approval_consumed`. Protected consumption markers also use
@@ -582,8 +585,9 @@ The tag separates this HMAC from every other use of the key.
 The profile name and CAIP-2 chain id make a blob unverifiable under another profile or chain.
 A layout change bumps the tag; blobs under one tag do not verify under another.
 Standard pending approvals use version 4 of this input, under the tag `stellar-agent-approval-attestation:v4`: the fields above, then the approval's kind, creation time and expiry, then the approver.
-A testnet commit requires version 4. A mainnet commit requires version 5 or 6.
-An approval recorded under version 2 or 3 needs fresh consent.
+Standard testnet MCP commits require version 4. Every other version refuses,
+including protected version 5 and 6 consent retained after disabling protection.
+Protected verification requires version 5 or 6.
 
 The length prefixes prevent boundary-collision attacks. The `envelope_sha256`
 slot binds the tag to the exact transaction envelope that will be signed. The
@@ -624,7 +628,7 @@ a grant in the on-disk store).
 |---|---|---|---|
 | `--id <NONCE>` | yes (this form) | none | The approval nonce from the agent surface's simulate/build response. |
 | `--profile <NAME>` | no | `--profile`, then `STELLAR_AGENT_PROFILE`, then `default` | Profile whose attestation key and store to use. |
-| `--yes` | no | off | Non-interactive auto-approve on a testnet profile. Bypasses the stdin prompt; the wallet-controlled summary is still printed for a visible record. For trusted automation and tests, not routine operator use. A mainnet profile refuses it with `approve.yes_refused_on_mainnet`. |
+| `--yes` | no | off | Non-interactive auto-approve on a standard testnet profile. Bypasses the stdin prompt; the wallet-controlled summary is still printed for a visible record. For trusted automation and tests, not routine operator use. Mainnet refuses with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`. |
 | `--open-by-operator` | no | off | Prints the local mainnet presence URL for the operator to open. A testnet profile or a signed-origin policy refuses it. Conflicts with `--yes`. |
 
 On testnet the command prints the summary and prompts `Approve? [y/N]:`;

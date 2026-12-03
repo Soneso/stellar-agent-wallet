@@ -387,6 +387,20 @@ mod tests {
         assert!(retained.attestation_blob_b64.is_some());
         assert!(retained.consent_publication.is_some());
         assert_eq!(consent_rows(&context), 1);
+        let before = std::fs::read(fixture.store_path()).unwrap();
+        let fault = refuse_once(context.profile_name(), Stage::Completion);
+        let error = durable(&fixture, &context, &envelope, &handle, 300_000)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "approval.presence_changed");
+        assert!(
+            fault.was_used(),
+            "recovered consent reaches shared completion"
+        );
+        assert!(durable_record(&context, &handle).unwrap().consent.is_none());
+        assert_eq!(inbox(&fixture).len(), 1);
+        assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
+        assert_eq!(consent_rows(&context), 1);
     }
 
     #[tokio::test]

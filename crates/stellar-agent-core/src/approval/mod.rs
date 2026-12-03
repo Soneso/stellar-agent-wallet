@@ -49,18 +49,18 @@
 //! - **CLI** `stellar-agent approve --id <nonce> --profile <name>`: loads the store, renders
 //!   the wallet-controlled summary, reads y/n from tty, calls
 //!   [`PendingApprovalStore::record_attestation`] on approval.
-//! - **MCP `_commit` verifier**: calls [`verify_attestation`] with the
-//!   caller-supplied `attestation_blob` under the layout the record stores,
-//!   then collapses any error to `policy.approval_required`.
-//! - **Mainnet consent**: [`presence`](crate::approval::presence) issues a WebAuthn challenge for a
+//! - **Standard testnet MCP `_commit` verifier**: calls [`verify_attestation`]
+//!   for a version 4 scope with the caller-supplied attestation. Other scopes,
+//!   including retained protected consent, refuse with `policy.approval_required`.
+//! - **Protected consent**: [`presence`](crate::approval::presence) issues a WebAuthn challenge for a
 //!   pending entry and verifies the assertion against the credential keys of
-//!   the owner-signed mainnet policy. The attester records a version 5
+//!   the owner-signed protected policy. The attester records a version 5
 //!   attestation on an envelope-text record and a version 6 attestation on
 //!   an intent-digest record, each bound to the retained receipt.
-//! - **Mainnet proof**: [`witness::verify_approval`](crate::approval::witness::verify_approval)
+//! - **Protected proof**: [`witness::verify_approval`](crate::approval::witness::verify_approval)
 //!   accepts only a version 5 attestation, and
 //!   [`witness::verify_intent_approval`](crate::approval::witness::verify_intent_approval)
-//!   only a version 6 attestation, each with a mainnet passkey approver.
+//!   only a version 6 attestation, each with a passkey approver.
 //!   Each loads the record and the key itself, reads the current signed
 //!   policy through [`presence_policy`](crate::approval::presence_policy), and verifies the stored assertion
 //!   again under it.

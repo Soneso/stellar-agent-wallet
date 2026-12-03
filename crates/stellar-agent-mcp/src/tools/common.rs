@@ -4372,7 +4372,7 @@ pub(crate) fn authority_refusal_result(
 /// 5. Entry is not expired.
 /// 6. The kind matches the tool, and the envelope SHA-256 matches the stored hash.
 /// 7. Attestation key loads from the keyring.
-/// 8. HMAC-SHA256 verifies byte-for-byte (constant-time).
+/// 8. A version 4 scope verifies HMAC-SHA256 byte-for-byte (constant-time).
 ///
 /// This wrapper names no operation, so it admits no mainnet proof: on a
 /// mainnet server, after the receipt check, every supplied proof refuses.
@@ -4738,9 +4738,11 @@ pub(crate) async fn verify_attestation_subject_gate(
     // 7. Load attestation key from keyring (zeroized via drop).
     let attestation_key = load_attestation_key(&server.profile)?;
 
-    // 8. Verify HMAC (constant-time) under the layout the record names; a
-    // version this build does not read verifies nothing.
-    let Some(scope) = entry.attestation_scope() else {
+    // 8. Standard testnet commits accept only version 4. Retained protected
+    // consent cannot become an HMAC-only approval after a protection switch.
+    let Some(scope @ stellar_agent_core::approval::AttestationScope::V4(..)) =
+        entry.attestation_scope()
+    else {
         tracing::debug!(
             nonce = %approval_nonce_str,
             tool = tool_name,
@@ -8518,6 +8520,73 @@ pub(crate) mod tests {
             "a core-minted attestation must verify through verify_attestation_gate: {result:?}; debug log: {}",
             capture.captured_str()
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn standard_testnet_refuses_retained_protected_attestation() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::{caip2::Caip2, protections::ProtectionSetting};
+
+        let fixture = MainnetConsentFixture::on_chain("retained-consent", Caip2::Testnet);
+        let entry = fixture.payment(120_000);
+        let (store, blob) = fixture.consent(&entry);
+        assert_eq!(
+            store
+                .get(&entry.approval_nonce)
+                .unwrap()
+                .attestation_version,
+            5
+        );
+        drop(store);
+        let mut raw = serde_json::to_value(fixture.profile()).unwrap();
+        raw["protections"] = serde_json::to_value(ProtectionSetting::Standard).unwrap();
+        raw["version"] = serde_json::json!(2);
+        let standard: Profile = serde_json::from_value(raw).unwrap();
+        stellar_agent_core::profile::loader::save_to_dir(
+            fixture.name(),
+            &standard,
+            &fixture.home().join("profiles"),
+        )
+        .unwrap();
+        let mut policy: toml_edit::DocumentMut = fixture
+            .policy_body(
+                2,
+                &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+            )
+            .parse()
+            .unwrap();
+        policy.remove("mainnet");
+        fixture.write_signed(&policy.to_string());
+        let server = WalletServer::new(standard).unwrap();
+        assert!(server.mainnet_context.is_none());
+        assert!(
+            !server
+                .security_profile()
+                .protection_requirements()
+                .is_protected()
+        );
+        let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
+            envelope_xdr_b64, ..
+        } = &entry.kind
+        else {
+            panic!("payment fixture");
+        };
+        let refusal = verify_attestation_gate(
+            &server,
+            &DispatchOutcome::RequireApproval(
+                ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+            ),
+            GatedApprovalKind::Payment,
+            envelope_xdr_b64,
+            Some(&entry.approval_nonce),
+            blob.as_deref(),
+            "stellar_pay_commit",
+        )
+        .await
+        .expect_err("retained protected consent must not pass the HMAC-only gate");
+        assert_eq!(error_envelope_parts(&refusal).1, "policy.approval_required");
     }
 
     #[tokio::test(flavor = "current_thread")]

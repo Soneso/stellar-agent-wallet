@@ -128,9 +128,9 @@ pub struct RunArgs {
     #[arg(long = "profile", value_name = "NAME")]
     pub profile: Option<String>,
 
-    /// Non-interactive auto-approve (for scripting and tests).
+    /// Non-interactive approval on standard testnet (for scripting and tests).
     ///
-    /// Bypasses the tty prompt.  Use only in trusted automation flows.
+    /// Bypasses the tty prompt. Protected profiles refuse this flag.
     /// In production, prefer the interactive form to get wallet-controlled
     /// rendering before attesting.
     ///
@@ -141,7 +141,7 @@ pub struct RunArgs {
     /// there is a visible record (stdout stays reserved for the JSON envelope),
     /// but no human confirmation is required.
     /// This mode is intended for integration tests and CI pipelines operating
-    /// in a controlled, trusted environment. It is refused on a mainnet
+    /// in a controlled, trusted environment. It is refused on a protected
     /// profile.
     #[arg(long = "yes")]
     pub yes: bool,
@@ -266,7 +266,7 @@ pub async fn run(args: RunArgs) -> i32 {
         }
     };
 
-    // ── 3a. The mainnet rule: no --yes ──────────────────────────────────────
+    // Protected consent requires a passkey assertion.
     // Before the store opens, so a refused approval leaves it untouched.
     if let Err(envelope) = mainnet_approve_rule(&profile, args.yes) {
         render::render_json(&envelope);
@@ -941,17 +941,24 @@ fn record_consent(
 // Private helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Refuses `--yes` on a mainnet profile, where only a verified passkey
-/// assertion is consent. A testnet profile passes, `--yes` included.
+/// Refuses `--yes` on protected profiles, where consent requires a verified
+/// passkey assertion. Standard testnet permits non-interactive approval.
 ///
 /// # Errors
 ///
-/// `approve.yes_refused_on_mainnet` for `--yes` on a mainnet profile.
+/// `approve.yes_refused_on_mainnet` on mainnet, or `approval.presence_required`
+/// on protected testnet.
 fn mainnet_approve_rule(profile: &Profile, yes: bool) -> Result<(), Envelope<()>> {
     if profile.chain_id.is_mainnet() && yes {
         return Err(Envelope::<()>::err_raw(
             "approve.yes_refused_on_mainnet",
             YES_REFUSED_ON_MAINNET,
+        ));
+    }
+    if profile.protection_requirements().is_protected() && yes {
+        return Err(Envelope::<()>::err_raw(
+            "approval.presence_required",
+            "approve --yes is refused on a protected testnet profile; approval requires a verified assertion from a passkey in the owner-signed policy.",
         ));
     }
     Ok(())
@@ -5094,6 +5101,33 @@ mod tests {
             YES_REFUSED_ON_MAINNET,
             "approve --yes is refused on a mainnet profile; approve with a pinned passkey in the local browser."
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_testnet_refuses_yes_without_checking_terminal() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let profile = Profile::builder_testnet_named("operator", "s", "a", "n", "b")
+            .protections(
+                stellar_agent_core::profile::protections::ProtectionSetting::MainnetEquivalent,
+            )
+            .build();
+        for terminal in [(true, true), (false, false)] {
+            let previous = crate::common::tty::tests::TEST_TTY.replace(Some(terminal));
+            let checks = crate::common::tty::tests::TEST_TTY_CHECKS.get();
+            let envelope = mainnet_approve_rule(&profile, true).unwrap_err();
+            let error = envelope.error.unwrap();
+            assert_eq!(error.code, "approval.presence_required");
+            assert_eq!(
+                error.message,
+                "approve --yes is refused on a protected testnet profile; approval requires a verified assertion from a passkey in the owner-signed policy."
+            );
+            assert_eq!(crate::common::tty::tests::TEST_TTY_CHECKS.get(), checks);
+            assert!(mainnet_approve_rule(&profile, false).is_ok());
+            crate::common::tty::tests::TEST_TTY.set(previous);
+        }
     }
 
     /// Mainnet without `--yes` passes the rule without a terminal check:

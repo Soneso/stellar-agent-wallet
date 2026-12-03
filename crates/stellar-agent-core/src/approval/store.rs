@@ -919,7 +919,7 @@ impl ApprovalKind {
     }
 
     /// Whether a record of this kind can carry a mainnet presence receipt:
-    /// a kind with a mainnet consent path, or the consumed tombstone of one.
+    /// a kind with a protected consent path, or the consumed tombstone of one.
     #[must_use]
     pub(crate) fn admits_mainnet_presence(&self) -> bool {
         const MAINNET_CONSENT_KINDS: &[&str] = &[
@@ -953,7 +953,7 @@ impl ApprovalKind {
 }
 
 /// Refuses an approver the version 4 record paths cannot store: a malformed
-/// credential ID, or a mainnet passkey approver. Only the mainnet attester
+/// credential ID, or a mainnet passkey approver. Only the protected attester
 /// records a mainnet passkey approver, with its receipt: under version 5 on
 /// an envelope-text record and under version 6 on an intent-digest record.
 fn refuse_version_4_approver(approver: &AttestedApprover) -> Result<(), ApprovalError> {
@@ -1615,7 +1615,7 @@ struct PendingApprovalOnDisk {
     // with a mainnet passkey approver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mainnet_presence: Option<MainnetPresenceReceipt>,
-    // The strict sink handoff; present only beside a mainnet receipt.
+    // The strict sink handoff; present only beside a protected consent receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     consent_publication: Option<super::publication::ConsentPublicationV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2019,21 +2019,21 @@ pub struct PendingApproval {
     /// approver never verifies: missing provenance is never read as local.
     pub attested_approver: Option<AttestedApprover>,
 
-    /// The WebAuthn presence receipt of a mainnet consent.
+    /// The WebAuthn presence receipt of a protected consent.
     ///
     /// Present only with a version 5 or 6 attestation and a
-    /// [`AttestedApprover::MainnetPasskey`] approver. The mainnet attester
+    /// [`AttestedApprover::MainnetPasskey`] approver. The protected attester
     /// writes all three in one store replacement: version 5 on an
     /// envelope-text record, version 6 on an intent-digest record. Distinct from
     /// [`Self::passkey_assertion`], which belongs to `SignWithPasskey`. A
     /// consumed tombstone retains it with the blob it is bound into.
     pub mainnet_presence: Option<MainnetPresenceReceipt>,
 
-    /// The sink handoff of a strict mainnet consent, stored in the same
+    /// The sink handoff of a strict protected consent, stored in the same
     /// replacement as the blob and receipt it binds.
     ///
     /// Present only with [`Self::mainnet_presence`]. A compatibility,
-    /// testnet or clawback opt-in consent stores none. Only
+    /// standard or clawback opt-in consent stores none. Only
     /// [`super::publication::verify_consent_publication`] reads its sink. A
     /// consumed tombstone retains it with its blob.
     pub consent_publication: Option<super::publication::ConsentPublicationV1>,
@@ -2718,7 +2718,7 @@ impl PendingApproval {
             Some(wire) => Some(wire.into_approver().map_err(serde::de::Error::custom)?),
         };
         // A presence receipt, a mainnet passkey approver for the receipt's
-        // credential and a mainnet consent version (5 or 6) are recorded
+        // credential and a protected consent version (5 or 6) are recorded
         // together. Any one without the others marks a hand-edited or
         // cross-version record. Which of the two versions belongs to the
         // record's subject kind is the attestation scope's decision.
@@ -5926,7 +5926,7 @@ impl PendingApprovalStore {
     ///
     /// - [`ApprovalError::Invalid`] if `approver` is a remote approver whose
     ///   credential ID is not canonical base64url, or a mainnet passkey
-    ///   approver, which only the mainnet attester records.
+    ///   approver, which only the protected attester records.
     /// - [`ApprovalError::NotFound`] if no entry with `approval_nonce` exists.
     /// - [`ApprovalError::Expired`] if the entry's TTL has elapsed.
     /// - [`ApprovalError::AlreadyAttested`] if the blob is already set.
@@ -6423,8 +6423,8 @@ impl PendingApprovalStore {
     /// load the attestation key MUST fail-closed (return `false`) rather than
     /// falling back to the presence-only check.
     ///
-    /// A mainnet binding or a mainnet `network` always returns `false`: a
-    /// mainnet opt-in is verified only by
+    /// A mainnet binding, a mainnet `network`, or a version 5 or 6 passkey
+    /// record always returns `false`. Protected opt-in is verified only by
     /// [`Self::verify_mainnet_trustline_clawback_opt_in`], which requires the
     /// signed presence proof.
     ///
@@ -6511,6 +6511,12 @@ impl PendingApprovalStore {
             let Some(scope) = e.attestation_scope() else {
                 return false;
             };
+            if matches!(
+                scope,
+                super::AttestationScope::V5(..) | super::AttestationScope::V6(..)
+            ) {
+                return false;
+            }
             verify_attestation(
                 key,
                 binding,
@@ -6523,11 +6529,12 @@ impl PendingApprovalStore {
         })
     }
 
-    /// Whether the store holds a live, mainnet-consented
+    /// Whether the store holds a live, passkey-consented
     /// `TrustlineClawbackOptIn` for `(binding.chain_id, code, issuer)`.
     ///
     /// The current owner-signed policy of `binding.profile_name` must be
-    /// `policy`. A matching entry counts only with a version 5 attestation
+    /// `policy`, with matching protected requirements and actual chain.
+    /// A matching entry counts only with a version 5 attestation
     /// that verifies under `key` and a presence receipt that names `policy`
     /// and whose assertion verifies again under the credential key `policy`
     /// signs. The opt-in keeps its own lifetime; every trustline transaction
@@ -6535,6 +6542,7 @@ impl PendingApprovalStore {
     ///
     /// # Errors
     ///
+    /// `approval.binding_mismatch` for an unsupported binding chain.
     /// `approval.presence_policy_unavailable` when the current policy cannot
     /// be loaded or differs from `policy`; an unavailable authority is never
     /// read as an opt-in.
@@ -6591,16 +6599,14 @@ impl PendingApprovalStore {
             AttestationScope, compute_trustline_clawback_opt_in_digest, verify_attestation,
         };
 
-        if binding.chain_id != super::presence::MAINNET_CHAIN_ID {
-            return Ok(false);
-        }
+        super::presence_policy::require_policy_scope(policy, binding)?;
         let authority =
             super::presence_policy::MainnetApprovalAuthority::for_profile(binding.profile_name)?;
         let current = match admission {
             Some(admission) => authority.load_admitted(admission)?,
             None => authority.load_current_compare_only()?,
         };
-        if !current.is(policy) {
+        if current.profile().chain_id.caip2_str() != binding.chain_id || !current.is(policy) {
             return Err(crate::error::WalletError::Approval(
                 crate::error::ApprovalFailure::PresencePolicyUnavailable,
             ));
@@ -6644,12 +6650,12 @@ impl PendingApprovalStore {
         }))
     }
 
-    /// Records a mainnet consent in one store replacement. It stores the
+    /// Records a protected consent in one store replacement. It stores the
     /// blob under the version the subject kind selects, 5 or 6, with the
     /// mainnet passkey approver and the presence receipt the blob binds, and
     /// with `publication`, the sink handoff of a strict consent.
     ///
-    /// Only the mainnet attester calls it, after verifying the assertion and
+    /// Only the protected attester calls it, after verifying the assertion and
     /// rechecking the locked entry and the current policy. Expiry and an
     /// existing attestation refuse before anything changes.
     ///
@@ -6660,7 +6666,7 @@ impl PendingApprovalStore {
     ///   receipt whose assertion names another credential.
     /// - [`ApprovalError::NotFound`], [`ApprovalError::Expired`],
     ///   [`ApprovalError::AlreadyAttested`].
-    /// - [`ApprovalError::WrongKind`] for a kind without a mainnet consent
+    /// - [`ApprovalError::WrongKind`] for a kind without a protected consent
     ///   path.
     /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
     pub(crate) fn record_mainnet_attestation_at(
@@ -6863,7 +6869,7 @@ impl PendingApprovalStore {
     ///
     /// - [`ApprovalError::Invalid`] if `approver` is a remote approver whose
     ///   credential ID is not canonical base64url, or a mainnet passkey
-    ///   approver, which only the mainnet attester records.
+    ///   approver, which only the protected attester records.
     /// - [`ApprovalError::NotFound`] if no entry with `approval_nonce` exists.
     /// - [`ApprovalError::Expired`] if the entry's TTL has elapsed.
     /// - [`ApprovalError::AlreadyAttested`] if `attestation_blob_b64` is already set.
@@ -6962,7 +6968,7 @@ impl PendingApprovalStore {
     ///
     /// - [`ApprovalError::Invalid`] if `approver` is a remote approver whose
     ///   credential ID is not canonical base64url, or a mainnet passkey
-    ///   approver, which only the mainnet attester records.
+    ///   approver, which only the protected attester records.
     /// - [`ApprovalError::NotFound`] if no entry with `approval_nonce` exists.
     /// - [`ApprovalError::Expired`] if the entry's TTL has elapsed.
     /// - [`ApprovalError::AlreadyAttested`] if `attestation_blob_b64` is already set.

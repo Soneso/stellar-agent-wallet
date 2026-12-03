@@ -29,6 +29,21 @@
 # test's path in that target's list, and the builds that hold it: both (the
 # default), feature-off or feature-on.
 
+# Actual-chain library evidence, separate from the public-route cells below, in both builds:
+# stellar-agent-core / lib / approval::presence::tests::protected_presence_policy_scope_matches_actual_chain
+# stellar-agent-core / lib / approval::presence::tests::protected_presence_rejects_substitution_and_replay
+# stellar-agent-core / lib / approval::attest::tests::protected_testnet_attestation_uses_shared_transaction
+# stellar-agent-core / lib / approval::witness::tests::protected_testnet_witnesses_reverify_consent
+# stellar-agent-core / lib / approval::witness::tests::protected_testnet_witness_rejects_receipt_and_policy_changes
+# stellar-agent-core / lib / approval::presence::tests::protected_testnet_opt_in_reverifies_consent
+# stellar-agent-core / lib / approval::inspection::tests::protected_testnet_inspection_reverifies_retained_receipts
+# stellar-agent-network / lib / operation_entry::tests::protected_testnet_consent_restart_keeps_one_authority
+# stellar-agent-network / lib / operation_entry::tests::protected_testnet_delivery_preserves_refusals
+# These establish actual-chain core verification, persistence and retained inspection.
+# They do not activate CLI/MCP protected-testnet execution or listener routing.
+# Public presence, single-use, decision, durable, intent, revocation, audit-before-signing
+# and feature-off claims retain their existing applicability and surface evidence.
+
 # D11b library evidence, separate from the public-route cells below:
 # Rule 1: policy_state::ledger::tests::chain_tests::ledger_accounting_uses_actual_chain (both builds).
 # Rule 2: policy_state::ledger::tests::chain_tests::each_chain_claims_and_consumes_holds_once (both builds).
