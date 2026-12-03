@@ -1437,13 +1437,14 @@ impl KeyringSignHandle {
         let result =
             self.sign_bytes_checked(payload.as_bytes(), || payload.check_mainnet_interval());
         let service = redact_keyring_coord(&self.entry_ref.service);
+        let account = redact_keyring_coord(&self.entry_ref.account);
         let public_key = redact_strkey_first5_last5(self.public_key().to_string().as_ref());
         match &result {
             Ok(_) => tracing::info!(
                 target: "keyring",
                 event = "keyring.sign.success",
                 service = %service,
-                account = %self.entry_ref.account,
+                account = %account,
                 public_key = %public_key,
                 "keyring signing operation succeeded"
             ),
@@ -1451,7 +1452,7 @@ impl KeyringSignHandle {
                 target: "keyring",
                 event = "keyring.sign.failure",
                 service = %service,
-                account = %self.entry_ref.account,
+                account = %account,
                 public_key = %public_key,
                 error_kind = wallet_error_kind(err),
                 error_code = err.code(),
@@ -1737,7 +1738,7 @@ fn signer_from_keyring_sync(
         target: "keyring",
         event = "keyring.handle.constructed",
         service = %redact_keyring_coord(&entry_ref.service),
-        account = %entry_ref.account,
+        account = %redact_keyring_coord(&entry_ref.account),
         public_key = %redact_strkey_first5_last5(pk.to_string().as_ref()),
         "keyring signing handle constructed"
     );
@@ -2185,8 +2186,17 @@ fn open_entry(entry_ref: &KeyringEntryRef) -> Result<KeyringEntry, WalletError> 
 }
 
 fn redact_keyring_coord(value: &str) -> String {
-    if value.len() > 10 {
-        format!("{}...{}", &value[..5], &value[value.len() - 5..])
+    if value.chars().count() > 10 {
+        let head: String = value.chars().take(5).collect();
+        let tail: String = value
+            .chars()
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{head}...{tail}")
     } else {
         value.to_owned()
     }
@@ -3127,36 +3137,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn signer_from_keyring_emits_handle_construction_event() {
-        keyring_mock::install().expect("mock store");
-        let seed = [0xAA_u8; 32];
-        let entry_ref = KeyringEntryRef::new("stellar-agent-keyring-handle-event", "default");
-        let expected_g = gstrkey_for_seed(seed);
-        store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
-        let redacted_service = redact_keyring_coord(&entry_ref.service);
-        let redacted_public_key = redact_strkey_first5_last5(&expected_g);
-
-        let writer = CaptureWriter::new();
-        let subscriber = json_capture_subscriber(writer.clone());
-        let dispatch = tracing::Dispatch::new(subscriber);
-        let _guard = tracing::dispatcher::set_default(&dispatch);
-        tracing::callsite::rebuild_interest_cache();
-
-        let _handle = signer_from_keyring(&entry_ref, &expected_g).await.unwrap();
-        drop(_guard);
-
-        let logs = writer.captured_str();
-        assert!(logs.contains("keyring.handle.constructed"), "{logs}");
-        assert!(logs.contains("\"target\":\"keyring\""), "{logs}");
-        assert!(logs.contains(&redacted_service), "{logs}");
-        assert!(logs.contains("\"account\":\"default\""), "{logs}");
-        assert!(logs.contains(&redacted_public_key), "{logs}");
-        assert!(!logs.contains(&entry_ref.service), "{logs}");
-        assert!(!logs.contains(&expected_g), "{logs}");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn soroban_mainnet_binding_refuses_another_key() {
         keyring_mock::install().expect("mock store");
         let seed = [0xBC; 32];
@@ -3342,88 +3322,123 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn sign_tx_payload_emits_success_event() {
+    async fn keyring_events_redact_account_coordinates() {
         keyring_mock::install().expect("mock store");
-        let seed = [0xBB_u8; 32];
-        let entry_ref = KeyringEntryRef::new("stellar-agent-keyring-sign-success", "default");
+        let seed = [0xCE_u8; 32];
         let expected_g = gstrkey_for_seed(seed);
-        store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
-        let handle = signer_from_keyring(&entry_ref, &expected_g).await.unwrap();
+        for account in ["default", expected_g.as_str()] {
+            let entry_ref = KeyringEntryRef::new("stellar-agent-keyring-g-account", account);
+            store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+            let redacted_account = redact_keyring_coord(account);
+            let expected_account_field = format!("\"account\":\"{redacted_account}\"");
 
-        let writer = CaptureWriter::new();
-        let subscriber = json_capture_subscriber(writer.clone());
-        let dispatch = tracing::Dispatch::new(subscriber);
-        let _guard = tracing::dispatcher::set_default(&dispatch);
-        tracing::callsite::rebuild_interest_cache();
+            // 1. Handle construction (INFO)
+            let writer = CaptureWriter::new();
+            let dispatch = tracing::Dispatch::new(json_capture_subscriber(writer.clone()));
+            let guard = tracing::dispatcher::set_default(&dispatch);
+            tracing::callsite::rebuild_interest_cache();
+            let handle = signer_from_keyring(&entry_ref, &expected_g).await.unwrap();
+            drop(guard);
+            let logs = writer.captured_str();
+            assert!(logs.contains("keyring.handle.constructed"), "{logs}");
+            assert!(logs.contains("\"target\":\"keyring\""), "{logs}");
+            assert!(
+                logs.contains(&redact_keyring_coord(&entry_ref.service)),
+                "{logs}"
+            );
+            assert!(
+                logs.contains(&redact_strkey_first5_last5(&expected_g)),
+                "{logs}"
+            );
+            assert!(!logs.contains(&entry_ref.service), "{logs}");
+            assert!(logs.contains(&expected_account_field), "{logs}");
+            assert!(!logs.contains(&expected_g), "{logs}");
 
-        let sig = handle
-            .sign_tx_payload(&TxSigningPayload::from_bytes_for_test([0x01_u8; 32]))
-            .await
-            .unwrap();
-        drop(_guard);
+            // 2. Successful signing (INFO)
+            let writer = CaptureWriter::new();
+            let dispatch = tracing::Dispatch::new(json_capture_subscriber(writer.clone()));
+            let guard = tracing::dispatcher::set_default(&dispatch);
+            tracing::callsite::rebuild_interest_cache();
+            let sig = handle
+                .sign_tx_payload(&TxSigningPayload::from_bytes_for_test([0x03_u8; 32]))
+                .await
+                .unwrap();
+            drop(guard);
+            assert_eq!(sig.len(), 64);
+            let logs = writer.captured_str();
+            assert!(logs.contains("keyring.sign.success"), "{logs}");
+            assert!(logs.contains("\"target\":\"keyring\""), "{logs}");
+            assert!(
+                logs.contains(&redact_keyring_coord(&entry_ref.service)),
+                "{logs}"
+            );
+            assert!(
+                logs.contains(&redact_strkey_first5_last5(&expected_g)),
+                "{logs}"
+            );
+            assert!(!logs.contains(&entry_ref.service), "{logs}");
+            assert!(logs.contains(&expected_account_field), "{logs}");
+            assert!(!logs.contains(&expected_g), "{logs}");
 
-        assert_eq!(sig.len(), 64);
-        let logs = writer.captured_str();
-        assert!(logs.contains("keyring.sign.success"), "{logs}");
-        assert!(logs.contains("\"target\":\"keyring\""), "{logs}");
-        assert!(
-            logs.contains(&redact_keyring_coord(&entry_ref.service)),
-            "{logs}"
-        );
-        assert!(
-            logs.contains(&redact_strkey_first5_last5(&expected_g)),
-            "{logs}"
-        );
-        assert!(!logs.contains(&entry_ref.service), "{logs}");
-        assert!(!logs.contains(&expected_g), "{logs}");
+            // 3. Failed signing (ERROR)
+            store_sstrkey(&entry_ref, &sstrkey_for_seed([0xCF_u8; 32]));
+            let writer = CaptureWriter::new();
+            let dispatch = tracing::Dispatch::new(json_capture_subscriber(writer.clone()));
+            let guard = tracing::dispatcher::set_default(&dispatch);
+            tracing::callsite::rebuild_interest_cache();
+            let err = handle
+                .sign_tx_payload(&TxSigningPayload::from_bytes_for_test([0x04_u8; 32]))
+                .await
+                .unwrap_err();
+            drop(guard);
+            assert_eq!(err.code(), "auth.signer_key_mismatch");
+            assert_eq!(
+                err.message(),
+                format!(
+                    "signing key public key '{}' does not match the cached signing public key '{expected_g}'",
+                    gstrkey_for_seed([0xCF_u8; 32])
+                )
+            );
+            let logs = writer.captured_str();
+            assert!(logs.contains("keyring.sign.failure"), "{logs}");
+            assert!(logs.contains("\"target\":\"keyring\""), "{logs}");
+            assert!(logs.contains("AuthError::SignerKeyMismatch"), "{logs}");
+            assert!(logs.contains("auth.signer_key_mismatch"), "{logs}");
+            assert!(
+                logs.contains(&redact_keyring_coord(&entry_ref.service)),
+                "{logs}"
+            );
+            assert!(
+                logs.contains(&redact_strkey_first5_last5(&expected_g)),
+                "{logs}"
+            );
+            assert!(!logs.contains(&entry_ref.service), "{logs}");
+            assert!(logs.contains(&expected_account_field), "{logs}");
+            assert!(!logs.contains(&expected_g), "{logs}");
+        }
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn sign_tx_payload_emits_failure_event() {
-        keyring_mock::install().expect("mock store");
-        let seed = [0xCC_u8; 32];
-        let entry_ref = KeyringEntryRef::new("stellar-agent-keyring-sign-failure", "default");
-        let expected_g = gstrkey_for_seed(seed);
-        store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
-        let handle = signer_from_keyring(&entry_ref, &expected_g).await.unwrap();
-        store_sstrkey(&entry_ref, &sstrkey_for_seed([0xDD_u8; 32]));
+    #[test]
+    fn redact_keyring_coord_is_char_safe_and_preserves_ascii() {
+        // Non-ASCII values longer than 10 bytes: byte slicing at index 5 panics.
+        let six_non_ascii = "éééééé";
+        assert_eq!(redact_keyring_coord(six_non_ascii), six_non_ascii);
 
-        let writer = CaptureWriter::new();
-        let subscriber = json_capture_subscriber(writer.clone());
-        let dispatch = tracing::Dispatch::new(subscriber);
-        let _guard = tracing::dispatcher::set_default(&dispatch);
-        tracing::callsite::rebuild_interest_cache();
+        let ten_non_ascii = "ééééé🦀🦀🦀🦀🦀";
+        assert_eq!(redact_keyring_coord(ten_non_ascii), ten_non_ascii);
 
-        let err = handle
-            .sign_tx_payload(&TxSigningPayload::from_bytes_for_test([0x02_u8; 32]))
-            .await
-            .unwrap_err();
-        drop(_guard);
+        let eleven_non_ascii = "éééééX🦀🦀🦀🦀🦀";
+        assert_eq!(redact_keyring_coord(eleven_non_ascii), "ééééé...🦀🦀🦀🦀🦀");
 
-        assert_eq!(err.code(), "auth.signer_key_mismatch");
+        // ASCII coordinates retain their first and last five characters.
+        assert_eq!(redact_keyring_coord("default"), "default");
+        assert_eq!(redact_keyring_coord("0123456789"), "0123456789");
+        assert_eq!(redact_keyring_coord("0123456789a"), "01234...6789a");
+        let g = gstrkey_for_seed([0xAA_u8; 32]);
         assert_eq!(
-            err.message(),
-            format!(
-                "signing key public key '{}' does not match the cached signing public key '{expected_g}'",
-                gstrkey_for_seed([0xDD_u8; 32])
-            )
+            redact_keyring_coord(&g),
+            format!("{}...{}", &g[..5], &g[g.len() - 5..])
         );
-        let logs = writer.captured_str();
-        assert!(logs.contains("keyring.sign.failure"), "{logs}");
-        assert!(logs.contains("\"target\":\"keyring\""), "{logs}");
-        assert!(logs.contains("AuthError::SignerKeyMismatch"), "{logs}");
-        assert!(logs.contains("auth.signer_key_mismatch"), "{logs}");
-        assert!(
-            logs.contains(&redact_keyring_coord(&entry_ref.service)),
-            "{logs}"
-        );
-        assert!(
-            logs.contains(&redact_strkey_first5_last5(&expected_g)),
-            "{logs}"
-        );
-        assert!(!logs.contains(&entry_ref.service), "{logs}");
-        assert!(!logs.contains(&expected_g), "{logs}");
     }
 
     // ── open_entry with no default store ─────────────────────────────────────

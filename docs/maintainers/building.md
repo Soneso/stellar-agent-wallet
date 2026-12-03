@@ -297,6 +297,7 @@ an embedding crate that takes a directory. Register those tests with an immediat
 Each declaration covers one following row. Empty, orphaned, and ambiguous declarations fail.
 Every other row must name a scanned read. Duplicate rows fail with their TSV line number.
 Shared reads accept any one matching target; all legitimate target variants remain valid rows.
+Suggested rows are unique in first-seen order; unreachable or untested shared reads name every affected package in sorted order.
 The conservative string-literal rule includes the recovery display-hint test.
 The unconditional `release-contracts` job runs the documentation-read check and its self-test.
 The `docs-tests` job compiles all targets and executes registered tests in both feature states.

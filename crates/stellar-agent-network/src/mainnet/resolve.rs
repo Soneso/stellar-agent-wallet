@@ -73,6 +73,8 @@ pub fn check_classic_deadline(
 }
 
 /// Maximum age of an audit readiness proof, in seconds.
+///
+/// A proof verified after the current clock is also refused as stale.
 pub const MAINNET_AUDIT_READINESS_TTL_SECONDS: u64 = 120;
 
 /// The tools and the approval kind of one classic consumer.
@@ -1136,16 +1138,19 @@ mod enabled {
             audit.profile() == context.profile_name(),
             P::AuditProfileMismatch,
         )?;
-        require(
-            now.saturating_sub(audit.verified_at_ms())
-                <= MAINNET_AUDIT_READINESS_TTL_SECONDS * 1000,
-            P::AuditStale,
-        )?;
+        require(audit_is_fresh(audit, now), P::AuditStale)?;
         require(signer.role() == EnrolledRole::Agent, P::SignerRoleMismatch)?;
         require(
             signer.seed_entry() == context.signer_coordinate(),
             P::SignerCoordinateMismatch,
         )
+    }
+
+    /// Returns true when `audit` was verified at or before `now` and within
+    /// [`MAINNET_AUDIT_READINESS_TTL_SECONDS`].
+    fn audit_is_fresh(audit: &AuditReadiness, now: u64) -> bool {
+        now.checked_sub(audit.verified_at_ms())
+            .is_some_and(|age| age <= MAINNET_AUDIT_READINESS_TTL_SECONDS * 1000)
     }
 
     /// Compares a witness with the retained consent after ordered state checks.
@@ -2089,11 +2094,7 @@ mod enabled {
             req.audit.profile() == req.context.profile_name(),
             P::AuditProfileMismatch,
         )?;
-        require(
-            now.saturating_sub(req.audit.verified_at_ms())
-                <= MAINNET_AUDIT_READINESS_TTL_SECONDS * 1000,
-            P::AuditStale,
-        )?;
+        require(audit_is_fresh(&req.audit, now), P::AuditStale)?;
         let message = req.message;
         let request = MintRequest {
             intent_digest: None,
@@ -4974,6 +4975,39 @@ mod tests {
         assert_eq!(f.wire()["authorizations"][0]["state"], "open");
     }
 
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn tx_audit_future_refuses_and_exact_now_accepts() {
+        let f = ResolverFixture::new();
+        let server = f.server().await;
+        let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
+        let client = context.primary_client().unwrap();
+        let approval = f.approval(&f.envelope, f.now, 600_000);
+        let authority = f.approval_authority(&approval);
+
+        f.clock.set(f.now + 1);
+        let future_audit = f.audit();
+        assert_eq!(future_audit.verified_at_ms(), f.now + 1);
+        f.clock.set(f.now);
+        let mut future_req = request(&f, &context, &client, &authority);
+        future_req.audit = future_audit;
+        let before = f.wire();
+        assert_refused(
+            resolve_tx_sign(future_req).await,
+            P::AuditStale,
+            &f,
+            &before,
+        );
+
+        let exact_audit = f.audit();
+        assert_eq!(exact_audit.verified_at_ms(), f.now);
+        let mut exact_req = request(&f, &context, &client, &authority);
+        exact_req.audit = exact_audit;
+        resolve_tx_sign(exact_req).await.unwrap();
+        assert_eq!(f.wire()["authorizations"][0]["state"], "open");
+    }
+
     fn append_audit(f: &ResolverFixture) {
         use stellar_agent_core::audit_log::{AuditEntry, AuditOutbox};
         AuditOutbox::for_log(
@@ -6747,6 +6781,34 @@ mod tests {
         AuditProfileMismatch
     );
     message_case!(message_audit_stale_refuses, "audit_stale", AuditStale);
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn message_audit_future_refuses_and_exact_now_accepts() {
+        let f = x402_fixture();
+        let root = x402_root(&f);
+        let intent = x402_intent(&root, MainnetConsumer::X402Authenticated);
+        let message = message_facts([1; 32], EPHEMERAL);
+        let approval = f.x402_approval(&root, Some(MESSAGE_HOME_DOMAIN), f.now);
+        let authority = f.approval_authority(&approval);
+
+        f.clock.set(f.now + 1);
+        let future_audit = f.audit();
+        assert_eq!(future_audit.verified_at_ms(), f.now + 1);
+        f.clock.set(f.now);
+        let mut future_req = f.message_request(&intent, &message, &authority);
+        future_req.audit = future_audit;
+        let before = f.wire();
+        assert_refused(resolve_message_sign(future_req), P::AuditStale, &f, &before);
+
+        let exact_audit = f.audit();
+        assert_eq!(exact_audit.verified_at_ms(), f.now);
+        let mut exact_req = f.message_request(&intent, &message, &authority);
+        exact_req.audit = exact_audit;
+        resolve_message_sign(exact_req).unwrap();
+        assert_eq!(message_record(&f)["state"], "open");
+    }
 
     /// A request whose every input is invalid refuses at the consumer, the
     /// first check. Repairing the inputs one at a time in the resolver's

@@ -163,10 +163,14 @@ policy ([approval credentials](../profiles.md#approval-credentials)). Terminal i
 pseudo-terminal, `--yes`, and the local process identity supply no mainnet
 consent.
 
-Without a signed approval origin, mainnet consent uses the localhost passkey page.
-Headless consent, `--yes`, `--no-open` on the local inbox, and remote mainnet approval then refuse.
-Without a display, mainnet consent needs `--open-by-operator`, which prints the localhost URL for the operator to open.
-With a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
+Without a signed approval origin, mainnet and protected Stellar Testnet profiles use the localhost passkey page for local consent.
+Both builds support this consent without granting transaction-signing authority.
+Protected-testnet signing and submission remain unavailable.
+Protected-testnet remote selection refuses with `approval.mainnet_remote_unsupported`, including a verified policy with a signed origin.
+Mainnet signed-origin consent retains its HTTPS listener.
+Headless consent on a local protected profile requires operator-open mode. Local protected consent refuses `--yes` and `--no-open`. Mainnet remote consent requires a signed approval origin.
+Without a display, local protected consent needs `--open-by-operator`, which prints the localhost URL once without invoking a browser opener.
+For mainnet with a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
 Ledger signing also requires this passkey ceremony when the CLI policy requires approval.
 After the ceremony the CLI verifies the consent against its durable record and exits 1 before signing on any refusal.
@@ -175,6 +179,9 @@ A receipt whose attempt is a checked non-inclusion of the admitted canonical ope
 The record check refuses with `approval.not_found`, `approval.revoked`, `approval.expired`, `approval.presence_required`, `approval.presence_invalid`, `approval.presence_policy_unavailable`, `approval.attestation_invalid`, `approval.wrong_kind`, or `approval.binding_mismatch`.
 An unreadable wall clock refuses with `approval.clock_error`; window store, keyring, and audit evidence failures keep their own codes.
 
+Local protected listeners verify the current profile, policy, enablement and credential scope before binding.
+A signed-origin policy refuses local serving before either socket opens.
+The page displays the actual chain and redacted endpoint.
 A localhost ceremony binds `127.0.0.1` and `[::1]` on one port before it
 creates any token, serves the same session on both, and closes both together.
 When either family cannot be held, the ceremony does not start.
@@ -360,7 +367,7 @@ Signing under a rule pinned to a revoked or retired verifier refuses with `sa.ve
 | `pool` | Initialize and inspect a channel-account pool for parallel transaction submission. | [defi-and-pool](defi-and-pool.md) |
 | `profile` | Create, list, show, and migrate profiles; enroll and rotate their keys; sign and check policies; enable mainnet; reset window and MPP state; halt and resume agent actions. | [profile-and-governance](profile-and-governance.md) |
 | `credentials` | Register, list, show, and delete WebAuthn passkeys in the per-profile registry. | [profile-and-governance](profile-and-governance.md) |
-| `approve` | Approve a pending request by terminal prompt on testnet or by passkey ceremony on mainnet. Subcommands list, inspect, revoke, serve, and collect approvals and manage approval credentials. | [profile-and-governance](profile-and-governance.md) |
+| `approve` | Approve a pending request by terminal prompt on standard testnet or by passkey ceremony on a protected profile. Subcommands list, inspect, revoke, serve, and collect approvals and manage approval credentials. | [profile-and-governance](profile-and-governance.md) |
 | `audit` | Verify a hash-chained audit log, repair its tip anchor, acknowledge outbox loss, and bind the audit carriers. | [profile-and-governance](profile-and-governance.md) |
 | `toolsets` | Install, list, run, and uninstall agent toolsets with cryptographic provenance verification. | [toolsets](../toolsets.md) |
 | `mcp` | Run the MCP stdio server with `stellar-agent mcp serve`. | [MCP server](../mcp.md) |

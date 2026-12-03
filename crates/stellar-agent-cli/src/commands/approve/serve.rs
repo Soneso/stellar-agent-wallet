@@ -14,9 +14,9 @@
 //! Redundant `--no-open` is accepted for signed-origin remote serving.
 //!
 //! On start the server mints a single-use bootstrap token and prints the
-//! bootstrap URL: `http://127.0.0.1:<port>/bootstrap/<token>` for a testnet
-//! profile, `http://localhost:<port>/bootstrap/<token>` for a mainnet one.
-//! A mainnet inbox binds `127.0.0.1` and `[::1]` on the port before it
+//! bootstrap URL: `http://127.0.0.1:<port>/bootstrap/<token>` for a standard
+//! profile, `http://localhost:<port>/bootstrap/<token>` for a protected one.
+//! A protected inbox binds `127.0.0.1` and `[::1]` on the port before it
 //! creates the token, because a browser may reach either address for
 //! `localhost`, and does not start when either cannot be held. Opening the
 //! URL exchanges the
@@ -59,7 +59,7 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{InternalError, WalletError};
 use stellar_agent_network::keyring::init_platform_keyring_store;
 
-use crate::commands::profile::policy_check::guard_operator_open;
+use crate::commands::profile::policy_check::guard_consent_operator_open;
 use crate::commands::smart_account::common::open_audit_writer;
 use crate::common::mainnet_presence::OpenMode;
 use crate::common::private_open;
@@ -95,17 +95,17 @@ pub struct ServeArgs {
     pub profile: Option<String>,
 
     /// TCP port to bind on `127.0.0.1` (default: `0`, an OS-assigned port).
-    /// A mainnet profile binds it on `127.0.0.1` and `[::1]`, so it must be
+    /// A protected profile binds it on `127.0.0.1` and `[::1]`, so it must be
     /// free on both.
     #[arg(long = "port", default_value_t = 0, value_name = "PORT")]
     pub port: u16,
 
     /// Do not open the bootstrap URL in a browser; only print it.
-    /// A mainnet local server refuses this flag; use `--open-by-operator` there.
+    /// A protected local server refuses this flag; use `--open-by-operator` there.
     #[arg(long = "no-open")]
     pub no_open: bool,
 
-    /// Print the local mainnet ceremony URL for the operator to open.
+    /// Print the local protected ceremony URL for the operator to open.
     #[arg(long, conflicts_with_all = ["remote", "no_open"])]
     pub open_by_operator: bool,
 
@@ -173,12 +173,12 @@ pub async fn run(args: ServeArgs) -> i32 {
         }
     };
 
-    let mainnet = profile.chain_id.is_mainnet();
-    let signed_remote = mainnet
+    let protected = profile.protection_requirements().is_protected();
+    let signed_remote = profile.chain_id.is_mainnet()
         && args.remote
         && crate::commands::profile::policy_check::has_signed_origin(&profile_name, &profile);
-    if let Some(failure) = mainnet_browser_refusal(
-        mainnet && !signed_remote,
+    if let Some(failure) = protected_browser_refusal(
+        protected && !signed_remote,
         &args,
         crate::common::display_available(),
     ) {
@@ -186,7 +186,7 @@ pub async fn run(args: ServeArgs) -> i32 {
         return 1;
     }
     if args.open_by_operator
-        && let Err(envelope) = guard_operator_open(&profile_name, &profile)
+        && let Err(envelope) = guard_consent_operator_open(&profile_name, &profile)
     {
         render_json(&envelope);
         return 1;
@@ -233,12 +233,12 @@ pub async fn run(args: ServeArgs) -> i32 {
         &profile,
     );
 
-    if mainnet {
+    if protected {
         let authority =
             stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(&profile_name)
                 .and_then(|authority| {
                     if !args.remote {
-                        authority.load_current()?;
+                        context.context.check_policy(&authority.load_current()?)?;
                     }
                     Ok(authority)
                 });
@@ -281,8 +281,8 @@ pub async fn run(args: ServeArgs) -> i32 {
     let port = handle.local_addr().port();
     let port_was_explicit = args.port != 0;
 
-    if mainnet {
-        return serve_mainnet(
+    if protected {
+        return serve_protected(
             handle,
             &bootstrap_url,
             port,
@@ -320,7 +320,7 @@ pub async fn run(args: ServeArgs) -> i32 {
 
 /// Installs the profile's durable approval records on the one context that
 /// the loopback inbox and the signed-origin listener serve: revocation, and
-/// the consent of mainnet value approvals.
+/// the consent of protected value approvals.
 pub(super) fn install_durable_access(
     context: DecisionContext,
     name: &str,
@@ -337,12 +337,12 @@ pub(super) fn install_durable_access(
         ))
 }
 
-fn mainnet_browser_refusal(
-    mainnet: bool,
+fn protected_browser_refusal(
+    protected: bool,
     args: &ServeArgs,
     display: bool,
 ) -> Option<stellar_agent_core::ApprovalFailure> {
-    if mainnet && (args.remote || args.no_open || (!args.open_by_operator && !display)) {
+    if protected && (args.remote || args.no_open || (!args.open_by_operator && !display)) {
         Some(if args.remote {
             stellar_agent_core::ApprovalFailure::MainnetRemoteUnsupported
         } else {
@@ -353,7 +353,7 @@ fn mainnet_browser_refusal(
     }
 }
 
-async fn serve_mainnet(
+async fn serve_protected(
     handle: ServeHandle,
     url: &str,
     port: u16,
@@ -381,7 +381,7 @@ async fn serve_mainnet(
         reason = "CLI startup notice excludes bearer material"
     )]
     {
-        eprintln!("Mainnet approval inbox listens on localhost port {port}.");
+        eprintln!("Protected approval inbox listens on localhost port {port}.");
     }
     if !interrupted {
         let _ = interrupt.await;
@@ -587,8 +587,8 @@ fn print_remote_startup(rp_id: &str, port: u16, fingerprint_sha256_hex: &str) {
 
 /// Maps a [`ServeStartError`] to a wallet error for the JSON envelope.
 ///
-/// A mainnet presence refusal keeps its approval code and fixed message. A
-/// mainnet inbox that cannot hold both loopback addresses reports
+/// A protected presence refusal keeps its approval code and fixed message. A
+/// protected inbox that cannot hold both loopback addresses reports
 /// `internal.unexpected_state` with `approve.serve_bind` and the pair refusal
 /// in the message, and logs the family and error kind at `debug`.
 fn start_error_to_wallet_error(e: &ServeStartError) -> WalletError {
@@ -892,7 +892,7 @@ pub(crate) mod tests {
         };
         let exit = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            serve_mainnet(
+            serve_protected(
                 handle,
                 &url,
                 addr.port(),
@@ -1079,10 +1079,108 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn protected_testnet_serve_refuses_remote_before_effects() {
+        if let Some((_stdout, stderr)) = crate::common::test_support::capture(
+            "protected_testnet_serve_refuses_remote_before_effects",
+        ) {
+            assert!(!stderr.contains("http") && !stderr.contains("listens"));
+            return;
+        }
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        for (signed, remote, code) in [
+            (false, false, "approval.presence_browser_required"),
+            (true, false, "approval.presence_browser_required"),
+            (false, true, "approval.mainnet_remote_unsupported"),
+            (true, true, "approval.mainnet_remote_unsupported"),
+        ] {
+            let mut fixture = MainnetConsentFixture::on_chain(
+                "serve-testnet-selection",
+                stellar_agent_core::profile::caip2::Caip2::Testnet,
+            );
+            if signed {
+                fixture.sign_signed_origin_policy(
+                    &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+                    &[7; 32],
+                );
+            }
+            if !signed {
+                assert!(guard_consent_operator_open(fixture.name(), fixture.profile()).is_ok());
+                assert!(
+                    crate::commands::profile::policy_check::guard_operator_open(
+                        fixture.name(),
+                        fixture.profile()
+                    )
+                    .is_err()
+                );
+            }
+            let mut args = Wrap::try_parse_from(["prog", "--profile", fixture.name(), "--no-open"])
+                .unwrap()
+                .args;
+            args.remote = remote;
+            args.confirm_remote_exposure = remote;
+            let before = crate::common::test_support::tree(fixture.home());
+            let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
+            crate::common::render::take_rendered_for_test();
+            assert_eq!(run(args).await, 1);
+            let output = crate::common::render::take_rendered_for_test();
+            assert_eq!(
+                output[0]["error"]["code"], code,
+                "{signed}/{remote}: {output:?}"
+            );
+            assert!(!fixture.store_path().exists());
+            assert_eq!(crate::common::test_support::tree(fixture.home()), before);
+            assert!(
+                mutations.mutations().is_empty(),
+                "refusal must not advance policy pins"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_serve_refusals_precede_presence_state() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::caip2::Caip2;
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            for mode in ["remote", "no-open", "operator"] {
+                let fixture = MainnetConsentFixture::on_chain("serve-order", chain);
+                std::fs::write(fixture.policy_path(), "this is not TOML").unwrap();
+                let flag = match mode {
+                    "remote" => "--remote",
+                    "operator" => "--open-by-operator",
+                    _ => "--no-open",
+                };
+                let args = Wrap::try_parse_from(["prog", "--profile", fixture.name(), flag])
+                    .unwrap()
+                    .args;
+                let before = crate::common::test_support::tree(fixture.home());
+                let mutations =
+                    stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
+                crate::common::render::take_rendered_for_test();
+                assert_eq!(run(args).await, 1);
+                let output = crate::common::render::take_rendered_for_test();
+                assert_eq!(
+                    output[0]["error"]["code"],
+                    match mode {
+                        "remote" => "approval.mainnet_remote_unsupported",
+                        "operator" => "policy.policy_file_parse_failed",
+                        _ => "approval.presence_browser_required",
+                    },
+                    "{chain:?}/{mode}: {output:?}"
+                );
+                assert_eq!(crate::common::test_support::tree(fixture.home()), before);
+                assert!(mutations.mutations().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn serve_open_by_operator_prints_url_once() {
         use crate::common::test_support::{assert_url_output, capture};
         if let Some((stdout, stderr)) = capture("serve_open_by_operator_prints_url_once") {
             assert_url_output(&stdout, &stderr);
+            assert!(stderr.contains("Protected approval inbox listens on localhost port "));
             return;
         }
         operator_inbox().await;
@@ -1095,7 +1193,7 @@ pub(crate) mod tests {
             .unwrap()
             .args;
         assert!(
-            mainnet_browser_refusal(true, &args, false).is_none(),
+            protected_browser_refusal(true, &args, false).is_none(),
             "operator-open needs no display"
         );
         operator_inbox().await;
@@ -1127,7 +1225,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .args;
             assert_eq!(
-                mainnet_browser_refusal(true, &args, display).map(|failure| failure.code()),
+                protected_browser_refusal(true, &args, display).map(|failure| failure.code()),
                 Some(expected.code())
             );
         }

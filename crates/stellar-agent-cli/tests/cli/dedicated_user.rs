@@ -160,7 +160,7 @@ while selector.get_map():
             selector.unregister(key.fileobj)
         else:
             streams[key.data].extend(chunk)
-    if not signaled and b'Mainnet approval inbox listens' in streams['stderr']:
+    if not signaled and b'Protected approval inbox listens' in streams['stderr']:
         time.sleep(0.1)
         child.send_signal(signal.SIGINT)
         signaled = True

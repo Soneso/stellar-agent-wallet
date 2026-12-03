@@ -1385,44 +1385,48 @@ impl WalletServer {
         args: serde_json::Value,
         context: Option<super::pay::ToolsetPaymentContext>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        match tool_name {
-            "stellar_pay_commit" => {
-                let typed: super::pay::StellarPayCommitArgs = serde_json::from_value(args)
-                    .map_err(|e| {
-                        rmcp::ErrorData::invalid_params(
-                            format!(
-                                "toolset.gated_args_deserialise: stellar_pay_commit: {}",
-                                describe_args_error(&e)
-                            ),
-                            None,
-                        )
-                    })?;
-                self.stellar_pay_commit_impl(typed, context).await
+        // Keep signing state machines out of enclosing toolset routing futures.
+        Box::pin(async move {
+            match tool_name {
+                "stellar_pay_commit" => {
+                    let typed: super::pay::StellarPayCommitArgs = serde_json::from_value(args)
+                        .map_err(|e| {
+                            rmcp::ErrorData::invalid_params(
+                                format!(
+                                    "toolset.gated_args_deserialise: stellar_pay_commit: {}",
+                                    describe_args_error(&e)
+                                ),
+                                None,
+                            )
+                        })?;
+                    self.stellar_pay_commit_impl(typed, context).await
+                }
+                "stellar_rule_create_commit" => {
+                    let typed: super::rule_create::StellarRuleCreateCommitArgs =
+                        serde_json::from_value(args).map_err(|e| {
+                            rmcp::ErrorData::invalid_params(
+                                format!(
+                                    "toolset.gated_args_deserialise: stellar_rule_create_commit: {}",
+                                    describe_args_error(&e)
+                                ),
+                                None,
+                            )
+                        })?;
+                    // Route via invoke_stellar_rule_create_commit_toolset_gated
+                    // which forces RequireApproval unconditionally.
+                    self.invoke_stellar_rule_create_commit_toolset_gated(typed)
+                        .await
+                }
+                other => Err(rmcp::ErrorData::internal_error(
+                    format!(
+                        "toolset.gated_route_missing: no gated routing arm for tool '{other}'; \
+                         binary may be outdated relative to toolset-runtime gated matrix"
+                    ),
+                    None,
+                )),
             }
-            "stellar_rule_create_commit" => {
-                let typed: super::rule_create::StellarRuleCreateCommitArgs =
-                    serde_json::from_value(args).map_err(|e| {
-                        rmcp::ErrorData::invalid_params(
-                            format!(
-                                "toolset.gated_args_deserialise: stellar_rule_create_commit: {}",
-                                describe_args_error(&e)
-                            ),
-                            None,
-                        )
-                    })?;
-                // Route via invoke_stellar_rule_create_commit_toolset_gated
-                // which forces RequireApproval unconditionally.
-                self.invoke_stellar_rule_create_commit_toolset_gated(typed)
-                    .await
-            }
-            other => Err(rmcp::ErrorData::internal_error(
-                format!(
-                    "toolset.gated_route_missing: no gated routing arm for tool '{other}'; \
-                     binary may be outdated relative to toolset-runtime gated matrix"
-                ),
-                None,
-            )),
-        }
+        })
+        .await
     }
 }
 

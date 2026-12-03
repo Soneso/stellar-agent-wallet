@@ -11,7 +11,7 @@ use stellar_agent_loopback_http::PairBindError;
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum ServeStartError {
-    /// A mainnet listener refuses to start: its signed approval policy, its
+    /// A protected listener refuses to start: its signed approval policy, its
     /// pending entry or its pending store is not as the command presents it.
     /// Display is the fixed message of the refusal's approval code.
     #[error("{}", .0.failure())]
@@ -49,7 +49,7 @@ pub enum ServeStartError {
 }
 
 impl ServeStartError {
-    /// The approval failure a mainnet presence refusal reports, or `None`
+    /// The approval failure a protected presence refusal reports, or `None`
     /// for a bind or loopback pair refusal.
     #[must_use]
     pub fn presence_failure(&self) -> Option<stellar_agent_core::ApprovalFailure> {
@@ -70,7 +70,7 @@ impl ServeStartError {
     }
 }
 
-/// Why a mainnet listener refuses to start, by the approval code it reports.
+/// Why a protected listener refuses to start, by the approval code it reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PresenceStartRefusal {
@@ -86,8 +86,8 @@ pub enum PresenceStartRefusal {
     /// The pending store or the process identity cannot be read:
     /// `approval.presence_unavailable`.
     Unavailable,
-    /// The current owner-signed policy names an approval origin, so mainnet
-    /// consent runs only at that origin: `approval.origin_signed_remote`.
+    /// The current owner-signed policy names an approval origin, so local
+    /// serving refuses: `approval.origin_signed_remote`.
     OriginSignedRemote,
 }
 

@@ -173,7 +173,7 @@ async fn t8_no_indexer_call_during_enumeration() {
     let manager = ContextRuleManager::new(config).expect("ContextRuleManager::new must succeed");
 
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed");
 
@@ -304,7 +304,7 @@ async fn t8b_no_indexer_call_under_proxy_blackhole() {
     let manager = ContextRuleManager::new(config).expect("ContextRuleManager::new must succeed");
 
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await;
 
     // ProxyGuard (RAII) clears env vars on Drop — including on panic.

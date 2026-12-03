@@ -1468,18 +1468,18 @@ The operator-side half of the approval spine. When a signing-adjacent action nee
 
 State-changing (records an HMAC attestation, or for a toolset first-invoke gate mints a toolset grant and consumes the entry).
 
-Operator-open requires a mainnet profile and accepts an absent or local-only policy body; testnet refuses with `approve.operator_open_mainnet_required`.
+Consent operator-open requires a protected profile; standard testnet refuses with `approve.operator_open_mainnet_required`. Its policy-body classification grants no authority: the ceremony requires verified current policy, enablement and credentials.
 Operator-open preserves verified presence and expiry.
-With `--open-by-operator`, a signed-origin policy refuses before store access with `approval.origin_signed_remote`.
+With `--open-by-operator`, a signed-origin policy on either protected chain refuses before store access with `approval.origin_signed_remote`. Without that flag, protected-testnet signed-origin consent refuses with `approval.mainnet_remote_unsupported` after loading the pending request.
 
 | Flag | Meaning |
 |---|---|
-| `--open-by-operator` | Mainnet only. Prints the presence URL once on stderr; conflicts with `--yes`. |
+| `--open-by-operator` | Protected local consent only. Prints the presence URL once on stderr; conflicts with `--yes`. |
 | `--id <NONCE>` (required in this form) | Approval nonce from the agent surface's simulate response |
 | `--profile <NAME>` | Profile whose attestation key + pending-approval store to use (resolves `--profile` → env → `default`) |
 | `--yes` | Non-interactive auto-approve on a standard testnet profile; the summary is still printed. Mainnet refuses with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`. Both refuse before store access. |
 
-On a mainnet profile the command prints the summary and reads no terminal input. It opens the local passkey page, or prints the signed-origin approval link to stderr when policy configures that origin. On a testnet profile it interactively prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. Exits `1` when the nonce is unknown, expired, already attested, created by a different local user, denied, or on I/O error. On mainnet, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`. A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`. For payment-style approvals the response returns `approval_attestation` (the HMAC blob the agent must pass as the `approval_attestation` argument to the matching `*_commit` tool); omitted for kinds whose gate reads recorded consent directly (toolset first-invoke grants, trustline clawback opt-ins).
+On a protected profile the command prints the summary and reads no terminal input. It opens the local passkey page, or, on mainnet, prints the signed-origin approval link to stderr when policy configures that origin. On a standard-testnet profile it interactively prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. Exits `1` when the nonce is unknown, expired, already attested, created by a different local user, denied, or on I/O error. On a protected profile, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`. A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`. For payment-style approvals the response returns `approval_attestation` (the HMAC blob the agent must pass as the `approval_attestation` argument to the matching `*_commit` tool); omitted for kinds whose gate reads recorded consent directly (toolset first-invoke grants, trustline clawback opt-ins).
 
 The `approval_attested` row is written before the approval is persisted. `audit` is `"written"`, or `"queued"` when a running MCP server or `approve serve` inbox holds the audit writer. That process appends the queued row to the log before any process loads a signing key for the approved action. The command exits `1` and persists nothing beside a process that does not drain the outbox (`audit.writer_locked`) and on any other audit failure.
 
@@ -1552,7 +1552,7 @@ Unreadable authenticated state refuses with `submission.record_unavailable`.
 
 State-changing. Collects expired pending, attested and rejected payloads without evidence and reports `evicted_count`. When `gc` is present, `--id` is ignored. Collecting zero is a success. `--profile <NAME>` selects the store.
 
-`--include-consumed` also collects consumed payloads before expiry. Every consumed tombstone requires independent durable evidence: a receipt marked submitted and approval-consumed, a protected nonce marker, the mainnet Consumed state, or an MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or Settled. Off mainnet, the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval is also evidence: every off-mainnet consumer of those kinds refuses such a payload. Expired pending, attested and rejected payloads are collected without evidence. `evicted_count` counts each removed payload once.
+`--include-consumed` also collects consumed payloads before expiry. Every consumed tombstone requires independent durable evidence: a receipt marked submitted and approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or Settled. On standard testnet, the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval is also evidence. This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Expired pending, attested and rejected payloads are collected without evidence. `evicted_count` counts each removed payload once.
 
 ```bash
 stellar-agent approve gc --profile default
@@ -1588,21 +1588,22 @@ stellar-agent approve list --profile default --output table
 Binds a loopback-only HTTP server with a local web UI for the pending-approval queue. The operator can review and approve or reject entries in a browser. Runs until Ctrl-C.
 
 Operator-open requires no display and launches no browser or private handoff.
-The installed body is checked before keyring initialization and binding.
+The current policy is checked before browser handoff and binding.
 A signed origin refuses with `approval.origin_signed_remote`; an invalid body retains its policy code.
+Protected-testnet `--remote` and protected local `--no-open` refuse before presence state is loaded or policy pins advance.
 Shutdown prints one JSON envelope in operator-open mode.
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--open-by-operator` | Mainnet only. Prints the bootstrap URL once on stderr; conflicts with `--remote` and `--no-open`. | `false` |
+| `--open-by-operator` | Protected local consent only. Prints the bootstrap URL once on stderr; conflicts with `--remote` and `--no-open`. | `false` |
 | `--profile <NAME>` | Profile whose store and attestation key to use | `STELLAR_AGENT_PROFILE`, else `default` |
-| `--port <PORT>` | TCP port to bind on `127.0.0.1`, and on `[::1]` too for a mainnet profile; `0` picks an OS-assigned port | `0` |
-| `--no-open` | Print the bootstrap URL instead of opening a browser, on testnet. A mainnet local inbox refuses it | `false` |
+| `--port <PORT>` | TCP port to bind on `127.0.0.1`, and on `[::1]` too for a protected profile; `0` picks an OS-assigned port | `0` |
+| `--no-open` | Print the bootstrap URL instead of opening a browser, on standard testnet. A protected local inbox refuses it | `false` |
 | `--notify <on\|off>` | Best-effort OS toast notification when the queue grows | `on` |
 | `--bell` | Emit a terminal bell alongside each queue-growth notice | `false` |
 | `--include-expired` | Load the inbox with expired entries shown by default | `false` |
 
-On start the server mints a single-use bootstrap token. A testnet inbox prints `http://127.0.0.1:<port>/bootstrap/<token>`. A mainnet inbox binds both `127.0.0.1` and `[::1]` on the port and serves `http://localhost:<port>/bootstrap/<token>`. Default mainnet mode prints only a startup notice and the port. `--open-by-operator` prints the URL once on stderr. Opening it exchanges the token for a session cookie and an origin-scoped session proof that the page keeps in the tab, then shows the inbox. Mutating requests require the session cookie, an origin-scoped session proof, and a CSRF value. Another loopback service the browser visits can receive the cookie and read what it authorizes, but cannot approve or reject without the proof. The inbox session expires after 15 minutes without operator activity or 8 hours after bootstrap. Background polling does not extend it. Restart `approve serve` to establish a new session. The browser opens through a private redirect file that only the current user can read, so the launcher never receives the bootstrap URL. On testnet, `--no-open` skips the launch, and if the browser does not open, use the printed URL. Default mainnet mode refuses `--no-open` and a browser-launch failure with `approval.presence_browser_required`. Until its first use or until the server stops, the printed URL grants an inbox session to whoever opens it, so keep it out of shared logs. Must run as the same OS user as the wallet's MCP server process: the attestation binds that user's id.
+On start the server mints a single-use bootstrap token. A standard-testnet inbox prints `http://127.0.0.1:<port>/bootstrap/<token>`. A protected inbox binds both `127.0.0.1` and `[::1]` on the port and serves `http://localhost:<port>/bootstrap/<token>`. Default protected mode prints only a startup notice and the port. `--open-by-operator` prints the URL once on stderr. Opening it exchanges the token for a session cookie and an origin-scoped session proof that the page keeps in the tab, then shows the inbox. Mutating requests require the session cookie, an origin-scoped session proof, and a CSRF value. Another loopback service the browser visits can receive the cookie and read what it authorizes, but cannot approve or reject without the proof. The inbox session expires after 15 minutes without operator activity or 8 hours after bootstrap. Background polling does not extend it. Restart `approve serve` to establish a new session. The browser opens through a private redirect file that only the current user can read, so the launcher never receives the bootstrap URL. On standard testnet, `--no-open` skips the launch, and if the browser does not open, use the printed URL. Default protected mode refuses `--no-open` and a browser-launch failure with `approval.presence_browser_required`. Until its first use or until the server stops, the printed URL grants an inbox session to whoever opens it, so keep it out of shared logs. Must run as the same OS user as the wallet's MCP server process: the attestation binds that user's id.
 
 ```bash
 stellar-agent approve serve --profile default --port 7823

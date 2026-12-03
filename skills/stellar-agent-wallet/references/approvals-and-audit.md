@@ -98,13 +98,19 @@ presence receipt from an approval credential in the owner-signed policy. `approv
 a mismatched subject. MCP reports failed approval proofs as
 `policy.approval_required`.
 
-Without a signed approval origin, mainnet consent uses the localhost passkey page.
-Without a display, mainnet consent refuses unless `--open-by-operator` prints the URL.
-`--yes`, `--no-open` on the local inbox, and remote mainnet approval then refuse.
-With a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
+Without a signed approval origin, mainnet and protected Stellar Testnet profiles use the localhost passkey page for local consent.
+Both builds support this consent without granting transaction-signing authority.
+Protected-testnet signing and submission remain unavailable.
+Protected-testnet remote selection refuses with `approval.mainnet_remote_unsupported`, including a verified policy with a signed origin.
+Mainnet signed-origin consent retains its HTTPS listener.
+Without a display, local protected consent refuses unless `--open-by-operator` prints the URL once without invoking an opener.
+Local protected consent refuses `--yes` and `--no-open`. Mainnet remote consent requires a signed approval origin.
+For mainnet with a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
 Ledger signing requires this passkey ceremony when the CLI policy requires approval.
 
+Local protected listeners verify the current profile, signed policy, enablement and credential scope before binding.
+The page displays the actual chain and redacted endpoint.
 A localhost ceremony binds `127.0.0.1` and `[::1]` on one port before it
 creates any token, serves the same session on both, and closes both together.
 When either family cannot be held, the ceremony does not start.
@@ -115,11 +121,11 @@ A mainnet RequireApproval rule sets `ttl_secs` from 1 through 86,400 seconds;
 an unlisted approval escalation uses the default one-day lifetime.
 The presence challenge retains its separate 120-second bound.
 Pending browser pages show `Created <time>. Approve by <time> (in <duration>).`
-Only pending mainnet consent pages that render an intent add `After approval, the action must run within <window>.`
+Only pending protected consent pages that render an intent add `After approval, the action must run within <window>.`
 The server renders the shorter of the entry lifetime and 900 seconds as whole minutes and seconds, such as `1 minute 40 seconds`.
 Detail pages and consent pages without an intent show only the approval deadline.
 Inbox rows say `approve within` before the remaining duration.
-Mainnet consent pages disable every available decision button after a final entry
+Protected consent pages disable every available decision button after a final entry
 outcome. Cancellation also disables them in a one-shot session.
 Inbox cancellation shows the result and keeps Approve and Reject available for
 a new ceremony. Disabled buttons have half opacity and a not-allowed cursor.
@@ -510,8 +516,8 @@ rewrite the terminal. An entry whose envelope does not decode or does not match
 its stored digest, or an MPP charge whose shown terms do not match its
 authorization fingerprint, or a rule proposal whose stored digest is not the digest
 of what it shows, is shown as inconsistent and cannot be approved
-(`approval.entry_inconsistent`). On testnet the operator confirms at the
-terminal; the command then records the consent. On mainnet no prompt runs, and
+(`approval.entry_inconsistent`). On standard testnet the operator confirms at the
+terminal; the command then records the consent. On protected profiles no prompt runs, and
 the command records the consent after a verified passkey assertion. Recording is one-shot: a nonce
 that is expired, of the wrong kind, or already attested is rejected. Approval is
 bound to the local user: the process uid recorded at create time is re-derived
@@ -629,13 +635,13 @@ a grant in the on-disk store).
 | `--id <NONCE>` | yes (this form) | none | The approval nonce from the agent surface's simulate/build response. |
 | `--profile <NAME>` | no | `--profile`, then `STELLAR_AGENT_PROFILE`, then `default` | Profile whose attestation key and store to use. |
 | `--yes` | no | off | Non-interactive auto-approve on a standard testnet profile. Bypasses the stdin prompt; the wallet-controlled summary is still printed for a visible record. For trusted automation and tests, not routine operator use. Mainnet refuses with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`. |
-| `--open-by-operator` | no | off | Prints the local mainnet presence URL for the operator to open. A testnet profile or a signed-origin policy refuses it. Conflicts with `--yes`. |
+| `--open-by-operator` | no | off | Prints the local protected presence URL once without an opener. Standard testnet and signed-origin selection refuse it. Conflicts with `--yes`. |
 
-On testnet the command prints the summary and prompts `Approve? [y/N]:`;
+On standard testnet the command prints the summary and prompts `Approve? [y/N]:`;
 only `y`/`yes` (case-insensitive) consents, everything else (including empty
 input, `n`, EOF) denies. Exits `1` when the nonce is unknown, expired, already
 attested, created by a different local user, denied at the prompt, or on I/O
-error. On mainnet no prompt runs; the command waits for a verified passkey
+error. On protected profiles no prompt runs; the command waits for a verified passkey
 assertion.
 
 ```bash
@@ -680,11 +686,11 @@ ignored. Evicting zero entries is a success.
 `evicted_count` counts each removed payload once. Receipts, protected spent
 markers and payment authorization state preserve replay protection outside
 the pending file. `gc` accepts a receipt marked submitted and
-approval-consumed, a protected nonce marker, the mainnet Consumed state, or an
+approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an
 MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or
-Settled. Off mainnet, it also accepts the protected time floor at or past the
-expiry of a consumed x402 payment, rule, payment or trustline approval: every
-off-mainnet consumer of those kinds refuses such a payload. Every consumed tombstone without
+Settled. On standard testnet, it also accepts the protected time floor at or past the
+expiry of a consumed x402 payment, rule, payment or trustline approval.
+This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Every consumed tombstone without
 that evidence remains, even after expiry.
 
 ```bash

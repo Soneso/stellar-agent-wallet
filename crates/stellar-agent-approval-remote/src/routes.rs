@@ -1505,6 +1505,29 @@ mod tests {
         key
     }
 
+    struct NoDurableRecords;
+    impl stellar_agent_approval_ui::decision::ConsentRecording for NoDurableRecords {
+        fn check_revocation(&self, _: &str) -> Result<(), stellar_agent_core::WalletError> {
+            Ok(())
+        }
+        fn has_protected_origin(&self, _: &str) -> Result<bool, stellar_agent_core::WalletError> {
+            Ok(false)
+        }
+        fn precheck(&self, _: &PendingApproval) -> Result<(), stellar_agent_core::WalletError> {
+            Ok(())
+        }
+        fn publishes(&self, _: stellar_agent_core::approval::witness::ApprovedKind) -> bool {
+            false
+        }
+        fn complete(
+            &self,
+            _: stellar_agent_approval_ui::decision::VerifiedConsent,
+            _: stellar_agent_approval_ui::decision::ConsentRowSource,
+        ) -> Result<(), stellar_agent_core::WalletError> {
+            Ok(())
+        }
+    }
+
     /// Builds a fixture with one enrolled + allowlisted operator credential.
     fn fixture(tag: &str) -> Fixture {
         stellar_agent_test_support::keyring_mock::install().unwrap();
@@ -1544,7 +1567,8 @@ mod tests {
             stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
             audit_writer,
             Some(grant_path),
-        );
+        )
+        .with_consent_recording(Arc::new(NoDurableRecords));
 
         let state = RemoteServeState {
             listener_identity: None,

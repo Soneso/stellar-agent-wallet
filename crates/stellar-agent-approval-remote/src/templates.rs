@@ -1764,8 +1764,18 @@ mod tests {
         .unwrap();
         let entry = store.get(&entry.approval_nonce).unwrap();
         let intent = fixtures::sac_payment_intent(entry, [0; 32], 1_000_000);
-        let view = PendingApprovalView::sac_payment(entry, &intent, None, entry.created_at_unix_ms)
-            .unwrap();
+        let view = PendingApprovalView::sac_payment(
+            stellar_agent_core::profile::ProtectionRequirements::derive(
+                stellar_agent_core::profile::caip2::Caip2::Testnet,
+                None,
+            )
+            .unwrap(),
+            entry,
+            &intent,
+            None,
+            entry.created_at_unix_ms,
+        )
+        .unwrap();
         let html = render_detail_page(&view, &test_context(), "csrf", None, None, &neutral());
         for fact in [
             "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ",

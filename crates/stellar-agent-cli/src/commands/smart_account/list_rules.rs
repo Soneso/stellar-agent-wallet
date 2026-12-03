@@ -433,7 +433,7 @@ pub async fn run(args: &ListRulesArgs) -> i32 {
 
     // ── Run enumeration ───────────────────────────────────────────────────────
     let enumeration = match manager
-        .list_active_context_rules(smart_account, &source_account_strkey, max_scan_id)
+        .list_active_context_rules(smart_account, Some(&source_account_strkey), max_scan_id)
         .await
     {
         Ok(e) => e,

@@ -110,7 +110,8 @@ impl Harness {
             stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
             audit_writer,
             Some(grant_path),
-        );
+        )
+        .with_consent_recording(Arc::new(RecordingConsent::default()));
         let bootstrap = OpaqueToken::generate();
         let bootstrap_hex = bootstrap.to_hex();
         let clock = SessionClock::manual();
@@ -239,6 +240,11 @@ pub(crate) struct RecordingConsent {
     pub(crate) calls: StdMutex<Vec<CompletionCall>>,
     pub(crate) refuse: std::sync::atomic::AtomicBool,
     pub(crate) missing_record: std::sync::atomic::AtomicBool,
+    pub(crate) revoked: std::sync::atomic::AtomicBool,
+    pub(crate) revocation_calls: std::sync::atomic::AtomicUsize,
+    pub(crate) origin_unavailable: std::sync::atomic::AtomicBool,
+    pub(crate) origin_protected: std::sync::atomic::AtomicBool,
+    pub(crate) origin_calls: std::sync::atomic::AtomicUsize,
     pub(crate) publish: std::sync::atomic::AtomicBool,
     pub(crate) published: StdMutex<Vec<bool>>,
 }
@@ -251,6 +257,32 @@ impl RecordingConsent {
     }
 }
 impl crate::decision::ConsentRecording for RecordingConsent {
+    fn check_revocation(&self, _: &str) -> Result<(), stellar_agent_core::WalletError> {
+        self.revocation_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.revoked.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(stellar_agent_core::WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::PresenceUnavailable,
+            ));
+        }
+        Ok(())
+    }
+    fn has_protected_origin(&self, _: &str) -> Result<bool, stellar_agent_core::WalletError> {
+        self.origin_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .origin_unavailable
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(stellar_agent_core::WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::PresencePolicyUnavailable,
+            ));
+        }
+        Ok(self
+            .origin_protected
+            .load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     fn precheck(&self, _: &PendingApproval) -> Result<(), stellar_agent_core::error::WalletError> {
         if self
             .missing_record
@@ -629,6 +661,8 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
 }
 
 /// The pinned digests of [`unaffected_outputs`] from fixed rendering inputs.
+/// Consent page titles and browser messages use neutral protected-consent copy;
+/// the remaining renderings and scripts retain their prior byte pins.
 const BASE_OUTPUTS: &[(&str, &str)] = &[
     (
         "summary",
@@ -644,7 +678,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "consent",
-        "1f4be3d25f09f27b7050cc998b914ba3517c245a920485106cbe44a8726401ec",
+        "138bd9d9093c856f84f49915ec3d6d1787250b530c7a51621e4a6f5335c4b0ed",
     ),
     (
         "intent_pay",
@@ -665,7 +699,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "consent_intent",
-        "fab2c2bf57bbb5d6f811dd63eb03b60ab65e4ed9e4ac16f7f393f77f9cf9a650",
+        "4ac295c97237d2aa3affd3e87bdc4b6f01d7b7c8fa2cc763b373de702b28d689",
     ),
     (
         "app.js",
@@ -677,7 +711,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "mainnet-presence.js",
-        "33e1630b8b2a4a35c30bacebbd0c1ea0fa13c422accb78798b85836fb6d870f4",
+        "e05448996a93e07c41572775e4e934824ec2badad48a3741f27664210999a07b",
     ),
 ];
 
@@ -690,7 +724,11 @@ fn unaffected_approval_outputs_keep_base_bytes() {
     let outputs = unaffected_outputs();
     assert_eq!(outputs.len(), BASE_OUTPUTS.len());
     for ((label, digest), (base_label, base)) in outputs.iter().zip(BASE_OUTPUTS) {
-        assert_eq!((*label, digest.as_str()), (*base_label, *base));
+        assert_eq!(
+            (*label, digest.as_str()),
+            (*base_label, *base),
+            "{outputs:?}"
+        );
     }
 }
 
@@ -2125,7 +2163,8 @@ async fn approve_with_unseeded_keyring_returns_unavailable_status() {
         stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
         audit_writer,
         Some(dir.path().join("grants.toml")),
-    );
+    )
+    .with_consent_recording(Arc::new(RecordingConsent::default()));
     let bootstrap = OpaqueToken::generate();
     let bootstrap_hex = bootstrap.to_hex();
     let state = ServeState {

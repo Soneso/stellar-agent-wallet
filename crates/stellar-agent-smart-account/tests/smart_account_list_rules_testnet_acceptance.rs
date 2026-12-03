@@ -373,7 +373,7 @@ async fn h1_list_rules_across_sparse_id_gap_on_testnet() {
 
     // ── Enumerate active rules via list_active_context_rules ──────────────────
     let result = manager
-        .list_active_context_rules(smart_account.clone(), &signer_g, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account.clone(), Some(&signer_g), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed after rule deletion");
 
@@ -542,7 +542,7 @@ async fn h2_valid_until_some_decoded_correctly_on_testnet() {
 
     // Enumerate all active rules.
     let result = manager
-        .list_active_context_rules(smart_account.clone(), &signer_g, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account.clone(), Some(&signer_g), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed");
 

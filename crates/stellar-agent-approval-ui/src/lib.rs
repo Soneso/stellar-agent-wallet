@@ -13,13 +13,13 @@
 //!   ([`ServeStartError::NonLoopbackBind`]); the queue and the approve/reject
 //!   actions must never be reachable off-host.
 //! - **Both loopback families for a `localhost` page.** A listener whose page
-//!   runs at `http://localhost:<port>` (the mainnet inbox, mainnet presence
+//!   runs at `http://localhost:<port>` (the protected inbox, protected presence
 //!   and enrollment) binds `127.0.0.1` and `[::1]` on that port before it
 //!   creates any token, serves the same session on both, and closes both
 //!   together; when either address cannot be held it does not start
 //!   ([`ServeStartError::LoopbackPair`]). A browser may reach either address
 //!   for `localhost`, so a family the wallet leaves free could serve another
-//!   account's page under the wallet's origin. The testnet inbox hands out a
+//!   account's page under the wallet's origin. The standard-testnet inbox hands out a
 //!   `127.0.0.1` URL and keeps its single IPv4 listener.
 //! - **One-time bootstrap → session cookie and session proof.** A 32-byte
 //!   bootstrap token is emitted once (`GET /bootstrap/<hex>`); the first
@@ -142,8 +142,8 @@ pub(crate) struct ServeState {
 pub struct ServeConfig {
     /// Address to bind (must be loopback; use `127.0.0.1:0` for a random port).
     ///
-    /// A mainnet inbox uses only the port and binds `127.0.0.1` and `[::1]`
-    /// on it; a testnet inbox binds this address.
+    /// A protected inbox uses only the port and binds `127.0.0.1` and `[::1]`
+    /// on it; a standard-testnet inbox binds this address.
     pub bind_addr: SocketAddr,
     /// The decision context (store path, keyring ref, audit writer, profile).
     pub context: DecisionContext,
@@ -191,9 +191,9 @@ impl ServeConfig {
 /// # Drop behaviour
 ///
 /// Dropping the handle without calling [`ServeHandle::shutdown`] drops the
-/// mainnet inbox's [`PairServer`], whose drop aborts both listener tasks at
+/// protected inbox's [`PairServer`], whose drop aborts both listener tasks at
 /// once: both addresses stop accepting without waiting for open
-/// connections. A testnet inbox and the watcher are asked to stop without
+/// connections. A standard-testnet inbox and the watcher are asked to stop without
 /// being waited for. Call `shutdown` before process exit to wait for every
 /// task.
 pub struct ServeHandle {
@@ -207,13 +207,13 @@ pub struct ServeHandle {
 
 /// The listeners of a running inbox.
 enum InboxServer {
-    /// The testnet inbox: one `127.0.0.1` listener, the address its
+    /// The standard-testnet inbox: one `127.0.0.1` listener, the address its
     /// bootstrap URL names.
     Single {
         shutdown_tx: oneshot::Sender<()>,
         join: JoinHandle<()>,
     },
-    /// The mainnet inbox: `127.0.0.1` and `[::1]` on one port, because its
+    /// The protected inbox: `127.0.0.1` and `[::1]` on one port, because its
     /// bootstrap URL names `localhost`.
     Pair(PairServer),
 }
@@ -277,8 +277,8 @@ impl ServeHandle {
 
     /// The one-time bootstrap token, hex-encoded, for assembling the
     /// bootstrap URL: `http://127.0.0.1:<port>/bootstrap/<token>` for a
-    /// testnet inbox, `http://localhost:<port>/bootstrap/<token>` for a
-    /// mainnet one.
+    /// standard-testnet inbox, `http://localhost:<port>/bootstrap/<token>` for a
+    /// protected one.
     #[must_use]
     pub fn bootstrap_token_hex(&self) -> &str {
         &self.bootstrap_token_hex
@@ -302,7 +302,7 @@ impl ServeHandle {
     /// - [`ServeShutdownError::Timeout`] — a task did not stop within the
     ///   deadline.
     /// - [`ServeShutdownError::JoinFailed`]: a task panicked, or a listener
-    ///   of a mainnet inbox ended with an I/O error.
+    ///   of a protected inbox ended with an I/O error.
     pub async fn shutdown(self) -> Result<(), ServeShutdownError> {
         let _ = self.watcher_shutdown_tx.send(());
         let server = self.server.shutdown().await;
@@ -324,8 +324,8 @@ impl ServeHandle {
 /// and the pending-approval watcher. Returns a [`ServeHandle`] carrying the
 /// bound address, the bootstrap token, and a graceful-shutdown handle.
 ///
-/// A testnet inbox binds `config.bind_addr`, the address its
-/// `http://127.0.0.1:<port>` bootstrap URL names. A mainnet inbox uses only
+/// A standard-testnet inbox binds `config.bind_addr`, the address its
+/// `http://127.0.0.1:<port>` bootstrap URL names. A protected inbox uses only
 /// the port of `config.bind_addr` and binds `127.0.0.1` and `[::1]` on it
 /// before it creates the token, because its bootstrap URL names `localhost`
 /// and a browser may reach either address; both serve the same session and
@@ -334,15 +334,15 @@ impl ServeHandle {
 /// # Errors
 ///
 /// - [`ServeStartError::NonLoopbackBind`] — `config.bind_addr` is not loopback.
-/// - [`ServeStartError::Bind`]: the testnet TCP listener could not be bound
+/// - [`ServeStartError::Bind`]: the standard-testnet TCP listener could not be bound
 ///   (port in use, permission, etc.).
-/// - [`ServeStartError::LoopbackPair`]: a mainnet inbox could not hold both
+/// - [`ServeStartError::LoopbackPair`]: a protected inbox could not hold both
 ///   loopback addresses on the port.
 /// - [`ServeStartError::Presence`]: the current owner-signed policy of a
-///   mainnet inbox cannot be verified
+///   protected inbox cannot be verified
 ///   ([`PresenceStartRefusal::PolicyUnavailable`]), its policy-state lock
 ///   stays busy through the retries ([`PresenceStartRefusal::PolicyBusy`]),
-///   or it names an approval origin, where alone mainnet consent runs
+///   or it names an approval origin, where alone signed-origin consent runs
 ///   ([`PresenceStartRefusal::OriginSignedRemote`]).
 ///
 /// # Panics
@@ -355,9 +355,19 @@ pub async fn start_serve(config: ServeConfig) -> Result<ServeHandle, ServeStartE
         });
     }
 
-    let mainnet =
-        config.context.context.chain_id == stellar_agent_core::approval::presence::MAINNET_CHAIN_ID;
-    let (listeners, local_addr) = if mainnet {
+    config
+        .context
+        .context
+        .check_binding()
+        .map_err(|_| ServeStartError::Presence(PresenceStartRefusal::PolicyUnavailable))?;
+    let protected = config.context.context.requirements().is_protected();
+    if protected {
+        presence::local_policy(
+            &config.context.context,
+            config.context.mainnet_authority.as_ref(),
+        )?;
+    }
+    let (listeners, local_addr) = if protected {
         let pair = LoopbackPair::bind(config.bind_addr.port())
             .await
             .map_err(ServeStartError::LoopbackPair)?;
@@ -382,35 +392,10 @@ pub async fn start_serve(config: ServeConfig) -> Result<ServeHandle, ServeStartE
         SessionPurpose::Inbox,
     )));
 
-    if mainnet {
-        let refused = || ServeStartError::Presence(PresenceStartRefusal::PolicyUnavailable);
-        let current = config
-            .context
-            .mainnet_authority
-            .as_ref()
-            .ok_or_else(refused)?
-            .load_current()
-            .map_err(|error| match error {
-                stellar_agent_core::WalletError::Approval(
-                    stellar_agent_core::ApprovalFailure::PresencePolicyBusy,
-                ) => ServeStartError::Presence(PresenceStartRefusal::PolicyBusy),
-                _ => refused(),
-            })?;
-        // A policy with an approval origin serves mainnet consent only there.
-        if current
-            .policy()
-            .mainnet()
-            .is_some_and(|body| body.approval_origin.is_some())
-        {
-            return Err(ServeStartError::Presence(
-                PresenceStartRefusal::OriginSignedRemote,
-            ));
-        }
-    }
     let store_path = config.context.store_path.clone();
     let ctx = Arc::new(config.context);
     let identity = Arc::new(config.page_identity);
-    let presence = if mainnet {
+    let presence = if protected {
         presence::PresenceState::inbox(
             auth.clone(),
             ctx.clone(),
@@ -443,7 +428,7 @@ pub async fn start_serve(config: ServeConfig) -> Result<ServeHandle, ServeStartE
 
     Ok(ServeHandle {
         local_addr,
-        bootstrap_host: if mainnet { "localhost" } else { "127.0.0.1" },
+        bootstrap_host: if protected { "localhost" } else { "127.0.0.1" },
         bootstrap_token_hex,
         server,
         watcher_shutdown_tx,
@@ -453,9 +438,9 @@ pub async fn start_serve(config: ServeConfig) -> Result<ServeHandle, ServeStartE
 
 /// The bound, not yet serving, listeners of an inbox.
 enum InboxListeners {
-    /// The testnet inbox's `127.0.0.1` listener.
+    /// The standard-testnet inbox's `127.0.0.1` listener.
     Single(TcpListener),
-    /// The mainnet inbox's loopback pair.
+    /// The protected inbox's loopback pair.
     Pair(LoopbackPair),
 }
 

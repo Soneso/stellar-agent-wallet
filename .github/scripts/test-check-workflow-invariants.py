@@ -3918,6 +3918,8 @@ def run_check(root, script=SCRIPT):
 def entry_problems(root, label, script=SCRIPT):
     """Copies the tree to root, applies the edits of the CASES or PASSING
     entry with this label, runs script and returns its problems."""
+    if label in LOADER_CASES:
+        return loader_problems(script, label)
     if label in EVIDENCE_INHERITED:
         return evidence_inherited_problems(script, label)
     if label in CHANGELOG_VARIANTS:
@@ -4087,6 +4089,13 @@ def case_problems(output, case):
     """
     _, rule, fragment, _, *count = case
     problems = []
+    if case[0].startswith(("containers ", "action containers ")):
+        if "Traceback" in output:
+            problems.append("malformed containers raised a traceback")
+        expected = 0 if case[0].endswith("empty jobs") else 1
+        actual = len(re.findall(r": apt-bounds: (?:jobs?|steps?|runs) must be a (?:mapping|list)$", output, re.M))
+        if actual != expected:
+            problems.append(f"{actual} container findings, expected {expected}")
     if case[1] == "publish-release-evidence":
         other = [line for line in output.splitlines() if re.match(r"^.+: [a-z][a-z-]*: ", line)
                  and ": publish-release-evidence: " not in line]
@@ -4638,6 +4647,228 @@ CASES.extend([
     ("checked workflow null job", "apt-bounds", "job must be a mapping", [
         (CI, "jobs:\n", "jobs:\n  fixture: null\n", 1)], 1),
 ])
+
+LOADER_CASES = ["release local files stay plain", "workflow cache uses POSIX keys",
+                "toolchain workflow paths use POSIX"]
+PASSING.extend((label, []) for label in LOADER_CASES)
+
+
+def loader_problems(script, label):
+    import types
+    checker = types.ModuleType("workflow_checker")
+    exec(compile(script.read_text(), str(script), "exec", dont_inherit=True), checker.__dict__)
+    instance = checker.Checker(ROOT)
+    if label == "toolchain workflow paths use POSIX":
+        from unittest.mock import patch
+        relative_to = pathlib.Path.relative_to
+        load = instance.load
+        load_workflow = instance.load_workflow
+        calls = []
+
+        def windows_relative(path, root):
+            relative = relative_to(path, root)
+            return pathlib.PureWindowsPath(relative)
+
+        def workflow_load(relative):
+            calls.append(relative)
+            return load_workflow(relative)
+
+        instance.load = lambda relative: load(pathlib.PurePosixPath(relative))
+        instance.load_workflow = workflow_load
+        with patch.object(pathlib.Path, "relative_to", windows_relative):
+            instance.check_wallet_toolchain()
+        directory = ROOT / checker.WORKFLOW_DIR
+        expected = {checker.WORKFLOW_DIR / path.name
+                    for path in [*directory.glob("*.yml"), *directory.glob("*.yaml")]}
+        if set(calls) != expected or any(type(path) is not pathlib.PurePosixPath for path in calls):
+            return ["toolchain traversal must recognize Windows workflow paths and load POSIX keys"]
+        return []
+    if label == "workflow cache uses POSIX keys":
+        calls = []
+
+        def load(relative):
+            calls.append(relative)
+            return {"jobs": None}
+
+        instance.load = load
+        relative = checker.WORKFLOW_DIR / "fixture.yml"
+        first = instance.load_workflow(pathlib.PureWindowsPath(relative))
+        second = instance.load_workflow(relative)
+        if (first is not second or calls != [relative] or len(instance.violations) != 1
+                or any(type(key) is not pathlib.PurePosixPath for key in instance.workflow_documents)):
+            return ["Windows and POSIX paths must share one POSIX cache key and one finding"]
+        return []
+    workflow = checker.WORKFLOW_DIR / "release.yml"
+    action = pathlib.PurePosixPath(".github/actions/fixture/action.yml")
+    outside = pathlib.PurePosixPath("elsewhere/release.yml")
+    documents = {workflow: {"jobs": {"fixture": {"steps": [
+        {"uses": "./" + str(action)}, {"uses": "./" + str(outside)}]}}},
+        action: {"runs": {"steps": []}}, outside: {"name": "fixture"}}
+    instance.load = documents.__getitem__
+    instance.resolve_local = lambda reference: pathlib.PurePosixPath(reference[2:])
+    instance.docs["release.yml"] = instance.load_workflow(workflow)
+    instance.check_release_vars()
+    if ("jobs" in documents[action] or "jobs" in documents[outside]
+            or set(instance.workflow_documents) != {workflow}):
+        return ["local actions and files outside the workflow directory must stay plain and uncached"]
+    return []
+
+
+# Exercise workflow and action entry routes, including transitive local loads.
+ACTION_RUNS = live_text(ACTION, re.compile(r"^runs:\n.*", re.M | re.S), "action runs")
+CASES.append(("vars context in nested local action", "release-vars", "vars.SAMPLE", [
+    (ACTION, ACTION_RUNS, "runs:\n  steps:\n    - uses: ./.github/actions/toolchain-fixture\n", 1),
+    (ACTION_TOOLCHAIN_FIXTURE, ACTION_TOOLCHAIN_TEXT,
+     ACTION_TOOLCHAIN_TEXT + "env:\n  SAMPLE: ${{ vars.SAMPLE }}\n", 1)], 1))
+for value in ("null", "3"):
+    for kind, body, message in (
+            ("runs", f"runs: {value}\n", "runs must be a mapping"),
+            ("steps", f"runs:\n  steps: {value}\n", "steps must be a list"),
+            ("step", f"runs:\n  steps: [{value}]\n", "step must be a mapping")):
+        CASES.append((f"action containers {kind} {value}", "apt-bounds", message,
+                      [(ACTION, ACTION_RUNS, body, 1)], 1))
+CASES.append(("action containers retained step", ["apt-bounds", "cred-compile"],
+              ["step must be a mapping", "action.yml step 2: cred-compile: runs cargo build"], [
+    (ACTION, ACTION_RUNS, "runs:\n  steps: [null, {run: cargo build}]\n", 1)]))
+MUTATIONS.update({
+    "action-cache": ("if relative not in self.action_step_lists:", "if True:",
+                     ["action containers runs null"]),
+    "action-runs": ('if not isinstance(runs, dict):', 'if False:',
+                    [f"action containers runs {value}" for value in ("null", "3")]),
+    "action-steps": ('if not isinstance(steps, list):\n                self.report(str(relative)',
+                     'if False:\n                self.report(str(relative)',
+                     [f"action containers steps {value}" for value in ("null", "3")]),
+    "action-step": ('if not isinstance(step, dict):\n                    self.report(f"{relative} step',
+                    'if False:\n                    self.report(f"{relative} step',
+                    [f"action containers step {value}" for value in ("null", "3")]),
+    "action-retained-step": ("valid.append((index, step))", "pass", ["action containers retained step"]),
+    "action-credential-traversal": (
+        'self.action_steps(action_dir / "action.yml", action)',
+        'enumerate(action.get("runs", {}).get("steps", []) or [])', ["action containers runs null"]),
+    "action-expression-traversal": (
+        'self.action_steps(relative, action)',
+        'enumerate(action.get("runs", {}).get("steps", []) or [])', ["action containers step null"]),
+    "action-toolchain-traversal": (
+        'for i, step in self.action_steps(relative, doc)',
+        'for i, step in enumerate((doc.get("runs") or {}).get("steps") or [])', ["action containers runs 3"]),
+    "action-toolchain-dispatch": (
+        'if not workflow:\n                steps.extend', 'if False:\n                steps.extend',
+        ["local action toolchain differs"]),
+    "action-reference-traversal": (
+        'steps.extend(step for _, step in self.action_steps(relative, doc))',
+        'steps.extend((doc.get("runs") or {}).get("steps") or [])', ["action containers steps 3"]),
+    "action-reference-dispatch": (
+        'if relative.parent != WORKFLOW_DIR:', 'if False:', ["vars context in nested local action"]),
+})
+CASES.append(evidence_case("provenance empty steps", "provenance must hold no actions scope",
+                          (PROVENANCE_USES, PROVENANCE_USES + "    steps: []\n", 1)))
+CASES.append(("containers provenance null steps", ["apt-bounds", "release-ci-evidence"],
+              ["steps must be a list", "provenance must hold no actions scope"], [
+    (RELEASE, PROVENANCE_USES, PROVENANCE_USES + "    steps: null\n", 1)]))
+MUTATIONS["containers-preserve-steps"] = (
+    'job["steps"] = []', 'job.pop("steps")', ["containers provenance null steps"])
+MUTATIONS["release-evidence-provenance-steps"][2].extend([
+    "provenance empty steps", "containers provenance null steps"])
+for value in ("null", "3"):
+    CASES.append((f"containers retained step after {value}", ["apt-bounds", "apt-bounds"],
+                  ["step must be a mapping", "direct apt-get call"], [
+        (CACHE_FIXTURE, CACHE_FIXTURE_TEXT,
+         "on: workflow_dispatch\njobs:\n  fixture:\n    steps: [" + value
+         + ", {run: sudo apt-get update}]\n", 1)], 2))
+MUTATIONS["containers-retained-step"] = (
+    "valid_steps.append(step)", "pass",
+    [f"containers retained step after {value}" for value in ("null", "3")])
+CONTAINER_CASES = (
+    ("null jobs", "jobs: null\n", "jobs must be a mapping"),
+    ("scalar jobs", "jobs: 3\n", "jobs must be a mapping"),
+    ("null job", "jobs:\n  fixture: null\n", "job must be a mapping"),
+    ("scalar job", "jobs:\n  fixture: 3\n", "job must be a mapping"),
+    ("null steps", "jobs:\n  fixture:\n    steps: null\n", "steps must be a list"),
+    ("scalar steps", "jobs:\n  fixture:\n    steps: 3\n", "steps must be a list"),
+    ("null step", "jobs:\n  fixture:\n    steps: [null]\n", "step must be a mapping"),
+    ("scalar step", "jobs:\n  fixture:\n    steps: [3]\n", "step must be a mapping"),
+)
+CI_JOBS = live_text(CI, re.compile(r"^jobs:\n.*", re.M | re.S), "CI jobs")
+for kind, path, original, prefix, extra in (
+        ("checked", CI, CI_JOBS, "", []),
+        ("release", RELEASE, live_text(RELEASE, re.compile(r"^jobs:\n.*", re.M | re.S), "release jobs"), "", []),
+        ("rehearsal", REHEARSAL, live_text(REHEARSAL, re.compile(r"^jobs:\n.*", re.M | re.S), "rehearsal jobs"), "", []),
+        ("coverage", COVERAGE, live_text(COVERAGE, re.compile(r"^jobs:\n.*", re.M | re.S), "coverage jobs"), "", []),
+        ("wasm", WASM, live_text(WASM, re.compile(r"^jobs:\n.*", re.M | re.S), "Wasm jobs"), "", []),
+        ("dispatch", CACHE_FIXTURE, CACHE_FIXTURE_TEXT, "on: workflow_dispatch\n", []),
+        ("pull request", CACHE_FIXTURE, CACHE_FIXTURE_TEXT, "on: [pull_request]\n", []),
+        ("local release", CACHE_FIXTURE, CACHE_FIXTURE_TEXT, "on: workflow_call\n",
+         [(RELEASE, "jobs:\n", "jobs:\n  fixture:\n    uses: ./" + CACHE_FIXTURE + "\n", 1)])):
+    for label, body, message in CONTAINER_CASES:
+        CASES.append((f"containers {kind} {label}", "apt-bounds", message,
+                      [(path, original, prefix + body, 1)] + extra))
+PASSING.append(("containers empty jobs passes", [
+    (CACHE_FIXTURE, CACHE_FIXTURE_TEXT, "on: [pull_request]\njobs: {}\n", 1)]))
+PASSING.append(("containers scalar document passes", [
+    (CACHE_FIXTURE, CACHE_FIXTURE_TEXT, "3\n", 1)]))
+CASES.append(("containers checked empty jobs", "ci-result", "name must identify the base branch", [
+    (CI, CI_JOBS, "jobs: {}\n", 1)]))
+MUTATIONS.update({
+    "containers-cache": (
+        "if relative not in self.workflow_documents:", "if True:",
+        ["containers dispatch null step"]),
+    "containers-document": (
+        "if isinstance(doc, dict):\n                self.normalize_workflow(relative.name, doc)",
+        "if True:\n                self.normalize_workflow(relative.name, doc)",
+        ["containers scalar document passes"]),
+    "containers-normalize": (
+        "self.normalize_workflow(relative.name, doc)", "pass",
+        [case[0] for case in CASES if case[0].startswith("containers ") and not case[0].endswith("empty jobs")]),
+    "containers-jobs": (
+        'if not isinstance(jobs, dict):\n            self.report(workflow, "apt-bounds", "jobs must be a mapping")',
+        'if False:\n            self.report(workflow, "apt-bounds", "jobs must be a mapping")',
+        ["containers checked null jobs", "containers pull request scalar jobs"]),
+    "containers-job": (
+        'if not isinstance(job, dict):\n                self.report(where, "apt-bounds", "job must be a mapping")',
+        'if False:\n                self.report(where, "apt-bounds", "job must be a mapping")',
+        ["containers checked null job", "containers dispatch scalar job"]),
+    "containers-steps": (
+        'if not isinstance(steps, list):\n                self.report(where, "apt-bounds", "steps must be a list")',
+        'if False:\n                self.report(where, "apt-bounds", "steps must be a list")',
+        ["containers checked null steps", "containers local release scalar steps"]),
+    "containers-step": (
+        'if not isinstance(step, dict):\n                    self.report(f"{where} step {index + 1}", "apt-bounds", "step must be a mapping")',
+        'if False:\n                    self.report(f"{where} step {index + 1}", "apt-bounds", "step must be a mapping")',
+        ["containers checked null step", "containers pull request scalar step"]),
+    "containers-checked-load": (
+        "doc = self.load_workflow(WORKFLOW_DIR / workflow)", "doc = self.load(WORKFLOW_DIR / workflow)",
+        ["containers checked scalar step"]),
+    "containers-apt-load": (
+        "doc = self.load_workflow(WORKFLOW_DIR / path.name)\n",
+        "doc = self.load(WORKFLOW_DIR / path.name)\n",
+        ["containers dispatch scalar jobs"]),
+    "containers-cache-load": (
+        "doc = self.load_workflow(WORKFLOW_DIR / source.name)", "doc = self.load(WORKFLOW_DIR / source.name)",
+        ["containers pull request null step"]),
+    "containers-toolchain-load": (
+        "doc = self.load_workflow(WORKFLOW_DIR / path.name) if workflow else self.load(relative)", "doc = self.load(relative)",
+        ["containers dispatch scalar jobs"]),
+    "workflow-cache-key": (
+        "        relative = pathlib.PurePosixPath(relative)\n", "",
+        ["workflow cache uses POSIX keys"]),
+    "toolchain-path-parts": (
+        "relative = pathlib.PurePosixPath(path.relative_to(self.root))",
+        "relative = path.relative_to(self.root)",
+        ["toolchain workflow paths use POSIX"]),
+    "toolchain-cache-key": (
+        "doc = self.load_workflow(WORKFLOW_DIR / path.name) if workflow else self.load(relative)",
+        "doc = self.load_workflow(pathlib.PureWindowsPath(relative)) if workflow else self.load(relative)",
+        ["toolchain workflow paths use POSIX"]),
+    "containers-release-load": (
+        "self.load_workflow(relative) if pathlib.PurePosixPath(relative).parent == WORKFLOW_DIR",
+        "self.load(relative) if pathlib.PurePosixPath(relative).parent == WORKFLOW_DIR",
+        ["containers local release scalar jobs"]),
+    "release-plain-load": (
+        "self.load_workflow(relative) if pathlib.PurePosixPath(relative).parent == WORKFLOW_DIR",
+        "self.load_workflow(relative) if True",
+        ["release local files stay plain"]),
+})
+
 RELEASE_SHAPE_BLOCK = live_text(CI, re.compile(r"^  release-shape:\n.*?(?=^  [a-z])", re.M | re.S), "release shape")
 RELEASE_SHAPE_CACHE_BLOCK = re.search(r"^      - uses: Swatinem/rust-cache@.*?save-if: [^\n]*\n", RELEASE_SHAPE_BLOCK, re.M | re.S)[0]
 for label, cache in (

@@ -40,7 +40,30 @@
 # stellar-agent-network / lib / operation_entry::tests::protected_testnet_consent_restart_keeps_one_authority
 # stellar-agent-network / lib / operation_entry::tests::protected_testnet_delivery_preserves_refusals
 # These establish actual-chain core verification, persistence and retained inspection.
-# They do not activate CLI/MCP protected-testnet execution or listener routing.
+# These library tests do not activate CLI/MCP protected-testnet execution.
+#
+# Local-consent evidence in both builds, separate from transaction-commit cells:
+# approval.mainnet_presence: stellar-agent-approval-ui / lib /
+# presence::tests::protected_testnet_local_http_authentication_parity
+# presence::tests::protected_prebind_scope_refusals_do_not_call_binder
+# approval.binds_intent: stellar-agent-core / lib /
+# approval::view::tests::protected_local_views_keep_actual_scope
+# stellar-agent-approval-ui / lib /
+# presence::tests::canonical_tests::protected_testnet_canonical_routes_complete_before_response
+# approval.durable, approval.durable_mainnet and approval.single_use:
+# stellar-agent-cli / bin:stellar-agent /
+# commands::approve::consent_record::tests::protected_testnet_decision_publishes_all_durable_kinds
+# commands::approve::consent_record::tests::retained_testnet_origin_refuses_public_ordinary_consent
+# commands::approve::run::tests::protected_testnet_dispatch_records_software_passkey_consent
+# commands::approve::consent_record::tests::local_decision_status_is_read_only_on_both_surfaces
+# revocation.refuses_commit: stellar-agent-approval-ui / lib /
+# presence::tests::authenticated_local_revoke_discards_only_after_route_authorization
+# stellar-agent-cli / bin:stellar-agent /
+# commands::approve::consent_record::tests::protected_local_revocation_survives_switch_and_race
+# commands::approve::gc::tests::protected_testnet_floor_retains_tombstones_after_setting_change
+# These exercise local consent and maintenance, not transaction authorization.
+# Existing CLI pay, MCP pay/pay_commit and toolset pay/pay_commit lifetime cells,
+# audit-before-signing and feature-off transaction-refusal applicability stay unchanged.
 # Public presence, single-use, decision, durable, intent, revocation, audit-before-signing
 # and feature-off claims retain their existing applicability and surface evidence.
 

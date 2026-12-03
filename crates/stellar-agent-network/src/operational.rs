@@ -151,7 +151,8 @@ impl OperationalReport {
 /// transport error (250 ms and 500 ms pauses, never past `deadline`), each
 /// attempt bounded by the earlier of `deadline` and [`LEDGER_READ_TIMEOUT`],
 /// then reads the host clock. JSON-RPC error answers and close-time validation
-/// failures are answers and are not retried. The caller reads the account
+/// failures are answers and are not retried. HTTP 401 and 403 also end the
+/// check immediately with `network.endpoint_not_ready`. The caller reads the account
 /// afterwards through the same client.
 ///
 /// # Errors
@@ -253,13 +254,16 @@ async fn operational_check_at(
 
 /// Whether a `getLedgers` error is a transport error or request timeout that
 /// may be retried. JSON-RPC error answers and decode errors are not retried.
+/// Rejected authentication (HTTP 401 or 403) is not retried.
 fn is_retryable_ledger_read_error(error: &stellar_rpc_client::Error) -> bool {
-    matches!(
-        error,
-        stellar_rpc_client::Error::JsonRpc(
-            jsonrpsee_core::ClientError::Transport(_) | jsonrpsee_core::ClientError::RequestTimeout
+    !matches!(crate::retry::rejected_status(error), Some(401 | 403))
+        && matches!(
+            error,
+            stellar_rpc_client::Error::JsonRpc(
+                jsonrpsee_core::ClientError::Transport(_)
+                    | jsonrpsee_core::ClientError::RequestTimeout
+            )
         )
-    )
 }
 
 /// Formats an attempt count for readiness refusal messages.
@@ -272,7 +276,7 @@ fn attempts_label(attempts: usize) -> String {
 }
 
 /// Checks `health`, then reads and validates the latest ledger up to
-/// `max_attempts` times on timeout or transport error.
+/// `max_attempts` times on timeout or transport error, excluding HTTP 401/403.
 async fn readiness_after_health(
     client: &StellarRpcClient,
     deadline: Instant,
@@ -798,6 +802,29 @@ mod tests {
         assert_eq!(rpc_request_count(&failing, "getLedgers").await, 3);
     }
 
+    /// A rejected credential ends readiness after one ledger request.
+    #[tokio::test]
+    async fn rejected_ledger_credentials_refuse_without_retry() {
+        for status in [401, 403] {
+            let server = server(health("healthy", 100), None).await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLedgers"})))
+                .respond_with(wiremock::ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = check(&server, Duration::from_secs(10)).await.unwrap_err();
+            assert_eq!(error.code(), "network.endpoint_not_ready", "HTTP {status}");
+            assert!(error.message().contains("1 attempt"), "{error}");
+            assert_eq!(
+                rpc_request_count(&server, "getLedgers").await,
+                1,
+                "HTTP {status}"
+            );
+            server.verify().await;
+        }
+    }
+
     /// A caller deadline shorter than the retry pause stops without sleeping
     /// past the deadline and without sending a second request.
     #[tokio::test]
@@ -941,12 +968,22 @@ mod tests {
     }
 
     /// Error classification retries transport errors and timeouts, and never
-    /// retries JSON-RPC call errors or parse errors.
+    /// retries rejected credentials, JSON-RPC call errors, or invalid responses.
     #[test]
     fn ledger_read_retry_classifier_separates_transport_from_answers() {
         use jsonrpsee_core::ClientError;
         use stellar_rpc_client::Error as RpcError;
 
+        for (status_code, retryable) in [(401, false), (403, false), (500, true)] {
+            let error = RpcError::JsonRpc(ClientError::Transport(Box::new(
+                jsonrpsee_http_client::transport::Error::Rejected { status_code },
+            )));
+            assert_eq!(
+                is_retryable_ledger_read_error(&error),
+                retryable,
+                "HTTP {status_code}"
+            );
+        }
         assert!(is_retryable_ledger_read_error(&RpcError::JsonRpc(
             ClientError::RequestTimeout
         )));

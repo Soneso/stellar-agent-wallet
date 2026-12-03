@@ -16,7 +16,6 @@ use serial_test::serial;
 #[cfg(feature = "test-helpers")]
 use std::io::Write as _;
 use std::path::Path;
-use std::process::Command;
 #[cfg(feature = "test-helpers")]
 use std::process::Stdio;
 use std::sync::Arc;
@@ -516,6 +515,7 @@ mod signed {
     use serde_json::{Value, json};
     use std::{
         net::SocketAddr,
+        process::Command,
         time::{Duration, Instant},
     };
     use stellar_agent_core::approval::mainnet_fixtures::{
