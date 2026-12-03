@@ -581,7 +581,7 @@ async fn canonical_consent_summary_and_completion() {
                 1 => "Starting balance: 53 stroops",
                 2 if limit == 0 => "Limit: 0 stroops (removes the trustline)",
                 2 => "Limit: unlimited",
-                _ => "Amount: 71 stroops",
+                _ => "Amount (ledger entry): 71 stroops",
             };
             assert!(
                 rendered.contains(expected),
@@ -589,9 +589,9 @@ async fn canonical_consent_summary_and_completion() {
             );
             if kind == 3 {
                 assert!(
-                    rendered.contains("Claimant: ")
-                        && rendered.contains("Balance ID: B")
-                        && rendered.contains("Asset: UsD:")
+                    rendered.contains("Claimant (selected source in ledger entry): ")
+                        && rendered.contains("Balance ID (ledger entry): B")
+                        && rendered.contains("Asset (ledger entry): UsD:")
                 );
             }
             for ephemeral in ["Sequence", "Fee: 100", "not known to the wallet"] {
@@ -648,7 +648,7 @@ async fn canonical_consent_summary_and_completion() {
             0 => "Amount: 37 stroops",
             1 => "Starting balance: 53 stroops",
             2 => "Limit: 0 stroops (removes the trustline)",
-            _ => "Amount: 71 stroops",
+            _ => "Amount (ledger entry): 71 stroops",
         };
         for expected in ["Fee at most: 500 stroops", "Memo: id 17", lasting] {
             assert!(

@@ -283,7 +283,28 @@ Re-invoke `stellar_trustline` to obtain a new opt-in request.
 A verified opt-in permits the commit to continue to its witness.
 
 `stellar_claim_commit` witnesses the source account and complete fresh
-claimable-balance record. It does not re-read the source trustline at commit.
+claimable-balance record and the current issued-asset trustline.
+Both canonical and legacy commits check trustline existence, authorization and
+headroom before signing and before legacy nonce consumption.
+
+Canonical claim preparation witnesses the complete record before storing or
+offering approval. Repeated preparation witnesses a fresh candidate and retains
+the original approval challenge. Every rebuild and final signing check compares
+the stored intent with the witnessed facts.
+Different facts refuse with `simulation.divergence`, preserving the original
+operation and approval. Use a new business ID for changed facts.
+The envelope identifies the balance; its asset and amount come from the ledger
+entry. Standalone `approve --id` and inbox consent show stored ledger-entry facts
+without a witness read. The wallet checks them against the second endpoint before
+signing. A witness does not guarantee eventual ledger execution.
+
+Wrong response keys, internal IDs, entry kinds, malformed XDR and extra entries
+refuse with `protocol.xdr_codec_failed` on ordinary claim reads.
+Asset codes require nonempty ASCII alphanumeric text with trailing zero padding:
+1-4 characters in four bytes or 5-12 in twelve bytes.
+This check precedes trustline lookup and witnessing.
+Ordinary testnet keeps skipped comparisons; legacy preparation obtains no witness.
+Protected-testnet public execution remains unavailable.
 
 ## Gating model in brief
 
@@ -825,9 +846,9 @@ pair:
 | `business_id` | string | on mainnet | The preparation's business id. |
 
 `stellar_claim_commit` re-fetches the claimable-balance entry and re-runs the
-claimant and predicate guards against fresh on-chain state (the trustline and
-account checks are not re-run at commit time: a between-phase trustline
-change fails cleanly on submission instead). A rebuilt envelope that does not
+claimant, predicate and issued-asset trustline guards against fresh on-chain state.
+It includes the current trustline in the witness before signing.
+A rebuilt legacy envelope that does not
 byte-match the presented `envelope_xdr` returns `simulation.divergence`.
 
 ## Fees

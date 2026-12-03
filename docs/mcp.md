@@ -1149,7 +1149,28 @@ envelope.
 | `stellar_transaction_status` | Reconcile one submitted transaction against the chain and update the wallet's record of it, by its receipt or, when the receipt is missing, by its reservation. The way out of `submission.tx_timeout`. A reported failure or missing transaction alone does not release possible spending. Reports `record.release_code` for an accounting disposition such as `submission.accounting_expired`, `record.settlement_evidence: "unavailable"` with an optional `record.settlement_decision_id`, and `reservation` for a hold that remains. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet the call reconciles only with the startup mainnet write context, verified policy, enablement record, profiles directory, and a successful build, halt, and freshness check; without those startup prerequisites it answers from the stored state and the primary's lookup. | Reads the chain and writes the wallet's record; moves no value and never sends. Not annotated read-only. |
 
 `stellar_claim_commit` witnesses the source account and complete fresh
-claimable-balance record. It does not re-read the source trustline at commit.
+claimable-balance record and the current issued-asset trustline.
+Both canonical and legacy commits check trustline existence, authorization and
+headroom before signing and before legacy nonce consumption.
+
+Canonical claim preparation witnesses the complete record before storing or
+offering approval. Repeated preparation witnesses a fresh candidate and retains
+the original approval challenge. Every rebuild and final signing check compares
+the stored intent with the witnessed facts.
+Different facts refuse with `simulation.divergence`, preserving the original
+operation and approval. Use a new business ID for changed facts.
+The envelope identifies the balance; its asset and amount come from the ledger
+entry. Standalone `approve --id` and inbox consent show stored ledger-entry facts
+without a witness read. The wallet checks them against the second endpoint before
+signing. A witness does not guarantee eventual ledger execution.
+
+Wrong response keys, internal IDs, entry kinds, malformed XDR and extra entries
+refuse with `protocol.xdr_codec_failed` on ordinary claim reads.
+Asset codes require nonempty ASCII alphanumeric text with trailing zero padding:
+1-4 characters in four bytes or 5-12 in twelve bytes.
+This check precedes trustline lookup and witnessing.
+Ordinary testnet keeps skipped comparisons; legacy preparation obtains no witness.
+Protected-testnet public execution remains unavailable.
 
 `stellar_pay` and `stellar_pay_commit` take at most one memo: `memo_text`, `memo_id`, `memo_hash_hex`, or `memo_return_hex`.
 `memo_text` is UTF-8 text of at most 28 bytes.

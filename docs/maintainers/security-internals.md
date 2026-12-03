@@ -1741,8 +1741,9 @@ An MCP commit's early check refuses without consuming the nonce. The commit read
 
 Each witnessed stage compares the entries its decision read on the primary.
 The witness follows the policy decision and fee-cap check.
-CLI pay, claim, and sponsored create, and all four MCP classic commits witness
-before the audit pre-flight. CLI trustline and pool init witness after their
+Mainnet CLI claims check audit readiness before witnessing and staging.
+Off-mainnet CLI pay, claim, and sponsored create, and legacy MCP classic commits
+witness before the audit pre-flight. CLI trustline and pool init witness after their
 pre-flight and before the signer load that sends.
 Pool init permits its fresh funder identity load and checkpoint recovery before
 the witness. Recovery includes seed and receipt settlement writes.
@@ -1759,7 +1760,8 @@ the witness. Recovery includes seed and receipt settlement writes.
 | CLI `trustline` | Source, issuer presence and flags | Unvalued |
 | CLI `pool init`, every send | Funder, absent channels | Unvalued |
 | MCP `stellar_trustline_commit` | Source, fresh issuer flags | Unvalued |
-| MCP `stellar_claim_commit` | Source, fresh claimable record | Unvalued |
+| MCP canonical `stellar_claim` | Source, complete claimable record, issued-asset trustline | Unvalued |
+| MCP `stellar_claim_commit` | Source, fresh claimable record, current issued-asset trustline | Unvalued |
 
 Payment observations cover the source account and destination presence, home
 domain, and flags. They also cover the SEP-29 flag when read and the source
@@ -2727,7 +2729,7 @@ hash, which the canonical record also stores, and its new inbox entry binds
 the intent digest. An unknown id of the CLI verb `pay`, `claim`,
 `trustline`, or sponsored `accounts create` opens a `Canonical` slot with
 the full intent, the policy decision and the unsigned envelope just built; a
-claim's intent takes the asset and amount of the balance it read.
+claim's intent takes the exact facts of the balance successfully compared with the oracle before staging.
 
 A classic commit reads its record before it verifies the approval, rebuilds
 the envelope or consumes the nonce. One window read yields the record under
@@ -3089,6 +3091,26 @@ Consented waiting operations continue to count toward the 16-record capacity lim
 
 For a canonical slot, transaction resolution validates the stored intent against the current chain, signing account, and signed policy.
 It matches the candidate envelope and rereads a claimable balance through the primary client.
+Canonical claim construction follows a successful whole-record comparison with the
+second endpoint. The immutable bound witness owns that record and its selected source.
+Every rebuild and final resolution compare the stored claim facts with this evidence;
+the independent primary reread is an additional check.
+In final resolution, the witness oracle and envelope-subject checks precede the
+bound claim-evidence check so missing-oracle and wrong-subject refusals keep
+their own preconditions.
+Missing bound claim evidence refuses before authorization. A differing witnessed
+record refuses with `simulation.divergence`, preserving the retained operation and approval.
+Changed facts require a new business ID.
+The shared single-key reader rejects wrong keys, internal IDs, entry kinds,
+malformed XDR and extra entries with `protocol.xdr_codec_failed` on ordinary reads.
+In resolution these wrong-record errors map to `intent_mismatch`; endpoint failures
+keep `endpoint_unavailable`. An empty result remains absence.
+Strict asset validation precedes trustline lookup and witnessing: ASCII alphanumeric
+codes use trailing zero padding and canonical width, 1-4 or 5-12 characters.
+Canonical and legacy MCP commits check current issued-asset trustline eligibility
+and include the fetched trustline in their witness. Legacy preparation remains unwitnessed.
+These shared checks accept testnet identity and protection requirements; the public
+protected-testnet execution latch remains closed.
 The approval subject is the reconstructed intent digest. The signing binding keeps the exact unsigned envelope hash.
 Intent approval authority ends at the earlier of execution expiry and the captured decision end.
 The signed waiting-expiry getter retains its original meaning.
@@ -3119,7 +3141,9 @@ An MCP commit of a canonical record takes no process nonce, envelope or expiry; 
 
 The shared staging helpers can open canonical records with the full intent digest
 and the prepare audit decision. A retained claim retry uses its stored asset and
-amount before any balance read. A compacted partial claim refuses with
+amount for identity lookup before any balance read. Reuse then requires those
+facts to equal the newly witnessed record, without replacing the stored intent or approval.
+A compacted partial claim refuses with
 `operation.business_id_conflict`; inspect the recorded transaction with `tx status`.
 Full-facts requests still compare the tombstone digest.
 
@@ -3141,6 +3165,10 @@ one-shot listener sites carry that authenticated intent. Persistent listeners us
 the serving binary's intent lookup capability; the UI has no window-store
 dependency. Missing canonical records refuse handoff. Page, challenge and final
 assertion use the same intent view digest and the current signed policy.
+Standalone `approve --id` and inbox consent show the retained ledger-entry facts
+without another witness read or a provenance marker. The wallet checks those facts
+against the second endpoint before signing. Canonical labels identify the ledger
+entry and selected claimant; they promise neither encoded claim value nor eventual execution.
 
 First consent verifies the V6 attestation and receipt under the request's policy
 admission. Its lifetime comes from the signed waiting interval; verification

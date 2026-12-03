@@ -1478,15 +1478,69 @@ pub async fn fetch_trustline_entry(
         account_id = %redact_account_id(account_id),
         "fetch_trustline_entry: querying RPC"
     );
-    let response = client
-        .get_ledger_entries(std::slice::from_ref(&key))
-        .await
-        .map_err(WalletError::Network)?;
     let unusable = |detail: &str| {
         WalletError::Protocol(ProtocolError::XdrCodecFailed {
             detail: format!("trustline answer {detail}"),
         })
     };
+    let Some(data) = fetch_single_ledger_entry(client, &key, "trustline").await? else {
+        return Ok(None);
+    };
+    let LedgerEntryData::Trustline(trustline) = data else {
+        return Err(unusable("carries an entry that is not a trustline"));
+    };
+    if trustline.account_id != xdr_account_id || trustline.asset != *asset {
+        return Err(unusable(
+            "carries a trustline of another account or asset than the requested one",
+        ));
+    }
+    Ok(Some(trustline))
+}
+
+/// A ledger read failure, separating endpoint failures from invalid returned records.
+#[derive(Debug, thiserror::Error)]
+pub enum LedgerReadError {
+    /// The endpoint could not supply a response.
+    #[error(transparent)]
+    Endpoint(NetworkError),
+    /// The response fails the requested key, identity, kind or encoding contract.
+    #[error(transparent)]
+    Record(WalletError),
+}
+
+impl From<LedgerReadError> for WalletError {
+    fn from(error: LedgerReadError) -> Self {
+        match error {
+            LedgerReadError::Endpoint(error) => Self::Network(error),
+            LedgerReadError::Record(error) => error,
+        }
+    }
+}
+
+fn invalid_ledger_record(detail: impl Into<String>) -> LedgerReadError {
+    LedgerReadError::Record(WalletError::Protocol(ProtocolError::XdrCodecFailed {
+        detail: detail.into(),
+    }))
+}
+
+async fn fetch_single_ledger_entry(
+    client: &StellarRpcClient,
+    key: &LedgerKey,
+    kind: &str,
+) -> Result<Option<LedgerEntryData>, LedgerReadError> {
+    let response = client
+        .get_ledger_entries(std::slice::from_ref(key))
+        .await
+        .map_err(LedgerReadError::Endpoint)?;
+    single_ledger_entry(response, key, kind)
+}
+
+fn single_ledger_entry(
+    response: stellar_rpc_client::GetLedgerEntriesResponse,
+    key: &LedgerKey,
+    kind: &str,
+) -> Result<Option<LedgerEntryData>, LedgerReadError> {
+    let unusable = |detail: &str| invalid_ledger_record(format!("{kind} answer {detail}"));
     let mut found = None;
     for entry in response.entries.unwrap_or_default() {
         let answered = LedgerKey::from_xdr_base64(
@@ -1494,7 +1548,7 @@ pub async fn fetch_trustline_entry(
             stellar_agent_xdr_limits::untrusted_decode_limits(entry.key.len()),
         )
         .map_err(|_| unusable("carries a ledger key that does not decode"))?;
-        if answered != key {
+        if &answered != key {
             return Err(unusable(
                 "carries a ledger key other than the requested one",
             ));
@@ -1507,17 +1561,33 @@ pub async fn fetch_trustline_entry(
             stellar_agent_xdr_limits::untrusted_decode_limits(entry.xdr.len()),
         )
         .map_err(|_| unusable("carries entry data that does not decode"))?;
-        let LedgerEntryData::Trustline(trustline) = data else {
-            return Err(unusable("carries an entry that is not a trustline"));
-        };
-        if trustline.account_id != xdr_account_id || trustline.asset != *asset {
-            return Err(unusable(
-                "carries a trustline of another account or asset than the requested one",
-            ));
-        }
-        found = Some(trustline);
+        found = Some(data);
     }
     Ok(found)
+}
+
+/// Reads exactly the requested claimable balance, preserving absence separately.
+///
+/// # Errors
+/// Returns [`LedgerReadError::Endpoint`] for transport or endpoint failures.
+/// Returns [`LedgerReadError::Record`] for malformed, extra, wrong-key,
+/// wrong-kind or wrong-ID entries, with `protocol.xdr_codec_failed`.
+pub async fn fetch_claimable_balance_entry(
+    client: &StellarRpcClient,
+    id: &stellar_xdr::ClaimableBalanceId,
+) -> Result<Option<stellar_xdr::ClaimableBalanceEntry>, LedgerReadError> {
+    let key = LedgerKey::ClaimableBalance(stellar_xdr::LedgerKeyClaimableBalance {
+        balance_id: id.clone(),
+    });
+    let Some(data) = fetch_single_ledger_entry(client, &key, "claimable balance").await? else {
+        return Ok(None);
+    };
+    match data {
+        LedgerEntryData::ClaimableBalance(entry) if entry.balance_id == *id => Ok(Some(entry)),
+        _ => Err(invalid_ledger_record(
+            "claimable balance answer carries another kind or balance ID",
+        )),
+    }
 }
 
 /// Maps a generic `stellar_rpc_client::Error` to a [`WalletError`] without
@@ -1576,6 +1646,76 @@ fn map_signer_fetch_error(e: &RpcError, endpoint: &RpcEndpoint) -> WalletError {
 )]
 mod tests {
     use super::*;
+    #[test]
+    fn claim_single_key_read_rejects_wrong_key_and_extra_entries() {
+        use stellar_xdr::{
+            ClaimableBalanceEntry, ClaimableBalanceEntryExt, ClaimableBalanceId, Hash,
+            LedgerKeyClaimableBalance, Limits, WriteXdr as _,
+        };
+        let id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([7; 32]));
+        let key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
+            balance_id: id.clone(),
+        });
+        let data = LedgerEntryData::ClaimableBalance(ClaimableBalanceEntry {
+            balance_id: id,
+            claimants: Vec::new().try_into().unwrap(),
+            asset: stellar_xdr::Asset::Native,
+            amount: 42,
+            ext: ClaimableBalanceEntryExt::V0,
+        });
+        let record = serde_json::json!({"key": key.to_xdr_base64(Limits::none()).unwrap(), "xdr": data.to_xdr_base64(Limits::none()).unwrap(), "lastModifiedLedgerSeq": 1});
+        let decode = |entries: serde_json::Value| {
+            single_ledger_entry(
+                serde_json::from_value(serde_json::json!({"entries": entries, "latestLedger": 1}))
+                    .unwrap(),
+                &key,
+                "claimable balance",
+            )
+        };
+        assert_eq!(decode(serde_json::json!([])).unwrap(), None);
+        assert_eq!(decode(serde_json::Value::Null).unwrap(), None);
+        assert_eq!(decode(serde_json::json!([record])).unwrap(), Some(data));
+        let mut wrong_key = record.clone();
+        wrong_key["key"] = serde_json::json!(
+            LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
+                balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([8; 32]))
+            })
+            .to_xdr_base64(Limits::none())
+            .unwrap()
+        );
+        let mut malformed_key = record.clone();
+        malformed_key["key"] = serde_json::json!("bad");
+        let mut malformed_data = record.clone();
+        malformed_data["xdr"] = serde_json::json!("bad");
+        for (entries, detail) in [
+            (serde_json::json!([wrong_key]), "ledger key other"),
+            (serde_json::json!([record, record]), "ledger key twice"),
+            (
+                serde_json::json!([malformed_key]),
+                "ledger key that does not decode",
+            ),
+            (
+                serde_json::json!([malformed_data]),
+                "entry data that does not decode",
+            ),
+        ] {
+            let error = decode(entries).unwrap_err();
+            assert!(
+                matches!(&error, LedgerReadError::Record(WalletError::Protocol(ProtocolError::XdrCodecFailed { detail: actual })) if actual.contains(detail)),
+                "{error}"
+            );
+            assert_eq!(WalletError::from(error).code(), "protocol.xdr_codec_failed");
+        }
+        let endpoint = LedgerReadError::Endpoint(NetworkError::RpcUnreachable {
+            url: "example.invalid".into(),
+            reason: "offline".into(),
+        });
+        assert_eq!(
+            WalletError::from(endpoint).code(),
+            "network.rpc_unreachable"
+        );
+    }
+
     use crate::redact::rpc_error_fixtures::{
         ENDPOINT, ENDPOINT_AUTHORITY, ERROR_OBJECTS, assert_scrubbed, call_error, xdr_error,
     };

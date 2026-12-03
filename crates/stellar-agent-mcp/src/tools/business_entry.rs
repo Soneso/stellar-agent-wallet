@@ -26,7 +26,7 @@ use stellar_agent_network::operation_entry::{
 };
 use stellar_agent_network::policy_state::{
     ApprovalRecorder, ApprovalStatus, ApprovalView, BusinessId, OperationHandle, OperationId,
-    OperationKind, OperationRecorder, OperationState, OperationTool,
+    OperationKind, OperationRecorder, OperationState, OperationTool, SlotKind,
     approvals::PendingApprovalFacts,
 };
 
@@ -99,6 +99,16 @@ pub(crate) struct PreparedEnvelope {
 }
 
 impl ClassicOperation {
+    /// Whether this call builds or resumes a canonical intent.
+    pub(crate) fn is_canonical_candidate(&self) -> bool {
+        self.resume.as_ref().map_or(
+            self.canonical.is_some() || self.stages_canonical(),
+            |handle| {
+                handle.intent().kind() == stellar_agent_network::policy_state::SlotKind::Canonical
+            },
+        )
+    }
+
     /// The envelope a waiting record holds, which the preparation returns
     /// in place of a new build.
     pub(crate) fn stored_envelope(&self) -> Option<&str> {
@@ -1119,15 +1129,6 @@ impl WalletServer {
                 handle: None,
             });
         };
-        // An operation without its binding opens no record, so no envelope
-        // returns for it.
-        let Some(preparation) = operation.preparation.as_ref() else {
-            return Err(refusal(&WalletError::Internal(
-                InternalError::UnexpectedState {
-                    detail: "a canonical preparation opens only once staged".to_owned(),
-                },
-            )));
-        };
         let stored = |xdr: &str, handle: &OperationHandle| {
             operation_entry::envelope_facts(xdr)
                 .map(|facts| PreparedEnvelope {
@@ -1141,9 +1142,19 @@ impl WalletServer {
         };
         if let Some(handle) = &operation.resume
             && handle.envelope_xdr() == Some(candidate.as_str())
+            && (handle.intent().kind() == SlotKind::Envelope || operation.preparation.is_some())
         {
             return stored(&candidate, handle);
         }
+        // An operation without its binding opens no record, so no envelope
+        // returns for it.
+        let Some(preparation) = operation.preparation.as_ref() else {
+            return Err(refusal(&WalletError::Internal(
+                InternalError::UnexpectedState {
+                    detail: "a canonical preparation opens only once staged".to_owned(),
+                },
+            )));
+        };
         let entry = self.with_operation_recorder(|recorder| {
             preparation.open(
                 recorder,

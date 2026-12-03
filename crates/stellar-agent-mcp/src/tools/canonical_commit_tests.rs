@@ -96,6 +96,129 @@ fn nonce_free(run: &ClassicRun) -> Value {
     args
 }
 
+fn claim_amount_entries(run: &ClassicRun, amount: i64) -> Vec<Value> {
+    use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _, WriteXdr as _};
+    fixture_entries(&run.f)
+        .into_iter()
+        .map(|mut entry| {
+            let mut data =
+                LedgerEntryData::from_xdr_base64(entry["xdr"].as_str().unwrap(), Limits::none())
+                    .unwrap();
+            if let LedgerEntryData::ClaimableBalance(balance) = &mut data {
+                balance.amount = amount;
+                entry["xdr"] = json!(data.to_xdr_base64(Limits::none()).unwrap());
+            }
+            entry
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn mcp_claim_prepare_equivocation_never_offers_consent_or_signs() {
+    let run = ClassicRun::new(Tool::Claim).await;
+    let balance = |amount| {
+        use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _};
+        claim_amount_entries(&run, amount)
+            .into_iter()
+            .find(|entry| {
+                matches!(
+                    LedgerEntryData::from_xdr_base64(
+                        entry["xdr"].as_str().unwrap(),
+                        Limits::none()
+                    ),
+                    Ok(LedgerEntryData::ClaimableBalance(_))
+                )
+            })
+            .unwrap()
+    };
+    *run.control.claim_answers.lock().unwrap() = [balance(20), balance(10), balance(20)].into();
+    run.control.claim_trace.lock().unwrap().clear();
+    let mut args = Tool::Claim.prepare_args(&run.f);
+    args["business_id"] = json!("claim-equivocation-fresh");
+    let signs = stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+    let prepared = wire(&Tool::Claim.prepare(&run.f.server, &args).await);
+    let mut commit = nonce_free(&run);
+    commit["business_id"] = args["business_id"].clone();
+    // Let an unfixed preparation reach signing with valid consent of its own record.
+    if let Some(nonce) = prepared["data"]["approval"]["approval_nonce"].as_str() {
+        let entry = super::common::tests::mainnet::stored_approval(&run.f, nonce).unwrap();
+        commit["approval_nonce"] = json!(nonce);
+        commit["approval_attestation"] = json!(run.f.attest(&entry));
+    }
+    let committed = wire(&Tool::Claim.commit(&run.f.server, commit).await.unwrap());
+    assert_eq!(
+        stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
+        signs,
+        "no signature across prepare/commit; prepare {prepared}; commit {committed}; balance reads {:?}",
+        run.control.claim_trace.lock().unwrap()
+    );
+    assert_eq!(
+        prepared["error"]["code"], "simulation.divergence",
+        "{prepared}"
+    );
+    assert!(prepared["data"]["approval"].is_null());
+    assert_eq!(committed["ok"], false, "{committed}");
+    assert_eq!(*run.control.claim_trace.lock().unwrap(), vec![balance(20)]);
+    assert!(run.control.sent().is_empty());
+    assert!(
+        OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
+            .view(&BusinessId::parse("claim-equivocation-fresh").unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn claim_witness_binding_preserves_policy_and_consent() {
+    for required in [false, true] {
+        for changed in [false, true] {
+            let run = if required {
+                ClassicRun::new(Tool::Claim).await
+            } else {
+                ClassicRun::allowed(Tool::Claim).await
+            };
+            let entries = claim_amount_entries(&run, if changed { 20 } else { 10 });
+            *run.control.entries.lock().unwrap() = Some(entries.clone());
+            *run.oracle_control.entries.lock().unwrap() = Some(entries);
+            let before = view(&run);
+            let signs =
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+            let result = wire(
+                &Tool::Claim
+                    .commit(&run.f.server, nonce_free(&run))
+                    .await
+                    .unwrap(),
+            );
+            if changed {
+                assert_eq!(result["error"]["code"], "simulation.divergence", "{result}");
+                assert_eq!(view(&run).intent_digest, before.intent_digest);
+                assert_eq!(view(&run).state, before.state);
+                assert_eq!(
+                    stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(
+                    ),
+                    signs
+                );
+                assert!(run.control.sent().is_empty());
+            } else {
+                assert_eq!(result["ok"], true, "{result}");
+                assert_eq!(run.control.sent().len(), 1);
+                assert_eq!(
+                    stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(
+                    ),
+                    signs + 1
+                );
+            }
+            if !required {
+                assert!(run.prepared["approval"].is_null());
+            }
+        }
+    }
+}
+
 /// Each canonical preparation stores the full lasting intent and, under an
 /// approval requirement, opens one intent-digest record of that intent over
 /// an intent-digest inbox entry; a retry keeps the one operation and
@@ -1153,6 +1276,41 @@ fn entries_with_claim_amount(f: &Fixture, amount: i64) -> Vec<Value> {
         .collect()
 }
 
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn mcp_claim_equivocating_primary_never_signs() {
+    use stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread;
+    let run = ClassicRun::new(Tool::Claim).await;
+    let balance = |amount| {
+        use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _};
+        entries_with_claim_amount(&run.f, amount)
+            .into_iter()
+            .find(|entry| {
+                matches!(
+                    LedgerEntryData::from_xdr_base64(
+                        entry["xdr"].as_str().unwrap(),
+                        Limits::none()
+                    ),
+                    Ok(LedgerEntryData::ClaimableBalance(_))
+                )
+            })
+            .unwrap()
+    };
+    *run.control.claim_answers.lock().unwrap() = [balance(20), balance(10)].into();
+    *run.oracle_control.entries.lock().unwrap() = Some(entries_with_claim_amount(&run.f, 20));
+    let signs = sign_requests_on_this_thread();
+    let result = run.commit_with(nonce_free(&run)).await;
+    assert_eq!(
+        sign_requests_on_this_thread(),
+        signs,
+        "no signature with approved amount 10 and witnessed amount 20: {result}; reads {:?}",
+        run.control.claim_trace.lock().unwrap()
+    );
+    assert!(run.control.sent().is_empty());
+    assert_eq!(result["error"]["code"], "simulation.divergence", "{result}");
+}
+
 /// The fixture's ledger entries with `edit` applied to each entry's data.
 fn entries_edited(f: &Fixture, edit: impl Fn(&mut stellar_xdr::LedgerEntryData)) -> Vec<Value> {
     use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _, WriteXdr as _};
@@ -1315,12 +1473,46 @@ async fn canonical_commits_repeat_the_ledger_gates() {
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
 async fn canonical_refusals_reach_the_mcp_result() {
+    use stellar_xdr::ReadXdr as _;
     let run = ClassicRun::allowed(Tool::Claim).await;
     let entries = entries_with_claim_amount(&run.f, 11);
+    let claim_key = entries
+        .iter()
+        .find(|entry| {
+            matches!(
+                stellar_xdr::LedgerEntryData::from_xdr_base64(
+                    entry["xdr"].as_str().unwrap(),
+                    stellar_xdr::Limits::none(),
+                ),
+                Ok(stellar_xdr::LedgerEntryData::ClaimableBalance(_))
+            )
+        })
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     *run.control.entries.lock().unwrap() = Some(entries.clone());
     *run.oracle_control.entries.lock().unwrap() = Some(entries);
+    run.control.ledger_keys.lock().unwrap().clear();
+    let signs = stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
     let result = run.commit_with(nonce_free(&run)).await;
     assert_eq!(result["error"]["code"], "simulation.divergence", "{result}");
+    assert_eq!(
+        stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
+        signs,
+        "no signature call"
+    );
+    assert_eq!(
+        run.control
+            .ledger_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|key| *key == &claim_key)
+            .count(),
+        1,
+        "refused at the first rebuild before resolver reread"
+    );
     assert_eq!(run.control.count("sendTransaction"), 0);
     assert!(authorizations(&run.f).is_empty(), "nothing is minted");
     assert_eq!(view(&run).attempts, 0, "no attempt begins");

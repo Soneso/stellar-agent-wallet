@@ -556,10 +556,27 @@ Under `policy.engine = "v1"` `claim` evaluates operator policy before signing. T
 
 `claim` applies the same fee cap as `pay` in every stage. The full pipeline,
 `--sign-only`, and `--submit-only` obtain an unvalued cross-check witness before
-the audit pre-flight, the signer, and the send. The full pipeline compares the
+the signer and the send. Mainnet full claims check audit readiness before the
+witness and stage canonical consent after it succeeds. Other claim stages
+check audit readiness after witnessing. The full pipeline compares the
 source account, the complete claimable-balance record, and the trustline of an
 issued asset. The staged stages compare the source account. The refusal codes
 and the `cross_check` field are those of `pay`.
+
+Canonical consent labels the balance ID, asset and amount as ledger-entry facts,
+and the claimant as the selected source in that entry.
+Retained facts must match the witnessed record before consent reuse and signing,
+including every rebuild. Different facts refuse with `simulation.divergence`,
+leaving the operation and approval unchanged. Use a new business ID for changed facts.
+Standalone `approve --id` and inbox consent show stored facts without a witness
+read; the wallet checks them against the second endpoint before signing.
+Ordinary testnet keeps skipped comparisons and legacy preparation remains unwitnessed.
+Protected-testnet public execution remains unavailable.
+
+Wrong response keys, internal IDs, entry kinds, malformed XDR and extra entries
+refuse with `protocol.xdr_codec_failed`. Asset codes are nonempty ASCII alphanumeric
+with trailing zero padding: 1-4 characters in four bytes or 5-12 in twelve bytes.
+Validation precedes trustline lookup and witnessing.
 
 The build stage computes a typed preview (balance id, asset, amount, claimants, `is_claimant`, predicate verdict) before the guards run. The command prints one JSON envelope: the preview is in `data.preview` on success and in `error.details.preview` when a guard or any later step refuses, so the operator sees the balance disclosure either way. `--sign-only` and `--submit-only` build no preview.
 
@@ -1441,7 +1458,7 @@ Two common flags: `--profile <NAME>` (resolves `--profile` → `STELLAR_AGENT_PR
 
 ## approve
 
-The operator-side half of the approval spine. When a signing-adjacent action needs out-of-band approval, the agent surface records a pending approval and returns an approval nonce. The wallet owner runs `approve --id <NONCE> --profile <name>` in a separate trusted context to inspect a wallet-controlled summary and consent. A payment, claim, or trustline summary is decoded from the authoritative envelope the approval attests, not from anything the agent supplied. Approval is bound to the local user (recorded process uid must match at approve time). Uses the `{ok, data, request_id}` envelope.
+The operator-side half of the approval spine. When a signing-adjacent action needs out-of-band approval, the agent surface records a pending approval and returns an approval nonce. The wallet owner runs `approve --id <NONCE> --profile <name>` in a separate trusted context to inspect a wallet-controlled summary and consent. Canonical summaries render the stored intent; a canonical claim labels its stored ledger-entry facts without another witness read at consent. The wallet compares those facts with the second endpoint before signing. Legacy summaries decode the authoritative envelope, whose claim operation identifies only the balance. Approval is bound to the local user (recorded process uid must match at approve time). Uses the `{ok, data, request_id}` envelope.
 
 ### `approve --id <NONCE> --profile <name>`
 

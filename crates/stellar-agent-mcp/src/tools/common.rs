@@ -12478,6 +12478,12 @@ pub(crate) mod tests {
             pub health_lead_secs: std::sync::atomic::AtomicU64,
             /// Ledger entries that replace the fixture's.
             pub entries: std::sync::Mutex<Option<Vec<serde_json::Value>>>,
+            /// Keyed balance answers consumed only by matching ledger reads.
+            pub claim_answers: std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>,
+            /// Balance answers returned by the keyed script.
+            pub claim_trace: std::sync::Mutex<Vec<serde_json::Value>>,
+            /// Keys requested through the ledger reader, including refused reads.
+            pub ledger_keys: std::sync::Mutex<Vec<String>>,
             /// `getLedgers` answers the requested ledger, closed at the moved
             /// clock, and an unknown transaction's `NOT_FOUND` carries its
             /// close times, so recovery can prove a non-inclusion.
@@ -12736,6 +12742,15 @@ pub(crate) mod tests {
             fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
                 let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                 let method = body["method"].as_str().unwrap();
+                if method == "getLedgerEntries" {
+                    self.control.ledger_keys.lock().unwrap().extend(
+                        body["params"]["keys"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|key| key.as_str().unwrap().to_owned()),
+                    );
+                }
                 self.control.methods.lock().unwrap().push(method.to_owned());
                 let hook = self.control.on_request.lock().unwrap().clone();
                 if let Some(hook) = hook {
@@ -12787,6 +12802,17 @@ pub(crate) mod tests {
                         let replaced = self.control.entries.lock().unwrap().clone();
                         let entries = replaced.as_ref().unwrap_or(&self.entries);
                         let keys = body["params"]["keys"].as_array().unwrap();
+                        let mut scripted = self.control.claim_answers.lock().unwrap();
+                        if scripted
+                            .front()
+                            .is_some_and(|entry| keys.contains(&entry["key"]))
+                        {
+                            let entry = scripted.pop_front().unwrap();
+                            self.control.claim_trace.lock().unwrap().push(entry.clone());
+                            return answer(
+                                serde_json::json!({"entries": [entry], "latestLedger":100}),
+                            );
+                        }
                         answer(
                             serde_json::json!({"entries": entries.iter().filter(|entry| keys.contains(&entry["key"])).collect::<Vec<_>>(), "latestLedger":100}),
                         )

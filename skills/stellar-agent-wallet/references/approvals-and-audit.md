@@ -316,7 +316,7 @@ A timelock schedule also needs its terminal witness, and an intent without an au
 A confirmed call counts only in the window it was recorded under.
 `bundle_rate_limit` counts each inner call of a multicall bundle.
 
-`minimum_reserve` counts the envelope fee with the debit. MCP pay/create-account/trustline/claim commits supply it, as do CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` for the envelope they build. The required reserve is the account's reserve plus margin plus one base reserve for each trustline the call opens, two for a liquidity pool share trustline. A trustline the account read shows as held opens none, so removing it or changing its limit adds nothing; one the read cannot show counts as opened. The trustline commands judge the asset the transaction carries, the resolved `CODE:ISSUER`, whatever spelling the caller used. In SEP-43 signing, the `stellar_trustline_commit` rule judges each wallet-sourced pool share `ChangeTrust` as its own trustline operation, with or without other operations, and one with a limit of 0 opens nothing. Its leg carries no asset, so an `asset_allowlist` on that rule refuses it with `policy.deny.asset_not_allowlisted`. A balance after the debit and fee below that requirement refuses with `policy.deny.minimum_reserve_breached`; equality passes. MCP classic preparation selects the fee before the policy gate, so its `minimum_reserve` check counts `total_fee_stroops`. Its paired commit check counts the encoded envelope fee and can refuse preparation on mainnet.
+`minimum_reserve` counts the envelope fee with the debit. MCP pay/create-account/trustline/claim commits supply it, as do CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` for the envelope they select. The required reserve is the account's reserve plus margin plus one base reserve for each trustline the call opens, two for a liquidity pool share trustline. A trustline the account read shows as held opens none, so removing it or changing its limit adds nothing; one the read cannot show counts as opened. The trustline commands judge the asset the transaction carries, the resolved `CODE:ISSUER`, whatever spelling the caller used. In SEP-43 signing, the `stellar_trustline_commit` rule judges each wallet-sourced pool share `ChangeTrust` as its own trustline operation, with or without other operations, and one with a limit of 0 opens nothing. Its leg carries no asset, so an `asset_allowlist` on that rule refuses it with `policy.deny.asset_not_allowlisted`. A balance after the debit and fee below that requirement refuses with `policy.deny.minimum_reserve_breached`; equality passes. MCP classic preparation selects the fee before the policy gate, so its `minimum_reserve` check counts `total_fee_stroops`. Its paired commit check counts the encoded envelope fee and can refuse preparation on mainnet.
 
 ### Version 2 additions
 
@@ -516,7 +516,7 @@ Per kind:
 
 | Kind | What `approve` records |
 |---|---|
-| `PaymentSimulated` / `ClaimSimulated` / `TrustlineSimulated` | Refuses with `approval.entry_inconsistent`, before the consent row, unless the stored digest is the SHA-256 of the stored envelope and the envelope decodes. Then computes the HMAC attestation over that digest and persists it; returns `approval_attestation`. Each commit tool accepts its own approval kind. |
+| `PaymentSimulated` / `ClaimSimulated` / `TrustlineSimulated` | Refuses with `approval.entry_inconsistent`, before the consent row, unless the stored subject and envelope validate: a legacy subject binds the envelope hash; a canonical subject binds the stored intent digest. Then computes the HMAC attestation over that subject and persists it; returns `approval_attestation`. Each commit tool accepts its own approval kind. |
 | `TrustlineClawbackOptIn` | Computes a domain-separated HMAC over `(network, code, issuer)` and stores it; the trustline gate recomputes and verifies it. No `approval_attestation` returned. |
 | `ToolsetFirstInvokeGate` | Builds and persists a time-boxed toolset grant, then consumes (removes) the pending entry. Does not set an attestation blob on the entry. No `approval_attestation` returned. |
 | `RuleProposalSimulated` | The shared HMAC binds the versioned proposal digest over the account, network, chain and the full displayed rule. Approval recomputes it and refuses inconsistent terms; otherwise it persists the attestation and returns `approval_attestation`. The rule commit gate verifies it. Before spending, the commit drains the audit outbox, loads the signer, builds the manager, and runs the local install checks without taking a rule lock (leaving the approval unspent on refusal). It then records the spent approval in the active keyring backend beside the attestation key before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so restoring the pending store does not re-arm it and any post-spend refusal leaves it spent. The envelope approval gate rejects this kind. |
@@ -536,12 +536,19 @@ Classic intent pages show `Fee cap per operation (stroops)` with the explicit
 per-operation fee when chosen, otherwise the tighter profile or signed policy cap.
 Contract payment intent pages show `Total fee cap (stroops)` and a separate
 `Inclusion bid (stroops)` row.
-Payment, claim, and trustline summaries are decoded from the envelope the approval attests: every destination, amount, asset, memo, limit, balance id, fee, and sequence number shown is the envelope's.
+Canonical summaries render the stored intent. A canonical claim labels its balance
+ID, asset and amount as ledger-entry facts, and its claimant as the selected source
+in that entry. Standalone `approve --id` and inbox consent show stored facts without
+a witness read. The wallet checks them against the second endpoint before signing.
+A mismatch refuses with `simulation.divergence`, preserving the operation and approval;
+use a new business ID for changed facts.
+Legacy payment, claim and trustline summaries decode the attested envelope.
 The effective source is the operation source when the operation has one, otherwise the transaction source.
 A SEP-43 transaction tool counts another source's operations only when that source's signer set lists the wallet key; this never makes a transaction of two or more operations approvable, and the approval binds the complete envelope.
-A claim names the balance by id only, so its asset and amount read `not part of the signed claim transaction`.
+A legacy envelope-only claim names the balance by ID, so its asset and amount
+read `not part of the signed claim transaction`.
 Every value renders control characters as visible escapes such as `\u{1b}`.
-A request whose stored digest is not the digest of its stored envelope, whose envelope does not decode, or whose rule proposal digest does not match what it shows appears as `INCONSISTENT`, offers no approve action, and is refused with `approval.entry_inconsistent`.
+A legacy request whose stored digest is not the digest of its stored envelope, a canonical request whose stored intent digest or challenge envelope fails validation, a request whose envelope does not decode, or one whose rule proposal digest does not match what it shows appears as `INCONSISTENT`, offers no approve action, and is refused with `approval.entry_inconsistent`.
 Trustline summaries show the holder account, asset code, issuer, limit,
 fee, and sequence number.
 The CLI names the action `trustline change (ChangeTrust)`.

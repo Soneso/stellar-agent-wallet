@@ -1384,6 +1384,7 @@ mod enabled {
 
     struct CanonicalResolution {
         digest: [u8; 32],
+        intent: stellar_agent_core::approval::ClassicIntent,
         predecessor: Option<super::super::AuthorizationId>,
         /// The record's execution end, once an authority stands.
         execution_end_ms: Option<u64>,
@@ -1399,7 +1400,6 @@ mod enabled {
         use crate::mainnet::canonical::{CanonicalCheck, CanonicalRefusal, match_envelope};
         use crate::operation_entry::{CanonicalUse, canonical_slot_intent};
         use crate::policy_state::{IntentSlot, OperationStatus};
-        use stellar_xdr::{LedgerEntryData, LedgerKey, LedgerKeyClaimableBalance};
         let Some(link) = req.operation else {
             return Ok(None);
         };
@@ -1422,28 +1422,14 @@ mod enabled {
         let claim_entry = if let Some(OperationBody::ClaimClaimableBalance(claim)) =
             tx.tx.operations.first().map(|operation| &operation.body)
         {
-            let key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
-                balance_id: claim.balance_id.clone(),
-            });
-            let response = req
-                .client
-                .get_ledger_entries(&[key])
+            crate::fetch_claimable_balance_entry(req.client, &claim.balance_id)
                 .await
-                .map_err(|_| refused(P::EndpointUnavailable))?;
-            response
-                .entries
-                .unwrap_or_default()
-                .first()
-                .map(|entry| {
-                    match LedgerEntryData::from_xdr_base64(
-                        &entry.xdr,
-                        stellar_agent_xdr_limits::untrusted_decode_limits(entry.xdr.len()),
-                    ) {
-                        Ok(LedgerEntryData::ClaimableBalance(balance)) => Ok(balance),
-                        _ => Err(refused(P::IntentMismatch)),
-                    }
-                })
-                .transpose()?
+                .map_err(|error| {
+                    refused(match error {
+                        crate::LedgerReadError::Endpoint(_) => P::EndpointUnavailable,
+                        crate::LedgerReadError::Record(_) => P::IntentMismatch,
+                    })
+                })?
         } else {
             None
         };
@@ -1464,6 +1450,7 @@ mod enabled {
         })?;
         Ok(Some(CanonicalResolution {
             digest: *matched.digest.as_bytes(),
+            intent,
             predecessor,
             execution_end_ms,
         }))
@@ -1651,6 +1638,17 @@ mod enabled {
             false
         };
         witness(req.context, body, cross_value, memo, tx_hash, req.witness)?;
+        if let Some(resolution) = &canonical {
+            crate::mainnet::canonical::require_witnessed_claim(&resolution.intent, req.witness)
+                .map_err(|error| {
+                    refused(match error {
+                        stellar_agent_core::error::WalletError::Network(
+                            NetworkError::IntentDivergence,
+                        ) => P::IntentDivergence,
+                        _ => P::WitnessRequired,
+                    })
+                })?;
+        }
         let digest = approval_subject_classic(req.unsigned_envelope_xdr);
         final_checks(
             req.context,

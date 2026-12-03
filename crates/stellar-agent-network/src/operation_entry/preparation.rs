@@ -70,6 +70,29 @@ pub fn preparation_intent(
     .map_err(|_| conflict())
 }
 
+/// Checks that any canonical claim intent retained on `handle` agrees with the
+/// record owned by `witness`.
+///
+/// Envelope records carry no canonical intent and pass without reading `witness`.
+///
+/// # Errors
+///
+/// Returns the validation errors of [`preparation_intent`],
+/// `network.witness_unavailable` when bound claim evidence is absent, and
+/// `simulation.divergence` when the retained claim facts differ from the
+/// witnessed record.
+pub fn require_retained_witnessed_claim(
+    handle: &OperationHandle,
+    profile: &Profile,
+    policy: &VerifiedPolicy,
+    witness: Option<&crate::cross_check::CrossCheckWitness>,
+) -> Result<(), WalletError> {
+    let Some(intent) = preparation_intent(handle, profile, policy)? else {
+        return Ok(());
+    };
+    crate::mainnet::canonical::require_witnessed_claim(&intent, witness)
+}
+
 /// Tags a newly constructed pending entry before insertion and checks its clock arithmetic.
 /// Explicit deadline clipping may shorten the signed interval, but overflow refuses.
 ///

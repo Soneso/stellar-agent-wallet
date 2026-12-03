@@ -1331,8 +1331,13 @@ of the profile cap and the signed policy cap.
 Contract payment intent pages show `Total fee cap (stroops)` and a separate
 `Inclusion bid (stroops)` row.
 
-Payment, claim, and trustline summaries are decoded from the transaction envelope the approval attests.
-Every destination, amount, asset, memo, limit, balance id, fee, and sequence number shown is the envelope's.
+Canonical summaries render the stored intent. Canonical claims label balance ID,
+asset and amount as ledger-entry facts, and the claimant as the selected source
+in that entry. Standalone `approve --id` and inbox consent display those stored
+facts without a witness read. The wallet checks them against the second endpoint
+before signing. Different facts refuse with `simulation.divergence`, leaving the
+operation and approval unchanged; use a new business ID for changed facts.
+Legacy payment, claim and trustline summaries decode the attested envelope.
 The effective source is the operation source when the operation has one, otherwise the transaction source.
 A muxed destination shows as its `M...` address.
 A stored contract payment shows its complete `C...` recipient, classic asset,
@@ -1343,7 +1348,8 @@ An envelope-only record supplies no total cap or policy origin to display.
 These offline records do not enable contract payment execution.
 A path payment shows the most the source pays and the least the destination receives.
 Memos show their signed type: `none`, `text "<escaped value>"`, `id <n>`, `hash <hex>`, or `return <hex>`.
-A claim names the balance by id only, so its asset and amount read `not part of the signed claim transaction`.
+A legacy envelope-only claim names the balance by ID, so its asset and amount
+read `not part of the signed claim transaction`.
 Trustline summaries show the holder account, asset code, issuer, limit, fee, and sequence number.
 The CLI names the action `trustline change (ChangeTrust)`.
 The CLI limit reads `unlimited`, `0 stroops (removes the trustline)`, or the exact
@@ -1362,7 +1368,7 @@ Every value the summary shows is rendered with control characters visible: backs
 The JSON that `approve list` and the other approval commands print carries the same characters as JSON `\uXXXX` escapes, so it parses to the same values.
 Nothing is removed, so a value that holds such a character shows that it does.
 
-A payment, claim, or trustline request is inconsistent when its stored digest is not the SHA-256 of its stored envelope, or its envelope does not decode as that kind of transaction.
+A legacy payment, claim, or trustline request is inconsistent when its stored digest differs from the SHA-256 of its envelope, or the envelope does not decode as that kind. Canonical approvals bind the stored intent digest and retain their original challenge envelope.
 An MPP charge request is inconsistent when the terms it shows do not match its authorization fingerprint.
 A rule proposal is inconsistent when its chain does not name its network, or its stored digest is not the digest of the account, network, chain, rule and summary it shows.
 The CLI shows such a request as `INCONSISTENT` with the reason and refuses it before the prompt, `--yes` included, with `approval.entry_inconsistent`.
@@ -1384,7 +1390,7 @@ Other codes include `approval.writer_locked`, `approval.store_open_failed`, `app
 `approval.gc_failed` reports a collection failure from `approve gc`.
 `approval.operator_credential_revoked` reports a remote approval whose operator credential is missing from the profile's `allowed_credentials` list or from the operator-credential store; `approval.remote_authorization_unavailable` reports that the profile's remote-approval authorization or the operator-credential store could not be read, or that the profile does not enable remote approval for that chain.
 `approval.spent_record_unavailable`: The protected spent record is shared by rule approvals, testnet x402, and SEP-43 sign-only. Its cap is 16 markers. An x402 or SEP-43 spend needs one free marker and a rule approval needs two. An unreadable, unwritable, malformed or busy record, or one without those free markers, refuses before releasing a signature or installing a rule.
-`approval.entry_inconsistent` reports a payment, claim, or trustline request whose stored digest is not the digest of its stored envelope, or whose envelope does not decode; a rule proposal whose stored digest is not the digest of what it shows; and an MPP charge request whose shown terms do not match what it would authorize.
+`approval.entry_inconsistent` reports a legacy payment, claim, or trustline request whose stored digest is not the digest of its stored envelope, or whose envelope does not decode; a rule proposal whose stored digest is not the digest of what it shows; and an MPP charge request whose shown terms do not match what it would authorize.
 Authentication, validation, and audit failures on approval paths carry their own codes.
 A nonce the store does not hold gets a different answer on each path:
 `approve --id` and `approve revoke` refuse with `approval.not_found`,

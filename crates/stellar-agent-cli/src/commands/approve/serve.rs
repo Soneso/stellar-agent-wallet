@@ -646,7 +646,7 @@ fn print_pending_notice(count: usize, bell: bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -658,7 +658,14 @@ mod tests {
     use clap::Parser;
 
     #[cfg(feature = "mainnet-write")]
-    mod canonical_tests {
+    pub(crate) mod canonical_tests {
+        pub(crate) fn durable_claim_context(
+            context: stellar_agent_approval_ui::DecisionContext,
+            name: &str,
+            profile: &stellar_agent_core::profile::Profile,
+        ) -> stellar_agent_approval_ui::DecisionContext {
+            super::super::install_durable_access(context, name, profile)
+        }
         include!("canonical_serve_tests.rs");
     }
 

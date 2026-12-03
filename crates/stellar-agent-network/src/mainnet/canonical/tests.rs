@@ -475,7 +475,11 @@ fn canonical_claim_requires_its_fresh_facts() {
         })
     };
     let envelope = claim_of(BALANCE);
-    let fresh = balance_entry(Asset::Native, 70, vec![]);
+    let fresh = balance_entry(
+        Asset::Native,
+        70,
+        vec![(source_account(), ClaimPredicate::Unconditional)],
+    );
     let stored = &stored;
     let with = |entry| CanonicalCheck {
         claim_entry: entry,
@@ -514,6 +518,205 @@ fn canonical_claim_requires_its_fresh_facts() {
         match_envelope(&claim_of([0xab; 32]), &with(Some(&other_fresh))).unwrap_err(),
         CanonicalRefusal::Mismatch(Part::BalanceId)
     );
+}
+
+fn source_account() -> stellar_xdr::AccountId {
+    stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(
+        stellar_strkey::ed25519::PublicKey::from_string(SOURCE)
+            .unwrap()
+            .0,
+    )))
+}
+
+#[test]
+fn claim_projection_checks_every_fact() {
+    let entry = balance_entry(
+        Asset::Native,
+        70,
+        vec![(source_account(), ClaimPredicate::Unconditional)],
+    );
+    let expected = IntentPayload::Claim {
+        balance_id: format!("00000000{}", stellar_agent_core::hex::encode(&BALANCE)),
+        claimant: SOURCE.into(),
+        asset: IntentAsset::Native,
+        amount_stroops: 70,
+    };
+    assert_eq!(
+        claim_payload(&entry.balance_id, SOURCE, &entry).unwrap(),
+        expected
+    );
+    let other = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([2; 32]));
+    assert_eq!(
+        claim_payload(&other, SOURCE, &entry).unwrap_err(),
+        CanonicalRefusal::Mismatch(CanonicalPart::BalanceId)
+    );
+    assert_eq!(
+        claim_payload(&entry.balance_id, DESTINATION, &entry).unwrap_err(),
+        CanonicalRefusal::Mismatch(CanonicalPart::Source)
+    );
+    let stored = intent(expected.clone(), MemoFact::None);
+    assert_eq!(require_claim_payload(&stored, &expected), Ok(()));
+    let mut changed = entry.clone();
+    changed.amount += 1;
+    let changed = claim_payload(&changed.balance_id, SOURCE, &changed).unwrap();
+    assert_eq!(
+        require_claim_payload(&stored, &changed).unwrap_err(),
+        CanonicalRefusal::Mismatch(CanonicalPart::ClaimFacts)
+    );
+    let other_claimant = IntentPayload::Claim {
+        balance_id: format!("00000000{}", stellar_agent_core::hex::encode(&BALANCE)),
+        claimant: DESTINATION.into(),
+        asset: IntentAsset::Native,
+        amount_stroops: 70,
+    };
+    assert_eq!(
+        require_claim_payload(&stored, &other_claimant).unwrap_err(),
+        CanonicalRefusal::Mismatch(CanonicalPart::Source)
+    );
+    assert_eq!(
+        require_exact_claim_asset(&Asset::Native).unwrap(),
+        IntentAsset::Native
+    );
+    let bad_asset = Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
+        asset_code: stellar_xdr::AssetCode4(*b"US$!"),
+        issuer: source_account(),
+    });
+    assert_eq!(
+        require_exact_claim_asset(&bad_asset).unwrap_err().code(),
+        "protocol.xdr_codec_failed"
+    );
+    let pay = pay_payload(DESTINATION, IntentAsset::Native, 70);
+    assert_eq!(
+        require_claim_payload(&stored, &pay).unwrap_err(),
+        CanonicalRefusal::Mismatch(CanonicalPart::Operation)
+    );
+    assert_eq!(
+        require_claim_payload(&intent(pay, MemoFact::None), &expected).unwrap_err(),
+        CanonicalRefusal::Mismatch(CanonicalPart::Operation)
+    );
+}
+
+#[test]
+fn exact_asset_requires_canonical_alphabet_padding_and_width() {
+    use stellar_xdr::{AlphaNum4, AlphaNum12, AssetCode4, AssetCode12};
+    let issuer = source_account();
+    assert_eq!(exact_asset(&Asset::Native), Some(IntentAsset::Native));
+    for (bytes, valid) in [
+        (*b"A\0\0\0", true),
+        (*b"USDC", true),
+        (*b"a9Z\0", true),
+        ([0; 4], false),
+        (*b"A\0B\0", false),
+        (*b"US$!", false),
+        ([255; 4], false),
+    ] {
+        let asset = Asset::CreditAlphanum4(AlphaNum4 {
+            asset_code: AssetCode4(bytes),
+            issuer: issuer.clone(),
+        });
+        let expected = valid.then(|| IntentAsset::Issued {
+            code: bytes
+                .iter()
+                .take_while(|byte| **byte != 0)
+                .map(|byte| char::from(*byte))
+                .collect(),
+            issuer: SOURCE.into(),
+        });
+        assert_eq!(exact_asset(&asset), expected, "{bytes:?}");
+    }
+    for (bytes, code) in [
+        (*b"USD\0\0\0\0\0\0\0\0\0", None),
+        (*b"USDC\0\0\0\0\0\0\0\0", None),
+        (*b"ABCDE\0\0\0\0\0\0\0", Some("ABCDE")),
+        (*b"Abcdef123456", Some("Abcdef123456")),
+        (*b"ABCDE\0X\0\0\0\0\0", None),
+        ([0; 12], None),
+    ] {
+        let asset = Asset::CreditAlphanum12(AlphaNum12 {
+            asset_code: AssetCode12(bytes),
+            issuer: issuer.clone(),
+        });
+        assert_eq!(
+            exact_asset(&asset),
+            code.map(|code| IntentAsset::Issued {
+                code: code.into(),
+                issuer: SOURCE.into(),
+            }),
+            "{bytes:?}"
+        );
+    }
+}
+
+#[test]
+fn claim_final_match_requires_the_witnessed_record() {
+    use crate::cross_check::CrossCheckWitness;
+    let entry = balance_entry(
+        Asset::Native,
+        70,
+        vec![(source_account(), ClaimPredicate::Unconditional)],
+    );
+    let stored = intent(
+        claim_payload(&entry.balance_id, SOURCE, &entry).unwrap(),
+        MemoFact::None,
+    );
+    let empty = CrossCheckWitness::for_crate_tests("https://oracle.example", 42, [3; 32], vec![]);
+    for witness in [None, Some(&empty)] {
+        assert_eq!(
+            require_witnessed_claim(&stored, witness)
+                .unwrap_err()
+                .code(),
+            "network.witness_unavailable"
+        );
+    }
+    let witness = empty
+        .clone()
+        .claim_for_crate_tests(SOURCE, entry.clone(), [4; 32]);
+    assert_eq!(
+        witnessed_claim_payload(Some(&witness)).unwrap(),
+        *stored.payload()
+    );
+    require_witnessed_claim(&stored, Some(&witness)).unwrap();
+    for change in ["amount", "asset", "id", "source", "invalid asset"] {
+        let mut changed = entry.clone();
+        let mut source = SOURCE;
+        match change {
+            "amount" => changed.amount += 1,
+            "asset" => {
+                changed.asset = Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
+                    asset_code: stellar_xdr::AssetCode4(*b"USD\0"),
+                    issuer: source_account(),
+                })
+            }
+            "id" => {
+                changed.balance_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([8; 32]))
+            }
+            "source" => source = DESTINATION,
+            _ => {
+                changed.asset = Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
+                    asset_code: stellar_xdr::AssetCode4(*b"US$!"),
+                    issuer: source_account(),
+                })
+            }
+        }
+        let witness = empty
+            .clone()
+            .claim_for_crate_tests(source, changed, [4; 32]);
+        assert_eq!(
+            require_witnessed_claim(&stored, Some(&witness))
+                .unwrap_err()
+                .code(),
+            "simulation.divergence",
+            "{change}"
+        );
+    }
+    require_witnessed_claim(
+        &intent(
+            pay_payload(DESTINATION, IntentAsset::Native, 70),
+            MemoFact::None,
+        ),
+        None,
+    )
+    .unwrap();
 }
 
 /// A payment to an M address keeps its ID through the builder and the
@@ -955,7 +1158,7 @@ fn intent_envelopes_match_their_intent() {
             ))),
         }),
         5,
-        vec![],
+        vec![(source_account(), ClaimPredicate::Unconditional)],
     );
     let cases = [
         intent(

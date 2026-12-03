@@ -641,25 +641,32 @@ async fn a_rebuilt_profile_fee_above_the_cap_names_the_profile() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn a_record_refused_before_the_confirmation_keeps_its_decision() {
-    for (approval, name, decision, waiting_ms) in [
-        (false, "canonical-decision-allow", "allow", 600_000),
+    for (approval, name, claim_name, decision, waiting_ms) in [
+        (
+            false,
+            "canonical-decision-allow",
+            "canonical-decision-claim-allow",
+            "allow",
+            600_000,
+        ),
         (
             true,
             "canonical-decision-approval",
+            "canonical-decision-claim-approval",
             "require_approval",
             300_000,
         ),
     ] {
         // The oracle reports another balance, so the verb's own oracle
         // check after the bind refuses.
-        let fixture = Verb::Claim
+        let fixture = Verb::Pay
             .spec(name)
-            .oracle(claim::ledger(true, 100_000_001))
-            .rules(rules(Verb::Claim, approval))
+            .oracle(Verb::Pay.ledger().with_account(&agent(), 100_000_001, 0))
+            .rules(rules(Verb::Pay, approval))
             .build()
             .await;
         let id = crate::common::business_entry::fresh_business_id();
-        let (code, result) = run(Verb::Claim, &fixture, &id).await;
+        let (code, result) = run(Verb::Pay, &fixture, &id).await;
         assert_eq!(code, 1, "{name}: {result}");
         assert_eq!(result["error"]["code"], "simulation.divergence", "{name}");
         fixture.assert_no_consent_ceremony();
@@ -679,6 +686,33 @@ async fn a_record_refused_before_the_confirmation_keeps_its_decision() {
             .cloned()
             .unwrap();
         assert_eq!(record["prepared_decision"], decision, "{name}");
+
+        // Claim witnesses before staging, so a diverging oracle opens zero
+        // claim records.
+        let claim_fixture = Verb::Claim
+            .spec(claim_name)
+            .oracle(claim::ledger(true, 200_000_000))
+            .rules(rules(Verb::Claim, approval))
+            .build()
+            .await;
+        let claim_id = crate::common::business_entry::fresh_business_id();
+        let (claim_code, claim_result) = run(Verb::Claim, &claim_fixture, &claim_id).await;
+        assert_eq!(claim_code, 1, "{claim_name}: {claim_result}");
+        assert_eq!(
+            claim_result["error"]["code"], "simulation.divergence",
+            "{claim_name}"
+        );
+        claim_fixture.assert_no_consent_ceremony();
+        let claim_records = OperationStatus::new(
+            &PersistedWindowStore::for_profile(claim_fixture.name),
+            &claim_fixture.profile(),
+        )
+        .list_since(0)
+        .unwrap();
+        assert!(
+            claim_records.is_empty(),
+            "{claim_name}: diverging oracle opens no claim record: {claim_records:?}"
+        );
     }
 }
 
