@@ -826,6 +826,7 @@ SELFTESTS = {
         "python3 .github/scripts/test-publish-release-evidence.py --mutations": "scripts",
         "python3 .github/scripts/test-compare-crate-sums.py": "scripts",
         "python3 .github/scripts/test-check-coverage.py": "scripts",
+        "python3 .github/scripts/test-check-coverage.py --mutations": "scripts",
         "python3 .github/scripts/test-check-proof-matrix.py": "scripts",
         "python3 .github/scripts/test-classify-docs-only.py": "scripts",
         "python3 .github/scripts/test-classify-self-tests.py": "scripts",

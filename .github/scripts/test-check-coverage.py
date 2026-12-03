@@ -3,6 +3,13 @@
 
 Each case writes a coverage document with the given file entries, runs the
 gate on it, and checks the exit status and the message.
+
+Usage: test-check-coverage.py [--mutations [CONTROL]]
+
+With --mutations, run named controls instead of the default suite. A control
+edits one check in a temporary copy of check-coverage.py, then requires its
+pinning case to pass on the original and to return 0 and fail its refusal
+assertion on the copy. An unknown control exits 2.
 """
 
 import contextlib
@@ -68,87 +75,201 @@ CASES = [
     ),
 ]
 
+GLOB_CASES = [
+    ("glob ignores directories without manifests", ["alpha"], ["crates/*"], [], 0, "all crates meet"),
+    ("glob includes missing report member", ["alpha", "beta"], ["crates/*"], [], 1, "beta: missing from report"),
+    ("glob honors exclusions", ["alpha", "beta"], ["crates/*"], ["crates/b*"], 0, "all crates meet"),
+    ("empty member list", [], [], [], 1, "workspace has no members"),
+    ("all members excluded", ["alpha"], ["crates/*"], ["crates/*"], 1, "workspace has no members"),
+    ("glob without manifests", ["alpha"], ["crates/notes*"], [], 1, "workspace has no members"),
+]
+
+MEMBER_CASES = [
+    ("missing member", ["alpha", "beta"], [entry(f"{ROOT}/crates/alpha/src/lib.rs", 100, 100)],
+     {}, 1, "beta: missing from report"),
+    ("zero-line crate", ["alpha"], [entry(f"{ROOT}/crates/alpha/src/lib.rs", 0, 0)],
+     {}, 1, "zero lines in report"),
+    ("unknown zero-line crate", ["alpha"], [entry(f"{ROOT}/crates/alpha/src/lib.rs", 100, 100),
+                                            entry(f"{ROOT}/crates/extra/src/lib.rs", 0, 0)],
+     {}, 1, "extra: zero lines in report"),
+    ("exemption omitted", [EXEMPT], [], {f"{EXEMPT}/src/lib.rs": "//! Documentation\n\n// comment\n/// doc\n"},
+     0, "exempt while src"),
+    ("exemption zero lines", [EXEMPT], [entry(f"{ROOT}/crates/{EXEMPT}/src/lib.rs", 0, 0)],
+     {f"{EXEMPT}/src/lib.rs": "// comment\n"}, 0, "exempt while src"),
+    ("exemption ends with function", [EXEMPT], [], {f"{EXEMPT}/src/lib.rs": "pub fn f() {}\n"},
+     1, "exemption ends"),
+    ("exemption zero lines with code", [EXEMPT], [entry(f"{ROOT}/crates/{EXEMPT}/src/lib.rs", 0, 0)],
+     {f"{EXEMPT}/src/lib.rs": "pub fn f() {}\n"}, 1, "exemption ends"),
+    ("exemption empty src", [EXEMPT], [], {}, 1, "exemption ends"),
+    ("exemption bin code", [EXEMPT], [], {f"{EXEMPT}/src/lib.rs": "// comment\n",
+                                          f"{EXEMPT}/src/bin/tool.rs": "fn main() {}\n"},
+     1, "exemption ends"),
+]
+
+# Each control replaces one needle, found once in check-coverage.py, and pins
+# the named refusal case. The mutant must exit 0 and break that assertion.
+CONTROLS = {
+    "floor": ("crate short of its floor", "ok = pct >= floor - 0.05", "ok = True"),
+    "missing-member": (
+        "missing member",
+        "for crate in sorted(members.keys() | per_crate.keys()):",
+        "for crate in sorted(per_crate.keys()):",
+    ),
+    "zero-lines": (
+        "zero-line crate",
+        '            failures.append(f"{crate}: {reason}")\n',
+        "",
+    ),
+    "exemption-code": (
+        "exemption ends with function",
+        " and comment_only(members[EXEMPT_CRATE])",
+        "",
+    ),
+}
+
+
+def run_floor_case(script, case):
+    label, files, want_rc, fragments = case
+    with tempfile.TemporaryDirectory() as tmp:
+        cov_path = pathlib.Path(tmp) / "cov.json"
+        cov_path.write_text(json.dumps({"data": [{"files": files}]}))
+        members = {file["filename"].split("/crates/")[-1].split("/")[0] for file in files}
+        workspace(pathlib.Path(tmp), members)
+        result = subprocess.run(
+            [sys.executable, str(script), str(cov_path), "--configuration", "feature-off", "--root", tmp],
+            capture_output=True, text=True, check=False,
+        )
+        output = result.stdout + result.stderr
+        missing = [fragment for fragment in fragments if fragment not in output]
+        if result.returncode != want_rc or missing:
+            return result.returncode, (
+                f"{label}: exit {result.returncode} (expected {want_rc}), "
+                f"missing {missing!r}: {output.strip()}"
+            )
+        return result.returncode, None
+
+
+def run_glob_case(script, case):
+    label, members, patterns, excluded, expected, fragment = case
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        workspace(root, members)
+        (root / "crates" / "notes").mkdir(parents=True)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ' + json.dumps(patterns) +
+                                        '\nexclude = ' + json.dumps(excluded) + '\n')
+        cov = root / "cov.json"
+        files = [] if expected == 1 and "no members" in fragment else [
+            entry(f"{ROOT}/crates/alpha/src/lib.rs", 100, 100)]
+        cov.write_text(json.dumps({"data": [{"files": files}]}))
+        result = subprocess.run([sys.executable, str(script), str(cov), "--configuration", "feature-off",
+                                 "--root", tmp], capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        if result.returncode != expected or fragment not in output:
+            return result.returncode, f"{label}: expected exit {expected} and {fragment!r}: {output}"
+        return result.returncode, None
+
+
+def run_member_case(script, case):
+    label, members, files, sources, expected, fragment = case
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        workspace(root, members, sources)
+        cov = root / "cov.json"
+        cov.write_text(json.dumps({"data": [{"files": files}]}))
+        result = subprocess.run([sys.executable, str(script), str(cov), "--configuration", "feature-off",
+                                 "--root", tmp], capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        if result.returncode != expected or fragment not in output:
+            return result.returncode, f"{label}: expected exit {expected} and {fragment!r}: {output}"
+        return result.returncode, None
+
+
+def find_pin_runner(pin):
+    for case in CASES:
+        if case[0] == pin:
+            return run_floor_case, case
+    for case in GLOB_CASES:
+        if case[0] == pin:
+            return run_glob_case, case
+    for case in MEMBER_CASES:
+        if case[0] == pin:
+            return run_member_case, case
+    return None, None
+
+
+def mutant_source(control):
+    _, old, new = CONTROLS[control]
+    source = SCRIPT.read_text(encoding="utf-8")
+    found = source.count(old)
+    if found != 1:
+        raise ValueError(f"pattern found {found} times, want 1")
+    return source.replace(old, new, 1)
+
+
+def run_control(name, scratch):
+    pin = CONTROLS[name][0]
+    runner, case = find_pin_runner(pin)
+    if runner is None:
+        return False, f"FAIL  control {name}: pinning case {pin} is missing"
+    try:
+        _, failure = runner(SCRIPT, case)
+    except OSError as error:
+        return False, f"FAIL  control {name}: {error}"
+    if failure:
+        return False, f"FAIL  control {name}: pinning case fails on the original checker: {failure}"
+    try:
+        mutant = pathlib.Path(scratch) / f"check-coverage-{name}.py"
+        mutant.write_text(mutant_source(name), encoding="utf-8")
+        rc, failure = runner(mutant, case)
+    except (OSError, ValueError) as error:
+        return False, f"FAIL  control {name}: {error}"
+    if failure is None or rc != 0:
+        return False, f"FAIL  control {name}: mutant did not fail as predicted: {failure or 'case passed'}"
+    return True, f"ok    control {name}: exit {rc}; {pin} broke"
+
+
+def run_mutations(selected):
+    if selected is not None and selected not in CONTROLS:
+        print(f"test-check-coverage: unknown mutation control: {selected}", file=sys.stderr)
+        return 2
+    wanted = [selected] if selected is not None else list(CONTROLS)
+    failed = []
+    with tempfile.TemporaryDirectory(prefix="check-coverage-mutations-") as scratch:
+        for name in wanted:
+            ok, line = run_control(name, scratch)
+            print(line)
+            if not ok:
+                failed.append(name)
+    print(f"coverage floor mutation controls: {len(wanted) - len(failed)} of {len(wanted)} passed")
+    if failed:
+        print(f"failed controls: {', '.join(failed)}", file=sys.stderr)
+        return 1
+    return 0
+
 
 def main():
     failures = []
-    for label, files, want_rc, fragments in CASES:
-        with tempfile.TemporaryDirectory() as tmp:
-            cov_path = pathlib.Path(tmp) / "cov.json"
-            cov_path.write_text(json.dumps({"data": [{"files": files}]}))
-            members = {file["filename"].split("/crates/")[-1].split("/")[0] for file in files}
-            workspace(pathlib.Path(tmp), members)
-            result = subprocess.run(
-                [sys.executable, str(SCRIPT), str(cov_path), "--configuration", "feature-off", "--root", tmp],
-                capture_output=True, text=True, check=False,
-            )
-            output = result.stdout + result.stderr
-            missing = [fragment for fragment in fragments if fragment not in output]
-            if result.returncode != want_rc or missing:
-                failures.append(f"{label}: exit {result.returncode} (expected {want_rc}), "
-                                f"missing {missing!r}: {output.strip()}")
-            else:
-                print(f"ok   {label}")
+    for case in CASES:
+        _, failure = run_floor_case(SCRIPT, case)
+        if failure:
+            failures.append(failure)
+        else:
+            print(f"ok   {case[0]}")
     spec = importlib.util.spec_from_file_location("coverage_gate", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    for label, members, patterns, excluded, expected, fragment in [
-        ("glob ignores directories without manifests", ["alpha"], ["crates/*"], [], 0, "all crates meet"),
-        ("glob includes missing report member", ["alpha", "beta"], ["crates/*"], [], 1, "beta: missing from report"),
-        ("glob honors exclusions", ["alpha", "beta"], ["crates/*"], ["crates/b*"], 0, "all crates meet"),
-        ("empty member list", [], [], [], 1, "workspace has no members"),
-        ("all members excluded", ["alpha"], ["crates/*"], ["crates/*"], 1, "workspace has no members"),
-        ("glob without manifests", ["alpha"], ["crates/notes*"], [], 1, "workspace has no members"),
-    ]:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            workspace(root, members)
-            (root / "crates" / "notes").mkdir(parents=True)
-            (root / "Cargo.toml").write_text('[workspace]\nmembers = ' + json.dumps(patterns) +
-                                            '\nexclude = ' + json.dumps(excluded) + '\n')
-            cov = root / "cov.json"
-            files = [] if expected == 1 and "no members" in fragment else [
-                entry(f"{ROOT}/crates/alpha/src/lib.rs", 100, 100)]
-            cov.write_text(json.dumps({"data": [{"files": files}]}))
-            result = subprocess.run([sys.executable, str(SCRIPT), str(cov), "--configuration", "feature-off",
-                                     "--root", tmp], capture_output=True, text=True)
-            output = result.stdout + result.stderr
-            if result.returncode != expected or fragment not in output:
-                failures.append(f"{label}: expected exit {expected} and {fragment!r}: {output}")
-            else:
-                print(f"ok   {label}")
-    for label, members, files, sources, expected, fragment in [
-        ("missing member", ["alpha", "beta"], [entry(f"{ROOT}/crates/alpha/src/lib.rs", 100, 100)],
-         {}, 1, "beta: missing from report"),
-        ("zero-line crate", ["alpha"], [entry(f"{ROOT}/crates/alpha/src/lib.rs", 0, 0)],
-         {}, 1, "zero lines in report"),
-        ("unknown zero-line crate", ["alpha"], [entry(f"{ROOT}/crates/alpha/src/lib.rs", 100, 100),
-                                               entry(f"{ROOT}/crates/extra/src/lib.rs", 0, 0)],
-         {}, 1, "extra: zero lines in report"),
-        ("exemption omitted", [EXEMPT], [], {f"{EXEMPT}/src/lib.rs": "//! Documentation\n\n// comment\n/// doc\n"},
-         0, "exempt while src"),
-        ("exemption zero lines", [EXEMPT], [entry(f"{ROOT}/crates/{EXEMPT}/src/lib.rs", 0, 0)],
-         {f"{EXEMPT}/src/lib.rs": "// comment\n"}, 0, "exempt while src"),
-        ("exemption ends with function", [EXEMPT], [], {f"{EXEMPT}/src/lib.rs": "pub fn f() {}\n"},
-         1, "exemption ends"),
-        ("exemption zero lines with code", [EXEMPT], [entry(f"{ROOT}/crates/{EXEMPT}/src/lib.rs", 0, 0)],
-         {f"{EXEMPT}/src/lib.rs": "pub fn f() {}\n"}, 1, "exemption ends"),
-        ("exemption empty src", [EXEMPT], [], {}, 1, "exemption ends"),
-        ("exemption bin code", [EXEMPT], [], {f"{EXEMPT}/src/lib.rs": "// comment\n",
-                                             f"{EXEMPT}/src/bin/tool.rs": "fn main() {}\n"},
-         1, "exemption ends"),
-    ]:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            workspace(root, members, sources)
-            cov = root / "cov.json"
-            cov.write_text(json.dumps({"data": [{"files": files}]}))
-            result = subprocess.run([sys.executable, str(SCRIPT), str(cov), "--configuration", "feature-off",
-                                     "--root", tmp], capture_output=True, text=True)
-            output = result.stdout + result.stderr
-            if result.returncode != expected or fragment not in output:
-                failures.append(f"{label}: expected exit {expected} and {fragment!r}: {output}")
-            else:
-                print(f"ok   {label}")
+    for case in GLOB_CASES:
+        _, failure = run_glob_case(SCRIPT, case)
+        if failure:
+            failures.append(failure)
+        else:
+            print(f"ok   {case[0]}")
+    for case in MEMBER_CASES:
+        _, failure = run_member_case(SCRIPT, case)
+        if failure:
+            failures.append(failure)
+        else:
+            print(f"ok   {case[0]}")
     module.FLOORS = {"feature-off": {"stellar-agent-core": 40},
                      "feature-on": {"stellar-agent-core": 60}}
     with tempfile.TemporaryDirectory() as tmp:
@@ -174,4 +295,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) in (2, 3) and sys.argv[1] == "--mutations":
+        sys.exit(run_mutations(sys.argv[2] if len(sys.argv) == 3 else None))
     sys.exit(main())

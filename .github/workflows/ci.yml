@@ -647,7 +647,9 @@ jobs:
         run: python3 .github/scripts/test-compare-crate-sums.py
       - name: Self-test the coverage floor gate
         if: needs.changes.outputs.selftest_scripts != 'false'
-        run: python3 .github/scripts/test-check-coverage.py
+        run: |
+          python3 .github/scripts/test-check-coverage.py
+          python3 .github/scripts/test-check-coverage.py --mutations
       - name: Self-test the proof matrix check
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: python3 .github/scripts/test-check-proof-matrix.py
