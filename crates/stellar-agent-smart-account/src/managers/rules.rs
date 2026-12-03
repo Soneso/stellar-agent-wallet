@@ -3193,7 +3193,8 @@ impl ContextRuleManager {
         source_account_strkey: Option<&str>,
     ) -> Result<ScVal, SimulationFailure> {
         if source_account_strkey.is_none() {
-            return crate::managers::signers::simulate_read_only_described(
+            // Keep the sentinel simulation future off the caller's stack.
+            return Box::pin(crate::managers::signers::simulate_read_only_described(
                 &self.primary_rpc_url,
                 smart_account,
                 entrypoint,
@@ -3201,7 +3202,7 @@ impl ContextRuleManager {
                 None,
                 &self.network_passphrase,
                 self.timeout,
-            )
+            ))
             .await
             .map(|(value, _)| value);
         }
