@@ -393,7 +393,7 @@ pub(crate) fn render_detail_page(
 
 /// [`render_detail_page`] with the decision buttons offered only when
 /// `decisions` is set. A listener without decision routes, the single
-/// mainnet consent ceremony, renders the same card, notices and recorded
+/// protected consent ceremony, renders the same card, notices and recorded
 /// attestation with no action.
 #[must_use]
 #[allow(
@@ -520,7 +520,7 @@ pub(crate) fn render_detail_page_with(
     )
 }
 
-/// Which listener serves a mainnet consent page, and so which decisions the
+/// Which listener serves a protected consent page, and so which decisions the
 /// page offers beside the passkey approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConsentPageMode {
@@ -530,7 +530,7 @@ pub(crate) enum ConsentPageMode {
     OneShot,
 }
 
-/// Render the mainnet consent page of a pending entry.
+/// Render the protected consent page of a pending entry.
 ///
 /// The card is the detail page's: the kind pill, the serving profile, the
 /// server-rendered summary and deadline, under the same stylesheet.
@@ -573,12 +573,12 @@ pub(crate) fn render_mainnet_consent_page(
         ),
         ConsentPageMode::OneShot => (
             "",
-            "Mainnet consent",
+            "Protected consent",
             r#"<button class="btn reject" id="presence-cancel" type="button">Cancel</button>"#,
         ),
     };
     let data_island = json_data_island(data);
-    let title = identity.page_title("Mainnet consent");
+    let title = identity.page_title("Protected consent");
     let topbar = identity.topbar_html(topbar_label);
     format!(
         r#"<!DOCTYPE html>
@@ -1770,6 +1770,10 @@ mod tests {
             assert!(html.contains("<dt>Intent digest</dt><dd><code>ab12</code></dd>"));
             assert!(html.contains(r#"id="presence-approve""#));
             assert!(html.contains("Approve with passkey"));
+            assert!(html.contains("Protected consent"));
+            assert!(!html.contains("Mainnet consent"));
+            assert!(include_str!("web/mainnet-presence.js").contains("Protected consent"));
+            assert!(!include_str!("web/mainnet-presence.js").contains("Mainnet consent"));
             assert!(html.contains(&format!(r#"id="{present}""#)), "{mode:?}");
             assert!(!html.contains(&format!(r#"id="{absent}""#)), "{mode:?}");
             assert!(html.contains(
@@ -1832,15 +1836,22 @@ mod tests {
         assert!(!html.contains("Total fee cap"));
         assert!(!html.contains("Fee cap origin"));
         let bound = fixtures::sac_payment_intent(&entry, [0; 32], 1_000_000);
-        let bound_view =
-            PendingApprovalView::sac_payment(&entry, &bound, None, entry.created_at_unix_ms)
-                .unwrap();
+        let bound_view = PendingApprovalView::sac_payment(
+            test_context().requirements(),
+            &entry,
+            &bound,
+            None,
+            entry.created_at_unix_ms,
+        )
+        .unwrap();
         let rendered = render_summary_html(&bound_view);
         assert!(rendered.contains("<dt>Total fee cap (stroops)</dt><dd>1000000</dd>"));
         assert!(rendered.contains("<dt>Fee cap origin</dt><dd>testnet_default</dd>"));
-        let fixture = stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
-            "contract-render",
-        );
+        let fixture =
+            stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::on_chain(
+                "contract-render",
+                Caip2::Testnet,
+            );
         let body = fixture.policy_body(
             2,
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
@@ -1851,6 +1862,7 @@ mod tests {
         let policy = fixture.current_policy();
         let signed = fixtures::sac_payment_intent(&entry, policy.digest(), 900_000);
         let signed_view = PendingApprovalView::sac_payment(
+            fixture.profile().protection_requirements(),
             &entry,
             &signed,
             Some(&policy),

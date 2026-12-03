@@ -43,6 +43,14 @@ mod signed_origin_commit;
 struct NoDurableRecords;
 
 impl stellar_agent_approval_ui::decision::ConsentRecording for NoDurableRecords {
+    fn check_revocation(&self, _: &str) -> Result<(), stellar_agent_core::WalletError> {
+        Ok(())
+    }
+
+    fn has_protected_origin(&self, _: &str) -> Result<bool, stellar_agent_core::WalletError> {
+        Ok(false)
+    }
+
     fn precheck(&self, _: &PendingApproval) -> Result<(), stellar_agent_core::error::WalletError> {
         Ok(())
     }

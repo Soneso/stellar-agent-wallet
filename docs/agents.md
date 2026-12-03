@@ -187,8 +187,8 @@ handshake:
    approval. It answers `policy.approval_required` without the nonce, and the
    operator reads the nonce from `stellar-agent approve list`.
 2. The operator runs `stellar-agent approve --id <approval_nonce> --profile <name>` in a trusted
-   context and reviews the wallet-rendered summary. On testnet the operator
-   consents at the terminal. On mainnet the operator completes a passkey
+   context and reviews the wallet-rendered summary. On standard testnet the operator
+   consents at the terminal. On protected profiles the operator completes a passkey
    ceremony with a credential from the owner-signed policy. The command
    returns an `approval_attestation`, an HMAC blob bound to that exact envelope.
 3. The operator relays the `approval_attestation` to the agent over a trusted

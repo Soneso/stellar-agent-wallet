@@ -59,14 +59,14 @@
 //!
 //! This is the `approve --id <nonce> --profile <name>` CLI path of the wallet-owned approval spine.
 //!
-//! # Mainnet
+//! # Protected consent
 //!
-//! On a mainnet profile `--yes` is refused, no y/n prompt runs, and terminal
+//! On a protected profile `--yes` is refused, no y/n prompt runs, and terminal
 //! input is never consent. The summary is rendered for orientation, the
 //! pending store is released, and the command awaits a verified WebAuthn
 //! assertion from an approval credential in the owner-signed policy through
 //! [`acquire_mainnet_presence_with_mode`]. It then reopens the store, reads the
-//! current policy again, and records a version 5 consent. The success envelope names
+//! current policy again, and records version 5 or 6 consent. The success envelope names
 //! the ceremony in `presence` and carries its consent request ID.
 
 use std::io::{BufRead as _, Write};
@@ -116,8 +116,8 @@ use crate::common::{render, resolve_profile_name};
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub struct RunArgs {
-    /// Print the local mainnet presence URL for the operator to open.
-    /// A testnet profile or a signed-origin policy refuses this flag.
+    /// Print the local protected presence URL for the operator to open.
+    /// A standard profile or signed-origin selection refuses this flag.
     #[arg(long, conflicts_with = "yes")]
     pub open_by_operator: bool,
     /// Approval nonce as printed in the MCP simulate response.
@@ -177,7 +177,7 @@ struct ApproveRunData {
     /// The queued-row diagnostic; omitted for a directly written row.
     #[serde(skip_serializing_if = "Option::is_none")]
     audit_code: Option<&'static str>,
-    /// The presence ceremony of a mainnet consent; absent on testnet.
+    /// The presence ceremony of protected consent on the profile's actual chain.
     #[serde(skip_serializing_if = "Option::is_none")]
     presence: Option<PresenceData>,
 }
@@ -273,8 +273,10 @@ pub async fn run(args: RunArgs) -> i32 {
         return 1;
     }
     if args.open_by_operator
-        && let Err(envelope) =
-            crate::commands::profile::policy_check::guard_operator_open(&profile_name, &profile)
+        && let Err(envelope) = crate::commands::profile::policy_check::guard_consent_operator_open(
+            &profile_name,
+            &profile,
+        )
     {
         render::render_json(&envelope);
         return 1;
@@ -332,8 +334,8 @@ pub async fn run(args: RunArgs) -> i32 {
         }
     };
 
-    // ── 5a. Mainnet: presence-gated consent, no prompt ───────────────────────
-    if profile.chain_id.is_mainnet() {
+    // ── 5a. Protected consent: presence, no prompt ──────────────────────────
+    if profile.protection_requirements().is_protected() {
         return match approve_mainnet(
             store,
             &store_path,
@@ -388,6 +390,18 @@ pub async fn run(args: RunArgs) -> i32 {
         return 1;
     }
 
+    if let Err(error) = stellar_agent_approval_ui::decision::check_consent_origin(
+        &context,
+        &store,
+        &entry,
+        Some(&super::consent_record::DurableConsents::new(
+            &context.profile_name,
+            &profile,
+        )),
+    ) {
+        render::render_json(&Envelope::<()>::err(&error));
+        return 1;
+    }
     let entry_ref = &profile.attestation_key_id;
     let owner = stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(
         &profile_name,
@@ -428,17 +442,17 @@ pub async fn run(args: RunArgs) -> i32 {
     0
 }
 
-/// A recorded mainnet consent.
+/// A recorded protected consent.
 struct MainnetApproved {
     attestation: Option<String>,
     audit: ConsentRowOutcome,
     presence: PresenceData,
 }
 
-/// Records the mainnet consent of `entry`.
+/// Records the protected consent of `entry`.
 ///
-/// The summary is rendered and the entry checked as on testnet, the kind
-/// must have a mainnet consent path, and the pending store is released
+/// The summary is rendered and the entry checked as on standard testnet; the kind
+/// must have a protected consent path, and the pending store is released
 /// before the presence wait. After it the store is reopened, the current
 /// policy is read under the held admission, and the version 5 or 6 consent
 /// is recorded; the attester rechecks the entry, the policy and the
@@ -453,7 +467,7 @@ struct MainnetApproved {
 ///
 /// # Errors
 ///
-/// `approval.wrong_kind` for a kind without a mainnet consent path,
+/// `approval.wrong_kind` for a kind without a protected consent path,
 /// `approval.not_found` for a value entry that no durable record names, the
 /// refusals of [`validate_durable_approval`] for that entry's record, the
 /// presence refusals of [`acquire_mainnet_presence_with_mode`], and the policy, key,
@@ -479,6 +493,8 @@ async fn approve_mainnet(
     init_platform_keyring_store()?;
     let authority = MainnetApprovalAuthority::for_profile(&context.profile_name)?;
     let current = authority.load_current()?;
+    context.check_policy(&current)?;
+    crate::common::mainnet_presence::refuse_testnet_remote(&current)?;
     let intent =
         crate::common::mainnet_presence::stored_intent(entry, &context.profile_name, &current)?;
     if let Some(intent) = intent.as_ref() {
@@ -538,7 +554,9 @@ async fn approve_mainnet(
         .map_err(|e| super::common::approval_store_open_error(&e))?;
     // Revocation may commit while the presence ceremony holds no inbox lock.
     durable_approval(&window, profile, context, entry, intent.as_ref())?;
-    let policy = authority.load_admitted(&admission)?.into_policy();
+    let current = authority.load_admitted(&admission)?;
+    context.check_policy(&current)?;
+    let policy = current.into_policy();
     let key = load_attestation_key(
         &profile.attestation_key_id,
         &stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(
@@ -598,7 +616,7 @@ async fn approve_mainnet(
 }
 
 /// Reads the durable record that names `entry`'s nonce and checks it against
-/// this entry with [`validate_durable_approval`]. Only a mainnet value
+/// this entry with [`validate_durable_approval`]. Only a protected value
 /// approval has a record; every other entry returns `None`.
 ///
 /// # Errors
@@ -612,7 +630,7 @@ fn durable_approval(
     entry: &PendingApproval,
     intent: Option<&stellar_agent_core::approval::ClassicIntent>,
 ) -> Result<Option<ApprovalView>, WalletError> {
-    if !profile.chain_id.is_mainnet()
+    if !profile.protection_requirements().is_protected()
         || !matches!(
             entry.kind,
             ApprovalKind::PaymentSimulated { .. }
@@ -721,10 +739,20 @@ fn recover_durable_consent(
     let Some(entry) = store.get(nonce).cloned() else {
         return Ok(store);
     };
+    init_platform_keyring_store()?;
+    stellar_agent_approval_ui::decision::check_consent_origin(
+        context,
+        &store,
+        &entry,
+        Some(&super::consent_record::DurableConsents::new(
+            &context.profile_name,
+            profile,
+        )),
+    )?;
     let window = PersistedWindowStore::for_profile(&context.profile_name);
     // Keep legacy non-value, unattested and already-completed entries outside
     // the ceremony. An envelope value entry needs its record even unattested;
-    // off mainnet no entry has a record.
+    // standard entries require authenticated absence of protected provenance.
     if entry.subject_kind == stellar_agent_core::approval::subject::SubjectKind::EnvelopeText {
         let durable = durable_approval(&window, profile, context, &entry, None)?;
         if entry.attestation_blob_b64.is_none()
@@ -740,6 +768,8 @@ fn recover_durable_consent(
     let authority = MainnetApprovalAuthority::for_profile(&context.profile_name)?;
     let admission = authority.admit()?;
     let current = authority.load_admitted(&admission)?;
+    context.check_policy(&current)?;
+    crate::common::mainnet_presence::refuse_testnet_remote(&current)?;
     let intent =
         crate::common::mainnet_presence::stored_intent(&entry, &context.profile_name, &current)?;
     let store = open_with_retry(store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
@@ -771,7 +801,9 @@ fn recover_durable_consent(
         )?;
         let authority = MainnetApprovalAuthority::for_profile(&context.profile_name)?;
         let admission = authority.admit()?;
-        let policy = authority.load_admitted(&admission)?.into_policy();
+        let current = authority.load_admitted(&admission)?;
+        context.check_policy(&current)?;
+        let policy = current.into_policy();
         let store = open_with_retry(store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
             .map_err(|error| super::common::approval_store_open_error(&error))?;
         let completion = crate::common::consent::publication_completion(
@@ -924,6 +956,15 @@ fn record_consent(
             (ConsentAudit::Outbox(outbox), ConsentRowOutcome::Queued)
         }
     };
+    stellar_agent_approval_ui::decision::check_consent_origin(
+        context,
+        store,
+        entry,
+        Some(&super::consent_record::DurableConsents::new(
+            profile_name,
+            profile,
+        )),
+    )?;
     let (attestation, outbox_row) = attest_and_persist_with_row(
         store,
         entry,
@@ -1717,6 +1758,52 @@ mod tests {
             .unwrap();
         drop(pending);
         crate::common::approval_fixture::open_record(fixture.name(), fixture.profile(), entry)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn approve_local_protected_testnet_uses_presence_in_both_builds() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::caip2::Caip2;
+        for (operator, name) in [(false, "local-cli-private"), (true, "local-cli-operator")] {
+            let fixture = MainnetConsentFixture::on_chain(name, Caip2::Testnet);
+            let _unpublished = stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(fixture.name());
+            let key = &fixture.profile().audit_log_hash_chain_key_id;
+            stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
+                .unwrap();
+            let entry = fixture.payment(DEFAULT_TTL_MS);
+            park(&fixture, &entry);
+            let _driver = crate::common::mainnet_presence::listener_driver::install(5);
+            crate::common::render::take_rendered_for_test();
+            let result = run(RunArgs {
+                id: Some(entry.approval_nonce.clone()),
+                profile: Some(fixture.name().into()),
+                yes: false,
+                open_by_operator: operator,
+            })
+            .await;
+            let output = crate::common::render::take_rendered_for_test();
+            assert_eq!(result, 0, "{output:?}");
+            assert_eq!(output[0]["data"]["presence"]["method"], "webauthn_uv");
+            let pending = PendingApprovalStore::open(fixture.store_path()).unwrap();
+            assert_eq!(
+                pending
+                    .get(&entry.approval_nonce)
+                    .unwrap()
+                    .attestation_version,
+                5
+            );
+            let window = PersistedWindowStore::for_profile(fixture.name());
+            assert!(
+                ApprovalStatus::new(&window, fixture.profile())
+                    .find_by_nonce(&entry.approval_nonce)
+                    .unwrap()
+                    .unwrap()
+                    .record
+                    .consent
+                    .is_some()
+            );
+        }
     }
 
     #[cfg(feature = "test-helpers")]
@@ -5209,8 +5296,151 @@ mod tests {
         );
     }
 
-    /// The refusal event for an absent profile names the failure class and
-    /// never the requested profile name.
+    #[tokio::test]
+    #[serial]
+    async fn protected_testnet_dispatch_records_software_passkey_consent() {
+        use crate::common::mainnet_presence::driver;
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::witness::ApprovedKind;
+        for kind in [
+            ApprovedKind::Payment,
+            ApprovedKind::Claim,
+            ApprovedKind::Trustline,
+            ApprovedKind::X402Payment,
+        ] {
+            let fixture = MainnetConsentFixture::on_chain(
+                &format!("cli-software-{}", kind.tag()),
+                stellar_agent_core::profile::caip2::Caip2::Testnet,
+            );
+            let _unpublished = stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(fixture.name());
+            let key = &fixture.profile().audit_log_hash_chain_key_id;
+            stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
+                .unwrap();
+            let entry = fixture.entry(kind, DEFAULT_TTL_MS);
+            park(&fixture, &entry);
+            let _driver = driver::install(driver::fixture_credential());
+            crate::common::render::take_rendered_for_test();
+            assert_eq!(
+                run(RunArgs {
+                    id: Some(entry.approval_nonce.clone()),
+                    profile: Some(fixture.name().into()),
+                    yes: false,
+                    open_by_operator: false
+                })
+                .await,
+                0
+            );
+            let output = crate::common::render::take_rendered_for_test();
+            assert_eq!(
+                output[0]["data"]["presence"]["method"], "webauthn_uv",
+                "{output:?}"
+            );
+            let pending = PendingApprovalStore::open(fixture.store_path()).unwrap();
+            assert_eq!(
+                pending
+                    .get(&entry.approval_nonce)
+                    .unwrap()
+                    .attestation_version,
+                5
+            );
+            drop(pending);
+            assert!(
+                ApprovalStatus::new(
+                    &PersistedWindowStore::for_profile(fixture.name()),
+                    fixture.profile()
+                )
+                .find_by_nonce(&entry.approval_nonce)
+                .unwrap()
+                .unwrap()
+                .record
+                .consent
+                .is_some()
+            );
+            assert_eq!(driver::ceremonies().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn protected_operator_parse_refusal_precedes_presence_state() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::caip2::Caip2;
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            let fixture = MainnetConsentFixture::on_chain("run-order", chain);
+            std::fs::write(fixture.policy_path(), "this is not TOML").unwrap();
+            let before = crate::common::test_support::tree(fixture.home());
+            crate::common::render::take_rendered_for_test();
+            assert_eq!(
+                run(RunArgs {
+                    id: Some("not-read".into()),
+                    profile: Some(fixture.name().into()),
+                    yes: false,
+                    open_by_operator: true,
+                })
+                .await,
+                1
+            );
+            let output = crate::common::render::take_rendered_for_test();
+            assert_eq!(
+                output[0]["error"]["code"], "policy.policy_file_parse_failed",
+                "{output:?}"
+            );
+            assert_eq!(crate::common::test_support::tree(fixture.home()), before);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn protected_testnet_signed_origin_refuses_before_ceremony() {
+        if let Some((_stdout, stderr)) = crate::common::test_support::capture(
+            "protected_testnet_signed_origin_refuses_before_ceremony",
+        ) {
+            assert!(!stderr.contains(crate::common::mainnet_confirm::SIGNED_CONSENT_LINE));
+            assert!(!stderr.contains(crate::common::mainnet_confirm::CONSENT_LINE));
+            assert!(!stderr.contains("http"));
+            return;
+        }
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        let mut fixture = MainnetConsentFixture::on_chain(
+            "remote-refusal",
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        fixture.sign_signed_origin_policy(
+            &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+            &[7; 32],
+        );
+        let entry = fixture.payment(DEFAULT_TTL_MS);
+        park(&fixture, &entry);
+        let before = std::fs::read(fixture.store_path()).unwrap();
+        for operator in [false, true] {
+            crate::common::render::take_rendered_for_test();
+            let code = run(RunArgs {
+                id: Some(entry.approval_nonce.clone()),
+                profile: Some(fixture.name().into()),
+                yes: false,
+                open_by_operator: operator,
+            })
+            .await;
+            let output = crate::common::render::take_rendered_for_test();
+            assert_eq!(code, 1);
+            assert_eq!(
+                output[0]["error"]["code"],
+                if operator {
+                    "approval.origin_signed_remote"
+                } else {
+                    "approval.mainnet_remote_unsupported"
+                }
+            );
+            assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
+        }
+        let profile = fixture.profile();
+        assert!(
+            crate::commands::profile::policy_check::guard_operator_open(fixture.name(), profile)
+                .is_err(),
+            "enrollment stays mainnet only"
+        );
+    }
+
     #[test]
     #[serial]
     fn absent_profile_refusal_log_omits_the_requested_name() {

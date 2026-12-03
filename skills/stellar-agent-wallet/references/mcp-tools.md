@@ -1314,7 +1314,7 @@ Under RequireApproval, call 1 returns `data.approval` without a payment payload.
 `endpoint_host`, `signer`, `summary`, and `instructions`. `summary` contains
 `payTo`, `amount`, and `asset`. Approve x402 payments through
 `stellar-agent approve --id <nonce> --profile <name>`. Mainnet uses the local
-browser or inbox; testnet x402 uses the terminal command. On mainnet, remote
+browser or inbox; standard-testnet x402 uses the terminal command. On mainnet, remote
 approval runs only at the signed approval origin. Without one, `approve serve
 --remote` refuses on a mainnet profile with
 `approval.mainnet_remote_unsupported`. For an

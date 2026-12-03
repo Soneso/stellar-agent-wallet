@@ -1,7 +1,7 @@
-//! The presence adapter of the CLI mainnet consent paths.
+//! The presence adapter of the CLI protected consent paths.
 //!
 //! [`acquire_mainnet_presence`] obtains the verified WebAuthn presence that a
-//! mainnet consent records: a fresh assertion with user presence and user
+//! protected consent records: a fresh assertion with user presence and user
 //! verification from an approval credential in the owner-signed policy,
 //! over a challenge the core issues for one pending entry. Bare `approve`
 //! and the direct confirmation of a classic mainnet write call it after
@@ -142,6 +142,8 @@ pub(crate) async fn acquire_mainnet_presence_with_mode(
     mode: OpenMode,
 ) -> Result<VerifiedMainnetPresence, WalletError> {
     let current = authority.load_current()?;
+    context.check_policy(&current)?;
+    refuse_testnet_remote(&current)?;
     let config = stellar_agent_approval_ui::MainnetPresenceConfig {
         entry: entry.clone(),
         intent: stored_intent(entry, &context.profile_name, &current)?,
@@ -201,6 +203,23 @@ pub(crate) async fn acquire_mainnet_presence_with_mode(
         tokio::signal::ctrl_c(),
     )
     .await
+}
+
+/// Protected testnet has local consent only until remote admission is available.
+pub(crate) fn refuse_testnet_remote(
+    current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
+) -> Result<(), WalletError> {
+    if !current.profile().chain_id.is_mainnet()
+        && current
+            .policy()
+            .mainnet()
+            .is_some_and(|body| body.approval_origin.is_some())
+    {
+        return Err(WalletError::Approval(
+            ApprovalFailure::MainnetRemoteUnsupported,
+        ));
+    }
+    Ok(())
 }
 
 async fn acquire_signed_presence(

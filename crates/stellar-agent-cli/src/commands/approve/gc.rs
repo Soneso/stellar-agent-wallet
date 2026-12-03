@@ -7,10 +7,11 @@
 //! Each payload counts once.
 //!
 //! Receipts, protected spent records and payment authorization state retain
-//! replay protection independently of the pending file. Off mainnet, the
-//! protected time floor at or past the expiry of a consumed x402 payment,
-//! rule, payment or trustline approval is evidence too. Consumed tombstones
-//! without such evidence remain.
+//! replay protection independently of the pending file. On standard testnet,
+//! the protected time floor at or past the expiry of a consumed x402 payment,
+//! rule, payment or trustline approval is evidence only when authenticated
+//! inspection finds no retained protected origin or entry evidence.
+//! Consumed tombstones without such evidence remain.
 //!
 //! # Output (JSON envelope)
 //!
@@ -198,31 +199,42 @@ fn add_protected_evidence(
     )
     .ok()
     .flatten();
-    let mainnet_nonces = profile
-        .chain_id
-        .is_mainnet()
-        .then(|| {
-            ApprovalStatus::new(&windows, &profile)
-                .states_by_nonce()
-                .ok()
+    let durable = ApprovalStatus::new(&windows, &profile)
+        .states_by_nonce()
+        .ok();
+    let origins: std::collections::BTreeMap<_, _> = store
+        .snapshot(0)
+        .into_iter()
+        .map(|entry| {
+            let origin = store.recovery_requirements(&entry.approval_nonce);
+            (entry.approval_nonce, origin)
         })
-        .flatten()
-        .unwrap_or_default();
+        .collect();
     let mpp_nonces = mpp
         .as_ref()
         .and_then(|store| store.states_by_approval_nonce().ok())
         .unwrap_or_default();
-    let floor = spent.as_ref().filter(|_| !profile.chain_id.is_mainnet());
+    let floor = spent
+        .as_ref()
+        .filter(|_| !profile.protection_requirements().is_protected() && durable.is_some());
     store.allow_collection_with(|entry| {
         let nonce = &entry.approval_nonce;
         let marker = approval_nonce_spent_marker(name, profile.chain_id.caip2_str(), nonce);
         spent.as_ref().is_some_and(|spent| spent.contains(&marker))
-            || floor.is_some_and(|spent| floor_refuses_replay(entry, spent))
+            || (durable
+                .as_ref()
+                .is_some_and(|states| !states.contains_key(nonce))
+                && origins.get(nonce).is_some_and(|origin| {
+                    matches!(origin, Ok(None))
+                        || matches!(origin, Ok(Some(scope)) if !scope.is_protected())
+                })
+                && !stellar_agent_approval_ui::decision::has_protected_consent_evidence(entry)
+                && floor.is_some_and(|spent| floor_refuses_replay(entry, spent)))
     });
-    allow_completed_authorizations(store, &mainnet_nonces, &mpp_nonces);
+    allow_completed_authorizations(store, &durable.unwrap_or_default(), &mpp_nonces);
 }
 
-/// Whether `entry` is a consumed tombstone whose payload every off-mainnet
+/// Whether `entry` is a consumed tombstone whose payload every standard-testnet
 /// consumer refuses: its kind is one whose consumers refuse an expiry at or
 /// below the protected time floor, and its expiry lies there. The floor never
 /// moves back, so a restored copy of the payload stays refused.
@@ -245,7 +257,7 @@ fn floor_refuses_replay(
 
 fn allow_completed_authorizations(
     store: &mut stellar_agent_core::approval::PendingApprovalStore,
-    mainnet: &std::collections::BTreeMap<
+    protected: &std::collections::BTreeMap<
         String,
         stellar_agent_network::policy_state::approvals::ApprovalState,
     >,
@@ -254,7 +266,7 @@ fn allow_completed_authorizations(
     use stellar_agent_mpp::AuthorizationStatus;
     use stellar_agent_network::policy_state::approvals::ApprovalState;
     store.allow_collection_with(|entry| {
-        mainnet.get(&entry.approval_nonce) == Some(&ApprovalState::Consumed)
+        protected.get(&entry.approval_nonce) == Some(&ApprovalState::Consumed)
             || matches!(
                 mpp.get(&entry.approval_nonce),
                 Some(
@@ -305,6 +317,22 @@ mod tests {
     use stellar_agent_network::policy_state::approvals::ApprovalState;
 
     async fn mainnet_join_case(state: ApprovalState, collect: bool) {
+        use stellar_agent_core::profile::caip2::Caip2;
+        for (chain, disabled) in [
+            (Caip2::Mainnet, false),
+            (Caip2::Testnet, false),
+            (Caip2::Testnet, true),
+        ] {
+            durable_join_case(state, collect, chain, disabled).await;
+        }
+    }
+
+    async fn durable_join_case(
+        state: ApprovalState,
+        collect: bool,
+        chain: stellar_agent_core::profile::caip2::Caip2,
+        disabled: bool,
+    ) {
         use stellar_agent_network::policy_state::{ApprovalRecorder, OperationAudit};
         struct Rows;
         impl OperationAudit for Rows {
@@ -315,7 +343,13 @@ mod tests {
                 Ok(())
             }
         }
-        let mut fixture = super::super::revoke::tests::Fixture::new();
+        let mut fixture = super::super::revoke::tests::Fixture::from_core_of(
+            stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::on_chain(
+                "gc-durable-origin",
+                chain,
+            ),
+            stellar_agent_core::approval::witness::ApprovedKind::Payment,
+        );
         fixture.consent();
         match state {
             ApprovalState::Pending => {}
@@ -332,6 +366,16 @@ mod tests {
             }
         }
         assert_eq!(fixture.view().record.state, state);
+        if disabled {
+            let mut encoded = serde_json::to_value(fixture.core.profile()).unwrap();
+            encoded["protections"] = serde_json::json!("standard");
+            encoded["version"] = serde_json::json!(2);
+            stellar_agent_core::profile::loader::save(
+                fixture.core.name(),
+                &serde_json::from_value(encoded).unwrap(),
+            )
+            .unwrap();
+        }
         let path = fixture.core.store_path();
         let nonce = &fixture.entry.approval_nonce;
         {
@@ -975,6 +1019,147 @@ mod tests {
             assert_eq!(store.get(&nonce).unwrap().kind.kind_name(), kind);
         }
         lapsed_case("gc-floor-claim", "ClaimSimulated", false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn retained_entry_evidence_excludes_floor_collection_without_durable_record() {
+        use stellar_agent_core::approval::{
+            RuleApprovalSpentStore, SpentSet, mainnet_fixtures::MainnetConsentFixture,
+        };
+        use stellar_agent_core::profile::caip2::Caip2;
+        let core = MainnetConsentFixture::on_chain("gc-entry-evidence", Caip2::Testnet);
+        let entry = core.payment(DEFAULT_TTL_MS);
+        let (mut store, _) = core.consent(&entry);
+        store
+            .consume(
+                &entry.approval_nonce,
+                &"ab".repeat(32),
+                stellar_agent_core::approval::ConsumedOutcome::Unknown,
+            )
+            .unwrap();
+        drop(store);
+        let mut encoded = serde_json::to_value(core.profile()).unwrap();
+        encoded["protections"] = serde_json::json!("standard");
+        encoded["version"] = serde_json::json!(2);
+        let profile = serde_json::from_value(encoded).unwrap();
+        stellar_agent_core::profile::loader::save(core.name(), &profile).unwrap();
+        let mut spent = SpentSet::default();
+        spent
+            .insert([9; 32], u64::MAX, entry.expires_at_unix_ms)
+            .unwrap();
+        stellar_agent_network::keyring::KeyringRuleApprovalSpentStore::new(
+            &core.profile().attestation_key_id,
+        )
+        .store(&spent.encode())
+        .unwrap();
+        assert!(
+            stellar_agent_network::policy_state::approvals::ApprovalStatus::new(
+                &stellar_agent_network::policy_state::PersistedWindowStore::for_profile(
+                    core.name()
+                ),
+                &profile,
+            )
+            .states_by_nonce()
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            run(GcArgs {
+                profile: Some(core.name().into()),
+                include_consumed: true
+            })
+            .await,
+            0
+        );
+        assert!(
+            PendingApprovalStore::open(core.store_path())
+                .unwrap()
+                .get(&entry.approval_nonce)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_testnet_floor_retains_tombstones_after_setting_change() {
+        use stellar_agent_core::approval::witness::ApprovedKind;
+        use stellar_agent_core::approval::{
+            RuleApprovalSpentStore, SpentSet, mainnet_fixtures::MainnetConsentFixture,
+        };
+        use stellar_agent_core::profile::caip2::Caip2;
+        for disabled in [false, true] {
+            let mut f = super::super::revoke::tests::Fixture::from_core_of(
+                MainnetConsentFixture::on_chain("gc-retained-testnet", Caip2::Testnet),
+                ApprovedKind::Payment,
+            );
+            f.consent();
+            PendingApprovalStore::open(f.core.store_path())
+                .unwrap()
+                .consume(
+                    &f.entry.approval_nonce,
+                    &"ab".repeat(32),
+                    stellar_agent_core::approval::ConsumedOutcome::Unknown,
+                )
+                .unwrap();
+            let mut spent = SpentSet::default();
+            spent
+                .insert([9; 32], u64::MAX, f.entry.expires_at_unix_ms)
+                .unwrap();
+            let spent_store = stellar_agent_network::keyring::KeyringRuleApprovalSpentStore::new(
+                &f.core.profile().attestation_key_id,
+            );
+            spent_store.store(&spent.encode()).unwrap();
+            if disabled {
+                let mut encoded = serde_json::to_value(f.core.profile()).unwrap();
+                encoded["protections"] = serde_json::json!("standard");
+                encoded["version"] = serde_json::json!(2);
+                stellar_agent_core::profile::loader::save(
+                    f.core.name(),
+                    &serde_json::from_value(encoded).unwrap(),
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                run(GcArgs {
+                    profile: Some(f.core.name().into()),
+                    include_consumed: true
+                })
+                .await,
+                0
+            );
+            assert!(
+                PendingApprovalStore::open(f.core.store_path())
+                    .unwrap()
+                    .get(&f.entry.approval_nonce)
+                    .is_some()
+            );
+            let marker = stellar_agent_core::approval::approval_nonce_spent_marker(
+                f.core.name(),
+                Caip2::Testnet.caip2_str(),
+                &f.entry.approval_nonce,
+            );
+            spent
+                .insert(marker, u64::MAX, f.entry.expires_at_unix_ms)
+                .unwrap();
+            spent_store.store(&spent.encode()).unwrap();
+            assert_eq!(
+                run(GcArgs {
+                    profile: Some(f.core.name().into()),
+                    include_consumed: true
+                })
+                .await,
+                0
+            );
+            assert!(
+                PendingApprovalStore::open(f.core.store_path())
+                    .unwrap()
+                    .get(&f.entry.approval_nonce)
+                    .is_none()
+            );
+        }
     }
 
     /// A mainnet tombstone at the floor stays; a testnet one in the same home goes.

@@ -72,7 +72,10 @@ impl Harness {
         Self::named("presence")
     }
     fn named(name: &str) -> Self {
-        let fixture = MainnetConsentFixture::new(name);
+        Self::on_chain(name, stellar_agent_core::profile::caip2::Caip2::Mainnet)
+    }
+    fn on_chain(name: &str, chain: stellar_agent_core::profile::caip2::Caip2) -> Self {
+        let fixture = MainnetConsentFixture::on_chain(name, chain);
         let entry = fixture.payment(600_000);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store.insert(entry.clone(), now_ms().unwrap()).unwrap();
@@ -1059,6 +1062,611 @@ async fn start_refusals_keep_their_codes() {
     handle.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn local_listener_admits_before_bind_on_both_chains() {
+    use stellar_agent_core::profile::caip2::Caip2;
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        let h = Harness::on_chain("local-start", chain);
+        for defect in ["context", "entry", "policy"] {
+            let mut context = ApprovalContext::from_profile(h.fixture.name(), h.fixture.profile());
+            let mut entry = h.entry.clone();
+            if defect == "context" {
+                context.chain_id = "stellar:foreign".into();
+            }
+            if defect == "entry" {
+                entry.expires_at_unix_ms -= 1;
+            }
+            if defect == "policy" {
+                std::fs::write(h.fixture.policy_path(), "version = 2\n").unwrap();
+            }
+            let calls = std::cell::Cell::new(0);
+            let tokens = crate::auth::tokens_generated_on_this_thread();
+            let error = start_mainnet_presence_with(
+                MainnetPresenceConfig {
+                    context,
+                    entry,
+                    intent: None,
+                    authority: h.fixture.authority(),
+                    store_path: h.fixture.store_path(),
+                    page_identity: PageIdentity::neutral(),
+                },
+                || {
+                    calls.set(calls.get() + 1);
+                    LoopbackPair::bind(0)
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, ServeStartError::Presence(_)),
+                "{defect}: {error:?}"
+            );
+            assert_eq!(calls.get(), 0, "{defect}: refusal precedes bind");
+            assert_eq!(crate::auth::tokens_generated_on_this_thread(), tokens);
+        }
+        drop(h.state);
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let config = crate::ServeConfig::new(
+            occupied.local_addr().unwrap(),
+            Harness::context_of(&h.fixture),
+            sender,
+            false,
+        );
+        let error = crate::start_serve(config).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ServeStartError::Presence(PresenceStartRefusal::PolicyUnavailable)
+            ),
+            "policy must precede occupied port: {error:?}"
+        );
+    }
+}
+
+async fn prebind_entry_case(defect: &str) {
+    use stellar_agent_core::approval::{ConsumedOutcome, IntentBase};
+    use stellar_agent_core::profile::caip2::Caip2;
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        let fixture = MainnetConsentFixture::on_chain("prebind-entry", chain);
+        let (mut entry, mut intent) = fixture.intent_payment(600_000);
+        if matches!(defect, "rejected" | "consumed") {
+            entry = fixture.payment(600_000);
+        }
+        if defect == "subject" {
+            entry.subject_kind = stellar_agent_core::approval::subject::SubjectKind::EnvelopeText;
+        }
+        if matches!(defect, "chain" | "policy") {
+            let base = intent.base();
+            intent = ClassicIntent::new(
+                IntentBase::new(
+                    if defect == "chain" {
+                        if chain == Caip2::Mainnet {
+                            Caip2::Testnet
+                        } else {
+                            Caip2::Mainnet
+                        }
+                        .caip2_str()
+                        .into()
+                    } else {
+                        base.chain_id().into()
+                    },
+                    base.source().into(),
+                    if defect == "policy" {
+                        [7; 32]
+                    } else {
+                        *base.policy_digest()
+                    },
+                    base.fee_bound_stroops(),
+                    base.memo().clone(),
+                )
+                .unwrap(),
+                intent.payload().clone(),
+            )
+            .unwrap();
+        }
+        let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+        store
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        if defect == "rejected" {
+            store
+                .reject(&entry.approval_nonce, entry.created_at_unix_ms, 600_000)
+                .unwrap();
+            entry = store.get(&entry.approval_nonce).unwrap().clone();
+        }
+        if defect == "consumed" {
+            store
+                .consume(
+                    &entry.approval_nonce,
+                    &"ab".repeat(32),
+                    ConsumedOutcome::Confirmed,
+                )
+                .unwrap();
+            entry = store.get(&entry.approval_nonce).unwrap().clone();
+        }
+        drop(store);
+        let calls = std::cell::Cell::new(0);
+        let tokens = crate::auth::tokens_generated_on_this_thread();
+        let result = start_mainnet_presence_with(
+            MainnetPresenceConfig {
+                context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
+                entry,
+                intent: (!matches!(defect, "missing-intent" | "rejected" | "consumed"))
+                    .then_some(intent),
+                authority: fixture.authority(),
+                store_path: fixture.store_path(),
+                page_identity: PageIdentity::neutral(),
+            },
+            || {
+                calls.set(calls.get() + 1);
+                LoopbackPair::bind(0)
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(ServeStartError::Presence(PresenceStartRefusal::Changed))
+            ),
+            "{chain:?}/{defect}: {result:?}"
+        );
+        assert_eq!(calls.get(), 0, "{defect}: before bind");
+        assert_eq!(crate::auth::tokens_generated_on_this_thread(), tokens);
+    }
+}
+
+macro_rules! prebind_entry {
+    ($name:ident, $defect:literal) => {
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn $name() {
+            prebind_entry_case($defect).await;
+        }
+    };
+}
+prebind_entry!(prebind_subject, "subject");
+prebind_entry!(prebind_missing_intent, "missing-intent");
+prebind_entry!(prebind_chain, "chain");
+prebind_entry!(prebind_policy, "policy");
+prebind_entry!(prebind_rejected, "rejected");
+prebind_entry!(prebind_consumed, "consumed");
+
+#[test]
+#[serial_test::serial]
+fn prebind_live_entry_is_admitted() {
+    use stellar_agent_core::profile::caip2::Caip2;
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        let fixture = MainnetConsentFixture::on_chain("prebind-live", chain);
+        for canonical in [false, true] {
+            let (entry, intent) = if canonical {
+                let (entry, intent) = fixture.intent_payment(600_000);
+                (entry, Some(intent))
+            } else {
+                (fixture.payment(600_000), None)
+            };
+            let current = fixture.authority().load_current().unwrap();
+            let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+            store
+                .insert(entry.clone(), entry.created_at_unix_ms)
+                .unwrap();
+            check_presented_entry(
+                &ApprovalContext::from_profile(fixture.name(), fixture.profile()),
+                &store,
+                &current,
+                &entry,
+                intent.as_ref(),
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn protected_prebind_scope_refusals_do_not_call_binder() {
+    use stellar_agent_core::profile::caip2::Caip2;
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        for defect in [
+            "chain",
+            "profile",
+            "entry",
+            "policy",
+            "origin",
+            "credentials",
+            "busy",
+        ] {
+            let mut h = Harness::on_chain("prebind-scope", chain);
+            let mut context = ApprovalContext::from_profile(h.fixture.name(), h.fixture.profile());
+            let mut entry = h.entry.clone();
+            let expected = match defect {
+                "chain" => {
+                    context.chain_id = "stellar:foreign".into();
+                    PresenceStartRefusal::PolicyUnavailable
+                }
+                "profile" => {
+                    context.profile_name = "foreign".into();
+                    PresenceStartRefusal::PolicyUnavailable
+                }
+                "entry" => {
+                    entry.expires_at_unix_ms -= 1;
+                    PresenceStartRefusal::Changed
+                }
+                "policy" => {
+                    std::fs::write(h.fixture.policy_path(), "version = 2\n").unwrap();
+                    PresenceStartRefusal::PolicyUnavailable
+                }
+                "origin" => {
+                    h.fixture
+                        .sign_signed_origin_policy(&[&fixture_authenticator()], &[7; 32]);
+                    PresenceStartRefusal::OriginSignedRemote
+                }
+                "credentials" => {
+                    let body = h
+                        .fixture
+                        .policy_body(h.fixture.sequence() + 1, &[])
+                        .replace("approval_credentials = [\n]\n", "");
+                    h.fixture.write_signed(&body);
+                    PresenceStartRefusal::PolicyUnavailable
+                }
+                _ => PresenceStartRefusal::PolicyBusy,
+            };
+            let writer = (defect == "busy").then(|| policy_writer(&h.fixture));
+            drop(h.state);
+            let calls = std::cell::Cell::new(0);
+            let tokens = crate::auth::tokens_generated_on_this_thread();
+            if defect != "entry" {
+                let mut serving = Harness::context_of(&h.fixture);
+                serving.context = context.clone();
+                let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+                let result = crate::start_serve(crate::ServeConfig::new(
+                    "127.0.0.1:0".parse().unwrap(),
+                    serving,
+                    sender,
+                    false,
+                ))
+                .await;
+                assert!(
+                    matches!(result, Err(ServeStartError::Presence(found)) if found == expected),
+                    "persistent {chain:?}/{defect}: {result:?}"
+                );
+                assert_eq!(crate::auth::tokens_generated_on_this_thread(), tokens);
+            }
+            let result = start_mainnet_presence_with(
+                MainnetPresenceConfig {
+                    context,
+                    entry,
+                    intent: None,
+                    authority: h.fixture.authority(),
+                    store_path: h.fixture.store_path(),
+                    page_identity: PageIdentity::neutral(),
+                },
+                || {
+                    calls.set(calls.get() + 1);
+                    LoopbackPair::bind(0)
+                },
+            )
+            .await;
+            assert_eq!(
+                calls.get(),
+                0,
+                "{chain:?}/{defect}: refusal must precede bind"
+            );
+            assert!(
+                matches!(result, Err(ServeStartError::Presence(found)) if found == expected),
+                "{chain:?}/{defect}: {result:?}"
+            );
+            assert_eq!(crate::auth::tokens_generated_on_this_thread(), tokens);
+            drop(writer);
+        }
+        let fixture = MainnetConsentFixture::on_chain("prebind-authority", chain);
+        let mut context = Harness::context_of(&fixture);
+        context.mainnet_authority = None;
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let tokens = crate::auth::tokens_generated_on_this_thread();
+        let result = crate::start_serve(crate::ServeConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            context,
+            sender,
+            false,
+        ))
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(ServeStartError::Presence(
+                    PresenceStartRefusal::PolicyUnavailable
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(crate::auth::tokens_generated_on_this_thread(), tokens);
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn authenticated_local_revoke_discards_only_after_route_authorization() {
+    let h = Harness::on_chain(
+        "revoke-challenge",
+        stellar_agent_core::profile::caip2::Caip2::Testnet,
+    );
+    h.challenge().await;
+    let state = crate::ServeState {
+        auth: h.state.auth.clone(),
+        ctx: h.decision(),
+        identity: h.state.identity.clone(),
+        presence: Some(h.state.clone()),
+    };
+    for omit in ["cookie", "csrf", "proof", ""] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(format!("/approval/{}/revoke", h.entry.approval_nonce))
+            .header("host", "localhost:4100")
+            .header("origin", "http://localhost:4100")
+            .header("content-type", "application/json");
+        if omit != "cookie" {
+            request = request.header("cookie", &h.cookie);
+        }
+        if omit != "csrf" {
+            request = request.header(
+                "x-stellar-approval-csrf",
+                compute_csrf(&h.session.csrf_key, &h.entry.approval_nonce),
+            );
+        }
+        if omit != "proof" {
+            request = request.header("x-session-proof", h.session.session_proof.to_hex());
+        }
+        let response = crate::build_router(state.clone(), "127.0.0.1:4100".parse().unwrap())
+            .oneshot(request.body(Body::from("{}")).unwrap())
+            .await
+            .unwrap();
+        if !omit.is_empty() {
+            assert_eq!(
+                response.status().as_u16(),
+                if omit == "cookie" { 404 } else { 403 }
+            );
+            assert!(!h.state.challenges.lock().unwrap().is_empty(), "{omit}");
+        } else {
+            assert!(
+                h.state.challenges.lock().unwrap().is_empty(),
+                "authenticated revoke clears even when no durable adapter can revoke"
+            );
+        }
+        h.no_consent();
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn retained_testnet_detail_suppresses_the_consent_blob() {
+    let h = Harness::on_chain(
+        "retained-detail",
+        stellar_agent_core::profile::caip2::Caip2::Testnet,
+    );
+    let options = h.challenge().await;
+    assert_eq!(
+        h.post("assertion", h.signed(&options, 5), "").await.0,
+        StatusCode::OK
+    );
+    let store = PendingApprovalStore::open(h.fixture.store_path()).unwrap();
+    let blob = store
+        .get(&h.entry.approval_nonce)
+        .unwrap()
+        .attestation_blob_b64
+        .clone()
+        .unwrap();
+    drop(store);
+    let mut encoded = serde_json::to_value(h.fixture.profile()).unwrap();
+    encoded["protections"] = json!("standard");
+    encoded["version"] = json!(2);
+    let profile = serde_json::from_value(encoded).unwrap();
+    stellar_agent_core::profile::loader::save(h.fixture.name(), &profile).unwrap();
+    let original = h.decision();
+    let context = DecisionContext::new(
+        ApprovalContext::from_profile(h.fixture.name(), &profile),
+        original.store_path.clone(),
+        original.attestation_key_entry_ref.clone(),
+        original.owner.clone(),
+        original.audit_writer.clone(),
+        None,
+    )
+    .with_consent_recording(h.consent.clone());
+    let state = crate::ServeState {
+        auth: h.state.auth.clone(),
+        ctx: Arc::new(context),
+        identity: h.state.identity.clone(),
+        presence: None,
+    };
+    let before = std::fs::read(h.fixture.store_path()).unwrap();
+    let request = Request::builder()
+        .uri(format!("/approval/{}", h.entry.approval_nonce))
+        .header("host", "localhost:4100")
+        .header("cookie", &h.cookie)
+        .body(Body::empty())
+        .unwrap();
+    let response = crate::build_router(state, "127.0.0.1:4100".parse().unwrap())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !html.contains(&blob),
+        "retained protected receipt must not be re-shown as ordinary consent"
+    );
+    assert_eq!(std::fs::read(h.fixture.store_path()).unwrap(), before);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn protected_testnet_local_http_authentication_parity() {
+    let h = Harness::on_chain(
+        "testnet-http",
+        stellar_agent_core::profile::caip2::Caip2::Testnet,
+    );
+    let options = h.challenge().await;
+    let state = crate::ServeState {
+        auth: h.state.auth.clone(),
+        ctx: h.decision(),
+        identity: h.state.identity.clone(),
+        presence: Some(h.state.clone()),
+    };
+    for action in [
+        "challenge",
+        "assertion",
+        "cancel",
+        "approve",
+        "reject",
+        "revoke",
+        "activity",
+    ] {
+        let nonce = if action == "activity" {
+            crate::routes::SESSION_ACTIVITY_NONCE
+        } else {
+            &h.entry.approval_nonce
+        };
+        let uri = if action == "activity" {
+            "/session/activity".to_owned()
+        } else {
+            format!("/approval/{nonce}/{action}")
+        };
+        // Header-only actions do not extract a request body. Parsed bodies retain their limit.
+        let defects: &[&str] = if matches!(action, "challenge" | "assertion" | "cancel" | "approve")
+        {
+            &["cookie", "csrf", "proof", "host", "origin", "body"]
+        } else {
+            &["cookie", "csrf", "proof", "host", "origin"]
+        };
+        for &defect in defects {
+            let mut request = Request::builder().method("POST").uri(&uri);
+            for (key, value) in [
+                (
+                    "host",
+                    if defect == "host" {
+                        "wrong.example:4100".to_owned()
+                    } else {
+                        "localhost:4100".to_owned()
+                    },
+                ),
+                (
+                    "origin",
+                    if defect == "origin" {
+                        "http://wrong.example:4100".to_owned()
+                    } else {
+                        "http://localhost:4100".to_owned()
+                    },
+                ),
+                (
+                    "cookie",
+                    if defect == "cookie" {
+                        "wrong=invalid".to_owned()
+                    } else {
+                        h.cookie.clone()
+                    },
+                ),
+                (
+                    "x-session-proof",
+                    if defect == "proof" {
+                        "invalid".to_owned()
+                    } else {
+                        h.session.session_proof.to_hex()
+                    },
+                ),
+                (
+                    "x-stellar-approval-csrf",
+                    if defect == "csrf" {
+                        "invalid".to_owned()
+                    } else {
+                        compute_csrf(&h.session.csrf_key, nonce)
+                    },
+                ),
+                ("content-type", "application/json".to_owned()),
+            ] {
+                request = request.header(key, value);
+            }
+            let body = if defect == "body" {
+                "x".repeat(1_048_577)
+            } else {
+                "{}".to_owned()
+            };
+            let response = crate::build_router(state.clone(), "127.0.0.1:4100".parse().unwrap())
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status().as_u16(),
+                match defect {
+                    "cookie" => 404,
+                    "host" => 421,
+                    "body" => 413,
+                    _ => 403,
+                },
+                "{action}/{defect}"
+            );
+            h.no_consent();
+        }
+    }
+    let old = Request::builder()
+        .method("POST")
+        .uri(format!("/approval/{}/approve", h.entry.approval_nonce))
+        .header("host", "localhost:4100")
+        .header("origin", "http://localhost:4100")
+        .header("cookie", &h.cookie)
+        .header("x-session-proof", h.session.session_proof.to_hex())
+        .header(
+            "x-stellar-approval-csrf",
+            compute_csrf(&h.session.csrf_key, &h.entry.approval_nonce),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"view_digest": hex::encode(stellar_agent_core::approval::approval_view_digest(&h.entry, &h.fixture.binding()).unwrap())}).to_string(),
+        ))
+        .unwrap();
+    let response = crate::build_router(state, "127.0.0.1:4100".parse().unwrap())
+        .oneshot(old)
+        .await
+        .unwrap();
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(body["error"], "approval.presence_required", "{body}");
+    for (header, expected) in [
+        ("cookie", 404),
+        ("origin", 403),
+        ("host", 421),
+        ("hostile-host", 421),
+        ("x-stellar-approval-csrf", 403),
+        ("x-session-proof", 403),
+    ] {
+        for route in ["challenge", "assertion", "cancel"] {
+            let (status, _) = h.post(route, h.signed(&options, 5), header).await;
+            assert_eq!(status.as_u16(), expected, "{route}/{header}");
+            h.no_consent();
+        }
+    }
+    let assertion = h.signed(&options, 5);
+    let (status, body) = h.post("assertion", assertion.clone(), "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "attested");
+    let store = PendingApprovalStore::open(h.fixture.store_path()).unwrap();
+    let entry = store.get(&h.entry.approval_nonce).unwrap();
+    assert_eq!(entry.attestation_version, 5);
+    assert!(entry.mainnet_presence.is_some());
+    assert_eq!(h.consent.calls().len(), 1);
+    drop(store);
+    assert_eq!(
+        h.post("assertion", assertion, "").await.1["error"],
+        "approval.presence_consumed"
+    );
+}
+
 /// A competitor holding `[::1]` on the ceremony's port makes the start
 /// refuse before any token exists: the pair binder runs with no token
 /// generated, the refusal names an unavailable family, and no token is generated
@@ -1667,6 +2275,34 @@ use stellar_agent_core::approval::mainnet_fixtures::{
 use stellar_agent_loopback_http::signed_origin::{SignedHostLayer, SignedOriginLayer};
 use test_support::{HttpsSession, HttpsSessionGate};
 
+#[tokio::test]
+#[serial_test::serial]
+async fn protected_testnet_signed_callbacks_keep_action_assertions() {
+    for action in ["reject", "revoke"] {
+        let fixture = MainnetConsentFixture::on_chain(
+            "testnet-signed-action",
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        let so = SignedOrigin::with_fixture(
+            fixture,
+            Some(Arc::new(crate::tests::CountingRevocations::new())),
+            |gate| gate,
+        );
+        let options = so.challenge().await;
+        assert_ne!(so.post(action, &json!({})).await.0, StatusCode::OK);
+        let assertion = SignedOrigin::signed(&options, 3);
+        let (status, body) = so.post(action, &assertion).await;
+        assert_eq!(status, StatusCode::OK, "{action}: {body}");
+        if action == "reject" {
+            assert_eq!(body["status"], "rejected");
+        } else {
+            assert_eq!(body["view"]["state"], "revoked");
+        }
+        assert!(so.rows("approval_attested").is_empty());
+        assert_ne!(so.post(action, &assertion).await.0, StatusCode::OK);
+    }
+}
+
 /// The `Host` a browser sends to [`SIGNED_ORIGIN`].
 const SIGNED_AUTHORITY: &str = "approve.example.invalid:8443";
 
@@ -1700,7 +2336,14 @@ impl SignedOrigin {
         access: Option<Arc<dyn crate::decision::RevocationAccess>>,
         wrap: impl FnOnce(HttpsSessionGate) -> G,
     ) -> Self {
-        let mut fixture = MainnetConsentFixture::new(name);
+        Self::with_fixture(MainnetConsentFixture::new(name), access, wrap)
+    }
+
+    fn with_fixture<G: ConsentSessionGate>(
+        mut fixture: MainnetConsentFixture,
+        access: Option<Arc<dyn crate::decision::RevocationAccess>>,
+        wrap: impl FnOnce(HttpsSessionGate) -> G,
+    ) -> Self {
         fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
         let entry = fixture.payment(600_000);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();

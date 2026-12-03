@@ -382,11 +382,11 @@ Run `stellar-agent approve gc --profile <profile>` to collect expired payloads;
 add `--include-consumed` to also collect consumed payloads before expiry.
 Consumed tombstones require independent durable consumption evidence.
 For `approve gc`, that is a receipt marked submitted and approval-consumed, a
-protected nonce marker, the mainnet Consumed state, or an MPP authorization that
+protected nonce marker, authenticated durable Consumed state, or an MPP authorization that
 is Authorized, AuthorizedWithheld, ReceiptObserved or Settled.
-Off mainnet, it is also the protected time floor at or past the expiry of a
-consumed x402 payment, rule, payment or trustline approval. Every off-mainnet
-consumer of those kinds refuses a payload whose expiry lies at or below that floor.
+On standard testnet, it is also the protected time floor at or past the expiry of a
+consumed x402 payment, rule, payment or trustline approval.
+This shortcut requires authenticated absence of retained protected origin and no protected entry evidence.
 Insertion pruning accepts receipt evidence and matching session grants.
 A library caller supplies a session grant only for an already consumed row.
 The grant binds every retained field and lasts until removal, collection,

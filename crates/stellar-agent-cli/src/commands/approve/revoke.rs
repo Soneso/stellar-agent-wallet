@@ -459,7 +459,10 @@ pub(super) mod tests {
         fn from_core(core: MainnetConsentFixture) -> Self {
             Self::from_core_of(core, ApprovedKind::Payment)
         }
-        fn from_core_of(core: MainnetConsentFixture, kind: ApprovedKind) -> Self {
+        pub(in crate::commands::approve) fn from_core_of(
+            core: MainnetConsentFixture,
+            kind: ApprovedKind,
+        ) -> Self {
             let unpublished =
                 stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::new(
                     core.name(),
@@ -2194,6 +2197,13 @@ pub(super) mod tests {
             f: &Fixture,
             signed: bool,
         ) -> (Listener, Self) {
+            Self::start_with_context(f, signed, f.context()).await
+        }
+        pub(in crate::commands::approve) async fn start_with_context(
+            f: &Fixture,
+            signed: bool,
+            context: stellar_agent_approval_ui::DecisionContext,
+        ) -> (Listener, Self) {
             let mut browser = Self::new();
             if signed {
                 let profile = f.core.authority().load_current().unwrap().profile().clone();
@@ -2205,7 +2215,7 @@ pub(super) mod tests {
                         f.core.name(),
                     )
                     .unwrap(),
-                    f.context(),
+                    context,
                 )
                 .await
                 .unwrap();
@@ -2219,7 +2229,7 @@ pub(super) mod tests {
                 let handle = stellar_agent_approval_ui::start_serve(
                     stellar_agent_approval_ui::ServeConfig::new(
                         "127.0.0.1:0".parse().unwrap(),
-                        f.context(),
+                        context,
                         sender,
                         false,
                     ),

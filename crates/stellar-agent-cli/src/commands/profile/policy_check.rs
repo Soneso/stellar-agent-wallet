@@ -147,6 +147,17 @@ pub(crate) fn guard_operator_open(name: &str, profile: &Profile) -> Result<(), E
     if !profile.chain_id.is_mainnet() {
         return Err(Envelope::err_raw(MAINNET_REQUIRED.0, MAINNET_REQUIRED.1));
     }
+    guard_consent_operator_open(name, profile)
+}
+
+/// Operator URL handoff for local consent; enrollment retains its mainnet wrapper.
+pub(crate) fn guard_consent_operator_open(
+    name: &str,
+    profile: &Profile,
+) -> Result<(), Envelope<()>> {
+    if !profile.protection_requirements().is_protected() {
+        return Err(Envelope::err_raw(MAINNET_REQUIRED.0, MAINNET_REQUIRED.1));
+    }
     let path = default_policy_dir()
         .map_err(|_| Envelope::err_raw(INPUT_UNAVAILABLE.0, INPUT_UNAVAILABLE.1))?
         .join(format!("{name}.toml"));

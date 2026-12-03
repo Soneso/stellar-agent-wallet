@@ -188,7 +188,8 @@ the integrated interfaces listed in the validation record.
 
 ## Operator-open and runtime
 
-The three `--open-by-operator` forms require a mainnet profile and a local-only policy.
+This deployment uses a mainnet profile and a local-only policy for all three `--open-by-operator` forms.
+Local consent also accepts protected Stellar Testnet profiles; credential enrollment remains mainnet-only.
 Each prints its URL on exactly one stderr line:
 
 ```text

@@ -374,15 +374,15 @@ stellar-agent approve --id <nonce> --profile <name>
 
 `approve` renders a wallet-controlled summary (the destination G- or M-strkey and asset
 are validated on deserialize so a hostile entry cannot inject terminal content).
-On testnet the operator confirms at the terminal, and the command records an
-HMAC-SHA256 attestation. On mainnet a consent also needs a fresh WebAuthn
+On standard testnet the operator confirms at the terminal, and the command records an
+HMAC-SHA256 attestation. On protected profiles consent also needs a fresh WebAuthn
 assertion, with user presence and user verification, from an approval
 credential in the owner-signed policy; terminal input and the HMAC key alone
-record no mainnet consent. The local browser or the signed approval origin obtains the signed assertion. The attestation:
+record no protected consent. The local browser obtains the signed assertion; mainnet also supports a signed approval origin. The attestation:
 
 - Is keyed by the profile's attestation key, which lives only in the keyring.
 - Binds the profile, chain, nonce, subject digest, process uid, approval kind, creation time, expiry, and approver.
-  Mainnet attestations also bind the passkey presence receipt.
+  Protected attestations also bind the passkey presence receipt.
 - Is recorded one-shot: a nonce that is expired, of the wrong kind, or already
   attested is rejected.
 - Is verified in constant time on the commit path.

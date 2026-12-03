@@ -436,7 +436,16 @@ fn recovery_retains_explicit_protection_in_every_entry() {
             let bytes = std::fs::read(&path).unwrap();
             drop(store);
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
-            assert_eq!(std::fs::read(&path).unwrap(), bytes, "open is read-only");
+            assert_eq!(
+                store.recovery_requirements(&entry.approval_nonce).unwrap(),
+                Some(context.requirements)
+            );
+            assert_eq!(store.recovery_requirements("absent").unwrap(), None);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "origin inspection and open are read-only"
+            );
             let binding = &store.payment_recovery[0];
             assert_eq!(binding.key.version, Some(1));
             assert_eq!(binding.key.protections, Some(setting));
@@ -663,6 +672,20 @@ fn legacy_recovery_normalizes_without_guessing_or_rewriting() {
                     ProtectionSetting::Standard
                 })
             );
+            let origin = store
+                .recovery_requirements(&first.approval_nonce)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                origin.chain(),
+                if case == "mainnet" {
+                    Caip2::Mainnet
+                } else {
+                    Caip2::Testnet
+                }
+            );
+            assert_eq!(origin.is_protected(), case == "mainnet");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
             store.check_payment_recovery(&first.approval_nonce).unwrap();
             store.reject(&first.approval_nonce, START + 1, 300).unwrap();
             drop(store);
@@ -1545,6 +1568,15 @@ fn payment_recovery_link_failure_refuses_only_its_payment() {
         std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
         let mut store = PendingApprovalStore::open(path.clone())
             .unwrap_or_else(|e| panic!("{case}: the store opens despite one broken link: {e}"));
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            matches!(
+                store.recovery_requirements(&first.approval_nonce),
+                Err(ApprovalError::RecoveryInconsistent)
+            ),
+            "{case}: origin refuses the broken link"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(
             matches!(
                 store.check_payment_recovery(&first.approval_nonce),

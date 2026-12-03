@@ -198,6 +198,25 @@ impl Recovery {
 }
 
 impl PendingApprovalStore {
+    /// Reads normalized recovery origin without recording expiry or granting reuse.
+    ///
+    /// # Errors
+    /// Refuses malformed provenance or an inconsistent retained link.
+    pub fn recovery_requirements(
+        &self,
+        nonce: &str,
+    ) -> Result<Option<ProtectionRequirements>, ApprovalError> {
+        self.payment_recovery
+            .iter()
+            .find(|binding| binding.nonce == nonce)
+            .map(|binding| {
+                binding.check_shape()?;
+                binding.check_link(&self.entries)?;
+                binding.key.requirements()
+            })
+            .transpose()
+    }
+
     /// Selects the original payment payload for an exact, live recovery identity.
     /// Returns absence only when no binding matches. The owned payload can be
     /// used after releasing the inbox lock. This read never records expiry.
