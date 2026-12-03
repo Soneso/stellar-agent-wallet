@@ -76,6 +76,7 @@ skill-plugin skill-deleted skill-plugin-deleted skill-plugin-rename
 skill-source-stale skill-source-cr skill-source-link skill-source-symlink skill-source-junk skill-source-dispatch
 skill-source-missing skill-source-file skill-source-thumbs skill-source-macosx
 skill-source-many-junk skill-archive-junk package-skill-script"
+CASES+=" welcome-mutations changelog-invariants changelog-test-invariants production-helper install-helper results-helper helper-self-tests"
 
 ALWAYS=(docs-style install-surface gate-tool-versions docs-reads)
 RUST=(fmt clippy rustdoc)
@@ -109,6 +110,9 @@ self-test:test-check-consolidation.py	python3 .github/scripts/test-check-consoli
 workflow-invariants	python3 .github/scripts/check-workflow-invariants.py
 self-test:test-check-coverage.py	python3 .github/scripts/test-check-coverage.py
 self-test:test-check-crates-exist.sh	bash .github/scripts/test-check-crates-exist.sh
+self-test:test-install-packages.py	python3 .github/scripts/test-install-packages.py
+self-test:test-check-production-surface.py	python3 .github/scripts/test-check-production-surface.py
+self-test:test-check-test-results.py	python3 .github/scripts/test-check-test-results.py
 self-test:test-check-docs-reads.py	python3 .github/scripts/test-check-docs-reads.py
 self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style.py
 self-test:test-check-docs-style.py-mutations	python3 .github/scripts/test-check-docs-style.py --mutations
@@ -137,6 +141,7 @@ self-test:test-take-workflow.py	python3 .github/scripts/test-take-workflow.py
 self-test:test-triage-workflow.py	python3 .github/scripts/test-triage-workflow.py
 self-test:test-validate-unsigned-archive.py	python3 .github/scripts/test-validate-unsigned-archive.py
 self-test:test-welcome-workflow.py	python3 .github/scripts/test-welcome-workflow.py
+self-test:test-welcome-workflow.py-mutations	python3 .github/scripts/test-welcome-workflow.py --mutations
 shellcheck-preflight	shellcheck -s bash .github/scripts/preflight.sh .github/scripts/test-preflight.sh
 deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh
 deploy-harness	bash scripts/deploy/test-deploy.sh
@@ -157,8 +162,7 @@ feature-on:network	cargo check -p stellar-agent-network --features mainnet-write
 proof-matrix:feature-on	python3 .github/scripts/check-proof-matrix.py --configuration feature-on --workspace
 release-shape	bash .github/scripts/release/check-host.sh
 test-support-friendbot	cargo test -p stellar-agent-test-support --no-default-features --features testnet-helpers --lib
-test-vendored-release-cfg	cargo test -p stellar-agent-smart-account --test vendored_wasm_release_cfg
-test-policy-pin-release-cfg	cargo test -p stellar-agent-core --doc policy::pin
+production-surface	python3 .github/scripts/check-production-surface.py
 machete	cargo machete
 deny	cargo deny check
 coverage	cargo llvm-cov --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-off.json
@@ -364,6 +368,13 @@ expect_list() {
     shift
   fi
   local extra=() argument
+  case "$CASE_NAME" in
+    ci-yml-only | release-workflow | release-rehearsal-workflow | publish-evidence-workflow)
+      extra+=(self-test:test-install-packages.py) ;;
+  esac
+  case "$CASE_NAME" in
+    ci-yml-only | release-rehearsal-workflow) extra+=(self-test:test-check-test-results.py) ;;
+  esac
   case "$CASE_NAME" in
     build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed)
       extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py) ;;
@@ -584,6 +595,9 @@ case "${1-}" in
     ;;
   *)
     if is_gate "${1-}"; then
+      if [ "${2-}" = --mutations ]; then
+        exit "$(status_of "$1 --mutations")"
+      fi
       exit "$(status_of "$1")"
     fi
     ;;
@@ -1059,11 +1073,11 @@ case_changelog_selection() {
   start_case
   edit .github/scripts/changelog.py
   expect_list "${ALWAYS[@]}" changelog self-test:test-changelog.py \
-    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py workflow-invariants self-test:test-check-workflow-invariants.py
   git checkout -q -- .github/scripts/changelog.py
   edit .github/scripts/test-changelog.py
   expect_list "${ALWAYS[@]}" changelog self-test:test-changelog.py \
-    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py
+    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py workflow-invariants self-test:test-check-workflow-invariants.py
   git checkout -q -- .github/scripts/test-changelog.py
   edit .github/workflows/changelog.yml
   expect_list "${ALWAYS[@]}" actionlint \
@@ -1200,7 +1214,71 @@ case_welcome_workflow() {
   start_case
   edit .github/workflows/welcome.yml
   expect_list "${ALWAYS[@]}" actionlint workflow-invariants self-test:test-check-workflow-invariants.py \
-    self-test:test-welcome-workflow.py
+    self-test:test-welcome-workflow.py self-test:test-welcome-workflow.py-mutations
+}
+
+case_welcome_mutations() {
+  local status
+  for status in 0 1; do
+    CASE_NAME="welcome-mutations-$status"
+    start_run_case
+    edit .github/scripts/test-welcome-workflow.py
+    write_shim "$BIN/jq" jq plain
+    printf '%s\n' '.github/scripts/test-welcome-workflow.py=0' \
+      ".github/scripts/test-welcome-workflow.py --mutations=$status" >>"$STATE/status"
+    run_preflight
+    expect_line "- \`python3 .github/scripts/test-welcome-workflow.py\`: exit 0"
+    expect_line "- \`python3 .github/scripts/test-welcome-workflow.py --mutations\`: exit $status"
+    grep -q ", $status failed," "$CASE_DIR.out" || fail "welcome failure count differs"
+    assert_clean_calls
+  done
+}
+
+case_changelog_invariants() { case_changelog_selection; }
+
+case_changelog_test_invariants() {
+  start_case
+  edit .github/scripts/test-changelog.py
+  expect_list "${ALWAYS[@]}" changelog self-test:test-changelog.py \
+    feature-discipline self-test:test-check-feature-discipline.py consolidation \
+    self-test:test-check-consolidation.py workflow-invariants self-test:test-check-workflow-invariants.py
+}
+
+case_helper_self_tests() {
+  local script
+  for script in test-install-packages.py test-check-production-surface.py test-check-test-results.py; do
+    CASE_NAME="helper-self-tests-$script"
+    start_case
+    edit ".github/scripts/$script"
+    expect_list "${ALWAYS[@]}" feature-discipline self-test:test-check-feature-discipline.py \
+      consolidation self-test:test-check-consolidation.py workflow-invariants \
+      self-test:test-check-workflow-invariants.py "self-test:$script"
+  done
+}
+
+case_production_helper() {
+  start_case
+  edit .github/scripts/check-production-surface.py
+  expect_list "${ALWAYS[@]}" feature-discipline self-test:test-check-feature-discipline.py \
+    consolidation self-test:test-check-consolidation.py workflow-invariants \
+    self-test:test-check-workflow-invariants.py self-test:test-check-production-surface.py production-surface
+}
+
+case_install_helper() {
+  start_case
+  edit .github/scripts/install-packages.sh
+  expect_list "${ALWAYS[@]}" feature-discipline self-test:test-check-feature-discipline.py \
+    consolidation self-test:test-check-consolidation.py workflow-invariants \
+    self-test:test-check-workflow-invariants.py self-test:test-install-packages.py \
+    "shellcheck-changed=shellcheck -s bash .github/scripts/install-packages.sh"
+}
+
+case_results_helper() {
+  start_case
+  edit .github/scripts/check-test-results.py
+  expect_list "${ALWAYS[@]}" feature-discipline self-test:test-check-feature-discipline.py \
+    consolidation self-test:test-check-consolidation.py workflow-invariants \
+    self-test:test-check-workflow-invariants.py self-test:test-check-test-results.py
 }
 
 case_triage_workflow() {
@@ -1764,7 +1842,7 @@ case_target_specific_edge() {
   edit crates/stellar-agent-windows-identity/src/lib.rs
   pin_packages "stellar-agent-windows-identity stellar-agent-cli stellar-agent-core stellar-agent-headless-keyring" test-helpers,test-loopback \
     crates/stellar-agent-windows-identity/src/lib.rs
-  expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on test-policy-pin-release-cfg
+  expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on production-surface
 }
 
 # Most members reach test-support through a dev-dependency path; the
@@ -1780,8 +1858,7 @@ stellar-agent-network stellar-agent-nonce stellar-agent-pool stellar-agent-sep43
 stellar-agent-sep53 stellar-agent-sep7 stellar-agent-smart-account stellar-agent-smart-account-acceptance \
 stellar-agent-stablecoin stellar-agent-toolsets-install stellar-agent-toolsets-runtime stellar-agent-x402" \
     test-helpers,test-hooks,test-loopback,verifier-registry crates/stellar-agent-test-support/src/lib.rs
-  expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on test-support-friendbot test-vendored-release-cfg \
-    test-policy-pin-release-cfg
+  expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on test-support-friendbot production-surface
 }
 
 # The acceptance member reaches sep48 only through an optional dependency,
@@ -1799,29 +1876,26 @@ case_root_manifest() {
   start_case
   edit Cargo.toml
   expect_list "${ALWAYS[@]}" self-test:test-check-install-surface.py "${RUST[@]}" test \
-    test-support-friendbot test-vendored-release-cfg test-policy-pin-release-cfg
+    test-support-friendbot production-surface
 }
 
 case_lockfile() {
   start_case
   edit Cargo.lock
-  expect_list "${ALWAYS[@]}" "${RUST[@]}" test test-support-friendbot test-vendored-release-cfg \
-    test-policy-pin-release-cfg
+  expect_list "${ALWAYS[@]}" "${RUST[@]}" test test-support-friendbot production-surface
 }
 
 case_toolchain() {
   start_case
   edit rust-toolchain.toml
-  expect_list "${ALWAYS[@]}" "${RUST[@]}" test test-support-friendbot test-vendored-release-cfg \
-    test-policy-pin-release-cfg workflow-invariants self-test:test-check-workflow-invariants.py
+  expect_list "${ALWAYS[@]}" "${RUST[@]}" test test-support-friendbot production-surface workflow-invariants self-test:test-check-workflow-invariants.py
 }
 
 case_unowned_rust_path() {
   start_case
   mkdir -p tests
   edit tests/unowned.rs
-  expect_list "${ALWAYS[@]}" "${RUST[@]}" test test-support-friendbot test-vendored-release-cfg \
-    test-policy-pin-release-cfg
+  expect_list "${ALWAYS[@]}" "${RUST[@]}" test test-support-friendbot production-surface
 }
 
 # The install-surface check reads the binstall metadata of the wallet crate
@@ -1838,8 +1912,7 @@ case_removed_member() {
   git rm -q -r crates/stellar-agent-sep53
   git commit -q -m "remove sep53"
   assert_changed crates/stellar-agent-sep53/Cargo.toml
-  expect_list "${ALWAYS[@]}" "${RUST[@]}" test test-support-friendbot test-vendored-release-cfg \
-    test-policy-pin-release-cfg
+  expect_list "${ALWAYS[@]}" "${RUST[@]}" test test-support-friendbot production-surface
 }
 
 case_untracked_test_file() {
@@ -1936,8 +2009,8 @@ case_full() {
       *) original=$((original + 1)) ;;
     esac
   done
-  if [ "$original" -ne 71 ] || [ "$added" -ne 6 ]; then
-    fail "the expected registry requires 71 original rows, 2 changelog rows, 1 classifier row, 2 consolidation rows, and 1 source row"
+  if [ "$original" -ne 74 ] || [ "$added" -ne 6 ]; then
+    fail "the expected registry requires 74 original rows, 2 changelog rows, 1 classifier row, 2 consolidation rows, and 1 source row"
   fi
   expect_list --full "${ids[@]}"
 }
@@ -1950,7 +2023,7 @@ case_vendored() {
 stellar-agent-defindex stellar-agent-dex stellar-agent-mcp stellar-agent-smart-account-acceptance \
 stellar-agent-webauthn-bridge" test-helpers,test-hooks,test-loopback \
     crates/stellar-agent-smart-account/vendor/cap85-beacon/v0.1.0/REFERENCE.md
-  expect_list "${ALWAYS[@]}" vendored-tree-check "${PACKAGE_GATES[@]}" test-vendored-release-cfg
+  expect_list "${ALWAYS[@]}" vendored-tree-check "${PACKAGE_GATES[@]}" production-surface
 }
 
 case_contracts() {
@@ -2107,9 +2180,9 @@ case_deleted_shell_script() {
 case_deleted_self_test() {
   start_case
   git rm -q .github/scripts/test-check-ref-on-main.sh .github/scripts/test-check-docs-style.py \
-    .github/scripts/test-rebuild-vendored-wasm.sh
+    .github/scripts/test-rebuild-vendored-wasm.sh .github/scripts/test-welcome-workflow.py
   assert_changed .github/scripts/test-check-ref-on-main.sh .github/scripts/test-check-docs-style.py \
-    .github/scripts/test-rebuild-vendored-wasm.sh
+    .github/scripts/test-rebuild-vendored-wasm.sh .github/scripts/test-welcome-workflow.py
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py
 }
 
@@ -2127,12 +2200,13 @@ case_unavailable_tool() {
   version=$(sed -n 's/.*actionlint_\([0-9][0-9.]*\)_linux_amd64.*/\1/p' .github/workflows/install-surface.yml)
   [ -n "$version" ] || fail "install-surface.yml pins no actionlint archive"
   expect_line "- \`actionlint\`: unavailable (actionlint: brew install actionlint, or the $version release archive for your platform (actionlint_${version}_<os>_<arch>.tar.gz))"
-  expect_end 1 "preflight: 8 gates run, 0 failed, 3 unavailable"
+  expect_end 1 "preflight: 10 gates run, 0 failed, 3 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
     "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" \
     "python3 .github/scripts/check-consolidation.py base main" \
     "python3 .github/scripts/test-check-consolidation.py --mutations" \
     "python3 .github/scripts/check-workflow-invariants.py" \
+    "python3 .github/scripts/test-install-packages.py" "python3 .github/scripts/test-check-test-results.py" \
     "python3 .github/scripts/test-check-workflow-invariants.py"
   assert_clean_calls
 }
@@ -2151,11 +2225,12 @@ case_missing_pyyaml() {
   hint='python3 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && export PATH=$PWD/.venv/bin:$PATH'
   expect_line "- \`python3 .github/scripts/check-workflow-invariants.py\`: unavailable (yaml: $hint)"
   expect_line "- \`python3 .github/scripts/test-check-workflow-invariants.py\`: unavailable (yaml: $hint)"
-  expect_end 1 "preflight: 7 gates run, 0 failed, 4 unavailable"
+  expect_end 1 "preflight: 9 gates run, 0 failed, 4 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
     "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" "actionlint" \
     "python3 .github/scripts/check-consolidation.py base main" \
-    "python3 .github/scripts/test-check-consolidation.py --mutations"
+    "python3 .github/scripts/test-check-consolidation.py --mutations" \
+    "python3 .github/scripts/test-install-packages.py" "python3 .github/scripts/test-check-test-results.py"
   assert_clean_calls
 }
 
@@ -2190,12 +2265,14 @@ case_gate_count_pinning() {
 case_exit_aggregation() {
   run_exit_aggregation
   expect_line "- \`actionlint\`: exit 3"
-  expect_end 1 "preflight: 11 gates run, 1 failed, 2 unavailable"
+  expect_end 1 "preflight: 13 gates run, 1 failed, 2 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
     "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" "actionlint" \
     "python3 .github/scripts/check-consolidation.py base main" \
     "python3 .github/scripts/test-check-consolidation.py --mutations" \
-    "python3 .github/scripts/check-workflow-invariants.py" "python3 .github/scripts/test-check-docs-style.py" \
+    "python3 .github/scripts/check-workflow-invariants.py" \
+    "python3 .github/scripts/test-install-packages.py" "python3 .github/scripts/test-check-test-results.py" \
+    "python3 .github/scripts/test-check-docs-style.py" \
     "python3 .github/scripts/test-check-docs-style.py --mutations" \
     "python3 .github/scripts/test-check-workflow-invariants.py"
   assert_clean_calls
@@ -2225,19 +2302,21 @@ case_table() {
       "- \`python3 .github/scripts/check-consolidation.py base main\`: exit 0" \
       "- \`python3 .github/scripts/test-check-consolidation.py --mutations\`: exit 0" \
       "- \`python3 .github/scripts/check-workflow-invariants.py\`: exit 0" \
+      "- \`python3 .github/scripts/test-install-packages.py\`: exit 0" \
+      "- \`python3 .github/scripts/test-check-test-results.py\`: exit 0" \
       "- \`python3 .github/scripts/test-check-docs-style.py\`: exit 0" \
       "- \`python3 .github/scripts/test-check-docs-style.py --mutations\`: exit 0" \
       "- \`python3 .github/scripts/test-check-workflow-invariants.py\`: exit 0" \
       "- \`.github/scripts/test-mpp-interop.sh\`: not run (--full; needs Node $node and Corepack)" \
       "- \`.github/scripts/test-sdk-v17-interop.sh\`: not run (--full; needs Node $node and Corepack)" \
-      "preflight: 11 gates run, 1 failed, 2 unavailable"
+      "preflight: 13 gates run, 1 failed, 2 unavailable"
   } >"$CASE_DIR.expected-table"
   if ! diff -u "$CASE_DIR.expected-table" "$CASE_DIR.table" >&2; then
     fail "the table differs"
   fi
   rows=$(grep -c '^- ' "$CASE_DIR.table" || true)
-  if [ "$rows" -ne 15 ]; then
-    fail "the table holds $rows rows, expected 15"
+  if [ "$rows" -ne 17 ]; then
+    fail "the table holds $rows rows, expected 17"
   fi
   # shellcheck disable=SC2016 # The backticks are literal row characters.
   if grep '^- ' "$CASE_DIR.table" |
@@ -2613,6 +2692,8 @@ MUTATION_CONTROLS="nextest-config changelog-fragments changelog-workflow changel
 MUTATION_CONTROLS+=" remote-web remote-web-deleted remote-non-web build-path build-workspace build-renamed target-build-path target-build-workspace target-build-renamed quick-selection quick-return quick-order quick-base quick-changed quick-full-conflict quick-base-conflict feature-discipline-fetch"
 MUTATION_CONTROLS+=" build-renamed-direct build-renamed-inherited target-build-renamed-direct target-build-renamed-inherited quick-stderr quick-base-main-conflict quick-full-first-conflict"
 MUTATION_CONTROLS+=" skill-source-selection skill-plugin-selection skill-archive-selection"
+MUTATION_CONTROLS+=" welcome-mutations welcome-shim changelog-invariants changelog-test-invariants"
+MUTATION_CONTROLS+=" production-helper install-helper results-helper production-proof-selection"
 
 # Prints the existing case that pins mutation control $1, then the message of
 # the assertion that must end the case log on the mutant.
@@ -2621,6 +2702,12 @@ mutation_case() {
   local end="the run exited 0, expected 1 with the last line 'preflight:" floors
   local end1="the run exited 1, expected 1 with the last line 'preflight:"
   case "$1" in
+    welcome-mutations) echo "welcome-mutations the run printed no line '- \`python3 .github/scripts/test-welcome-workflow.py --mutations\`: exit 0'" ;;
+    welcome-shim) echo "welcome-mutations the run printed no line '- \`python3 .github/scripts/test-welcome-workflow.py --mutations\`: exit 1'" ;;
+    changelog-invariants) echo "changelog-invariants $differs" ;;
+    changelog-test-invariants) echo "changelog-test-invariants $differs" ;;
+    production-helper | install-helper | results-helper) echo "$1 $differs" ;;
+    production-proof-selection) echo "production-helper $differs" ;;
     skill-source-selection | skill-archive-selection) echo "skill $differs" ;;
     skill-plugin-selection) echo "skill-plugin $differs" ;;
     remote-web | remote-web-deleted | remote-non-web | build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed)
@@ -2650,8 +2737,8 @@ mutation_case() {
     dev-dependencies) echo "dev-dependency-edge $differs" ;;
     target-dependencies) echo "target-specific-edge $differs" ;;
     unique-gates) echo "duplicate-triggers $differs" ;;
-    failed-gate) echo "exit-aggregation $end1 11 gates run, 1 failed, 2 unavailable'" ;;
-    unavailable-gate) echo "unavailable-tool $end 8 gates run, 0 failed, 3 unavailable'" ;;
+    failed-gate) echo "exit-aggregation $end1 13 gates run, 1 failed, 2 unavailable'" ;;
+    unavailable-gate) echo "unavailable-tool $end 10 gates run, 0 failed, 3 unavailable'" ;;
     fresh-coverage)
       floors=$(registry_row coverage-floors | cut -f 2)
       echo "coverage-suppression the run printed no line '- \`$floors\`:" \
@@ -2666,6 +2753,24 @@ mutation_case() {
 apply_mutation() {
   local file=$2
   case "$1" in
+    welcome-mutations)
+      replace_line "$file" '        select_gate self-test:test-welcome-workflow.py-mutations' '        :' ;;
+    welcome-shim) : ;;
+    changelog-invariants | changelog-test-invariants)
+      replace_line "$file" 'INVARIANT_WORKFLOWS="release publish notarize-smoke labels stale triage triage-review triage-sweep welcome coverage release-rehearsal ci vendored-wasm testnet install-surface take changelog"' \
+        'INVARIANT_WORKFLOWS="release publish notarize-smoke labels stale triage triage-review triage-sweep welcome coverage release-rehearsal ci vendored-wasm testnet install-surface take"' ;;
+    production-helper)
+      replace_line "$file" '    .github/scripts/check-production-surface.py) select_gate self-test:test-check-production-surface.py ;;' \
+        '    .github/scripts/check-production-surface.py) : ;;' ;;
+    install-helper)
+      replace_line "$file" '    .github/scripts/install-packages.sh) select_gate self-test:test-install-packages.py ;;' \
+        '    .github/scripts/install-packages.sh) : ;;' ;;
+    results-helper)
+      replace_line "$file" '    .github/scripts/check-test-results.py) select_gate self-test:test-check-test-results.py ;;' \
+        '    .github/scripts/check-test-results.py) : ;;' ;;
+    production-proof-selection)
+      replace_line "$file" '    .github/scripts/check-production-surface.py) select_gate production-surface ;;' \
+        '    .github/scripts/check-production-surface.py) : ;;' ;;
     skill-source-selection)
       replace_line "$file" '    skills/* | .claude-plugin/*) select_gate skill-source ;;' \
         '    .claude-plugin/*) select_gate skill-source ;;' ;;
@@ -2797,6 +2902,10 @@ run_case() {
 check_mutant_calls() {
   local floors
   set_case_paths "$1"
+  case "$2" in
+    welcome-mutations) set_case_paths welcome-mutations-0 ;;
+    welcome-shim) set_case_paths welcome-mutations-1 ;;
+  esac
   if [ -d "$STATE" ]; then
     if [ "$2" = feature-discipline-fetch ]; then
       assert_clean_calls "$(argv_record cargo fetch --locked)"
@@ -2814,6 +2923,31 @@ check_mutant_calls() {
 # Runs each mutation control $@. The pinning case passes on the clean
 # fixture. On a fresh fixture that carries the mutation, it ends with the
 # control's assertion message. An execution case also leaves a clean call log.
+run_shim_mutant_case() (
+  original=$(declare -f write_shim)
+  eval "${original/write_shim/write_unmodified_shim}"
+  # run_case invokes this override through start_run_case.
+  # shellcheck disable=SC2317,SC2329
+  write_shim() {
+    write_unmodified_shim "$@"
+    if [ "$3" = python ]; then
+      "$REAL_PYTHON" - "$1" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = '''      if [ "${2-}" = --mutations ]; then
+        exit "$(status_of "$1 --mutations")"
+      fi
+'''
+assert text.count(needle) == 1, "Python mutation status branch is missing"
+path.write_text(text.replace(needle, ""))
+PY
+    fi
+  }
+  run_case "$1"
+)
+
 run_mutations() {
   local control name message log passed=0 total=0 failures="" MUTATION_CASE_ROOT
   mkdir -p "$TMP/cases" "$TMP/logs" "$TMP/xdg"
@@ -2839,7 +2973,11 @@ run_mutations() {
       failures="$failures $control"
       continue
     fi
-    run_logged "$log.mutant.log" run_case "$name"
+    if [ "$control" = welcome-shim ]; then
+      run_logged "$log.mutant.log" run_shim_mutant_case "$name"
+    else
+      run_logged "$log.mutant.log" run_case "$name"
+    fi
     if [ "$STEP_RC" -eq 0 ] || [ "$(tail -n 1 "$log.mutant.log")" != "$message" ]; then
       echo "the mutant run did not end with '$message'" >>"$log.mutant.log"
       failures="$failures $control"
@@ -2876,7 +3014,11 @@ main() {
       # shellcheck disable=SC2086
       run_mutations $MUTATION_CONTROLS
     elif [ "$#" -eq 2 ] && mutation_case "$2" >/dev/null; then
-      run_mutations "$2"
+      case "$2" in
+        welcome-mutations) run_mutations welcome-mutations welcome-shim ;;
+        changelog-invariants) run_mutations changelog-invariants changelog-test-invariants ;;
+        *) run_mutations "$2" ;;
+      esac
     else
       usage
     fi

@@ -669,10 +669,26 @@ def windows_prebuilds(m, tmp, checker):
 
 @unit('translation-doctests')
 def translation_doctests(m, tmp, checker):
-    assert m.translate('cargo test -p stellar-agent-core --doc policy::pin') == {
+    assert m.translate('cargo test -p stellar-agent-core --doc policy::pin::read') == {
         'selection': ['-p', 'stellar-agent-core'], 'features': [],
         'edges': 'normal,build,dev', 'target': None, 'bins': [],
     }
+
+
+@unit('production-surface-build')
+def production_surface_build(m, tmp, checker):
+    records = [row for row in m.INVOCATIONS if row['source'] == '.github/scripts/check-production-surface.py']
+    assert len(records) == 1, records
+    record = records[0]
+    assert record['relied_on'] == 'off' and record['edges'] == 'normal,build', record
+    assert record['features'] == ['--no-default-features'], record
+    assert record['selection'] == ['-p', 'stellar-agent-core', '-p', 'stellar-agent-smart-account'], record
+    assert record['bins'] == [], record
+    translated = m.translate(record['command'])
+    assert translated == {key: record[key] for key in ('selection', 'features', 'edges', 'bins')} | {'target': None}, translated
+    for script in ('test-check-production-surface.py', 'test-check-test-results.py'):
+        assert m.DATA_SCRIPTS['.github/scripts/' + script], script
+    assert '.github/scripts/check-production-surface.py' not in m.DATA_SCRIPTS
 
 
 @unit('translation-dev-targets')

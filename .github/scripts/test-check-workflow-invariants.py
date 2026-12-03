@@ -216,8 +216,7 @@ python3() {
             if result.returncode != expected:
                 problems.append(f"pending entries: exit {result.returncode}, expected {expected}")
     return problems
-APT_LIBUDEV_RUN = ("        run: sudo apt-get -o Acquire::Retries=3 update && "
-                   "sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config\n")
+APT_LIBUDEV_RUN = '        timeout-minutes: 5\n        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config libnss3-tools gnome-keyring dbus\n'
 SKILL_ARCHIVE_CONDITION = "github.base_ref != 'next' && github.ref != 'refs/heads/next'"
 SKILL_ARCHIVE_IF = f"        if: {SKILL_ARCHIVE_CONDITION}\n"
 SKILL_ARCHIVE_RUN = "        run: .github/scripts/package-skill.sh --check\n"
@@ -338,21 +337,7 @@ REHEARSAL_SODIUM_STEP = (
     "      - name: Prefetch libsodium dist (Windows)\n"
     "        if: matrix.target == 'x86_64-pc-windows-msvc'\n"
 )
-REHEARSAL_PROBE_STEP = (
-    '      - name: Verify optimized Wasm identity and deployment security\n'
-    "        if: matrix.target == 'x86_64-unknown-linux-gnu'\n"
-    '        shell: bash\n'
-    '        run: |\n'
-    '          cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account \\\n'
-    '            --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg -- \\\n'
-    '            vendored_wasm_tests deployment::deploy::tests:: \\\n'
-    '            vendored_table_entries embedded_wasm_constants digest_constants \\\n'
-    '            verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes \\\n'
-    '            deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run \\\n'
-    '            deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run \\\n'
-    '            deploy_timelock_controller_dry_run deploy_policy_dry_run\n'
-    '\n'
-)
+REHEARSAL_PROBE_STEP = "      - name: Verify optimized Wasm identity and deployment security\n        if: matrix.target == 'x86_64-unknown-linux-gnu'\n        shell: bash\n        run: |\n          set -euo pipefail\n          cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account \\\n            --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg -- \\\n            vendored_wasm_tests deployment::deploy::tests:: \\\n            vendored_table_entries embedded_wasm_constants digest_constants \\\n            verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes \\\n            deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run \\\n            deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run \\\n            deploy_timelock_controller_dry_run deploy_policy_dry_run 2>&1 | tee optimized-tests.log\n          python3 .github/scripts/check-test-results.py optimized-tests.log --results 2 --expect stellar_agent_smart_account=lib --expect vendored_wasm_release_cfg=test:vendored_wasm_release_cfg --require-prefix stellar_agent_smart_account=lib=vendored_wasm_tests:: --require-prefix stellar_agent_smart_account=lib=deployment::deploy::tests:: --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=vendored_table_entries --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=embedded_wasm_constants --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=digest_constants --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=verifier_allowlist_ --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=threshold_policy_hashes --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=weighted_threshold_policy_hashes --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_smart_account_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_webauthn_verifier_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_ed25519_verifier_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_spending_limit_policy_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_timelock_controller_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_policy_dry_run\n\n"
 REHEARSAL_BUILD_STEP = (
     '      - name: Build binaries\n'
     '        shell: bash\n'
@@ -880,7 +865,7 @@ PASSING = [
         (CI, SKILL_ARCHIVE_RUN, "        run: |\n          .github/scripts/package-skill.sh --check\n", 1)]),
     ("apt-get in comments passes", [
         (TESTNET, APT_LIBUDEV_RUN,
-         "        run: |\n          # sudo apt-get update\n          true # sudo apt-get install -y libudev-dev\n", 2)]),
+         APT_LIBUDEV_RUN + "      - name: Package comment fixture\n        run: |\n          # sudo apt-get update\n          true # sudo apt-get install -y libudev-dev\n", 2)]),
     ("wrapped skill archive condition passes", [
         (CI, SKILL_ARCHIVE_IF, f"        if: ${{{{ {SKILL_ARCHIVE_CONDITION} }}}}\n", 1)]),
     ("wrapped tag cache guard passes", [
@@ -997,7 +982,7 @@ CASES = [
     ('optimized probes failure swallowed', 'rehearsal-security-probes',
      'probe step differs from the required guard and command', [
         (REHEARSAL, REHEARSAL_PROBE_STEP,
-         REHEARSAL_PROBE_STEP.replace('deploy_policy_dry_run\n', 'deploy_policy_dry_run || true\n'), 1)]),
+         REHEARSAL_PROBE_STEP.replace('2>&1 | tee optimized-tests.log\n', '2>&1 | tee optimized-tests.log || true\n'), 1)]),
     ('optimized probes jobs prefix', 'rehearsal-security-probes',
      'probe step differs from the required guard and command', [
         (REHEARSAL, REHEARSAL_PROBE_STEP,
@@ -1035,13 +1020,13 @@ CASES = [
          "  release-contracts:\n    defaults:\n      run:\n        shell: true {0}\n", 1)], 1),
     ("skill archive workflow shell bypass", "skill-archive", "skill archive check can be bypassed", [
         (CI, "name: CI\n", "name: CI\ndefaults:\n  run:\n    shell: true {0}\n", 1)]),
-    ("apt-get without retries", "apt-retries", "apt-get call lacks -o Acquire::Retries=3", [
-        (TESTNET, "sudo apt-get -o Acquire::Retries=3 install -y gnome-keyring dbus",
-         "sudo apt-get install -y gnome-keyring dbus", 2)], 2),
-    ("apt-get multiline second call without retries", "apt-retries", "apt-get call lacks -o Acquire::Retries=3", [
+    ("apt-get without retries", "apt-bounds", "direct apt-get call", [
         (TESTNET, APT_LIBUDEV_RUN,
-         "        run: |\n          sudo apt-get -o Acquire::Retries=3 update\n"
-         "          sudo apt-get install -y libudev-dev pkg-config\n", 2)], 2),
+         APT_LIBUDEV_RUN + "      - name: Direct install\n        run: sudo apt-get install -y gnome-keyring dbus\n", 2)], 2),
+    ("apt-get multiline second call without retries", "apt-bounds", "direct apt-get call", [
+        (TESTNET, APT_LIBUDEV_RUN,
+         APT_LIBUDEV_RUN + "      - name: Direct calls\n        run: |\n          sudo apt-get -o Acquire::Retries=3 update\n"
+         "          sudo apt-get install -y libudev-dev pkg-config\n", 2)], 4),
     ("CI pull request branches without main", "ci-triggers", "pull_request branches must include main", [
         (CI, "  pull_request:\n    branches: [main, next]\n",
          "  pull_request:\n    branches: [next]\n", 1)], 1),
@@ -1831,7 +1816,7 @@ CASES = [
     ("rehearsal job ID that reads the workflow token", "rehearsal-credentials",
      "release-rehearsal.yml:${{ github.token }}: rehearsal-credentials: "
      "an expression reads the workflow token: github.token", [
-        (REHEARSAL, "  build:\n", "  '${{ github.token }}':\n", 1)], 6),
+        (REHEARSAL, "  build:\n", "  '${{ github.token }}':\n", 1)], 8),
     ("rehearsal step env key with an unterminated expression", "rehearsal-credentials",
      "release-rehearsal.yml:build: rehearsal-credentials: unterminated expression", [
         (REHEARSAL, REHEARSAL_SODIUM_STEP,
@@ -2327,8 +2312,8 @@ CASES.extend([
     ("classifier shallow checkout", "docs-classifier", "full history", [
         (COVERAGE, "          fetch-depth: 0\n", "          fetch-depth: 1\n", 1)]),
     ("docs-tests cache saves", "docs-classifier", "never save", [
-        (CI, "          shared-key: test\n          save-if: false\n      - name: Check the documentation reads\n",
-         "          shared-key: test\n" + CACHE_SAVE_LINE + "      - name: Check the documentation reads\n", 1)]),
+        (CI, "          shared-key: test\n          save-if: false\n      - name: Run the documentation tests, feature off\n",
+         "          shared-key: test\n" + CACHE_SAVE_LINE + "      - name: Run the documentation tests, feature off\n", 1)]),
     ("coverage changes failure ignored", "coverage-gate", "reject failed changes", [
         (COVERAGE, '          test "$CHANGES" = success\n', "", 1)]),
     ("coverage measurement missing changes", "coverage-condition", "must need changes", [
@@ -2702,7 +2687,7 @@ MUTATIONS = {
     'optimized-index': ('index = probes[0]', 'index = probes[0] + 1', ['optimized probes pass']),
     'optimized-build-selection': ('builds = [i for i, step in enumerate(steps) if step.get("name") == "Build binaries"]', 'builds = []', ['optimized probes pass']),
     'optimized-normalization': ('actual = {**steps[index], "run": self.normalized(self.run_text(steps[index])),', 'actual = {**steps[index], "run": [self.run_text(steps[index])],', ['optimized probes pass']),
-    'optimized-command-value': ('REHEARSAL_PROBE_COMMAND = "cargo test --release --locked', 'REHEARSAL_PROBE_COMMAND = "cargo test --locked', ['optimized probes pass']),
+    'optimized-command-value': ('REHEARSAL_PROBE_COMMAND = [\'set -euo pipefail\'', 'REHEARSAL_PROBE_COMMAND = [\'true\'', ['optimized probes pass']),
 
     'optimized-early-return': ('            self.report(workflow, rule, "expected exactly one optimized security probe step")\n            return', '            self.report(workflow, rule, "expected exactly one optimized security probe step")\n            pass', ['optimized probes missing']),
     'optimized-count': ('if len(probes) != 1:', 'if len(probes) < 1:', ['optimized probes duplicated']),
@@ -2842,10 +2827,10 @@ MUTATIONS = {
     "skill-archive-command": (
         'if self.run_text(step).strip() != ".github/scripts/package-skill.sh --check":', 'if False:',
         ['skill archive command removed']),
-    "apt-retries-option": (
-        'if not APT_RETRIES.search(arguments):', 'if False:',
+    "apt-bounds-direct": (
+        'if APT_GET_CALL.search(line):', 'if False:',
         ['apt-get without retries', 'apt-get multiline second call without retries']),
-    "apt-retries-comments": (
+    "apt-bounds-comments": (
         '                    for line in self.logical_lines(self.run_text(step)):\n'
         '                        line = re.split(r"(?<![^ \\t])#", line, maxsplit=1)[0]\n',
         '                    for line in self.run_text(step).splitlines():\n',
@@ -4306,7 +4291,7 @@ for job, block in TEST_BLOCKS.items():
         edits["cache-key"] = re.sub(r"shared-key: (?:feature-on|test)", "shared-key: other", block)
     if job == "test-extra":
         for label, needle in (("proof", "--configuration feature-off"), ("friendbot", "--features testnet-helpers"),
-                              ("wasm", "--test vendored_wasm_release_cfg"), ("policy", "--doc policy::pin"),
+                              ("production", "python3 .github/scripts/check-production-surface.py"),
                               ("feature-sets", 'for feature in test-helpers')):
             edits[label] = block.replace(needle, needle + "-wrong")
     if job == "feature-on-test-extra":
@@ -4618,6 +4603,155 @@ def initial_checks(tmp):
     else:
         print("ok   unmodified tree passes")
     return failures
+
+
+def delivery_step(workflow, name):
+    pattern = re.compile(r"^      - name: " + re.escape(name) + r"\n.*?(?=^      - |^  [a-z]|\Z)", re.M | re.S)
+    return live_text(workflow, pattern, name)
+
+
+CASES.append(("package attempt bound", "apt-bounds", "five-minute limit", [
+    (TESTNET, APT_LIBUDEV_RUN, APT_LIBUDEV_RUN.replace("timeout-minutes: 5", "timeout-minutes: 6"), 2)]))
+for label, before, after in (
+        ("timeout removed", "timeout --signal=TERM --kill-after=5s 120s ", ""),
+        ("privilege order", "sudo timeout", "timeout sudo"),
+        ("retry option", "Acquire::Retries=3", "Acquire::Retries=0"),
+        ("update removed", "update\n", "--version\n"),
+        ("attempt count", "for attempt in 1 2;", "for attempt in 1 2 3;")):
+    CASES.append((f"package {label}", "apt-bounds", "attempt body differs", [
+        (".github/scripts/install-packages.sh", before, after, 2 if label == "retry option" else 1)]))
+CASES.extend([
+    ("package publish checkout", "apt-bounds", "required arguments", [
+        (PUBLISH, '$GITHUB_WORKSPACE/wf/.github/scripts/install-packages.sh',
+         '$GITHUB_WORKSPACE/src/.github/scripts/install-packages.sh', 2)]),
+    ("package merged arguments", "apt-bounds", "required arguments", [
+        (TESTNET, APT_LIBUDEV_RUN, APT_LIBUDEV_RUN.replace(" libnss3-tools", ""), 2)]),
+    ("package extra workflow", "apt-bounds", "direct apt-get call", [
+        (CACHE_FIXTURE, CACHE_FIXTURE_TEXT, "name: Fixture\non: [push]\njobs:\n  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: sudo apt-get update\n", 1)]),
+])
+RELEASE_SHAPE_BLOCK = live_text(CI, re.compile(r"^  release-shape:\n.*?(?=^  [a-z])", re.M | re.S), "release shape")
+RELEASE_SHAPE_CACHE_BLOCK = re.search(r"^      - uses: Swatinem/rust-cache@.*?save-if: [^\n]*\n", RELEASE_SHAPE_BLOCK, re.M | re.S)[0]
+for label, cache in (
+        ("release-shape cache contract", ""),
+        ("release-shape cache duplicate", RELEASE_SHAPE_CACHE_BLOCK * 2),
+        ("release-shape cache debug key", RELEASE_SHAPE_CACHE_BLOCK.replace("shared-key: release-shape", "shared-key: test")),
+        ("release-shape cache broad prefix", RELEASE_SHAPE_CACHE_BLOCK.replace("prefix-key: release-shape", "prefix-key: test")),
+        ("release-shape cache main save", RELEASE_SHAPE_CACHE_BLOCK.replace("refs/heads/next", "refs/heads/main")),
+        ("release-shape cache PR save", RELEASE_SHAPE_CACHE_BLOCK.replace("'push'", "'pull_request'"))):
+    CASES.append((label, "release-shape-cache", "one isolated next-push cache", [
+        (CI, RELEASE_SHAPE_BLOCK, RELEASE_SHAPE_BLOCK.replace(RELEASE_SHAPE_CACHE_BLOCK, cache), 1)]))
+DOC_READ_STEP = "      - name: Check the documentation reads\n        run: python3 .github/scripts/check-docs-reads.py\n"
+DOC_TEST_STEP = delivery_step(CI, "Run the documentation tests, feature off")
+CASES.extend([
+    ("single documentation read gate", "documentation-read-gate", "sole unconditional", [
+        (CI, DOC_TEST_STEP, DOC_READ_STEP + DOC_TEST_STEP, 1)]),
+    ("retained documentation read gate", "documentation-read-gate", "sole unconditional", [
+        (CI, DOC_READ_STEP, "", 1)]),
+    ("production helper profile", "production-surface", "metadata consumer body differs", [
+        (".github/scripts/check-production-surface.py", '"CARGO_PROFILE_DEV_DEBUG": "0"', '"CARGO_PROFILE_DEV_DEBUG": "2"', 1)]),
+])
+for name in ("Headless keyring and Windows identity suites", "Audit-log regression (stellar-agent-core)",
+             "Approval + toolset-grant store persist regression (stellar-agent-core)",
+             "MPP authorization-store regression", "Smart-account wire-code suite", "MCP rule-tool suite (audit path end-to-end)"):
+    block = delivery_step(CI, name)
+    for defect, changed in (
+            ("guard", re.sub(r"^          python3 .*check-test-results.py.*\n", "", block, flags=re.M)),
+            ("pipefail", block.replace("set -euo pipefail", "set -eu")),
+            ("masked status", re.sub(r"(2>&1 \| tee [^\n]+)", r"\1 || true", block)),
+            ("timeout", block.replace("timeout 600 ", "")),
+            ("count", block.replace("--results 1", "--results 3").replace("--results 2", "--results 3")),
+            ("binary", block.replace("--expect stellar_agent_", "--expect foreign_"))):
+        label = "executed test guards" if name.startswith("Headless") and defect == "guard" else f"executed {name} {defect}"
+        CASES.append((label, "executed-tests", "result guard differs", [(CI, block, changed, 1)]))
+    for defect, changed in (
+            ("stale log", block.replace("python3 .github/scripts/check-test-results.py ",
+                                         "python3 .github/scripts/check-test-results.py stale-")),
+            ("prefix", re.sub(r" --require-prefix [^\s]+", "", block, count=1))):
+        if changed != block:
+            CASES.append((f"executed {name} {defect}", "executed-tests", "result guard differs",
+                          [(CI, block, changed, 1)]))
+
+CASES.extend([
+    ("package unregistered helper", "apt-bounds", "unregistered package helper call", [
+        (CACHE_FIXTURE, CACHE_FIXTURE_TEXT, "name: Fixture\non: [push]\njobs:\n  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bash .github/scripts/install-packages.sh pkg-config\n", 1)]),
+    ("package missing job", "apt-bounds", "install jobs are missing", [
+        (TESTNET, "  acceptance-1:\n", "  renamed-acceptance-1:\n", 1)]),
+    ("production invocation removed", "production-surface", "one unconditional production", [
+        (CI, delivery_step(CI, "Check the production test-helper boundary"), "", 1)]),
+])
+
+PRODUCTION_STEP = delivery_step(CI, "Check the production test-helper boundary")
+for defect, changed in (
+        ("conditional", PRODUCTION_STEP.replace("        run:", "        if: false\n        run:")),
+        ("ignored error", PRODUCTION_STEP.replace("        run:", "        continue-on-error: true\n        run:")),
+        ("duplicate", PRODUCTION_STEP * 2)):
+    label = f"production invocation {defect}"
+    CASES.append((label, "production-surface", "one unconditional production", [
+        (CI, PRODUCTION_STEP, changed, 1)]))
+
+CASES.append(("contradictory mode rejection removed", "ci-result", "must reject contradictory modes", [
+    (CI_RESULT_SCRIPT, '    if docs_only == "true" and rust_inputs == "true":', '    if False:', 1)]))
+MUTATIONS["ci-result-contradiction"] = (
+    'if contradiction not in (script or ""):', 'if False:', ["contradictory mode rejection removed"])
+
+for value in ("None", "42", "True", "3.5"):
+    CASES.append((f"non-iterable classifier inputs {value}", "docs-classifier",
+                  "classify-self-tests.py must require Rust jobs", [
+        (".github/scripts/classify-docs-only.py", "RUST_INPUT_SCRIPTS = {",
+         f"RUST_INPUT_SCRIPTS = {value}\nUNUSED_INPUT_SCRIPTS = {{", 1)]))
+
+for name in ("classify-self-tests.py", "install-packages.sh", "check-production-surface.py", "check-test-results.py"):
+    label = f"protected classifier input {name} removed"
+    CASES.append((label, "docs-classifier", f"{name} must require Rust jobs", [
+        (".github/scripts/classify-docs-only.py", f'    ".github/scripts/{name}",', "", 1)]))
+    MUTATIONS[f"classifier-protection-{name}"] = (
+        'if f".github/scripts/{name}" not in protected:',
+        f'if name != "{name}" and f".github/scripts/{{name}}" not in protected:', [label])
+
+for key, needle, replacement, label in (
+        ("package-call-comparison", 'if calls != [INSTALL_STEPS[key]]:', 'if False:', "package attempt bound"),
+        ("package-unregistered", 'elif calls:', 'elif False:', "package unregistered helper"),
+        ("package-required-jobs", 'if seen != set(INSTALL_STEPS):', 'if False:', "package missing job"),
+        ("production-call-comparison", 'if calls != [expected]:', 'if False:', "production invocation removed"),
+        ("documentation-call-comparison", 'if calls != [expected] * count:', 'if False:', "single documentation read gate")):
+    MUTATIONS[key] = ("                " + needle if key == "package-call-comparison" else needle,
+                      "                " + replacement if key == "package-call-comparison" else replacement, [label])
+
+MUTATIONS["production-call-comparison"][2].extend([
+    "production invocation conditional", "production invocation ignored error", "production invocation duplicate"])
+
+for key, method, label in (
+        ("package-dispatch", "check_apt_bounds", "package attempt bound"),
+        ("cache-dispatch", "check_release_shape_cache", "release-shape cache contract"),
+        ("executed-dispatch", "check_executed_tests", "executed test guards"),
+        ("production-dispatch", "check_production_surface", "production helper profile"),
+        ("documentation-dispatch", "check_documentation_read_gate", "single documentation read gate")):
+    MUTATIONS[key] = (f"        self.{method}()", "        pass", [label])
+
+HOST_BUILD_STEP = delivery_step(CI, "Build and check the release binaries")
+CASES.append(("release-shape cache after build", "release-shape-cache", "one isolated next-push cache", [
+    (CI, RELEASE_SHAPE_BLOCK, RELEASE_SHAPE_BLOCK.replace(RELEASE_SHAPE_CACHE_BLOCK, "").replace(
+        HOST_BUILD_STEP, HOST_BUILD_STEP + RELEASE_SHAPE_CACHE_BLOCK), 1)]))
+WINDOWS_BUILD_STEP = delivery_step(CI, "Build headless keyring and Windows identity tests (unbounded compile phase)")
+WINDOWS_TEST_STEP = delivery_step(CI, "Headless keyring and Windows identity suites")
+WINDOWS_BLOCK = live_text(CI, re.compile(r"^  windows-storage:\n.*?(?=^  [a-z])", re.M | re.S), "Windows job")
+PYTHON_STEP = re.search(r"^      - uses: actions/setup-python@[^\n]+\n        with:\n          python-version: \"3.13\"\n", WINDOWS_BLOCK, re.M)[0]
+for label, changed, fragment in (
+        ("Windows compile after execution", WINDOWS_BLOCK.replace(WINDOWS_BUILD_STEP, "").replace(
+            WINDOWS_TEST_STEP, WINDOWS_TEST_STEP + WINDOWS_BUILD_STEP), "compile must precede"),
+        ("Windows missing compilation", WINDOWS_BLOCK.replace(WINDOWS_BUILD_STEP, ""), "compile must precede"),
+        ("Windows duplicate compilation", WINDOWS_BLOCK.replace(WINDOWS_BUILD_STEP, WINDOWS_BUILD_STEP * 2), "compile must precede"),
+        ("Windows Python after execution", WINDOWS_BLOCK.replace(PYTHON_STEP, "").replace(
+            WINDOWS_TEST_STEP, WINDOWS_TEST_STEP + PYTHON_STEP), "pinned Python"),
+        ("Windows missing Python", WINDOWS_BLOCK.replace(PYTHON_STEP, ""), "pinned Python"),
+        ("Windows Python version", WINDOWS_BLOCK.replace(PYTHON_STEP, PYTHON_STEP.replace('"3.13"', '"3.12"')), "pinned Python")):
+    CASES.append((label, "executed-tests", fragment, [(CI, WINDOWS_BLOCK, changed, 1)]))
+for key, needle, label in (
+        ("cache-order", 'steps.index(caches[0]) >= builds[0]', "release-shape cache after build"),
+        ("execution-order", 'builds[0] >= index', "Windows compile after execution"),
+        ("python-order", 'setup[0] >= index', "Windows Python after execution"),
+        ("python-version", 'steps[setup[0]] != TEST_RESULTS_PYTHON', "Windows Python version")):
+    MUTATIONS[key] = (needle, "False", [label])
 
 
 if __name__ == "__main__":

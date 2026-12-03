@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline regression checks for check-proof-matrix.py.
 
+Usage: test-check-proof-matrix.py [--case LABEL]
+
 Each case copies the checker into a scratch tree under TMPDIR, writes a
 fixture matrix beside it and the row source files it names, runs it on a
 fixture listing file, and checks the exit status and the message. One case
@@ -23,6 +25,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import io
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
 SCRIPT = pathlib.Path(__file__).resolve().parent / "check-proof-matrix.py"
 WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / "workflows" / "ci.yml"
@@ -191,6 +196,8 @@ pending = "row-test"
 # (label, matrix edit, lists, configuration, extra arguments, exit code,
 # message fragments)
 CASES = [
+    ("all arrays empty", lambda _: "row=[]\nclaim=[]\ncell=[]\nexcluded=[]\ndelivery=[]\n",
+     standard, "feature-off", [], 1, ["row must be a nonempty array", "claim must be a nonempty array", "cell must be a nonempty array"]),
     ("valid matrix, feature-off", same, standard, "feature-off", [], 0,
      ["holds for feature-off: 2 cells proven, 3 pending, 1 not applicable, 1 outside this build; "
       "3 refs checked"]),
@@ -363,6 +370,76 @@ CASES = [
 ]
 
 
+PENDING = '''[[row]]
+id = "cli.pay"
+surface = "cli"
+name = "pay"
+phase = "verb"
+source = "src/pay.rs"
+[[claim]]
+id = "status.view"
+family = "status"
+statement = "reports state"
+applies = ["verb"]
+[[delivery]]
+key = "view"
+change = "status views"
+[[cell]]
+claim = "status.view"
+rows = ["cli.pay"]
+pending = "view"
+'''
+for table in ("row", "claim", "cell"):
+    for form in ("missing", "empty"):
+        def without(text, table=table, form=form):
+            text = re.sub(r"^\[\[" + table + r"\]\]\n.*?(?=^\[\[|\Z)", "", text, flags=re.M | re.S)
+            return (f"{table}=[]\n" if form == "empty" else "") + text
+        CASES.append((f"{form} {table}", without, standard, "feature-off", [], 1,
+                      [f"{table} must be a nonempty array"]))
+for build in ("feature-off", "feature-on"):
+    other = "feature-on" if build == "feature-off" else "feature-off"
+    CASES.append((f"no applicability {build}", lambda _, other=other:
+                  PENDING.replace('family = "status"', f'family = "status"\nbuilds = "{other}"'),
+                  standard, build, [], 1, [f"{build}: no applicable claim/row pair"]))
+CASES.extend([
+    ("pending with supplied listing", lambda _: PENDING, standard, "feature-off", [], 0,
+     ["0 cells proven, 1 pending"]),
+    ("empty optional arrays", lambda _: 'excluded=[]\ndelivery=[]\n' + re.sub(
+        r"^\[\[delivery\]\]\n.*?(?=^\[\[)", "", PENDING, flags=re.M | re.S).replace(
+            'pending = "view"', 'not_applicable = "status is outside this surface"'),
+     standard, "feature-off", [], 0, ["1 not applicable"]),
+])
+
+
+def check_empty_ref_dispatch(failures):
+    spec = importlib.util.spec_from_file_location("matrix_dispatch", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with tempfile.TemporaryDirectory() as temporary:
+        root = pathlib.Path(temporary)
+        (root / "src").mkdir()
+        (root / "src/pay.rs").touch()
+        matrix = root / "matrix.toml"
+        matrix.write_text(PENDING)
+        for workspace in (False, True):
+            output = io.StringIO()
+            with patch.object(module, "ROOT", root), patch.object(module, "MATRIX", matrix), \
+                    patch.object(module, "cargo_listing", return_value=listing("feature-off")) as cargo, redirect_stdout(output):
+                rc = module.main(["--configuration", "feature-off", *(["--workspace"] if workspace else [])])
+            if workspace:
+                if rc != 0 or cargo.call_count != 1:
+                    failures.append(f"empty reference workspace control: exit {rc}, Cargo calls {cargo.call_count}: {output.getvalue()}")
+                elif cargo.call_args.args[1:3] != ([], True):
+                    failures.append(f"empty reference workspace arguments: {cargo.call_args}")
+            else:
+                if rc != 1 or cargo.call_count != 0:
+                    failures.append(f"empty reference dispatch: exit {rc}, Cargo calls {cargo.call_count}: {output.getvalue()}")
+                if "no references: supply --listing-file or --workspace" not in output.getvalue():
+                    failures.append(f"empty reference dispatch diagnostic: {output.getvalue()}")
+    if not failures:
+        print("ok   empty reference dispatch and workspace control")
+
+
 def run_case(root, matrix, lists, configuration, extra):
     scripts = root / ".github" / "scripts"
     scripts.mkdir(parents=True)
@@ -389,6 +466,8 @@ def run_case(root, matrix, lists, configuration, extra):
 
 def check_cases(failures):
     for label, edit, lists, configuration, extra, want_rc, fragments in CASES:
+        if len(sys.argv) == 3 and sys.argv[1] == "--case" and label != sys.argv[2]:
+            continue
         with tempfile.TemporaryDirectory() as tmp:
             rc, output = run_case(pathlib.Path(tmp), edit(MATRIX), lists, configuration, extra)
         missing = [fragment for fragment in fragments if fragment not in output]
@@ -438,6 +517,18 @@ def check_ci_features(failures):
 
 def main():
     failures = []
+    selected = len(sys.argv) == 3 and sys.argv[1] == "--case"
+    if len(sys.argv) != 1 and (not selected or sys.argv[2] not in
+                             [case[0] for case in CASES] + ["empty reference dispatch"]):
+        print("usage: test-check-proof-matrix.py [--case LABEL]", file=sys.stderr)
+        return 2
+    if len(sys.argv) == 1 or (selected and sys.argv[2] == "empty reference dispatch"):
+        check_empty_ref_dispatch(failures)
+    if len(sys.argv) == 1:
+        for args in (["--case"], ["--unknown"], ["--case", "unknown"], ["--case", "empty reference dispatch", "extra"]):
+            result = subprocess.run([sys.executable, __file__, *args], capture_output=True, text=True)
+            if result.returncode != 2 or "usage:" not in result.stderr or "Traceback" in result.stderr:
+                failures.append(f"self-test usage {args}: exit {result.returncode}: {result.stderr}")
     check_cases(failures)
     check_usage(failures)
     check_ci_features(failures)

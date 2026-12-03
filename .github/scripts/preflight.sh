@@ -70,16 +70,13 @@ set -euo pipefail
 
 # The test features of the CI test and coverage jobs.
 OFFLINE_FEATURES=test-helpers,test-hooks,test-loopback,verifier-registry
-# The crate that embeds the vendored contract Wasm files. Its release
-# configuration test runs whenever the test packages include it.
+# The crate whose vendored sources select the tree check and package planner.
 VENDORED_CRATE=stellar-agent-smart-account
-# The crate whose policy pin doctests check its release configuration.
-POLICY_PIN_CRATE=stellar-agent-core
 # The crate whose Friendbot unit tests build with testnet-helpers alone.
 # Its library tests run whenever the test packages include it.
 TEST_SUPPORT_CRATE=stellar-agent-test-support
 # The workflows whose referenced scripts the structural invariants check reads.
-INVARIANT_WORKFLOWS="release publish notarize-smoke labels stale triage triage-review triage-sweep welcome coverage release-rehearsal ci vendored-wasm testnet install-surface take"
+INVARIANT_WORKFLOWS="release publish notarize-smoke labels stale triage triage-review triage-sweep welcome coverage release-rehearsal ci vendored-wasm testnet install-surface take changelog"
 
 die() {
   echo "preflight: $*" >&2
@@ -140,6 +137,9 @@ self-test:test-check-consolidation.py	python3 .github/scripts/test-check-consoli
 workflow-invariants	python3 .github/scripts/check-workflow-invariants.py	yaml	ci.yml	release-contracts	Check the workflow structure and the label sync
 self-test:test-check-coverage.py	python3 .github/scripts/test-check-coverage.py	-	ci.yml	release-contracts	Self-test the coverage floor gate
 self-test:test-check-crates-exist.sh	bash .github/scripts/test-check-crates-exist.sh	jq	ci.yml	release-contracts	Self-test the crates.io existence check
+self-test:test-install-packages.py	python3 .github/scripts/test-install-packages.py	-	ci.yml	release-contracts	Self-test the package installation
+self-test:test-check-production-surface.py	python3 .github/scripts/test-check-production-surface.py	-	ci.yml	release-contracts	Self-test the production surface check
+self-test:test-check-test-results.py	python3 .github/scripts/test-check-test-results.py	-	ci.yml	release-contracts	Self-test the test result check
 self-test:test-check-docs-reads.py	python3 .github/scripts/test-check-docs-reads.py	-	ci.yml	release-contracts	Self-test the documentation read check
 self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style.py	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-docs-style.py-mutations	python3 .github/scripts/test-check-docs-style.py --mutations	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
@@ -168,6 +168,7 @@ self-test:test-take-workflow.py	python3 .github/scripts/test-take-workflow.py	ya
 self-test:test-triage-workflow.py	python3 .github/scripts/test-triage-workflow.py	yaml,jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
 self-test:test-validate-unsigned-archive.py	python3 .github/scripts/test-validate-unsigned-archive.py	-	ci.yml	release-contracts	Self-test the unsigned archive validation
 self-test:test-welcome-workflow.py	python3 .github/scripts/test-welcome-workflow.py	jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
+self-test:test-welcome-workflow.py-mutations	python3 .github/scripts/test-welcome-workflow.py --mutations	jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
 shellcheck-preflight	shellcheck -s bash .github/scripts/preflight.sh .github/scripts/test-preflight.sh	shellcheck	install-surface.yml	install-surface	Shellcheck the preflight
 shellcheck-changed	shellcheck -s bash	shellcheck	-	-	-
 deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh	shellcheck	ci.yml	deploy-scripts	Shellcheck the deployment scripts
@@ -189,8 +190,7 @@ feature-on:network	cargo check -p stellar-agent-network --features mainnet-write
 proof-matrix:feature-on	python3 .github/scripts/check-proof-matrix.py --configuration feature-on --workspace	cargo	ci.yml	feature-on-test-extra	Check the proof matrix
 release-shape	bash .github/scripts/release/check-host.sh	cargo,libudev	ci.yml	release-shape	Build and check the release binaries
 test-support-friendbot	cargo test -p $TEST_SUPPORT_CRATE --no-default-features --features testnet-helpers --lib	cargo	ci.yml	test-extra	Run the test-support Friendbot unit tests
-test-vendored-release-cfg	cargo test -p $VENDORED_CRATE --test vendored_wasm_release_cfg	cargo	ci.yml	test-extra	Test the vendored Wasm release configuration
-test-policy-pin-release-cfg	cargo test -p $POLICY_PIN_CRATE --doc policy::pin	cargo	ci.yml	test-extra	Test the policy pin release configuration
+production-surface	python3 .github/scripts/check-production-surface.py	cargo,libudev	ci.yml	test-extra	Check the production test-helper boundary
 machete	cargo machete	cargo,cargo-machete	ci.yml	machete	Check for unused dependencies
 deny	cargo deny check	cargo,cargo-deny	ci.yml	deny	Check licenses and advisories
 coverage	cargo llvm-cov --workspace --no-default-features --features $OFFLINE_FEATURES --json --output-path cov-feature-off.json	cargo,cargo-llvm-cov	coverage.yml	coverage-off	Measure offline line coverage
@@ -354,6 +354,9 @@ select_self_tests() {
     changelog.d/* | .github/scripts/changelog.py) select_gate self-test:test-changelog.py ;;
     .github/scripts/check-coverage.py) select_gate self-test:test-check-coverage.py ;;
     .github/scripts/check-crates-exist.sh) select_gate self-test:test-check-crates-exist.sh ;;
+    .github/scripts/install-packages.sh) select_gate self-test:test-install-packages.py ;;
+    .github/scripts/check-production-surface.py) select_gate self-test:test-check-production-surface.py ;;
+    .github/scripts/check-test-results.py) select_gate self-test:test-check-test-results.py ;;
     .github/scripts/check-docs-reads.py) select_gate self-test:test-check-docs-reads.py ;;
     .github/scripts/check-docs-style.py)
       select_gate self-test:test-check-docs-style.py
@@ -407,7 +410,15 @@ select_self_tests() {
     .github/workflows/triage-review.yml) select_gate self-test:test-triage-workflow.py ;;
     .github/workflows/triage-sweep.yml) select_gate self-test:test-triage-workflow.py ;;
     .github/scripts/validate-unsigned-archive.py) select_gate self-test:test-validate-unsigned-archive.py ;;
-    .github/workflows/welcome.yml) select_gate self-test:test-welcome-workflow.py ;;
+    .github/workflows/welcome.yml)
+      select_gate self-test:test-welcome-workflow.py
+      select_gate self-test:test-welcome-workflow.py-mutations ;;
+    .github/scripts/test-welcome-workflow.py)
+      if [ -f "$1" ]; then
+        select_gate self-test:test-welcome-workflow.py
+        select_gate self-test:test-welcome-workflow.py-mutations
+      fi
+      ;;
     .github/scripts/test-check-docs-style.py)
       if [ -f "$1" ]; then
         select_gate self-test:test-check-docs-style.py
@@ -489,6 +500,15 @@ select_for_path() {
       select_gate inbox-js
       ;;
   esac
+  case "$path" in
+    .github/scripts/check-production-surface.py) select_gate production-surface ;;
+  esac
+  case "$path" in
+    .github/workflows/ci.yml | .github/workflows/coverage.yml | .github/workflows/release.yml | .github/workflows/release-rehearsal.yml | .github/workflows/publish.yml | .github/workflows/testnet.yml) select_gate self-test:test-install-packages.py ;;
+  esac
+  case "$path" in
+    .github/workflows/ci.yml | .github/workflows/release-rehearsal.yml) select_gate self-test:test-check-test-results.py ;;
+  esac
   select_self_tests "$path"
   case "$path" in
     .github/scripts/preflight.sh | .github/scripts/test-preflight.sh) select_gate shellcheck-preflight ;;
@@ -568,13 +588,12 @@ PY
 }
 
 # Replaces clippy, rustdoc, and test commands with per-package commands when
-# every changed Rust path belongs to a workspace member. Selects each release
-# configuration test, and the Friendbot unit tests of the test-support crate,
-# when the packages include its crate or the workspace command applies.
+# every changed Rust path belongs to a workspace member. Selects the production
+# boundary proof and Friendbot tests when their packages or the workspace apply.
 plan_rust_gates() {
-  local clippy rustdoc command vendored policy_pin test_support on_clippy on_doc on_test
+  local clippy rustdoc command production_surface test_support on_clippy on_doc on_test
   # Any planner failure, an unexpected exception included, exits 2.
-  python3 - "$OFFLINE_FEATURES" "$VENDORED_CRATE" "$POLICY_PIN_CRATE" "$TEST_SUPPORT_CRATE" "$SCRATCH/rust" \
+  python3 - "$OFFLINE_FEATURES" "$VENDORED_CRATE" "$TEST_SUPPORT_CRATE" "$SCRATCH/rust" \
     >"$SCRATCH/plan" <<'PY' || exit 2
 import pathlib
 import posixpath
@@ -584,9 +603,8 @@ import tomllib
 
 offline_features = sys.argv[1].split(",")
 vendored_crate = sys.argv[2]
-policy_pin_crate = sys.argv[3]
-test_support_crate = sys.argv[4]
-with open(sys.argv[5], "rb") as stream:
+test_support_crate = sys.argv[3]
+with open(sys.argv[4], "rb") as stream:
     changed = [path.decode("utf-8", "surrogateescape") for path in stream.read().split(b"\0") if path]
 
 
@@ -635,11 +653,10 @@ def owner(path):
     return names.get(max(containing, key=len)) if containing else None
 
 
-# The output has nine lines: clippy, rustdoc, and test commands; three
+# The output has eight lines: clippy, rustdoc, and test commands; two
 # fixed-command test flags; then feature-on clippy, rustdoc, and test
-# commands. The flags are 1 when applicable, else 0, ordered as vendored
-# release configuration, policy pin release configuration, and test-support
-# Friendbot tests.
+# commands. The flags are 1 when applicable, else 0, ordered as the production
+# boundary proof and test-support Friendbot tests.
 # Empty command lines retain the workspace commands.
 owners = []
 for path in changed:
@@ -648,7 +665,6 @@ for path in changed:
         print()
         print()
         print()
-        print(1)
         print(1)
         print(1)
         print()
@@ -716,8 +732,7 @@ print('RUSTDOCFLAGS="-D warnings" ' + shlex.join(["cargo", "doc", "--no-deps", *
                                                   *feature_args]))
 command = ["cargo", "test", *packages]
 print(shlex.join(command + ["--no-default-features"] + (["--features", ",".join(features)] if features else [])))
-print(1 if vendored_crate in selected else 0)
-print(1 if policy_pin_crate in selected else 0)
+print(1 if vendored_crate in selected or "stellar-agent-core" in selected else 0)
 print(1 if test_support_crate in selected else 0)
 on_features = (["mainnet-write"] if "mainnet-write" in declared else []) + all_features
 on_args = ["--features", ",".join(on_features)] if on_features else []
@@ -728,8 +743,8 @@ print(shlex.join(command + (["--features", ",".join(on_test)] if on_test else []
 PY
   {
     IFS= read -r clippy && IFS= read -r rustdoc &&
-      IFS= read -r command && IFS= read -r vendored &&
-      IFS= read -r policy_pin && IFS= read -r test_support &&
+      IFS= read -r command && IFS= read -r production_surface &&
+      IFS= read -r test_support &&
       IFS= read -r on_clippy && IFS= read -r on_doc && IFS= read -r on_test
   } <"$SCRATCH/plan"
   if [ -n "$command" ]; then
@@ -746,11 +761,8 @@ PY
     find_gate feature-on:test
     REG_CMD[GATE]=$on_test
   fi
-  if [ "$vendored" = 1 ]; then
-    select_gate test-vendored-release-cfg
-  fi
-  if [ "$policy_pin" = 1 ]; then
-    select_gate test-policy-pin-release-cfg
+  if [ "$production_surface" = 1 ]; then
+    select_gate production-surface
   fi
   if [ "$test_support" = 1 ]; then
     select_gate test-support-friendbot

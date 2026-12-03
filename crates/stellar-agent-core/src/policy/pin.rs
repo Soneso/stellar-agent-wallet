@@ -43,12 +43,7 @@
 //! use stellar_agent_core::policy::pin::read;
 //! ```
 //!
-//! The fixture writer is public only with `test-helpers`:
-//!
-#![cfg_attr(not(feature = "test-helpers"), doc = "```compile_fail,E0432")]
-#![cfg_attr(feature = "test-helpers", doc = "```")]
-//! use stellar_agent_core::policy::pin::write_for_test;
-//! ```
+//! The fixture writer is public only with `test-helpers`.
 //!
 //! # Absent versus malformed
 //!

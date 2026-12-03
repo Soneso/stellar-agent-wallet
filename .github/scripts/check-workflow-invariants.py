@@ -136,6 +136,7 @@ The check fails when any of these holds:
   ``pull_request_target`` triggers lacks ``save-if`` equal to
   ``CACHE_SAVE_CONDITION`` after the check strips one enclosing ``${{ }}``, or boolean ``false``.
   Only ci.yml's test and feature-on-test accept the additional matrix.shard == 1 condition.
+  Its release-shape job requires the additional refs/heads/next restriction.
   Feature-on clippy and rustdoc jobs must only restore the shared feature-on cache.
 - ``ci-result``: the aggregate lacks its base-specific name, complete dependencies,
   matching script job set, cancellation guard, always-run result check, or exact environment.
@@ -326,8 +327,16 @@ runs the function.
   archive step is missing, duplicated, allowed to fail, uses another command,
   or has a condition that differs from ``SKILL_ARCHIVE_CONDITION``.
   Its effective shell must be unset or ``bash``.
-- ``apt-retries``: an ``apt-get`` call in any workflow's ``run:`` block lacks
-  ``-o Acquire::Retries=3``. Each call is checked separately; comments are ignored.
+- ``apt-bounds``: a workflow calls apt-get directly, or its package helper call,
+  arguments, platform guard, five-minute step limit, or root-owned attempt body differs.
+  Comments are ignored. Both workflow filename extensions are checked.
+- ``release-shape-cache``: the isolated next-push cache is missing, duplicated,
+  changed, or placed after the build.
+- ``production-surface``: the normal build, metadata consumers, or unconditional
+  CI proof call differs from its reviewed contract.
+- ``executed-tests``: a Windows result guard differs, compilation follows execution,
+  or pinned Python 3.13 is absent or follows a guard.
+- ``documentation-read-gate``: the sole unconditional release-contracts read check differs.
 - ``ci-triggers``: ``ci.yml`` lacks ``push``, a ``pull_request`` branch list
   containing ``main``, or ``workflow_dispatch`` without inputs, or adds an
   event that requires re-evaluating the archive condition.
@@ -353,6 +362,7 @@ runs the function.
 """
 
 import ast
+import hashlib
 import fnmatch
 import pathlib
 import re
@@ -534,7 +544,30 @@ COVERAGE_CANCEL_RUN = "exit 1"
 # expression of the workflow reads a secret or the workflow token.
 REHEARSAL_WORKFLOW = "release-rehearsal.yml"
 REHEARSAL_PROBE_NAME = "Verify optimized Wasm identity and deployment security"
-REHEARSAL_PROBE_COMMAND = "cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg -- vendored_wasm_tests deployment::deploy::tests:: vendored_table_entries embedded_wasm_constants digest_constants verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run deploy_timelock_controller_dry_run deploy_policy_dry_run"
+REHEARSAL_PROBE_COMMAND = ['set -euo pipefail',
+ 'cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account --features '
+ 'test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg -- vendored_wasm_tests '
+ 'deployment::deploy::tests:: vendored_table_entries embedded_wasm_constants digest_constants '
+ 'verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes deploy_smart_account_dry_run '
+ 'deploy_webauthn_verifier_dry_run deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run '
+ 'deploy_timelock_controller_dry_run deploy_policy_dry_run 2>&1 | tee optimized-tests.log',
+ 'python3 .github/scripts/check-test-results.py optimized-tests.log --results 2 --expect '
+ 'stellar_agent_smart_account=lib --expect vendored_wasm_release_cfg=test:vendored_wasm_release_cfg '
+ '--require-prefix stellar_agent_smart_account=lib=vendored_wasm_tests:: --require-prefix '
+ 'stellar_agent_smart_account=lib=deployment::deploy::tests:: --require-prefix '
+ 'vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=vendored_table_entries --require-prefix '
+ 'vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=embedded_wasm_constants --require-prefix '
+ 'vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=digest_constants --require-prefix '
+ 'vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=verifier_allowlist_ --require-prefix '
+ 'vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=threshold_policy_hashes --require-prefix '
+ 'vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=weighted_threshold_policy_hashes --require-prefix '
+ 'vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_smart_account_dry_run --require-prefix '
+ 'vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_webauthn_verifier_dry_run --require-prefix '
+ 'vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_ed25519_verifier_dry_run --require-prefix '
+ 'vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_spending_limit_policy_dry_run '
+ '--require-prefix '
+ 'vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_timelock_controller_dry_run '
+ '--require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_policy_dry_run']
 
 REHEARSAL_PERMISSIONS = {"contents": "read"}
 # Shared release build and platform setup scripts.
@@ -780,6 +813,10 @@ SELFTESTS = {
         "\"$RUNNER_TEMP/feature-check/bin/python\" .github/scripts/test-check-provenance.py --mutations": "rust",
     },
     "ci.yml:release-contracts": {
+        "python3 .github/scripts/test-install-packages.py": "scripts",
+        "python3 .github/scripts/test-check-production-surface.py": "scripts",
+        "python3 .github/scripts/test-check-test-results.py": "scripts",
+
         ".github/scripts/test-publish-crates-check.sh": "scripts",
         "bash .github/scripts/test-check-no-direct-sasignersetbaselined-emit.sh": "rust",
         "bash .github/scripts/test-check-ref-on-main.sh": "scripts",
@@ -819,7 +856,8 @@ SELFTESTS = {
 CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
           'strategy': {'fail-fast': False, 'matrix': {'include': [{'shard': 1}, {'shard': 2}, {'shard': 3}]}},
           'needs': 'changes',
-          'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}",
+          'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && "
+                "needs.changes.outputs.rust_inputs != 'false' }}",
           'runs-on': 'ubuntu-24.04',
           'timeout-minutes': 90,
           'env': {'CARGO_PROFILE_TEST_DEBUG': '0'},
@@ -834,8 +872,8 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                     {'uses': 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8',
                      'with': {'toolchain': '1.100.0'}},
                     {'name': 'Install libudev (Linux hidapi)',
-                     'run': 'sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 '
-                            'install -y libudev-dev pkg-config'},
+                     'timeout-minutes': 5,
+                     'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
                     {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
                      'with': {'shared-key': 'test',
                               'save-if': "${{ github.event_name == 'push' && matrix.shard == 1 }}"}},
@@ -847,7 +885,8 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                             'matrix.shard }}/3 --profile ci'}]},
  'test-extra': {'name': 'test-extra',
                 'needs': 'changes',
-                'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}",
+                'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && "
+                      "needs.changes.outputs.rust_inputs != 'false' }}",
                 'runs-on': 'ubuntu-24.04',
                 'timeout-minutes': 90,
                 'env': {'CARGO_PROFILE_TEST_DEBUG': '0'},
@@ -862,8 +901,8 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                           {'uses': 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8',
                            'with': {'toolchain': '1.100.0'}},
                           {'name': 'Install libudev (Linux hidapi)',
-                           'run': 'sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o '
-                                  'Acquire::Retries=3 install -y libudev-dev pkg-config'},
+                           'timeout-minutes': 5,
+                           'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
                           {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
                            'with': {'shared-key': 'test', 'save-if': False}},
                           {'name': 'Run the offline doctests',
@@ -875,11 +914,8 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                           {'name': 'Run the test-support Friendbot unit tests',
                            'run': 'cargo test -p stellar-agent-test-support --no-default-features --features '
                                   'testnet-helpers --lib'},
-                          {'name': 'Test the vendored Wasm release configuration',
-                           'run': 'cargo test -p stellar-agent-smart-account --test '
-                                  'vendored_wasm_release_cfg'},
-                          {'name': 'Test the policy pin release configuration',
-                           'run': 'cargo test -p stellar-agent-core --doc policy::pin'},
+                          {'name': 'Check the production test-helper boundary',
+                           'run': 'python3 .github/scripts/check-production-surface.py'},
                           {'name': 'Check each test-support feature set',
                            'run': 'cargo check -p stellar-agent-test-support --no-default-features\n'
                                   'for feature in test-helpers testnet-helpers verifier-registry '
@@ -891,7 +927,8 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                      'strategy': {'fail-fast': False,
                                   'matrix': {'include': [{'shard': 1}, {'shard': 2}, {'shard': 3}]}},
                      'needs': 'changes',
-                     'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}",
+                     'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && "
+                           "needs.changes.outputs.rust_inputs != 'false' }}",
                      'runs-on': 'ubuntu-24.04',
                      'timeout-minutes': 90,
                      'env': {'CARGO_PROFILE_TEST_DEBUG': '0'},
@@ -906,8 +943,8 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                                {'uses': 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8',
                                 'with': {'toolchain': '1.100.0'}},
                                {'name': 'Install libudev (Linux hidapi)',
-                                'run': 'sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o '
-                                       'Acquire::Retries=3 install -y libudev-dev pkg-config'},
+                                'timeout-minutes': 5,
+                                'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
                                {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
                                 'with': {'shared-key': 'feature-on',
                                          'save-if': "${{ github.event_name == 'push' && matrix.shard == 1 "
@@ -920,7 +957,8 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                                        '--partition count:${{ matrix.shard }}/3 --profile ci'}]},
  'feature-on-test-extra': {'name': 'feature-on-test-extra',
                            'needs': 'changes',
-                           'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}",
+                           'if': "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && "
+                                 "needs.changes.outputs.rust_inputs != 'false' }}",
                            'runs-on': 'ubuntu-24.04',
                            'timeout-minutes': 90,
                            'env': {'CARGO_PROFILE_TEST_DEBUG': '0'},
@@ -936,8 +974,9 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                                      {'uses': 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8',
                                       'with': {'toolchain': '1.100.0'}},
                                      {'name': 'Install libudev (Linux hidapi)',
-                                      'run': 'sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o '
-                                             'Acquire::Retries=3 install -y libudev-dev pkg-config'},
+                                      'timeout-minutes': 5,
+                                      'run': 'bash .github/scripts/install-packages.sh libudev-dev '
+                                             'pkg-config'},
                                      {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
                                       'with': {'shared-key': 'feature-on', 'save-if': False}},
                                      {'name': 'Run the feature-on doctests',
@@ -977,7 +1016,7 @@ CI_FEATURE_JOBS = {
 # DOCS_ONLY_CONDITION, with RUST_INPUT_CONDITION for RUST_JOBS.
 # The docs-tests job runs for either reduced class under
 # DOCS_TESTS_CONDITION and runs DOCS_TESTS_COMMANDS: the documentation
-# read check and the registry tests in the feature states of test and
+# registry tests in the feature states of test and
 # feature-on-test.
 DOCS_ONLY_SKIPPED_JOBS = ("clippy", "doc", "feature-on-clippy", "feature-on-doc",
                           "release-shape")
@@ -992,7 +1031,6 @@ DOCS_TESTS_JOB = "docs-tests"
 DOCS_TESTS_CONDITION = ("!cancelled() && (needs.changes.outputs.docs_only == 'true'"
                         " || needs.changes.outputs.rust_inputs == 'false')")
 DOCS_TESTS_COMMANDS = (
-    "python3 .github/scripts/check-docs-reads.py",
     "python3 .github/scripts/run-docs-tests.py --no-default-features "
     "--features test-helpers,test-hooks,test-loopback,verifier-registry",
     "python3 .github/scripts/run-docs-tests.py "
@@ -1057,7 +1095,6 @@ CROSS_CALL = re.compile(COMMAND_WORD.format("cross") + r"(?:[ \t]+\+[^ \t]+)?[ \
 ARGUMENTS_END = re.compile(r"[;&|)`]|(?<![^ \t])#")
 ALLOWED_CARGO = {"metadata", "-V", "--version"}
 APT_GET_CALL = re.compile(COMMAND_WORD.format("apt-get") + r"(?=[ \t]|$)")
-APT_RETRIES = re.compile(r"(?:^|[ \t])-o[ \t]+Acquire::Retries=3(?=[ \t]|$)")
 NO_VERIFY_CARGO = {"package", "publish"}
 # A shell operator on a line that holds a check, which could chain the check,
 # skip it, or discard its result.
@@ -1091,6 +1128,181 @@ NAMED_PROPERTY = re.compile(r"\s*\.\s*([A-Za-z_][\w-]*)")
 VARS_CONTEXT = re.compile(r"(?<![\w.-])vars(?![\w-])", re.IGNORECASE)
 WORKFLOW_DIR = pathlib.PurePosixPath(".github/workflows")
 
+
+INSTALL_STEPS = {('ci.yml', 'clippy'): {'name': 'Install libudev (Linux hidapi)',
+                        'timeout-minutes': 5,
+                        'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('ci.yml', 'doc'): {'name': 'Install libudev (Linux hidapi)',
+                     'timeout-minutes': 5,
+                     'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('ci.yml', 'test'): {'name': 'Install libudev (Linux hidapi)',
+                      'timeout-minutes': 5,
+                      'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('ci.yml', 'test-extra'): {'name': 'Install libudev (Linux hidapi)',
+                            'timeout-minutes': 5,
+                            'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('ci.yml', 'feature-on-clippy'): {'name': 'Install libudev (Linux hidapi)',
+                                   'timeout-minutes': 5,
+                                   'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('ci.yml', 'feature-on-doc'): {'name': 'Install libudev (Linux hidapi)',
+                                'timeout-minutes': 5,
+                                'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('ci.yml', 'feature-on-test'): {'name': 'Install libudev (Linux hidapi)',
+                                 'timeout-minutes': 5,
+                                 'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('ci.yml', 'feature-on-test-extra'): {'name': 'Install libudev (Linux hidapi)',
+                                       'timeout-minutes': 5,
+                                       'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('ci.yml', 'docs-tests'): {'name': 'Install libudev (Linux hidapi)',
+                            'timeout-minutes': 5,
+                            'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('ci.yml', 'release-shape'): {'name': 'Install libudev (Linux hidapi)',
+                               'timeout-minutes': 5,
+                               'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('ci.yml', 'platform-keyring'): {'name': 'Install libudev (Linux hidapi)',
+                                  'timeout-minutes': 5,
+                                  'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config '
+                                         'gnome-keyring dbus'},
+ ('coverage.yml', 'coverage-off'): {'name': 'Install libudev (Linux hidapi)',
+                                    'timeout-minutes': 5,
+                                    'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('coverage.yml', 'coverage-on'): {'name': 'Install libudev (Linux hidapi)',
+                                   'timeout-minutes': 5,
+                                   'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('release.yml', 'build'): {'name': 'Install libudev (Linux hidapi)',
+                            'if': "matrix.target == 'x86_64-unknown-linux-gnu'",
+                            'timeout-minutes': 5,
+                            'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('release-rehearsal.yml', 'build'): {'name': 'Install libudev (Linux hidapi)',
+                                      'if': "matrix.target == 'x86_64-unknown-linux-gnu'",
+                                      'timeout-minutes': 5,
+                                      'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('release-rehearsal.yml', 'verify-crates'): {'name': 'Install libudev (Linux hidapi)',
+                                              'timeout-minutes': 5,
+                                              'run': 'bash .github/scripts/install-packages.sh libudev-dev '
+                                                     'pkg-config'},
+ ('publish.yml', 'verify'): {'name': 'Install libudev (Linux hidapi)',
+                             'timeout-minutes': 5,
+                             'run': 'bash "$GITHUB_WORKSPACE/wf/.github/scripts/install-packages.sh" libudev-dev '
+                                    'pkg-config'},
+ ('publish.yml', 'verify-install'): {'name': 'Install libudev (Linux hidapi)',
+                                     'timeout-minutes': 5,
+                                     'run': 'bash "$GITHUB_WORKSPACE/wf/.github/scripts/install-packages.sh" '
+                                            'libudev-dev pkg-config'},
+ ('testnet.yml', 'acceptance-1'): {'name': 'Install libudev (Linux hidapi)',
+                                   'timeout-minutes': 5,
+                                   'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config '
+                                          'libnss3-tools gnome-keyring dbus'},
+ ('testnet.yml', 'acceptance-2'): {'name': 'Install libudev (Linux hidapi)',
+                                   'timeout-minutes': 5,
+                                   'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config '
+                                          'libnss3-tools gnome-keyring dbus'}}
+INSTALL_BODY_SHA256 = '6b7a022df6dca7ae6cd15e56092cf456273d2933a572c345e91b76e0c43ca98e'
+PRODUCTION_BODY_SHA256 = '2b805f150aec5f0f13b0aad9840bdc89ff76c770f8db0514d46c0029674108fb'
+RELEASE_SHAPE_CACHE = {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
+ 'with': {'prefix-key': 'release-shape',
+          'shared-key': 'release-shape',
+          'save-if': "${{ github.event_name == 'push' && github.ref == 'refs/heads/next' }}"}}
+EXECUTED_TEST_STEPS = {'Headless keyring and Windows identity suites': {'name': 'Headless keyring and Windows identity suites',
+                                                  'shell': 'bash',
+                                                  'run': 'set -euo pipefail\n'
+                                                         'timeout 600 cargo test -p '
+                                                         'stellar-agent-headless-keyring -p '
+                                                         'stellar-agent-windows-identity --no-default-features '
+                                                         '--lib 2>&1 | tee test-results-identity.log\n'
+                                                         'python3 .github/scripts/check-test-results.py '
+                                                         'test-results-identity.log --results 2 --expect '
+                                                         'stellar_agent_headless_keyring=lib --expect '
+                                                         'stellar_agent_windows_identity=lib\n'},
+ 'Audit-log regression (stellar-agent-core)': {'name': 'Audit-log regression (stellar-agent-core)',
+                                               'shell': 'bash',
+                                               'run': 'set -euo pipefail\n'
+                                                      'timeout 600 cargo test -p stellar-agent-core '
+                                                      '--no-default-features --lib audit_log:: 2>&1 | tee '
+                                                      'test-results-audit.log\n'
+                                                      'python3 .github/scripts/check-test-results.py '
+                                                      'test-results-audit.log --results 1 --expect '
+                                                      'stellar_agent_core=lib --require-prefix '
+                                                      'stellar_agent_core=lib=audit_log::\n'},
+ 'Approval + toolset-grant store persist regression (stellar-agent-core)': {'name': 'Approval + toolset-grant '
+                                                                                    'store persist regression '
+                                                                                    '(stellar-agent-core)',
+                                                                            'shell': 'bash',
+                                                                            'run': 'set -euo pipefail\n'
+                                                                                   'timeout 600 cargo test -p '
+                                                                                   'stellar-agent-core '
+                                                                                   '--no-default-features --lib '
+                                                                                   '-- '
+                                                                                   'approval::store::tests::persist '
+                                                                                   'approval::toolset_grant::tests::persist '
+                                                                                   '2>&1 | tee '
+                                                                                   'test-results-persist.log\n'
+                                                                                   'python3 '
+                                                                                   '.github/scripts/check-test-results.py '
+                                                                                   'test-results-persist.log '
+                                                                                   '--results 1 --expect '
+                                                                                   'stellar_agent_core=lib '
+                                                                                   '--require-prefix '
+                                                                                   'stellar_agent_core=lib=approval::store::tests::persist '
+                                                                                   '--require-prefix '
+                                                                                   'stellar_agent_core=lib=approval::toolset_grant::tests::persist\n'},
+ 'MPP authorization-store regression': {'name': 'MPP authorization-store regression',
+                                        'shell': 'bash',
+                                        'run': 'set -euo pipefail\n'
+                                               'timeout 600 cargo test -p stellar-agent-mpp --no-default-features '
+                                               '--lib store::tests:: 2>&1 | tee test-results-mpp.log\n'
+                                               'python3 .github/scripts/check-test-results.py '
+                                               'test-results-mpp.log --results 1 --expect stellar_agent_mpp=lib '
+                                               '--require-prefix stellar_agent_mpp=lib=store::tests::\n'},
+ 'Smart-account wire-code suite': {'name': 'Smart-account wire-code suite',
+                                   'shell': 'bash',
+                                   'run': 'set -euo pipefail\n'
+                                          'timeout 600 cargo test -p stellar-agent-smart-account '
+                                          '--no-default-features --lib 2>&1 | tee test-results-smart-account.log\n'
+                                          'python3 .github/scripts/check-test-results.py '
+                                          'test-results-smart-account.log --results 1 --expect '
+                                          'stellar_agent_smart_account=lib\n'},
+ 'MCP rule-tool suite (audit path end-to-end)': {'name': 'MCP rule-tool suite (audit path end-to-end)',
+                                                 'shell': 'bash',
+                                                 'run': 'set -euo pipefail\n'
+                                                        'timeout 600 cargo test -p stellar-agent-mcp '
+                                                        '--no-default-features --lib -- tools::rules:: '
+                                                        'tools::rule_create:: 2>&1 | tee test-results-mcp.log\n'
+                                                        'python3 .github/scripts/check-test-results.py '
+                                                        'test-results-mcp.log --results 1 --expect '
+                                                        'stellar_agent_mcp=lib --require-prefix '
+                                                        'stellar_agent_mcp=lib=tools::rules:: --require-prefix '
+                                                        'stellar_agent_mcp=lib=tools::rule_create::\n'}}
+EXECUTED_TEST_BUILDS = {'Headless keyring and Windows identity suites': {'name': 'Build headless keyring and Windows identity tests '
+                                                          '(unbounded compile phase)',
+                                                  'shell': 'bash',
+                                                  'run': 'cargo test -p stellar-agent-headless-keyring -p '
+                                                         'stellar-agent-windows-identity --no-default-features '
+                                                         '--lib --no-run'},
+ 'Audit-log regression (stellar-agent-core)': {'name': 'Build core tests (unbounded compile phase)',
+                                               'shell': 'bash',
+                                               'run': 'cargo test -p stellar-agent-core --no-default-features '
+                                                      '--lib --no-run'},
+ 'Approval + toolset-grant store persist regression (stellar-agent-core)': {'name': 'Build core tests (unbounded '
+                                                                                    'compile phase)',
+                                                                            'shell': 'bash',
+                                                                            'run': 'cargo test -p '
+                                                                                   'stellar-agent-core '
+                                                                                   '--no-default-features --lib '
+                                                                                   '--no-run'},
+ 'MPP authorization-store regression': {'name': 'Build MPP tests (unbounded compile phase)',
+                                        'shell': 'bash',
+                                        'run': 'cargo test -p stellar-agent-mpp --no-default-features --lib '
+                                               '--no-run'},
+ 'Smart-account wire-code suite': {'name': 'Build smart-account tests (unbounded compile phase)',
+                                   'shell': 'bash',
+                                   'run': 'cargo test -p stellar-agent-smart-account --no-default-features --lib '
+                                          '--no-run'},
+ 'MCP rule-tool suite (audit path end-to-end)': {'name': 'Build MCP library tests (unbounded compile phase)',
+                                                 'shell': 'bash',
+                                                 'run': 'cargo test -p stellar-agent-mcp --no-default-features '
+                                                        '--lib --no-run'}}
+TEST_RESULTS_PYTHON = {'uses': 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0', 'with': {'python-version': '3.13'}}
 
 class Checker:
     def __init__(self, root):
@@ -1642,7 +1854,7 @@ class Checker:
             if source.name in WORKFLOWS:
                 doc = self.docs.get(source.name)
             else:
-                # apt-retries reports a file that does not parse.
+                # apt-bounds reports a file that does not parse.
                 try:
                     doc = yaml.safe_load(source.read_text())
                 except (OSError, yaml.YAMLError):
@@ -1673,6 +1885,8 @@ class Checker:
                         continue
                     expected = (CACHE_SAVE_CONDITION + " && matrix.shard == 1"
                                 if source.name == "ci.yml" and name in ("test", "feature-on-test")
+                                else CACHE_SAVE_CONDITION + " && github.ref == 'refs/heads/next'"
+                                if source.name == "ci.yml" and name == "release-shape"
                                 else CACHE_SAVE_CONDITION)
                     if not isinstance(value, str) or self.unwrap_expression(value) != expected:
                         self.report(f"{source.name}:{name} step {index + 1}", "cache-save-if",
@@ -1894,7 +2108,7 @@ class Checker:
             self.report(workflow, rule, "probes must immediately follow Build binaries")
         expected = {"name": REHEARSAL_PROBE_NAME,
                     "if": "matrix.target == 'x86_64-unknown-linux-gnu'",
-                    "shell": "bash", "run": [REHEARSAL_PROBE_COMMAND]}
+                    "shell": "bash", "run": REHEARSAL_PROBE_COMMAND}
         actual = {**steps[index], "run": self.normalized(self.run_text(steps[index])),
                   "if": self.unwrap_expression(steps[index].get("if", ""))}
         if actual != expected:
@@ -2639,6 +2853,11 @@ class Checker:
                              or isinstance(dependencies, list) and "changes" in dependencies)):
                 self.report(workflow, rule, f"{name} must need changes to read its outputs")
         script = self.read_script(pathlib.PurePosixPath(".github/scripts/ci-result.py"), rule)
+        contradiction = ('    if docs_only == "true" and rust_inputs == "true":\n'
+                         '        print("FAIL: contradictory DOCS_ONLY=true and RUST_INPUTS=true")\n'
+                         '        valid_mode = False\n')
+        if contradiction not in (script or ""):
+            self.report(workflow, rule, "ci-result.py must reject contradictory modes")
         docs_required = set()
         for name in sorted(expected):
             condition = self.unwrap_expression(str(jobs[name].get("if", "")))
@@ -2695,6 +2914,17 @@ class Checker:
             self.report(workflow, rule, "checkout must precede the result script with its exact environment")
 
     def check_docs_classifier(self):
+        script = self.read_script(pathlib.PurePosixPath(".github/scripts/classify-docs-only.py"), "docs-classifier")
+        try:
+            assignment = next(node for node in ast.parse(script or "").body
+                              if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
+                              and target.id == "RUST_INPUT_SCRIPTS" for target in node.targets))
+            protected = set(ast.literal_eval(assignment.value))
+        except (ValueError, SyntaxError, StopIteration, TypeError):
+            protected = set()
+        for name in ("classify-self-tests.py", "install-packages.sh", "check-production-surface.py", "check-test-results.py"):
+            if f".github/scripts/{name}" not in protected:
+                self.report("ci.yml", "docs-classifier", f"{name} must require Rust jobs")
         env = {"EVENT_NAME": "${{ github.event_name }}", "BASE_REF": "${{ github.base_ref }}",
                "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
                "HEAD_SHA": "${{ github.event.pull_request.head.sha }}", "REF": "${{ github.ref }}",
@@ -2822,21 +3052,82 @@ class Checker:
             if not isinstance(branches, list) or set(branches) != {"main", "next"}:
                 self.report("vendored-wasm.yml", "wasm-branches", f"{event} must include main and next")
 
-    def check_apt_retries(self):
+    def check_apt_bounds(self):
         directory = self.root / WORKFLOW_DIR
+        body = self.read_script(pathlib.PurePosixPath(".github/scripts/install-packages.sh"), "apt-bounds")
+        if body is None or hashlib.sha256(body.encode()).hexdigest() != INSTALL_BODY_SHA256:
+            self.report("install-packages.sh", "apt-bounds", "bounded root-owned attempt body differs")
+        seen = set()
         for path in sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")]):
             doc = self.docs.get(path.name) if path.name in WORKFLOWS else self.load(WORKFLOW_DIR / path.name)
             if not isinstance(doc, dict):
                 continue
             for name, job in (doc.get("jobs") or {}).items():
+                calls = []
                 for index, step in enumerate(job.get("steps", [])):
                     for line in self.logical_lines(self.run_text(step)):
                         line = re.split(r"(?<![^ \t])#", line, maxsplit=1)[0]
-                        for match in APT_GET_CALL.finditer(line):
-                            arguments = ARGUMENTS_END.split(line[match.end():], maxsplit=1)[0]
-                            if not APT_RETRIES.search(arguments):
-                                self.report(f"{path.name}:{name} step {index + 1}", "apt-retries",
-                                            "apt-get call lacks -o Acquire::Retries=3")
+                        if APT_GET_CALL.search(line):
+                            self.report(f"{path.name}:{name} step {index + 1}", "apt-bounds",
+                                        "direct apt-get call bypasses the package attempt bound")
+                        if "install-packages.sh" in line:
+                            calls.append(step)
+                key = (path.name, name)
+                if key in INSTALL_STEPS:
+                    seen.add(key)
+                    if calls != [INSTALL_STEPS[key]]:
+                        self.report(f"{path.name}:{name}", "apt-bounds",
+                                    "package step differs from the required arguments, guard, and five-minute limit")
+                elif calls:
+                    self.report(f"{path.name}:{name}", "apt-bounds", "unregistered package helper call")
+        if seen != set(INSTALL_STEPS):
+            self.report("workflows", "apt-bounds", "required package install jobs are missing")
+
+    def check_release_shape_cache(self):
+        job = self.job("ci.yml", "release-shape") or {}
+        steps = job.get("steps", [])
+        caches = [step for step in steps if RUST_CACHE_ACTION.match(str(step.get("uses", "")))]
+        builds = [i for i, step in enumerate(steps) if step.get("name") == "Build and check the release binaries"]
+        if (caches != [RELEASE_SHAPE_CACHE] or len(builds) != 1
+                or steps.index(caches[0]) >= builds[0]):
+            self.report("ci.yml:release-shape", "release-shape-cache", "expected one isolated next-push cache before the build")
+
+    def check_executed_tests(self):
+        job = self.job("ci.yml", "windows-storage") or {}
+        steps = job.get("steps", [])
+        setup = [i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/setup-python@")]
+        for name, expected in EXECUTED_TEST_STEPS.items():
+            matches = [i for i, step in enumerate(steps) if step.get("name") == name]
+            if len(matches) != 1 or steps[matches[0]] != expected:
+                self.report("ci.yml:windows-storage", "executed-tests", f"{name}: result guard differs")
+                continue
+            index = matches[0]
+            builds = [i for i, step in enumerate(steps) if step == EXECUTED_TEST_BUILDS[name]]
+            if len(builds) != 1 or builds[0] >= index:
+                self.report("ci.yml:windows-storage", "executed-tests", f"{name}: compile must precede timed execution")
+            if len(setup) != 1 or setup[0] >= index or steps[setup[0]] != TEST_RESULTS_PYTHON:
+                self.report("ci.yml:windows-storage", "executed-tests", "pinned Python 3.13 must precede result guards")
+
+    def check_production_surface(self):
+        body = self.read_script(pathlib.PurePosixPath(".github/scripts/check-production-surface.py"), "production-surface")
+        if body is None or hashlib.sha256(body.encode()).hexdigest() != PRODUCTION_BODY_SHA256:
+            self.report("check-production-surface.py", "production-surface", "normal build and metadata consumer body differs")
+        steps = (self.job("ci.yml", "test-extra") or {}).get("steps", [])
+        expected = {"name": "Check the production test-helper boundary",
+                    "run": "python3 .github/scripts/check-production-surface.py"}
+        calls = [step for step in steps if "check-production-surface.py" in self.run_text(step)]
+        if calls != [expected]:
+            self.report("ci.yml:test-extra", "production-surface", "expected one unconditional production boundary proof")
+
+    def check_documentation_read_gate(self):
+        for job, count in (("docs-tests", 0), ("release-contracts", 1)):
+            steps = (self.job("ci.yml", job) or {}).get("steps", [])
+            calls = [step for step in steps if "check-docs-reads.py" in self.run_text(step)
+                     and "test-check-docs-reads.py" not in self.run_text(step)]
+            expected = {"name": "Check the documentation reads",
+                        "run": "python3 .github/scripts/check-docs-reads.py"}
+            if calls != [expected] * count:
+                self.report(f"ci.yml:{job}", "documentation-read-gate", "expected the sole unconditional release-contracts documentation read check")
 
     def check_release_checks(self):
         self.check_shared_build()
@@ -2954,7 +3245,11 @@ class Checker:
     def run(self):
         for workflow in WORKFLOWS:
             self.check_workflow(workflow)
-        self.check_apt_retries()
+        self.check_apt_bounds()
+        self.check_release_shape_cache()
+        self.check_executed_tests()
+        self.check_production_surface()
+        self.check_documentation_read_gate()
         self.check_cache_save_if()
         self.check_composite_expressions()
         self.check_release_checks()

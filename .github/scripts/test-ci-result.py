@@ -30,6 +30,11 @@ CLASSIFIER = SCRIPT.with_name("classify-docs-only.py")
 # Each control replaces one needle, found once in ci-result.py, and pins the
 # named case. The mutant must exit 0, so the case's refusal assertion fails.
 CONTROLS = {
+    "contradictory-mode": (
+        "contradictory mode",
+        'if docs_only == "true" and rust_inputs == "true":',
+        'if False:',
+    ),
     "unknown-job": ("unknown job", 'ok, rule = False, "unknown job"', 'ok, rule = True, "unknown job"'),
     "missing-job": (
         "missing job",
@@ -111,6 +116,7 @@ def build_cases():
              for label, needs, mode, expected in cases]
     cases.extend([
         ("no Rust success", no_rust, "false", "false", 0),
+        ("contradictory mode", docs, "true", "true", 1),
         ("docs precedence", docs, "true", "false", 0),
         ("invalid RUST_INPUTS", full, "false", "yes", 1),
         ("empty RUST_INPUTS", full, "false", "", 1),
@@ -140,6 +146,9 @@ def run_case(script, case):
     else:
         if expected == 0:
             assert "FAIL" not in result.stdout, result.stdout
+        if label == "contradictory mode":
+            assert "contradictory DOCS_ONLY=true and RUST_INPUTS=true" in result.stdout, result.stdout
+            assert result.stdout.count("cannot select a rule with invalid DOCS_ONLY or RUST_INPUTS") == 21, result.stdout
         if label in ("docs-only success", "docs precedence"):
             for job in module.EXPECTED_JOBS - {"changes"}:
                 state = "success" if job in DOCS_REQUIRED else "skipped"

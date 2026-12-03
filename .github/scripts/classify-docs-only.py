@@ -34,6 +34,10 @@ from docs_paths import is_docs_only_path
 
 # These scripts and data must retain the jobs that consume or classify them.
 RUST_INPUT_SCRIPTS = {
+    ".github/scripts/classify-self-tests.py",  # changes: self-test selection
+    ".github/scripts/install-packages.sh",  # native build dependencies
+    ".github/scripts/check-production-surface.py",  # test-extra
+    ".github/scripts/check-test-results.py",  # windows-storage and rehearsal
     ".github/scripts/check-proof-matrix.py",  # test-extra, feature-on-test-extra
     ".github/scripts/proof-matrix.toml",  # Those jobs; crates/stellar-agent-cli/src/main.rs
     # crates/stellar-agent-smart-account/vendor/oz-ed25519-verifier/v0.7.2/build.sh
