@@ -441,7 +441,10 @@ It also refuses an approval that was never spent when its expiry lies at or belo
 Testnet x402, SEP-43 sign-only and rule approvals consult the spent record's markers.
 Testnet x402 and SEP-43 sign-only approvals check a nonce's own marker after proof-field decoding and the receipt check, before the pending file is read.
 A direct rule commit checks its marker after the policy gate and before it opens the pending file. It decodes the proof fields after the payload checks and has no receipt check.
-The toolset route of a rule commit reads the pending file before the commit runs. For these approvals, payload expiry, including the protected floor, precedes rejection.
+It reads the attestation key after these checks, with both snapshot locks released.
+Toolset invoke checks the rule approval's protected nonce marker before opening pending. For direct rule commits, x402 and SEP-43 sign-only approvals, payload expiry, including the protected floor, precedes rejection when no matching marker exists.
+Toolset invoke checks only the protected floor before matching the entry kind.
+Without a matching marker, a rejected entry above that floor returns JSON-RPC error `-32602` with `toolset.gated_missing_approval_nonce`, even if expired.
 Testnet payment, account-creation and trustline commits, including SEP-43 sign-and-submit, read only the floor, after the rejection, consumption and subject checks. An unreadable or malformed record refuses them with `policy.approval_required`.
 Receipt-backed classic commits and SEP-43 sign-and-submit use receipts.
 Classic MCP commits decode arguments, check addresses, probe the endpoint and apply policy before checking consumption.
@@ -927,8 +930,8 @@ submission, which can still fail `SpendingLimitExceeded`.
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_rule_create` | Testnet-only. Resolve and simulate an `add_context_rule` installation you are proposing (signers, policies, context, name, expiry, `auth_rule_ids`), and park it as a pending approval. A delegated signer is a G-strkey account or a C-strkey contract address. Install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`. `stellar_rule_create` refuses empty `external` key data, duplicate signers, and malformed passkey metadata as invalid parameters before audit and the policy gate. Passkey metadata needs an unpadded base64url key of 65 bytes starting with `0x04` and a credential id of 1 to 191 bytes. The rebuilt commit definition is checked before attestation and spending; a malformed definition refuses with `simulation.divergence: snapshot reconstruction failed` and leaves the approval unspent. | No signing; no submission. Always mints an `approval_nonce`. Response includes top-level `profile` and `chain_id`. |
-| `stellar_rule_create_commit` | Testnet-only. Verify the operator's attestation over the resolved definition through a dedicated gate and recompute its digest from the stored snapshot. Operator attestation is always required, regardless of the policy verdict. Drains the audit outbox, loads the signer, builds the manager, and runs the local install checks before spending, without taking a rule lock (leaving the approval unspent on refusal). It then spends the approval before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so any post-spend outcome (including a `rule_lock` timeout, `baseline_read` deadline, signer failure, or RPC failure) leaves the approval spent. While the nonce marker is held, a direct retry returns `policy.approval_consumed`. See [stellar_rule_create_commit arguments](#stellar_rule_create_commit-arguments) for the refusals. | Signs and submits. Two-phase verb; approval spine. ALWAYS requires operator attestation, regardless of any policy verdict. |
+| `stellar_rule_create` | Testnet-only. Resolve and simulate an `add_context_rule` installation you are proposing (signers, policies, context, name, expiry, `auth_rule_ids`), and park it as a pending approval. A delegated signer is a G-strkey account or a C-strkey contract address. Install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`. `stellar_rule_create` refuses empty `external` key data, duplicate signers, and malformed passkey metadata as invalid parameters before audit and the policy gate. These input validation answers for `stellar_rule_create` apply to a direct call on a server that is not mainnet and not halted and whose profile is not protected. On the toolset route and on a halted or protected profile, an earlier refusal can answer first. Passkey metadata needs an unpadded base64url key of 65 bytes starting with `0x04` and a credential id of 1 to 191 bytes. The rebuilt commit definition is checked before attestation and spending; a malformed definition refuses with `simulation.divergence: snapshot reconstruction failed` and leaves the approval unspent. | No signing; no submission. Always mints an `approval_nonce`. Response includes top-level `profile` and `chain_id`. |
+| `stellar_rule_create_commit` | Testnet-only. Recompute the digest from the stored snapshot, then verify the operator's attestation over the resolved definition through a dedicated gate. Operator attestation is always required, regardless of the policy verdict. Drains the audit outbox, loads the signer, builds the manager, and runs the local install checks before spending, without taking a rule lock (leaving the approval unspent on refusal). It then spends the approval before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so any post-spend outcome (including a `rule_lock` timeout, `baseline_read` deadline, signer failure, or RPC failure) leaves the approval spent. While the nonce marker is held, a direct retry returns `policy.approval_consumed`. See [stellar_rule_create_commit arguments](#stellar_rule_create_commit-arguments) for the refusals. | Signs and submits. Two-phase verb; approval spine. ALWAYS requires operator attestation, regardless of any policy verdict. |
 
 You never hold rule-write authority. `stellar_rule_create` resolves and
 simulates; commit installs only with the operator's attestation over the exact
@@ -936,6 +939,18 @@ definition. Approval surfaces (CLI, loopback inbox, or remote inbox) render
 every signer, every policy, the context, and a callout for `Default`
 (account-wide authority). A policy engine `Allow` verdict cannot skip
 attestation. This pair operates only on testnet.
+
+On a direct call with an unhalted mainnet server,
+both tools return `network.mainnet_write_forbidden` in the business error
+envelope before parsing or other effects. On a direct call with a non-mainnet,
+unhalted server and an unprotected profile, a `chain_id=stellar:mainnet`
+argument returns JSON-RPC error -32602. On the toolset route and on a halted
+or protected profile, an earlier refusal can answer first. The toolset proposal
+route on an unhalted mainnet server can answer `policy.deny.no_matching_rule` first.
+Without a durable nonce marker, a live consumed rule proposal returns
+`policy.approval_consumed` at direct commit; a consumed entry from another
+operation returns `policy.approval_required`. The toolset resolver keeps its
+wrong-kind invalid-parameter error.
 
 An External-Ed25519 rule key on a scoped `CallContract` rule supports the
 CLI `smart-account execute` verb. The operator or an out-of-process agent
@@ -955,7 +970,7 @@ have no meaningful preview for operator consent.
 | `valid_until` | integer (u32) | no | Ledger sequence at which the rule expires; omit for permanent. |
 | `signers` | array | yes | At least one entry (OZ cap 15). A delegated entry is `{"kind": "delegated", "address": <G-strkey or C-strkey>}`: an account, or a contract whose own authorization decides for the signer. An external entry is `{"kind": "external", "verifier": <C-strkey>, "pubkey_data_hex": <hex>}`, and a passkey entry is `{"kind": "webauthn", "credential_name": <name>}`, resolved from the passkey store at propose time. |
 | `policies` | array | no | Up to 5. Each is `{"kind": "raw", "policy_address": <C-strkey>, "install_param_xdr_b64": <base64>}` or `{"kind": "spending_limit", "limit_stroops": <decimal string>, "period_ledgers": <u32>, "policy_address": <C-strkey, optional>}`. |
-| `auth_rule_ids` | array of integer | no | One to eight ids; defaults to `[0]` (the bootstrap rule). Empty or oversized lists refuse as invalid parameters before audit and dispatch. |
+| `auth_rule_ids` | array of integer | no | One to eight ids; defaults to `[0]` (the bootstrap rule). Empty or oversized lists refuse as invalid parameters before audit and dispatch. These input validation answers for `stellar_rule_create` apply to a direct call on a server that is not mainnet and not halted and whose profile is not protected. On the toolset route and on a halted or protected profile, an earlier refusal can answer first. |
 | `accept_mutable_verifier` | bool | no | Opt in to a mutable verifier/policy contract: an admin/owner key, or an owner-managed external-reference executable. Rendered as a warning on every approval surface when set. An external reference is pinned by owner, tag and full resolved hash (listed in `pinned_verifier_executable_refs` / `pinned_policy_executable_refs`; the full pinned hashes are in `pinned_verifier_wasm_hashes` / `pinned_policy_wasm_hashes`), and signing refuses when any of them or the executable kind changes; `accept_unknown_verifier` is also required when the resolved hash is outside the allowlist. Does not admit an external reference with no live tag entry, an undecodable instance, a contract with no Wasm code, a non-Wasm executable, or an executable that changed during install (`sa.contract_instance_unsupported`). |
 | `accept_unknown_verifier` | bool | no | Opt in to a verifier/policy wasm hash outside the compile-time allowlist. Rendered as a warning when set. |
 | `accept_no_delegated_fallback` | bool | no | Required `true` when the signers include an `external` or `webauthn` entry and no `delegated` account (G-strkey): such a rule has no ed25519 fallback if the passkey device is lost. A contract delegate is not a fallback signer. |
@@ -990,7 +1005,11 @@ baseline reads, signing, and RPC calls start, and any refusal after the spend
 failure) leaves the approval spent. Restoring the pending store or moving the
 clock back does not re-arm it.
 The commit refuses with `approval.spent_record_unavailable` and installs nothing
-when the spent record cannot be read or written, does not parse, or is busy.
+when the spent record cannot be read or written, or does not parse.
+A matching protected nonce marker returns `policy.approval_consumed`
+on both commit routes and toolset invoke even while the winner holds the
+spent-record or pending-store lock. Without that evidence, an
+unavailable lock refuses with `approval.spent_record_unavailable`.
 It refuses the same way when the record lacks room for both consumption markers.
 A lapsed payload refuses with `policy.approval_required`.
 A marker-write error leaves the pending entry unconsumed but
@@ -1000,12 +1019,20 @@ cannot update the pending store refuses with `approval.record_failed` and
 installs nothing. The approval stays spent. While its nonce marker is held, a
 direct commit retry with the same spent approval returns
 `policy.approval_consumed` whether the install confirmed, failed, or lost its
-confirmation. A pruned marker leaves `policy.approval_required`. The toolset
-route reads the pending file first and refuses a collected entry with
-`toolset.gated_missing_approval_nonce`. After a failed install, call `stellar_rules_list` for
-the account before proposing the rule again.
+confirmation. A pruned marker leaves `policy.approval_required`. Toolset
+invoke checks protected evidence before pending and applies the protected
+clock floor to retained entries. Without a nonce marker, a collected entry
+returns `toolset.gated_missing_approval_nonce`. After a failed install, call `stellar_rules_list` for
+the account before proposing the rule again. Audit access, signer access, and local
+install checks run without approval store locks. The commit revalidates the current entry and protected floor
+under both locks, using the current entry's expiry and a fresh clock read.
+It holds both locks through marker publication and consume.
+A clock read failure returns JSON-RPC error -32603 with a `clock_error:` message
+and publishes no markers.
 
-Install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`. `stellar_rule_create` refuses empty `external` key data, duplicate signers, and malformed passkey metadata as invalid parameters before audit and the policy gate. Passkey metadata needs an unpadded base64url key of 65 bytes starting with `0x04` and a credential id of 1 to 191 bytes. The rebuilt commit definition is checked before attestation and spending; a malformed definition refuses with `simulation.divergence: snapshot reconstruction failed` and leaves the approval unspent.
+Install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`.
+
+`stellar_rule_create` refuses empty `external` key data, duplicate signers, and malformed passkey metadata as invalid parameters before audit and the policy gate. These input validation answers for `stellar_rule_create` apply to a direct call on a server that is not mainnet and not halted and whose profile is not protected. On the toolset route and on a halted or protected profile, an earlier refusal can answer first. Passkey metadata needs an unpadded base64url key of 65 bytes starting with `0x04` and a credential id of 1 to 191 bytes. The rebuilt commit definition is checked before attestation and spending; a malformed definition refuses with `simulation.divergence: snapshot reconstruction failed` and leaves the approval unspent.
 
 Every non-zero `auth_rule_ids` entry first passes the pre-submission checks, and a refusal signs nothing. Baseline and comparison refusals are `sa.signer_set_missing_baseline`, `sa.signer_set_diverged`, `sa.audit_log`, and `network.rpc_divergence`. Lock timeout is `sa.auth_entry_construction_failed` at stage `rule_lock`. A deadline that elapses during the baseline read or the comparison uses that code at `baseline_read` or `signer_set_compare`. Pin refusals are `sa.verifier_hash_drift`, `sa.policy_hash_drift`, `sa.pinned_policy_absent`, `sa.pinned_verifier_absent`, `sa.verifier_wasm_revoked`, `sa.verifier_wasm_retired`, `sa.wasm_pin_incomplete` (a pin record of eight-byte hash prefixes, which no flag bypasses; reinstall the rule through rule 0), and `sa.pin_check_unavailable`. Every pin comparison covers all 32 bytes of the code hash. A version 1 authorizing rule compares through its projection. Its own refusals are `sa.threshold_policy_not_installed`, `sa.threshold_policy_identification_failed`, and `sa.deployment_failed`. After the install confirms, the observed rule's signer identities and simple threshold must equal the proposal's. That observation is recorded as the rule's signer-set baseline. The name, context, expiry, and other policy attachments are not compared. Otherwise the rule stays on chain without a baseline, and the tool returns `sa.install_state_mismatch` or `sa.baseline_write_failed` with the transaction hash.
 

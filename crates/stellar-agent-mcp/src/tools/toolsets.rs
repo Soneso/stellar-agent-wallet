@@ -1127,7 +1127,9 @@ impl WalletServer {
     ///   `RuleProposalSimulated` entry.
     /// - `policy.approval_consumed` (a business result): `args.approval_nonce`
     ///   resolves to an unexpired rule-proposal approval a commit already
-    ///   spent.
+    ///   spent, or has a matching protected nonce marker.
+    /// - `policy.approval_required`: the protected clock floor lapses the entry.
+    /// - `approval.spent_record_unavailable`: protected evidence cannot be used.
     /// - `toolset.first_invoke_approval_required`: gate fired, approval queued.
     /// - All `stellar_rule_create_commit` errors (policy, attestation, chain, etc.).
     pub(crate) async fn route_to_gated_resolver_rule_create(
@@ -1170,6 +1172,14 @@ impl WalletServer {
             rmcp::ErrorData::internal_error(format!("approval.dir_error: {e}"), None)
         })?;
         let store_path = approvals_dir.join(format!("{}.toml", self.profile_name_for_approval()));
+        // Read protected evidence before opening pending, in the commit's lock order.
+        // A matching nonce also refuses replay while a consuming writer holds pending.
+        let spent = match self.lock_approval_spent(&approval_nonce) {
+            Ok(spent) => spent,
+            Err(error) => {
+                return Ok(error.into_result(crate::tools::common::rule_proposal_consumed_error));
+            }
+        };
         // The store holds its writer lock while this handle lives. The handle closes
         // at the end of this block, before the gated resolver or the commit opens the same store.
         // The commit rereads the entry under its own lock and verifies its digest and attestation.
@@ -1191,6 +1201,10 @@ impl WalletServer {
                 None,
             )
         })?;
+        if let Err(result) = spent.check_expiry(entry.expires_at_unix_ms) {
+            return Ok(result);
+        }
+        drop(spent);
         let now_unix_ms = stellar_agent_core::timefmt::now_unix_ms()
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
         let smart_account = match &entry.kind {
@@ -1269,6 +1283,10 @@ impl WalletServer {
         };
 
         match resolve_toolset_sign_payment_gated(&gated_params) {
+            Err(ToolsetRuntimeError::CoordinationBusy) => Ok(super::common::business_error_result(
+                "toolset.coordination_busy",
+                "a toolset writer is active; retry this invocation",
+            )),
             Err(e) => {
                 let err = match e {
                     ToolsetRuntimeError::ToolsetNotInstalled

@@ -257,9 +257,9 @@ async fn approval_status_dispatch_uses_one_snapshot_and_preserves_refusals() {
 /// inside the hour at that instant denies, and one millisecond later the same
 /// call is outside the hour and the status answers.
 #[tokio::test]
-#[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
-#[serial_test::serial]
+#[serial(keyring)]
+#[serial(mainnet_clock)]
+#[serial]
 async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
     use stellar_agent_core::policy::v1::PolicyEngineV1;
     use stellar_agent_core::policy::v1::criteria::{

@@ -150,7 +150,10 @@ It also refuses an approval that was never spent when its expiry lies at or belo
 Testnet x402, SEP-43 sign-only and rule approvals consult the spent record's markers.
 Testnet x402 and SEP-43 sign-only approvals check a nonce's own marker after proof-field decoding and the receipt check, before the pending file is read.
 A direct rule commit checks its marker after the policy gate and before it opens the pending file. It decodes the proof fields after the payload checks and has no receipt check.
-The toolset route of a rule commit reads the pending file before the commit runs. For these approvals, payload expiry, including the protected floor, precedes rejection.
+It reads the attestation key after these checks, with both snapshot locks released.
+Toolset invoke checks the rule approval's protected nonce marker before opening pending. For direct rule commits, x402 and SEP-43 sign-only approvals, payload expiry, including the protected floor, precedes rejection when no matching marker exists.
+Toolset invoke checks only the protected floor before matching the entry kind.
+Without a matching marker, a rejected entry above that floor returns JSON-RPC error `-32602` with `toolset.gated_missing_approval_nonce`, even if expired.
 Testnet payment, account-creation and trustline commits, including SEP-43 sign-and-submit, read only the floor, after the rejection, consumption and subject checks. An unreadable or malformed record refuses them with `policy.approval_required`.
 Receipt-backed classic commits and SEP-43 sign-and-submit use receipts.
 Classic MCP commits decode arguments, check addresses, probe the endpoint and apply policy before checking consumption.

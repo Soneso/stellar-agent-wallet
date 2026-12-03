@@ -683,8 +683,8 @@ impl ContextRuleManager {
     /// configuration, the rule definition, and the stored signer-set baselines,
     /// taking no rule lock.
     ///
-    /// Both [`Self::install_rule`] and MCP rule-commit pre-spend validation
-    /// call this shared check so those refusals run before spending an approval
+    /// Both [`Self::install_rule`] and the rule-creation coordinator's proposal
+    /// commit call this shared check so those refusals run before spending an approval
     /// or touching the network, keeping `install_rule`'s relative order of
     /// local refusals (definition validation before witness configuration;
     /// network pinning follows all local refusals):
@@ -1205,18 +1205,17 @@ impl ContextRuleManager {
         .await
     }
 
-    /// Simulates an `add_context_rule` installation WITHOUT signing or
-    /// submitting — the propose-time seam for agent-proposed context rules
-    /// (Package D, GH issue #8).
+    /// Simulates an agent-proposed `add_context_rule` installation without
+    /// signing or submitting.
     ///
-    /// Requires a signers manager, as [`Self::install_rule`] does, then runs
-    /// the SAME wasm-hash pin check ([`pin_referenced_contracts`]) and the
-    /// SAME derivation of the authorized state. A definition that names a
+    /// Refuses mainnet before other work, requires a signers manager, and
+    /// validates the local definition and invocation arguments before the
+    /// wasm-hash pin check ([`pin_referenced_contracts`]). Hash-dependent
+    /// authorized-state checks follow pinning. A definition that names a
     /// policy address twice, attaches the simple-threshold policy more than
     /// once or carries an install parameter the wallet cannot record
-    /// therefore refuses at proposal time. It then builds the SAME
-    /// `add_context_rule` invoke args via `build_add_context_rule_args` and
-    /// simulates via the crate's
+    /// refuses at proposal time. It simulates the locally built
+    /// `add_context_rule` invocation via the crate's
     /// no-signature recording-auth simulate primitive
     /// (`managers::signers::simulate_read_only_with_ledger`). Soroban's
     /// recording auth mode returns the auth requirements for a
@@ -1226,10 +1225,10 @@ impl ContextRuleManager {
     /// `get_rule` / `get_rules_count` use for genuinely read-only
     /// entrypoints works here too.
     ///
-    /// Sibling simulate-only helper beside [`Self::install_rule`]. The full
-    /// local preflight, pinning, divergence, rule-lock, baseline, and auth
-    /// machinery still runs again, independently, at commit time inside
-    /// [`Self::install_rule`].
+    /// Sibling simulate-only helper beside [`Self::install_rule`]. Installation
+    /// runs its full local preflight, pinning, divergence, rule-lock, baseline,
+    /// and auth machinery independently at commit time. Simulation runs the
+    /// structural mainnet guard and local definition checks described above.
     ///
     /// This method writes NO audit row: nothing is installed by a simulate
     /// call. An override the pin check applies is reported in
@@ -1251,7 +1250,8 @@ impl ContextRuleManager {
     ///
     /// # Errors
     ///
-    /// Same error surface as `install_rule`'s pre-submission checks:
+    /// [`SaError::MainnetWriteForbidden`] before other checks on mainnet.
+    /// Otherwise the same error surface as `install_rule`'s pre-submission checks:
     /// [`SaError::SignersManagerNotConfigured`] (no rule id) before any RPC
     /// without a signers manager; [`SaError::VerifierMutable`] /
     /// [`SaError::PolicyMutable`] / [`SaError::ContractInstanceUnsupported`] /
@@ -1271,10 +1271,13 @@ impl ContextRuleManager {
         accept_unknown_verifier: bool,
         request_id: String,
     ) -> Result<SimulateInstallRuleOutput, SaError> {
+        refuse_mainnet_sa(&self.network_passphrase, &self.primary_rpc_url)?;
         let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
         let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
 
         let sm = self.require_signers_manager(None, &smart_account_redacted, &request_id)?;
+        validate_install_definition_local(&rule_definition)?;
+        let invoke_args = build_add_context_rule_args(&rule_definition)?;
         let pin_result = pin_referenced_contracts(
             sm,
             smart_account.clone(),
@@ -1288,8 +1291,6 @@ impl ContextRuleManager {
         )
         .await?;
         expected_install_state(&rule_definition, &pin_result.pinned_policy_wasm_hashes)?;
-
-        let invoke_args = build_add_context_rule_args(&rule_definition)?;
 
         let (_return_val, latest_ledger) =
             crate::managers::signers::simulate_read_only_with_ledger(
@@ -7049,6 +7050,339 @@ mod tests {
             expected_install_state(&malformed, &[(p, threshold_policy_hash())]),
             Err(SaError::SimpleThresholdInstallRefused { .. })
         ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rule_simulation_mainnet_refuses_before_rpc() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let rpc = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = mainnet_rule_manager(&rpc, &dir);
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::Delegated {
+                address: mainnet_target(),
+            }],
+            vec![ContextRulePolicy {
+                policy_address: mainnet_target(),
+                params: ScVal::Void,
+            }],
+        );
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition.clone(),
+                "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+                false,
+                false,
+                "mainnet-simulation".into(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SaError::MainnetWriteForbidden)),
+            "{result:?}"
+        );
+        assert!(rpc.received_requests().await.unwrap().is_empty());
+        let mut manager = manager_for_test();
+        manager.primary_rpc_url = "https://soroban-mainnet.stellar.org".into();
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition,
+                "invalid",
+                false,
+                false,
+                "endpoint-simulation".into(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SaError::MainnetWriteForbidden)),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rule_simulation_invalid_definition_refuses_before_pin() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let rpc = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = testnet_rule_manager(&rpc, &dir);
+        let policy = ContextRulePolicy {
+            policy_address: mainnet_target(),
+            params: ScVal::Void,
+        };
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::Delegated {
+                address: mainnet_target(),
+            }],
+            vec![policy.clone(), policy],
+        );
+        let result = manager
+            .simulate_install_rule(
+                testnet_target(),
+                definition,
+                "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+                false,
+                false,
+                "invalid-simulation".into(),
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(SaError::DeploymentFailed { phase: "build", redacted_reason }) if redacted_reason == "install: policy address listed twice"),
+            "{result:?}"
+        );
+        assert!(rpc.received_requests().await.unwrap().is_empty());
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::External {
+                verifier: mainnet_target(),
+                pubkey_data: vec![],
+            }],
+            vec![],
+        );
+        let result = manager
+            .simulate_install_rule(
+                testnet_target(),
+                definition,
+                "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+                false,
+                false,
+                "invalid-external-simulation".into(),
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(SaError::AuthEntryConstructionFailed {
+                    stage: "auth_payload",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(rpc.received_requests().await.unwrap().is_empty());
+
+        let source = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+        let verifier = mainnet_target();
+        let hash = [0x73; 32];
+        let valid_rpc = stellar_agent_test_support::auth_tree_rpc::AuthTreeRpc::new(
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+            testnet_target(),
+        )
+        .account(source)
+        .instance(
+            verifier.clone(),
+            stellar_xdr::ScContractInstance {
+                executable: stellar_xdr::ContractExecutable::Wasm(Hash(hash)),
+                storage: None,
+            },
+        )
+        .latest_ledger(123)
+        .simulated_ledger(123)
+        .tree(|_| None)
+        .returns(|_| ScVal::Void)
+        .start()
+        .await;
+        let path = dir.path().join("valid-audit.jsonl");
+        let writer = Arc::new(Mutex::new(AuditWriter::open(path.clone(), None).unwrap()));
+        let secondary = stellar_agent_test_support::second_loopback_host(&valid_rpc.uri());
+        let signers = crate::test_helpers::signers_manager_for_tests(
+            &valid_rpc.uri(),
+            &secondary,
+            writer.clone(),
+            path,
+            Duration::from_secs(1),
+        );
+        let manager = crate::test_helpers::rule_manager_for_tests(
+            &valid_rpc.uri(),
+            Some(&secondary),
+            signers,
+            writer,
+            Duration::from_secs(1),
+        );
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::External {
+                verifier: verifier.clone(),
+                pubkey_data: vec![4; 81],
+            }],
+            vec![],
+        );
+        let simulation = manager
+            .simulate_install_rule(
+                testnet_target(),
+                definition,
+                source,
+                false,
+                true,
+                "valid-simulation".into(),
+            )
+            .await;
+        let simulation = simulation.expect("a valid definition retains successful simulation");
+        assert_eq!(simulation.latest_ledger, 123);
+        assert_eq!(
+            simulation.pin_result.pinned_verifier_wasm_hashes,
+            vec![(verifier, hash)]
+        );
+        assert!(simulation.pin_result.pinned_policy_wasm_hashes.is_empty());
+        assert_eq!(
+            simulation.pin_result.pinned_verifier_executable_refs,
+            vec![None]
+        );
+        assert!(!simulation.pin_result.mutable_override);
+        assert!(simulation.pin_result.unknown_override);
+        assert_eq!(valid_rpc.simulations(), 1);
+        assert_eq!(valid_rpc.signed_simulations(), 0);
+        assert!(valid_rpc.sent().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rule_simulation_mainnet_precedes_manager_requirement() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let mut manager = manager_for_test();
+        manager.network_passphrase = stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE.into();
+        let path = sandbox.path().join("audit.jsonl");
+        let writer = Arc::new(Mutex::new(AuditWriter::open(path.clone(), None).unwrap()));
+        manager.signers_manager = Some(Arc::new(
+            SignersManager::new(super::super::signers::SignersManagerConfig::new(
+                manager.primary_rpc_url.clone(),
+                "http://127.0.0.2:1".into(),
+                writer,
+                path,
+                manager.network_passphrase.clone(),
+                "simulation".into(),
+                Duration::from_millis(10),
+                "stellar:mainnet".into(),
+            ))
+            .unwrap(),
+        ));
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::Delegated {
+                address: mainnet_target(),
+            }],
+            vec![ContextRulePolicy {
+                policy_address: mainnet_target(),
+                params: ScVal::Void,
+            }],
+        );
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition.clone(),
+                "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+                false,
+                false,
+                "precedence".into(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SaError::MainnetWriteForbidden)),
+            "{result:?}"
+        );
+        manager.signers_manager = None;
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition.clone(),
+                "invalid",
+                false,
+                false,
+                "missing-manager".into(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SaError::MainnetWriteForbidden)),
+            "{result:?}"
+        );
+        manager.network_passphrase = stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE.into();
+        manager.primary_rpc_url = "https://soroban-mainnet.stellar.org".into();
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition,
+                "invalid",
+                false,
+                false,
+                "endpoint".into(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SaError::MainnetWriteForbidden)),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rule_simulation_local_definition_precedes_pin() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let writer = Arc::new(Mutex::new(AuditWriter::open(path.clone(), None).unwrap()));
+        let signers = crate::test_helpers::signers_manager_for_tests(
+            "http://127.0.0.1:1",
+            "http://127.0.0.2:1",
+            writer,
+            path,
+            Duration::from_millis(10),
+        );
+        let mut manager = manager_for_test();
+        manager.signers_manager = Some(signers);
+        let policy = ContextRulePolicy {
+            policy_address: mainnet_target(),
+            params: ScVal::Void,
+        };
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::Delegated {
+                address: mainnet_target(),
+            }],
+            vec![policy.clone(), policy],
+        );
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition,
+                "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+                false,
+                false,
+                "local-precedence".into(),
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(SaError::DeploymentFailed { phase: "build", redacted_reason }) if redacted_reason == "install: policy address listed twice"),
+            "{result:?}"
+        );
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::External {
+                verifier: mainnet_target(),
+                pubkey_data: vec![],
+            }],
+            vec![],
+        );
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition,
+                "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+                false,
+                false,
+                "empty-external".into(),
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(SaError::AuthEntryConstructionFailed {
+                    stage: "auth_payload",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
     }
 
     fn manager_for_test() -> ContextRuleManager {

@@ -731,6 +731,19 @@ impl std::fmt::Debug for ToolsetGrantReader {
 }
 
 impl ToolsetGrantReader {
+    /// Finds a current, authenticated grant using the writer's matching rules.
+    #[must_use]
+    pub fn find_matching(
+        &self,
+        query: &GrantQuery<'_>,
+        attestation_key: &[u8; 32],
+        binding: &super::AttestationBinding<'_>,
+    ) -> Option<&ToolsetGrant> {
+        self.grants
+            .iter()
+            .find(|g| g.verifies_for(query, attestation_key, binding))
+    }
+
     /// Takes the shared lock of the existing sidecar of `path` without
     /// blocking, then loads the grants. An absent data file holds no grant.
     ///
@@ -2078,6 +2091,20 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), before);
             let found = reader.find_verified(&original, &query, &KEY, &binding());
             assert_eq!(found, Some(&original), "the reader finds its exact grant");
+            assert_eq!(
+                reader.find_matching(&query, &KEY, &binding()),
+                Some(&equal_coverage)
+            );
+            assert!(reader.find_matching(&query, &[0; 32], &binding()).is_none());
+            let expired_query = GrantQuery {
+                now_unix_ms: original.expires_at_unix_ms,
+                ..test_query()
+            };
+            assert!(
+                reader
+                    .find_matching(&expired_query, &KEY, &binding())
+                    .is_none()
+            );
             drop((reader, second_reader));
             let mut writer = ToolsetGrantStore::open(path.clone(), NOW_MS).unwrap();
             mutate(&mut writer, &original);

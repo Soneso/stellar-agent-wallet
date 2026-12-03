@@ -162,7 +162,9 @@ impl SpentSet {
     }
 }
 
-/// Protected storage accessed while the lock of its keyring entry is held.
+/// Protected storage whose read-modify-write callers hold its keyring-entry lock.
+/// Unlocked reads never write this record or grant authority. They can refuse
+/// replay or prove that a pending payload is safe to collect using a marker or floor.
 pub trait RuleApprovalSpentStore: Send + Sync {
     /// Reads the record, returning `None` only for an absent entry.
     ///

@@ -3013,6 +3013,64 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
+    async fn protected_rule_creation_routes_refuse_before_handler_effects() {
+        use crate::tools::mainnet_entry_refusal_tests::{entry_read_hooks, entry_state};
+        use std::sync::atomic::Ordering;
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let profile = Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .rpc_url("https://127.0.0.1:1")
+            .with_noop_engine()
+            .build();
+        let reads = entry_read_hooks(&profile);
+        let server = WalletServer::new(profile).unwrap();
+        let proposal = serde_json::json!({
+            "chain_id": "stellar:testnet",
+            "smart_account": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+            "context": "default", "name": "operator-rule",
+            "signers": [{"kind": "delegated", "address": "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"}],
+            "policies": [], "auth_rule_ids": [0]
+        });
+        let commit =
+            serde_json::json!({"chain_id": "stellar:testnet", "approval_nonce": "pending-rule"});
+        for (action, arguments) in [
+            ("stellar_rule_create", proposal),
+            ("stellar_rule_create_commit", commit),
+        ] {
+            for toolset in [false, true] {
+                let (tool, arguments) = if toolset {
+                    (
+                        "stellar_toolset_invoke",
+                        serde_json::json!({"toolset": "fixture", "action": action, "chain_id": "stellar:testnet", "args": arguments}),
+                    )
+                } else {
+                    (action, arguments.clone())
+                };
+                reads.store(0, Ordering::SeqCst);
+                let state = entry_state(home.path());
+                let clients = stellar_agent_network::client::constructions_on_this_thread();
+                let response = call_over_transport(server.clone(), tool, arguments).await;
+                let result = serde_json::from_value(response["result"].clone()).unwrap();
+                assert_eq!(
+                    crate::tools::common::assert_business_envelope(&result).0,
+                    "profile.protected_writes_unavailable",
+                    "{action}: {response}"
+                );
+                assert_eq!(reads.load(Ordering::SeqCst), 0);
+                assert_eq!(entry_state(home.path()), state);
+                assert_eq!(
+                    stellar_agent_network::client::constructions_on_this_thread(),
+                    clients
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
     async fn selected_enabled_profiles_make_no_write_rpc() {
         selected_profiles_startup(true, None).await;
     }

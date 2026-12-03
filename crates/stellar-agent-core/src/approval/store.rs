@@ -7045,6 +7045,36 @@ impl PendingApprovalStore {
             .find(|e| e.approval_nonce == approval_nonce)
             .ok_or(RuleProposalGateError::Refused)?;
 
+        entry.verify_rule_proposal_gate(
+            recomputed_proposal_sha256,
+            attestation_key,
+            binding,
+            attestation_blob,
+            now_unix_ms,
+        )
+    }
+}
+
+impl PendingApproval {
+    /// Verifies this rule proposal's lifetime, terms, digest, binding and proof.
+    /// A snapshot can be checked without holding the pending-store lock.
+    /// A consuming caller must revalidate the current entry under its locks.
+    ///
+    /// # Errors
+    ///
+    /// A live rejection returns [`RuleProposalGateError::Rejected`].
+    /// Expired, wrong-kind, inconsistent, digest, binding and HMAC failures return
+    /// [`RuleProposalGateError::Refused`].
+    pub fn verify_rule_proposal_gate(
+        &self,
+        recomputed_proposal_sha256: &[u8; 32],
+        attestation_key: &[u8; 32],
+        binding: &super::AttestationBinding<'_>,
+        attestation_blob: &[u8; 32],
+        now_unix_ms: u64,
+    ) -> Result<(), RuleProposalGateError> {
+        let entry = self;
+        let approval_nonce = &self.approval_nonce;
         if entry.is_expired(now_unix_ms) {
             return Err(RuleProposalGateError::Refused);
         }
@@ -7086,7 +7116,9 @@ impl PendingApprovalStore {
 
         Ok(())
     }
+}
 
+impl PendingApprovalStore {
     // ── Private helpers ──────────────────────────────────────────────────────
 
     /// Persists the in-memory entries to disk via atomic temp-file rename.
@@ -13105,6 +13137,44 @@ is_proposer = true
                     TEST_NOW_MS
                 )
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn rule_proposal_snapshot_requires_recorded_consent() {
+        let dir = TempDir::new().unwrap();
+        let mut store = open_store(&dir);
+        let mut entry = make_rule_proposal_entry(DEFAULT_TTL_MS);
+        let digest = bind_rule_entry(&mut entry);
+        let nonce = entry.approval_nonce.clone();
+        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
+        let key = [0x55; 32];
+        let blob = super::super::compute_attestation_v4(
+            &key,
+            &binding,
+            &nonce,
+            &digest,
+            &entry.process_uid,
+            &entry.attested_lifetime(),
+            &AttestedApprover::Local,
+        );
+        assert_eq!(
+            entry.verify_rule_proposal_gate(&digest, &key, &binding, &blob, TEST_NOW_MS),
+            Err(RuleProposalGateError::Refused)
+        );
+        store.insert(entry, TEST_NOW_MS).unwrap();
+        store
+            .record_rule_proposal_attestation(&nonce, blob, AttestedApprover::Local)
+            .unwrap();
+        let snapshot = store.get(&nonce).unwrap().clone();
+        drop(store);
+        let mut writer = open_store(&dir);
+        assert!(writer.remove(&nonce).unwrap());
+        assert!(
+            snapshot
+                .verify_rule_proposal_gate(&digest, &key, &binding, &blob, TEST_NOW_MS)
+                .is_ok(),
+            "a snapshot check is independent of the current store; consume must revalidate"
         );
     }
 
