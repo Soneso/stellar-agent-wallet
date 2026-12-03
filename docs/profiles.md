@@ -731,7 +731,7 @@ about a transaction. The approval page is a consent surface: its purpose is the
 faithful display of what is about to be signed, so the amount, the destination,
 the facts grid, the approve and reject controls, and the caution line are
 rendered from the approval entry. Pending pages show the approval deadline.
-Only mainnet consent pages that render a pending intent show the execution window,
+Only protected consent pages that render a pending intent show the execution window,
 the shorter of its lifetime and the 15-minute execution maximum. Configured CSS,
 markup, or asset URLs would let anything able to write this file make the page
 misstate the transaction without touching a signing key.

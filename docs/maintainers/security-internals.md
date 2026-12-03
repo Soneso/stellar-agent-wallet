@@ -337,7 +337,7 @@ Four approval kinds bind extra fields by hashing them into the 32-byte slot that
 - `MppChargeSimulated`: the shared HMAC binds the prepared artifact hash. The store verifier also compares the stored profile and chain with the binding.
 
 The classic intent digest is separate from these four.
-A version 6 mainnet consent binds it in the attestation's subject slot.
+A version 6 protected consent binds it in the attestation's subject slot.
 `approval::intent::ClassicIntent` binds lasting classic facts through
 `SHA256("stellar-agent-wallet/classic-intent/v1" || canonical_bytes)`.
 The label and canonical bytes have no outer length prefixes.
@@ -1449,7 +1449,7 @@ Inspection reads current signed credentials without advancing pins or creating
 a witness. Ordinary clawback readers refuse passkey layouts; protected readers
 reverify the receipt against the current policy and exact asset tuple.
 
-A mainnet consent is a version 5 attestation, or version 6 for a canonical
+Protected consent is a version 5 attestation, or version 6 for a canonical
 intent, with a mainnet passkey approver
 and a WebAuthn presence receipt. The attester takes a sealed
 `ConsentAuthorization`: `Standard` (local or remote approver) refuses on a
@@ -1645,7 +1645,7 @@ and with `PinMode::CompareOnly` at the witness. An admitted request takes the
 policy guard before the inbox lock and reuses that guard for later reads.
 Consent commit runs after releasing the inbox, writer and admission.
 
-The `approval_attested` row of a mainnet consent carries `mainnet_presence`:
+The `approval_attested` row of protected consent carries `mainnet_presence`:
 the credential fingerprint, the challenge and receipt digests, the policy
 digest and sequence, the relying-party ID and origin, the UP and UV flags, the
 signature counter, and the verification time.
@@ -1653,9 +1653,13 @@ Localhost receipts record counters without enforcing them.
 Signed-origin login and decisions enforce durable counters; zero may follow zero.
 Counter enforcement does not guarantee clone detection.
 
-Without a signed approval origin, mainnet consent uses the localhost passkey page.
-Headless consent, `--yes`, `--no-open` on the local inbox, and remote mainnet approval then refuse.
-With a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
+Without a signed approval origin, mainnet and protected Stellar Testnet profiles use the localhost passkey page for local consent.
+Both builds support this consent without granting transaction-signing authority.
+Protected-testnet signing and submission remain unavailable.
+Protected-testnet remote selection refuses with `approval.mainnet_remote_unsupported`, including a verified policy with a signed origin.
+Mainnet signed-origin consent retains its HTTPS listener.
+Headless consent on a local protected profile requires operator-open mode. Local protected consent refuses `--yes` and `--no-open`. Mainnet remote consent requires a signed approval origin.
+For mainnet with a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
 Direct CLI confirmation runs only for RequireApproval, including Ledger signing.
 Allow signs under policy authority without a summary, pending approval, or consent row.
@@ -1666,7 +1670,33 @@ A challenge is consumed before assertion decoding, including on failure.
 The one-shot listener returns a sealed proof to the command; the inbox consumes
 it through the shared decision path. Both paths reload authority after waits.
 The command waits until pending expiry; each challenge lasts at most 120 seconds.
+Effective profile requirements select protected local consent without changing the chain in displayed facts, intents, receipts, hashes or attestations.
+The context checks its public chain against its private profile-derived requirements.
+Protected SAC views require a checked matching policy and its signed contract fee cap.
+Standard testnet retains the default cap when no signed cap exists.
+
+Both local listener entries verify profile, policy, enablement and credentials before binding or creating a token.
+One-shot admission also checks the stored entry and presented intent.
+Subject kind, actual chain and policy must agree; rejected and consumed requests refuse as changed before bind or token creation.
+Protected listeners bind both loopback families on one port and share a session.
+Standard inboxes retain one loopback listener.
 The localhost listener uses its exact bound port as the assertion origin.
+
+Value-consent admission reads normalized recovery provenance without reserving evidence.
+On standard profiles it also inspects authenticated durable origin; protected profiles use their durable admission and completion checks.
+On approve, requester authentication precedes consent-origin inspection and protected remote refusal.
+Retained protection, passkey/publication evidence, v5/v6 layout or an intent subject prevents ordinary consent after protection is disabled.
+Read errors and unavailable origin inspection refuse before key acquisition, consent rows or stored-blob responses.
+Unattested standard clawback retains its existing compatibility path.
+Protected decisions delegate persistence and completion to the shared consent owners before returning an attestation.
+Authenticated local revoke discards its challenge; failed browser authentication leaves challenges intact.
+Local rejection and eligible inbox revocation keep their existing operator authority.
+GC cannot collect protected or retained-protected value tombstones using only the ordinary spent floor.
+
+Operator approval status remains independent of agent-policy evaluation and available while halted in both builds.
+MCP approval status keeps its read-policy evaluation.
+Both use the shared snapshot without persisting expiry, consuming authority, renewing deadlines or writing consent, revocation or policy-pin state.
+Credential provisioning and mainnet-only enrollment commands retain their existing scope.
 The signed-origin listener uses the canonical policy origin and its explicit TLS paths.
 
 
@@ -3385,11 +3415,11 @@ Selected recovery bindings follow the identity check in
 [Payment approval recovery](#payment-approval-recovery) before expiry persistence.
 
 `approve --id` and both inbox challenge routes require a durable record for
-mainnet value entries before presence starts. A missing record refuses with
+protected value entries before presence starts. A missing record refuses with
 `approval.not_found`. Prepare the operation again and approve its new nonce;
 the unlinked entry retains its list, reject, expiry and collection paths.
 
-`approve --id` completes an existing mainnet value record after its consent row
+`approve --id` completes an existing protected value record after its consent row
 and inbox attestation persist. It releases the inbox before committing consent
 under the window lock, then reports success. A queued row retains its exact
 outbox reference, and this process commits consent while another process holds
@@ -3413,16 +3443,20 @@ refuses with `approval.revoked` and commits no consent. An already consented rec
 writes nothing on this path and skips re-verification of its inbox attestation.
 After presence returns, the command rereads the durable record before writing
 the consent row or attestation. A revocation during the ceremony therefore
-returns `approval.revoked` without publishing consent. Testnet, clawback opt-ins,
+returns `approval.revoked` without publishing consent. Standard testnet, clawback opt-ins,
 and credential registration keep their consent paths without accessing durable
 approval records.
 
 `approve serve` installs a consent recording on the one decision context that
-the loopback inbox and the signed-origin listener share. A mainnet payment,
+the loopback inbox and the signed-origin listener share. A protected payment,
 claim, trustline or x402 approval reports its attestation only after that
 recording commits consent to the record naming the nonce. A context without
 one refuses such an approve before any row. The approve takes the shared
-policy guard before the inbox store. After the attestation persists, it
+policy guard before the inbox store. After keyring and writer waits, it calls
+the recording's read-only `check_revocation` before writing an attestation row.
+Revoked records and durable read failures refuse even for unpublished kinds;
+authenticated absence preserves the existing compatibility path.
+After the attestation persists, it
 releases the audit writer mutex and verifies the stored proof under that
 guard. It then releases the inbox store and the guard before the recording
 completes consent. The recording reads the record and commits
@@ -3436,8 +3470,8 @@ another handle, an assertion retry whose challenge is consumed, and the
 stored page. Each keeps its existing answer, and the page shows the blob only
 after the commit. Compatibility consent without a record writes nothing durable.
 Strict publication without a record refuses with `approval.not_found`.
-Clawback opt-in entries and other chains never reach
-the recording.
+Clawback opt-in entries never complete durable consent through the recording.
+Standard value entries use its read-only origin probe before ordinary consent or stored-blob responses.
 
 A strict protected consent also stores a publication handoff in its inbox
 entry, in the replacement that stores the blob and receipt. Its HMAC under the

@@ -68,7 +68,7 @@ use tokio::sync::oneshot;
 #[cfg(test)]
 use stellar_agent_core::approval::{issue_mainnet_presence, mainnet_consent_view_digest};
 
-/// Trusted inputs for a single mainnet consent page.
+/// Trusted inputs for a single protected consent page.
 pub struct MainnetPresenceConfig {
     /// The pending entry the command presents.
     pub entry: PendingApproval,
@@ -85,6 +85,29 @@ pub struct MainnetPresenceConfig {
 }
 
 type Completion = oneshot::Sender<Result<VerifiedMainnetPresence, WalletError>>;
+
+/// Admits the selected protected scope before any local listener resource exists.
+pub(crate) fn local_policy(
+    context: &ApprovalContext,
+    authority: Option<&MainnetApprovalAuthority>,
+) -> Result<CurrentMainnetApprovalPolicy, ServeStartError> {
+    let refused = || ServeStartError::Presence(PresenceStartRefusal::PolicyUnavailable);
+    let current = authority
+        .ok_or_else(refused)?
+        .load_current()
+        .map_err(|error| start_refusal(&error))?;
+    context.check_policy(&current).map_err(|_| refused())?;
+    if current
+        .policy()
+        .mainnet()
+        .is_some_and(|body| body.approval_origin.is_some())
+    {
+        return Err(ServeStartError::Presence(
+            PresenceStartRefusal::OriginSignedRemote,
+        ));
+    }
+    Ok(current)
+}
 struct Challenge {
     pending: PendingMainnetPresence,
     view_digest: String,
@@ -338,14 +361,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
             None if advance => self.authority.load_current()?,
             None => self.authority.load_current_compare_only()?,
         };
-        if current
-            .policy()
-            .mainnet()
-            .is_none_or(|body| body.profile != self.context.profile_name)
-            || !current.profile().chain_id.is_mainnet()
-        {
-            return Err(failure(Failure::PresencePolicyUnavailable));
-        }
+        self.context.check_policy(&current)?;
         if matches!(self.site, Site::Loopback)
             && current
                 .policy()
@@ -644,6 +660,8 @@ fn start_refusal(error: &WalletError) -> ServeStartError {
 ///
 /// The stored entry must be the one `config` presents: its consent view
 /// digest under the current policy must equal that of `config.entry`.
+/// Before binding, admission checks the intent's subject kind, actual chain
+/// and policy. Rejected and consumed entries refuse as changed requests.
 ///
 /// # Errors
 /// [`ServeStartError::Presence`] with
@@ -661,7 +679,7 @@ pub async fn start_mainnet_presence(
 }
 
 /// [`start_mainnet_presence`] with the loopback pair from `bind_pair`, which
-/// runs before anything else, so no token exists unless the pair does.
+/// runs after admission and before token creation.
 async fn start_mainnet_presence_with<B, F>(
     config: MainnetPresenceConfig,
     bind_pair: B,
@@ -670,6 +688,21 @@ where
     B: FnOnce() -> F,
     F: Future<Output = Result<LoopbackPair, PairBindError>>,
 {
+    let current = local_policy(&config.context, Some(&config.authority))?;
+    let store = open_with_retry(
+        &config.store_path,
+        DEFAULT_RETRY_ATTEMPTS,
+        DEFAULT_RETRY_BACKOFF,
+    )
+    .map_err(|_| ServeStartError::Presence(PresenceStartRefusal::Unavailable))?;
+    check_presented_entry(
+        &config.context,
+        &store,
+        &current,
+        &config.entry,
+        config.intent.as_ref(),
+    )?;
+    drop(store);
     let pair = bind_pair().await.map_err(ServeStartError::LoopbackPair)?;
     let address = pair.v4_addr();
     let token = OpaqueToken::generate();
@@ -698,7 +731,6 @@ where
             completion: Mutex::new(Some(sender)),
         },
     });
-    check_presented(&state, &config.entry)?;
     let router = routes(state.clone())
         .route(
             "/bootstrap/{token}",
@@ -743,20 +775,46 @@ fn check_presented<G: ConsentSessionGate>(
     let (store, current, intent) = state
         .snapshot(&presented.approval_nonce, true, None)
         .map_err(|error| start_refusal(&error))?;
-    let entry = state
-        .live_entry(&store, &presented.approval_nonce)
+    check_presented_entry(&state.context, &store, &current, presented, intent.as_ref())
+}
+
+fn check_presented_entry(
+    context: &ApprovalContext,
+    store: &PendingApprovalStore,
+    current: &CurrentMainnetApprovalPolicy,
+    presented: &PendingApproval,
+    intent: Option<&ClassicIntent>,
+) -> Result<(), ServeStartError> {
+    let uid = process_uid_for_attestation()
+        .map_err(|_| ServeStartError::Presence(PresenceStartRefusal::Unavailable))?;
+    let entry = load_and_validate_entry(
+        store,
+        &presented.approval_nonce,
+        &ApproverIdentity::OsUid(uid),
+        &[],
+    )
+    .map_err(|error| start_refusal(&error))?;
+    if matches!(
+        entry.kind,
+        ApprovalKind::Rejected { .. } | ApprovalKind::Consumed { .. }
+    ) || (entry.subject_kind == stellar_agent_core::approval::subject::SubjectKind::IntentDigest)
+        != intent.is_some()
+        || intent.is_some_and(|intent| {
+            intent.base().chain_id() != context.chain_id
+                || *intent.base().policy_digest() != current.policy().digest()
+        })
+    {
+        return Err(ServeStartError::Presence(PresenceStartRefusal::Changed));
+    }
+    let binding = context.binding();
+    let stored = mainnet_intent_consent_view_digest(&entry, &binding, current.policy(), intent)
         .map_err(|error| start_refusal(&error))?;
-    let binding = state.context.binding();
-    let stored =
-        mainnet_intent_consent_view_digest(&entry, &binding, current.policy(), intent.as_ref())
-            .map_err(|error| start_refusal(&error))?;
     let presented =
-        mainnet_intent_consent_view_digest(presented, &binding, current.policy(), intent.as_ref())
+        mainnet_intent_consent_view_digest(presented, &binding, current.policy(), intent)
             .map_err(|error| start_refusal(&error))?;
     if stored != presented {
         return Err(ServeStartError::Presence(PresenceStartRefusal::Changed));
     }
-    drop(store);
     Ok(())
 }
 

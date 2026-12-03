@@ -341,7 +341,7 @@ fn approve_binary_mainnet_without_yes_requires_a_browser() {
     approve_binary_case(true, ApprovalCase::ClosedStdin);
 }
 
-/// The mainnet rule is applied after the profile is loaded and before the
+/// The protected --yes rule is applied after the profile is loaded and before the
 /// approval store is opened, so a refusal never touches the pending file.
 #[test]
 fn the_mainnet_approve_rule_runs_before_the_store_opens() {

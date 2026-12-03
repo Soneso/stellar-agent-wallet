@@ -23,6 +23,7 @@ landed = [
   "generic-authorization-representation",
   "integrity-notices-reset",
   "key-scope-signer-binding",
+  "local-consent-admission",
   "operation-provenance-storage",
   "passkey-chain-verification",
   "policy-views-floors",
@@ -211,7 +212,7 @@ scanner = [
 # Module forms the checker does not resolve: an out-of-line mod inside an
 # inline module block. Each row names the file Rust loads and its class.
 module_form = [
-  {file = "crates/stellar-agent-cli/src/commands/approve/run.rs", line = 1726, target = "crates/stellar-agent-cli/src/commands/approve/run/tests/durable/publication.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/commands/approve/run.rs", line = 1813, target = "crates/stellar-agent-cli/src/commands/approve/run/tests/durable/publication.rs", class = "test"},
   {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1268, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
   {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1270, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
   {file = "crates/stellar-agent-mpp/src/store.rs", line = 1801, target = "crates/stellar-agent-mpp/src/store/tests/generation.rs", class = "test"},
@@ -641,10 +642,12 @@ owner = "local-consent-admission"
 deletes = "intent-status-read-adapters"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/approve/status.rs:1-73", "crates/stellar-agent-mcp/src/tools/approval_status.rs:1-101"]
-symbols = []
+symbols = ["inspect", "stellar_approval_status"]
 scope = ["crates/stellar-agent-cli/src/commands/approve/status.rs", "crates/stellar-agent-mcp/src/tools/approval_status.rs"]
-reason = "The operator exemption is retained."
-pending_expansion = "Unresolved: the local clock and store-path orchestration, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+retain = ["fn inspect", "fn stellar_approval_status"]
+delegates_to = "ApprovalStatusSnapshot"
+absent = ["let store = PersistedWindowStore::for_profile(name)", "super::approval_store_dir()?.join", "let now = match self.clock.now_unix_ms()", "let dir = self.resolve_approval_dir()"]
+reason = "Both adapters delegate to ApprovalStatusSnapshot. The operator exemption and MCP read policy remain distinct. Clock, snapshot acquisition and inbox-path orchestration wait for intent-status-read-adapters; bounded absence checks activate only at deletion."
 
 [[donor]]
 key = "signed-intent-listing"

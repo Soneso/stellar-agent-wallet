@@ -413,7 +413,7 @@ test("an inbox authenticator cancel leaves both decisions available for a new ce
   const page = consentPage({ mode: "inbox", failure: "NotAllowedError" });
   page.run("./mainnet-presence.js");
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
-  assert.equal(page.byId["presence-result"].textContent, "Mainnet consent is canceled; no approval is recorded.");
+  assert.equal(page.byId["presence-result"].textContent, "Protected consent is canceled; no approval is recorded.");
   assert.equal(page.byId["presence-approve"].disabled, false);
   assert.notEqual(page.byId["presence-reject"].disabled, true);
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });

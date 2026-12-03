@@ -1320,7 +1320,7 @@ CLI approval prompt. The reason is display text and grants no authority.
 The CLI summary and both inbox detail pages show the profile name, CAIP-2 chain id, endpoint authority, and enrolled signer.
 An enrollment placeholder appears as `(not enrolled)`.
 Pending browser pages show `Created <time>. Approve by <time> (in <duration>).`
-Only pending mainnet consent pages that render an intent add `After approval, the action must run within <window>.`
+Only pending protected consent pages that render an intent add `After approval, the action must run within <window>.`
 The server renders the shorter of the entry lifetime and 900 seconds as whole minutes and seconds, such as `1 minute 40 seconds`.
 Detail pages and consent pages without an intent show only the approval deadline.
 Inbox rows say `approve within` before the remaining duration.
@@ -1401,23 +1401,23 @@ and an MCP commit that presents it refuses with `policy.approval_required`.
 
 State-changing (records an attestation or a grant in the on-disk pending-approval store).
 
-Operator-open requires a mainnet profile and accepts an absent or local-only policy body; testnet refuses with `approve.operator_open_mainnet_required`.
+Consent operator-open requires a protected profile; standard testnet refuses with `approve.operator_open_mainnet_required`. Its policy-body classification grants no authority: the ceremony requires verified current policy, enablement and credentials.
 Operator-open preserves verified presence and expiry.
-With `--open-by-operator`, a signed-origin policy refuses before store access with `approval.origin_signed_remote`.
+With `--open-by-operator`, a signed-origin policy on either protected chain refuses before store access with `approval.origin_signed_remote`. Without that flag, protected-testnet signed-origin consent refuses with `approval.mainnet_remote_unsupported` after loading the pending request.
 
-- `--open-by-operator`: Mainnet only. Prints the presence URL once on stderr; conflicts with `--yes`.
+- `--open-by-operator`: Protected local consent only. Prints the presence URL once on stderr; conflicts with `--yes`.
 - `--id <NONCE>` (required in this form): the approval nonce printed in the agent surface's simulate response.
 - `--profile <NAME>`: the profile whose attestation key and pending-approval store to use. Optional; resolves from `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
 - `--yes`: non-interactive auto-approve. Bypasses the stdin prompt; the wallet-controlled summary is still printed so there is a visible record. Intended for trusted automation and tests, not routine operator use.
   It applies to standard testnet only. Mainnet refuses it before store access with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`.
 
-On mainnet the command prints the summary and reads no terminal input.
-It opens the local passkey page, or prints the signed-origin approval link to stderr when policy configures that origin. On a testnet profile, interactively, the command prints the summary and prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. It exits `1` when the nonce is unknown, expired, already attested, created by a different local user, inconsistent, denied at the prompt, or on an I/O error.
-On mainnet, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`.
+On a protected profile the command prints the summary and reads no terminal input.
+It opens the local passkey page, or, on mainnet, prints the signed-origin approval link to stderr when policy configures that origin. On a standard-testnet profile, interactively, the command prints the summary and prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. It exits `1` when the nonce is unknown, expired, already attested, created by a different local user, inconsistent, denied at the prompt, or on an I/O error.
+On a protected profile, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`.
 A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`.
 
 The `approval_attested` audit row is written before the approval is persisted. When an MCP server or `approve serve` inbox holds that profile's audit writer, the row is queued in the audit outbox. The running process appends it to the log before any process loads a signing key for the approved action. The envelope's `audit` field says which happened: `"written"` or `"queued"`. The command refuses, persists nothing, and exits `1` when the writer is held by a process that does not drain the outbox (`audit.writer_locked`). It does the same on any other audit failure. Examples are a missing audit key, a rolled-back log (`audit.tip_anchor_mismatch`), and a busy outbox (`audit.outbox_busy`).
-On mainnet, a value approval commits its durable consent before it reports success.
+On a protected profile, a value approval commits its durable consent before it reports success.
 A rerun commits an attested entry's open consent, then reports `approval.already_attested`.
 
 `approve --id` refuses while a running MCP server or `approve serve` that does not drain the outbox holds the writer.
@@ -1459,7 +1459,7 @@ instead of `created_at_ms`; consumed entries include available `tx_hash` and
 `outcome`. Consumed and rejected entries omit `subject_digest`.
 
 Available timestamps include `created_at_ms`, `expires_at_ms`, and the stored
-mainnet consent time as `attested_at_ms`. Durable records can supply
+protected consent time as `attested_at_ms`. Durable records can supply
 `waiting_expires_at_ms`, `execution_expires_at_ms`, an operation-linked
 `business_id`, and `open_attempt`. Missing optional facts are omitted.
 Preparation populates the inbox.
@@ -1542,7 +1542,7 @@ State-changing. Opens the pending-approval store and collects expired pending, a
 - `--include-consumed`: also collects consumed payloads before expiry. Every consumed tombstone requires independent durable consumption evidence, even after expiry.
 
 `evicted_count` counts each removed entry once, so an expired consumed entry counts one.
-Submission receipts, protected spent markers and payment authorization state preserve replay protection independently of collected payloads. `gc` accepts a receipt marked submitted and approval-consumed, a protected nonce marker, the mainnet Consumed state, or an MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or Settled. Off mainnet, it also accepts the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval: every off-mainnet consumer of those kinds refuses such a payload. Consumed tombstones without such evidence remain, even after expiry. Expired pending, attested and rejected payloads are collected without evidence.
+Submission receipts, protected spent markers and payment authorization state preserve replay protection independently of collected payloads. `gc` accepts a receipt marked submitted and approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or Settled. On standard testnet, it also accepts the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval. This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Consumed tombstones without such evidence remain, even after expiry. Expired pending, attested and rejected payloads are collected without evidence.
 
 When the `gc` subcommand is present, any `--id` is ignored. Evicting zero entries is a success.
 The report names `profile` only when the name resolves to a saved profile.
@@ -1622,8 +1622,9 @@ records nothing, and the entry remains subject to retention; only the inbox's Re
 records an explicit rejection.)
 
 Operator-open requires no display and launches no browser or private handoff.
-The installed body is checked before keyring initialization and binding.
+The current policy is checked before browser handoff and binding.
 A signed origin refuses with `approval.origin_signed_remote`; an invalid body retains its policy code.
+Protected-testnet `--remote` and protected local `--no-open` refuse before presence state is loaded or policy pins advance.
 Shutdown prints one JSON envelope in operator-open mode.
 
 Each decision writes its audit row (`approval_attested` or `approval_rejected`)
@@ -1634,22 +1635,22 @@ to start while another process, such as a running MCP server, holds the audit
 writer (`audit.writer_locked`).
 
 On a mainnet profile, `approve serve` needs a V1 profile that `profile enable-mainnet` has enabled. Without an enablement record the local inbox exits `1` with `approval.presence_policy_unavailable` before it binds a port.
-On a mainnet profile, Approve with passkey requests a fresh verified assertion.
+On a protected profile, Approve with passkey requests a fresh verified assertion.
 Final entry outcomes disable all available decision buttons, with half opacity
 and a not-allowed cursor. Cancellation also disables them in a one-shot session.
 Inbox cancellation shows the result and keeps Approve and Reject available for
 a new ceremony. Retryable failures keep decisions available.
 The terminal-style approve route refuses with `approval.presence_required`.
-Reject works. Default mainnet mode refuses `--no-open` and browser-launch failures, and
+Reject works. Default protected mode refuses `--no-open` and browser-launch failures, and
 prints only a startup notice and the port. It keeps the private redirect file
-until shutdown. Testnet retains the manual URL handoff.
+until shutdown. Standard testnet retains the manual URL handoff.
 
 The printed URL contains a single-use bootstrap token: the first visit
 exchanges it for an HttpOnly session cookie and an origin-scoped session
 proof, and the token dies. The page keeps the proof in the tab's session
 storage. Mutating requests require the session cookie, an origin-scoped
-session proof, and a CSRF value. A testnet inbox binds `127.0.0.1` only. A
-mainnet inbox, whose URL names `localhost`, binds `127.0.0.1` and `[::1]` on
+session proof, and a CSRF value. A standard-testnet inbox binds `127.0.0.1` only. A
+protected inbox, whose URL names `localhost`, binds `127.0.0.1` and `[::1]` on
 one port before it creates the token, serves the same session on both, and
 closes both together; when either cannot be held it exits `1` with
 `internal.unexpected_state` and `approve.serve_bind` in the message. The
@@ -1671,11 +1672,11 @@ printed URL yourself. Until its first use or until the server stops, the
 printed URL grants an inbox session to whoever opens it, so keep it out of
 shared logs.
 
-- `--open-by-operator`: Mainnet only. Prints the bootstrap URL once on stderr; conflicts with `--remote` and `--no-open`.
+- `--open-by-operator`: Protected local consent only. Prints the bootstrap URL once on stderr; conflicts with `--remote` and `--no-open`.
 - `--port <PORT>`: fixed port (default: ephemeral). Use a fixed port when
   tunneling.
 - `--no-open`: print the URL instead of opening a browser (default on
-  headless hosts). A mainnet local server refuses it with
+  headless standard-testnet hosts). A protected local server refuses it with
   `approval.presence_browser_required`; use `--open-by-operator` there.
 - `--notify on|off`: best-effort OS notification on new entries (count only,
   never amounts or addresses); `--bell` adds a terminal bell.
