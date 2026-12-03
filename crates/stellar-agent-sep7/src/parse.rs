@@ -1585,26 +1585,39 @@ mod tests {
     #[test]
     fn pay_amount_requires_digits_and_positive_value() {
         const DEST: &str = "GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO";
-        for bad in [".", "0", "00", "0.0000000"] {
+        for (bad, expected_detail) in [
+            (".", "amount must contain at least one digit"),
+            ("0", "amount must be greater than zero"),
+            ("00", "amount must be greater than zero"),
+            ("0.0000000", "amount must be greater than zero"),
+            (".0", "amount must be greater than zero"),
+            ("0.", "amount must be greater than zero"),
+        ] {
             let uri = format!("web+stellar:pay?destination={DEST}&amount={bad}");
-            let err = parse_sep7_uri(&uri).unwrap_err();
+            let result = parse_sep7_uri(&uri);
             assert!(
                 matches!(
-                    err,
-                    Sep7Error::InvalidParamValue {
+                    result,
+                    Err(Sep7Error::InvalidParamValue {
                         param: "amount",
-                        ..
-                    }
+                        ref detail
+                    }) if detail == expected_detail
                 ),
-                "amount {bad:?} must fail, got: {err:?}"
+                "amount {bad:?} must fail with {expected_detail:?}, got: {result:?}"
             );
         }
-        for good in ["1", "120.1234567", "0.0000001"] {
+        for good in ["1", "120.1234567", "0.0000001", ".5", "01"] {
             let uri = format!("web+stellar:pay?destination={DEST}&amount={good}");
-            assert!(parse_sep7_uri(&uri).is_ok(), "amount {good:?} must parse");
+            match parse_sep7_uri(&uri).unwrap() {
+                Sep7Request::Pay(p) => assert_eq!(p.amount.as_deref(), Some(good)),
+                Sep7Request::Tx(_) => panic!("expected Pay"),
+            }
         }
         let uri = format!("web+stellar:pay?destination={DEST}");
-        assert!(parse_sep7_uri(&uri).is_ok(), "omitted amount must parse");
+        match parse_sep7_uri(&uri).unwrap() {
+            Sep7Request::Pay(p) => assert_eq!(p.amount.as_deref(), None),
+            Sep7Request::Tx(_) => panic!("expected Pay"),
+        }
     }
 
     // validate_asset_code: empty asset_code fails
