@@ -825,6 +825,23 @@ What legacy testnet reconciliation changes:
 - `FAILED` reports failure and releases no possible spending.
 - `NOT_FOUND` reports absence. Sequence and ledger-time observations cannot prove a failed outcome or authorize a refund.
 
+Sequence release, confirmed outcome and budget release require distinct evidence.
+Sequence release requires matching verified ledgers with matching close times
+strictly beyond the attempt's bound, from the primary endpoint and oracle.
+It confirms no outcome, releases no spending budget and admits no successor
+under the same business ID.
+
+Confirmed success or failure requires checked agreement from both endpoints.
+Checked non-inclusion requires the committed sequence release plus either both
+covered lower account sequences or complete paired history coverage.
+A successor also requires that checked non-inclusion to reach the receipt.
+Bare expiry and `NOT_FOUND`, even from both endpoints, establish none of these releases.
+
+Budget release can follow checked paired non-inclusion before the accounting horizon.
+Checked failure releases value and total-budget debits while retaining charged fee.
+Accounting expiry leaves the outcome unknown and total-budget debits charged.
+Operator clear establishes no chain outcome and grants no retry under the same ID.
+
 On a mainnet profile no single endpoint answer settles a submission. Before
 its accounting horizon, a submission with an unknown outcome stays `pending`
 with its reservation open, even when the primary endpoint reports `SUCCESS`.

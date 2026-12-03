@@ -7,9 +7,9 @@
 //! record: its approval record or a fresh policy decision. The deadline is
 //! the earlier of 120 seconds after the rebuild and the last whole second
 //! strictly before the authority's end, which for a successor is also
-//! bounded by the record's execution end. The preparation's process nonce,
-//! envelope and expiry take no part, so a commit after a server restart
-//! proceeds.
+//! bounded by the record's execution end. Toolset commits also retain the
+//! original invocation proof and clip the deadline to the grant's end.
+//! Direct commits need no process nonce and can continue after a restart.
 
 use rmcp::model::{CallToolResult, Content};
 use serde_json::{Value, json};
@@ -59,6 +59,16 @@ pub(crate) struct CanonicalCommit<'a> {
     /// of the complete destination and whose result names the destination of
     /// the sent envelope.
     pub(crate) payment: bool,
+    /// The original invocation proof and verified grant for a toolset payment.
+    pub(crate) toolset: Option<ToolsetCommit<'a>>,
+}
+
+/// A toolset invocation's original proof, separate from its rebuilt candidate.
+pub(crate) struct ToolsetCommit<'a> {
+    pub(crate) context: super::pay::ToolsetPaymentContext,
+    pub(crate) envelope: &'a str,
+    pub(crate) nonce: &'a str,
+    pub(crate) expires_at_ms: u64,
 }
 
 /// The source observation a commit hands to the rebuild, which replaces it
@@ -71,6 +81,39 @@ pub(crate) fn placeholder_source(intent: &ClassicIntent) -> AccountObservation {
         subentry_count: 0,
         flags: None,
     }
+}
+
+/// Checks the clipped toolset candidate before any lease or nonce use.
+fn check_toolset_candidate(
+    envelope: &str,
+    intent: &ClassicIntent,
+    fee_cap: u32,
+) -> Result<(), CallToolResult> {
+    use stellar_agent_network::mainnet::canonical::{
+        CanonicalCheck, CanonicalRefusal, match_envelope,
+    };
+    let now_ms = stellar_agent_network::mainnet::clock::now_ms()
+        .map_err(|error| ledger_err_result(&error))?;
+    match_envelope(
+        envelope,
+        &CanonicalCheck {
+            intent,
+            fee_cap_stroops: fee_cap,
+            now_ms,
+            claim_entry: None,
+        },
+    )
+    .map(|_| ())
+    .map_err(|error| {
+        let precondition = match error {
+            CanonicalRefusal::Deadline(reason) => reason,
+            _ => stellar_agent_network::mainnet::MainnetPrecondition::IntentDivergence,
+        };
+        ledger_err_result(
+            &stellar_agent_network::mainnet::MainnetAuthorizationError::Refused(precondition)
+                .report("canonical_commit"),
+        )
+    })
 }
 
 impl WalletServer {
@@ -122,25 +165,28 @@ impl WalletServer {
     /// policy gate evaluates the rebuilt envelope's arguments with the source
     /// read before the rebuild, which requests a trustline intent's trustline
     /// as the envelope route does, and a payment's destination view; the
-    /// stricter of the commit's and the preparation's decisions governs. A
+    /// stricter of the commit's, preparation's and applicable outer toolset
+    /// decisions governs. A
     /// proof must be the consent to the stored intent. The signed deadline is
     /// the earlier of 120 seconds after the rebuild and the last whole second
     /// strictly before the authority's end, which for a successor is also
-    /// bounded by the record's execution end. The authorization is minted
+    /// bounded by the record's execution end and any verified toolset grant.
+    /// The authorization is minted
     /// inside the attempt's begin.
     ///
     /// # Errors
     ///
     /// The call's whole answer as a tool result: the rebuild's endpoint, fee
     /// and oracle refusals, the policy and authority refusals, and the
-    /// submission's refusals. A field the rebuilt envelope does not carry as
-    /// the stored intent states renders `simulation.divergence`.
+    /// submission's refusals. After the preceding restriction, source and fee
+    /// checks pass, a rebuilt field differing from stored intent renders
+    /// `simulation.divergence`.
     pub(crate) async fn canonical_commit(
         &self,
         guard: &MainnetWriteGuard<'_>,
         client: &stellar_agent_network::StellarRpcClient,
         target: &CanonicalTarget,
-        commit: CanonicalCommit<'_>,
+        mut commit: CanonicalCommit<'_>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let profile = self.security_profile();
         let intent = &target.intent;
@@ -266,6 +312,38 @@ impl WalletServer {
             Ok(outcome) => outcome,
             Err(error) => return error.into_result(),
         };
+        let outcome = match commit.toolset.as_mut() {
+            Some(toolset) => match self
+                .toolset_governing_outcome(
+                    outcome,
+                    toolset.context.outer.take(),
+                    &toolset.context.toolset,
+                    &toolset.context.action,
+                    &args,
+                    commit.chain_id,
+                    Some(&adapter),
+                    identity_view,
+                )
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return error.into_result(),
+            },
+            None => outcome,
+        };
+        if let Some(toolset) = &commit.toolset
+            && !(commit.proof.nonce.is_some() && commit.proof.attestation.is_some())
+            && let DispatchOutcome::RequireApproval(approval) = &outcome
+        {
+            return self
+                .queue_toolset_payment(
+                    (toolset.envelope, toolset.nonce, toolset.expires_at_ms),
+                    Some(target.handle.id()),
+                    &outcome,
+                    &approval.request,
+                )
+                .await;
+        }
         let mut witness = None;
         let expected = stellar_agent_core::approval::witness::ApprovalExpectation {
             kind: intent.approved_kind(),
@@ -306,7 +384,10 @@ impl WalletServer {
                 policy.governing_until_ms()
             }
         }
-        .min(target.handle.execution_expires_at_ms().unwrap_or(u64::MAX));
+        .min(target.handle.execution_expires_at_ms().unwrap_or(u64::MAX))
+        .min(commit.toolset.as_ref().map_or(u64::MAX, |toolset| {
+            toolset.context.grant.expires_at_unix_ms()
+        }));
         let rebuilt = if rebuilt.max_time_s > authority_end_ms.saturating_sub(1) / 1000 {
             match rebuild(authority_end_ms).await {
                 Ok(rebuilt) => rebuilt,
@@ -316,9 +397,28 @@ impl WalletServer {
             rebuilt
         };
         let envelope = rebuilt.unsigned_envelope_b64.as_str();
+        if commit.toolset.is_some()
+            && let Err(result) = check_toolset_candidate(envelope, intent, fee_cap)
+        {
+            return Ok(result);
+        }
+        // Candidate mutations exercise final resolution after entry validation.
+        #[cfg(any(test, feature = "test-helpers"))]
+        let rebuilt = {
+            let mut rebuilt = rebuilt;
+            candidate_hook::apply(&mut rebuilt.unsigned_envelope_b64);
+            rebuilt
+        };
+        let envelope = rebuilt.unsigned_envelope_b64.as_str();
         let effects = match &outcome {
             DispatchOutcome::Allow(allowed) => allowed.value_effects.clone(),
             DispatchOutcome::RequireApproval(approval) => approval.value_effects.clone(),
+        };
+        #[cfg(any(test, feature = "test-helpers"))]
+        let effects = if commit.payment {
+            super::pay::sized_effects_hook::take().or(effects)
+        } else {
+            effects
         };
         let legs = effects
             .as_ref()
@@ -340,8 +440,61 @@ impl WalletServer {
             Ok(write) => write,
             Err(error) => return Ok(ledger_err_result(&error)),
         };
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
+            Ok(now) => now,
+            Err(error) => {
+                return Ok(ledger_err_result(
+                    &stellar_agent_core::error::WalletError::WalletState(
+                        stellar_agent_core::error::WalletStateError::clock_error(&error),
+                    ),
+                ));
+            }
+        };
+        // The lease spans original-proof consumption and the complete submission.
+        // Audit readiness and the final clipped rebuild precede both steps.
+        let (restriction, nonce_id) = if let Some(toolset) = commit.toolset {
+            let nonce = match stellar_agent_nonce::Nonce::from_base64(toolset.nonce) {
+                Ok(nonce) => nonce,
+                Err(_) => {
+                    return Ok(super::common::commit_path_error_result(
+                        "nonce parse failed",
+                    ));
+                }
+            };
+            let restriction = match self.lease_toolset_grant(&toolset.context, &args) {
+                Ok(lease) => self.toolset_restriction(lease),
+                Err(result) => return Ok(result),
+            };
+            if let Err(error) = super::common::commit_envelope_and_verify_nonce(
+                &self.nonce_mint,
+                &self.replay_window,
+                &nonce,
+                toolset.envelope,
+                toolset.expires_at_ms,
+                commit.chain_id,
+                commit.commit_tool,
+                now_ms,
+                Some(&restriction),
+            )
+            .await
+            {
+                return error.into_result();
+            }
+            if let Some(prepared) = self
+                .prepared_payments
+                .lock()
+                .await
+                .get_mut(&nonce.to_base64())
+            {
+                prepared.consumed = true;
+            }
+            (
+                Some(restriction),
+                Some(super::common::nonce_id_prefix(&nonce)),
+            )
+        } else {
+            (None, None)
+        };
         let floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
         let submitted = crate::tools::submission_record::sign_and_submit_classic(
             self,
@@ -366,7 +519,7 @@ impl WalletServer {
                     stellar_agent_core::policy::v1::ValueClass::Value,
                 ),
                 audit: std::sync::Arc::clone(&audit_writer),
-                nonce_id: None,
+                nonce_id,
                 approval_nonce: commit.proof.nonce.clone(),
                 approval_dir: self.resolve_approval_dir().ok(),
                 now_ms,
@@ -377,7 +530,7 @@ impl WalletServer {
             rebuilt.cross_check.witness(),
             Some(&floor_hook),
             Some(&target.handle),
-            None,
+            restriction,
         )
         .await;
         let result = match submitted {
@@ -404,5 +557,146 @@ impl WalletServer {
             .to_json_pretty()
             .unwrap_or_else(|_| String::from("{}"));
         Ok(CallToolResult::success(vec![Content::text(json)]))
+    }
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+pub(super) mod candidate_hook {
+    use std::sync::{Mutex, PoisonError};
+    type Edit = fn(&mut String);
+    pub(in crate::tools) static NEXT: Mutex<Option<Edit>> = Mutex::new(None);
+
+    pub(super) fn apply(envelope: &mut String) {
+        if let Some(edit) = NEXT.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            edit(envelope);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
+    use super::*;
+    const NOW: u64 = 1_000_999;
+
+    fn candidate(max_time: u64) -> (ClassicIntent, String) {
+        use stellar_agent_core::approval::{IntentAsset, IntentPayload, MemoFact};
+        use stellar_agent_network::operation_entry::{
+            IntentBaseFacts, classic_intent, intent_envelope,
+        };
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([1; 32]);
+        let destination = stellar_agent_test_support::signed_envelope::account_id_for_seed([2; 32]);
+        let intent = classic_intent(
+            IntentBaseFacts {
+                chain_id: "stellar:mainnet",
+                source: &source,
+                policy_digest: [3; 32],
+                signed_fee_cap: Some(500),
+                profile_fee_cap: None,
+                fee_choice: ClassicFeeChoice::ProfileDefault,
+                memo: MemoFact::None,
+            },
+            IntentPayload::Pay {
+                destination,
+                asset: IntentAsset::Native,
+                amount_stroops: 10,
+            },
+        )
+        .unwrap();
+        let envelope = intent_envelope(
+            &intent,
+            stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+            1,
+            100,
+            max_time,
+        )
+        .unwrap();
+        (intent, envelope)
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    fn toolset_candidate_accepts_the_clipped_margin_plus_one_ms() {
+        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(NOW);
+        let maximum = stellar_agent_network::operation_entry::canonical_max_time_s(NOW, 1_031_001);
+        let (intent, envelope) = candidate(maximum);
+        assert_eq!(maximum * 1000 - NOW, 30_001);
+        assert!(check_toolset_candidate(&envelope, &intent, 500).is_ok());
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    fn toolset_candidate_clock_failure_is_a_business_refusal() {
+        let (intent, envelope) = candidate(1_120);
+        let _clock = stellar_agent_network::mainnet::clock::set_clock_error_for_test();
+        let result = check_toolset_candidate(&envelope, &intent, 500).unwrap_err();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "wallet.clock_error"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    fn toolset_candidate_deadline_refusal_logs_the_precondition() {
+        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(NOW + 1);
+        let capture = stellar_agent_test_support::CaptureWriter::new();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let (intent, envelope) = candidate(1_031);
+        let result = check_toolset_candidate(&envelope, &intent, 500).unwrap_err();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "network.mainnet_authorization_refused"
+        );
+        let log = capture.captured_str();
+        assert!(log.contains("deadline_within_margin"), "{log}");
+        assert!(log.contains("canonical_commit"), "{log}");
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    fn toolset_candidate_mismatch_is_divergence() {
+        use stellar_xdr::{
+            Limits, Memo, MuxedAccount, OperationBody, ReadXdr, TransactionEnvelope, Uint256,
+            WriteXdr,
+        };
+        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(NOW);
+        let (intent, envelope) = candidate(1_120);
+        assert!(check_toolset_candidate(&envelope, &intent, 500).is_ok());
+        for field in ["fee", "source", "amount", "destination", "memo"] {
+            let mut changed =
+                TransactionEnvelope::from_xdr_base64(&envelope, Limits::none()).unwrap();
+            if let TransactionEnvelope::Tx(tx) = &mut changed {
+                match field {
+                    "fee" => tx.tx.fee = 501,
+                    "source" => tx.tx.source_account = MuxedAccount::Ed25519(Uint256([9; 32])),
+                    "memo" => tx.tx.memo = Memo::Id(42),
+                    _ => {
+                        let mut operations = tx.tx.operations.to_vec();
+                        if let OperationBody::Payment(pay) = &mut operations[0].body {
+                            if field == "amount" {
+                                pay.amount += 1;
+                            } else {
+                                pay.destination = MuxedAccount::Ed25519(Uint256([9; 32]));
+                            }
+                        }
+                        tx.tx.operations = operations.try_into().unwrap();
+                    }
+                }
+            }
+            let changed = changed.to_xdr_base64(Limits::none()).unwrap();
+            let result = check_toolset_candidate(&changed, &intent, 500).unwrap_err();
+            assert_eq!(
+                crate::tools::common::assert_business_envelope(&result).0,
+                "simulation.divergence",
+                "{field}"
+            );
+        }
     }
 }

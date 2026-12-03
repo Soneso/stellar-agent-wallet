@@ -640,7 +640,7 @@ impl WalletServer {
     }
 
     /// Acquires the lease on the grant `context` holds for the payment that
-    /// `authoritative` describes, the decoded envelope of the commit.
+    /// `authoritative` describes, decoded from the candidate to be signed.
     ///
     /// # Errors
     ///
@@ -816,8 +816,9 @@ impl WalletServer {
         // ── Decode authoritative params from envelope_xdr ─────────────────────
         //
         // The args object MUST contain `envelope_xdr` (produced by stellar_pay).
-        // This is the SINGLE authoritative decode — no TOCTOU between gate and
-        // commit since both decode the same bytes.
+        // Envelope-only commits sign these bytes after rebuilding and comparing.
+        // Canonical commits bind the original invocation here, then rebuild and
+        // independently match the signing candidate to the stored intent.
         let tool_args_obj = match &toolset_args.args {
             serde_json::Value::Object(m) => m,
             serde_json::Value::Null => {

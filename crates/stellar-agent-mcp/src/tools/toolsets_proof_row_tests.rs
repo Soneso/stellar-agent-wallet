@@ -74,7 +74,8 @@ fn effects(run: &Run) -> (u32, usize, usize) {
 /// presence-verified proof sends once, and a repeat sends nothing more. A
 /// consent given before a policy re-sign authorizes nothing after it: the
 /// running server refuses mainnet writes, and a server started on the
-/// re-signed policy refuses the proof uniformly.
+/// re-signed policy refuses the reused business id with a canonical identity
+/// conflict before proof verification.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
@@ -126,21 +127,27 @@ async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_pol
     assert_eq!(effects(&run), before, "the running server signs nothing");
     run.restart();
     let refused = run.commit_route(stale, true).await;
-    assert_uniform("re-signed policy", &refused);
-    diagnostics.assert_refused_with("re-signed policy", "approval.presence_policy_unavailable");
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "operation.business_id_conflict",
+        "re-signed policy: {refused}"
+    );
     assert_eq!(effects(&run), before, "the restarted server signs nothing");
+    assert_eq!(
+        durable(&run, &entry.approval_nonce).state,
+        ApprovalState::Pending,
+        "re-signed policy consumes no approval"
+    );
 }
 
-/// A toolset-first record binds the exact envelope text. The toolset
-/// preparation opens an envelope record, and both its inbox entry and its
-/// durable approval record bind the subject of the prepared envelope, not an
-/// intent digest. The attested toolset commit signs that envelope's
-/// transaction unchanged and sends it once.
+/// A toolset-first record retains canonical intent. Both its inbox entry and its
+/// durable approval record bind the lasting intent. A fresh sequence changes
+/// the committed transaction while retaining its operations and memo.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
-async fn a_toolset_first_record_binds_the_exact_envelope_text() {
+async fn a_toolset_first_record_binds_the_stored_intent() {
     let run = outer_consent_run().await;
     let args = Tool::Pay.prepare_args(&run.f);
     let prepared = run.prepare_route(&args, true).await;
@@ -150,26 +157,24 @@ async fn a_toolset_first_record_binds_the_exact_envelope_text() {
         .unwrap()
         .to_owned();
     let view = operation(&run, &args);
-    assert_eq!(view.slot_kind, SlotKind::Envelope, "a toolset-first record");
+    assert_eq!(
+        view.slot_kind,
+        SlotKind::Canonical,
+        "a toolset-first record"
+    );
     let entries = run.pending();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].subject_kind, SubjectKind::EnvelopeText);
+    assert_eq!(entries[0].subject_kind, SubjectKind::IntentDigest);
     let record = ApprovalStatus::new(&run.f.server.window_store, run.f.server.security_profile())
         .find_by_nonce(&entries[0].approval_nonce)
         .unwrap()
         .expect("the preparation opens the durable record")
         .record;
     assert_eq!(record.operation_id, view.operation_id);
-    assert_eq!(record.subject_kind, SubjectKind::EnvelopeText);
-    assert_eq!(
-        record.subject,
-        approval_subject_classic(&envelope),
-        "the record binds the prepared envelope text"
-    );
-    assert_ne!(
-        record.subject, view.intent_digest,
-        "the record binds no intent digest"
-    );
+    assert_eq!(record.subject_kind, SubjectKind::IntentDigest);
+    assert_eq!(record.subject, view.intent_digest);
+    assert_ne!(record.subject, approval_subject_classic(&envelope));
+    run.source_sequence(8);
 
     run.grant(args["destination"].as_str().unwrap());
     let mut commit = run.commit_args(args, &prepared);
@@ -179,11 +184,11 @@ async fn a_toolset_first_record_binds_the_exact_envelope_text() {
     assert_eq!(sent["ok"], true, "{sent}");
     let sent = run.control.sent();
     assert_eq!(sent.len(), 1);
-    assert_eq!(
-        transaction(&sent[0]),
-        transaction(&envelope),
-        "the commit signs the bound envelope's transaction"
-    );
+    let sent_tx = transaction(&sent[0]);
+    let prepared_tx = transaction(&envelope);
+    assert_eq!(sent_tx.seq_num.0, 9);
+    assert_eq!(sent_tx.operations, prepared_tx.operations);
+    assert_eq!(sent_tx.memo, prepared_tx.memo);
 }
 
 /// The durable approval record of `nonce` on the running server of `run`.

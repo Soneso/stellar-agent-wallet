@@ -55,9 +55,14 @@ pub fn assert_called_between(
     );
 }
 
-/// The text of the first function whose signature starts with `function`:
-/// from the signature to its closing brace, which is the first later line
-/// holding only `}` at the signature's indentation.
+/// The text of the first function whose signature contains `function`, from
+/// that match through its closing brace.
+///
+/// The body ends at the first later line that holds exactly the signature
+/// line's leading whitespace followed by `}` and a line feed. Leading
+/// whitespace is the run of whitespace characters other than a line feed at
+/// the start of the signature line, so `function` may start after a
+/// visibility or other prefix.
 ///
 /// `file` names the source in failure messages. The whole of `source` is
 /// searched, so a production function that follows a test-only item is found;
@@ -73,7 +78,13 @@ pub fn function_body<'a>(file: &str, source: &'a str, function: &str) -> &'a str
         .find(function)
         .unwrap_or_else(|| panic!("{file}: `{function}` not found"));
     let line_start = source[..start].rfind('\n').map_or(0, |at| at + 1);
-    let indent = &source[line_start..start];
+    let line = &source[line_start..];
+    let indent_len = line
+        .chars()
+        .take_while(|&ch| ch.is_whitespace() && ch != '\n')
+        .map(char::len_utf8)
+        .sum();
+    let indent = &line[..indent_len];
     let closing = format!("\n{indent}}}\n");
     let end = source[start..]
         .find(&closing)
@@ -195,5 +206,70 @@ mod tests {
     #[should_panic(expected = "must not call")]
     fn a_forbidden_call_fails() {
         assert_not_called("s.rs", METHODS, "fn run(", &["sign("]);
+    }
+
+    #[test]
+    fn a_prefixed_signature_returns_from_the_match_through_its_closing_brace() {
+        let source = concat!(
+            "impl S {\n",
+            "    pub(super) async fn queue() {\n",
+            "        read();\n",
+            "        sign();\n",
+            "    }\n",
+            "\n",
+            "    fn later() {\n",
+            "        drain();\n",
+            "    }\n",
+            "}\n",
+        );
+        let body = function_body("s.rs", source, "async fn queue(");
+        assert_eq!(
+            body,
+            concat!(
+                "async fn queue() {\n",
+                "        read();\n",
+                "        sign();\n",
+                "    }\n",
+            )
+        );
+        assert_eq!(
+            function_body("s.rs", source, "pub(super) async fn queue(").strip_prefix("pub(super) "),
+            Some(body)
+        );
+    }
+
+    #[test]
+    fn a_deeper_closing_brace_inside_the_body_does_not_end_it() {
+        let source = concat!(
+            "impl S {\n",
+            "    pub(super) async fn queue() {\n",
+            "        if ready {\n",
+            "            read();\n",
+            "        }\n",
+            "        sign();\n",
+            "    }\n",
+            "\n",
+            "    fn later() {\n",
+            "        drain();\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            function_body("s.rs", source, "async fn queue("),
+            concat!(
+                "async fn queue() {\n",
+                "        if ready {\n",
+                "            read();\n",
+                "        }\n",
+                "        sign();\n",
+                "    }\n",
+            )
+        );
+    }
+
+    #[test]
+    fn form_feed_leading_whitespace_matches_the_closing_brace() {
+        let source = "\x0cfn f() {\n\x0c}\n";
+        assert_eq!(function_body("s.rs", source, "fn f("), "fn f() {\n\x0c}\n");
     }
 }

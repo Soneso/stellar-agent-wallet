@@ -25,7 +25,8 @@ use stellar_agent_network::policy_state::{
 };
 
 use super::common::tests::mainnet::{
-    ClassicRun, Fixture, Tool, authorizations, fixture_entries, wire,
+    ClassicRun, Fixture, Tool, WallClockGuard, authorizations, fixture_entries, install_wall_clock,
+    wire,
 };
 
 /// The operation view under the run's business id.
@@ -870,8 +871,9 @@ fn sent_deadline(xdr: &str) -> u64 {
     }
 }
 
-/// Moves the mainnet authorization clock, and the close time both doubles'
-/// health reads report, to `now_ms`. The policy clock keeps the host time.
+/// Moves the mainnet authorization clock to `now_ms` and sets both doubles'
+/// `health_lead_secs` to the forward offset from the active wall clock. The
+/// wall and policy clocks keep their current sources.
 fn move_mainnet_clock(
     run: &ClassicRun,
     now_ms: u64,
@@ -896,11 +898,11 @@ fn last_second_before(end_ms: u64) -> u64 {
     }
 }
 
-/// Installs a wallet clock on this thread that reads the host time with its
-/// milliseconds set to `millis`, so every instant the wallet records falls
-/// at that offset from a whole second.
-fn clock_at_millis(millis: u64) -> stellar_agent_core::timefmt::test_clock::Guard {
-    stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+/// Installs a wallet clock on this thread and its mounted RPC responders that
+/// reads the host time with its milliseconds set to `millis`, so every instant
+/// the wallet records falls at that offset from a whole second.
+fn clock_at_millis(millis: u64) -> WallClockGuard {
+    install_wall_clock(std::sync::Arc::new(
         stellar_agent_core::timefmt::MockClock::new(move || {
             let host = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1001,9 +1003,7 @@ async fn a_first_rebuild_at_the_authority_end_rebuilds_under_it() {
         let run = ClassicRun::allowed(tool).await;
         let evaluated_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000 * 1_000;
         let end_ms = evaluated_ms + 600_000;
-        let _wallet_clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
-            stellar_agent_core::timefmt::MockClock::new(move || Ok(evaluated_ms)),
-        ));
+        let _wallet_clock = frozen_wallet_clock(evaluated_ms);
         let _clock = move_mainnet_clock(&run, end_ms - 120_000);
         let result = run.commit_with(nonce_free(&run)).await;
         assert_eq!(result["ok"], true, "{tool:?}: {result}");
@@ -1022,9 +1022,10 @@ async fn a_first_rebuild_at_the_authority_end_rebuilds_under_it() {
     }
 }
 
-/// A frozen wallet clock at `now_ms` on this thread.
-fn frozen_wallet_clock(now_ms: u64) -> stellar_agent_core::timefmt::test_clock::Guard {
-    stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+/// A frozen wallet clock at `now_ms` on this thread and its mounted RPC
+/// responders.
+fn frozen_wallet_clock(now_ms: u64) -> WallClockGuard {
+    install_wall_clock(std::sync::Arc::new(
         stellar_agent_core::timefmt::MockClock::new(move || Ok(now_ms)),
     ))
 }

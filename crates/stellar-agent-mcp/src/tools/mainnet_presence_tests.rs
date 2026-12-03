@@ -33,8 +33,8 @@ use stellar_agent_test_support::webauthn::{
 
 use super::common::tests::mainnet::{
     ClassicRun, Fixture, REMOTE_CREDENTIAL, Tool, X402Run, approval_for, assert_no_pre_send_entry,
-    assert_x402_refused_before_intent, authorizations, is_consumed, remote_approval, rule_index_of,
-    stored_approval, wire, x402_args,
+    assert_x402_refused_before_intent, authorizations, install_wall_clock, is_consumed,
+    remote_approval, rule_index_of, stored_approval, wire, x402_args,
 };
 use super::common::{
     DispatchOutcome, GatedApprovalKind, approval_required_indistinguishable,
@@ -545,7 +545,7 @@ mod producers {
                 run.entry.created_at_unix_ms - 1,
             );
             let early = run.entry.created_at_unix_ms - 1;
-            let core_clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+            let core_clock = install_wall_clock(std::sync::Arc::new(
                 stellar_agent_core::timefmt::MockClock::new(move || Ok(early)),
             ));
             let refused = wire(&tool.prepare(&run.f.server, &run.args).await);

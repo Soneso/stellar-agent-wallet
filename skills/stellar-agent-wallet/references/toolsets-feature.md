@@ -297,25 +297,32 @@ fresh consent.
 A matching grant suppresses the first-invoke re-prompt. The routed payment and
 outer invocation policies compose: `Allow` submits unattended, while either
 policy's `RequireApproval` requires consent bound to the executed envelope,
-or on mainnet to the stored intent of a payment that `stellar_pay` prepared.
+or on mainnet to the stored intent retained by either payment preparation route.
 Preparation requires `propose-transaction` without a signing grant. Commit
 checks its own grant under the profile's protection requirements, which the
 recheck requires unchanged, retains its lease through submission, and stops at the
 earliest policy or grant end. Limits from both policies account for one payment.
-On mainnet one payment has one record per business ID, and its first
-preparation decides its kind: `stellar_pay` stores the intent, a toolset
-preparation the exact envelope. Either route resumes that record, with its
-bound consent and original interval. Only a `stellar_pay` payment on mainnet,
-committed directly, commits after the prepared envelope's deadline. A toolset
-commit keeps the 120-second nonce lifetime, and on a `stellar_pay` record it
-signs only an envelope of that record's intent; any other refuses
-`operation.business_id_conflict`. A `stellar_pay` preparation stores an
-envelope whose deadline lies before its decision's end. When the authority
-a toolset commit adds ends at or before that deadline, the toolset commit of
-a direct-first payment refuses with `network.mainnet_authorization_refused`
-and sends nothing; commit the record directly instead. A payment rule shorter
-than 120 seconds already caps the stored deadline, so a short outer consent
-can still sign. A composed decision whose lifetime differs from the one the
+Both direct and toolset mainnet payment preparations store canonical intent.
+Either route resumes the same record and retains its approval interval.
+A toolset commit probes the endpoint before resolving its business ID.
+Its original envelope must belong to that record.
+Proofless queueing also requires the nonce's prepared operation to equal the supplied operation target.
+Identical envelopes under different business IDs do not satisfy this check.
+An unreadable nonce-lookup clock returns `wallet.clock_error` without queueing or consuming the nonce.
+The original envelope, nonce and expiry remain required invocation proof,
+with the original 120-second nonce lifetime and replay checks.
+The commit rebuilds from stored intent with the current sequence and prepared
+fee, subject to the approved fee bound and current caps.
+Its fresh deadline ends strictly before authority, retained execution and grant
+expiry, within 120 seconds of rebuilding and with more than 30 seconds to send.
+The grant lease spans nonce consumption, final resolution and submission.
+Final resolution independently checks intent, exact grant facts and grant expiry.
+
+Legacy envelope-only records retain their original bound and byte equality.
+A sendable legacy record can still commit; it receives no intent conversion.
+An unsendable record signs nothing. Inspect its status and recovery before
+preparing again, to avoid duplicating an exposed payment.
+A composed decision whose lifetime differs from the one the
 record's approval took refuses that approval with `policy.approval_required`;
 commit the record directly instead.
 Keep the same business ID for recovery; reconcile an uncertain send by its hash.

@@ -1707,12 +1707,17 @@ tests = [
 [[cell]]
 claim = "approval.binds_intent"
 rows = ["mcp.toolset_pay_commit"]
-not_applicable = "a toolset-first record binds the exact envelope its consent signed, which fixes every operation of the intent: the toolset preparation opens an envelope record (crates/stellar-agent-mcp/src/tools/pay.rs), the shared validate_approval_winner checks the envelope subject and convention (crates/stellar-agent-network/src/operation_entry/approval_reuse.rs), and the commit verifies the consent against that envelope (crates/stellar-agent-mcp/src/tools/pay.rs); a direct-first canonical record it continues binds the intent digest (pay.rs). tools::toolsets_mainnet_tests::proof_rows::a_toolset_first_record_binds_the_exact_envelope_text pins the envelope binding, and tools::toolsets_mainnet_tests::public_commit_queue_opens_the_durable_record_proof_delivery_reads pins the direct-first half."
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::proof_rows::a_toolset_first_record_binds_the_stored_intent", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::public_toolset_preparation_retains_approved_intent_across_routes", builds = "feature-on" },
+]
 
 [[cell]]
 claim = "approval.rebuild_from_intent"
 rows = ["mcp.toolset_pay_commit"]
-not_applicable = "the toolset commit never rebuilds: it signs the exact envelope its consent or its canonical record bound, and refuses any other intent with operation.business_id_conflict before sending."
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::public_toolset_preparation_retains_approved_intent_across_routes", builds = "feature-on" },
+]
 
 [[cell]]
 claim = "sizing.caps_refuse"
@@ -1932,7 +1937,7 @@ claim = "approval.payment_authority_end"
 rows = ["mcp.toolset_pay_commit"]
 tests = [
   { package = "stellar-agent-network", target = "lib", name = "mainnet::resolve::tests::captured_authority_ends_survive_resolution_and_reopen", builds = "feature-on" },
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::public_toolset_commit_under_a_shorter_later_authority_refuses_and_direct_sends", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::public_toolset_commit_clips_to_consent_execution_end", builds = "feature-on" },
 ]
 
 [[cell]]

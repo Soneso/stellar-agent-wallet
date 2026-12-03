@@ -2714,9 +2714,8 @@ waiting envelope record yields its stored envelope. On mainnet the MCP tools
 `stellar_pay`, `stellar_create_account`, `stellar_trustline` and
 `stellar_claim` look the id up by their canonical intent. A payment through a
 toolset looks the id up the same way, so either route resumes the record the
-first preparation opened, `Canonical` or `Envelope`. Under a new id it opens
-an `Envelope` slot over the unsigned envelope just built, with the intent
-digest beside its hash, which its commit's protocol nonce and lease verify.
+first preparation opened, `Canonical` or `Envelope`. Under a new id both payment routes store canonical intent.
+Toolset commits retain the original envelope as invocation proof.
 After the policy gate they open a `Canonical` slot of the full intent, a
 claim's asset and amount included, with the governing decision of the
 preparation and its commit. Off mainnet no MCP tool opens a record. Under an
@@ -2756,15 +2755,12 @@ record, an unknown id and an unreadable window keep the envelope route above
 when the call presents all three fields. A call that omits one answers the
 fixed argument refusal for an envelope record, and for a missing, malformed
 or unknown id or an unreadable window the id's own refusal. A present value,
-empty or zero included, keeps its own refusal. A payment through a toolset
-always takes the envelope route. On a direct preparation's canonical record,
-a toolset commit first looks the id up under the recorder as the canonical
-route does. A retained record answers with its stored state and a tombstone
-answers from one read without a write. Its lasting arguments must name the
-stored intent, and the record must bind the presented envelope; otherwise it
-refuses `operation.business_id_conflict` and sends nothing. It then verifies
-its proof as the consent to the stored intent, and the record's one open
-attempt holds across both routes. After the argument checks and the endpoint
+empty or zero included, keeps its own refusal. A payment through a toolset selects the same record kind and requires its
+original invocation proof. On a canonical record, endpoint probing precedes
+target lookup and retained-state answers. A resumable record must bind the
+presented envelope; otherwise the call refuses with
+`operation.business_id_conflict` and sends nothing. Consent binds stored intent,
+and one open attempt holds across both routes. After the argument checks and the endpoint
 probe, the canonical route looks the id up under the recorder. The commit's
 lasting arguments must name the stored intent of the tool's own kind: the
 payment's source, destination, asset, amount and memo, the account and the
@@ -2787,8 +2783,11 @@ route. A proof verifies
 as the consent to the stored intent under the governing decision. The
 signing runs `resolve_canonical_tx_sign`, which refuses with
 `DeadlineTooFar` a canonical envelope whose deadline does not lie before that
-end, and `begin_canonical_attempt`. No protocol nonce is verified or
-consumed.
+end, and `begin_canonical_attempt`. Direct canonical commits need no protocol nonce.
+Toolset commits verify and consume the original invocation proof after audit
+readiness and lease acquisition. The lease spans submission.
+The verified grant also clips the rebuilt deadline; final resolution independently
+requires the candidate's deadline to precede the leased grant's end.
 
 Each classic attempt begins before the signature: the mint carries the link to
 the next attempt, and the begin commits `authorized` and `sending` in one
@@ -2834,6 +2833,23 @@ A cleared receipt with a retained clear row resumes without reconciliation and r
 The rerun performs no second accounting release or `submission_receipt_cleared` append.
 A failed window generation commit can leave an `operation_transition` row.
 A retry uses a fresh `CommitId`; the uncommitted row establishes no cancellation or release.
+
+Sequence release, confirmed outcome and budget release require distinct evidence.
+Sequence release requires matching verified ledgers with matching close times
+strictly beyond the attempt's bound, from the primary endpoint and oracle.
+It confirms no outcome, releases no spending budget and admits no successor
+under the same business ID.
+
+Confirmed success or failure requires checked agreement from both endpoints.
+Checked non-inclusion requires the committed sequence release plus either both
+covered lower account sequences or complete paired history coverage.
+A successor also requires that checked non-inclusion to reach the receipt.
+Bare expiry and `NOT_FOUND`, even from both endpoints, establish none of these releases.
+
+Budget release can follow checked paired non-inclusion before the accounting horizon.
+Checked failure releases value and total-budget debits while retaining charged fee.
+Accounting expiry leaves the outcome unknown and total-budget debits charged.
+Operator clear establishes no chain outcome and grants no retry under the same ID.
 
 A classic `sent_outcome_unknown` attempt settles through a checked recovery
 decision, or becomes `cancelled` through the operator clear above.
@@ -3126,14 +3142,17 @@ The mint compares the digest with the stored slot and the predecessor with the l
 `resolve_canonical_tx_sign` runs every resolution check and mints nothing. `begin_canonical_attempt` mints the checked request inside the operation's attempt begin, so the authorization, the approval's consumption and the `sending` attempt commit in one generation or not at all.
 `resolve_tx_sign` refuses a canonical operation with `intent_mismatch`.
 The public mint refuses with `intent_mismatch` before any write a request whose link or approval operation names one.
-A field of the candidate envelope that differs from the stored intent refuses with `intent_divergence`, and so does a claim whose reread claimable balance differs in asset or amount or no longer exists.
+After the preceding restriction, source and fee checks pass, a candidate field that differs from stored intent refuses with `intent_divergence`.
+A claim whose reread claimable balance differs in asset or amount or no longer exists also refuses with `intent_divergence`.
+The MCP toolset entry checks its clipped candidate before leasing or consuming the nonce.
+Clock failures keep `wallet.clock_error`; refused preconditions are logged under `canonical_commit` before their public error is rendered.
 A begin mint whose intent digest differs from the stored slot refuses with `intent_divergence` too.
 That precondition renders `simulation.divergence` from the resolver error and from `operation_refusal`; every other precondition keeps `network.mainnet_authorization_refused`.
 Under a canonical preparation, `lookup_canonical` answers an envelope record of the same identity as `lookup_classic` does, with its stored envelope or its replay.
 The record stays an envelope record, so a rebuilt envelope with a fresh sequence refuses at its attempt with `operation.business_id_conflict`.
 The x402 parent retains its separate meaning. Malformed canonical content refuses resolution while lifecycle operations remain available.
 The CLI verbs `pay`, `claim`, `trustline` and sponsored `accounts create` create canonical slots.
-On mainnet the MCP payment, create-account, trustline and claim tools create canonical slots; a payment through a toolset under a new id creates an envelope slot, and both x402 payment tools create `X402` slots. No other MCP tool creates a slot, and off mainnet no MCP tool creates one.
+On mainnet the MCP payment, create-account, trustline and claim tools create canonical slots; a payment through a toolset also creates a canonical slot, and both x402 payment tools create `X402` slots. No other MCP tool creates a slot, and off mainnet no MCP tool creates one.
 A CLI run of a canonical record shows the stored intent at the confirmation, whose challenge is the stored envelope.
 Before the ceremony, the confirmation requires the durable record's subject to equal the stored intent digest and the entry's challenge subject to equal the stored envelope's subject.
 After the confirmation it rebuilds the envelope with `rebuild_canonical`: the readiness check, the source account's current sequence, the fee the verb's `--fee` choice gives now, a fresh deadline, and the oracle check bound to the rebuilt envelope.
@@ -3143,7 +3162,7 @@ It then resolves through `resolve_canonical_tx_sign` and begins through `begin_c
 A run of an envelope record signs its stored envelope through `resolve_tx_sign` and the linked begin, and is never rebuilt.
 A CLI divergence renders `simulation.divergence` with the sentence that the signature was withheld and nothing was sent.
 A published consent of a canonical record completes as a consent to the stored intent, on `approve --id` and at the confirmation.
-An MCP commit of a canonical record takes no process nonce, envelope or expiry; it rebuilds through `rebuild_canonical` with the same deadline rule, resolves through `resolve_canonical_tx_sign` and begins through `begin_canonical_attempt`.
+A direct MCP commit of a canonical record takes no process nonce, envelope or expiry; it rebuilds through `rebuild_canonical` with the same deadline rule, resolves through `resolve_canonical_tx_sign` and begins through `begin_canonical_attempt`.
 
 The shared staging helpers can open canonical records with the full intent digest
 and the prepare audit decision. A retained claim retry uses its stored asset and
@@ -3187,8 +3206,8 @@ continues to use V5. The CLI producers of `pay`, `claim`, `trustline`, and
 sponsored `accounts create` select canonical preparation, and so do the
 mainnet MCP producers of `stellar_pay`, `stellar_create_account`,
 `stellar_trustline` and `stellar_claim`, the separate payment producer
-included. A payment through a toolset under a new id selects envelope
-preparation and stays outside this consent path. Off mainnet no MCP producer
+included. A payment through a toolset also selects canonical preparation.
+Retained legacy envelope-only records keep envelope consent. Off mainnet no MCP producer
 opens a record or selects a preparation. The store wire version is unchanged.
 
 `approve revoke --id <nonce> --profile <name>` resolves the nonce through authenticated status.
@@ -3533,7 +3552,7 @@ The CLI helpers `classic_floor_source_requesting` and `mainnet_floor_source_requ
 Their non-requesting wrappers delegate to them; each evaluation instant follows its read.
 MCP pay, claim, create-account, and trustline preparations and commits use observed floor facts too.
 Off mainnet, commits select floors from their own rule; a prepare-only floor adds no floor readiness, account, or history read.
-Mainnet commits consider both rules, and the classic resolver reads and evaluates the source again before minting. Both mainnet x402 preparations read the enrolled payer before `dispatch_preparation` through `x402_payer_view`: a floor rule reads `FloorSource`, and a rule with `minimum_reserve` alone reads a bounded plain view. The x402 intent resolver reads `FloorSource` for the payer. `refuse_uncovered_floor` refuses a permitting strict decision whose deciding rule carries a floor with `account.unread` unless its view carries an observation and a projected reservation sum, which only a `FloorSource` on a marked file supplies. The classic and intent resolvers bind every read floor into the mint as `CheckedFloor`, which repeats the projection on the locked image with the request's amounts. The action refuses `account.floor_refused` when exposure committed after the read takes the balance below the floor.
+Mainnet commits consider both payment rules. The classic resolver reads and evaluates the source again before minting. Both mainnet x402 preparations read the enrolled payer before `dispatch_preparation` through `x402_payer_view`: a floor rule reads `FloorSource`, and a rule with `minimum_reserve` alone reads a bounded plain view. The x402 intent resolver reads `FloorSource` for the payer. `refuse_uncovered_floor` refuses a permitting strict decision whose deciding rule carries a floor with `account.unread` unless its view carries an observation and a projected reservation sum, which only a `FloorSource` on a marked file supplies. The classic and intent resolvers bind every read floor into the mint as `CheckedFloor`, which repeats the projection on the locked image with the request's amounts. The action refuses `account.floor_refused` when exposure committed after the read takes the balance below the floor.
 
 ### HOME_DOMAIN allowlist verification
 

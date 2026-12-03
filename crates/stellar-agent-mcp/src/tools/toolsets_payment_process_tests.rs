@@ -451,19 +451,7 @@ async fn public_payment_crashes_preserve_recovery_at_every_durable_write() {
         [false, true]
             .into_iter()
             .flat_map(|first| {
-                // Every cut inside the consent write refuses as an unrecorded
-                // consent. A direct-first record is canonical: its
-                // authorization is minted inside its attempt's begin
-                // (submission_record.rs:458-463), so no cut leaves an
-                // unclaimed authorization that consumes the approval.
-                let unclaimed: &[&str] = if first {
-                    &[
-                        "window/5/awaiting_approval policy.approval_consumed",
-                        "window/4/awaiting_approval policy.approval_consumed",
-                    ]
-                } else {
-                    &[]
-                };
+                // Both origins mint authorization inside the canonical attempt.
                 [
                     "approval/Renamed policy.approval_required",
                     "approval/FileSynced policy.approval_required",
@@ -471,12 +459,11 @@ async fn public_payment_crashes_preserve_recovery_at_every_durable_write() {
                     "window/4/awaiting_approval policy.approval_required",
                 ]
                 .iter()
-                .chain(unclaimed)
                 .map(|cut| format!("toolset_first={first} {cut}"))
                 .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>(),
-        "only the unrecorded consent and the unclaimed authorization refuse the retry"
+        "only unrecorded consent refuses the retry"
     );
 }
 

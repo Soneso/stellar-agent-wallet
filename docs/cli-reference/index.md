@@ -86,6 +86,8 @@ Check recovery with [`stellar-agent tx status <HASH>`](stellar-ops.md#stellar-ag
 Mainnet recovery requires checked evidence from the primary RPC (`rpc_url`) and the settlement oracle (`oracle_provider_url`).
 `secondary_rpc_url` names a separate endpoint role.
 A `NOT_FOUND` answer alone neither allows a retry nor releases the spending reservation.
+[Sequence release, confirmed outcome and budget release](stellar-ops.md#stellar-agent-tx-status-hash-flags)
+require distinct checked evidence. Sequence release alone grants no retry or budget release.
 
 ### Output format
 

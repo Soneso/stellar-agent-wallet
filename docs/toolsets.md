@@ -333,7 +333,7 @@ fresh consent.
 A matching grant suppresses the first-invoke re-prompt. The payment and outer
 toolset policies still apply. A composed `Allow` submits without another approval;
 `RequireApproval` from either policy requires consent bound to the executed envelope,
-or on mainnet to the stored intent of a payment that `stellar_pay` prepared.
+or on mainnet to the stored intent retained by either payment preparation route.
 The earlier policy or grant end limits signing authority. Preparation needs
 `propose-transaction` and no signing grant; commit resolves its own grant.
 The payment is reserved and debited once per complete accounting key, including
@@ -341,33 +341,38 @@ limits from both policies. Complete M destinations retain their mux ID in consen
 submitted transactions, results and receipts. Payment audit rows hash the complete
 destination and contain its redaction rather than its raw value.
 
-On mainnet one payment has one record per business ID, and its first
-preparation decides the record's kind. A `stellar_pay` preparation stores the
-lasting payment intent; a toolset preparation stores the exact envelope.
-Either route resumes that record and reuses its retained consent. Retrying
-does not renew its original interval. A commit after the prepared envelope's
-deadline applies only to a payment that `stellar_pay` prepared on mainnet,
-committed directly. A toolset commit verifies its protocol nonce, so it keeps
-the 120-second nonce lifetime. A toolset commit of a `stellar_pay` record signs
-only an envelope prepared for that record's intent; any other envelope refuses
-`operation.business_id_conflict` and sends nothing. The envelope a mainnet
-`stellar_pay` preparation stores carries the deadline its commit would
-compute: the earlier of 120 seconds after the preparation and the last whole
-second before the end of the preparation's decision. A toolset commit signs
-that envelope unchanged when the authority it adds ends after that deadline.
-When that authority ends at or before the stored deadline, the toolset commit
-of a direct-first payment refuses with `network.mainnet_authorization_refused`
-and sends nothing; a direct commit of the record completes it. A payment rule
-shorter than 120 seconds already caps the stored deadline before its
-decision's end, so a short outer consent can still sign. A toolset commit
+Both direct and toolset mainnet payment preparations store canonical intent.
+Either route resumes the same record and retains its approval interval.
+A toolset commit probes the endpoint before resolving its business ID.
+Its original envelope must belong to that record.
+The original envelope, nonce and expiry remain required invocation proof,
+with the original 120-second nonce lifetime and replay checks.
+The commit rebuilds from stored intent with the current sequence and prepared
+fee, subject to the approved fee bound and current caps.
+Its fresh deadline ends strictly before authority, retained execution and grant
+expiry, within 120 seconds of rebuilding and with more than 30 seconds to send.
+The grant lease spans nonce consumption, final resolution and submission.
+Final resolution independently checks intent, exact grant facts and grant expiry.
+
+Legacy envelope-only records retain their original bound and byte equality.
+A sendable legacy record can still commit; it receives no intent conversion.
+An unsendable record signs nothing. Inspect its status and recovery before
+preparing again, to avoid duplicating an exposed payment.
+
+A toolset commit
 whose composed decision has another lifetime than the one the record's
 approval took refuses that approval with `policy.approval_required`; a direct
 commit of the record completes it. A policy-required commit queues before
 consuming its protocol nonce; an unknown nonce queues nothing on mainnet. On
 mainnet the queued consent binds the operation that the running server
-prepared for the nonce. After a server restart, a commit without approval
+prepared for the nonce. A supplied operation target must name that same operation;
+identical envelope bytes do not make different business IDs interchangeable.
+An unreadable nonce-lookup clock returns `wallet.clock_error` without queueing or consuming the nonce.
+After a server restart, a commit without approval
 proof for an earlier preparation refuses `nonce.expired` and queues nothing,
-so the agent prepares again.
+so the agent prepares again. After queueing, a restart can complete from the
+durable entry with complete approval proof and the still-live invocation proof.
+Delayed queueing preserves the canonical record's full signed lifetime.
 The pending approval cap counts 4,096 distinct nonces across all retained
 payloads and recovery bindings. Pending, attested, rejected, consumed and expired
 payloads count. A payload and its binding count once. A binding without a
