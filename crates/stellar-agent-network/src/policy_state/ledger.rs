@@ -1545,8 +1545,8 @@ pub struct ClaimExpect {
 /// The expectation a consumption is compared against: an authorization's
 /// bound facts with the consumer's recomputed digests and fresh audit facts.
 ///
-/// Built by an authorization's `consume_expect`; its fields are private, so
-/// the bound facts never leave the authorization.
+/// Built by an authorization's `consume_expect`; its fields are private.
+/// Constructing or cloning this expectation does not grant signing authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsumeExpect {
     profile: String,
@@ -1567,8 +1567,8 @@ pub struct ConsumeExpect {
 
 impl ConsumeExpect {
     /// Assembles an expectation from an authorization's bound facts and the
-    /// consumer's recomputed ones. The domain is the binding's.
-    #[cfg(any(test, feature = "mainnet-write"))]
+    /// consumer's recomputed ones. The domain is the binding's. Construction
+    /// is inert and grants no authorization, including when the expectation is cloned.
     #[allow(
         clippy::too_many_arguments,
         reason = "every compared fact is a separate input"
@@ -2448,7 +2448,8 @@ impl PersistedWindowStore {
 
     /// Durably claims an open authorization before its signature is requested.
     /// The claim retains its holds and commits under the window-state lock.
-    /// The lock is released before this method returns.
+    /// The lock is released before this method returns. Operation identity must
+    /// match even when no canonical intent digest is present.
     /// Testnet and Mainnet use the same storage transition in both builds.
     ///
     /// # Errors
@@ -2507,9 +2508,7 @@ impl PersistedWindowStore {
             auth.intent_digest == expect.intent_digest,
             P::IntentMismatch,
         )?;
-        if expect.intent_digest.is_some() {
-            check(auth.operation == expect.operation, P::BindingMismatch)?;
-        }
+        check(auth.operation == expect.operation, P::BindingMismatch)?;
         check(
             auth.predecessor == expect.predecessor,
             P::PredecessorMismatch,
@@ -3861,6 +3860,36 @@ pub(crate) mod tests {
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
+    fn a_claim_compares_operation_without_an_intent() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            for binding in [tx(1), soroban(1)] {
+                let l = Ledger::on_chain(chain, true);
+                let request = l.request(binding, vec![hold(70)]);
+                let minted = l.mint(&request).unwrap();
+                let before = l.bytes();
+                let mut expect = l.claim_expect(&request, &minted);
+                expect.operation = Some(OperationLink {
+                    operation_id: OperationId::random(),
+                    attempt_index: 1,
+                });
+                assert!(matches!(
+                    l.store.claim_authorization(&l.profile, minted.id, &expect),
+                    Err(WindowStoreError::AuthorizationRefused {
+                        precondition: MainnetPrecondition::BindingMismatch
+                    })
+                ));
+                assert_eq!(l.bytes(), before);
+                l.claim(&request, &minted).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
     fn a_claim_refuses_a_mismatched_expectation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -4001,6 +4030,1084 @@ pub(crate) mod tests {
                 assert_eq!(l.record(minted.id).state, AuthorizationState::Claimed);
             }
         }
+    }
+
+    fn capability_ledger() -> Ledger {
+        capability_ledger_with_consent(false)
+    }
+
+    fn capability_ledger_with_consent(approval: bool) -> Ledger {
+        keyring_mock::install().unwrap();
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let name = format!(
+            "capability-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
+        let dir = TempDir::new().unwrap();
+        let consent = approval.then(|| {
+            stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::on_chain(
+                &name,
+                Caip2::Testnet,
+            )
+        });
+        let mut profile = consent
+            .as_ref()
+            .map(|fixture| fixture.profile().clone())
+            .unwrap_or_else(|| {
+                Profile::builder_testnet_named(&name, "s", "a", "n", "a")
+                    .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+                    .build()
+            });
+        profile.audit_log_path = dir.path().join("audit.jsonl");
+        profile.policy_window_state_key_id =
+            stellar_agent_core::profile::schema::KeyringEntryRef::new("capability-window", &name);
+        Ledger::with_profile(dir, profile, consent)
+    }
+
+    fn capability_hold(l: &Ledger, amount: i128) -> WindowEntry {
+        WindowEntry::new(
+            StateKey::new(&l.name(), 1, "native", 86_400),
+            T0,
+            amount,
+            WindowLimit::Amount {
+                asset: "native".into(),
+                window: "1d".into(),
+                max_stroops: CAP,
+            },
+        )
+    }
+
+    fn checked_testnet_header(
+        l: &Ledger,
+        request: &MintRequest,
+        minted: &MintedRecord,
+    ) -> crate::mainnet::authorization::Header<crate::Testnet> {
+        use crate::mainnet::authorization::{Header, SignerBinding};
+        let name = l.name();
+        stellar_agent_core::profile::loader::save_to_dir(&name, &l.profile, l._dir.path()).unwrap();
+        let context = crate::NetworkContext::testnet_write(
+            &l.profile,
+            &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(&name),
+            l._dir.path(),
+            crate::MainnetEndpointFlags::default(),
+        )
+        .unwrap();
+        if !l.profile.audit_log_path.exists() {
+            let key = &l.profile.audit_log_hash_chain_key_id;
+            crate::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
+        }
+        let audit = crate::mainnet::audit_readiness::audit_readiness(&l.profile, &name).unwrap();
+        Header::assemble(
+            &context,
+            &PersistedWindowStore::at_path(l.store.path().to_owned()),
+            request,
+            MintedRecord {
+                id: minted.id,
+                issued_at_ms: minted.issued_at_ms,
+                expires_at_ms: minted.expires_at_ms,
+                bindings_digest: minted.bindings_digest,
+                reservation: minted.reservation.as_ref().map(|r| WindowReservation {
+                    id: r.id,
+                    profile: r.profile.clone(),
+                }),
+            },
+            None,
+            SignerBinding {
+                public_key: [2; 32],
+                role: crate::mainnet::SignerRole::AgentSigner,
+            },
+            [4; 32],
+            None,
+            audit,
+        )
+        .unwrap()
+    }
+
+    fn generic_testnet_expectation(
+        l: &Ledger,
+        request: &MintRequest,
+        minted: &MintedRecord,
+    ) -> ConsumeExpect {
+        use crate::mainnet::authorization::*;
+        let header = checked_testnet_header(l, request, minted);
+        let audit = header.audit.fresh_facts().unwrap();
+        let facts = RecomputedFacts {
+            content_digest: request.binding.content_digest(),
+            entries_digest: entries_digest(&request.holds),
+            audit,
+        };
+        let original = header.consume_expect(request.binding.clone(), &facts);
+        let image = l.bytes();
+        for field in 0..5 {
+            let mut changed = facts;
+            match field {
+                0 => changed.content_digest[0] ^= 1,
+                1 => changed.entries_digest[0] ^= 1,
+                2 => changed.audit.segment[0] ^= 1,
+                3 => changed.audit.log_path_digest[0] ^= 1,
+                _ => changed.audit.anchored_count += 1,
+            }
+            let actual = header.consume_expect(request.binding.clone(), &changed);
+            let mut expected = original.clone();
+            expected.content_digest = changed.content_digest;
+            expected.entries_digest = changed.entries_digest;
+            expected.fresh_audit = changed.audit;
+            assert_eq!(actual, expected, "supplied recomputation {field}");
+            assert_eq!(l.bytes(), image, "expectation construction is inert");
+        }
+        let binding = request.binding.clone();
+        macro_rules! expect {
+            ($use:ty, $payload:expr) => {
+                Authorization::<crate::Testnet, $use> {
+                    header,
+                    payload: $payload,
+                }
+                .consume_expect(&facts)
+            };
+        }
+        let expect = match &binding {
+            DomainBinding::Transaction { .. } => expect!(
+                Transaction,
+                TxSignInner {
+                    entries: request.holds.clone(),
+                    binding,
+                    _restriction: None
+                }
+            ),
+            DomainBinding::Soroban { .. } => {
+                let unsigned = Authorization::<crate::Testnet, SorobanIntent> {
+                    header,
+                    payload: SorobanIntentInner {
+                        entries: request.holds.clone(),
+                        facts: request.bindings,
+                        authorization_ttl_ms: request.authorization_ttl_ms,
+                        binding,
+                        nonce: -73,
+                        signature_expiration_ledger: 79,
+                    },
+                };
+                let expected = unsigned.consume_expect(&facts);
+                let signed = unsigned.into_signed();
+                assert_eq!(signed.header.check_not_expired(minted.issued_at_ms), Ok(()));
+                let actual = signed
+                    .header
+                    .consume_expect(signed.payload.binding.clone(), &facts);
+                assert_eq!(actual, expected);
+                actual
+            }
+            DomainBinding::X402Submit { .. } => expect!(
+                X402Submit,
+                SubmitInner {
+                    binding,
+                    intent_record: request.parent.unwrap()
+                }
+            ),
+            DomainBinding::FeeBumpInner { .. } => expect!(
+                FeeBump<Inner>,
+                FeeBumpInner {
+                    binding,
+                    role: std::marker::PhantomData
+                }
+            ),
+            DomainBinding::FeeBumpOuter { .. } => expect!(
+                FeeBump<Outer>,
+                FeeBumpInner {
+                    binding,
+                    role: std::marker::PhantomData
+                }
+            ),
+            DomainBinding::FeeBumpSubmit { .. } => expect!(
+                FeeBump<Submit>,
+                FeeBumpInner {
+                    binding,
+                    role: std::marker::PhantomData
+                }
+            ),
+            DomainBinding::Message { .. } => expect!(MessageSign, MessageSignInner { binding }),
+        };
+        let mut expected = l.expect(request, minted);
+        expected.recorded_audit = audit;
+        expected.fresh_audit = audit;
+        assert_eq!(
+            expect, expected,
+            "every retained and recomputed expectation field"
+        );
+        expect
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn generic_authorization_claim_is_single_winner() {
+        use crate::mainnet::authorization::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for approval in [false, true] {
+            for binding in [tx(1), soroban(1)] {
+                let l = capability_ledger_with_consent(approval);
+                let mut request = l.request(binding.clone(), vec![capability_hold(&l, 70)]);
+                if approval {
+                    l.approve(&mut request);
+                }
+                let minted = l.mint(&request).unwrap();
+                let first = checked_testnet_header(&l, &request, &minted);
+                let second = checked_testnet_header(&l, &request, &minted);
+                let before = l.wire().holds;
+                let calls = AtomicUsize::new(0);
+                macro_rules! claims {
+                    ($use:ty, $payload:expr) => {{
+                        let mut a = Authorization::<crate::Testnet, $use> {
+                            header: first,
+                            payload: $payload,
+                        };
+                        let b = Authorization::<crate::Testnet, $use> {
+                            header: second,
+                            payload: $payload,
+                        };
+                        a.check_not_expired(minted.issued_at_ms).unwrap();
+                        let image = l.bytes();
+                        for field in 0..10 {
+                            let expected = match field {
+                                0 => {
+                                    a.header.domain = AuthorizationDomain::Message;
+                                    MainnetPrecondition::DomainMismatch
+                                }
+                                1 => {
+                                    a.header.consumer = MainnetConsumer::CliClaim;
+                                    MainnetPrecondition::ConsumerMismatch
+                                }
+                                2 => {
+                                    a.header.bindings_digest[0] ^= 1;
+                                    MainnetPrecondition::BindingsDigest
+                                }
+                                3 => {
+                                    a.header.policy.sequence += 1;
+                                    MainnetPrecondition::PolicySequence
+                                }
+                                4 => {
+                                    a.header.policy.digest[0] ^= 1;
+                                    MainnetPrecondition::PolicyDigest
+                                }
+                                5 => {
+                                    a.header.operation = Some(OperationLink {
+                                        operation_id: OperationId::random(),
+                                        attempt_index: 1,
+                                    });
+                                    MainnetPrecondition::BindingMismatch
+                                }
+                                6 => {
+                                    a.header.intent_digest = Some([99; 32]);
+                                    MainnetPrecondition::IntentMismatch
+                                }
+                                7 => {
+                                    a.header.predecessor =
+                                        Some(AuthorizationId::from_bytes([99; 32]));
+                                    MainnetPrecondition::PredecessorMismatch
+                                }
+                                8 => {
+                                    a.header.id = AuthorizationId::from_bytes([99; 32]);
+                                    MainnetPrecondition::UnknownAuthorization
+                                }
+                                _ => match &mut a.header.authority {
+                                    AuthorityBinding::Approval(bound) => {
+                                        bound.nonce.push_str("-foreign");
+                                        MainnetPrecondition::ApprovalNonce
+                                    }
+                                    AuthorityBinding::Policy(bound) => {
+                                        bound.rule_index += 1;
+                                        MainnetPrecondition::AuthorityMismatch
+                                    }
+                                },
+                            };
+                            assert_eq!(
+                                a.claim(),
+                                Err(crate::mainnet::MainnetAuthorizationError::Refused(expected))
+                            );
+                            assert_eq!(l.bytes(), image, "failed claim changes no image or holds");
+                            assert_eq!(calls.load(Ordering::SeqCst), 0);
+                            a.header.id = minted.id;
+                            a.header.authority = AuthorityBinding::of(&request.authority);
+                            a.header.domain = request.binding.domain();
+                            a.header.consumer = request.consumer;
+                            a.header.bindings_digest = minted.bindings_digest;
+                            a.header.policy.sequence = request.policy_sequence;
+                            a.header.policy.digest = request.policy_digest;
+                            a.header.operation = request.operation;
+                            a.header.intent_digest = request.intent_digest;
+                            a.header.predecessor = request.predecessor;
+                        }
+                        for (at, expected) in [
+                            (minted.issued_at_ms - 1, MainnetPrecondition::NotYetValid),
+                            (minted.expires_at_ms, MainnetPrecondition::Expired),
+                            (minted.expires_at_ms + 1, MainnetPrecondition::Expired),
+                        ] {
+                            l.clock.set(at);
+                            assert_eq!(
+                                a.claim(),
+                                Err(crate::mainnet::MainnetAuthorizationError::Refused(expected))
+                            );
+                            assert_eq!(l.bytes(), image);
+                        }
+                        l.clock.set(minted.issued_at_ms);
+                        let sign = || {
+                            let reopened = PersistedWindowStore::at_path(l.store.path().to_owned());
+                            let lock = WindowStoreLock::acquire_for_with_retry(
+                                reopened.path(),
+                                &l.profile.policy_window_state_key_id,
+                            )
+                            .unwrap();
+                            drop(lock);
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            Err::<(), _>("simulated signer failure")
+                        };
+                        let barrier = std::sync::Barrier::new(2);
+                        let results = std::thread::scope(|scope| {
+                            let one = scope.spawn(|| {
+                                barrier.wait();
+                                let result = a.claim();
+                                if result.is_ok() {
+                                    assert_eq!(sign(), Err("simulated signer failure"));
+                                }
+                                result
+                            });
+                            let two = scope.spawn(|| {
+                                barrier.wait();
+                                let result = b.claim();
+                                if result.is_ok() {
+                                    assert_eq!(sign(), Err("simulated signer failure"));
+                                }
+                                result
+                            });
+                            (one.join().unwrap(), two.join().unwrap())
+                        });
+                        assert_eq!(
+                            usize::from(results.0.is_ok()) + usize::from(results.1.is_ok()),
+                            1
+                        );
+                        let loser = if results.0.is_err() {
+                            results.0
+                        } else {
+                            results.1
+                        };
+                        assert!(
+                            matches!(
+                                loser,
+                                Err(crate::mainnet::MainnetAuthorizationError::Refused(
+                                    MainnetPrecondition::NotOpen
+                                        | MainnetPrecondition::StoreUnavailable
+                                ))
+                            ),
+                            "the loser observes the claimed record or lock contention: {loser:?}"
+                        );
+                        assert_eq!(
+                            a.claim(),
+                            Err(crate::mainnet::MainnetAuthorizationError::Refused(
+                                MainnetPrecondition::NotOpen
+                            ))
+                        );
+                    }};
+                }
+                match binding {
+                    DomainBinding::Transaction { .. } => claims!(
+                        Transaction,
+                        TxSignInner {
+                            entries: request.holds.clone(),
+                            binding: binding.clone(),
+                            _restriction: None
+                        }
+                    ),
+                    _ => claims!(
+                        SorobanIntent,
+                        SorobanIntentInner {
+                            entries: request.holds.clone(),
+                            facts: request.bindings,
+                            authorization_ttl_ms: request.authorization_ttl_ms,
+                            binding: binding.clone(),
+                            nonce: -73,
+                            signature_expiration_ledger: 79
+                        }
+                    ),
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    l.wire().holds,
+                    before,
+                    "post-claim signer failure retains spend"
+                );
+                assert_eq!(
+                    refusal(l.claim(&request, &minted)),
+                    MainnetPrecondition::NotOpen
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn generic_authorization_consumption_preserves_exact_expectation() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for approval in [false, true] {
+            for domain in [
+                tx(1),
+                soroban(1),
+                x402(1),
+                fee_inner(1),
+                fee_outer(1),
+                fee_submit(1),
+                message(1),
+            ] {
+                let l = capability_ledger_with_consent(approval);
+                let holds = if domain.domain().hold_owner() == crate::mainnet::HoldOwner::NoHolds {
+                    vec![]
+                } else {
+                    vec![capability_hold(&l, 70)]
+                };
+                let mut request = l.request(domain.clone(), holds);
+                if approval {
+                    l.approve(&mut request);
+                }
+                if matches!(domain, DomainBinding::X402Submit { .. }) {
+                    let mut parent = l.request(soroban(1), vec![capability_hold(&l, 11)]);
+                    if approval {
+                        l.approve(&mut parent);
+                    }
+                    let minted = l.mint(&parent).unwrap();
+                    l.consume(&parent, &minted, &l.consumption(&parent.binding))
+                        .unwrap();
+                    request.parent = Some(minted.id);
+                    request.authority = parent.authority;
+                    request.approval_operation = parent.approval_operation;
+                }
+                let binding = match &domain {
+                    DomainBinding::FeeBumpInner { .. } | DomainBinding::FeeBumpOuter { .. } => {
+                        let mut b = fee_bump_submission(1);
+                        if let ConsumptionBinding::Transaction(s) = &mut b {
+                            s.chain_scope =
+                                Some(super::super::store::ChainScope::for_chain(Caip2::Testnet));
+                        }
+                        b
+                    }
+                    DomainBinding::FeeBumpSubmit {
+                        final_envelope_sha256,
+                        ..
+                    } => ConsumptionBinding::PayloadRelease {
+                        intent_record: None,
+                        final_envelope_sha256: *final_envelope_sha256,
+                        root_invocation_digest: None,
+                    },
+                    DomainBinding::X402Submit {
+                        final_envelope_sha256,
+                        root_invocation_digest,
+                    } => ConsumptionBinding::PayloadRelease {
+                        intent_record: request.parent,
+                        final_envelope_sha256: *final_envelope_sha256,
+                        root_invocation_digest: Some(*root_invocation_digest),
+                    },
+                    _ => l.consumption(&domain),
+                };
+                let minted = l.mint(&request).unwrap();
+                let expect = generic_testnet_expectation(&l, &request, &minted);
+                let before = l.bytes();
+                type Edit = fn(&mut ConsumeExpect);
+                let cases: &[(Edit, MainnetPrecondition)] = &[
+                    (
+                        |e| {
+                            e.domain = if e.domain == AuthorizationDomain::Message {
+                                AuthorizationDomain::Transaction
+                            } else {
+                                AuthorizationDomain::Message
+                            }
+                        },
+                        MainnetPrecondition::DomainMismatch,
+                    ),
+                    (
+                        |e| e.consumer = MainnetConsumer::CliClaim,
+                        MainnetPrecondition::ConsumerMismatch,
+                    ),
+                    (
+                        |e| e.binding = message(99),
+                        MainnetPrecondition::BindingMismatch,
+                    ),
+                    (
+                        |e| e.reservation = Some(AuthorizationId::from_bytes([99; 32])),
+                        MainnetPrecondition::ReservationMismatch,
+                    ),
+                    (
+                        |e| e.profile.push('x'),
+                        MainnetPrecondition::ProfileMismatch,
+                    ),
+                    (
+                        |e| e.chain = Caip2::Mainnet,
+                        MainnetPrecondition::ChainMismatch,
+                    ),
+                    (
+                        |e| e.content_digest[0] ^= 1,
+                        MainnetPrecondition::ContentDigest,
+                    ),
+                    (
+                        |e| e.entries_digest[0] ^= 1,
+                        MainnetPrecondition::EntriesDigest,
+                    ),
+                    (
+                        |e| e.bindings_digest[0] ^= 1,
+                        MainnetPrecondition::BindingsDigest,
+                    ),
+                    (
+                        |e| e.policy_sequence += 1,
+                        MainnetPrecondition::PolicySequence,
+                    ),
+                    (
+                        |e| e.policy_digest[0] ^= 1,
+                        MainnetPrecondition::PolicyDigest,
+                    ),
+                    (
+                        |e| e.fresh_audit.log_path_digest[0] ^= 1,
+                        MainnetPrecondition::AuditLogPath,
+                    ),
+                    (
+                        |e| e.fresh_audit.segment[0] ^= 1,
+                        MainnetPrecondition::AuditSegment,
+                    ),
+                    (
+                        |e| e.recorded_audit.anchored_count = e.fresh_audit.anchored_count + 1,
+                        MainnetPrecondition::AuditCount,
+                    ),
+                ];
+                for (edit, expected) in cases {
+                    let mut wrong = expect.clone();
+                    edit(&mut wrong);
+                    assert_eq!(
+                        refusal(
+                            l.store
+                                .consume_authorization(&l.profile, minted.id, &wrong, &binding)
+                        ),
+                        *expected
+                    );
+                    assert_eq!(l.bytes(), before);
+                }
+                let mut wrong = expect.clone();
+                wrong.authority = match &expect.authority {
+                    MintAuthority::Approval { .. } => l.request(domain.clone(), vec![]).authority,
+                    MintAuthority::Policy(_) => MintAuthority::Approval {
+                        nonce: "foreign".to_owned(),
+                        expires_at_ms: minted.expires_at_ms,
+                    },
+                };
+                assert_eq!(
+                    refusal(
+                        l.store
+                            .consume_authorization(&l.profile, minted.id, &wrong, &binding)
+                    ),
+                    MainnetPrecondition::AuthorityMismatch
+                );
+                if let MintAuthority::Approval {
+                    nonce,
+                    expires_at_ms,
+                } = &expect.authority
+                {
+                    for (wrong_nonce, wrong_end, expected) in [
+                        (
+                            "foreign".to_owned(),
+                            *expires_at_ms + 1,
+                            MainnetPrecondition::ApprovalNonce,
+                        ),
+                        (
+                            nonce.clone(),
+                            *expires_at_ms + 1,
+                            MainnetPrecondition::ApprovalExpiry,
+                        ),
+                    ] {
+                        wrong.authority = MintAuthority::Approval {
+                            nonce: wrong_nonce,
+                            expires_at_ms: wrong_end,
+                        };
+                        assert_eq!(
+                            refusal(
+                                l.store
+                                    .consume_authorization(&l.profile, minted.id, &wrong, &binding)
+                            ),
+                            expected
+                        );
+                    }
+                }
+                assert_eq!(l.bytes(), before);
+                for at in [minted.expires_at_ms, minted.expires_at_ms + 1] {
+                    l.clock.set(at);
+                    assert_eq!(
+                        refusal(
+                            l.store
+                                .consume_authorization(&l.profile, minted.id, &expect, &binding)
+                        ),
+                        MainnetPrecondition::NotOpen
+                    );
+                    assert_eq!(l.bytes(), before);
+                }
+                l.clock.set(minted.issued_at_ms);
+                let item = (minted.id, expect.clone(), binding.clone());
+                assert_eq!(
+                    refusal(l.store.consume_authorizations(
+                        &l.profile,
+                        &[
+                            item.clone(),
+                            (
+                                AuthorizationId::from_bytes([99; 32]),
+                                expect.clone(),
+                                binding.clone()
+                            )
+                        ]
+                    )),
+                    MainnetPrecondition::UnknownAuthorization
+                );
+                assert_eq!(l.bytes(), before);
+                assert_eq!(
+                    refusal(
+                        l.store
+                            .consume_authorizations(&l.profile, &[item.clone(), item])
+                    ),
+                    MainnetPrecondition::NotOpen
+                );
+                assert_eq!(l.bytes(), before);
+                if approval {
+                    l.claim(&request, &minted).unwrap();
+                }
+                let stores = [
+                    PersistedWindowStore::at_path(l.store.path().to_owned()),
+                    PersistedWindowStore::at_path(l.store.path().to_owned()),
+                ];
+                let barrier = std::sync::Barrier::new(2);
+                let cloned = expect.clone();
+                let consume = |store: &PersistedWindowStore, expectation: &ConsumeExpect| {
+                    if approval && matches!(binding, ConsumptionBinding::Transaction(_)) {
+                        store
+                            .consume_authorization_unsent(
+                                &l.profile,
+                                minted.id,
+                                expectation,
+                                &binding,
+                                None,
+                            )
+                            .map(|(receipt, unsent)| {
+                                assert!(unsent.is_some());
+                                receipt
+                            })
+                    } else if approval {
+                        store
+                            .consume_authorizations(
+                                &l.profile,
+                                &[(minted.id, expectation.clone(), binding.clone())],
+                            )
+                            .map(|mut receipts| receipts.pop().unwrap())
+                    } else {
+                        store.consume_authorization(&l.profile, minted.id, expectation, &binding)
+                    }
+                };
+                let results = std::thread::scope(|scope| {
+                    let one = scope.spawn(|| {
+                        barrier.wait();
+                        consume(&stores[0], &expect)
+                    });
+                    let two = scope.spawn(|| {
+                        barrier.wait();
+                        consume(&stores[1], &cloned)
+                    });
+                    [one.join().unwrap(), two.join().unwrap()]
+                });
+                assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+                for result in results {
+                    match result {
+                        Ok(receipt) => {
+                            assert_eq!(receipt.authorization_id, minted.id);
+                            assert_eq!(receipt.domain, request.binding.domain());
+                        }
+                        Err(WindowStoreError::WriterLocked) => {}
+                        Err(WindowStoreError::DuplicateReservation)
+                            if matches!(binding, ConsumptionBinding::Transaction(_)) => {}
+                        Err(WindowStoreError::AuthorizationRefused {
+                            precondition: MainnetPrecondition::NotOpen,
+                        }) if !matches!(binding, ConsumptionBinding::Transaction(_)) => {}
+                        other => panic!("unexpected concurrent consumption: {other:?}"),
+                    }
+                }
+                let before = l.bytes();
+                let reopened = PersistedWindowStore::at_path(l.store.path().to_owned());
+                let replay =
+                    reopened.consume_authorization(&l.profile, minted.id, &expect, &binding);
+                if matches!(binding, ConsumptionBinding::Transaction(_)) {
+                    assert!(matches!(
+                        replay,
+                        Err(WindowStoreError::DuplicateReservation)
+                    ));
+                } else {
+                    assert_eq!(refusal(replay), MainnetPrecondition::NotOpen);
+                }
+                assert_eq!(l.bytes(), before);
+            }
+        }
+        generic_expectation_exposure_is_atomic();
+        // A zero-hold transaction still owns its consumed envelope identity.
+        let l = capability_ledger();
+        let first = l.request(tx(1), vec![]);
+        let used = l.mint(&first).unwrap();
+        let binding = l.consumption(&first.binding);
+        let expect = generic_testnet_expectation(&l, &first, &used);
+        l.store
+            .consume_authorization(&l.profile, used.id, &expect, &binding)
+            .unwrap();
+        assert!(l.store.pending_reservations(&l.profile).unwrap().is_empty());
+        let second = l.request(tx(1), vec![]);
+        let open = l.mint(&second).unwrap();
+        let expect = generic_testnet_expectation(&l, &second, &open);
+        let before = l.bytes();
+        let reopened = PersistedWindowStore::at_path(l.store.path().to_owned());
+        assert!(matches!(
+            reopened.consume_authorization(&l.profile, open.id, &expect, &binding),
+            Err(WindowStoreError::DuplicateConsumption)
+        ));
+        assert_eq!(l.bytes(), before, "duplicate consumption changes no state");
+        assert_eq!(l.record(used.id).state, AuthorizationState::Used);
+        assert_eq!(l.record(open.id).state, AuthorizationState::Open);
+    }
+
+    fn generic_expectation_exposure_is_atomic() {
+        use crate::policy_state::operations::{
+            AttemptAuthorization, AttemptEnvelope, AttemptRequest, BusinessId, ConsumptionExposure,
+            ExposureIdentity, IntentSlot, OpenOutcome, OpenRequest, OperationAudit, OperationKind,
+            OperationRecorder, OperationTool,
+        };
+        struct ExposureAudit {
+            fail: bool,
+            appended: usize,
+        }
+        impl OperationAudit for ExposureAudit {
+            fn append(
+                &mut self,
+                _: stellar_agent_core::audit_log::AuditEntry,
+            ) -> Result<(), String> {
+                if self.fail {
+                    Err("exposure audit unavailable".into())
+                } else {
+                    self.appended += 1;
+                    Ok(())
+                }
+            }
+        }
+        let l = capability_ledger();
+        let mut audit = NullAudit;
+        let opened = OperationRecorder::new(&l.store, &l.profile, &mut audit, "open")
+            .open(&OpenRequest {
+                business_id: Some(BusinessId::parse("generic-exposure").unwrap()),
+                tool: OperationTool::CliPay,
+                kind: OperationKind::Pay,
+                intent: IntentSlot::Envelope {
+                    unsigned_envelope_sha256: [1; 32],
+                    intent_digest: [1; 32],
+                    max_time: 0,
+                },
+                envelope_xdr: Some("AAAASTORED".into()),
+                prepared_decision: None,
+                rule_ttl_ms: None,
+            })
+            .unwrap();
+        let OpenOutcome::New(handle) = opened else {
+            panic!("fresh operation")
+        };
+        let mut request = l.request(tx(1), vec![capability_hold(&l, 70)]);
+        request.operation = Some(OperationLink {
+            operation_id: handle.id(),
+            attempt_index: 1,
+        });
+        let minted = l.mint(&request).unwrap();
+        let started = OperationRecorder::new(&l.store, &l.profile, &mut audit, "begin")
+            .begin_attempt(
+                &handle,
+                &AttemptRequest {
+                    envelope: Some(AttemptEnvelope {
+                        xdr: "AAAASTORED".into(),
+                        unsigned_envelope_sha256: [1; 32],
+                    }),
+                    authorization: AttemptAuthorization::Linked,
+                    send_by_ms: minted.expires_at_ms,
+                },
+            )
+            .unwrap();
+        l.claim(&request, &minted).unwrap();
+        let expect = generic_testnet_expectation(&l, &request, &minted);
+        let binding = l.consumption(&request.binding);
+        let ConsumptionBinding::Transaction(submission) = &binding else {
+            unreachable!()
+        };
+        let before = l.bytes();
+        let mut sink = ExposureAudit {
+            fail: true,
+            appended: 0,
+        };
+        for fail in [true, false] {
+            sink.fail = fail;
+            let result = l.store.consume_authorization_exposing(
+                &l.profile,
+                minted.id,
+                &expect,
+                &binding,
+                ConsumptionExposure {
+                    operation_id: handle.id(),
+                    attempt_index: started.attempt_index,
+                    identity: ExposureIdentity::Classic {
+                        envelope_sha256: submission.envelope_hash,
+                        tx_hash: submission.tx_hash,
+                        sequence: submission.sequence,
+                        max_time: submission.max_time,
+                        receipt: stellar_agent_core::hex::encode(&submission.envelope_hash),
+                    },
+                    pre_exposure_ledger: Some(submission.submission_ledger),
+                    source: Some(submission.source.clone()),
+                    submission_ledger: Some(submission.submission_ledger),
+                    audit: &mut sink,
+                    request_id: "generic-exposure",
+                },
+            );
+            if fail {
+                assert!(matches!(
+                    result,
+                    Err(WindowStoreError::AuditAppendFailed { .. })
+                ));
+                assert_eq!(
+                    l.bytes(),
+                    before,
+                    "failed exposure commits no consumption or hold change"
+                );
+                assert_eq!(sink.appended, 0);
+            } else {
+                assert_eq!(result.unwrap().authorization_id, minted.id);
+                assert_eq!(sink.appended, 1);
+            }
+        }
+        let before = l.bytes();
+        assert!(matches!(
+            l.store
+                .consume_authorization(&l.profile, minted.id, &expect, &binding),
+            Err(WindowStoreError::DuplicateReservation)
+        ));
+        assert_eq!(l.bytes(), before);
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn generic_authorization_refuses_invalidated_and_foreign_parent() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let l = capability_ledger();
+        let request = l.request(tx(1), vec![capability_hold(&l, 70)]);
+        let minted = l.mint(&request).unwrap();
+        let expect = generic_testnet_expectation(&l, &request, &minted);
+        l.store
+            .invalidate_authorization(&l.profile, minted.id, "withdrawn")
+            .unwrap();
+        let before = l.bytes();
+        assert!(l.wire().holds.is_empty());
+        assert_eq!(
+            refusal(l.store.consume_authorization(
+                &l.profile,
+                minted.id,
+                &expect,
+                &l.consumption(&request.binding)
+            )),
+            MainnetPrecondition::NotOpen
+        );
+        assert_eq!(l.bytes(), before);
+        assert!(l.wire().holds.is_empty());
+
+        let l = capability_ledger();
+        let parent = l.request(soroban(1), vec![capability_hold(&l, 11)]);
+        let used = l.mint(&parent).unwrap();
+        l.consume(&parent, &used, &l.consumption(&parent.binding))
+            .unwrap();
+        let mut child = l.request(x402(1), vec![]);
+        child.parent = Some(used.id);
+        child.authority = parent.authority;
+        let minted = l.mint(&child).unwrap();
+        let expect = generic_testnet_expectation(&l, &child, &minted);
+        let mut wire = l.wire();
+        wire.authorizations
+            .iter_mut()
+            .find(|r| r.id == used.id)
+            .unwrap()
+            .chain = Caip2::Mainnet;
+        l.store.seal_unchecked_for_test(&l.profile, &wire);
+        let before = l.bytes();
+        let binding = ConsumptionBinding::PayloadRelease {
+            intent_record: Some(used.id),
+            final_envelope_sha256: [1; 32],
+            root_invocation_digest: Some([0x41; 32]),
+        };
+        let child_record = wire
+            .authorizations
+            .iter()
+            .find(|r| r.id == minted.id)
+            .unwrap();
+        assert_eq!(
+            refusal(check_consumption(&wire, child_record, &binding)),
+            MainnetPrecondition::IntentRecordMismatch
+        );
+        assert!(matches!(
+            l.store
+                .consume_authorization(&l.profile, minted.id, &expect, &binding),
+            Err(WindowStoreError::ChainUnverifiable)
+        ));
+        assert_eq!(l.bytes(), before);
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn generic_authorization_expiry_reads_fresh_decision_time() {
+        use super::super::approvals::lifecycle_tests::{
+            advance_floor, corrupt_evidence, keyed_evidence,
+        };
+        use super::super::approvals::{ConsentEvidenceEnforcementGuard, tests::Fx};
+        use crate::mainnet::MainnetAuthorizationError as A;
+        use crate::mainnet::authorization::{
+            AuthorityBinding, Authorization, Transaction, TxSignInner,
+        };
+        use stellar_agent_core::approval::witness::ApprovedKind;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for kind in [
+            ApprovedKind::Payment,
+            ApprovedKind::Claim,
+            ApprovedKind::Trustline,
+            ApprovedKind::X402Payment,
+        ] {
+            let mut fx = Fx::protected_testnet(kind, 300_000);
+            fx.open();
+            fx.consent();
+            let request = fx.mint_request();
+            let minted = fx
+                .store
+                .mint_authorization(fx.fixture.profile(), &request)
+                .unwrap();
+            let now = minted.issued_at_ms;
+            let end = minted.expires_at_ms;
+            drop(keyed_evidence(fx.fixture.profile(), fx.fixture.name()));
+            let l = Ledger {
+                _dir: TempDir::new().unwrap(),
+                profile: fx.fixture.profile().clone(),
+                store: PersistedWindowStore::at_path(fx.store.path().to_owned()),
+                clock: set_now_ms_for_test(now),
+                nonces: Cell::new(0),
+                consent: None,
+                _unpublished: None,
+            };
+            let mut a = Authorization::<crate::Testnet, Transaction> {
+                header: checked_testnet_header(&l, &request, &minted),
+                payload: TxSignInner {
+                    entries: request.holds.clone(),
+                    binding: request.binding.clone(),
+                    _restriction: None,
+                },
+            };
+            let _enforced = ConsentEvidenceEnforcementGuard::new(fx.fixture.name(), kind);
+            assert_eq!(a.check_not_expired(now), Ok(()));
+            advance_floor(&l.profile, fx.fixture.name(), end - 1);
+            assert_eq!(a.check_not_expired(now), Ok(()));
+            for floor in [end, end + 1] {
+                advance_floor(&l.profile, fx.fixture.name(), floor);
+                assert_eq!(
+                    a.check_not_expired(now),
+                    Err(A::Refused(MainnetPrecondition::Expired))
+                );
+            }
+            corrupt_evidence(&l.profile);
+            assert_eq!(
+                a.check_not_expired(now - 1),
+                Err(A::Refused(MainnetPrecondition::NotYetValid))
+            );
+            assert_eq!(
+                a.check_not_expired(end),
+                Err(A::Refused(MainnetPrecondition::Expired))
+            );
+            assert_eq!(
+                a.check_not_expired(now),
+                Err(A::Refused(MainnetPrecondition::StoreUnavailable))
+            );
+            if let AuthorityBinding::Approval(approval) = &mut a.header.authority {
+                approval.expires_at_ms = end;
+            }
+            a.header.expires_at_ms = end + 1;
+            assert_eq!(
+                a.check_not_expired(now - 1),
+                Err(A::Refused(MainnetPrecondition::LifetimeInvalid))
+            );
+            a.header.expires_at_ms = end;
+            a.header.authority = AuthorityBinding::Policy(PolicyAuthorityBinding {
+                policy_digest: request.policy_digest,
+                policy_sequence: request.policy_sequence,
+                rule_index: 0,
+                evaluated_at_ms: now,
+                governing_until_ms: end,
+                scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+            });
+            assert_eq!(
+                a.check_not_expired(now),
+                Ok(()),
+                "policy never reads corrupt consent evidence"
+            );
+            a.header.expires_at_ms = end + 1;
+            assert_eq!(
+                a.check_not_expired(now - 1),
+                Err(A::Refused(MainnetPrecondition::LifetimeInvalid))
+            );
+        }
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn generic_authorization_preserves_store_refusals() {
+        use crate::mainnet::MainnetAuthorizationError as A;
+        use crate::mainnet::authorization::{Authorization, Transaction, TxSignInner};
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let l = capability_ledger();
+        let request = l.request(tx(1), vec![capability_hold(&l, 70)]);
+        let minted = l.mint(&request).unwrap();
+        let a = Authorization::<crate::Testnet, Transaction> {
+            header: checked_testnet_header(&l, &request, &minted),
+            payload: TxSignInner {
+                entries: request.holds.clone(),
+                binding: request.binding.clone(),
+                _restriction: None,
+            },
+        };
+        let before = l.bytes();
+        l.pin(8, [8; 32]);
+        assert_eq!(
+            a.claim(),
+            Err(A::Refused(MainnetPrecondition::PolicyPinMismatch))
+        );
+        assert_eq!(l.bytes(), before);
+        l.pin(7, [7; 32]);
+        let missing = l.store.path().with_extension("retained-window");
+        fs::rename(l.store.path(), &missing).unwrap();
+        assert_eq!(
+            a.claim(),
+            Err(A::Refused(MainnetPrecondition::StoreUnavailable))
+        );
+        assert!(!l.store.path().exists());
+        fs::rename(&missing, l.store.path()).unwrap();
+        assert_eq!(l.bytes(), before);
+        fs::write(l.store.path(), b"corrupt authenticated store").unwrap();
+        assert_eq!(
+            a.claim(),
+            Err(A::Refused(MainnetPrecondition::StoreUnavailable))
+        );
+        assert_eq!(l.bytes(), b"corrupt authenticated store");
+        fs::write(l.store.path(), before).unwrap();
+        a.claim().unwrap();
+        assert_eq!(l.record(minted.id).state, AuthorizationState::Claimed);
     }
 
     fn state_key(bucket: &str) -> StateKey {
@@ -9417,72 +10524,128 @@ pub(crate) mod tests {
             BusinessId, IntentSlot, OpenOutcome, OpenRequest, OperationKind, OperationRecorder,
             OperationTool,
         };
-        let l = Ledger::new();
-        let mut audit = NullAudit;
-        let opened = OperationRecorder::new(&l.store, &l.profile, &mut audit, "request-1")
-            .open(&OpenRequest {
-                business_id: Some(BusinessId::parse("order-1").unwrap()),
-                tool: OperationTool::CliPay,
-                kind: OperationKind::Pay,
-                // A canonical operation's authorization is minted only inside
-                // its attempt's begin; an envelope record takes a linked mint.
-                intent: IntentSlot::Envelope {
-                    unsigned_envelope_sha256: [1; 32],
-                    intent_digest: [1; 32],
-                    max_time: 0,
-                },
-                envelope_xdr: Some("AAAASTORED".to_owned()),
-                prepared_decision: None,
-                rule_ttl_ms: None,
-            })
-            .unwrap();
-        let OpenOutcome::New(handle) = opened else {
-            panic!("expected a new record, got {opened:?}");
-        };
-        let link = OperationLink {
-            operation_id: handle.id(),
-            attempt_index: 1,
-        };
-        let before = l.bytes();
-        for stray in [
-            OperationLink {
-                operation_id: OperationId::random(),
-                attempt_index: 1,
-            },
-            OperationLink {
-                attempt_index: 0,
-                ..link
-            },
-            OperationLink {
-                attempt_index: 9,
-                ..link
-            },
-        ] {
-            let mut request = l.request(tx(1), vec![]);
-            request.operation = Some(stray);
-            assert!(
-                matches!(
-                    l.mint(&request),
-                    Err(WindowStoreError::UnexpectedState { .. })
-                ),
-                "{stray:?}"
-            );
-            assert_eq!(l.bytes(), before);
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            for binding in [tx(1), soroban(1)] {
+                let l = Ledger::on_chain(chain, true);
+                let mut audit = NullAudit;
+                let opened = OperationRecorder::new(&l.store, &l.profile, &mut audit, "request-1")
+                    .open(&OpenRequest {
+                        business_id: Some(BusinessId::parse("order-1").unwrap()),
+                        tool: OperationTool::CliPay,
+                        kind: OperationKind::Pay,
+                        // A canonical operation's authorization is minted only inside
+                        // its attempt's begin; an envelope record takes a linked mint.
+                        intent: IntentSlot::Envelope {
+                            unsigned_envelope_sha256: [1; 32],
+                            intent_digest: [1; 32],
+                            max_time: 0,
+                        },
+                        envelope_xdr: Some("AAAASTORED".to_owned()),
+                        prepared_decision: None,
+                        rule_ttl_ms: None,
+                    })
+                    .unwrap();
+                let OpenOutcome::New(handle) = opened else {
+                    panic!("expected a new record, got {opened:?}");
+                };
+                let link = OperationLink {
+                    operation_id: handle.id(),
+                    attempt_index: 1,
+                };
+                let before = l.bytes();
+                for stray in [
+                    OperationLink {
+                        operation_id: OperationId::random(),
+                        attempt_index: 1,
+                    },
+                    OperationLink {
+                        attempt_index: 0,
+                        ..link
+                    },
+                    OperationLink {
+                        attempt_index: 9,
+                        ..link
+                    },
+                ] {
+                    let mut request = l.request(binding.clone(), vec![hold(70)]);
+                    request.operation = Some(stray);
+                    assert!(
+                        matches!(
+                            l.mint(&request),
+                            Err(WindowStoreError::UnexpectedState { .. })
+                        ),
+                        "{stray:?}"
+                    );
+                    assert_eq!(l.bytes(), before);
+                }
+                let mut request = l.request(binding.clone(), vec![hold(70)]);
+                request.operation = Some(link);
+                let minted = l.mint(&request).unwrap();
+                assert_eq!(l.record(minted.id).operation, Some(link));
+                let before = l.bytes();
+                for operation in [
+                    None,
+                    Some(OperationLink {
+                        attempt_index: 2,
+                        ..link
+                    }),
+                    Some(OperationLink {
+                        operation_id: OperationId::random(),
+                        ..link
+                    }),
+                ] {
+                    let mut expect = l.claim_expect(&request, &minted);
+                    expect.operation = operation;
+                    expect.predecessor = Some(AuthorizationId::from_bytes([99; 32]));
+                    assert_eq!(
+                        refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
+                        MainnetPrecondition::BindingMismatch
+                    );
+                    expect.intent_digest = Some([99; 32]);
+                    assert_eq!(
+                        refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
+                        MainnetPrecondition::IntentMismatch
+                    );
+                    assert_eq!(l.bytes(), before);
+                }
+                let mut expect = l.claim_expect(&request, &minted);
+                expect.predecessor = Some(AuthorizationId::from_bytes([99; 32]));
+                expect.authority = MintAuthority::Approval {
+                    nonce: "foreign".into(),
+                    expires_at_ms: minted.expires_at_ms,
+                };
+                l.pin(7, [8; 32]);
+                assert_eq!(
+                    refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
+                    MainnetPrecondition::PredecessorMismatch
+                );
+                assert_eq!(l.bytes(), before);
+                expect.predecessor = request.predecessor;
+                assert_eq!(
+                    refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
+                    MainnetPrecondition::AuthorityMismatch
+                );
+                assert_eq!(l.bytes(), before);
+                expect.authority = request.authority.clone();
+                assert_eq!(
+                    refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
+                    MainnetPrecondition::PolicyPinMismatch
+                );
+                assert_eq!(l.bytes(), before);
+                l.pin(7, [7; 32]);
+                l.claim(&request, &minted).unwrap();
+                let reopened = PersistedWindowStore::at_path(l.store.path().to_owned());
+                let stored = reopened
+                    .read_for_inspection(&l.profile)
+                    .unwrap()
+                    .unwrap()
+                    .authorizations
+                    .into_iter()
+                    .find(|auth| auth.id == minted.id)
+                    .unwrap();
+                assert_eq!(stored.operation, Some(link));
+            }
         }
-        let mut request = l.request(tx(1), vec![]);
-        request.operation = Some(link);
-        let minted = l.mint(&request).unwrap();
-        assert_eq!(l.record(minted.id).operation, Some(link));
-        let reopened = PersistedWindowStore::at_path(l.store.path().to_owned());
-        let stored = reopened
-            .read_for_inspection(&l.profile)
-            .unwrap()
-            .unwrap()
-            .authorizations
-            .into_iter()
-            .find(|auth| auth.id == minted.id)
-            .unwrap();
-        assert_eq!(stored.operation, Some(link));
     }
 
     /// Unlisted-recipient admission on the mainnet mint.
@@ -10576,7 +11739,7 @@ pub(crate) mod tests {
             );
             #[cfg(feature = "mainnet-write")]
             assert_eq!(
-                stellar_agent_core::error::WalletError::from(crate::mainnet::mint::store_error(
+                stellar_agent_core::error::WalletError::from(crate::mainnet::refusal::store_error(
                     error
                 ))
                 .code(),

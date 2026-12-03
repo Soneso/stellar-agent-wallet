@@ -265,9 +265,9 @@ pub struct AuditFacts {
 /// What a consumer recomputed from the action it is about to perform, handed
 /// to an authorization's `consume_expect`.
 ///
-/// The authorization combines these with its own bound facts into the
-/// expectation the store compares; the bound facts never leave the
-/// authorization.
+/// The authorization combines these with its retained facts in the private
+/// fields of the expectation the store compares. Constructing or cloning an
+/// expectation grants no authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecomputedFacts {
     /// The content digest of the action, under the authorization's domain.

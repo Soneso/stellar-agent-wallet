@@ -674,7 +674,7 @@ fn invalidate(
 ) -> Result<(), MainnetAuthorizationError> {
     store
         .invalidate_authorization(context.profile(), id, stage.reason())
-        .map_err(super::mint::store_error)
+        .map_err(crate::mainnet::refusal::store_error)
         .and_then(|changed| super::refusal::require(changed, super::MainnetPrecondition::NotOpen))
 }
 
@@ -926,7 +926,7 @@ mod enabled {
     fn floor_refusal(error: FloorSourceError) -> MainnetAuthorizationError {
         match error {
             FloorSourceError::Read(_) => refused(P::AccountUnavailable),
-            FloorSourceError::Store(error) => mint::store_error(error),
+            FloorSourceError::Store(error) => crate::mainnet::refusal::store_error(error),
         }
     }
 
@@ -965,7 +965,7 @@ mod enabled {
         floor.map_or(Ok(None), |floor| {
             floor
                 .checked_floor(context, policy, descriptor, evaluation, signer, request)
-                .map_err(mint::store_error)
+                .map_err(crate::mainnet::refusal::store_error)
         })
     }
 
@@ -1112,7 +1112,7 @@ mod enabled {
             MainnetAuthority::Approval(approval) => {
                 let facts = ApprovalStatus::new(store, context.profile())
                     .facts_by_nonce(approval.witness().nonce())
-                    .map_err(mint::store_error)?;
+                    .map_err(crate::mainnet::refusal::store_error)?;
                 check_approval_facts(
                     facts.as_ref(),
                     approval.witness(),
@@ -1411,7 +1411,7 @@ mod enabled {
         let (slot, predecessor, execution_end_ms) =
             OperationStatus::new(req.store, req.context.profile())
                 .intent_for_resolution(link.operation_id)
-                .map_err(mint::store_error)?;
+                .map_err(crate::mainnet::refusal::store_error)?;
         if !matches!(slot, IntentSlot::Canonical { .. }) {
             return Ok(None);
         }
@@ -1779,7 +1779,7 @@ mod enabled {
             let minted = self
                 .store
                 .mint_authorization(self.context.profile(), &self.request)
-                .map_err(mint::store_error)?;
+                .map_err(crate::mainnet::refusal::store_error)?;
             self.finish(minted)
         }
 
@@ -1993,7 +1993,7 @@ mod enabled {
         let minted = req
             .store
             .mint_authorization(req.context.profile(), &request)
-            .map_err(mint::store_error)?;
+            .map_err(crate::mainnet::refusal::store_error)?;
         let header = mint::header(
             req.context,
             req.store,
@@ -2072,7 +2072,7 @@ mod enabled {
                 // without that identity no record matches.
                 let facts = ApprovalStatus::new(req.store, req.context.profile())
                     .facts_by_nonce(approval.nonce())
-                    .map_err(mint::store_error)?;
+                    .map_err(crate::mainnet::refusal::store_error)?;
                 check_approval_facts(facts.as_ref(), approval, req.approval_operation, now)?;
             }
             MainnetAuthority::Policy(authority) => {
@@ -2136,7 +2136,7 @@ mod enabled {
         let minted = req
             .store
             .mint_authorization(req.context.profile(), &request)
-            .map_err(mint::store_error)?;
+            .map_err(crate::mainnet::refusal::store_error)?;
         mint::message(
             req.context,
             req.store,
@@ -2154,19 +2154,18 @@ mod enabled {
     ) -> Result<MessageUseReceipt, MainnetAuthorizationError> {
         let id = auth.id();
         let result = (|| {
-            let inner = &auth;
             let DomainBinding::Message {
                 domain,
                 content_digest: content,
                 ephemeral_public_key,
-            } = &inner.payload.binding
+            } = &auth.payload.binding
             else {
                 return Err(refused(P::BindingMismatch));
             };
             let facts = RecomputedFacts {
                 content_digest: content_digest(AuthorizationDomain::Message, content),
                 entries_digest: entries_digest(&[]),
-                audit: inner.header.audit.fresh_facts()?,
+                audit: auth.header.audit.fresh_facts()?,
             };
             store
                 .consume_authorization(
@@ -2179,7 +2178,7 @@ mod enabled {
                         ephemeral_public_key: *ephemeral_public_key,
                     },
                 )
-                .map_err(mint::store_error)?;
+                .map_err(crate::mainnet::refusal::store_error)?;
             Ok(MessageFacts {
                 domain: domain.clone(),
                 content_digest: *content,
@@ -2196,11 +2195,10 @@ mod enabled {
     }
     pub(super) fn consume_intent(
         context: &MainnetWriteContext,
-        signed: MainnetSignedSorobanIntent,
+        auth: MainnetSignedSorobanIntent,
         intent: &SorobanIntent<'_>,
         store: &PersistedWindowStore,
     ) -> Result<IntentUseReceipt, MainnetAuthorizationError> {
-        let auth = signed;
         let digest = soroban_intent_digest(&intent.network_id, intent.root_invocation)
             .map_err(|_| refused(P::IntentShape))?;
         auth.payload.check_intent_digest(&digest)?;
@@ -2231,7 +2229,7 @@ mod enabled {
                     intent_digest: digest,
                 },
             )
-            .map_err(mint::store_error)?;
+            .map_err(crate::mainnet::refusal::store_error)?;
         Ok(receipt)
     }
     pub(super) fn submit(
@@ -2303,7 +2301,7 @@ mod enabled {
         let minted = req
             .store
             .mint_authorization(req.context.profile(), &request)
-            .map_err(mint::store_error)?;
+            .map_err(crate::mainnet::refusal::store_error)?;
         header.id = minted.id;
         header.domain = AuthorizationDomain::X402Submit;
         header.issued_at_ms = minted.issued_at_ms;
@@ -2349,7 +2347,7 @@ mod enabled {
                     root_invocation_digest: Some(*root),
                 },
             )
-            .map_err(mint::store_error)?;
+            .map_err(crate::mainnet::refusal::store_error)?;
         Ok(())
     }
 
@@ -3516,11 +3514,11 @@ mod tests {
         use stellar_agent_core::approval::subject::{
             approval_subject_classic, soroban_intent_digest,
         };
-        {
+        for mismatch in [false, true] {
             let f = soroban_fixture();
             let root = root(&f);
-            let intent = intent(&root);
-            let digest = soroban_intent_digest(&intent.network_id, &root).unwrap();
+            let candidate = intent(&root);
+            let digest = soroban_intent_digest(&candidate.network_id, &root).unwrap();
             let mut authority = super::super::fixtures::fixture_policy_authority(f.now);
             authority.policy_digest = f.policy.digest();
             authority.policy_sequence = f.policy.sequence();
@@ -3529,7 +3527,7 @@ mod tests {
                 binding: DomainBinding::Soroban {
                     intent_digest: digest,
                 },
-                consumer: intent.consumer,
+                consumer: candidate.consumer,
                 policy_sequence: f.policy.sequence(),
                 policy_digest: f.policy.digest(),
                 authority: MintAuthority::Policy(authority),
@@ -3592,8 +3590,25 @@ mod tests {
                     signature_expiration_ledger: 79,
                 },
             };
+            if mismatch {
+                let mut changed = root.clone();
+                changed.sub_invocations = vec![root.clone()].try_into().unwrap();
+                let before = f.wire();
+                assert_refused(
+                    enabled::consume_intent(
+                        &f.context,
+                        auth.into_signed(),
+                        &intent(&changed),
+                        &f.window,
+                    ),
+                    P::IntentDigest,
+                    &f,
+                    &before,
+                );
+                continue;
+            }
             let receipt =
-                enabled::consume_intent(&f.context, auth.into_signed(), &intent, &f.window);
+                enabled::consume_intent(&f.context, auth.into_signed(), &candidate, &f.window);
             assert!(receipt.is_ok(), "signed intent consumption: {receipt:?}");
             let mut receipt = receipt.unwrap();
             assert_eq!(receipt.header.id, id);
@@ -5061,7 +5076,10 @@ mod tests {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             append_audit(&f);
             if repair {
-                assert!(auth.header.audit.fresh_facts().is_err());
+                assert_eq!(
+                    auth.header.audit.fresh_facts(),
+                    Err(MainnetAuthorizationError::Refused(P::AuditNotAnchored))
+                );
                 f.anchor_failure
                     .store(false, std::sync::atomic::Ordering::SeqCst);
             }

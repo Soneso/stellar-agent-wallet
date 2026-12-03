@@ -26,12 +26,15 @@
 //! copies authority.
 //!
 //! All uses except signed Soroban expose identity, expiry, signer, and
-//! endpoint. Mainnet operational checks compare one candidate fact a
+//! endpoint. Shared operational checks compare one candidate fact a
 //! consumer holds with the bound one and return `Ok(())` or
 //! [`MainnetAuthorizationError::Refused`] naming the precondition.
 //! `consume_expect` combines the bound facts with the consumer's recomputed
-//! ones into the expectation the ledger compares at consumption; the bound
-//! facts never leave the type.
+//! ones into the expectation the ledger compares at consumption. The retained
+//! fields remain private. Constructing or cloning an expectation grants no authority.
+//! Claims delegate to the durable single-winner ledger transition. Approval expiry
+//! rereads the retained profile's evidence floor after checking the governing end
+//! and issue-inclusive, end-exclusive wall interval.
 //!
 //! # One signature per Soroban intent
 //!
@@ -46,8 +49,11 @@
 //! # Without mainnet writes
 //!
 //! The mandatory stored Mainnet marker is uninhabited without `mainnet-write`.
-//! Testnet storage and observations work in both builds. Operational checks
-//! and public minting remain mainnet-only; protected Testnet execution stays latched.
+//! Testnet storage, observations, binding checks, expiry, claim adapters and
+//! consumption expectations work in both builds. Public capability resolution remains mainnet-only;
+//! protected Testnet execution stays latched. Chain checks require the stored chain
+//! and candidate to match the sealed identity. A mismatch on Testnet returns `ChainMismatch`; a non-Mainnet
+//! candidate on Mainnet retains `ChainNotMainnet`.
 //!
 //! # Compile-time contract
 //!
@@ -392,7 +398,6 @@
 //! ```compile_fail,E0603
 //! use stellar_agent_network::mainnet::authorization::Header;
 //! ```
-
 //!
 //! Generic construction is private for every chain and use
 //! (`authorization_no_public_mint`):
@@ -481,6 +486,61 @@
 //! use stellar_agent_network::{Mainnet, Testnet, mainnet::authorization::{Authorization, AuthorizationUse}};
 //! fn promote<U: AuthorizationUse>(a: Authorization<Testnet, U>) -> Authorization<Mainnet, U> { a.into() }
 //! ```
+//!
+//! Generic unsigned checks remain available while signed authority exposes only ID.
+//!
+//! ```
+//! use stellar_agent_network::{CheckedChain, Mainnet, Testnet, mainnet::{RecomputedFacts, authorization::*}};
+//! macro_rules! inspect {
+//!     ($name:ident, $use:ty) => {
+//!         fn $name<C: CheckedChain>(a: &Authorization<C, $use>, facts: &RecomputedFacts) {
+//!             let _ = a.check_chain(C::CHAIN);
+//!             let _ = a.consume_expect(facts);
+//!         }
+//!         let _ = ($name::<Testnet>, $name::<Mainnet>);
+//!     };
+//! }
+//! inspect!(transaction, Transaction);
+//! inspect!(soroban, SorobanIntent);
+//! inspect!(submission, X402Submit);
+//! inspect!(inner, FeeBump<Inner>);
+//! inspect!(outer, FeeBump<Outer>);
+//! inspect!(submit, FeeBump<Submit>);
+//! inspect!(message, MessageSign);
+//! fn signed<C: CheckedChain>(a: &Authorization<C, SignedSorobanIntent>) { let _ = a.id(); }
+//! let _ = (signed::<Testnet>, signed::<Mainnet>);
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use stellar_agent_network::{Testnet, mainnet::{authorization::{Authorization, SignedSorobanIntent}}};
+//! fn forbidden(a: &Authorization<Testnet, SignedSorobanIntent>) { a.check_chain(stellar_agent_core::profile::caip2::Caip2::Testnet); }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use stellar_agent_network::{Testnet, mainnet::{authorization::{Authorization, SignedSorobanIntent}}};
+//! fn forbidden(a: &Authorization<Testnet, SignedSorobanIntent>) { a.claim(); }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use stellar_agent_network::{Testnet, mainnet::{RecomputedFacts, authorization::{Authorization, SignedSorobanIntent}}};
+//! fn forbidden(a: &Authorization<Testnet, SignedSorobanIntent>, facts: &RecomputedFacts) { a.consume_expect(facts); }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use stellar_agent_network::{Mainnet, mainnet::{authorization::{Authorization, SignedSorobanIntent}}};
+//! fn forbidden(a: &Authorization<Mainnet, SignedSorobanIntent>) { a.check_chain(stellar_agent_core::profile::caip2::Caip2::Testnet); }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use stellar_agent_network::{Mainnet, mainnet::{authorization::{Authorization, SignedSorobanIntent}}};
+//! fn forbidden(a: &Authorization<Mainnet, SignedSorobanIntent>) { a.claim(); }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use stellar_agent_network::{Mainnet, mainnet::{RecomputedFacts, authorization::{Authorization, SignedSorobanIntent}}};
+//! fn forbidden(a: &Authorization<Mainnet, SignedSorobanIntent>, facts: &RecomputedFacts) { a.consume_expect(facts); }
+//! ```
+//!
 
 use std::marker::PhantomData;
 
@@ -497,7 +557,6 @@ use crate::policy_state::DomainBinding;
 use crate::policy_state::WindowReservation;
 
 use super::audit_readiness::AuditReadiness;
-#[cfg(feature = "mainnet-write")]
 use super::types::AuditFacts;
 
 mod sealed {
@@ -559,10 +618,6 @@ pub(crate) struct SignerBinding {
 }
 
 /// The verified policy an authorization binds.
-#[allow(
-    dead_code,
-    reason = "retained for typed authorization consumers as they migrate"
-)]
 pub(crate) struct PolicyBinding {
     pub(crate) sequence: i64,
     pub(crate) digest: [u8; 32],
@@ -570,10 +625,6 @@ pub(crate) struct PolicyBinding {
 
 /// The approval an authorization binds, with its effective expiry in Unix
 /// milliseconds.
-#[allow(
-    dead_code,
-    reason = "retained for typed authorization consumers as they migrate"
-)]
 pub(crate) struct ApprovalBinding {
     pub(crate) nonce: String,
     pub(crate) expires_at_ms: u64,
@@ -581,10 +632,6 @@ pub(crate) struct ApprovalBinding {
 
 /// The authority an authorization binds: an operator approval, or a policy
 /// authority with its governing end.
-#[allow(
-    dead_code,
-    reason = "retained for typed authorization consumers as they migrate"
-)]
 pub(crate) enum AuthorityBinding {
     Approval(ApprovalBinding),
     Policy(crate::policy_state::PolicyAuthorityBinding),
@@ -606,10 +653,6 @@ impl AuthorityBinding {
     }
 
     /// The authority the ledger compares at claim and consumption.
-    #[allow(
-        dead_code,
-        reason = "retained for typed authorization consumers as they migrate"
-    )]
     pub(crate) fn mint_authority(&self) -> crate::policy_state::MintAuthority {
         match self {
             Self::Approval(approval) => crate::policy_state::MintAuthority::Approval {
@@ -622,10 +665,6 @@ impl AuthorityBinding {
 
     /// The end of the authority in Unix milliseconds: the approval's expiry
     /// or the policy authority's governing end.
-    #[allow(
-        dead_code,
-        reason = "retained for typed authorization consumers as they migrate"
-    )]
     pub(crate) fn expires_at_ms(&self) -> u64 {
         match self {
             Self::Approval(approval) => approval.expires_at_ms,
@@ -635,10 +674,6 @@ impl AuthorityBinding {
 }
 
 /// The store and profile whose ledger grants this signing authority.
-#[allow(
-    dead_code,
-    reason = "retained for typed authorization consumers as they migrate"
-)]
 pub(crate) struct ClaimTarget {
     pub(crate) store: crate::policy_state::PersistedWindowStore,
     pub(crate) profile: stellar_agent_core::profile::schema::Profile,
@@ -655,11 +690,11 @@ pub(crate) struct ClaimTarget {
 /// [`crate::mainnet::digest::bindings_digest`] over the proofs' fact
 /// digests. The audit proof keeps the audit writer alive while the
 /// authorization lives.
-#[allow(
-    dead_code,
-    reason = "retained for typed authorization consumers as they migrate"
-)]
 pub(crate) struct Header<C: CheckedChain> {
+    #[allow(
+        dead_code,
+        reason = "the stored marker makes feature-disabled Mainnet headers uninhabited"
+    )]
     pub(crate) chain_marker: C,
     pub(crate) claim: ClaimTarget,
     pub(crate) id: AuthorizationId,
@@ -674,6 +709,10 @@ pub(crate) struct Header<C: CheckedChain> {
     pub(crate) authority: AuthorityBinding,
     pub(crate) reservation: Option<WindowReservation>,
     pub(crate) witness_subject: Option<[u8; 32]>,
+    #[allow(
+        dead_code,
+        reason = "the submission anchor is retained for authorized submission"
+    )]
     pub(crate) submission_anchor: Option<crate::policy_state::SubmissionAnchor>,
     pub(crate) audit: AuditReadiness,
     pub(crate) issued_at_ms: u64,
@@ -684,16 +723,16 @@ pub(crate) struct Header<C: CheckedChain> {
     pub(crate) predecessor: Option<AuthorizationId>,
 }
 
-#[allow(
-    dead_code,
-    reason = "retained for typed authorization consumers as they migrate"
-)]
 impl<C: CheckedChain> Header<C> {
     /// Transfers supplied proof and record fields with the checked snapshot's identity.
     /// The context supplies identity only; the resolver supplies admission evidence.
     #[allow(
         clippy::too_many_arguments,
         reason = "the header binds every independently checked proof"
+    )]
+    #[allow(
+        dead_code,
+        reason = "checked assembly supports Testnet before its mint route is available"
     )]
     pub(crate) fn assemble(
         context: &CheckedWriteContext<C>,
@@ -745,10 +784,7 @@ impl<C: CheckedChain> Header<C> {
             .field("id", &self.id)
             .finish_non_exhaustive()
     }
-}
 
-#[cfg(feature = "mainnet-write")]
-impl Header<crate::Mainnet> {
     pub(crate) fn claim(&self) -> Result<(), MainnetAuthorizationError> {
         self.claim
             .store
@@ -768,7 +804,7 @@ impl Header<crate::Mainnet> {
                 },
             )
             .map(|_| ())
-            .map_err(super::mint::store_error)
+            .map_err(crate::mainnet::refusal::store_error)
     }
 
     fn check_profile(&self, profile: &str) -> Result<(), MainnetAuthorizationError> {
@@ -777,10 +813,13 @@ impl Header<crate::Mainnet> {
 
     fn check_chain(&self, chain: Caip2) -> Result<(), MainnetAuthorizationError> {
         require(
-            chain.is_mainnet() && self.chain.is_mainnet(),
+            !C::CHAIN.is_mainnet() || (chain.is_mainnet() && self.chain.is_mainnet()),
             P::ChainNotMainnet,
         )?;
-        require(chain == self.chain, P::ChainMismatch)
+        require(
+            self.chain == C::CHAIN && chain == self.chain,
+            P::ChainMismatch,
+        )
     }
 
     pub(crate) fn check_consumer(
@@ -893,7 +932,7 @@ impl Header<crate::Mainnet> {
                 .claim
                 .store
                 .approval_decision_time(&self.claim.profile, &approval.nonce, now_ms)
-                .map_err(super::mint::store_error)?;
+                .map_err(crate::mainnet::refusal::store_error)?;
             require(at < self.expires_at_ms, P::Expired)?;
         }
         Ok(())
@@ -932,10 +971,6 @@ impl Header<crate::Mainnet> {
 /// restriction it was resolved under. It owns the restriction until submission
 /// starts; submission retains it and its locks until it returns.
 #[doc(hidden)]
-#[allow(
-    dead_code,
-    reason = "retained for typed authorization consumers as they migrate"
-)]
 pub struct TxSignInner {
     pub(crate) entries: Vec<stellar_agent_core::policy::v1::criteria::state_store::WindowEntry>,
     pub(crate) binding: DomainBinding,
@@ -949,20 +984,27 @@ pub struct TxSignInner {
 /// record binds the intent digest, and the signing check compares the
 /// preimage's entry fields with these.
 #[doc(hidden)]
-#[allow(
-    dead_code,
-    reason = "retained for typed authorization consumers as they migrate"
-)]
 pub struct SorobanIntentInner {
+    #[allow(
+        dead_code,
+        reason = "retained for the signed Soroban continuation, whose consumers require mainnet-write"
+    )]
     pub(crate) entries: Vec<stellar_agent_core::policy::v1::criteria::state_store::WindowEntry>,
+    #[allow(
+        dead_code,
+        reason = "retained for the signed Soroban continuation, whose consumers require mainnet-write"
+    )]
     pub(crate) facts: crate::mainnet::digest::BindingFacts,
+    #[allow(
+        dead_code,
+        reason = "retained for the signed Soroban continuation, whose consumers require mainnet-write"
+    )]
     pub(crate) authorization_ttl_ms: u64,
     pub(crate) binding: DomainBinding,
     pub(crate) nonce: i64,
     pub(crate) signature_expiration_ledger: u32,
 }
 
-#[cfg(feature = "mainnet-write")]
 impl SorobanIntentInner {
     pub(crate) fn check_intent_digest(
         &self,
@@ -980,10 +1022,6 @@ impl SorobanIntentInner {
 /// Submission facts and the used
 /// intent it continues.
 #[doc(hidden)]
-#[allow(
-    dead_code,
-    reason = "retained for typed authorization consumers as they migrate"
-)]
 pub struct SubmitInner {
     pub(crate) binding: DomainBinding,
     pub(crate) intent_record: AuthorizationId,
@@ -991,10 +1029,6 @@ pub struct SubmitInner {
 
 /// The facts of one fee-bump phase.
 #[doc(hidden)]
-#[allow(
-    dead_code,
-    reason = "retained for typed authorization consumers as they migrate"
-)]
 pub struct FeeBumpInner<R: FeeBumpRole> {
     pub(crate) binding: DomainBinding,
     pub(crate) role: PhantomData<R>,
@@ -1002,10 +1036,6 @@ pub struct FeeBumpInner<R: FeeBumpRole> {
 
 /// The bound message facts.
 #[doc(hidden)]
-#[allow(
-    dead_code,
-    reason = "retained for typed authorization consumers as they migrate"
-)]
 pub struct MessageSignInner {
     pub(crate) binding: DomainBinding,
 }
@@ -1042,7 +1072,9 @@ mod use_sealed {
         const MAINNET_NAME: &'static str;
         const TESTNET_NAME: &'static str;
     }
-    pub trait Observable {}
+    pub trait Observable: super::AuthorizationUse {
+        fn binding(payload: &Self::Payload) -> &super::DomainBinding;
+    }
 }
 
 macro_rules! authorization_use {
@@ -1083,11 +1115,31 @@ impl<R: FeeBumpRole> AuthorizationUse for FeeBump<R> {
     type Payload = FeeBumpInner<R>;
 }
 
-impl use_sealed::Observable for Transaction {}
-impl use_sealed::Observable for SorobanIntent {}
-impl use_sealed::Observable for X402Submit {}
-impl use_sealed::Observable for MessageSign {}
-impl<R: FeeBumpRole> use_sealed::Observable for FeeBump<R> {}
+impl use_sealed::Observable for Transaction {
+    fn binding(payload: &Self::Payload) -> &DomainBinding {
+        &payload.binding
+    }
+}
+impl use_sealed::Observable for SorobanIntent {
+    fn binding(payload: &Self::Payload) -> &DomainBinding {
+        &payload.binding
+    }
+}
+impl use_sealed::Observable for X402Submit {
+    fn binding(payload: &Self::Payload) -> &DomainBinding {
+        &payload.binding
+    }
+}
+impl use_sealed::Observable for MessageSign {
+    fn binding(payload: &Self::Payload) -> &DomainBinding {
+        &payload.binding
+    }
+}
+impl<R: FeeBumpRole> use_sealed::Observable for FeeBump<R> {
+    fn binding(payload: &Self::Payload) -> &DomainBinding {
+        &payload.binding
+    }
+}
 
 impl<C: CheckedChain, U: AuthorizationUse> Authorization<C, U> {
     /// The authorization's ledger identity.
@@ -1124,6 +1176,172 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
             .as_ref()
             .map(|endpoint| (endpoint.authority.as_str(), endpoint.client_id))
     }
+
+    /// Requires `profile` to be the bound profile.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_profile(&self, profile: &str) -> Result<(), MainnetAuthorizationError> {
+        self.header.check_profile(profile)
+    }
+
+    /// Requires the stored chain and `chain` to equal the checked chain. A Mainnet specialization
+    /// first refuses a non-Mainnet candidate with `ChainNotMainnet`.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_chain(
+        &self,
+        chain: stellar_agent_core::profile::caip2::Caip2,
+    ) -> Result<(), MainnetAuthorizationError> {
+        self.header.check_chain(chain)
+    }
+
+    /// Requires `consumer` to be the bound consuming verb.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_consumer(
+        &self,
+        consumer: MainnetConsumer,
+    ) -> Result<(), MainnetAuthorizationError> {
+        self.header.check_consumer(consumer)
+    }
+
+    /// Requires `public_key` and `role` to be the bound signer's, each
+    /// on its own.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_signer(
+        &self,
+        public_key: &[u8; 32],
+        role: SignerRole,
+    ) -> Result<(), MainnetAuthorizationError> {
+        self.header.check_signer(public_key, role)
+    }
+
+    /// Requires the candidate endpoint to equal the bound one:
+    /// presence, authority, and client, each on its own. `None` is
+    /// compared, never skipped.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_endpoint(
+        &self,
+        candidate: Option<(&str, u64)>,
+    ) -> Result<(), MainnetAuthorizationError> {
+        self.header.check_endpoint(candidate)
+    }
+
+    /// Requires `sequence` and `digest` to be the bound policy's, each
+    /// on its own.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_policy(
+        &self,
+        sequence: i64,
+        digest: &[u8; 32],
+    ) -> Result<(), MainnetAuthorizationError> {
+        self.header.check_policy(sequence, digest)
+    }
+
+    /// Requires `nonce_digest` to be the bound enablement nonce digest.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_enablement(
+        &self,
+        nonce_digest: &[u8; 32],
+    ) -> Result<(), MainnetAuthorizationError> {
+        self.header.check_enablement(nonce_digest)
+    }
+
+    /// Requires `nonce` to be the bound approval's. Freshness is the
+    /// authorization's own expiry. An authorization under policy
+    /// authority binds no approval and refuses every nonce.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_approval(&self, nonce: &str) -> Result<(), MainnetAuthorizationError> {
+        self.header.check_approval(nonce)
+    }
+
+    /// Requires the candidate reservation identity to equal the bound
+    /// reservation's, absence included.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_reservation(
+        &self,
+        candidate: Option<AuthorizationId>,
+    ) -> Result<(), MainnetAuthorizationError> {
+        self.header.check_reservation(candidate)
+    }
+
+    /// Requires the candidate witness subject to equal the bound one,
+    /// absence included.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_witness_subject(
+        &self,
+        candidate: Option<[u8; 32]>,
+    ) -> Result<(), MainnetAuthorizationError> {
+        self.header.check_witness_subject(candidate)
+    }
+
+    /// Requires the fresh audit facts a consumer read at use time to
+    /// name the bound log path exactly and to hold at least the bound
+    /// anchored count. Other tasks append to the shared writer, so a
+    /// larger count passes; a rotation changes the count's file and the
+    /// authorization is minted again.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_audit(
+        &self,
+        log_path_digest: &[u8; 32],
+        anchored_count: u64,
+        segment: &[u8; 32],
+    ) -> Result<(), MainnetAuthorizationError> {
+        self.header
+            .check_audit(log_path_digest, anchored_count, segment)
+    }
+
+    /// Requires `issued_at <= now_ms < expires_at`; the expiry itself
+    /// is expired. An expiry beyond the end of the authority, the
+    /// approval's expiry or the policy authority's governing end,
+    /// refuses as inconsistent. Approval authority then rereads the retained
+    /// profile's evidence floor and requires its decision time below expiry.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the condition.
+    pub fn check_not_expired(&self, now_ms: u64) -> Result<(), MainnetAuthorizationError> {
+        self.header.check_not_expired(now_ms)
+    }
+
+    /// The expectation the ledger compares at consumption: the bound
+    /// facts with the consumer's recomputed digests and fresh audit
+    /// facts. This inert value grants no authority and performs no storage transition.
+    #[must_use]
+    pub fn consume_expect(&self, recomputed: &RecomputedFacts) -> ConsumeExpect {
+        self.header
+            .consume_expect(U::binding(&self.payload).clone(), recomputed)
+    }
 }
 
 impl<C: CheckedChain, U: AuthorizationUse> std::fmt::Debug for Authorization<C, U> {
@@ -1134,41 +1352,6 @@ impl<C: CheckedChain, U: AuthorizationUse> std::fmt::Debug for Authorization<C, 
             U::TESTNET_NAME
         };
         self.header.debug(f, name)
-    }
-}
-
-impl<C: CheckedChain> Authorization<C, Transaction> {
-    pub(crate) fn entries(
-        &self,
-    ) -> &[stellar_agent_core::policy::v1::criteria::state_store::WindowEntry] {
-        &self.payload.entries
-    }
-
-    /// The issue time in Unix milliseconds.
-    pub(crate) fn issued_at_ms(&self) -> u64 {
-        self.header.issued_at_ms
-    }
-}
-
-impl<C: CheckedChain> Authorization<C, SorobanIntent> {
-    #[allow(
-        dead_code,
-        reason = "retained for typed authorization consumers as they migrate"
-    )]
-    pub(crate) fn entries(
-        &self,
-    ) -> &[stellar_agent_core::policy::v1::criteria::state_store::WindowEntry] {
-        &self.payload.entries
-    }
-
-    /// Relinquishes signing authority while retaining the same bound facts.
-    /// Calling this method need not produce a signature.
-    #[must_use]
-    pub fn into_signed(self) -> Authorization<C, SignedSorobanIntent> {
-        Authorization {
-            header: self.header,
-            payload: self.payload,
-        }
     }
 }
 
@@ -1198,293 +1381,16 @@ pub type MainnetFeeBumpAuthorization<R> = Authorization<crate::Mainnet, FeeBump<
 /// Authority to sign one message for a mainnet action.
 pub type MainnetMessageSignAuthorization = Authorization<crate::Mainnet, MessageSign>;
 
-/// Emits a mainnet operational method and its off-state stored-marker match.
-macro_rules! gated_method {
-    ($(#[$meta:meta])* fn $name:ident(&$self:ident $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty $body:block) => {
-        $(#[$meta])*
-        #[cfg(feature = "mainnet-write")]
-        pub fn $name(&$self $(, $arg: $ty)*) -> $ret $body
-
-        $(#[$meta])*
-        #[cfg(not(feature = "mainnet-write"))]
-        pub fn $name(&$self $(, $arg: $ty)*) -> $ret {
-            $(let _ = $arg;)*
-            match $self.header.chain_marker {}
-        }
-    };
-}
-
-/// Emits the operational checks shared by unsigned mainnet authorizations.
-macro_rules! shared_methods {
-    () => {
-        gated_method! {
-            /// Requires `profile` to be the bound profile.
-            ///
-            /// # Errors
-            ///
-            /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-            fn check_profile(&self, profile: &str) -> Result<(), MainnetAuthorizationError> {
-                self.header.check_profile(profile)
-            }
-        }
-
-        gated_method! {
-            /// Requires `chain` and the bound chain to be mainnet and equal.
-            ///
-            /// # Errors
-            ///
-            /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-            fn check_chain(&self, chain: stellar_agent_core::profile::caip2::Caip2) -> Result<(), MainnetAuthorizationError> {
-                self.header.check_chain(chain)
-            }
-        }
-
-        gated_method! {
-            /// Requires `consumer` to be the bound consuming verb.
-            ///
-            /// # Errors
-            ///
-            /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-            fn check_consumer(&self, consumer: MainnetConsumer) -> Result<(), MainnetAuthorizationError> {
-                self.header.check_consumer(consumer)
-            }
-        }
-
-        gated_method! {
-            /// Requires `public_key` and `role` to be the bound signer's, each
-            /// on its own.
-            ///
-            /// # Errors
-            ///
-            /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-            fn check_signer(&self, public_key: &[u8; 32], role: SignerRole) -> Result<(), MainnetAuthorizationError> {
-                self.header.check_signer(public_key, role)
-            }
-        }
-
-        gated_method! {
-            /// Requires the candidate endpoint to equal the bound one:
-            /// presence, authority, and client, each on its own. `None` is
-            /// compared, never skipped.
-            ///
-            /// # Errors
-            ///
-            /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-            fn check_endpoint(&self, candidate: Option<(&str, u64)>) -> Result<(), MainnetAuthorizationError> {
-                self.header.check_endpoint(candidate)
-            }
-        }
-
-        gated_method! {
-            /// Requires `sequence` and `digest` to be the bound policy's, each
-            /// on its own.
-            ///
-            /// # Errors
-            ///
-            /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-            fn check_policy(&self, sequence: i64, digest: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
-                self.header.check_policy(sequence, digest)
-            }
-        }
-
-        gated_method! {
-            /// Requires `nonce_digest` to be the bound enablement nonce digest.
-            ///
-            /// # Errors
-            ///
-            /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-            fn check_enablement(&self, nonce_digest: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
-                self.header.check_enablement(nonce_digest)
-            }
-        }
-
-        gated_method! {
-            /// Requires `nonce` to be the bound approval's. Freshness is the
-            /// authorization's own expiry. An authorization under policy
-            /// authority binds no approval and refuses every nonce.
-            ///
-            /// # Errors
-            ///
-            /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-            fn check_approval(&self, nonce: &str) -> Result<(), MainnetAuthorizationError> {
-                self.header.check_approval(nonce)
-            }
-        }
-
-        gated_method! {
-            /// Requires the candidate reservation identity to equal the bound
-            /// reservation's, absence included.
-            ///
-            /// # Errors
-            ///
-            /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-            fn check_reservation(&self, candidate: Option<AuthorizationId>) -> Result<(), MainnetAuthorizationError> {
-                self.header.check_reservation(candidate)
-            }
-        }
-
-        gated_method! {
-            /// Requires the candidate witness subject to equal the bound one,
-            /// absence included.
-            ///
-            /// # Errors
-            ///
-            /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-            fn check_witness_subject(&self, candidate: Option<[u8; 32]>) -> Result<(), MainnetAuthorizationError> {
-                self.header.check_witness_subject(candidate)
-            }
-        }
-
-        gated_method! {
-            /// Requires the fresh audit facts a consumer read at use time to
-            /// name the bound log path exactly and to hold at least the bound
-            /// anchored count. Other tasks append to the shared writer, so a
-            /// larger count passes; a rotation changes the count's file and the
-            /// authorization is minted again.
-            ///
-            /// # Errors
-            ///
-            /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-            fn check_audit(&self, log_path_digest: &[u8; 32], anchored_count: u64, segment: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
-                self.header.check_audit(log_path_digest, anchored_count, segment)
-            }
-        }
-
-        gated_method! {
-            /// Requires `issued_at <= now_ms < expires_at`; the expiry itself
-            /// is expired. An expiry beyond the end of the authority, the
-            /// approval's expiry or the policy authority's governing end,
-            /// refuses as inconsistent.
-            ///
-            /// # Errors
-            ///
-            /// [`MainnetAuthorizationError::Refused`] naming the condition.
-            fn check_not_expired(&self, now_ms: u64) -> Result<(), MainnetAuthorizationError> {
-                self.header.check_not_expired(now_ms)
-            }
-        }
-
-        gated_method! {
-            /// The expectation the ledger compares at consumption: the bound
-            /// facts with the consumer's recomputed digests and fresh audit
-            /// facts.
-            #[must_use]
-            fn consume_expect(&self, recomputed: &RecomputedFacts) -> ConsumeExpect {
-                self.header.consume_expect(self.payload.binding.clone(), recomputed)
-            }
-        }
-    };
-}
-
 impl MainnetTxSignAuthorization {
-    pub(crate) fn claim(&self) -> Result<(), MainnetAuthorizationError> {
-        #[cfg(feature = "mainnet-write")]
-        {
-            self.header.claim()
-        }
-        #[cfg(not(feature = "mainnet-write"))]
-        {
-            #[cfg(test)]
-            {
-                #[allow(
-                    clippy::needless_pass_by_value,
-                    reason = "the proof must inspect an owned Header's stored chain marker"
-                )]
-                fn authorization_header_mainnet_not_constructible_off(
-                    h: Header<crate::Mainnet>,
-                ) -> ! {
-                    match h.chain_marker {}
-                }
-                let _: fn(Header<crate::Mainnet>) -> ! =
-                    authorization_header_mainnet_not_constructible_off;
-                #[allow(
-                    clippy::needless_pass_by_value,
-                    reason = "the proof must inspect an owned authorization's stored chain marker"
-                )]
-                fn authorization_mainnet_not_constructible_off<U: AuthorizationUse>(
-                    a: Authorization<crate::Mainnet, U>,
-                ) -> ! {
-                    match a.header.chain_marker {}
-                }
-                let _: fn(Authorization<crate::Mainnet, Transaction>) -> ! =
-                    authorization_mainnet_not_constructible_off;
-            }
-            match self.header.chain_marker {}
-        }
-    }
-
-    shared_methods!();
-
     /// An authorization over directly assembled facts, for this crate's tests
     /// of the paths that consume one and for its test fixtures.
     #[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
     pub(crate) fn for_crate_tests(header: Header<crate::Mainnet>, payload: TxSignInner) -> Self {
         Self { header, payload }
     }
-
-    gated_method! {
-        /// Requires `sha256` to be the bound unsigned envelope digest.
-        ///
-        /// # Errors
-        ///
-        /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-        fn check_unsigned_envelope(&self, sha256: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
-            match &self.payload.binding {
-                DomainBinding::Transaction { unsigned_envelope_sha256, .. } => {
-                    require(sha256 == unsigned_envelope_sha256, P::UnsignedEnvelope)
-                }
-                _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
-            }
-        }
-    }
-
-    gated_method! {
-        /// Requires `hash` to be the bound network transaction hash.
-        ///
-        /// # Errors
-        ///
-        /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-        fn check_tx_hash(&self, hash: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
-            match &self.payload.binding {
-                DomainBinding::Transaction { tx_hash, .. } => require(hash == tx_hash, P::TxHash),
-                _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
-            }
-        }
-    }
-
-    gated_method! {
-        /// Requires `source` and `sequence` to be the bound ones, each on its
-        /// own.
-        ///
-        /// # Errors
-        ///
-        /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-        fn check_source_sequence(&self, source: &str, sequence: i64) -> Result<(), MainnetAuthorizationError> {
-            match &self.payload.binding {
-                DomainBinding::Transaction { source: bound_source, sequence: bound_sequence, .. } => {
-                    require(source == bound_source, P::SourceAccount)?;
-                    require(sequence == *bound_sequence, P::Sequence)
-                }
-                _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
-            }
-        }
-    }
 }
 
 impl MainnetSorobanIntentAuthorization {
-    pub(crate) fn claim(&self) -> Result<(), MainnetAuthorizationError> {
-        #[cfg(feature = "mainnet-write")]
-        {
-            self.header.claim()
-        }
-        #[cfg(not(feature = "mainnet-write"))]
-        {
-            match self.header.chain_marker {}
-        }
-    }
-
-    shared_methods!();
-
     /// An authorization over directly assembled facts, for this crate's tests
     /// of the paths that consume one and for its test fixtures.
     #[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
@@ -1494,165 +1400,265 @@ impl MainnetSorobanIntentAuthorization {
     ) -> Self {
         Self { header, payload }
     }
+}
 
-    gated_method! {
-        /// Requires `digest` to be the bound Soroban intent digest.
-        ///
-        /// # Errors
-        ///
-        /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-        fn check_intent_digest(&self, digest: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
-            self.payload.check_intent_digest(digest)
+impl<C: CheckedChain> Authorization<C, Transaction> {
+    pub(crate) fn entries(
+        &self,
+    ) -> &[stellar_agent_core::policy::v1::criteria::state_store::WindowEntry] {
+        &self.payload.entries
+    }
+
+    /// The issue time in Unix milliseconds.
+    pub(crate) fn issued_at_ms(&self) -> u64 {
+        self.header.issued_at_ms
+    }
+
+    pub(crate) fn claim(&self) -> Result<(), MainnetAuthorizationError> {
+        self.header.claim()
+    }
+
+    /// Requires `sha256` to be the bound unsigned envelope digest.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_unsigned_envelope(
+        &self,
+        sha256: &[u8; 32],
+    ) -> Result<(), MainnetAuthorizationError> {
+        match &self.payload.binding {
+            DomainBinding::Transaction {
+                unsigned_envelope_sha256,
+                ..
+            } => require(sha256 == unsigned_envelope_sha256, P::UnsignedEnvelope),
+            _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
         }
     }
 
-    gated_method! {
-        /// Requires `nonce` and `signature_expiration_ledger` to be the bound
-        /// entry's, each on its own.
-        ///
-        /// # Errors
-        ///
-        /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-        fn check_entry(&self, nonce: i64, signature_expiration_ledger: u32) -> Result<(), MainnetAuthorizationError> {
-            require(nonce == self.payload.nonce, P::EntryNonce)?;
-            require(
-                signature_expiration_ledger == self.payload.signature_expiration_ledger,
-                P::EntryExpiration,
-            )
+    /// Requires `hash` to be the bound network transaction hash.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_tx_hash(&self, hash: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
+        match &self.payload.binding {
+            DomainBinding::Transaction { tx_hash, .. } => require(hash == tx_hash, P::TxHash),
+            _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
+        }
+    }
+
+    /// Requires `source` and `sequence` to be the bound ones, each on its
+    /// own.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_source_sequence(
+        &self,
+        source: &str,
+        sequence: i64,
+    ) -> Result<(), MainnetAuthorizationError> {
+        match &self.payload.binding {
+            DomainBinding::Transaction {
+                source: bound_source,
+                sequence: bound_sequence,
+                ..
+            } => {
+                require(source == bound_source, P::SourceAccount)?;
+                require(sequence == *bound_sequence, P::Sequence)
+            }
+            _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
         }
     }
 }
 
-impl MainnetSubmitAuthorization {
-    shared_methods!();
+impl<C: CheckedChain> Authorization<C, SorobanIntent> {
+    #[allow(
+        dead_code,
+        reason = "Soroban signing entry consumers require mainnet-write"
+    )]
+    pub(crate) fn entries(
+        &self,
+    ) -> &[stellar_agent_core::policy::v1::criteria::state_store::WindowEntry] {
+        &self.payload.entries
+    }
 
-    gated_method! {
-        /// Requires `id` to be the used intent the release continues.
-        ///
-        /// # Errors
-        ///
-        /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-        fn check_intent_record(&self, id: AuthorizationId) -> Result<(), MainnetAuthorizationError> {
-            require(id == self.payload.intent_record, P::IntentRecordMismatch)
+    /// Relinquishes signing authority while retaining the same bound facts.
+    /// Calling this method need not produce a signature.
+    #[must_use]
+    pub fn into_signed(self) -> Authorization<C, SignedSorobanIntent> {
+        Authorization {
+            header: self.header,
+            payload: self.payload,
         }
     }
 
-    gated_method! {
-        /// Requires `sha256` to be the bound final envelope identity.
-        ///
-        /// # Errors
-        ///
-        /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-        fn check_final_envelope(&self, sha256: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
-            match &self.payload.binding {
-                DomainBinding::X402Submit { final_envelope_sha256, .. } => {
-                    require(sha256 == final_envelope_sha256, P::FinalEnvelope)
-                }
-                _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
-            }
+    pub(crate) fn claim(&self) -> Result<(), MainnetAuthorizationError> {
+        self.header.claim()
+    }
+
+    /// Requires `digest` to be the bound Soroban intent digest.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_intent_digest(&self, digest: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
+        self.payload.check_intent_digest(digest)
+    }
+
+    /// Requires `nonce` and `signature_expiration_ledger` to be the bound
+    /// entry's, each on its own.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_entry(
+        &self,
+        nonce: i64,
+        signature_expiration_ledger: u32,
+    ) -> Result<(), MainnetAuthorizationError> {
+        require(nonce == self.payload.nonce, P::EntryNonce)?;
+        require(
+            signature_expiration_ledger == self.payload.signature_expiration_ledger,
+            P::EntryExpiration,
+        )
+    }
+}
+
+impl<C: CheckedChain> Authorization<C, X402Submit> {
+    /// Requires `id` to be the used intent the release continues.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_intent_record(
+        &self,
+        id: AuthorizationId,
+    ) -> Result<(), MainnetAuthorizationError> {
+        require(id == self.payload.intent_record, P::IntentRecordMismatch)
+    }
+
+    /// Requires `sha256` to be the bound final envelope identity.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_final_envelope(&self, sha256: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
+        match &self.payload.binding {
+            DomainBinding::X402Submit {
+                final_envelope_sha256,
+                ..
+            } => require(sha256 == final_envelope_sha256, P::FinalEnvelope),
+            _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
         }
     }
 
-    gated_method! {
-        /// Requires `digest` to be the bound root invocation digest.
-        ///
-        /// # Errors
-        ///
-        /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-        fn check_root_invocation(&self, digest: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
-            match &self.payload.binding {
-                DomainBinding::X402Submit { root_invocation_digest, .. } => {
-                    require(digest == root_invocation_digest, P::RootInvocation)
-                }
-                _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
-            }
+    /// Requires `digest` to be the bound root invocation digest.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_root_invocation(
+        &self,
+        digest: &[u8; 32],
+    ) -> Result<(), MainnetAuthorizationError> {
+        match &self.payload.binding {
+            DomainBinding::X402Submit {
+                root_invocation_digest,
+                ..
+            } => require(digest == root_invocation_digest, P::RootInvocation),
+            _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
         }
     }
 }
 
-impl<R: FeeBumpRole> MainnetFeeBumpAuthorization<R> {
-    shared_methods!();
-
-    gated_method! {
-        /// Requires `hash` to be the bound inner transaction hash.
-        ///
-        /// # Errors
-        ///
-        /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-        fn check_inner_tx_hash(&self, hash: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
-            match &self.payload.binding {
-                DomainBinding::FeeBumpInner { inner_tx_hash, .. }
-                | DomainBinding::FeeBumpOuter { inner_tx_hash, .. }
-                | DomainBinding::FeeBumpSubmit { inner_tx_hash, .. } => {
-                    require(hash == inner_tx_hash, P::InnerTxHash)
-                }
-                _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
+impl<C: CheckedChain, R: FeeBumpRole> Authorization<C, FeeBump<R>> {
+    /// Requires `hash` to be the bound inner transaction hash.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_inner_tx_hash(&self, hash: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
+        match &self.payload.binding {
+            DomainBinding::FeeBumpInner { inner_tx_hash, .. }
+            | DomainBinding::FeeBumpOuter { inner_tx_hash, .. }
+            | DomainBinding::FeeBumpSubmit { inner_tx_hash, .. } => {
+                require(hash == inner_tx_hash, P::InnerTxHash)
             }
+            _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
         }
     }
 
-    gated_method! {
-        /// Requires `hash` to be the bound outer transaction hash. The inner
-        /// phase binds none, and checking it refuses.
-        ///
-        /// # Errors
-        ///
-        /// [`MainnetAuthorizationError::Refused`] naming the mismatch or the
-        /// absent outer hash.
-        fn check_outer_tx_hash(&self, hash: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
-            match &self.payload.binding {
-                DomainBinding::FeeBumpOuter { outer_tx_hash, .. }
-                | DomainBinding::FeeBumpSubmit { outer_tx_hash, .. } => {
-                    require(hash == outer_tx_hash, P::OuterTxHash)
-                }
-                DomainBinding::FeeBumpInner { .. } => {
-                    Err(MainnetAuthorizationError::Refused(P::OuterTxHashAbsent))
-                }
-                _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
+    /// Requires `hash` to be the bound outer transaction hash. The inner
+    /// phase binds none, and checking it refuses.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch or the
+    /// absent outer hash.
+    pub fn check_outer_tx_hash(&self, hash: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
+        match &self.payload.binding {
+            DomainBinding::FeeBumpOuter { outer_tx_hash, .. }
+            | DomainBinding::FeeBumpSubmit { outer_tx_hash, .. } => {
+                require(hash == outer_tx_hash, P::OuterTxHash)
             }
+            DomainBinding::FeeBumpInner { .. } => {
+                Err(MainnetAuthorizationError::Refused(P::OuterTxHashAbsent))
+            }
+            _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
         }
     }
 
-    gated_method! {
-        /// Requires `source` and `max_fee` to be the bound fee source and fee,
-        /// each on its own.
-        ///
-        /// # Errors
-        ///
-        /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-        fn check_fee(&self, source: &str, max_fee: i64) -> Result<(), MainnetAuthorizationError> {
-            match &self.payload.binding {
-                DomainBinding::FeeBumpInner { fee_source, max_fee: bound, .. }
-                | DomainBinding::FeeBumpOuter { fee_source, max_fee: bound, .. }
-                | DomainBinding::FeeBumpSubmit { fee_source, max_fee: bound, .. } => {
-                    require(source == fee_source, P::FeeSource)?;
-                    require(max_fee == *bound, P::MaxFee)
-                }
-                _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
+    /// Requires `source` and `max_fee` to be the bound fee source and fee,
+    /// each on its own.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_fee(&self, source: &str, max_fee: i64) -> Result<(), MainnetAuthorizationError> {
+        match &self.payload.binding {
+            DomainBinding::FeeBumpInner {
+                fee_source,
+                max_fee: bound,
+                ..
             }
+            | DomainBinding::FeeBumpOuter {
+                fee_source,
+                max_fee: bound,
+                ..
+            }
+            | DomainBinding::FeeBumpSubmit {
+                fee_source,
+                max_fee: bound,
+                ..
+            } => {
+                require(source == fee_source, P::FeeSource)?;
+                require(max_fee == *bound, P::MaxFee)
+            }
+            _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
         }
     }
 }
 
-impl MainnetMessageSignAuthorization {
-    shared_methods!();
-
-    gated_method! {
-        /// Requires every component of `domain` and the content digest to be
-        /// the bound ones, each on its own.
-        ///
-        /// # Errors
-        ///
-        /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-        fn check_message(&self, domain: &MessageDomain, content_digest: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
-            check_message_binding(&self.payload.binding, domain, content_digest)
-        }
+impl<C: CheckedChain> Authorization<C, MessageSign> {
+    /// Requires every component of `domain` and the content digest to be
+    /// the bound ones, each on its own.
+    ///
+    /// # Errors
+    ///
+    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
+    pub fn check_message(
+        &self,
+        domain: &MessageDomain,
+        content_digest: &[u8; 32],
+    ) -> Result<(), MainnetAuthorizationError> {
+        check_message_binding(&self.payload.binding, domain, content_digest)
     }
 }
 
 /// Requires every component of `domain` and the content digest to be the ones
 /// `binding` holds, each on its own; a binding of another domain refuses.
-#[cfg(feature = "mainnet-write")]
 pub(crate) fn check_message_binding(
     binding: &DomainBinding,
     domain: &MessageDomain,
@@ -1674,7 +1680,6 @@ pub(crate) fn check_message_binding(
 ///
 /// The one definition of the message comparisons, which the authorization's
 /// check and the SEP-10 challenge check share.
-#[cfg(feature = "mainnet-write")]
 pub(crate) fn check_message_domain(
     bound: &MessageDomain,
     bound_content: &[u8; 32],
@@ -1707,6 +1712,30 @@ mod tests {
     )]
 
     use super::*;
+
+    #[cfg(not(feature = "mainnet-write"))]
+    #[test]
+    fn mainnet_marker_remains_empty() {
+        #[allow(
+            clippy::needless_pass_by_value,
+            reason = "the proof must inspect an owned Header's stored chain marker"
+        )]
+        fn authorization_header_mainnet_not_constructible_off(h: Header<crate::Mainnet>) -> ! {
+            match h.chain_marker {}
+        }
+        let _: fn(Header<crate::Mainnet>) -> ! = authorization_header_mainnet_not_constructible_off;
+        #[allow(
+            clippy::needless_pass_by_value,
+            reason = "the proof must inspect an owned authorization's stored chain marker"
+        )]
+        fn authorization_mainnet_not_constructible_off<U: AuthorizationUse>(
+            a: Authorization<crate::Mainnet, U>,
+        ) -> ! {
+            match a.header.chain_marker {}
+        }
+        let _: fn(Authorization<crate::Mainnet, Transaction>) -> ! =
+            authorization_mainnet_not_constructible_off;
+    }
 
     mod typed_header {
         use super::*;
@@ -1788,6 +1817,7 @@ mod tests {
             source!(CheckedWriteContext<crate::Mainnet>);
             source!(MintedRecord);
             source!(WindowReservation);
+            source!(ConsumeExpect);
             source!(stellar_agent_core::approval::store::PendingApproval);
             source!(stellar_agent_core::approval::store::PaymentRecoveryContext<'static>);
         }
@@ -2061,11 +2091,6 @@ mod tests {
                 }
             };
         }
-        observation_test!(authorization_id, "id");
-        observation_test!(authorization_expiry, "expiry");
-        observation_test!(authorization_signer_key, "key");
-        observation_test!(authorization_signer_role, "role");
-        observation_test!(authorization_endpoint, "endpoint");
         observation_test!(authorization_endpoint_absent, "endpoint_absent");
         observation_test!(authorization_endpoint_present, "endpoint_present");
         #[test]
@@ -2464,13 +2489,508 @@ mod tests {
             header
         }
 
+        fn use_bindings() -> Vec<DomainBinding> {
+            vec![
+                DomainBinding::Transaction {
+                    unsigned_envelope_sha256: [1; 32],
+                    tx_hash: [2; 32],
+                    source: "source".into(),
+                    sequence: 3,
+                },
+                DomainBinding::Soroban {
+                    intent_digest: [41; 32],
+                },
+                DomainBinding::X402Submit {
+                    final_envelope_sha256: [1; 32],
+                    root_invocation_digest: [2; 32],
+                },
+                DomainBinding::FeeBumpInner {
+                    inner_tx_hash: [1; 32],
+                    inner_source: "source".into(),
+                    inner_sequence: 3,
+                    fee_source: "fee".into(),
+                    max_fee: 7,
+                },
+                DomainBinding::FeeBumpOuter {
+                    inner_tx_hash: [1; 32],
+                    outer_tx_hash: [2; 32],
+                    inner_source: "source".into(),
+                    inner_sequence: 3,
+                    fee_source: "fee".into(),
+                    max_fee: 7,
+                },
+                DomainBinding::FeeBumpSubmit {
+                    inner_tx_hash: [1; 32],
+                    outer_tx_hash: [2; 32],
+                    inner_source: "source".into(),
+                    inner_sequence: 3,
+                    fee_source: "fee".into(),
+                    max_fee: 7,
+                    final_envelope_sha256: [3; 32],
+                },
+                DomainBinding::Message {
+                    domain: MessageDomain {
+                        home_domain: "home".into(),
+                        web_auth_domain: "web".into(),
+                        server_key: [1; 32],
+                    },
+                    content_digest: [2; 32],
+                    ephemeral_public_key: [3; 32],
+                },
+            ]
+        }
+
+        // Each arm builds only the payload belonging to its statically sealed use.
+        macro_rules! with_authorization {
+            ($header:expr, $request:expr, |$auth:ident| $body:block) => {{
+                let header = $header;
+                let request = $request;
+                let binding = request.binding.clone();
+                macro_rules! run {
+                    ($use:ty, $payload:expr) => {{
+                        let mut $auth = Authorization::<crate::Testnet, $use> {
+                            header,
+                            payload: $payload,
+                        };
+                        $body
+                    }};
+                }
+                match &binding {
+                    DomainBinding::Transaction { .. } => run!(
+                        Transaction,
+                        TxSignInner {
+                            entries: request.holds.clone(),
+                            binding,
+                            _restriction: None
+                        }
+                    ),
+                    DomainBinding::Soroban { .. } => run!(SorobanIntent, soroban_payload(request)),
+                    DomainBinding::X402Submit { .. } => run!(
+                        X402Submit,
+                        SubmitInner {
+                            binding,
+                            intent_record: request
+                                .parent
+                                .unwrap_or(AuthorizationId::from_bytes([81; 32]))
+                        }
+                    ),
+                    DomainBinding::FeeBumpInner { .. } => run!(
+                        FeeBump<Inner>,
+                        FeeBumpInner {
+                            binding,
+                            role: PhantomData
+                        }
+                    ),
+                    DomainBinding::FeeBumpOuter { .. } => run!(
+                        FeeBump<Outer>,
+                        FeeBumpInner {
+                            binding,
+                            role: PhantomData
+                        }
+                    ),
+                    DomainBinding::FeeBumpSubmit { .. } => run!(
+                        FeeBump<Submit>,
+                        FeeBumpInner {
+                            binding,
+                            role: PhantomData
+                        }
+                    ),
+                    DomainBinding::Message { .. } => {
+                        run!(MessageSign, MessageSignInner { binding })
+                    }
+                }
+            }};
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn testnet_header_rejects_inconsistent_stored_chain() {
+            inputs(|c, s, r, m, audit, present| {
+                let mut header = assemble(c, s, r, m, audit, present).unwrap();
+                header.chain = Caip2::Mainnet;
+                assert_eq!(
+                    header.check_chain(Caip2::Mainnet),
+                    Err(MainnetAuthorizationError::Refused(P::ChainMismatch))
+                );
+                assert_eq!(
+                    header.check_chain(Caip2::Testnet),
+                    Err(MainnetAuthorizationError::Refused(P::ChainMismatch))
+                );
+            });
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn generic_authorization_compares_every_header_fact() {
+            for binding in use_bindings() {
+                inputs(|c, s, r, m, audit, present| {
+                    let mut r = r.clone();
+                    r.binding = binding.clone();
+                    let h = assemble(c, s, &r, m, audit, present).unwrap();
+                    with_authorization!(h, &r, |a| {
+                        observe_without_effects(c.profile(), s, || {
+                            let refused = |p| Err(MainnetAuthorizationError::Refused(p));
+                            assert_eq!(a.check_profile(c.profile_name()), Ok(()));
+                            assert_eq!(a.check_profile("foreign"), refused(P::ProfileMismatch));
+                            assert_eq!(a.check_chain(Caip2::Testnet), Ok(()));
+                            assert_eq!(a.check_chain(Caip2::Mainnet), refused(P::ChainMismatch));
+                            assert_eq!(a.check_consumer(r.consumer), Ok(()));
+                            assert_eq!(
+                                a.check_consumer(MainnetConsumer::CliPay),
+                                refused(P::ConsumerMismatch)
+                            );
+                            let consumer = a.header.consumer;
+                            a.header.consumer = MainnetConsumer::CliPay;
+                            assert_eq!(
+                                a.check_consumer(MainnetConsumer::CliPay),
+                                if a.header.domain == AuthorizationDomain::Soroban {
+                                    refused(P::ConsumerMismatch)
+                                } else {
+                                    Ok(())
+                                }
+                            );
+                            for allowed in [
+                                MainnetConsumer::X402Create,
+                                MainnetConsumer::X402Authenticated,
+                            ] {
+                                a.header.consumer = allowed;
+                                assert_eq!(a.check_consumer(allowed), Ok(()));
+                            }
+                            a.header.consumer = consumer;
+                            for role in [
+                                SignerRole::AgentSigner,
+                                SignerRole::FeePayer,
+                                SignerRole::Sep10Ephemeral,
+                            ] {
+                                a.header.signer.role = role;
+                                let other = if role == SignerRole::AgentSigner {
+                                    SignerRole::FeePayer
+                                } else {
+                                    SignerRole::AgentSigner
+                                };
+                                assert_eq!(a.check_signer(&[62; 32], role), Ok(()));
+                                assert_eq!(
+                                    a.check_signer(&[0; 32], other),
+                                    refused(P::SignerKeyMismatch)
+                                );
+                                assert_eq!(
+                                    a.check_signer(&[62; 32], other),
+                                    refused(P::SignerRoleMismatch)
+                                );
+                            }
+                            assert_eq!(
+                                a.check_endpoint(present.then_some(("endpoint-secret", 61))),
+                                Ok(())
+                            );
+                            assert_eq!(
+                                a.check_endpoint((!present).then_some(("endpoint-secret", 61))),
+                                refused(P::EndpointPresence)
+                            );
+                            if present {
+                                assert_eq!(
+                                    a.check_endpoint(Some(("wrong", 0))),
+                                    refused(P::EndpointAuthority)
+                                );
+                                assert_eq!(
+                                    a.check_endpoint(Some(("endpoint-secret", 0))),
+                                    refused(P::EndpointClient)
+                                );
+                            }
+                            assert_eq!(a.check_policy(42, &[43; 32]), Ok(()));
+                            assert_eq!(a.check_policy(0, &[0; 32]), refused(P::PolicySequence));
+                            assert_eq!(a.check_policy(42, &[0; 32]), refused(P::PolicyDigest));
+                            assert_eq!(a.check_enablement(&[63; 32]), Ok(()));
+                            assert_eq!(
+                                a.check_enablement(&[0; 32]),
+                                refused(P::EnablementMismatch)
+                            );
+                            assert_eq!(
+                                a.check_approval("approval-secret"),
+                                if present {
+                                    refused(P::ApprovalNonce)
+                                } else {
+                                    Ok(())
+                                }
+                            );
+                            assert_eq!(a.check_approval("wrong"), refused(P::ApprovalNonce));
+                            let reservation =
+                                a.header.reservation.as_ref().map(WindowReservation::id);
+                            assert_eq!(a.check_reservation(reservation), Ok(()));
+                            assert_eq!(
+                                a.check_reservation(if present { None } else { Some(a.id()) }),
+                                refused(P::ReservationMismatch)
+                            );
+                            assert_eq!(
+                                a.check_witness_subject(present.then_some([64; 32])),
+                                Ok(())
+                            );
+                            assert_eq!(
+                                a.check_witness_subject((!present).then_some([64; 32])),
+                                refused(P::WitnessSubject)
+                            );
+                            if present {
+                                assert_eq!(
+                                    a.check_reservation(Some(AuthorizationId::from_bytes(
+                                        [99; 32]
+                                    ))),
+                                    refused(P::ReservationMismatch)
+                                );
+                                assert_eq!(
+                                    a.check_witness_subject(Some([99; 32])),
+                                    refused(P::WitnessSubject)
+                                );
+                            }
+                            let path = a.header.audit.log_path_digest();
+                            let segment = a.header.audit.segment();
+                            let count = a.header.audit.anchored_count();
+                            assert_eq!(a.check_audit(&path, count, &segment), Ok(()));
+                            assert_eq!(a.check_audit(&path, count + 1, &segment), Ok(()));
+                            let wrong_path = path.map(|b| b ^ 1);
+                            let wrong_segment = segment.map(|b| b ^ 1);
+                            assert_eq!(
+                                a.check_audit(&wrong_path, 0, &wrong_segment),
+                                refused(P::AuditLogPath)
+                            );
+                            assert_eq!(
+                                a.check_audit(&path, 0, &wrong_segment),
+                                refused(P::AuditSegment)
+                            );
+                            assert!(count > 0);
+                            assert_eq!(
+                                a.check_audit(&path, count + 1, &wrong_segment),
+                                refused(P::AuditSegment)
+                            );
+                            assert_eq!(
+                                a.check_audit(&path, count - 1, &segment),
+                                refused(P::AuditCount)
+                            );
+                        });
+                    });
+                });
+            }
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn generic_authorization_checks_each_use_and_phase() {
+            for binding in use_bindings() {
+                inputs(|c, s, r, m, audit, present| {
+                    let mut r = r.clone();
+                    r.binding = binding.clone();
+                    let h = assemble(c, s, &r, m, audit, present).unwrap();
+                    let refused = |p| Err(MainnetAuthorizationError::Refused(p));
+                    match &binding {
+                        DomainBinding::Transaction { .. } => {
+                            let a = Authorization::<crate::Testnet, Transaction> {
+                                header: h,
+                                payload: TxSignInner {
+                                    entries: vec![],
+                                    binding: binding.clone(),
+                                    _restriction: None,
+                                },
+                            };
+                            assert_eq!(a.check_unsigned_envelope(&[1; 32]), Ok(()));
+                            assert_eq!(
+                                a.check_unsigned_envelope(&[0; 32]),
+                                refused(P::UnsignedEnvelope)
+                            );
+                            assert_eq!(a.check_tx_hash(&[2; 32]), Ok(()));
+                            assert_eq!(a.check_tx_hash(&[0; 32]), refused(P::TxHash));
+                            assert_eq!(
+                                a.check_source_sequence("wrong", 0),
+                                refused(P::SourceAccount)
+                            );
+                            assert_eq!(a.check_source_sequence("source", 0), refused(P::Sequence));
+                            assert_eq!(a.check_source_sequence("source", 3), Ok(()));
+                        }
+                        DomainBinding::Soroban { .. } => {
+                            let a = Authorization::<crate::Testnet, SorobanIntent> {
+                                header: h,
+                                payload: soroban_payload(&r),
+                            };
+                            assert_eq!(a.check_intent_digest(&[41; 32]), Ok(()));
+                            assert_eq!(a.check_intent_digest(&[0; 32]), refused(P::IntentDigest));
+                            assert_eq!(a.check_entry(0, 0), refused(P::EntryNonce));
+                            assert_eq!(a.check_entry(-73, 0), refused(P::EntryExpiration));
+                            assert_eq!(a.check_entry(-73, 79), Ok(()));
+                            let id = a.id();
+                            let facts = RecomputedFacts {
+                                content_digest: [8; 32],
+                                entries_digest: [9; 32],
+                                audit: AuditFacts {
+                                    log_path_digest: [10; 32],
+                                    segment: [11; 32],
+                                    anchored_count: 12,
+                                },
+                            };
+                            let expect = a.consume_expect(&facts);
+                            let signed = a.into_signed();
+                            assert_eq!(signed.id(), id);
+                            assert_eq!(signed.header.check_chain(Caip2::Testnet), Ok(()));
+                            assert_eq!(signed.payload.check_intent_digest(&[41; 32]), Ok(()));
+                            assert_eq!(
+                                signed
+                                    .header
+                                    .consume_expect(signed.payload.binding.clone(), &facts),
+                                expect
+                            );
+                        }
+                        DomainBinding::X402Submit { .. } => {
+                            let a = Authorization::<crate::Testnet, X402Submit> {
+                                header: h,
+                                payload: SubmitInner {
+                                    binding: binding.clone(),
+                                    intent_record: AuthorizationId::from_bytes([81; 32]),
+                                },
+                            };
+                            assert_eq!(
+                                a.check_intent_record(AuthorizationId::from_bytes([81; 32])),
+                                Ok(())
+                            );
+                            assert_eq!(
+                                a.check_intent_record(AuthorizationId::from_bytes([0; 32])),
+                                refused(P::IntentRecordMismatch)
+                            );
+                            assert_eq!(a.check_final_envelope(&[1; 32]), Ok(()));
+                            assert_eq!(a.check_final_envelope(&[0; 32]), refused(P::FinalEnvelope));
+                            assert_eq!(a.check_root_invocation(&[2; 32]), Ok(()));
+                            assert_eq!(
+                                a.check_root_invocation(&[0; 32]),
+                                refused(P::RootInvocation)
+                            );
+                        }
+                        DomainBinding::Message { domain, .. } => {
+                            let a = Authorization::<crate::Testnet, MessageSign> {
+                                header: h,
+                                payload: MessageSignInner {
+                                    binding: binding.clone(),
+                                },
+                            };
+                            let mut wrong = MessageDomain {
+                                home_domain: "wrong".into(),
+                                web_auth_domain: "wrong".into(),
+                                server_key: [0; 32],
+                            };
+                            assert_eq!(
+                                a.check_message(&wrong, &[0; 32]),
+                                refused(P::MessageHomeDomain)
+                            );
+                            wrong.home_domain = domain.home_domain.clone();
+                            assert_eq!(
+                                a.check_message(&wrong, &[0; 32]),
+                                refused(P::MessageWebAuthDomain)
+                            );
+                            wrong.web_auth_domain = domain.web_auth_domain.clone();
+                            assert_eq!(
+                                a.check_message(&wrong, &[0; 32]),
+                                refused(P::MessageServerKey)
+                            );
+                            wrong.server_key = domain.server_key;
+                            assert_eq!(
+                                a.check_message(&wrong, &[0; 32]),
+                                refused(P::MessageContent)
+                            );
+                            assert_eq!(a.check_message(domain, &[2; 32]), Ok(()));
+                            assert_eq!(
+                                check_message_binding(
+                                    &DomainBinding::Soroban {
+                                        intent_digest: [0; 32]
+                                    },
+                                    domain,
+                                    &[2; 32]
+                                ),
+                                refused(P::BindingMismatch)
+                            );
+                        }
+                        _ => {
+                            macro_rules! fee {
+                                ($role:ty, $outer:expr) => {{
+                                    let a = Authorization::<crate::Testnet, FeeBump<$role>> {
+                                        header: h,
+                                        payload: FeeBumpInner {
+                                            binding: binding.clone(),
+                                            role: PhantomData,
+                                        },
+                                    };
+                                    assert_eq!(a.check_inner_tx_hash(&[1; 32]), Ok(()));
+                                    assert_eq!(
+                                        a.check_inner_tx_hash(&[0; 32]),
+                                        refused(P::InnerTxHash)
+                                    );
+                                    assert_eq!(a.check_outer_tx_hash(&[2; 32]), $outer);
+                                    assert_eq!(
+                                        a.check_outer_tx_hash(&[0; 32]),
+                                        refused(
+                                            if <$role>::DOMAIN == AuthorizationDomain::FeeBumpInner
+                                            {
+                                                P::OuterTxHashAbsent
+                                            } else {
+                                                P::OuterTxHash
+                                            }
+                                        )
+                                    );
+                                    assert_eq!(a.check_fee("wrong", 0), refused(P::FeeSource));
+                                    assert_eq!(a.check_fee("fee", 0), refused(P::MaxFee));
+                                    assert_eq!(a.check_fee("fee", 7), Ok(()));
+                                }};
+                            }
+                            match binding {
+                                DomainBinding::FeeBumpInner { .. } => {
+                                    fee!(Inner, refused(P::OuterTxHashAbsent))
+                                }
+                                DomainBinding::FeeBumpOuter { .. } => fee!(Outer, Ok(())),
+                                DomainBinding::FeeBumpSubmit { .. } => fee!(Submit, Ok(())),
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn generic_authorization_expiry_obeys_authority_and_wall_order() {
+            for binding in use_bindings() {
+                inputs(|c, s, r, m, audit, present| {
+                    let mut r = r.clone();
+                    r.binding = binding.clone();
+                    let h = assemble(c, s, &r, m, audit, present).unwrap();
+                    with_authorization!(h, &r, |a| {
+                        let refused = |p| Err(MainnetAuthorizationError::Refused(p));
+                        for now in [51, 52, 552, 553, 554] {
+                            assert_eq!(
+                                a.check_not_expired(now),
+                                if now < 52 {
+                                    refused(P::NotYetValid)
+                                } else if now >= 553 {
+                                    refused(P::Expired)
+                                } else {
+                                    Ok(())
+                                }
+                            );
+                        }
+                        a.header.expires_at_ms = a.header.authority.expires_at_ms();
+                        assert_eq!(a.check_not_expired(52), Ok(()));
+                        a.header.expires_at_ms += 1;
+                        assert_eq!(a.check_not_expired(0), refused(P::LifetimeInvalid));
+                        assert_eq!(a.check_not_expired(u64::MAX), refused(P::LifetimeInvalid));
+                    });
+                });
+            }
+        }
+
         fn check_field(field: &str) {
-            inputs(|c, s, r, m, a, p| check_bound_field(field, c, s, r, m, a, p, None));
+            inputs(|c, s, r, m, a, p| check_bound_field(&[field], c, s, r, m, a, p, None));
         }
 
         #[allow(clippy::too_many_arguments, reason = "test fixture facts")]
         pub(super) fn check_bound_field<C: CheckedChain>(
-            field: &str,
+            fields: &[&str],
             context: &CheckedWriteContext<C>,
             store: &PersistedWindowStore,
             request: &MintRequest,
@@ -2492,177 +3012,133 @@ mod tests {
             header.submission_anchor = anchor.cloned();
             let carrier = Carrier(wrap_every_use(header, request));
             let h = &carrier.0;
-            match field {
-                "claim_store" => assert_eq!(h.claim.store.path(), store.path()),
-                "claim_profile" => assert_eq!(
-                    serde_json::to_value(&h.claim.profile).unwrap(),
-                    serde_json::to_value(context.profile()).unwrap()
-                ),
-                "profile" => assert_eq!(h.profile, context.profile_name()),
-                "chain" => assert_eq!(h.chain, C::CHAIN),
-                "marker" => {
-                    let _: &C = &h.chain_marker;
-                    assert_eq!(h.chain, C::CHAIN);
+            for field in fields {
+                match *field {
+                    "claim_store" => assert_eq!(h.claim.store.path(), store.path()),
+                    "claim_profile" => assert_eq!(
+                        serde_json::to_value(&h.claim.profile).unwrap(),
+                        serde_json::to_value(context.profile()).unwrap()
+                    ),
+                    "profile" => assert_eq!(h.profile, context.profile_name()),
+                    "chain" => assert_eq!(h.chain, C::CHAIN),
+                    "marker" => {
+                        let _: &C = &h.chain_marker;
+                        assert_eq!(h.chain, C::CHAIN);
+                    }
+                    "id" => assert_eq!(h.id, AuthorizationId::from_bytes([51; 32])),
+                    "domain" => assert_eq!(h.domain, AuthorizationDomain::Soroban),
+                    "consumer" => assert_eq!(h.consumer, MainnetConsumer::X402Authenticated),
+                    "endpoint_authority" => assert_eq!(
+                        h.endpoint.as_ref().map(|e| e.authority.as_str()),
+                        present.then_some("endpoint-secret")
+                    ),
+                    "endpoint_client" => assert_eq!(
+                        h.endpoint.as_ref().map(|e| e.client_id),
+                        present.then_some(61)
+                    ),
+                    "signer_key" => assert_eq!(h.signer.public_key, [62; 32]),
+                    "signer_role" => assert_eq!(h.signer.role, SignerRole::Sep10Ephemeral),
+                    "policy_sequence" => assert_eq!(h.policy.sequence, 42),
+                    "policy_digest" => assert_eq!(h.policy.digest, [43; 32]),
+                    "enablement" => assert_eq!(h.enablement_nonce_digest, [63; 32]),
+                    "authority" => assert_eq!(h.authority.mint_authority(), request.authority),
+                    "authority_end" => assert_eq!(
+                        h.authority.expires_at_ms(),
+                        if present { 35_000 } else { 36_000 }
+                    ),
+                    "approval_nonce" if !present => {
+                        let AuthorityBinding::Approval(a) = &h.authority else {
+                            panic!("lost approval authority")
+                        };
+                        assert_eq!(a.nonce, "approval-secret");
+                    }
+                    "approval_expiry" if !present => {
+                        let AuthorityBinding::Approval(a) = &h.authority else {
+                            panic!("lost approval authority")
+                        };
+                        assert_eq!(a.expires_at_ms, 36_000);
+                    }
+                    "policy_authority" if present => {
+                        let AuthorityBinding::Policy(a) = &h.authority else {
+                            panic!("lost policy authority")
+                        };
+                        let MintAuthority::Policy(expected) = &request.authority else {
+                            unreachable!()
+                        };
+                        assert_eq!(a, expected);
+                    }
+                    "approval_end" if !present => assert_eq!(h.authority.expires_at_ms(), 36_000),
+                    "policy_end" if present => assert_eq!(h.authority.expires_at_ms(), 35_000),
+                    "roundtrip_nonce" if !present => {
+                        let MintAuthority::Approval { nonce, .. } = h.authority.mint_authority()
+                        else {
+                            panic!("lost approval")
+                        };
+                        assert_eq!(nonce, "approval-secret");
+                    }
+                    "roundtrip_expiry" if !present => {
+                        let MintAuthority::Approval { expires_at_ms, .. } =
+                            h.authority.mint_authority()
+                        else {
+                            panic!("lost approval")
+                        };
+                        assert_eq!(expires_at_ms, 36_000);
+                    }
+                    "roundtrip_policy" if present => {
+                        assert_eq!(h.authority.mint_authority(), request.authority)
+                    }
+                    "roundtrip_nonce" | "roundtrip_expiry" | "roundtrip_policy" => {}
+                    "approval_nonce" | "approval_expiry" | "policy_authority" | "approval_end"
+                    | "policy_end" => {}
+                    "reservation" => {
+                        assert_eq!(
+                            h.reservation.as_ref().map(WindowReservation::id),
+                            present.then_some(h.id)
+                        );
+                        assert_eq!(
+                            h.reservation.as_ref().map(WindowReservation::profile),
+                            present.then_some(context.profile_name())
+                        );
+                    }
+                    "witness" => assert_eq!(h.witness_subject, present.then_some([64; 32])),
+                    "anchor" => assert_eq!(h.submission_anchor.as_ref(), anchor),
+                    "audit" => {
+                        assert!(Arc::ptr_eq(h.audit.writer(), &writer));
+                        assert_eq!(
+                            (
+                                h.audit.profile().to_owned(),
+                                h.audit.fact_digest(),
+                                h.audit.verified_at_ms()
+                            ),
+                            audit_facts
+                        );
+                    }
+                    "issued" => assert_eq!(h.issued_at_ms, 52),
+                    "expires" => assert_eq!(h.expires_at_ms, 553),
+                    "bindings" => assert_eq!(h.bindings_digest, [54; 32]),
+                    "operation" => assert_eq!(h.operation, request.operation),
+                    "intent" => assert_eq!(h.intent_digest, request.intent_digest),
+                    "predecessor" => assert_eq!(h.predecessor, request.predecessor),
+                    "debug" => assert_eq!(
+                        format!("{carrier:?}"),
+                        "Header { domain: Soroban, id: AuthorizationId(33333333…), .. }"
+                    ),
+                    "debug_name" => assert!(format!("{carrier:?}").starts_with("Header { ")),
+                    "debug_domain" => assert!(format!("{carrier:?}").contains("domain: Soroban")),
+                    "debug_id" => {
+                        assert!(format!("{carrier:?}").contains("id: AuthorizationId(33333333…)"))
+                    }
+                    "debug_end" => assert!(format!("{carrier:?}").ends_with(", .. }")),
+                    other => panic!("unknown field: {other}"),
                 }
-                "id" => assert_eq!(h.id, AuthorizationId::from_bytes([51; 32])),
-                "domain" => assert_eq!(h.domain, AuthorizationDomain::Soroban),
-                "consumer" => assert_eq!(h.consumer, MainnetConsumer::X402Authenticated),
-                "endpoint_authority" => assert_eq!(
-                    h.endpoint.as_ref().map(|e| e.authority.as_str()),
-                    present.then_some("endpoint-secret")
-                ),
-                "endpoint_client" => assert_eq!(
-                    h.endpoint.as_ref().map(|e| e.client_id),
-                    present.then_some(61)
-                ),
-                "signer_key" => assert_eq!(h.signer.public_key, [62; 32]),
-                "signer_role" => assert_eq!(h.signer.role, SignerRole::Sep10Ephemeral),
-                "policy_sequence" => assert_eq!(h.policy.sequence, 42),
-                "policy_digest" => assert_eq!(h.policy.digest, [43; 32]),
-                "enablement" => assert_eq!(h.enablement_nonce_digest, [63; 32]),
-                "authority" => assert_eq!(h.authority.mint_authority(), request.authority),
-                "authority_end" => assert_eq!(
-                    h.authority.expires_at_ms(),
-                    if present { 35_000 } else { 36_000 }
-                ),
-                "approval_nonce" if !present => {
-                    let AuthorityBinding::Approval(a) = &h.authority else {
-                        panic!("lost approval authority")
-                    };
-                    assert_eq!(a.nonce, "approval-secret");
-                }
-                "approval_expiry" if !present => {
-                    let AuthorityBinding::Approval(a) = &h.authority else {
-                        panic!("lost approval authority")
-                    };
-                    assert_eq!(a.expires_at_ms, 36_000);
-                }
-                "policy_authority" if present => {
-                    let AuthorityBinding::Policy(a) = &h.authority else {
-                        panic!("lost policy authority")
-                    };
-                    let MintAuthority::Policy(expected) = &request.authority else {
-                        unreachable!()
-                    };
-                    assert_eq!(a, expected);
-                }
-                "approval_end" if !present => assert_eq!(h.authority.expires_at_ms(), 36_000),
-                "policy_end" if present => assert_eq!(h.authority.expires_at_ms(), 35_000),
-                "roundtrip_nonce" if !present => {
-                    let MintAuthority::Approval { nonce, .. } = h.authority.mint_authority() else {
-                        panic!("lost approval")
-                    };
-                    assert_eq!(nonce, "approval-secret");
-                }
-                "roundtrip_expiry" if !present => {
-                    let MintAuthority::Approval { expires_at_ms, .. } =
-                        h.authority.mint_authority()
-                    else {
-                        panic!("lost approval")
-                    };
-                    assert_eq!(expires_at_ms, 36_000);
-                }
-                "roundtrip_policy" if present => {
-                    assert_eq!(h.authority.mint_authority(), request.authority)
-                }
-                "roundtrip_nonce" | "roundtrip_expiry" | "roundtrip_policy" => {}
-                "approval_nonce" | "approval_expiry" | "policy_authority" | "approval_end"
-                | "policy_end" => {}
-                "reservation" => {
-                    assert_eq!(
-                        h.reservation.as_ref().map(WindowReservation::id),
-                        present.then_some(h.id)
-                    );
-                    assert_eq!(
-                        h.reservation.as_ref().map(WindowReservation::profile),
-                        present.then_some(context.profile_name())
-                    );
-                }
-                "witness" => assert_eq!(h.witness_subject, present.then_some([64; 32])),
-                "anchor" => assert_eq!(h.submission_anchor.as_ref(), anchor),
-                "audit" => {
-                    assert!(Arc::ptr_eq(h.audit.writer(), &writer));
-                    assert_eq!(
-                        (
-                            h.audit.profile().to_owned(),
-                            h.audit.fact_digest(),
-                            h.audit.verified_at_ms()
-                        ),
-                        audit_facts
-                    );
-                }
-                "issued" => assert_eq!(h.issued_at_ms, 52),
-                "expires" => assert_eq!(h.expires_at_ms, 553),
-                "bindings" => assert_eq!(h.bindings_digest, [54; 32]),
-                "operation" => assert_eq!(h.operation, request.operation),
-                "intent" => assert_eq!(h.intent_digest, request.intent_digest),
-                "predecessor" => assert_eq!(h.predecessor, request.predecessor),
-                "debug" => assert_eq!(
-                    format!("{carrier:?}"),
-                    "Header { domain: Soroban, id: AuthorizationId(33333333…), .. }"
-                ),
-                "debug_name" => assert!(format!("{carrier:?}").starts_with("Header { ")),
-                "debug_domain" => assert!(format!("{carrier:?}").contains("domain: Soroban")),
-                "debug_id" => {
-                    assert!(format!("{carrier:?}").contains("id: AuthorizationId(33333333…)"))
-                }
-                "debug_end" => assert!(format!("{carrier:?}").ends_with(", .. }")),
-                other => panic!("unknown field: {other}"),
             }
         }
 
-        macro_rules! field_test {
-            ($name:ident, $field:literal) => {
-                #[test]
-                #[serial_test::serial]
-                fn $name() {
-                    check_field($field);
-                }
-            };
+        #[test]
+        #[serial_test::serial]
+        fn authorization_header_debug_retains_redaction() {
+            check_field("debug");
         }
-        field_test!(authorization_header_claim_store, "claim_store");
-        field_test!(authorization_header_claim_profile, "claim_profile");
-        field_test!(authorization_header_profile, "profile");
-        field_test!(authorization_header_chain, "chain");
-        field_test!(authorization_header_marker, "marker");
-        field_test!(authorization_header_id, "id");
-        field_test!(authorization_header_domain, "domain");
-        field_test!(authorization_header_consumer, "consumer");
-        field_test!(
-            authorization_header_endpoint_authority,
-            "endpoint_authority"
-        );
-        field_test!(authorization_header_endpoint_client, "endpoint_client");
-        field_test!(authorization_header_signer_key, "signer_key");
-        field_test!(authorization_header_signer_role, "signer_role");
-        field_test!(authorization_header_policy_sequence, "policy_sequence");
-        field_test!(authorization_header_policy_digest, "policy_digest");
-        field_test!(authorization_header_enablement, "enablement");
-        field_test!(authorization_header_authority, "authority");
-        field_test!(authorization_header_authority_end, "authority_end");
-        field_test!(authorization_header_approval_nonce, "approval_nonce");
-        field_test!(authorization_header_approval_expiry, "approval_expiry");
-        field_test!(authorization_header_policy_authority, "policy_authority");
-        field_test!(authorization_header_approval_end, "approval_end");
-        field_test!(authorization_header_policy_end, "policy_end");
-        field_test!(authorization_header_roundtrip_nonce, "roundtrip_nonce");
-        field_test!(authorization_header_roundtrip_expiry, "roundtrip_expiry");
-        field_test!(authorization_header_roundtrip_policy, "roundtrip_policy");
-        field_test!(authorization_header_reservation, "reservation");
-        field_test!(authorization_header_witness, "witness");
-        field_test!(authorization_header_anchor, "anchor");
-        field_test!(authorization_header_audit, "audit");
-        field_test!(authorization_header_issued, "issued");
-        field_test!(authorization_header_expires, "expires");
-        field_test!(authorization_header_bindings, "bindings");
-        field_test!(authorization_header_operation, "operation");
-        field_test!(authorization_header_intent, "intent");
-        field_test!(authorization_header_predecessor, "predecessor");
-        field_test!(authorization_header_debug_retains_redaction, "debug");
-        field_test!(authorization_header_debug_name, "debug_name");
-        field_test!(authorization_header_debug_domain, "debug_domain");
-        field_test!(authorization_header_debug_id, "debug_id");
-        field_test!(authorization_header_debug_end, "debug_end");
 
         #[test]
         fn authorization_header_types_are_sealed() {
@@ -2697,6 +3173,7 @@ mod tests {
             no_conversion!(CheckedWriteContext<crate::Mainnet>);
             no_conversion!(MintedRecord);
             no_conversion!(WindowReservation);
+            no_conversion!(ConsumeExpect);
             no_conversion!(stellar_agent_core::approval::store::PendingApproval);
             no_conversion!(stellar_agent_core::approval::store::PaymentRecoveryContext<'static>);
             trait Ambiguous<T> {
@@ -2715,6 +3192,18 @@ mod tests {
         }
 
         pub(super) const BOUND_FIELDS: &[&str] = &[
+            "approval_nonce",
+            "approval_expiry",
+            "policy_authority",
+            "approval_end",
+            "policy_end",
+            "roundtrip_nonce",
+            "roundtrip_expiry",
+            "roundtrip_policy",
+            "debug_name",
+            "debug_domain",
+            "debug_id",
+            "debug_end",
             "claim_store",
             "claim_profile",
             "profile",
@@ -2748,9 +3237,7 @@ mod tests {
         #[test]
         #[serial_test::serial]
         fn authorization_header_preserves_bound_facts() {
-            for field in BOUND_FIELDS {
-                check_field(field);
-            }
+            inputs(|c, s, r, m, a, p| check_bound_field(BOUND_FIELDS, c, s, r, m, a, p, None));
         }
 
         #[test]
@@ -2923,16 +3410,17 @@ mod tests {
         fn mainnet_bound_field(field: &str) {
             mainnet_inputs(|c, s, r, m, a, present| {
                 let anchor = present.then(|| submission_anchor(c.chain()));
-                check_bound_field(field, c, s, r, m, a, present, anchor.as_ref());
+                check_bound_field(&[field], c, s, r, m, a, present, anchor.as_ref());
             });
         }
 
         #[test]
         #[serial_test::serial]
         fn authorization_header_preserves_bound_facts() {
-            for field in BOUND_FIELDS {
-                mainnet_bound_field(field);
-            }
+            mainnet_inputs(|c, s, r, m, a, present| {
+                let anchor = present.then(|| submission_anchor(c.chain()));
+                check_bound_field(BOUND_FIELDS, c, s, r, m, a, present, anchor.as_ref());
+            });
         }
 
         #[test]
@@ -2946,7 +3434,7 @@ mod tests {
         fn authorization_testnet_header_anchor_present() {
             super::typed_header::inputs(|c, s, r, m, a, present| {
                 let anchor = present.then(|| submission_anchor(c.chain()));
-                check_bound_field("anchor", c, s, r, m, a, present, anchor.as_ref());
+                check_bound_field(&["anchor"], c, s, r, m, a, present, anchor.as_ref());
             });
         }
 
@@ -3208,7 +3696,10 @@ mod tests {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
             keyring_mock::install().unwrap();
-            assert!(Fixture::new().tx().claim().is_err());
+            assert_eq!(
+                Fixture::new().tx().claim(),
+                Err(MainnetAuthorizationError::Refused(P::UnknownAuthorization))
+            );
         }
 
         #[test]
@@ -3217,7 +3708,10 @@ mod tests {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
             keyring_mock::install().unwrap();
-            assert!(soroban_authorization(&Fixture::new()).claim().is_err());
+            assert_eq!(
+                soroban_authorization(&Fixture::new()).claim(),
+                Err(MainnetAuthorizationError::Refused(P::UnknownAuthorization))
+            );
         }
 
         #[test]
@@ -3792,13 +4286,6 @@ mod tests {
                 format!("{fee:?}")
                     .starts_with("MainnetFeeBumpAuthorization { domain: FeeBumpInner")
             );
-        }
-
-        #[test]
-        #[serial_test::serial(mainnet_clock)]
-        #[serial_test::serial]
-        fn authorization_mainnet_debug_labels() {
-            mainnet_debug_labels();
         }
 
         #[test]

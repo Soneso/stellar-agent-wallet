@@ -15594,7 +15594,11 @@ mod tests {
             step_operation(&store, &profile, &mut audit, ended.id(), None, S::Expired);
 
             let cancelled = open_envelope_operation(&store, &profile, &mut audit, "order-4", 4);
-            let mint = policy_mint(4);
+            let mut mint = policy_mint(4);
+            mint.operation = Some(operations::OperationLink {
+                operation_id: cancelled.id(),
+                attempt_index: 1,
+            });
             let started =
                 operations::OperationRecorder::new(&store, &profile, &mut audit, "ops-request")
                     .begin_attempt(
@@ -20709,7 +20713,11 @@ mod tests {
         step_operation(&store, &profile, &mut audit, ended.id(), None, S::Expired);
 
         let cancelled = open_envelope_operation(&store, &profile, &mut audit, "order-4", 4);
-        let mint = policy_mint(4);
+        let mut mint = policy_mint(4);
+        mint.operation = Some(operations::OperationLink {
+            operation_id: cancelled.id(),
+            attempt_index: 1,
+        });
         let started =
             operations::OperationRecorder::new(&store, &profile, &mut audit, "ops-request")
                 .begin_attempt(

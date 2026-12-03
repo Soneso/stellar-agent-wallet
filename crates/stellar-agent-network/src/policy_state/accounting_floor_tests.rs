@@ -319,7 +319,7 @@ fn floor_refusal_carriers_keep_codes() {
     ] {
         let code = reason.code();
         let error: stellar_agent_core::error::WalletError =
-            crate::mainnet::mint::store_error(WindowStoreError::PolicyDenied {
+            crate::mainnet::refusal::store_error(WindowStoreError::PolicyDenied {
                 reason: Box::new(reason),
             })
             .into();
@@ -337,7 +337,7 @@ fn floor_refusal_carriers_keep_codes() {
             "the policy accounting sum overflows; nothing was recorded",
         ),
     ] {
-        let refusal = crate::mainnet::mint::store_error(error);
+        let refusal = crate::mainnet::refusal::store_error(error);
         assert_eq!(
             refusal.to_string(),
             message,

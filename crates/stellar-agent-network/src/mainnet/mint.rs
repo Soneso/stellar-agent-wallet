@@ -3,22 +3,9 @@
 use super::authorization::{
     EndpointBinding, Header, MainnetMessageSignAuthorization, MessageSignInner, SignerBinding,
 };
-use super::{MainnetAuthorizationError, MainnetPrecondition, SignerRole};
-use crate::policy_state::{MintRequest, MintedRecord, WindowStoreError};
+use super::{MainnetAuthorizationError, SignerRole};
+use crate::policy_state::{MintRequest, MintedRecord};
 use stellar_agent_core::mainnet::enablement::EnablementRecord;
-
-/// Uses the shared classification, then the mint's policy denial or `store_unavailable`.
-pub(crate) fn store_error(error: WindowStoreError) -> MainnetAuthorizationError {
-    if let Some(refusal) = MainnetAuthorizationError::from_store(&error) {
-        return refusal;
-    }
-    match error {
-        WindowStoreError::PolicyDenied { reason } => {
-            MainnetAuthorizationError::PolicyDenied(reason)
-        }
-        _ => MainnetAuthorizationError::Refused(MainnetPrecondition::StoreUnavailable),
-    }
-}
 
 /// The header of an authorization the enrolled agent signer acts under,
 /// bound to the endpoint identity the resolver established.

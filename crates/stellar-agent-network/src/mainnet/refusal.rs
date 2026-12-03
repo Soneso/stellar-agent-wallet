@@ -529,11 +529,27 @@ impl TotalEpochRefusal {
     }
 }
 
+/// Maps authorization store failures through the shared classifier, preserving policy
+/// denial and refusing every remaining storage failure as unavailable.
+pub(crate) fn store_error(
+    error: crate::policy_state::WindowStoreError,
+) -> MainnetAuthorizationError {
+    if let Some(refusal) = MainnetAuthorizationError::from_store(&error) {
+        return refusal;
+    }
+    match error {
+        crate::policy_state::WindowStoreError::PolicyDenied { reason } => {
+            MainnetAuthorizationError::PolicyDenied(reason)
+        }
+        _ => MainnetAuthorizationError::Refused(MainnetPrecondition::StoreUnavailable),
+    }
+}
+
 impl MainnetAuthorizationError {
     /// The refusal a window-store error names on every path, when it names
     /// one: a total-budget epoch refusal, an accounting refusal, or a broken
     /// ledger precondition. Each caller maps every other store error in its
-    /// own context.
+    /// own context. Authorization paths use [`store_error`] for the complete mapping.
     #[must_use]
     pub(crate) fn from_store(error: &crate::policy_state::WindowStoreError) -> Option<Self> {
         use crate::policy_state::WindowStoreError;
@@ -654,6 +670,40 @@ pub(crate) fn require(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authorization_store_error_preserves_each_mapping_arm() {
+        use crate::policy_state::WindowStoreError as E;
+        use MainnetAuthorizationError as A;
+        let reason = Box::new(stellar_agent_core::policy::DenyReason::AssetNotAllowlisted);
+        for (error, expected) in [
+            (E::TotalEpochStale, A::TotalEpoch(TotalEpochRefusal::Stale)),
+            (
+                E::AccountingOverflow,
+                A::Accounting(AccountingRefusal::Overflow),
+            ),
+            (
+                E::AuthorizationRefused {
+                    precondition: MainnetPrecondition::NotOpen,
+                },
+                A::Refused(MainnetPrecondition::NotOpen),
+            ),
+            (
+                E::PolicyDenied {
+                    reason: reason.clone(),
+                },
+                A::PolicyDenied(reason),
+            ),
+            (
+                E::Keyring {
+                    detail: "private evidence failure".into(),
+                },
+                A::Refused(MainnetPrecondition::StoreUnavailable),
+            ),
+        ] {
+            assert_eq!(store_error(error), expected);
+        }
+    }
 
     fn shared_store_refusals() -> [(
         crate::policy_state::WindowStoreError,
@@ -838,13 +888,13 @@ mod tests {
     }
 
     /// The three epoch refusals of a mint keep their own codes through the
-    /// mint adapter, the wallet conversion, and the authorized path.
+    /// authorization store-error mapper, the wallet conversion, and the authorized path.
     #[cfg(feature = "mainnet-write")]
     #[test]
     fn a_mint_epoch_refusal_keeps_its_code() {
         use crate::policy_state::WindowStoreError;
         let reason = Box::new(stellar_agent_core::policy::DenyReason::AssetNotAllowlisted);
-        let denied = super::super::mint::store_error(WindowStoreError::PolicyDenied {
+        let denied = store_error(WindowStoreError::PolicyDenied {
             reason: reason.clone(),
         });
         assert_eq!(
@@ -868,7 +918,7 @@ mod tests {
                 MainnetAuthorizationError::TotalEpoch(TotalEpochRefusal::Stale),
             ),
         ] {
-            assert_eq!(super::super::mint::store_error(error), expected);
+            assert_eq!(store_error(error), expected);
         }
         for (error, code) in [
             (
@@ -886,14 +936,14 @@ mod tests {
                 "policy.total_epoch_retired",
             ),
         ] {
-            let refused = super::super::mint::store_error(error);
+            let refused = store_error(error);
             assert_eq!(WalletError::from(refused.clone()).code(), code);
             assert_eq!(refused.report("mint").code(), code);
         }
     }
 
     /// The unlisted-recipient accounting refusals keep their codes from the
-    /// store through the operation, submission and mint adapters, the
+    /// store through the operation and submission adapters and authorization mapper, the
     /// wallet conversion, and the authorized path.
     #[cfg(feature = "mainnet-write")]
     #[test]
@@ -918,7 +968,7 @@ mod tests {
         ] {
             assert_eq!(error.operation_error().map(|e| e.code()), Some(code));
             assert_eq!(error.submission_code(), code);
-            let refused = super::super::mint::store_error(error);
+            let refused = store_error(error);
             assert_eq!(refused, MainnetAuthorizationError::Accounting(refusal));
             assert_eq!(WalletError::from(refused.clone()).code(), code);
             assert_eq!(refused.report("mint").code(), code);

@@ -20,7 +20,7 @@ crate = [
   {name = "stellar-agent-mcp", positive = 91, negative = 11, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-network", positive = 160, negative = 33, mixed = 1, cfg_attr = 4, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
+  {name = "stellar-agent-network", positive = 152, negative = 31, mixed = 0, cfg_attr = 4, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
   {name = "stellar-agent-nonce", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-pool", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-sep10", positive = 16, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
@@ -83,7 +83,9 @@ owner = [
 
 # Kept gates and the gates the merged changes after the baseline added.
 retained = [
-  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::impl SorobanIntentInner", change = "generic-authorization-representation", reason = "The existing mainnet intent comparison serves unsigned checking and signed consumption without rewrapping signing authority."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::impl MainnetTxSignAuthorization::fn for_crate_tests", change = "authorization-claim-consume-checks", reason = "Mainnet-only test-helper construction retains its existing feature and test restrictions."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::impl MainnetSorobanIntentAuthorization::fn for_crate_tests", change = "authorization-claim-consume-checks", reason = "Mainnet-only test-helper construction retains its existing feature and test restrictions."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::mod tests::fn mainnet_marker_remains_empty", change = "authorization-claim-consume-checks", reason = "The feature-off test proves the mandatory Mainnet marker and its authorizations remain uninhabited."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/lib::const _", change = "consolidation-gates", reason = "The feature-forwarding assertion; protected-testnet execution does not depend on it."},
   {crate = "stellar-agent-core", identity = "stellar-agent-core:src/build_info::const MAINNET_WRITE_MARKER", change = "consolidation-gates", reason = "The truthful binary capability marker; protected-testnet execution does not depend on it."},
   {crate = "stellar-agent-core", identity = "stellar-agent-core:src/build_info::const MAINNET_WRITE", change = "consolidation-gates", reason = "The build capability flag the forwarding assertion reads."},
@@ -94,10 +96,7 @@ retained = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::impl MainnetWriteContext::fn checked", change = "checked-write-context", reason = "The compatibility entry refuses before effects without mainnet write support."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::impl MainnetWriteContext::fn build", change = "checked-write-context", reason = "The mainnet marker mint requires mainnet write support."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::impl MainnetWriteContext::fn absurd", change = "checked-write-context", reason = "The empty mainnet marker proves existing feature-off consumers unreachable."},
-  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::impl Header<crate::Mainnet>", change = "typed-authorization-header", reason = "Operational checks still require mainnet decision time and consumption helpers."},
-  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::use crate::policy_state::DomainBinding", change = "typed-authorization-header", reason = "The mainnet operational comparisons retain their domain binding."},
-  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::impl MainnetTxSignAuthorization::fn claim", change = "typed-authorization-header", reason = "The existing off branch also checks the stored Header marker under cfg(test)."},
-  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::enum Mainnet", change = "typed-authorization-header", reason = "The existing empty off marker also owns the missing-module and missing-method helper proofs."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::enum Mainnet", change = "typed-authorization-header", reason = "The empty off marker supports authorization_header_mainnet_not_constructible_off and authorization_mainnet_not_constructible_off without granting construction."},
 ]
 
 # Append-only.
@@ -203,5 +202,14 @@ ungated = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/approvals/lifecycle_tests::fn every_enforced_kind_reads_the_floor", change = "consent-publication"},
   {crate = "stellar-agent-cli", identity = "stellar-agent-cli:src/common/mainnet_write::fn consent_delivered", change = "consent-publication"},
   {crate = "stellar-agent-cli", identity = "stellar-agent-cli:src/common/mainnet_write::mod consent_test", change = "consent-publication"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::fn check_message_binding", change = "authorization-claim-consume-checks"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::fn check_message_domain", change = "authorization-claim-consume-checks"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::impl Header<crate::Mainnet>", change = "authorization-claim-consume-checks"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::impl MainnetSorobanIntentAuthorization::fn claim", change = "authorization-claim-consume-checks"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::impl MainnetTxSignAuthorization::fn claim", change = "authorization-claim-consume-checks"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::impl SorobanIntentInner", change = "authorization-claim-consume-checks"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::macro gated_method::fn ", change = "authorization-claim-consume-checks"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::use super::types::AuditFacts", change = "authorization-claim-consume-checks"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/ledger::impl ConsumeExpect::fn new", change = "authorization-claim-consume-checks"},
 ]
 moved = []
