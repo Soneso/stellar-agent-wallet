@@ -1,0 +1,1 @@
+- Append the SEP-6 `/info` path segment before existing query parameters and drop any URL fragment when building the info request URL.

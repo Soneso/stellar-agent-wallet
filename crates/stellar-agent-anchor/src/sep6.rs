@@ -214,11 +214,18 @@ fn build_info_url(
     asset_code: Option<&str>,
     lang: Option<&str>,
 ) -> Result<String, AnchorError> {
-    let base = transfer_server.trim_end_matches('/');
-    let mut url =
-        url::Url::parse(&format!("{base}/info")).map_err(|_| AnchorError::InvalidDirectUrl {
-            detail: "transfer_server is not a valid base URL".to_owned(),
-        })?;
+    let mut url = url::Url::parse(transfer_server).map_err(|_| AnchorError::InvalidDirectUrl {
+        detail: "transfer_server is not a valid base URL".to_owned(),
+    })?;
+    url.set_fragment(None);
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|()| AnchorError::InvalidDirectUrl {
+                detail: "transfer_server is not a valid base URL".to_owned(),
+            })?;
+        segments.pop_if_empty().push("info");
+    }
 
     let has_params =
         asset_code.is_some_and(|c| !c.is_empty()) || lang.is_some_and(|l| !l.is_empty());
@@ -337,6 +344,90 @@ mod tests {
     fn build_info_url_strips_trailing_slash() {
         let url = build_info_url("https://transfer.anchor.org/", None, None).unwrap();
         assert_eq!(url, "https://transfer.anchor.org/info");
+    }
+
+    #[test]
+    fn info_url_keeps_path_query_and_fragment_separate() {
+        struct Case {
+            base: &'static str,
+            asset_code: Option<&'static str>,
+            lang: Option<&'static str>,
+            expected_path: &'static str,
+            expected_query: &'static [(&'static str, &'static str)],
+        }
+
+        let cases = [
+            Case {
+                base: "https://transfer.anchor.org/api?tenant=blue",
+                asset_code: None,
+                lang: None,
+                expected_path: "/api/info",
+                expected_query: &[("tenant", "blue")],
+            },
+            Case {
+                base: "https://transfer.anchor.org/api#details",
+                asset_code: None,
+                lang: None,
+                expected_path: "/api/info",
+                expected_query: &[],
+            },
+            Case {
+                base: "https://transfer.anchor.org/api?tenant=blue#details",
+                asset_code: Some("USDC"),
+                lang: Some("en"),
+                expected_path: "/api/info",
+                expected_query: &[("tenant", "blue"), ("asset_code", "USDC"), ("lang", "en")],
+            },
+            Case {
+                base: "https://transfer.anchor.org/api/",
+                asset_code: None,
+                lang: None,
+                expected_path: "/api/info",
+                expected_query: &[],
+            },
+            Case {
+                base: "https://transfer.anchor.org/v1%20beta",
+                asset_code: None,
+                lang: None,
+                expected_path: "/v1%20beta/info",
+                expected_query: &[],
+            },
+            Case {
+                base: "https://transfer.anchor.org",
+                asset_code: None,
+                lang: None,
+                expected_path: "/info",
+                expected_query: &[],
+            },
+        ];
+
+        for case in cases {
+            let built = build_info_url(case.base, case.asset_code, case.lang).unwrap();
+            let parsed = url::Url::parse(&built).unwrap();
+            assert_eq!(parsed.path(), case.expected_path, "base = {}", case.base);
+            assert_eq!(parsed.fragment(), None, "base = {}", case.base);
+            let actual_query: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            let expected_pairs: Vec<(String, String)> = case
+                .expected_query
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            assert_eq!(actual_query, expected_pairs, "base = {}", case.base);
+        }
+
+        let exact = build_info_url(
+            "https://transfer.anchor.org/api?tenant=blue#details",
+            Some("USDC"),
+            Some("en"),
+        )
+        .unwrap();
+        assert_eq!(
+            exact,
+            "https://transfer.anchor.org/api/info?tenant=blue&asset_code=USDC&lang=en"
+        );
     }
 
     #[test]
