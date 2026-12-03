@@ -3280,6 +3280,105 @@ pub enum RuleContext {
     },
 }
 
+/// Surface wording used when formatting [`RuleContextParseError`] messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuleContextSurface {
+    /// CLI `--context` flag wording.
+    CliFlag,
+    /// MCP `context` field wording.
+    McpField,
+}
+
+impl RuleContextSurface {
+    const fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::CliFlag => ("--context", "flag"),
+            Self::McpField => ("context", "field"),
+        }
+    }
+
+    /// Renders the accepted rule-context grammar text for this surface.
+    #[must_use]
+    fn accepted_forms(self) -> String {
+        let (name, kind) = self.label();
+        format!(
+            "accepted {name} forms: 'default' (or omit the {kind}), \
+             'call-contract:<C-strkey>', 'create-contract:<64-hex-wasm-hash>'"
+        )
+    }
+}
+
+/// Typed parse failure for [`RuleContext::parse_spec`].
+///
+/// No variant carries raw input bytes or text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RuleContextParseError {
+    /// The `call-contract:` target is not a valid C-strkey.
+    #[error("call-contract target is not a valid C-strkey")]
+    CallContractTargetInvalid,
+    /// The `create-contract:` hash does not have 64 hex bytes of text.
+    #[error("create-contract wasm hash must be 64 hex chars (32 bytes), got {got}")]
+    CreateContractHashLength {
+        /// Byte length of the text after `create-contract:`.
+        got: usize,
+    },
+    /// The `create-contract:` hash is 64 bytes long but contains non-hex data.
+    #[error("create-contract wasm hash is not valid hex")]
+    CreateContractHashNotHex,
+    /// The input matches none of `default`, `call-contract:`, or `create-contract:`.
+    #[error("unknown context")]
+    UnknownContext,
+}
+
+impl RuleContextParseError {
+    /// Renders this failure with the accepted grammar for `surface`, without
+    /// echoing raw input.
+    #[must_use]
+    pub fn render_for(self, surface: RuleContextSurface) -> String {
+        format!("{self}; {}", surface.accepted_forms())
+    }
+}
+
+impl RuleContext {
+    /// Parses a textual rule-context specification.
+    ///
+    /// Accepts `default` (ASCII case-insensitive), `call-contract:<C-strkey>`,
+    /// and `create-contract:<64-hex-wasm-hash>` with case-sensitive prefixes,
+    /// mixed-case hex acceptance, byte-length checking, and no whitespace
+    /// trimming.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`RuleContextParseError`] without echoing raw input.
+    pub fn parse_spec(s: &str) -> Result<Self, RuleContextParseError> {
+        if s.eq_ignore_ascii_case("default") {
+            return Ok(Self::Default);
+        }
+
+        if let Some(strkey) = s.strip_prefix("call-contract:") {
+            let contract = parse_c_strkey_to_smart_account(strkey)
+                .map_err(|_| RuleContextParseError::CallContractTargetInvalid)?;
+            return Ok(Self::CallContract { contract });
+        }
+
+        if let Some(hex_hash) = s.strip_prefix("create-contract:") {
+            if hex_hash.len() != 64 {
+                return Err(RuleContextParseError::CreateContractHashLength {
+                    got: hex_hash.len(),
+                });
+            }
+            let mut wasm_hash = [0u8; 32];
+            hex::decode_to_slice(hex_hash, &mut wasm_hash)
+                .map_err(|_| RuleContextParseError::CreateContractHashNotHex)?;
+            return Ok(Self::CreateContract { wasm_hash });
+        }
+
+        Err(RuleContextParseError::UnknownContext)
+    }
+}
+
 /// Definition of a context rule for [`ContextRuleManager::install_rule`].
 ///
 /// Mirrors the OZ `add_context_rule` argument set with wallet-side types.
@@ -6909,6 +7008,185 @@ mod tests {
             pubkey_data: vec![0x01],
         };
         assert!(encode_signer(&one_byte).is_ok());
+    }
+
+    #[test]
+    fn shared_rule_context_grammar() {
+        const CLI_GRAMMAR: &str = "accepted --context forms: 'default' (or omit the flag), \
+             'call-contract:<C-strkey>', 'create-contract:<64-hex-wasm-hash>'";
+        const MCP_GRAMMAR: &str = "accepted context forms: 'default' (or omit the field), \
+             'call-contract:<C-strkey>', 'create-contract:<64-hex-wasm-hash>'";
+
+        for spec in ["default", "DEFAULT", "DeFaUlT"] {
+            assert_eq!(
+                RuleContext::parse_spec(spec),
+                Ok(RuleContext::Default),
+                "case-insensitive default must accept {spec:?}"
+            );
+        }
+
+        let valid_c_bytes = [0x22_u8; 32];
+        let valid_c = stellar_strkey::Contract(valid_c_bytes)
+            .to_string()
+            .as_str()
+            .to_owned();
+        assert_eq!(
+            RuleContext::parse_spec(&format!("call-contract:{valid_c}")),
+            Ok(RuleContext::CallContract {
+                contract: ScAddress::Contract(ContractId(Hash(valid_c_bytes))),
+            })
+        );
+
+        let expected_hash: [u8; 32] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+            0x66, 0x77, 0x88, 0x99,
+        ];
+        let lower_hex = hex::encode(expected_hash);
+        let upper_hex = lower_hex.to_uppercase();
+        let mixed_hex = format!("{}{}", &lower_hex[..32], &upper_hex[32..]);
+        for hash_hex in [&lower_hex, &upper_hex, &mixed_hex] {
+            assert_eq!(
+                RuleContext::parse_spec(&format!("create-contract:{hash_hex}")),
+                Ok(RuleContext::CreateContract {
+                    wasm_hash: expected_hash,
+                }),
+                "create-contract must accept lowercase, uppercase, and mixed-case 64-hex"
+            );
+        }
+
+        let valid_g = stellar_strkey::ed25519::PublicKey([0x11; 32]).to_string();
+        let valid_m = stellar_strkey::ed25519::MuxedAccount {
+            ed25519: [0x11; 32],
+            id: 42,
+        }
+        .to_string();
+        let mut bad_checksum_c = valid_c.clone();
+        let replacement = if bad_checksum_c.ends_with('A') {
+            'B'
+        } else {
+            'A'
+        };
+        bad_checksum_c.pop();
+        bad_checksum_c.push(replacement);
+
+        let unknown_cases = [
+            "",
+            " default",
+            "default ",
+            "\tdefault",
+            "default\n",
+            &format!("CALL-CONTRACT:{valid_c}"),
+            &format!("Call-Contract:{valid_c}"),
+            &format!("CREATE-CONTRACT:{lower_hex}"),
+            "CREDMARKER7",
+        ];
+        for raw in unknown_cases {
+            let err = RuleContext::parse_spec(raw).expect_err("must reject unknown/spaced context");
+            assert_eq!(err, RuleContextParseError::UnknownContext, "input {raw:?}");
+            let cli = err.render_for(RuleContextSurface::CliFlag);
+            let mcp = err.render_for(RuleContextSurface::McpField);
+            assert_eq!(cli, format!("unknown context; {CLI_GRAMMAR}"));
+            assert_eq!(mcp, format!("unknown context; {MCP_GRAMMAR}"));
+            if !raw.is_empty() && !raw.trim().eq_ignore_ascii_case("default") {
+                assert!(!cli.contains(raw), "CLI message echoed raw input {raw:?}");
+                assert!(!mcp.contains(raw), "MCP message echoed raw input {raw:?}");
+            }
+        }
+
+        let bad_call_cases = [
+            "call-contract:".to_owned(),
+            format!("call-contract: {valid_c}"),
+            format!("call-contract:{valid_c} "),
+            format!("call-contract:{valid_g}"),
+            format!("call-contract:{valid_m}"),
+            format!("call-contract:{bad_checksum_c}"),
+        ];
+        for raw in &bad_call_cases {
+            let err = RuleContext::parse_spec(raw).expect_err("must reject invalid call-contract");
+            assert_eq!(
+                err,
+                RuleContextParseError::CallContractTargetInvalid,
+                "input {raw:?}"
+            );
+            let cli = err.render_for(RuleContextSurface::CliFlag);
+            let mcp = err.render_for(RuleContextSurface::McpField);
+            assert_eq!(
+                cli,
+                format!("call-contract target is not a valid C-strkey; {CLI_GRAMMAR}")
+            );
+            assert_eq!(
+                mcp,
+                format!("call-contract target is not a valid C-strkey; {MCP_GRAMMAR}")
+            );
+            let suffix = raw.strip_prefix("call-contract:").unwrap();
+            if !suffix.trim().is_empty() {
+                assert!(!cli.contains(suffix.trim()));
+                assert!(!mcp.contains(suffix.trim()));
+            }
+        }
+
+        let length_cases: Vec<(String, usize)> = vec![
+            ("create-contract:".to_owned(), 0),
+            (format!("create-contract:{}", "a".repeat(63)), 63),
+            (format!("create-contract:{}", "a".repeat(65)), 65),
+            (format!("create-contract: {lower_hex}"), 65),
+            (format!("create-contract:{lower_hex} "), 65),
+            // 64 two-byte UTF-8 chars = 128 bytes -> byte-length check reports 128.
+            (format!("create-contract:{}", "é".repeat(64)), 128),
+        ];
+        for (raw, expected_len) in &length_cases {
+            let err = RuleContext::parse_spec(raw).expect_err("must reject wrong hash length");
+            assert_eq!(
+                err,
+                RuleContextParseError::CreateContractHashLength { got: *expected_len },
+                "input {raw:?}"
+            );
+            let cli = err.render_for(RuleContextSurface::CliFlag);
+            let mcp = err.render_for(RuleContextSurface::McpField);
+            assert_eq!(
+                cli,
+                format!(
+                    "create-contract wasm hash must be 64 hex chars (32 bytes), got {expected_len}; \
+                     {CLI_GRAMMAR}"
+                )
+            );
+            assert_eq!(
+                mcp,
+                format!(
+                    "create-contract wasm hash must be 64 hex chars (32 bytes), got {expected_len}; \
+                     {MCP_GRAMMAR}"
+                )
+            );
+        }
+
+        // 64 ASCII non-hex bytes and 32 two-byte UTF-8 chars (= 64 non-hex bytes).
+        let non_hex_cases = [
+            format!("create-contract:{}", "g".repeat(64)),
+            format!("create-contract:{}ZZ", "a".repeat(62)),
+            format!("create-contract:{}", "é".repeat(32)),
+        ];
+        for raw in &non_hex_cases {
+            let err = RuleContext::parse_spec(raw).expect_err("must reject non-hex 64-byte hash");
+            assert_eq!(
+                err,
+                RuleContextParseError::CreateContractHashNotHex,
+                "input {raw:?}"
+            );
+            let cli = err.render_for(RuleContextSurface::CliFlag);
+            let mcp = err.render_for(RuleContextSurface::McpField);
+            assert_eq!(
+                cli,
+                format!("create-contract wasm hash is not valid hex; {CLI_GRAMMAR}")
+            );
+            assert_eq!(
+                mcp,
+                format!("create-contract wasm hash is not valid hex; {MCP_GRAMMAR}")
+            );
+            let suffix = raw.strip_prefix("create-contract:").unwrap();
+            assert!(!cli.contains(suffix));
+            assert!(!mcp.contains(suffix));
+        }
     }
 
     fn threshold_policy_hash() -> [u8; 32] {

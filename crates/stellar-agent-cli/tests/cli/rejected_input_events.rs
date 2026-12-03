@@ -1338,3 +1338,865 @@ fn rules_create_signer_count_precedes_credential_lookup() {
             .contains("cannot add Signer #16")
     );
 }
+
+fn save_profile_with_endpoints(home: &Path, primary_rpc_url: &str, secondary_rpc_url: &str) {
+    let audit_log_path = home.join("audit").join(format!("{PROFILE}.jsonl"));
+    let profile = Profile::builder_testnet_named(PROFILE, "s", "a", "n", "a")
+        .rpc_url(primary_rpc_url)
+        .secondary_rpc_url(stellar_agent_test_support::second_loopback_host(
+            secondary_rpc_url,
+        ))
+        .audit_log_path(&audit_log_path)
+        .with_noop_engine()
+        .build();
+    let store: Arc<keyring_core::CredentialStore> =
+        Arc::new(stellar_agent_headless_keyring::store::HeadlessStore::new(
+            home.join("headless-keyring").join("store.keyring"),
+            stellar_agent_headless_keyring::crypto::ProtectionMode::EnvKey(Arc::new(
+                zeroize::Zeroizing::new(HEADLESS_KEY),
+            )),
+        ));
+    keyring_core::set_default_store(store);
+    let coordinate = &profile.audit_log_hash_chain_key_id;
+    keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+        .expect("audit key entry")
+        .set_password(&URL_SAFE_NO_PAD.encode([0x2c; 32]))
+        .expect("audit key");
+    KeyringAuditBindingStore::for_profile(PROFILE)
+        .store(&AuditBinding::for_profile(&profile))
+        .expect("audit binding");
+    save_new_to_dir(PROFILE, &profile, &home.join("profiles")).expect("profile fixture");
+}
+
+fn seed_testnet_webauthn_verifier(home: &Path) {
+    let mut registry =
+        VerifierRegistry::open_at(home.join("networks.toml")).expect("verifier registry");
+    registry
+        .record_webauthn_verifier(
+            TESTNET_PASSPHRASE,
+            ACCOUNT.to_owned(),
+            WEBAUTHN_VERIFIER_WASM_SHA256.to_owned(),
+        )
+        .expect("webauthn verifier");
+    registry.persist().expect("persist verifier registry");
+}
+
+fn save_raw_passkey_metadata(home: &Path, credential_name: &str, key_b64: &str, id_b64url: &str) {
+    std::fs::create_dir_all(home.join("passkeys")).expect("passkeys directory");
+    let data = format!(
+        "[[credentials]]\n\
+         credential_name = \"{credential_name}\"\n\
+         credential_id_b64url = \"{id_b64url}\"\n\
+         rp_id = \"localhost\"\n\
+         transports = \"\"\n\
+         registered_at_unix_ms = 0\n\
+         public_key_sec1_b64 = \"{key_b64}\"\n"
+    );
+    std::fs::write(home.join("passkeys").join(format!("{PROFILE}.toml")), data)
+        .expect("raw passkey fixture");
+}
+
+struct CliPasskeySource {
+    label: &'static str,
+    prefix: &'static str,
+    args: Vec<String>,
+}
+
+fn cli_passkey_sources(credential_name: &str) -> Vec<CliPasskeySource> {
+    let weighted_spec = format!("{credential_name}=1");
+    vec![
+        CliPasskeySource {
+            label: "rules create",
+            prefix: "--signer-webauthn",
+            args: [
+                "smart-account",
+                "rules",
+                "create",
+                "--profile",
+                PROFILE,
+                "--account",
+                ACCOUNT,
+                "--name",
+                "rule",
+                "--accept-no-delegated-fallback",
+                "--signer-secret-env",
+                UNUSED_RULE_SIGNER,
+                "--signer-webauthn",
+                credential_name,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        },
+        CliPasskeySource {
+            label: "signers add",
+            prefix: "--signer-webauthn",
+            args: [
+                "smart-account",
+                "signers",
+                "add",
+                "--profile",
+                PROFILE,
+                "--account",
+                ACCOUNT,
+                "--rule-id",
+                "1",
+                "--signer-secret-env",
+                UNUSED_RULE_SIGNER,
+                "--signer-webauthn",
+                credential_name,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        },
+        CliPasskeySource {
+            label: "signers set-signer-weight",
+            prefix: "--signer-webauthn",
+            args: [
+                "smart-account",
+                "signers",
+                "set-signer-weight",
+                "--profile",
+                PROFILE,
+                "--account",
+                ACCOUNT,
+                "--rule-id",
+                "1",
+                "--new-weight",
+                "2",
+                "--signer-secret-env",
+                UNUSED_RULE_SIGNER,
+                "--signer-webauthn",
+                credential_name,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        },
+        CliPasskeySource {
+            label: "signers batch-add",
+            prefix: "--signer-webauthn",
+            args: [
+                "smart-account",
+                "signers",
+                "batch-add",
+                "--profile",
+                PROFILE,
+                "--account",
+                ACCOUNT,
+                "--rule-id",
+                "1",
+                "--signer-secret-env",
+                UNUSED_RULE_SIGNER,
+                "--signer-webauthn",
+                credential_name,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        },
+        CliPasskeySource {
+            label: "accounts deploy-c",
+            prefix: "--signer-webauthn",
+            args: [
+                "accounts",
+                "deploy-c",
+                "--profile",
+                PROFILE,
+                "--accept-no-delegated-fallback",
+                "--deployer-secret-env",
+                UNUSED_RULE_SIGNER,
+                "--salt-random",
+                "--signer-webauthn",
+                credential_name,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        },
+        CliPasskeySource {
+            label: "rules add-policy weighted",
+            prefix: "--weighted-signer-webauthn",
+            args: [
+                "smart-account",
+                "rules",
+                "add-policy",
+                "--profile",
+                PROFILE,
+                "--account",
+                ACCOUNT,
+                "--rule-id",
+                "1",
+                "--kind",
+                "weighted-threshold",
+                "--policy",
+                ACCOUNT,
+                "--threshold",
+                "1",
+                "--signer-secret-env",
+                UNUSED_RULE_SIGNER,
+                "--weighted-signer-webauthn",
+                weighted_spec.as_str(),
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        },
+    ]
+}
+
+async fn assert_all_cli_passkey_sources_refuse(
+    case_label: &str,
+    key_b64: &str,
+    id_b64url: &str,
+    expected_shared_text: &str,
+) {
+    let primary_rpc = MockServer::start().await;
+    let secondary_rpc = MockServer::start().await;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+    save_profile_with_endpoints(home.path(), &primary_rpc.uri(), &secondary_rpc.uri());
+    seed_testnet_webauthn_verifier(home.path());
+    save_raw_passkey_metadata(home.path(), MARKER, key_b64, id_b64url);
+
+    for source in cli_passkey_sources(MARKER) {
+        let refs: Vec<&str> = source.args.iter().map(String::as_str).collect();
+        let output = run_with_key(
+            home.path(),
+            &refs,
+            "pretty",
+            [0x43; 32],
+            Some(UNUSED_RULE_SIGNER),
+        );
+        assert!(
+            !output.status.success(),
+            "{case_label} / {}: expected refusal",
+            source.label
+        );
+        let error = error_of(&output);
+        assert_eq!(
+            error["code"], "validation.address_invalid",
+            "{case_label} / {}: {error}",
+            source.label
+        );
+        let expected_message = format!("{}: {expected_shared_text}", source.prefix);
+        assert_eq!(
+            error["message"], expected_message,
+            "{case_label} / {}: {error}",
+            source.label
+        );
+        let msg = error["message"].as_str().expect("message");
+        assert!(
+            !msg.contains(MARKER) && !msg.contains(ACCOUNT),
+            "{case_label} / {}: message leaked metadata: {msg}",
+            source.label
+        );
+        assert!(
+            !home
+                .path()
+                .join("audit")
+                .join(format!("{PROFILE}.jsonl"))
+                .exists(),
+            "{case_label} / {}: audit file must not be created",
+            source.label
+        );
+        assert!(
+            primary_rpc
+                .received_requests()
+                .await
+                .expect("primary requests")
+                .is_empty(),
+            "{case_label} / {}: primary RPC received requests",
+            source.label
+        );
+        assert!(
+            secondary_rpc
+                .received_requests()
+                .await
+                .expect("secondary requests")
+                .is_empty(),
+            "{case_label} / {}: secondary RPC received requests",
+            source.label
+        );
+    }
+}
+
+fn valid_sec1_key_b64() -> String {
+    let mut key = [0x55; 65];
+    key[0] = 0x04;
+    URL_SAFE_NO_PAD.encode(key)
+}
+
+#[tokio::test]
+#[serial]
+async fn all_passkey_sources_reject_bad_sec1_marker() {
+    let mut bad_key = [0x55; 65];
+    bad_key[0] = 0x02;
+    assert_all_cli_passkey_sources_refuse(
+        "bad_sec1_marker",
+        &URL_SAFE_NO_PAD.encode(bad_key),
+        &URL_SAFE_NO_PAD.encode([0x66; 16]),
+        "public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn all_passkey_sources_reject_empty_credential_id() {
+    assert_all_cli_passkey_sources_refuse(
+        "empty_credential_id",
+        &valid_sec1_key_b64(),
+        "",
+        "credential_id_b64url is empty (corrupted credential store entry; delete and re-register)",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn all_passkey_sources_enforce_key_and_id_bounds() {
+    let valid_key = valid_sec1_key_b64();
+    let valid_id = URL_SAFE_NO_PAD.encode([0x66; 16]);
+    let padded_key = format!("{}=", URL_SAFE_NO_PAD.encode([0x04; 65]));
+    let mut key_64 = [0x55; 64];
+    key_64[0] = 0x04;
+    let mut key_66 = [0x55; 66];
+    key_66[0] = 0x04;
+
+    for (label, key_b64, id_b64url, expected) in [
+        (
+            "missing_key",
+            String::new(),
+            valid_id.clone(),
+            "credential is missing public_key_sec1_b64 (delete and re-register)",
+        ),
+        (
+            "padded_key",
+            padded_key,
+            valid_id.clone(),
+            "public_key_sec1_b64 is not valid base64url",
+        ),
+        (
+            "nonalphabet_key",
+            format!("{MARKER}***"),
+            valid_id.clone(),
+            "public_key_sec1_b64 is not valid base64url",
+        ),
+        (
+            "key_64_bytes",
+            URL_SAFE_NO_PAD.encode(key_64),
+            valid_id.clone(),
+            "public_key_sec1_b64 decodes to 64 bytes, expected 65",
+        ),
+        (
+            "key_66_bytes",
+            URL_SAFE_NO_PAD.encode(key_66),
+            valid_id.clone(),
+            "public_key_sec1_b64 decodes to 66 bytes, expected 65",
+        ),
+        (
+            "malformed_id",
+            valid_key.clone(),
+            format!("{MARKER}***"),
+            "credential_id_b64url is not valid base64url",
+        ),
+        (
+            "padded_id",
+            valid_key.clone(),
+            format!("{}=", URL_SAFE_NO_PAD.encode([0x66; 16])),
+            "credential_id_b64url is not valid base64url",
+        ),
+        (
+            "id_192_bytes",
+            valid_key,
+            URL_SAFE_NO_PAD.encode(vec![0x66; 192]),
+            "resolved pubkey_data is 257 bytes, max is 256 (OZ MAX_EXTERNAL_KEY_SIZE)",
+        ),
+    ] {
+        assert_all_cli_passkey_sources_refuse(label, &key_b64, &id_b64url, expected).await;
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn all_passkey_sources_use_shared_fault_text() {
+    let valid_key = valid_sec1_key_b64();
+    let valid_id = URL_SAFE_NO_PAD.encode([0x66; 16]);
+    let mut bad_marker = [0x55; 65];
+    bad_marker[0] = 0x02;
+    let mut short_key = [0x55; 64];
+    short_key[0] = 0x04;
+
+    for (label, key_b64, id_b64url, expected) in [
+        (
+            "missing_key",
+            String::new(),
+            valid_id.clone(),
+            "credential is missing public_key_sec1_b64 (delete and re-register)",
+        ),
+        (
+            "key_base64url",
+            "not*base64url".to_owned(),
+            valid_id.clone(),
+            "public_key_sec1_b64 is not valid base64url",
+        ),
+        (
+            "key_length",
+            URL_SAFE_NO_PAD.encode(short_key),
+            valid_id.clone(),
+            "public_key_sec1_b64 decodes to 64 bytes, expected 65",
+        ),
+        (
+            "key_marker",
+            URL_SAFE_NO_PAD.encode(bad_marker),
+            valid_id,
+            "public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)",
+        ),
+        (
+            "id_base64url",
+            valid_key.clone(),
+            "not*base64url".to_owned(),
+            "credential_id_b64url is not valid base64url",
+        ),
+        (
+            "empty_id",
+            valid_key.clone(),
+            String::new(),
+            "credential_id_b64url is empty (corrupted credential store entry; delete and re-register)",
+        ),
+        (
+            "combined_length",
+            valid_key,
+            URL_SAFE_NO_PAD.encode(vec![0x66; 192]),
+            "resolved pubkey_data is 257 bytes, max is 256 (OZ MAX_EXTERNAL_KEY_SIZE)",
+        ),
+    ] {
+        assert_all_cli_passkey_sources_refuse(label, &key_b64, &id_b64url, expected).await;
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn passkey_fault_precedence_is_shared() {
+    let mut key_64_bad_marker = [0x55; 64];
+    key_64_bad_marker[0] = 0x02;
+    let mut key_65_bad_marker = [0x55; 65];
+    key_65_bad_marker[0] = 0x02;
+
+    for (label, key_b64, id_b64url, expected) in [
+        (
+            "missing_key_before_bad_id",
+            String::new(),
+            "not*base64url".to_owned(),
+            "credential is missing public_key_sec1_b64 (delete and re-register)",
+        ),
+        (
+            "key_length_before_marker_and_empty_id",
+            URL_SAFE_NO_PAD.encode(key_64_bad_marker),
+            String::new(),
+            "public_key_sec1_b64 decodes to 64 bytes, expected 65",
+        ),
+        (
+            "marker_before_bad_id",
+            URL_SAFE_NO_PAD.encode(key_65_bad_marker),
+            "not*base64url".to_owned(),
+            "public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)",
+        ),
+    ] {
+        assert_all_cli_passkey_sources_refuse(label, &key_b64, &id_b64url, expected).await;
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn malformed_passkey_sources_refuse_before_effects() {
+    let mut bad_marker = [0x55; 65];
+    bad_marker[0] = 0x02;
+    assert_all_cli_passkey_sources_refuse(
+        "refuse_before_effects",
+        &URL_SAFE_NO_PAD.encode(bad_marker),
+        &URL_SAFE_NO_PAD.encode([0x66; 16]),
+        "public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn malformed_context_refuses_before_effects() {
+    const CLI_GRAMMAR: &str = "accepted --context forms: 'default' (or omit the flag), \
+         'call-contract:<C-strkey>', 'create-contract:<64-hex-wasm-hash>'";
+    let primary_rpc = MockServer::start().await;
+    let secondary_rpc = MockServer::start().await;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+    save_profile_with_endpoints(home.path(), &primary_rpc.uri(), &secondary_rpc.uri());
+    let delegate = account_id_for_seed([9; 32]);
+
+    for (spec, expected_reason) in [
+        (
+            "CREDMARKER7".to_owned(),
+            format!("unknown context; {CLI_GRAMMAR}"),
+        ),
+        (
+            format!("call-contract:{delegate}"),
+            format!("call-contract target is not a valid C-strkey; {CLI_GRAMMAR}"),
+        ),
+        (
+            format!("create-contract:{}", "ab".repeat(31)),
+            format!(
+                "create-contract wasm hash must be 64 hex chars (32 bytes), got 62; {CLI_GRAMMAR}"
+            ),
+        ),
+        (
+            format!("create-contract:{}", "zz".repeat(32)),
+            format!("create-contract wasm hash is not valid hex; {CLI_GRAMMAR}"),
+        ),
+    ] {
+        let output = run_with_key(
+            home.path(),
+            &[
+                "smart-account",
+                "rules",
+                "create",
+                "--profile",
+                PROFILE,
+                "--account",
+                ACCOUNT,
+                "--name",
+                "rule",
+                "--signer-delegated",
+                &delegate,
+                "--signer-secret-env",
+                UNUSED_RULE_SIGNER,
+                "--context",
+                &spec,
+            ],
+            "pretty",
+            [0x43; 32],
+            Some(UNUSED_RULE_SIGNER),
+        );
+        assert!(!output.status.success(), "{spec}");
+        let error = error_of(&output);
+        assert_eq!(
+            error["code"], "validation.config_invalid",
+            "{spec}: {error}"
+        );
+        assert_eq!(
+            error["message"],
+            format!("configuration invalid for '--context': {expected_reason}"),
+            "{spec}: {error}"
+        );
+        assert!(
+            !home
+                .path()
+                .join("audit")
+                .join(format!("{PROFILE}.jsonl"))
+                .exists(),
+            "{spec}"
+        );
+        assert!(
+            primary_rpc
+                .received_requests()
+                .await
+                .expect("primary")
+                .is_empty(),
+            "{spec}"
+        );
+        assert!(
+            secondary_rpc
+                .received_requests()
+                .await
+                .expect("secondary")
+                .is_empty(),
+            "{spec}"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn passkey_sources_keep_admission_first() {
+    let mut bad_marker = [0x55; 65];
+    bad_marker[0] = 0x02;
+    let bad_key = URL_SAFE_NO_PAD.encode(bad_marker);
+    let valid_id = URL_SAFE_NO_PAD.encode([0x66; 16]);
+
+    // 1. Mainnet profile refuses before passkey validation on every CLI source.
+    {
+        let primary_rpc =
+            stellar_agent_test_support::ConnectionCounter::start().expect("primary counter");
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+        let audit_log_path = home.path().join("audit").join(format!("{PROFILE}.jsonl"));
+        let profile =
+            Profile::builder_mainnet_named(PROFILE, primary_rpc.https_uri(), "s", "a", "n", "a")
+                .audit_log_path(&audit_log_path)
+                .with_noop_engine()
+                .build();
+        save_new_to_dir(PROFILE, &profile, &home.path().join("profiles")).expect("mainnet profile");
+        save_raw_passkey_metadata(home.path(), MARKER, &bad_key, &valid_id);
+
+        for source in cli_passkey_sources(MARKER) {
+            let refs: Vec<&str> = source.args.iter().map(String::as_str).collect();
+            let output = run_with_key(
+                home.path(),
+                &refs,
+                "pretty",
+                [0x43; 32],
+                Some(UNUSED_RULE_SIGNER),
+            );
+            assert!(!output.status.success(), "mainnet / {}", source.label);
+            let error = error_of(&output);
+            assert_eq!(
+                error["code"], "network.mainnet_write_forbidden",
+                "mainnet / {}: {error}",
+                source.label
+            );
+            assert!(!audit_log_path.exists(), "mainnet / {}", source.label);
+            assert_eq!(
+                primary_rpc.accepted().expect("primary count"),
+                0,
+                "mainnet / {}",
+                source.label
+            );
+        }
+    }
+
+    // 2. Halted testnet profile refuses before passkey validation on every CLI source.
+    {
+        let primary_rpc = MockServer::start().await;
+        let secondary_rpc = MockServer::start().await;
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+        save_profile_with_endpoints(home.path(), &primary_rpc.uri(), &secondary_rpc.uri());
+        seed_testnet_webauthn_verifier(home.path());
+        save_raw_passkey_metadata(home.path(), MARKER, &bad_key, &valid_id);
+        stellar_agent_core::profile::halt::write_halt(
+            home.path(),
+            PROFILE,
+            &stellar_agent_core::profile::halt::HaltMarker::now(None).expect("halt marker"),
+        )
+        .expect("write halt");
+
+        for source in cli_passkey_sources(MARKER) {
+            let refs: Vec<&str> = source.args.iter().map(String::as_str).collect();
+            let output = run_with_key(
+                home.path(),
+                &refs,
+                "pretty",
+                [0x43; 32],
+                Some(UNUSED_RULE_SIGNER),
+            );
+            assert!(!output.status.success(), "halted / {}", source.label);
+            let error = error_of(&output);
+            assert_eq!(
+                error["code"], "profile.halted",
+                "halted / {}: {error}",
+                source.label
+            );
+            assert!(
+                !home
+                    .path()
+                    .join("audit")
+                    .join(format!("{PROFILE}.jsonl"))
+                    .exists(),
+                "halted / {}",
+                source.label
+            );
+            assert!(
+                primary_rpc
+                    .received_requests()
+                    .await
+                    .expect("primary")
+                    .is_empty(),
+                "halted / {}",
+                source.label
+            );
+            assert!(
+                secondary_rpc
+                    .received_requests()
+                    .await
+                    .expect("secondary")
+                    .is_empty(),
+                "halted / {}",
+                source.label
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn ed25519_source_failure_precedence() {
+    const BAD_VERIFIER_MSG: &str = "smart-account operation failed (sa.auth_entry_construction_failed): \
+         --signer-ed25519 verifier must be a valid Stellar C-strkey; supply \
+         --verifier or configure the verifier entry in networks.toml";
+    const NO_REGISTRY_MSG: &str = "network: no Ed25519 verifier registered; \
+         run: smart-account deploy-ed25519-verifier (or pass --verifier)";
+
+    let primary_rpc = MockServer::start().await;
+    let secondary_rpc = MockServer::start().await;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+    save_profile_with_endpoints(home.path(), &primary_rpc.uri(), &secondary_rpc.uri());
+    let valid_key = "ab".repeat(32);
+    let key_31 = "ab".repeat(31);
+    let bad_hex = "zz".repeat(32);
+
+    let verb_args = |verb: &str, keys: &[&str], verifier: Option<&str>| -> Vec<String> {
+        let mut args: Vec<String> = match verb {
+            "rules create" => [
+                "smart-account",
+                "rules",
+                "create",
+                "--profile",
+                PROFILE,
+                "--account",
+                ACCOUNT,
+                "--name",
+                "rule",
+                "--accept-no-delegated-fallback",
+                "--signer-secret-env",
+                UNUSED_RULE_SIGNER,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            "set-signer-weight" => [
+                "smart-account",
+                "signers",
+                "set-signer-weight",
+                "--profile",
+                PROFILE,
+                "--account",
+                ACCOUNT,
+                "--rule-id",
+                "1",
+                "--new-weight",
+                "2",
+                "--signer-secret-env",
+                UNUSED_RULE_SIGNER,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            "batch-add" => [
+                "smart-account",
+                "signers",
+                "batch-add",
+                "--profile",
+                PROFILE,
+                "--account",
+                ACCOUNT,
+                "--rule-id",
+                "1",
+                "--signer-secret-env",
+                UNUSED_RULE_SIGNER,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            other => panic!("unknown verb: {other}"),
+        };
+        for key in keys {
+            args.push("--signer-ed25519".to_owned());
+            args.push((*key).to_owned());
+        }
+        if let Some(v) = verifier {
+            args.push("--verifier".to_owned());
+            args.push(v.to_owned());
+        }
+        args
+    };
+
+    // Single-entry precedence across all three verbs.
+    for verb in ["rules create", "set-signer-weight", "batch-add"] {
+        for (case, keys, verifier, expected_code, expected_msg) in [
+            (
+                "malformed_hex_with_absent_registry",
+                vec![bad_hex.as_str()],
+                None,
+                "validation.address_invalid",
+                "--signer-ed25519 is not valid hex",
+            ),
+            (
+                "key_31_with_malformed_explicit_verifier",
+                vec![key_31.as_str()],
+                Some("not-a-c-strkey"),
+                "validation.address_invalid",
+                "--signer-ed25519 must decode to exactly 32 bytes (a raw Ed25519 public key), got 31 bytes",
+            ),
+            (
+                "valid_key_with_absent_registry",
+                vec![valid_key.as_str()],
+                None,
+                "validation.address_invalid",
+                NO_REGISTRY_MSG,
+            ),
+            (
+                "valid_key_with_malformed_explicit_verifier",
+                vec![valid_key.as_str()],
+                Some("not-a-c-strkey"),
+                "sa.auth_entry_construction_failed",
+                BAD_VERIFIER_MSG,
+            ),
+        ] {
+            let args = verb_args(verb, &keys, verifier);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let output = run_with_key(
+                home.path(),
+                &refs,
+                "pretty",
+                [0x43; 32],
+                Some(UNUSED_RULE_SIGNER),
+            );
+            assert!(!output.status.success(), "{verb} / {case}");
+            let error = error_of(&output);
+            assert_eq!(error["code"], expected_code, "{verb} / {case}: {error}");
+            assert_eq!(error["message"], expected_msg, "{verb} / {case}: {error}");
+        }
+    }
+
+    // Multi-entry per-entry precedence: valid entry 0 + bad verifier wins before malformed entry 1.
+    for verb in ["rules create", "batch-add"] {
+        for (case, verifier, expected_code, expected_msg) in [
+            (
+                "entry0_valid_absent_registry_before_entry1_bad_hex",
+                None,
+                "validation.address_invalid",
+                NO_REGISTRY_MSG,
+            ),
+            (
+                "entry0_valid_bad_verifier_before_entry1_bad_hex",
+                Some("not-a-c-strkey"),
+                "sa.auth_entry_construction_failed",
+                BAD_VERIFIER_MSG,
+            ),
+        ] {
+            let args = verb_args(verb, &[valid_key.as_str(), bad_hex.as_str()], verifier);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let output = run_with_key(
+                home.path(),
+                &refs,
+                "pretty",
+                [0x43; 32],
+                Some(UNUSED_RULE_SIGNER),
+            );
+            assert!(!output.status.success(), "{verb} / {case}");
+            let error = error_of(&output);
+            assert_eq!(error["code"], expected_code, "{verb} / {case}: {error}");
+            assert_eq!(error["message"], expected_msg, "{verb} / {case}: {error}");
+        }
+    }
+
+    assert!(
+        !home
+            .path()
+            .join("audit")
+            .join(format!("{PROFILE}.jsonl"))
+            .exists()
+    );
+    assert!(
+        primary_rpc
+            .received_requests()
+            .await
+            .expect("primary")
+            .is_empty()
+    );
+    assert!(
+        secondary_rpc
+            .received_requests()
+            .await
+            .expect("secondary")
+            .is_empty()
+    );
+}

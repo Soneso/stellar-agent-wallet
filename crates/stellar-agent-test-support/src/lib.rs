@@ -47,6 +47,8 @@
 //!   acquisition, and a signer load.
 //! - [`rejected_value`] asserts that an error and its source chain never
 //!   repeat a value the wallet rejected.
+//! - [`rule_install_fixture`]: independent `add_context_rule` install-argument
+//!   oracle shared by CLI and MCP production-builder parity tests.
 //!
 //! This crate is consumed only as a `[dev-dependencies]` entry
 //! (`publish = false`); it is never a runtime dependency, so its `pub` helpers
@@ -72,6 +74,8 @@ pub mod log_capture;
 mod loopback_forwarder;
 pub mod profile_fixtures;
 pub mod rejected_value;
+#[cfg(feature = "test-helpers")]
+pub mod rule_install_fixture;
 pub mod sandbox;
 pub mod secret_patterns;
 #[cfg(feature = "test-helpers")]

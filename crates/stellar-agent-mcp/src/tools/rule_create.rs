@@ -97,8 +97,8 @@ use stellar_agent_smart_account::managers::rule_creation::{
 use stellar_agent_smart_account::managers::rules::{
     ContextRuleDefinition, ContextRuleManager, ContextRulePolicy, ContextRuleSignerInput,
     DELEGATED_SIGNER_ADDRESS_REASON, OZ_MAX_EXTERNAL_KEY_SIZE, OZ_MAX_NAME_SIZE, OZ_MAX_POLICIES,
-    OZ_MAX_SIGNERS, RuleContext, RuleDefinitionError, SignerInputFault, check_rule_signer_count,
-    parse_c_strkey_to_smart_account, parse_delegated_signer_address,
+    OZ_MAX_SIGNERS, RuleContext, RuleContextSurface, RuleDefinitionError, SignerInputFault,
+    check_rule_signer_count, parse_c_strkey_to_smart_account, parse_delegated_signer_address,
 };
 use stellar_agent_smart_account::managers::signers::SignersManager;
 use stellar_agent_smart_account::spending_limit_policy::{
@@ -292,39 +292,11 @@ pub struct StellarRuleCreateCommitArgs {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// --context grammar (mirrors the CLI's `parse_rule_context`)
+// Rule-context grammar (delegates to shared `RuleContext::parse_spec`)
 // ─────────────────────────────────────────────────────────────────────────────
 
-const CONTEXT_GRAMMAR: &str = "accepted context forms: 'default' (or omit the field), \
-     'call-contract:<C-strkey>', 'create-contract:<64-hex-wasm-hash>'";
-
 fn parse_rule_context_arg(s: &str) -> Result<RuleContext, String> {
-    if s.eq_ignore_ascii_case("default") {
-        return Ok(RuleContext::Default);
-    }
-    if let Some(strkey) = s.strip_prefix("call-contract:") {
-        let contract = parse_c_strkey_to_smart_account(strkey).map_err(|_| {
-            format!("call-contract target is not a valid C-strkey; {CONTEXT_GRAMMAR}")
-        })?;
-        return Ok(RuleContext::CallContract { contract });
-    }
-    if let Some(hex_hash) = s.strip_prefix("create-contract:") {
-        if hex_hash.len() != 64 {
-            return Err(format!(
-                "create-contract wasm hash must be 64 hex chars (32 bytes), got {}; \
-                 {CONTEXT_GRAMMAR}",
-                hex_hash.len()
-            ));
-        }
-        let bytes = hex::decode(hex_hash).map_err(|_| {
-            format!("create-contract wasm hash is not valid hex; {CONTEXT_GRAMMAR}")
-        })?;
-        let wasm_hash: [u8; 32] = bytes.try_into().map_err(|_| {
-            format!("create-contract wasm hash did not decode to 32 bytes; {CONTEXT_GRAMMAR}")
-        })?;
-        return Ok(RuleContext::CreateContract { wasm_hash });
-    }
-    Err(format!("unknown context; {CONTEXT_GRAMMAR}"))
+    RuleContext::parse_spec(s).map_err(|error| error.render_for(RuleContextSurface::McpField))
 }
 
 /// Renders a [`RuleContext`] back into its core-side
@@ -2024,6 +1996,9 @@ mod tests {
     }
 
     // ── --context grammar ─────────────────────────────────────────────────────
+
+    const CONTEXT_GRAMMAR: &str = "accepted context forms: 'default' (or omit the field), \
+         'call-contract:<C-strkey>', 'create-contract:<64-hex-wasm-hash>'";
 
     #[test]
     fn context_grammar_default() {
@@ -7187,6 +7162,1160 @@ mod tests {
                 ),
             }
             assert_no_marker_in_text(&format!("{err:?}"), marker);
+        }
+    }
+
+    // Shared passkey, context, parity, effect, and admission proofs.
+
+    fn write_mcp_passkey_raw(
+        home: &std::path::Path,
+        profile: &str,
+        name: &str,
+        key_b64: Option<&str>,
+        id_b64: &str,
+    ) {
+        let dir = home.join("passkeys");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut toml = format!(
+            "[[credentials]]\ncredential_name = \"{name}\"\ncredential_id_b64url = \"{id_b64}\"\n\
+             rp_id = \"localhost\"\ntransports = \"\"\nregistered_at_unix_ms = 0\n"
+        );
+        if let Some(key) = key_b64 {
+            toml.push_str(&format!("public_key_sec1_b64 = \"{key}\"\n"));
+        }
+        std::fs::write(dir.join(format!("{profile}.toml")), toml).unwrap();
+    }
+
+    fn seed_mcp_webauthn_verifier(home: &std::path::Path, verifier_c_strkey: &str) {
+        let mut registry = VerifierRegistry::open_at(home.join("networks.toml")).unwrap();
+        registry
+            .record_webauthn_verifier(
+                NETWORK_PASSPHRASE,
+                verifier_c_strkey.to_owned(),
+                stellar_agent_smart_account::webauthn_verifier::WEBAUTHN_VERIFIER_WASM_SHA256
+                    .to_owned(),
+            )
+            .unwrap();
+        registry.persist().unwrap();
+    }
+
+    fn install_rule_proposer_toolset(server: &mut WalletServer, root: &std::path::Path) {
+        let pin_key =
+            stellar_agent_toolsets_runtime::PinKey::from_bytes(zeroize::Zeroizing::new([0x5a; 32]));
+        std::fs::create_dir_all(root).unwrap();
+        stellar_agent_toolsets_install::write_toolset_for_test(
+            root,
+            "rule-proposer",
+            &["propose-transaction"],
+            &[],
+            "2026-06-02T00:00:00Z",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &pin_key,
+        )
+        .unwrap();
+        stellar_agent_toolsets_install::write_toolset_for_test(
+            root,
+            "balance-only",
+            &["read-balance"],
+            &[],
+            "2026-06-02T00:00:00Z",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &pin_key,
+        )
+        .unwrap();
+        server.set_toolsets_root_for_test(root.to_path_buf());
+        server.set_toolset_pin_key_for_test(pin_key);
+    }
+
+    fn rule_create_args_to_json(args: &StellarRuleCreateArgs) -> serde_json::Value {
+        let signers: Vec<serde_json::Value> = args
+            .signers
+            .iter()
+            .map(|s| match s {
+                RuleCreateSignerArg::Delegated { address } => serde_json::json!({
+                    "kind": "delegated",
+                    "address": address,
+                }),
+                RuleCreateSignerArg::Webauthn { credential_name } => serde_json::json!({
+                    "kind": "webauthn",
+                    "credential_name": credential_name,
+                }),
+                RuleCreateSignerArg::External {
+                    verifier,
+                    pubkey_data_hex,
+                } => serde_json::json!({
+                    "kind": "external",
+                    "verifier": verifier,
+                    "pubkey_data_hex": pubkey_data_hex,
+                }),
+            })
+            .collect();
+        serde_json::json!({
+            "chain_id": args.chain_id,
+            "smart_account": args.smart_account,
+            "context": args.context,
+            "name": args.name,
+            "valid_until": args.valid_until,
+            "signers": signers,
+            "policies": [],
+            "auth_rule_ids": args.auth_rule_ids,
+            "accept_mutable_verifier": args.accept_mutable_verifier,
+            "accept_unknown_verifier": args.accept_unknown_verifier,
+            "accept_no_delegated_fallback": args.accept_no_delegated_fallback,
+        })
+    }
+
+    fn toolset_rule_create_invoke_args(
+        toolset: &str,
+        args: &StellarRuleCreateArgs,
+    ) -> crate::tools::toolsets::StellarToolsetInvokeArgs {
+        let mut args_value = rule_create_args_to_json(args);
+        let chain_id = args_value
+            .as_object_mut()
+            .and_then(|obj| obj.remove("chain_id"))
+            .and_then(|v| v.as_str().map(str::to_owned));
+        crate::tools::toolsets::StellarToolsetInvokeArgs {
+            toolset: toolset.to_owned(),
+            action: "stellar_rule_create".to_owned(),
+            chain_id,
+            args: args_value,
+        }
+    }
+
+    fn approval_dir_is_empty(dir: &std::path::Path) -> bool {
+        if !dir.exists() {
+            return true;
+        }
+        std::fs::read_dir(dir).unwrap().next().is_none()
+    }
+
+    /// MCP production path (`parse_rule_context_arg(&args.context)` followed
+    /// by `build_rule_definition(&args, context, &server)`) encodes to the
+    /// exact independent install-argument fixture and XDR bytes shared with
+    /// CLI, including `None` expiry (`Void`) and all three context variants.
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn mcp_production_builder_matches_install_fixture() {
+        use stellar_agent_smart_account::managers::rules::build_add_context_rule_args_for_test;
+        use stellar_agent_test_support::rule_install_fixture as fx;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (server, _dir) = test_server();
+        let selected_profile = server.profile_name_for_approval();
+        assert_ne!(selected_profile, "default");
+
+        seed_mcp_webauthn_verifier(sandbox.path(), &fx::webauthn_verifier_strkey());
+
+        let key_b64 = fx::webauthn_public_key_sec1_b64url();
+        let id_b64 = fx::webauthn_credential_id_b64url();
+        write_mcp_passkey_raw(
+            sandbox.path(),
+            "default",
+            fx::WEBAUTHN_CREDENTIAL_NAME,
+            Some(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x04_u8; 65])),
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xee_u8; 16]),
+        );
+        write_mcp_passkey_raw(
+            sandbox.path(),
+            &selected_profile,
+            fx::WEBAUTHN_CREDENTIAL_NAME,
+            Some(&key_b64),
+            &id_b64,
+        );
+
+        let build_case = |context_spec: String, valid_until: Option<u32>| {
+            let args = StellarRuleCreateArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                smart_account: fx::delegated_contract_strkey(),
+                context: context_spec,
+                name: fx::RULE_NAME.to_owned(),
+                valid_until,
+                signers: vec![
+                    RuleCreateSignerArg::Delegated {
+                        address: fx::delegated_account_strkey(),
+                    },
+                    RuleCreateSignerArg::Delegated {
+                        address: fx::delegated_contract_strkey(),
+                    },
+                    RuleCreateSignerArg::Webauthn {
+                        credential_name: fx::WEBAUTHN_CREDENTIAL_NAME.to_owned(),
+                    },
+                    RuleCreateSignerArg::External {
+                        verifier: fx::ed25519_verifier_strkey(),
+                        pubkey_data_hex: fx::ed25519_public_key_hex(),
+                    },
+                ],
+                policies: vec![],
+                auth_rule_ids: vec![0],
+                accept_mutable_verifier: false,
+                accept_unknown_verifier: false,
+                accept_no_delegated_fallback: false,
+            };
+            // Match `stellar_rule_create`: parse `args.context` with the
+            // production parser before invoking `build_rule_definition`.
+            let context = parse_rule_context_arg(&args.context)
+                .expect("MCP context parser must accept valid fixture context");
+            let (definition, _, _) = build_rule_definition(&args, context, &server)
+                .expect("MCP production builder must accept the mixed-signer fixture");
+            build_add_context_rule_args_for_test(&definition).unwrap()
+        };
+
+        let primary_actual = build_case(fx::call_contract_context_spec(), Some(fx::EXPIRY_LEDGER));
+        let primary_expected = fx::expected_mixed_signer_install_args();
+        assert_eq!(primary_actual, primary_expected);
+        assert_eq!(
+            fx::encode_scvals_xdr(&primary_actual),
+            fx::encode_scvals_xdr(&primary_expected)
+        );
+
+        for (ctx_spec, expiry, expected_ctx) in [
+            (
+                fx::call_contract_context_spec(),
+                None,
+                fx::FixtureContext::CallContract(fx::DELEGATED_CONTRACT_BYTES),
+            ),
+            ("default".to_owned(), None, fx::FixtureContext::Default),
+            (
+                fx::create_contract_context_spec(),
+                Some(fx::EXPIRY_LEDGER),
+                fx::FixtureContext::CreateContract(fx::CREATE_CONTRACT_WASM_HASH),
+            ),
+        ] {
+            let actual = build_case(ctx_spec.clone(), expiry);
+            let expected = fx::expected_install_args_for(expected_ctx, expiry);
+            assert_eq!(actual, expected, "context={ctx_spec}, expiry={expiry:?}");
+            assert_eq!(
+                fx::encode_scvals_xdr(&actual),
+                fx::encode_scvals_xdr(&expected),
+                "XDR bytes for context={ctx_spec}, expiry={expiry:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn mcp_context_parser_delegates() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (mut server, _rpc, _reads) = rule_create_spy_server(sandbox.path()).await;
+        install_rule_proposer_toolset(&mut server, &sandbox.path().join("toolsets"));
+
+        let c_str = stellar_strkey::Contract([0x22; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+        let wasm_hash = [0xab_u8; 32];
+        let lower_hex = hex::encode(wasm_hash);
+        let mixed_hex = format!("{}{}", &lower_hex[..32], lower_hex[32..].to_uppercase());
+
+        for spec in ["default", "DEFAULT", "DeFaUlT"] {
+            let ctx = parse_rule_context_arg(spec).unwrap();
+            assert_eq!(ctx, RuleContext::Default);
+            let mut args = rule_create_test_args(vec![RuleCreateSignerArg::Delegated {
+                address: TEST_G.to_owned(),
+            }]);
+            args.context = spec.to_owned();
+            let parsed = parse_rule_context_arg(&args.context).unwrap();
+            let (def, _, _) = build_rule_definition(&args, parsed, &server).unwrap();
+            assert_eq!(def.context_type, RuleContext::Default);
+        }
+        {
+            let mut args = rule_create_test_args(vec![RuleCreateSignerArg::Delegated {
+                address: TEST_G.to_owned(),
+            }]);
+            args.context = format!("call-contract:{c_str}");
+            let parsed = parse_rule_context_arg(&args.context).unwrap();
+            let (def, _, _) = build_rule_definition(&args, parsed, &server).unwrap();
+            assert_eq!(
+                def.context_type,
+                RuleContext::CallContract {
+                    contract: parse_c_strkey_to_smart_account(&c_str).unwrap(),
+                }
+            );
+        }
+        for hash_hex in [&lower_hex, &mixed_hex] {
+            let mut args = rule_create_test_args(vec![RuleCreateSignerArg::Delegated {
+                address: TEST_G.to_owned(),
+            }]);
+            args.context = format!("create-contract:{hash_hex}");
+            let parsed = parse_rule_context_arg(&args.context).unwrap();
+            let (def, _, _) = build_rule_definition(&args, parsed, &server).unwrap();
+            assert_eq!(def.context_type, RuleContext::CreateContract { wasm_hash });
+        }
+
+        let invalid_cases = [
+            (
+                "CREDMARKER7".to_owned(),
+                format!("unknown context; {CONTEXT_GRAMMAR}"),
+                Some("CREDMARKER7"),
+            ),
+            (
+                " default".to_owned(),
+                format!("unknown context; {CONTEXT_GRAMMAR}"),
+                None,
+            ),
+            (
+                format!("call-contract:{TEST_G}"),
+                format!("call-contract target is not a valid C-strkey; {CONTEXT_GRAMMAR}"),
+                Some(TEST_G),
+            ),
+            (
+                format!("create-contract:{}", "a".repeat(63)),
+                format!(
+                    "create-contract wasm hash must be 64 hex chars (32 bytes), got 63; \
+                     {CONTEXT_GRAMMAR}"
+                ),
+                None,
+            ),
+            (
+                format!("create-contract:{}", "z".repeat(64)),
+                format!("create-contract wasm hash is not valid hex; {CONTEXT_GRAMMAR}"),
+                Some("zzzz"),
+            ),
+        ];
+
+        for (raw, expected_msg, secret_marker) in invalid_cases {
+            let parser_err = parse_rule_context_arg(&raw).expect_err("parser must reject");
+            assert_eq!(parser_err, expected_msg);
+
+            let mut args = rule_create_test_args(vec![RuleCreateSignerArg::Delegated {
+                address: TEST_G.to_owned(),
+            }]);
+            args.context = raw.clone();
+
+            let direct_err = server
+                .call_stellar_rule_create(args.clone())
+                .await
+                .expect_err("direct MCP route must reject invalid context");
+            let toolset_err = server
+                .call_stellar_toolset_invoke(toolset_rule_create_invoke_args(
+                    "rule-proposer",
+                    &args,
+                ))
+                .await
+                .expect_err("admitted toolset route must reject invalid context");
+
+            for err in [direct_err, toolset_err] {
+                assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{raw:?}");
+                assert_eq!(err.message, expected_msg, "{raw:?}");
+                if let Some(marker) = secret_marker {
+                    assert!(!err.message.contains(marker), "echoed {marker}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn all_passkey_sources_reject_bad_sec1_marker() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (mut server, _rpc, _reads) = rule_create_spy_server(sandbox.path()).await;
+        install_rule_proposer_toolset(&mut server, &sandbox.path().join("toolsets"));
+        seed_rule_create_verifier(sandbox.path());
+        save_rule_create_passkey(
+            sandbox.path(),
+            &server.profile_name_for_approval(),
+            0x02,
+            16,
+        );
+
+        let args = rule_create_test_args(vec![RuleCreateSignerArg::Webauthn {
+            credential_name: "laptop".to_owned(),
+        }]);
+        let expected = "signers[0].credential_name: public_key_sec1_b64 is not an uncompressed \
+                        SEC1 point (first byte must be 0x04)";
+
+        let ctx = parse_rule_context_arg(&args.context).unwrap();
+        let builder_err = build_rule_definition(&args, ctx, &server).unwrap_err();
+        let direct_err = server
+            .call_stellar_rule_create(args.clone())
+            .await
+            .unwrap_err();
+        let toolset_err = server
+            .call_stellar_toolset_invoke(toolset_rule_create_invoke_args("rule-proposer", &args))
+            .await
+            .unwrap_err();
+        for err in [builder_err, direct_err, toolset_err] {
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(err.message, expected);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn all_passkey_sources_reject_empty_credential_id() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (mut server, _rpc, _reads) = rule_create_spy_server(sandbox.path()).await;
+        install_rule_proposer_toolset(&mut server, &sandbox.path().join("toolsets"));
+        seed_rule_create_verifier(sandbox.path());
+        save_rule_create_passkey(sandbox.path(), &server.profile_name_for_approval(), 0x04, 0);
+
+        let args = rule_create_test_args(vec![RuleCreateSignerArg::Webauthn {
+            credential_name: "laptop".to_owned(),
+        }]);
+        let expected = "signers[0].credential_name: credential_id_b64url is empty \
+                        (corrupted credential store entry; delete and re-register)";
+
+        let ctx = parse_rule_context_arg(&args.context).unwrap();
+        let builder_err = build_rule_definition(&args, ctx, &server).unwrap_err();
+        let direct_err = server
+            .call_stellar_rule_create(args.clone())
+            .await
+            .unwrap_err();
+        let toolset_err = server
+            .call_stellar_toolset_invoke(toolset_rule_create_invoke_args("rule-proposer", &args))
+            .await
+            .unwrap_err();
+        for err in [builder_err, direct_err, toolset_err] {
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(err.message, expected);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn all_passkey_sources_enforce_key_and_id_bounds() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (mut server, _rpc, _reads) = rule_create_spy_server(sandbox.path()).await;
+        install_rule_proposer_toolset(&mut server, &sandbox.path().join("toolsets"));
+        seed_rule_create_verifier(sandbox.path());
+        let profile = server.profile_name_for_approval();
+
+        let mut valid_key = [0x55_u8; 65];
+        valid_key[0] = 0x04;
+        let valid_key_b64 = URL_SAFE_NO_PAD.encode(valid_key);
+
+        for id_len in [1_usize, 191_usize] {
+            let id = vec![0x66_u8; id_len];
+            let id_b64 = URL_SAFE_NO_PAD.encode(&id);
+            let expected_bytes = [valid_key.as_slice(), id.as_slice()].concat();
+            write_mcp_passkey_raw(
+                sandbox.path(),
+                &profile,
+                "laptop",
+                Some(&valid_key_b64),
+                &id_b64,
+            );
+
+            let args = rule_create_test_args(vec![RuleCreateSignerArg::Webauthn {
+                credential_name: "laptop".to_owned(),
+            }]);
+            let ctx = parse_rule_context_arg(&args.context).unwrap();
+            let (def, snapshot_signers, _) = build_rule_definition(&args, ctx, &server)
+                .expect("1-byte and 191-byte credential ids must be accepted");
+            assert_eq!(
+                def.signers[0],
+                ContextRuleSignerInput::External {
+                    verifier: parse_c_strkey_to_smart_account(TEST_C).unwrap(),
+                    pubkey_data: expected_bytes.clone(),
+                },
+                "MCP builder id_len={id_len}"
+            );
+            assert_eq!(
+                snapshot_signers[0].pubkey_data.as_ref(),
+                Some(&expected_bytes),
+                "MCP snapshot id_len={id_len}"
+            );
+        }
+
+        let id_16 = URL_SAFE_NO_PAD.encode([0x66_u8; 16]);
+        let id_192 = URL_SAFE_NO_PAD.encode([0x66_u8; 192]);
+        let key_64 = URL_SAFE_NO_PAD.encode([0x04_u8; 64]);
+        let key_66 = URL_SAFE_NO_PAD.encode([0x04_u8; 66]);
+        let key_padded = format!("{valid_key_b64}=");
+        let cases: [(&str, Option<&str>, &str, &str); 7] = [
+            (
+                "missing_key",
+                None,
+                &id_16,
+                "credential is missing public_key_sec1_b64 (delete and re-register)",
+            ),
+            (
+                "padded_key",
+                Some(&key_padded),
+                &id_16,
+                "public_key_sec1_b64 is not valid base64url",
+            ),
+            (
+                "nonalphabet_key",
+                Some("not*base64!"),
+                &id_16,
+                "public_key_sec1_b64 is not valid base64url",
+            ),
+            (
+                "key_64",
+                Some(&key_64),
+                &id_16,
+                "public_key_sec1_b64 decodes to 64 bytes, expected 65",
+            ),
+            (
+                "key_66",
+                Some(&key_66),
+                &id_16,
+                "public_key_sec1_b64 decodes to 66 bytes, expected 65",
+            ),
+            (
+                "malformed_id",
+                Some(&valid_key_b64),
+                "bad*id!",
+                "credential_id_b64url is not valid base64url",
+            ),
+            (
+                "id_192",
+                Some(&valid_key_b64),
+                &id_192,
+                "resolved pubkey_data is 257 bytes, max is 256 (OZ MAX_EXTERNAL_KEY_SIZE)",
+            ),
+        ];
+
+        for (label, key_b64, id_b64, text) in cases {
+            write_mcp_passkey_raw(sandbox.path(), &profile, "laptop", key_b64, id_b64);
+            let args = rule_create_test_args(vec![RuleCreateSignerArg::Webauthn {
+                credential_name: "laptop".to_owned(),
+            }]);
+            let expected = format!("signers[0].credential_name: {text}");
+            let direct_err = server
+                .call_stellar_rule_create(args.clone())
+                .await
+                .unwrap_err();
+            let toolset_err = server
+                .call_stellar_toolset_invoke(toolset_rule_create_invoke_args(
+                    "rule-proposer",
+                    &args,
+                ))
+                .await
+                .unwrap_err();
+            for err in [direct_err, toolset_err] {
+                assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{label}");
+                assert_eq!(err.message, expected, "{label}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn all_passkey_sources_use_shared_fault_text() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (mut server, _rpc, _reads) = rule_create_spy_server(sandbox.path()).await;
+        install_rule_proposer_toolset(&mut server, &sandbox.path().join("toolsets"));
+        seed_rule_create_verifier(sandbox.path());
+        let profile = server.profile_name_for_approval();
+
+        let mut valid_key = [0x55_u8; 65];
+        valid_key[0] = 0x04;
+        let valid_key_b64 = URL_SAFE_NO_PAD.encode(valid_key);
+        let mut bad_marker = [0x55_u8; 65];
+        bad_marker[0] = 0x02;
+        let bad_marker_b64 = URL_SAFE_NO_PAD.encode(bad_marker);
+        let key_64 = URL_SAFE_NO_PAD.encode([0x04_u8; 64]);
+        let id_16 = URL_SAFE_NO_PAD.encode([0x66_u8; 16]);
+        let id_192 = URL_SAFE_NO_PAD.encode([0x66_u8; 192]);
+
+        let seven_faults: [(&str, Option<&str>, &str, &str); 7] = [
+            (
+                "missing_key",
+                None,
+                &id_16,
+                "credential is missing public_key_sec1_b64 (delete and re-register)",
+            ),
+            (
+                "key_b64",
+                Some("not*base64!"),
+                &id_16,
+                "public_key_sec1_b64 is not valid base64url",
+            ),
+            (
+                "key_len",
+                Some(&key_64),
+                &id_16,
+                "public_key_sec1_b64 decodes to 64 bytes, expected 65",
+            ),
+            (
+                "marker",
+                Some(&bad_marker_b64),
+                &id_16,
+                "public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)",
+            ),
+            (
+                "id_b64",
+                Some(&valid_key_b64),
+                "bad*id!",
+                "credential_id_b64url is not valid base64url",
+            ),
+            (
+                "empty_id",
+                Some(&valid_key_b64),
+                "",
+                "credential_id_b64url is empty (corrupted credential store entry; delete and re-register)",
+            ),
+            (
+                "combined_len",
+                Some(&valid_key_b64),
+                &id_192,
+                "resolved pubkey_data is 257 bytes, max is 256 (OZ MAX_EXTERNAL_KEY_SIZE)",
+            ),
+        ];
+
+        for (label, key_b64, id_b64, text) in seven_faults {
+            write_mcp_passkey_raw(
+                sandbox.path(),
+                &profile,
+                "secret-cred-name",
+                key_b64,
+                id_b64,
+            );
+            for idx in [0_usize, 1_usize] {
+                let signers = if idx == 0 {
+                    vec![RuleCreateSignerArg::Webauthn {
+                        credential_name: "secret-cred-name".to_owned(),
+                    }]
+                } else {
+                    vec![
+                        RuleCreateSignerArg::Delegated {
+                            address: TEST_G.to_owned(),
+                        },
+                        RuleCreateSignerArg::Webauthn {
+                            credential_name: "secret-cred-name".to_owned(),
+                        },
+                    ]
+                };
+                let args = rule_create_test_args(signers);
+                let expected = format!("signers[{idx}].credential_name: {text}");
+                let direct_err = server
+                    .call_stellar_rule_create(args.clone())
+                    .await
+                    .unwrap_err();
+                let toolset_err = server
+                    .call_stellar_toolset_invoke(toolset_rule_create_invoke_args(
+                        "rule-proposer",
+                        &args,
+                    ))
+                    .await
+                    .unwrap_err();
+                for err in [direct_err, toolset_err] {
+                    assert_eq!(
+                        err.code,
+                        rmcp::model::ErrorCode::INVALID_PARAMS,
+                        "{label} idx={idx}"
+                    );
+                    assert_eq!(err.message, expected, "{label} idx={idx}");
+                    assert!(!err.message.contains("secret-cred-name"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn passkey_fault_precedence_is_shared() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (mut server, _rpc, _reads) = rule_create_spy_server(sandbox.path()).await;
+        install_rule_proposer_toolset(&mut server, &sandbox.path().join("toolsets"));
+        seed_rule_create_verifier(sandbox.path());
+        let profile = server.profile_name_for_approval();
+
+        let key_64_02 = {
+            let mut k = [0x55_u8; 64];
+            k[0] = 0x02;
+            URL_SAFE_NO_PAD.encode(k)
+        };
+        let key_65_02 = {
+            let mut k = [0x55_u8; 65];
+            k[0] = 0x02;
+            URL_SAFE_NO_PAD.encode(k)
+        };
+
+        for (label, key_b64, id_b64, expected_text) in [
+            (
+                "missing_key_before_bad_id",
+                None,
+                "bad*id!",
+                "credential is missing public_key_sec1_b64 (delete and re-register)",
+            ),
+            (
+                "len_before_marker_and_empty_id",
+                Some(key_64_02.as_str()),
+                "",
+                "public_key_sec1_b64 decodes to 64 bytes, expected 65",
+            ),
+            (
+                "marker_before_bad_id",
+                Some(key_65_02.as_str()),
+                "bad*id!",
+                "public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)",
+            ),
+        ] {
+            write_mcp_passkey_raw(sandbox.path(), &profile, "laptop", key_b64, id_b64);
+            let args = rule_create_test_args(vec![RuleCreateSignerArg::Webauthn {
+                credential_name: "laptop".to_owned(),
+            }]);
+            let expected = format!("signers[0].credential_name: {expected_text}");
+            let direct_err = server
+                .call_stellar_rule_create(args.clone())
+                .await
+                .unwrap_err();
+            let toolset_err = server
+                .call_stellar_toolset_invoke(toolset_rule_create_invoke_args(
+                    "rule-proposer",
+                    &args,
+                ))
+                .await
+                .unwrap_err();
+            for err in [direct_err, toolset_err] {
+                assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{label}");
+                assert_eq!(err.message, expected, "{label}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn malformed_passkey_sources_refuse_before_effects() {
+        use std::sync::atomic::Ordering;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (mut server, rpc, reads) = rule_create_spy_server(sandbox.path()).await;
+        install_rule_proposer_toolset(&mut server, &sandbox.path().join("toolsets"));
+        seed_rule_create_verifier(sandbox.path());
+        save_rule_create_passkey(
+            sandbox.path(),
+            &server.profile_name_for_approval(),
+            0x02,
+            16,
+        );
+
+        let args = rule_create_test_args(vec![RuleCreateSignerArg::Webauthn {
+            credential_name: "laptop".to_owned(),
+        }]);
+        let expected = "signers[0].credential_name: public_key_sec1_b64 is not an uncompressed \
+                        SEC1 point (first byte must be 0x04)";
+
+        // Direct route: zero keyring reads, zero RPC, no audit log, no approval writes.
+        reads.store(0, Ordering::SeqCst);
+        let direct_err = server
+            .call_stellar_rule_create(args.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(direct_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(direct_err.message, expected);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(rpc.received_requests().await.unwrap().is_empty());
+        assert!(
+            !sandbox
+                .path()
+                .join("audit")
+                .join("rule-create.jsonl")
+                .exists()
+        );
+        assert!(approval_dir_is_empty(&sandbox.path().join("approvals")));
+
+        // Toolset route: account for outer admission (0 reads/RPC on ungated
+        // testnet toolset) and assert zero added effects after handoff.
+        let before_reads = reads.load(Ordering::SeqCst);
+        let before_reqs = rpc.received_requests().await.unwrap().len();
+        let toolset_err = server
+            .call_stellar_toolset_invoke(toolset_rule_create_invoke_args("rule-proposer", &args))
+            .await
+            .unwrap_err();
+        assert_eq!(toolset_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(toolset_err.message, expected);
+        assert_eq!(reads.load(Ordering::SeqCst) - before_reads, 0);
+        assert_eq!(
+            rpc.received_requests().await.unwrap().len() - before_reqs,
+            0
+        );
+        assert!(
+            !sandbox
+                .path()
+                .join("audit")
+                .join("rule-create.jsonl")
+                .exists()
+        );
+        assert!(approval_dir_is_empty(&sandbox.path().join("approvals")));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn malformed_context_refuses_before_effects() {
+        use std::sync::atomic::Ordering;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let (mut server, rpc, reads) = rule_create_spy_server(sandbox.path()).await;
+        install_rule_proposer_toolset(&mut server, &sandbox.path().join("toolsets"));
+
+        let mut args = rule_create_test_args(vec![RuleCreateSignerArg::Delegated {
+            address: TEST_G.to_owned(),
+        }]);
+        args.context = "CREDMARKER7".to_owned();
+        let expected = format!("unknown context; {CONTEXT_GRAMMAR}");
+
+        reads.store(0, Ordering::SeqCst);
+        let direct_err = server
+            .call_stellar_rule_create(args.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(direct_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(direct_err.message, expected);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(rpc.received_requests().await.unwrap().is_empty());
+        assert!(
+            !sandbox
+                .path()
+                .join("audit")
+                .join("rule-create.jsonl")
+                .exists()
+        );
+        assert!(approval_dir_is_empty(&sandbox.path().join("approvals")));
+
+        let before_reads = reads.load(Ordering::SeqCst);
+        let before_reqs = rpc.received_requests().await.unwrap().len();
+        let toolset_err = server
+            .call_stellar_toolset_invoke(toolset_rule_create_invoke_args("rule-proposer", &args))
+            .await
+            .unwrap_err();
+        assert_eq!(toolset_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(toolset_err.message, expected);
+        assert_eq!(reads.load(Ordering::SeqCst) - before_reads, 0);
+        assert_eq!(
+            rpc.received_requests().await.unwrap().len() - before_reqs,
+            0
+        );
+        assert!(
+            !sandbox
+                .path()
+                .join("audit")
+                .join("rule-create.jsonl")
+                .exists()
+        );
+        assert!(approval_dir_is_empty(&sandbox.path().join("approvals")));
+    }
+
+    async fn call_tool_over_duplex(
+        server: WalletServer,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        use rmcp::ServiceExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let (client_side, server_side) = tokio::io::duplex(1 << 20);
+        let (server_read, server_write) = tokio::io::split(server_side);
+        tokio::spawn(async move {
+            let service = server
+                .serve((server_read, server_write))
+                .await
+                .expect("MCP server initializes");
+            let _ = service.waiting().await;
+        });
+
+        let (read, mut write) = tokio::io::split(client_side);
+        let mut lines = BufReader::new(read).lines();
+
+        async fn send(
+            w: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            msg: serde_json::Value,
+        ) {
+            let mut buf = serde_json::to_vec(&msg).unwrap();
+            buf.push(b'\n');
+            w.write_all(&buf).await.unwrap();
+            w.flush().await.unwrap();
+        }
+
+        send(
+            &mut write,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "rule-create-admission-test", "version": "0" },
+                }
+            }),
+        )
+        .await;
+        loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == serde_json::json!(1) {
+                assert!(msg.get("result").is_some(), "initialize failed: {msg}");
+                break;
+            }
+        }
+        send(
+            &mut write,
+            serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+        send(
+            &mut write,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": arguments }
+            }),
+        )
+        .await;
+        loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == serde_json::json!(2) {
+                return msg;
+            }
+        }
+    }
+
+    fn tool_result_error_code(result: &CallToolResult) -> Option<String> {
+        let content = result.content.first()?;
+        let text = content.as_text()?;
+        let val: serde_json::Value = serde_json::from_str(&text.text).ok()?;
+        val["error"]["code"].as_str().map(str::to_owned)
+    }
+
+    /// Mainnet (in both feature states), halted profiles, protected-testnet
+    /// profiles, and toolset outer admission refuse before passkey metadata or
+    /// context validation runs.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn passkey_sources_keep_admission_first() {
+        use stellar_agent_core::profile::ProtectionSetting;
+        use stellar_agent_core::profile::halt::{HaltMarker, write_halt};
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        keyring_mock::install().unwrap();
+        seed_rule_create_verifier(sandbox.path());
+
+        let mut bad_args = rule_create_test_args(vec![RuleCreateSignerArg::Webauthn {
+            credential_name: "laptop".to_owned(),
+        }]);
+        bad_args.context = "CREDMARKER7".to_owned();
+
+        // 1. Direct testnet server with requested `chain_id = stellar:mainnet`
+        //    refuses `network.mainnet_write_forbidden` before context/passkey work.
+        {
+            let (server, _dir) = test_server();
+            save_rule_create_passkey(
+                sandbox.path(),
+                &server.profile_name_for_approval(),
+                0x02,
+                16,
+            );
+            let mut mainnet_req = bad_args.clone();
+            mainnet_req.chain_id = "stellar:mainnet".to_owned();
+            let err = server
+                .call_stellar_rule_create(mainnet_req)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(
+                err.message.contains("network.mainnet_write_forbidden"),
+                "{}",
+                err.message
+            );
+        }
+
+        // 2. Direct mainnet server refuses `network.mainnet_write_forbidden`
+        //    in both feature states before context/passkey work.
+        {
+            let mainnet_name = stellar_agent_test_support::profile_fixtures::unique_profile_name(
+                "rule-create-mainnet",
+            );
+            let mut mainnet_profile =
+                Profile::builder_mainnet("https://127.0.0.1:9", "svc", TEST_G, "n-svc", "n-acct")
+                    .with_profile_name(mainnet_name.clone())
+                    .with_noop_engine()
+                    .build();
+            mainnet_profile.audit_log_path = sandbox.path().join("audit").join("mainnet.jsonl");
+            save_rule_create_passkey(sandbox.path(), &mainnet_name, 0x02, 16);
+            let mut server = WalletServer::new(mainnet_profile).unwrap();
+            install_rule_proposer_toolset(&mut server, &sandbox.path().join("toolsets"));
+
+            let res = server
+                .call_stellar_rule_create(bad_args.clone())
+                .await
+                .unwrap();
+            assert_eq!(res.is_error, Some(true));
+            assert_eq!(
+                tool_result_error_code(&res).as_deref(),
+                Some("network.mainnet_write_forbidden")
+            );
+
+            // Toolset route on mainnet without a signed policy refuses at the
+            // dispatcher's outer policy gate before reaching rule-create
+            // context/passkey validation.
+            let ts_res = server
+                .call_stellar_toolset_invoke(toolset_rule_create_invoke_args(
+                    "rule-proposer",
+                    &bad_args,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(ts_res.is_error, Some(true));
+            assert_eq!(
+                tool_result_error_code(&ts_res).as_deref(),
+                Some("policy.engine_required")
+            );
+        }
+
+        // 3. Toolset outer admission: uninstalled toolset and missing capability
+        //    refuse before handoff to rule-create validation.
+        {
+            let (mut server, _rpc, _reads) = rule_create_spy_server(sandbox.path()).await;
+            install_rule_proposer_toolset(&mut server, &sandbox.path().join("toolsets"));
+            save_rule_create_passkey(
+                sandbox.path(),
+                &server.profile_name_for_approval(),
+                0x02,
+                16,
+            );
+
+            let missing_err = server
+                .call_stellar_toolset_invoke(toolset_rule_create_invoke_args(
+                    "not-installed",
+                    &bad_args,
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(missing_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(
+                missing_err.message.contains("toolset.not_installed"),
+                "{}",
+                missing_err.message
+            );
+
+            let cap_err = server
+                .call_stellar_toolset_invoke(toolset_rule_create_invoke_args(
+                    "balance-only",
+                    &bad_args,
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(cap_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(
+                cap_err.message.contains("toolset.capability_not_declared"),
+                "{}",
+                cap_err.message
+            );
+        }
+
+        // 4. Halted testnet profile refuses `profile.halted` on both direct
+        //    JSON-RPC `tools/call` and toolset invoke before context/passkey work.
+        {
+            let (mut server, _rpc, _reads) = rule_create_spy_server(sandbox.path()).await;
+            install_rule_proposer_toolset(&mut server, &sandbox.path().join("toolsets"));
+            let halted_profile = server.profile_name_for_approval();
+            save_rule_create_passkey(sandbox.path(), &halted_profile, 0x02, 16);
+            let marker = HaltMarker::new(
+                "2026-10-31T12:00:00Z".to_owned(),
+                Some("rule creation refuses halted profiles".to_owned()),
+            )
+            .unwrap();
+            write_halt(sandbox.path(), &halted_profile, &marker).unwrap();
+
+            let ts_res = server
+                .call_stellar_toolset_invoke(toolset_rule_create_invoke_args(
+                    "rule-proposer",
+                    &bad_args,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(ts_res.is_error, Some(true));
+            assert_eq!(
+                tool_result_error_code(&ts_res).as_deref(),
+                Some("profile.halted")
+            );
+
+            let rpc_resp = call_tool_over_duplex(
+                server,
+                "stellar_rule_create",
+                rule_create_args_to_json(&bad_args),
+            )
+            .await;
+            assert_eq!(
+                rpc_resp["result"]["isError"],
+                serde_json::json!(true),
+                "{rpc_resp}"
+            );
+            let envelope: serde_json::Value =
+                serde_json::from_str(rpc_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(envelope["error"]["code"], "profile.halted");
+        }
+
+        // 5. Protected-testnet profile refuses at outer protection admission
+        //    (`profile.protected_writes_unavailable`) on JSON-RPC `tools/call`
+        //    before passkey/context validation.
+        {
+            let protected_name = stellar_agent_test_support::profile_fixtures::unique_profile_name(
+                "rule-create-protected",
+            );
+            let mut protected_profile = Profile::builder_testnet("svc", TEST_G, "n-svc", "n-acct")
+                .with_profile_name(protected_name.clone())
+                .rpc_url("https://127.0.0.1:9")
+                .protections(ProtectionSetting::MainnetEquivalent)
+                .with_noop_engine()
+                .build();
+            protected_profile.audit_log_path = sandbox.path().join("audit").join("protected.jsonl");
+            save_rule_create_passkey(sandbox.path(), &protected_name, 0x02, 16);
+            let server = WalletServer::new(protected_profile).unwrap();
+
+            let rpc_resp = call_tool_over_duplex(
+                server,
+                "stellar_rule_create",
+                rule_create_args_to_json(&bad_args),
+            )
+            .await;
+            assert_eq!(
+                rpc_resp["result"]["isError"],
+                serde_json::json!(true),
+                "{rpc_resp}"
+            );
+            let envelope: serde_json::Value =
+                serde_json::from_str(rpc_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(
+                envelope["error"]["code"],
+                stellar_agent_core::profile::protections::PROTECTED_WRITES_UNAVAILABLE_CODE,
+                "protected testnet outer admission must precede context/passkey parsing: {envelope}"
+            );
         }
     }
 }

@@ -68,7 +68,6 @@
 
 use std::time::Duration;
 
-use base64::Engine as _;
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use stellar_agent_core::audit_log::{ExecutableRefPin, WasmHashPin};
@@ -86,8 +85,8 @@ use stellar_agent_smart_account::managers::credentials::{
 use stellar_agent_smart_account::managers::rules::{
     ContextRuleDefinition, ContextRuleManager, ContextRuleManagerConfig, ContextRuleSignerInput,
     DELEGATED_SIGNER_ADDRESS_REASON, InstallRuleOutput, OZ_MAX_NAME_SIZE, OZ_MAX_POLICIES,
-    OZ_MAX_SIGNERS, PinStatus, RuleContext, RuleDefinitionError, SmartAccountAddress,
-    VerifyPinsResult as SaVerifyPinsResult, check_rule_signer_count,
+    OZ_MAX_SIGNERS, PinStatus, RuleContext, RuleContextSurface, RuleDefinitionError,
+    SmartAccountAddress, VerifyPinsResult as SaVerifyPinsResult, check_rule_signer_count,
     decode_context_type_from_scval, decode_policy_count_from_scval,
     parse_c_strkey_to_smart_account, parse_delegated_signer_address,
     parse_g_strkey_to_signer_address,
@@ -107,13 +106,13 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
-    CommonArgsView, CommonHandlerContext, ED25519_VERIFIER_ADDRESS_INVALID, ReadArgsView,
-    ReadHandlerContext, SignerSourceFlags, VERIFIER_REGISTRY_ADDRESS_INVALID,
+    CommonArgsView, CommonHandlerContext, ReadArgsView, ReadHandlerContext, SignerSourceFlags,
     construct_signers_manager_from_fields, impl_common_args_view, impl_read_args_view,
     load_command_profile, map_access_error, open_audit_writer_read_only, open_verifier_registry,
     validate_source_account,
 };
 use crate::commands::smart_account::list_rules as sa_list_rules;
+use crate::commands::smart_account::signers::{resolve_ed25519_source, resolve_webauthn_source};
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
 };
@@ -728,6 +727,73 @@ pub struct CreateResult {
     pub pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
 }
 
+/// Typed failure returned by [`build_rule_definition`] so `create_run` can
+/// render the fallback banner before mapping definition errors.
+#[derive(Debug)]
+enum CreateRuleBuildError {
+    Definition(RuleDefinitionError),
+    Wallet(WalletError),
+}
+
+/// Builds a validated [`ContextRuleDefinition`] from `smart-account rules
+/// create` arguments without touching handler context, audit, or network I/O.
+///
+/// Preserves signer-count checking before lookups, delegated -> WebAuthn ->
+/// Ed25519 grouping and repeated-flag order, and per-entry Ed25519 key-first
+/// validation via the shared CLI source resolvers.
+fn build_rule_definition(
+    args: &CreateArgs,
+    context: &NetworkContext,
+    profile_name: &str,
+) -> Result<ContextRuleDefinition, CreateRuleBuildError> {
+    let signer_total =
+        args.signer_delegated.len() + args.signer_webauthn.len() + args.signer_ed25519.len();
+    check_rule_signer_count(signer_total).map_err(CreateRuleBuildError::Definition)?;
+
+    // `smart-account rules create` does not currently support --policy flags; if/when
+    // added, the policy-cap-check site lands here with
+    // `kind: CapKind::Policy, max: OZ_MAX_POLICIES`.
+    let mut signers: Vec<ContextRuleSignerInput> = Vec::with_capacity(signer_total);
+
+    for s in &args.signer_delegated {
+        let address = parse_delegated_signer_for_rule(s).map_err(CreateRuleBuildError::Wallet)?;
+        signers.push(ContextRuleSignerInput::Delegated { address });
+    }
+    for credential_name in &args.signer_webauthn {
+        let (verifier, pubkey_data) =
+            resolve_webauthn_source(credential_name, context, profile_name)
+                .map_err(CreateRuleBuildError::Wallet)?;
+        signers.push(ContextRuleSignerInput::External {
+            verifier,
+            pubkey_data,
+        });
+    }
+    for hex_pubkey in &args.signer_ed25519 {
+        let (verifier, pubkey_data) =
+            resolve_ed25519_source(hex_pubkey, args.verifier.as_deref(), context)
+                .map_err(CreateRuleBuildError::Wallet)?;
+        signers.push(ContextRuleSignerInput::External {
+            verifier,
+            pubkey_data,
+        });
+    }
+
+    let valid_until = parse_valid_until(&args.valid_until).map_err(CreateRuleBuildError::Wallet)?;
+    // Parse the context grammar before any network setup so a malformed
+    // `--context` fails closed with no RPC round-trip.
+    let context_type = parse_rule_context(&args.context).map_err(CreateRuleBuildError::Wallet)?;
+
+    ContextRuleDefinition::new_checked(
+        context_type,
+        args.name.clone(),
+        valid_until,
+        signers,
+        vec![],
+        args.accept_no_delegated_fallback,
+    )
+    .map_err(CreateRuleBuildError::Definition)
+}
+
 async fn create_run(args: &CreateArgs) -> i32 {
     let request_id = new_request_id();
     let resolved = resolve_profile_name(args.profile());
@@ -757,238 +823,9 @@ async fn create_run(args: &CreateArgs) -> i32 {
         );
     }
 
-    let signer_total =
-        args.signer_delegated.len() + args.signer_webauthn.len() + args.signer_ed25519.len();
-    if let Err(error) = check_rule_signer_count(signer_total) {
-        return emit_error(
-            &WalletError::Validation(rule_definition_error(error)),
-            args.common.output,
-            &request_id,
-        );
-    }
-
-    let mut delegated_addresses: Vec<SmartAccountAddress> =
-        Vec::with_capacity(args.signer_delegated.len());
-    for s in &args.signer_delegated {
-        match parse_delegated_signer_for_rule(s) {
-            Ok(address) => delegated_addresses.push(address),
-            Err(e) => return emit_error(&e, args.common.output, &request_id),
-        }
-    }
-
-    // `smart-account rules create` does not currently support --policy flags; if/when
-    // added, the policy-cap-check site lands here with
-    // `kind: CapKind::Policy, max: OZ_MAX_POLICIES`.
-
-    // Build the combined signer list: delegated entries first, then external.
-    let delegated_count = args.signer_delegated.len() as u32;
-    let mut signers: Vec<ContextRuleSignerInput> =
-        Vec::with_capacity(args.signer_delegated.len() + args.signer_webauthn.len());
-
-    signers.extend(
-        delegated_addresses
-            .into_iter()
-            .map(|address| ContextRuleSignerInput::Delegated { address }),
-    );
-
-    // Resolve WebAuthn passkey signers → External entries.
-    let webauthn_count = args.signer_webauthn.len() as u32;
-    if !args.signer_webauthn.is_empty() {
-        // Load the VerifierRegistry to get the verifier contract address for
-        // this network (written by `smart-account deploy-webauthn-verifier`).
-        let verifier_registry = match open_verifier_registry() {
-            Ok(r) => r,
-            Err(e) => {
-                return emit_error(&e, args.common.output, &request_id);
-            }
-        };
-
-        let network_passphrase = context.network_passphrase();
-        let verifier_entry = match verifier_registry.webauthn_verifier_for(network_passphrase) {
-            Some(e) => e,
-            None => {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(
-                        "network: no WebAuthn verifier deployed; run: smart-account deploy-webauthn-verifier",
-                    )),
-                    args.common.output,
-                    &request_id,
-                );
-            }
-        };
-
-        let verifier_sc_addr = match parse_c_strkey_to_smart_account(&verifier_entry.address) {
-            Ok(addr) => addr,
-            Err(e) => {
-                return emit_error(
-                    &WalletError::SmartAccount {
-                        wire_code: e.wire_code(),
-                        message: VERIFIER_REGISTRY_ADDRESS_INVALID.to_owned(),
-                    },
-                    args.common.output,
-                    &request_id,
-                );
-            }
-        };
-
-        // Load the selected profile's passkeys registry read-only (no approval
-        // store needed).
-        let profile = resolved.name.clone();
-        if let Err(reason) = validate_path_component_ascii_safe(&profile) {
-            return emit_error(
-                &WalletError::Validation(ValidationError::address_check(format!(
-                    "the profile name is not a valid profile name: {reason}"
-                ))),
-                args.common.output,
-                &request_id,
-            );
-        }
-        // The "localhost" default satisfies the WebAuthn-2 §5.1.2 domain requirement.
-        let creds_mgr = match CredentialsManager::from_defaults_readonly(&profile, "localhost") {
-            Ok(m) => m,
-            Err(e) => {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(format!(
-                        "could not open passkeys registry: {e}"
-                    ))),
-                    args.common.output,
-                    &request_id,
-                );
-            }
-        };
-
-        for credential_name in &args.signer_webauthn {
-            let metadata = match creds_mgr.show(credential_name) {
-                Ok(m) => m,
-                Err(_) => {
-                    return emit_error(
-                        &WalletError::Validation(ValidationError::address_check(
-                            "--signer-webauthn names a passkey credential that cannot be read; `stellar-agent credentials list` shows the registered credentials",
-                        )),
-                        args.common.output,
-                        &request_id,
-                    );
-                }
-            };
-
-            let pubkey_data = match webauthn_signer_key_data(&metadata) {
-                Ok(data) => data,
-                Err(error) => {
-                    return emit_error(
-                        &WalletError::Validation(ValidationError::address_check(format!(
-                            "--signer-webauthn: {error}"
-                        ))),
-                        args.common.output,
-                        &request_id,
-                    );
-                }
-            };
-
-            signers.push(ContextRuleSignerInput::External {
-                verifier: verifier_sc_addr.clone(),
-                pubkey_data,
-            });
-        }
-    }
-
-    // Resolve first-class Ed25519 signers -> External entries.
-    //
-    // Encoded the same on-chain shape as `smart-account signers add
-    // --signer-ed25519`: OZ `Signer::External(verifier, key_data)` where
-    // `key_data` is the raw 32-byte public key.
-    let ed25519_count = args.signer_ed25519.len() as u32;
-    if !args.signer_ed25519.is_empty() {
-        let ed25519_verifier_c_strkey = if let Some(explicit) = &args.verifier {
-            explicit.clone()
-        } else {
-            let verifier_registry = match open_verifier_registry() {
-                Ok(r) => r,
-                Err(e) => {
-                    return emit_error(&e, args.common.output, &request_id);
-                }
-            };
-            let network_passphrase = context.network_passphrase();
-            match verifier_registry.ed25519_verifier_for(network_passphrase) {
-                Some(entry) => entry.address.clone(),
-                None => {
-                    return emit_error(
-                        &WalletError::Validation(ValidationError::address_check(
-                            "network: no Ed25519 verifier registered; run: smart-account deploy-ed25519-verifier (or pass --verifier)",
-                        )),
-                        args.common.output,
-                        &request_id,
-                    );
-                }
-            }
-        };
-        let ed25519_verifier_sc_addr =
-            match parse_c_strkey_to_smart_account(&ed25519_verifier_c_strkey) {
-                Ok(addr) => addr,
-                Err(e) => {
-                    return emit_error(
-                        &WalletError::SmartAccount {
-                            wire_code: e.wire_code(),
-                            message: ED25519_VERIFIER_ADDRESS_INVALID.to_owned(),
-                        },
-                        args.common.output,
-                        &request_id,
-                    );
-                }
-            };
-
-        for hex_pubkey in &args.signer_ed25519 {
-            let key_data = match hex::decode(hex_pubkey) {
-                Ok(b) => b,
-                Err(_) => {
-                    return emit_error(
-                        &WalletError::Validation(ValidationError::address_check(
-                            "--signer-ed25519 is not valid hex",
-                        )),
-                        args.common.output,
-                        &request_id,
-                    );
-                }
-            };
-            if key_data.len() != 32 {
-                return emit_error(
-                    &WalletError::Validation(ValidationError::address_check(format!(
-                        "--signer-ed25519 must decode to exactly 32 bytes (a raw Ed25519 \
-                             public key), got {} bytes",
-                        key_data.len()
-                    ))),
-                    args.common.output,
-                    &request_id,
-                );
-            }
-            signers.push(ContextRuleSignerInput::External {
-                verifier: ed25519_verifier_sc_addr.clone(),
-                pubkey_data: key_data,
-            });
-        }
-    }
-
-    let valid_until = match parse_valid_until(&args.valid_until) {
-        Ok(v) => v,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
-    };
-
-    // Parse the context grammar before any network setup so a malformed
-    // `--context` fails closed with no RPC round-trip.
-    let context_type = match parse_rule_context(&args.context) {
-        Ok(c) => c,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
-    };
-
-    let definition = match ContextRuleDefinition::new_checked(
-        context_type,
-        args.name.clone(),
-        valid_until,
-        signers,
-        vec![],
-        args.accept_no_delegated_fallback,
-    ) {
+    let definition = match build_rule_definition(args, &context, &resolved.name) {
         Ok(definition) => definition,
-        Err(error) => {
+        Err(CreateRuleBuildError::Definition(error)) => {
             if matches!(error, RuleDefinitionError::NoDelegatedFallback { .. }) {
                 // Print a stderr warning banner before the JSON refusal.
                 #[allow(
@@ -1017,7 +854,14 @@ async fn create_run(args: &CreateArgs) -> i32 {
                 &request_id,
             );
         }
+        Err(CreateRuleBuildError::Wallet(error)) => {
+            return emit_error(&error, args.common.output, &request_id);
+        }
     };
+    let delegated_count = args.signer_delegated.len() as u32;
+    let webauthn_count = args.signer_webauthn.len() as u32;
+    let ed25519_count = args.signer_ed25519.len() as u32;
+    let valid_until = definition.valid_until;
 
     // `create_run` builds its own context/manager here rather than going through
     // `prepare_write_context` because it has substantial pre-validation above.
@@ -3303,9 +3147,8 @@ fn parse_weighted_signer_flag(spec: &str) -> Result<(String, u32), WalletError> 
 }
 
 /// Resolves one `--weighted-signer-webauthn` credential name to the raw
-/// External-signer `key_data` bytes (`pubkey_65_bytes || credential_id_bytes`).
-/// This weighted-signer decoder remains separate from the checked rule-create
-/// credential decoder and does not provide its complete validation contract.
+/// External-signer `key_data` bytes (`pubkey_65_bytes || credential_id_bytes`)
+/// through the shared [`webauthn_signer_key_data`] validator.
 fn resolve_weighted_webauthn_key_data(
     creds_mgr: &CredentialsManager,
     credential_name: &str,
@@ -3314,42 +3157,11 @@ fn resolve_weighted_webauthn_key_data(
         WalletError::Validation(ValidationError::address_check("--weighted-signer-webauthn names a passkey credential that cannot be read; `stellar-agent credentials list` shows the registered credentials"))
     })?;
 
-    if metadata.public_key_sec1_b64.is_empty() {
-        return Err(WalletError::Validation(ValidationError::address_check(
-            "--weighted-signer-webauthn: credential is missing public_key_sec1_b64 (delete and re-register)",
-        )));
-    }
-
-    let pubkey_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&metadata.public_key_sec1_b64)
-        .map_err(|_| {
-            WalletError::Validation(ValidationError::address_check(
-                "--weighted-signer-webauthn: public_key_sec1_b64 is not valid base64url",
-            ))
-        })?;
-    if pubkey_bytes.len() != 65 {
-        return Err(WalletError::Validation(ValidationError::address_check(
-            format!(
-                "--weighted-signer-webauthn: public_key_sec1_b64 decodes to {} bytes, expected 65",
-                pubkey_bytes.len()
-            ),
-        )));
-    }
-
-    let credential_id_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&metadata.credential_id_b64url)
-        .map_err(|_| {
-            WalletError::Validation(ValidationError::address_check(
-                "--weighted-signer-webauthn: credential_id_b64url is not valid base64url",
-            ))
-        })?;
-
-    // pubkey_data = pubkey_65_bytes || credential_id_bytes, per the OZ
-    // `canonicalize_key` WebAuthn verifier convention. Must not be reordered.
-    let mut pubkey_data = Vec::with_capacity(65 + credential_id_bytes.len());
-    pubkey_data.extend_from_slice(&pubkey_bytes);
-    pubkey_data.extend_from_slice(&credential_id_bytes);
-    Ok(pubkey_data)
+    webauthn_signer_key_data(&metadata).map_err(|error| {
+        WalletError::Validation(ValidationError::address_check(format!(
+            "--weighted-signer-webauthn: {error}"
+        )))
+    })
 }
 
 /// Parses a `--valid-until <LEDGER | none>` arg.
@@ -3362,61 +3174,16 @@ fn parse_valid_until(s: &str) -> Result<Option<u32>, WalletError> {
         .map_err(|_| WalletError::Validation(ValidationError::ValidUntilInvalid))
 }
 
-/// Accepted `--context` grammar, embedded verbatim in every parse error so the
-/// operator sees the exact valid forms.
-const CONTEXT_GRAMMAR: &str = "accepted --context forms: 'default' (or omit the flag), \
-     'call-contract:<C-strkey>', 'create-contract:<64-hex-wasm-hash>'";
-
-/// Parses the `--context` flag into a [`RuleContext`].
-///
-/// Fail-closed: any value that is not `default`, a well-formed
-/// `call-contract:<C-strkey>`, or a well-formed
-/// `create-contract:<64-hex-wasm-hash>` is rejected before any network call.
-/// The C-strkey and the 32-byte wasm hash are validated here at parse time.
+/// Parses the `--context` flag into a [`RuleContext`] through
+/// [`RuleContext::parse_spec`], formatting failures with CLI `--context`
+/// wording.
 fn parse_rule_context(s: &str) -> Result<RuleContext, WalletError> {
-    let config_err = |reason: String| {
+    RuleContext::parse_spec(s).map_err(|error| {
         WalletError::Validation(ValidationError::ConfigInvalid {
             component: "--context",
-            reason,
+            reason: error.render_for(RuleContextSurface::CliFlag),
         })
-    };
-
-    if s.eq_ignore_ascii_case("default") {
-        return Ok(RuleContext::Default);
-    }
-
-    if let Some(strkey) = s.strip_prefix("call-contract:") {
-        let contract = parse_c_strkey_to_smart_account(strkey).map_err(|_| {
-            config_err(format!(
-                "call-contract target is not a valid C-strkey; {CONTEXT_GRAMMAR}"
-            ))
-        })?;
-        return Ok(RuleContext::CallContract { contract });
-    }
-
-    if let Some(hex_hash) = s.strip_prefix("create-contract:") {
-        if hex_hash.len() != 64 {
-            return Err(config_err(format!(
-                "create-contract wasm hash must be 64 hex chars (32 bytes), got {}; \
-                 {CONTEXT_GRAMMAR}",
-                hex_hash.len()
-            )));
-        }
-        let bytes = hex::decode(hex_hash).map_err(|_| {
-            config_err(format!(
-                "create-contract wasm hash is not valid hex; {CONTEXT_GRAMMAR}"
-            ))
-        })?;
-        let wasm_hash: [u8; 32] = bytes.try_into().map_err(|_| {
-            // Unreachable: a 64-char hex string decodes to exactly 32 bytes.
-            config_err(format!(
-                "create-contract wasm hash did not decode to 32 bytes; {CONTEXT_GRAMMAR}"
-            ))
-        })?;
-        return Ok(RuleContext::CreateContract { wasm_hash });
-    }
-
-    Err(config_err(format!("unknown context; {CONTEXT_GRAMMAR}")))
+    })
 }
 
 /// Builds a read-only [`ContextRuleManager`] (no signing, no divergence check).
@@ -3550,6 +3317,9 @@ mod tests {
 
     use super::*;
     use stellar_agent_test_support::rejected_value::{assert_refusal_text, capture_refusal};
+
+    const CONTEXT_GRAMMAR: &str = "accepted --context forms: 'default' (or omit the flag), \
+         'call-contract:<C-strkey>', 'create-contract:<64-hex-wasm-hash>'";
 
     #[test]
     fn valid_until_seed_input_is_not_echoed() {
@@ -6444,5 +6214,582 @@ mod tests {
             );
             assert_refusal_text(&error, &expected);
         });
+    }
+
+    fn write_passkeys_toml(
+        home: &std::path::Path,
+        profile: &str,
+        entries: &[(&str, Option<&str>, &str)],
+    ) {
+        let dir = home.join("passkeys");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut toml = String::new();
+        for (name, key_b64, id_b64) in entries {
+            toml.push_str("[[credentials]]\n");
+            toml.push_str(&format!("credential_name = \"{name}\"\n"));
+            toml.push_str(&format!("credential_id_b64url = \"{id_b64}\"\n"));
+            toml.push_str("rp_id = \"localhost\"\n");
+            toml.push_str("transports = \"\"\n");
+            toml.push_str("registered_at_unix_ms = 0\n");
+            if let Some(key) = key_b64 {
+                toml.push_str(&format!("public_key_sec1_b64 = \"{key}\"\n"));
+            }
+            toml.push('\n');
+        }
+        std::fs::write(dir.join(format!("{profile}.toml")), toml).unwrap();
+    }
+
+    fn build_err_to_wallet(err: CreateRuleBuildError) -> WalletError {
+        match err {
+            CreateRuleBuildError::Definition(def_err) => {
+                WalletError::Validation(rule_definition_error(def_err))
+            }
+            CreateRuleBuildError::Wallet(wallet_err) => wallet_err,
+        }
+    }
+
+    fn testnet_net_ctx(profile_name: &str) -> NetworkContext {
+        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            profile_name,
+            "svc",
+            profile_name,
+            "n-svc",
+            profile_name,
+        )
+        .build();
+        NetworkContext::from_profile(&profile)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cli_context_parser_delegates() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let c_bytes = [0x22_u8; 32];
+        let c_str = stellar_strkey::Contract(c_bytes)
+            .to_string()
+            .as_str()
+            .to_owned();
+        let wasm_hash = [0xab_u8; 32];
+        let lower_hex = hex::encode(wasm_hash);
+        let mixed_hex = format!("{}{}", &lower_hex[..32], lower_hex[32..].to_uppercase());
+
+        for spec in ["default", "DEFAULT", "DeFaUlT"] {
+            assert_eq!(parse_rule_context(spec).unwrap(), RuleContext::Default);
+        }
+        assert_eq!(
+            parse_rule_context(&format!("call-contract:{c_str}")).unwrap(),
+            RuleContext::CallContract {
+                contract: parse_c_strkey_to_smart_account(&c_str).unwrap(),
+            }
+        );
+        for hash_hex in [&lower_hex, &mixed_hex] {
+            assert_eq!(
+                parse_rule_context(&format!("create-contract:{hash_hex}")).unwrap(),
+                RuleContext::CreateContract { wasm_hash }
+            );
+        }
+
+        let cases = [
+            (
+                "CREDMARKER7".to_owned(),
+                format!("unknown context; {CONTEXT_GRAMMAR}"),
+                Some("CREDMARKER7"),
+            ),
+            (
+                " default".to_owned(),
+                format!("unknown context; {CONTEXT_GRAMMAR}"),
+                None,
+            ),
+            (
+                format!("call-contract:{SIMULATE_SENTINEL_G}"),
+                format!("call-contract target is not a valid C-strkey; {CONTEXT_GRAMMAR}"),
+                Some(SIMULATE_SENTINEL_G),
+            ),
+            (
+                format!("create-contract:{}", "a".repeat(63)),
+                format!(
+                    "create-contract wasm hash must be 64 hex chars (32 bytes), got 63; \
+                     {CONTEXT_GRAMMAR}"
+                ),
+                None,
+            ),
+            (
+                format!("create-contract:{}", "z".repeat(64)),
+                format!("create-contract wasm hash is not valid hex; {CONTEXT_GRAMMAR}"),
+                Some("zzzz"),
+            ),
+        ];
+
+        let net_ctx = testnet_net_ctx("ctx-check");
+        for (raw, expected_reason, secret_marker) in cases {
+            let direct_err = parse_rule_context(&raw).expect_err("parser must reject");
+            assert_eq!(direct_err.code(), "validation.config_invalid");
+            match &direct_err {
+                WalletError::Validation(ValidationError::ConfigInvalid { component, reason }) => {
+                    assert_eq!(*component, "--context");
+                    assert_eq!(reason, &expected_reason);
+                }
+                other => panic!("expected ConfigInvalid, got {other:?}"),
+            }
+
+            let parsed = CreateArgsHarness::parse_from([
+                "test",
+                "--account",
+                &c_str,
+                "--name",
+                "ctx-rule",
+                "--signer-delegated",
+                SIMULATE_SENTINEL_G,
+                "--context",
+                &raw,
+                "--signer-secret-env",
+                "__STELLAR_AGENT_RULES_TEST_DUMMY_VAR",
+            ]);
+            let builder_err = build_rule_definition(&parsed.args, &net_ctx, "ctx-check")
+                .expect_err("builder must reject invalid context");
+            let WalletError::Validation(ValidationError::ConfigInvalid { component, reason }) =
+                build_err_to_wallet(builder_err)
+            else {
+                panic!("builder must preserve ConfigInvalid for {raw:?}");
+            };
+            assert_eq!(component, "--context");
+            assert_eq!(reason, expected_reason);
+            if let Some(marker) = secret_marker {
+                assert!(
+                    !reason.contains(marker),
+                    "reason echoed raw marker {marker}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn rule_create_uses_shared_signer_sources() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use stellar_agent_smart_account::verifiers::VerifierRegistry;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let selected_profile = "ops-selected";
+        let net_ctx = testnet_net_ctx(selected_profile);
+
+        let w_testnet = contract_strkey(0x31);
+        let e_testnet = contract_strkey(0x41);
+        let e_override = contract_strkey(0x49);
+        let w_mainnet = contract_strkey(0x91);
+        let e_mainnet = contract_strkey(0x92);
+
+        let mut registry = VerifierRegistry::open_at(sandbox.path().join("networks.toml")).unwrap();
+        registry
+            .record_webauthn_verifier(net_ctx.network_passphrase(), w_testnet.clone(), "h1".into())
+            .unwrap();
+        registry
+            .record_ed25519_verifier(net_ctx.network_passphrase(), e_testnet.clone(), "h2".into())
+            .unwrap();
+        registry
+            .record_webauthn_verifier(
+                stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+                w_mainnet,
+                "h3".into(),
+            )
+            .unwrap();
+        registry
+            .record_ed25519_verifier(
+                stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+                e_mainnet,
+                "h4".into(),
+            )
+            .unwrap();
+        registry.persist().unwrap();
+
+        let make_key = |fill: u8| {
+            let mut key = [fill; 65];
+            key[0] = 0x04;
+            key
+        };
+        let key_a = make_key(0x51);
+        let id_a = [0x61_u8; 12];
+        let key_b = make_key(0x52);
+        let id_b = [0x62_u8; 20];
+        let decoy_key = make_key(0xee);
+        let decoy_id = [0xff_u8; 8];
+
+        let decoy_key_b64 = URL_SAFE_NO_PAD.encode(decoy_key);
+        let decoy_id_b64 = URL_SAFE_NO_PAD.encode(decoy_id);
+        write_passkeys_toml(
+            sandbox.path(),
+            "default",
+            &[
+                ("passkey-a", Some(&decoy_key_b64), &decoy_id_b64),
+                ("passkey-b", Some(&decoy_key_b64), &decoy_id_b64),
+            ],
+        );
+        let key_a_b64 = URL_SAFE_NO_PAD.encode(key_a);
+        let id_a_b64 = URL_SAFE_NO_PAD.encode(id_a);
+        let key_b_b64 = URL_SAFE_NO_PAD.encode(key_b);
+        let id_b_b64 = URL_SAFE_NO_PAD.encode(id_b);
+        write_passkeys_toml(
+            sandbox.path(),
+            selected_profile,
+            &[
+                ("passkey-a", Some(&key_a_b64), &id_a_b64),
+                ("passkey-b", Some(&key_b_b64), &id_b_b64),
+            ],
+        );
+
+        let del_c = contract_strkey(0x21);
+        let ed_key_1 = [0x71_u8; 32];
+        let ed_key_2 = [0x72_u8; 32];
+        let ed_hex_1 = hex::encode(ed_key_1);
+        let ed_hex_2 = hex::encode(ed_key_2);
+
+        for explicit_verifier in [None, Some(e_override.as_str())] {
+            let mut argv = vec![
+                "test",
+                "--account",
+                &del_c,
+                "--name",
+                "shared-sources",
+                "--signer-delegated",
+                SIMULATE_SENTINEL_G,
+                "--signer-delegated",
+                &del_c,
+                "--signer-webauthn",
+                "passkey-a",
+                "--signer-webauthn",
+                "passkey-b",
+                "--signer-ed25519",
+                &ed_hex_1,
+                "--signer-ed25519",
+                &ed_hex_2,
+                "--signer-secret-env",
+                "__STELLAR_AGENT_RULES_TEST_DUMMY_VAR",
+            ];
+            if let Some(v) = explicit_verifier {
+                argv.push("--verifier");
+                argv.push(v);
+            }
+            let parsed = CreateArgsHarness::parse_from(argv);
+            let def = build_rule_definition(&parsed.args, &net_ctx, selected_profile)
+                .expect("shared resolvers should build a valid definition");
+
+            let expected_ed_verifier =
+                parse_c_strkey_to_smart_account(explicit_verifier.unwrap_or(e_testnet.as_str()))
+                    .unwrap();
+            let expected_wa_verifier = parse_c_strkey_to_smart_account(&w_testnet).unwrap();
+            let expected_signers = vec![
+                ContextRuleSignerInput::Delegated {
+                    address: parse_delegated_signer_for_rule(SIMULATE_SENTINEL_G).unwrap(),
+                },
+                ContextRuleSignerInput::Delegated {
+                    address: parse_delegated_signer_for_rule(&del_c).unwrap(),
+                },
+                ContextRuleSignerInput::External {
+                    verifier: expected_wa_verifier.clone(),
+                    pubkey_data: [key_a.as_slice(), id_a.as_slice()].concat(),
+                },
+                ContextRuleSignerInput::External {
+                    verifier: expected_wa_verifier,
+                    pubkey_data: [key_b.as_slice(), id_b.as_slice()].concat(),
+                },
+                ContextRuleSignerInput::External {
+                    verifier: expected_ed_verifier.clone(),
+                    pubkey_data: ed_key_1.to_vec(),
+                },
+                ContextRuleSignerInput::External {
+                    verifier: expected_ed_verifier,
+                    pubkey_data: ed_key_2.to_vec(),
+                },
+            ];
+            assert_eq!(def.signers, expected_signers);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cli_production_builder_matches_install_fixture() {
+        use stellar_agent_smart_account::managers::rules::build_add_context_rule_args_for_test;
+        use stellar_agent_smart_account::verifiers::VerifierRegistry;
+        use stellar_agent_test_support::rule_install_fixture as fx;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let selected_profile = "fixture-profile";
+        let net_ctx = testnet_net_ctx(selected_profile);
+
+        let mut registry = VerifierRegistry::open_at(sandbox.path().join("networks.toml")).unwrap();
+        registry
+            .record_webauthn_verifier(
+                net_ctx.network_passphrase(),
+                fx::webauthn_verifier_strkey(),
+                "wa-hash".into(),
+            )
+            .unwrap();
+        registry
+            .record_ed25519_verifier(
+                net_ctx.network_passphrase(),
+                fx::ed25519_verifier_strkey(),
+                "ed-hash".into(),
+            )
+            .unwrap();
+        registry.persist().unwrap();
+
+        let key_b64 = fx::webauthn_public_key_sec1_b64url();
+        let id_b64 = fx::webauthn_credential_id_b64url();
+        write_passkeys_toml(
+            sandbox.path(),
+            selected_profile,
+            &[(fx::WEBAUTHN_CREDENTIAL_NAME, Some(&key_b64), &id_b64)],
+        );
+
+        let del_g = fx::delegated_account_strkey();
+        let del_c = fx::delegated_contract_strkey();
+        let ed_hex = fx::ed25519_public_key_hex();
+        let call_ctx = fx::call_contract_context_spec();
+        let create_ctx = fx::create_contract_context_spec();
+        let expiry_str = fx::EXPIRY_LEDGER.to_string();
+
+        let run_case = |context_spec: &str, valid_until: &str| {
+            let parsed = CreateArgsHarness::parse_from([
+                "test",
+                "--account",
+                &del_c,
+                "--name",
+                fx::RULE_NAME,
+                "--signer-delegated",
+                &del_g,
+                "--signer-delegated",
+                &del_c,
+                "--signer-webauthn",
+                fx::WEBAUTHN_CREDENTIAL_NAME,
+                "--signer-ed25519",
+                &ed_hex,
+                "--valid-until",
+                valid_until,
+                "--context",
+                context_spec,
+                "--signer-secret-env",
+                "__STELLAR_AGENT_RULES_TEST_DUMMY_VAR",
+            ]);
+            assert_eq!(parsed.args.verifier, None);
+            let def = build_rule_definition(&parsed.args, &net_ctx, selected_profile)
+                .expect("CLI production builder must accept the mixed-signer fixture");
+            build_add_context_rule_args_for_test(&def).unwrap()
+        };
+
+        let primary_actual = run_case(&call_ctx, &expiry_str);
+        let primary_expected = fx::expected_mixed_signer_install_args();
+        assert_eq!(primary_actual, primary_expected);
+        assert_eq!(
+            fx::encode_scvals_xdr(&primary_actual),
+            fx::encode_scvals_xdr(&primary_expected)
+        );
+
+        for (ctx_spec, expiry_arg, expected_ctx, expected_expiry) in [
+            (
+                call_ctx.as_str(),
+                "none",
+                fx::FixtureContext::CallContract(fx::DELEGATED_CONTRACT_BYTES),
+                None,
+            ),
+            ("default", "none", fx::FixtureContext::Default, None),
+            (
+                create_ctx.as_str(),
+                expiry_str.as_str(),
+                fx::FixtureContext::CreateContract(fx::CREATE_CONTRACT_WASM_HASH),
+                Some(fx::EXPIRY_LEDGER),
+            ),
+        ] {
+            let actual = run_case(ctx_spec, expiry_arg);
+            let expected = fx::expected_install_args_for(expected_ctx, expected_expiry);
+            assert_eq!(actual, expected, "context={ctx_spec}, expiry={expiry_arg}");
+            assert_eq!(
+                fx::encode_scvals_xdr(&actual),
+                fx::encode_scvals_xdr(&expected),
+                "XDR bytes for context={ctx_spec}, expiry={expiry_arg}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn all_passkey_sources_enforce_key_and_id_bounds() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use stellar_agent_smart_account::verifiers::VerifierRegistry;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile = "bounds-profile";
+        let net_ctx = testnet_net_ctx(profile);
+        let wa_verifier = contract_strkey(0x33);
+
+        let mut registry = VerifierRegistry::open_at(sandbox.path().join("networks.toml")).unwrap();
+        registry
+            .record_webauthn_verifier(
+                net_ctx.network_passphrase(),
+                wa_verifier.clone(),
+                "h".into(),
+            )
+            .unwrap();
+        registry.persist().unwrap();
+
+        let mut valid_key = [0x55_u8; 65];
+        valid_key[0] = 0x04;
+        let valid_key_b64 = URL_SAFE_NO_PAD.encode(valid_key);
+
+        for id_len in [1_usize, 191_usize] {
+            let id = vec![0x66_u8; id_len];
+            let id_b64 = URL_SAFE_NO_PAD.encode(&id);
+            let expected_bytes = [valid_key.as_slice(), id.as_slice()].concat();
+            write_passkeys_toml(
+                sandbox.path(),
+                profile,
+                &[("passkey", Some(&valid_key_b64), &id_b64)],
+            );
+
+            let parsed = CreateArgsHarness::parse_from([
+                "test",
+                "--account",
+                &wa_verifier,
+                "--name",
+                "bounds-ok",
+                "--signer-delegated",
+                SIMULATE_SENTINEL_G,
+                "--signer-webauthn",
+                "passkey",
+                "--signer-secret-env",
+                "__STELLAR_AGENT_RULES_TEST_DUMMY_VAR",
+            ]);
+            let def = build_rule_definition(&parsed.args, &net_ctx, profile)
+                .expect("1-byte and 191-byte credential ids must be accepted");
+            assert_eq!(
+                def.signers[1],
+                ContextRuleSignerInput::External {
+                    verifier: parse_c_strkey_to_smart_account(&wa_verifier).unwrap(),
+                    pubkey_data: expected_bytes.clone(),
+                },
+                "rules create id_len={id_len}"
+            );
+
+            let creds_mgr = CredentialsManager::from_defaults_readonly(profile, "localhost")
+                .expect("passkeys registry opens");
+            let weighted_bytes = resolve_weighted_webauthn_key_data(&creds_mgr, "passkey")
+                .expect("weighted add-policy must accept 1-byte and 191-byte credential ids");
+            assert_eq!(
+                weighted_bytes, expected_bytes,
+                "weighted add-policy id_len={id_len}"
+            );
+        }
+
+        let bad_marker = {
+            let mut k = [0x55_u8; 65];
+            k[0] = 0x02;
+            URL_SAFE_NO_PAD.encode(k)
+        };
+        let key_64 = URL_SAFE_NO_PAD.encode([0x04_u8; 64]);
+        let key_66 = URL_SAFE_NO_PAD.encode([0x04_u8; 66]);
+        let key_padded = format!("{valid_key_b64}=");
+        let id_16 = URL_SAFE_NO_PAD.encode([0x66_u8; 16]);
+        let id_192 = URL_SAFE_NO_PAD.encode([0x66_u8; 192]);
+
+        let fault_rows: [(&str, Option<&str>, &str, &str); 9] = [
+            (
+                "missing_key",
+                None,
+                &id_16,
+                "credential is missing public_key_sec1_b64 (delete and re-register)",
+            ),
+            (
+                "padded_key",
+                Some(&key_padded),
+                &id_16,
+                "public_key_sec1_b64 is not valid base64url",
+            ),
+            (
+                "nonalphabet_key",
+                Some("not*base64!"),
+                &id_16,
+                "public_key_sec1_b64 is not valid base64url",
+            ),
+            (
+                "key_64",
+                Some(&key_64),
+                &id_16,
+                "public_key_sec1_b64 decodes to 64 bytes, expected 65",
+            ),
+            (
+                "key_66",
+                Some(&key_66),
+                &id_16,
+                "public_key_sec1_b64 decodes to 66 bytes, expected 65",
+            ),
+            (
+                "bad_marker",
+                Some(&bad_marker),
+                &id_16,
+                "public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)",
+            ),
+            (
+                "bad_id",
+                Some(&valid_key_b64),
+                "bad*id!",
+                "credential_id_b64url is not valid base64url",
+            ),
+            (
+                "empty_id",
+                Some(&valid_key_b64),
+                "",
+                "credential_id_b64url is empty (corrupted credential store entry; delete and re-register)",
+            ),
+            (
+                "id_192",
+                Some(&valid_key_b64),
+                &id_192,
+                "resolved pubkey_data is 257 bytes, max is 256 (OZ MAX_EXTERNAL_KEY_SIZE)",
+            ),
+        ];
+
+        for (label, key_b64, id_b64, shared_text) in fault_rows {
+            write_passkeys_toml(sandbox.path(), profile, &[("passkey", key_b64, id_b64)]);
+
+            let parsed = CreateArgsHarness::parse_from([
+                "test",
+                "--account",
+                &wa_verifier,
+                "--name",
+                "bounds-bad",
+                "--signer-delegated",
+                SIMULATE_SENTINEL_G,
+                "--signer-webauthn",
+                "passkey",
+                "--signer-secret-env",
+                "__STELLAR_AGENT_RULES_TEST_DUMMY_VAR",
+            ]);
+            let create_err = build_err_to_wallet(
+                build_rule_definition(&parsed.args, &net_ctx, profile)
+                    .expect_err("rules create must refuse malformed passkey"),
+            );
+            assert_eq!(create_err.code(), "validation.address_invalid", "{label}");
+            assert_eq!(
+                create_err.to_string(),
+                format!("--signer-webauthn: {shared_text}"),
+                "rules create {label}"
+            );
+
+            let creds_mgr = CredentialsManager::from_defaults_readonly(profile, "localhost")
+                .expect("passkeys registry opens");
+            let weighted_err = resolve_weighted_webauthn_key_data(&creds_mgr, "passkey")
+                .expect_err("weighted add-policy must refuse malformed passkey");
+            assert_eq!(weighted_err.code(), "validation.address_invalid", "{label}");
+            assert_eq!(
+                weighted_err.to_string(),
+                format!("--weighted-signer-webauthn: {shared_text}"),
+                "weighted add-policy {label}"
+            );
+        }
     }
 }
