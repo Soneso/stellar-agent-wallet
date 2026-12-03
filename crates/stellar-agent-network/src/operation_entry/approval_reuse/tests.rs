@@ -9,6 +9,1046 @@ use super::*;
 use crate::policy_state::PersistedWindowStore;
 use stellar_agent_core::approval::{PendingApproval, mainnet_fixtures::MainnetConsentFixture};
 
+struct WinnerFixture {
+    fixture: MainnetConsentFixture,
+    profile: stellar_agent_core::profile::Profile,
+    window: PersistedWindowStore,
+    handle: OperationHandle,
+    entry: PendingApproval,
+    expected: ApprovalExpectation,
+}
+
+impl WinnerFixture {
+    fn new(kind: ApprovedKind, canonical: bool) -> Self {
+        Self::on_chain(kind, canonical, false)
+    }
+
+    fn on_chain(kind: ApprovedKind, canonical: bool, testnet: bool) -> Self {
+        use crate::policy_state::{
+            ApprovalRecorder, IntentSlot, OpenOutcome, OpenRequest, OperationAudit, OperationKind,
+            OperationRecorder, OperationTool,
+        };
+        struct Rows;
+        impl OperationAudit for Rows {
+            fn append(
+                &mut self,
+                _: stellar_agent_core::audit_log::AuditEntry,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let fixture = MainnetConsentFixture::new("producer");
+        let profile = if testnet {
+            stellar_agent_core::profile::Profile::builder_testnet_named(
+                "producer",
+                "stellar-agent-signer-producer",
+                "default",
+                "nonce",
+                "nonce",
+            )
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .build()
+        } else {
+            fixture.profile().clone()
+        };
+        let (entry, canonical_intent) = if canonical {
+            let (entry, intent) = fixture.intent_payment(300_000);
+            (entry, Some(intent))
+        } else {
+            (fixture.entry(kind, 300_000), None)
+        };
+        let expected = expectation(&entry, kind);
+        let envelope = match &entry.kind {
+            ApprovalKind::PaymentSimulated {
+                envelope_xdr_b64, ..
+            }
+            | ApprovalKind::ClaimSimulated {
+                envelope_xdr_b64, ..
+            }
+            | ApprovalKind::TrustlineSimulated {
+                envelope_xdr_b64, ..
+            } => Some(envelope_xdr_b64.clone()),
+            _ => None,
+        };
+        let intent = if let Some(intent) = canonical_intent {
+            IntentSlot::Canonical {
+                intent_digest: *intent.digest().as_bytes(),
+                intent: serde_json::to_value(intent).unwrap(),
+            }
+        } else if let ApprovalKind::X402Payment {
+            intent_digest,
+            asset,
+            payee,
+            amount,
+            ..
+        } = &entry.kind
+        {
+            IntentSlot::X402 {
+                intent_digest: *intent_digest,
+                intent: crate::policy_state::operations::X402Intent {
+                    network: "stellar:mainnet".into(),
+                    asset: asset.clone(),
+                    payer: MainnetConsentFixture::x402_payer(),
+                    pay_to: payee.clone(),
+                    amount: amount.clone(),
+                },
+            }
+        } else {
+            IntentSlot::Envelope {
+                intent_digest: [9; 32],
+                unsigned_envelope_sha256: expected.subject,
+                max_time: 0,
+            }
+        };
+        let window = PersistedWindowStore::at_path(fixture.home().join("winner.window"));
+        let (tool, operation_kind) = match kind {
+            ApprovedKind::Payment => (OperationTool::CliPay, OperationKind::Pay),
+            ApprovedKind::Claim => (OperationTool::CliClaim, OperationKind::Claim),
+            ApprovedKind::Trustline => (OperationTool::CliTrustline, OperationKind::Trustline),
+            ApprovedKind::X402Payment => {
+                (OperationTool::X402CreatePayment, OperationKind::X402Payment)
+            }
+            _ => unreachable!("serializable durable kind"),
+        };
+        let OpenOutcome::New(handle) =
+            OperationRecorder::new(&window, &profile, &mut Rows, "winner")
+                .open(&OpenRequest {
+                    business_id: Some(crate::policy_state::BusinessId::parse("winner").unwrap()),
+                    tool,
+                    kind: operation_kind,
+                    intent,
+                    envelope_xdr: envelope,
+                    prepared_decision: None,
+                    rule_ttl_ms: Some(300_000),
+                })
+                .unwrap()
+        else {
+            panic!("new operation")
+        };
+        ApprovalRecorder::new(&window, &profile, &mut Rows, "winner")
+            .open_pending(
+                handle.id(),
+                &super::super::pending_approval_facts(
+                    &entry,
+                    &handle,
+                    kind,
+                    expected.subject,
+                    300_000,
+                ),
+                stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
+            )
+            .unwrap();
+        let result = Self {
+            fixture,
+            profile,
+            window,
+            handle,
+            entry,
+            expected,
+        };
+        result.replace(result.entry.clone());
+        result
+    }
+
+    fn replace(&self, entry: PendingApproval) {
+        let mut inbox = PendingApprovalStore::open(self.fixture.store_path()).unwrap();
+        inbox.remove(&self.entry.approval_nonce).unwrap();
+        inbox.insert(entry, self.entry.created_at_unix_ms).unwrap();
+    }
+
+    fn change_record(&self, change: impl FnOnce(&mut serde_json::Value)) {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        const TAG_BYTES: usize = 32;
+        let bytes = std::fs::read(self.window.path()).unwrap();
+        let mut wire: serde_json::Value = serde_json::from_slice(&bytes[TAG_BYTES..]).unwrap();
+        change(&mut wire);
+        let mut changed = vec![0; TAG_BYTES];
+        changed.extend(serde_json::to_vec(&wire).unwrap());
+        std::fs::write(self.window.path(), changed).unwrap();
+        // Seal the edited fixture with a mock key and a supported numeric generation.
+        let coordinate = &self.profile.policy_window_state_key_id;
+        keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+            .unwrap()
+            .set_password(&URL_SAFE_NO_PAD.encode([8_u8; 32]))
+            .unwrap();
+        keyring_core::Entry::new(
+            &coordinate.service,
+            &format!("{}-generation", coordinate.account),
+        )
+        .unwrap()
+        .set_password(&wire["generation"].as_u64().unwrap().to_string())
+        .unwrap();
+        self.window.resign(&self.profile, &[8; 32]).unwrap();
+    }
+
+    fn validate(
+        &self,
+        now: u64,
+        interval: Option<(u64, u64)>,
+    ) -> Result<PendingApproval, ApprovalWinnerError> {
+        validate_approval_winner(
+            &mut PendingApprovalStore::open(self.fixture.store_path()).unwrap(),
+            &ApprovalStatus::new(&self.window, &self.profile),
+            &self.handle,
+            self.expected,
+            &AttestationBinding::new(self.fixture.name(), self.profile.chain_id.caip2_str()),
+            interval,
+            now,
+        )
+    }
+}
+
+fn assert_winner(kind: ApprovedKind, canonical: bool) {
+    let fx = WinnerFixture::new(kind, canonical);
+    let before = std::fs::read(fx.fixture.store_path()).unwrap();
+    for now in [fx.entry.created_at_unix_ms, fx.entry.expires_at_unix_ms - 1] {
+        let winner = fx.validate(now, None);
+        assert!(winner.is_ok(), "valid retained {kind:?} winner: {winner:?}");
+        assert_eq!(
+            serde_json::to_value(winner.unwrap()).unwrap(),
+            serde_json::to_value(&fx.entry).unwrap()
+        );
+    }
+    for now in [
+        fx.entry.created_at_unix_ms - 1,
+        fx.entry.expires_at_unix_ms,
+        fx.entry.expires_at_unix_ms + 1,
+    ] {
+        assert!(matches!(
+            fx.validate(now, None),
+            Err(ApprovalWinnerError::Inbox(ApprovalError::Expired))
+        ));
+    }
+    let now = fx.entry.created_at_unix_ms;
+    assert!(fx.validate(now, Some((now, now + 1))).is_ok());
+    for interval in [(now + 1, now + 2), (now - 1, now)] {
+        assert!(matches!(
+            fx.validate(now, Some(interval)),
+            Err(ApprovalWinnerError::Inbox(ApprovalError::Expired))
+        ));
+    }
+    assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+    for field in ["created", "expires", "subject_kind", "kind"] {
+        std::fs::write(fx.fixture.store_path(), &before).unwrap();
+        let mut entry = fx.entry.clone();
+        match field {
+            "created" => entry.created_at_unix_ms -= 1,
+            "expires" => entry.expires_at_unix_ms += 1,
+            "subject_kind" => {
+                entry.subject_kind = if canonical {
+                    SubjectKind::EnvelopeText
+                } else {
+                    SubjectKind::IntentDigest
+                }
+            }
+            "kind" => {
+                entry.kind = fx
+                    .fixture
+                    .entry(
+                        if kind == ApprovedKind::Claim {
+                            ApprovedKind::Payment
+                        } else {
+                            ApprovedKind::Claim
+                        },
+                        300_000,
+                    )
+                    .kind
+            }
+            _ => unreachable!(),
+        }
+        fx.replace(entry);
+        if kind == ApprovedKind::X402Payment && field == "subject_kind" {
+            // The wire codec rejects an intent-digest x402 payload before selection.
+            assert!(matches!(
+                PendingApprovalStore::open(fx.fixture.store_path()),
+                Err(ApprovalError::Toml { .. })
+            ));
+            continue;
+        }
+        let before = std::fs::read(fx.fixture.store_path()).unwrap();
+        assert!(
+            matches!(
+                fx.validate(now, None),
+                Err(ApprovalWinnerError::Inbox(
+                    ApprovalError::RecoveryInconsistent
+                ))
+            ),
+            "{field}"
+        );
+        assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+    }
+}
+
+macro_rules! winner {
+    ($name:ident, $kind:ident, $canonical:expr) => {
+        #[test]
+        #[serial_test::serial]
+        fn $name() {
+            assert_winner(ApprovedKind::$kind, $canonical);
+        }
+    };
+}
+winner!(winner_payment_envelope, Payment, false);
+winner!(winner_claim_envelope, Claim, false);
+winner!(winner_trustline_envelope, Trustline, false);
+winner!(winner_x402_envelope, X402Payment, false);
+winner!(winner_payment_canonical, Payment, true);
+
+fn winner_comparison(field: &str) {
+    let mut fx = WinnerFixture::new(ApprovedKind::Payment, false);
+    match field {
+        "kind" => {
+            fx.expected.kind = ApprovedKind::Claim;
+            fx.change_record(|wire| {
+                wire["approvals"]["records"][0]["kind"] = serde_json::json!("claim");
+            });
+        }
+        "record_kind" => fx.change_record(|wire| {
+            wire["approvals"]["records"][0]["kind"] = serde_json::json!("claim");
+        }),
+        "entry_convention" => {
+            let mut changed = fx.entry.clone();
+            changed.subject_kind = SubjectKind::IntentDigest;
+            fx.replace(changed);
+        }
+        "record_convention" => fx.change_record(|wire| {
+            wire["approvals"]["records"][0]["subject_kind"] =
+                serde_json::json!(SubjectKind::IntentDigest);
+        }),
+        "envelope" => {
+            let mut changed = fx.entry.clone();
+            let ApprovalKind::PaymentSimulated {
+                envelope_xdr_b64,
+                envelope_sha256_hex,
+                ..
+            } = &mut changed.kind
+            else {
+                unreachable!()
+            };
+            envelope_xdr_b64.push(' ');
+            fx.expected.subject =
+                stellar_agent_core::approval::subject::approval_subject_classic(envelope_xdr_b64);
+            *envelope_sha256_hex = stellar_agent_core::hex::encode(&fx.expected.subject);
+            fx.replace(changed);
+            fx.change_record(|wire| {
+                wire["approvals"]["records"][0]["subject"] =
+                    serde_json::json!(stellar_agent_core::hex::encode(&fx.expected.subject));
+            });
+        }
+        "subject" => {
+            fx.expected.subject = [7; 32];
+            fx.change_record(|wire| {
+                wire["approvals"]["records"][0]["subject"] =
+                    serde_json::json!(stellar_agent_core::hex::encode(&fx.expected.subject));
+            });
+        }
+        "record_subject" => fx.change_record(|wire| {
+            wire["approvals"]["records"][0]["subject"] = serde_json::json!("07".repeat(32));
+        }),
+        "intent" => fx.change_record(|wire| {
+            wire["approvals"]["records"][0]["intent_digest"] = serde_json::json!("07".repeat(32));
+            wire["operations"]["records"][0]["intent"]["envelope"]["intent_digest"] =
+                serde_json::json!("07".repeat(32));
+        }),
+        _ => unreachable!(),
+    }
+    let result = fx.validate(fx.entry.created_at_unix_ms, None);
+    assert!(
+        matches!(
+            result,
+            Err(ApprovalWinnerError::Inbox(
+                ApprovalError::RecoveryInconsistent
+            ))
+        ),
+        "{field}: {result:?}"
+    );
+}
+
+macro_rules! comparison_test {
+    ($name:ident, $field:literal) => {
+        #[test]
+        #[serial_test::serial]
+        fn $name() {
+            winner_comparison($field);
+        }
+    };
+}
+comparison_test!(winner_kind_only_mismatch, "kind");
+comparison_test!(winner_record_kind_mismatch, "record_kind");
+comparison_test!(winner_entry_convention_mismatch, "entry_convention");
+comparison_test!(winner_record_convention_mismatch, "record_convention");
+comparison_test!(winner_retained_envelope_mismatch, "envelope");
+comparison_test!(winner_expected_subject_mismatch, "subject");
+comparison_test!(winner_record_subject_mismatch, "record_subject");
+comparison_test!(winner_stale_handle_intent_mismatch, "intent");
+
+fn winner_wrong_scope(chain: bool) {
+    let mut fx = WinnerFixture::new(ApprovedKind::Payment, false);
+    let expected = if chain {
+        fx.profile.chain_id = stellar_agent_core::profile::caip2::Caip2::Testnet;
+        fx.profile.network_passphrase = fx.profile.chain_id.network_passphrase().into();
+        operation_refusal(crate::policy_state::WindowStoreError::ChainMismatch).code()
+    } else {
+        fx.profile.policy_owner_key_id =
+            stellar_agent_core::profile::KeyringEntryRef::default_owner_key("foreign");
+        "submission.record_unavailable"
+    };
+    let result = fx.validate(fx.entry.created_at_unix_ms, None);
+    assert!(
+        matches!(result, Err(ApprovalWinnerError::Durable(ref error)) if error.code() == expected),
+        "{result:?}"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_wrong_chain_refuses() {
+    winner_wrong_scope(true);
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_wrong_profile_refuses() {
+    winner_wrong_scope(false);
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_retry_keeps_uid_reason_and_ttl() {
+    use stellar_agent_core::{approval::store::PaymentRecoveryContext, policy::ApprovalRequest};
+    let mut fx = WinnerFixture::new(ApprovedKind::Payment, false);
+    fx.entry.reason = Some("original".into());
+    let policy = fx.fixture.current_policy();
+    let start = fx.entry.created_at_unix_ms;
+    let end = fx.entry.expires_at_unix_ms;
+    let context = PaymentRecoveryContext {
+        profile: fx.fixture.name(),
+        chain: fx.profile.chain_id,
+        requirements: fx.profile.protection_requirements(),
+        policy: &policy,
+        operation: Some((*fx.handle.id().as_bytes(), end + 600_000)),
+    };
+    let mut inbox = PendingApprovalStore::open(fx.fixture.store_path()).unwrap();
+    inbox.remove(&fx.entry.approval_nonce).unwrap();
+    inbox
+        .bind_payment(context, fx.entry.clone(), start)
+        .unwrap();
+    let before = std::fs::read(fx.fixture.store_path()).unwrap();
+    let retained = serde_json::to_value(&fx.entry).unwrap();
+    let original_uid = fx.entry.process_uid.as_str();
+    let distinct_uid = if original_uid == "2000" {
+        "2001"
+    } else {
+        "2000"
+    };
+    for (uid, reason, ttl) in [
+        (distinct_uid, "original", 300),
+        (original_uid, "different reason", 300),
+        (original_uid, "original", 600),
+    ] {
+        let retry = inbox
+            .recover_payment(
+                context,
+                fx.handle.envelope_xdr().unwrap(),
+                uid.into(),
+                start,
+                start + u64::from(ttl) * 1000,
+                start,
+                &ApprovalRequest::new("retry".into(), ttl).with_reason(reason.into()),
+                SubjectKind::EnvelopeText,
+            )
+            .unwrap();
+        assert_eq!(serde_json::to_value(retry).unwrap(), retained);
+    }
+    drop(inbox);
+    assert_eq!(
+        serde_json::to_value(fx.validate(start, None).unwrap()).unwrap(),
+        retained
+    );
+    assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_bad_recovery_link_refuses_before_expiry_write() {
+    use stellar_agent_core::approval::store::PaymentRecoveryContext;
+    let fx = WinnerFixture::new(ApprovedKind::Payment, false);
+    let policy = fx.fixture.current_policy();
+    let mut inbox = PendingApprovalStore::open(fx.fixture.store_path()).unwrap();
+    inbox.remove(&fx.entry.approval_nonce).unwrap();
+    inbox
+        .bind_payment(
+            PaymentRecoveryContext {
+                profile: fx.fixture.name(),
+                chain: fx.profile.chain_id,
+                requirements: fx.profile.protection_requirements(),
+                policy: &policy,
+                operation: Some((
+                    *fx.handle.id().as_bytes(),
+                    fx.entry.expires_at_unix_ms + 1000,
+                )),
+            },
+            fx.entry.clone(),
+            fx.entry.created_at_unix_ms,
+        )
+        .unwrap();
+    drop(inbox);
+    let path = fx.fixture.store_path();
+    let bytes = std::fs::read_to_string(&path).unwrap();
+    let original = stellar_agent_core::hex::encode(&fx.expected.subject);
+    // Break only the payload's stored envelope hash, leaving its recovery key intact.
+    let changed = bytes.replacen(
+        &format!("envelope_sha256_hex = \"{original}\""),
+        &format!("envelope_sha256_hex = \"{}\"", "00".repeat(32)),
+        1,
+    );
+    std::fs::write(&path, &changed).unwrap();
+    let result = fx.validate(fx.entry.expires_at_unix_ms, None);
+    assert!(
+        matches!(
+            result,
+            Err(ApprovalWinnerError::Inbox(
+                ApprovalError::RecoveryInconsistent
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), changed.as_bytes());
+}
+
+fn winner_interval(case: &str) {
+    let fx = WinnerFixture::new(ApprovedKind::Payment, false);
+    let start = fx.entry.created_at_unix_ms;
+    let end = fx.entry.expires_at_unix_ms;
+    let (now, interval) = match case {
+        "before" => (start - 1, None),
+        "end" => (end, None),
+        "caller_before" => (start, Some((start + 1, end))),
+        "caller_end" => (start, Some((start - 1, start))),
+        _ => unreachable!(),
+    };
+    let before = std::fs::read(fx.fixture.store_path()).unwrap();
+    assert!(
+        matches!(
+            fx.validate(now, interval),
+            Err(ApprovalWinnerError::Inbox(ApprovalError::Expired))
+        ),
+        "{case}"
+    );
+    assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+}
+
+macro_rules! interval_test {
+    ($name:ident, $case:literal) => {
+        #[test]
+        #[serial_test::serial]
+        fn $name() {
+            winner_interval($case);
+        }
+    };
+}
+interval_test!(winner_waiting_start, "before");
+interval_test!(winner_waiting_end, "end");
+interval_test!(winner_caller_start, "caller_before");
+interval_test!(winner_caller_end, "caller_end");
+
+#[test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+fn winner_uses_caller_clock_for_all_interval_checks() {
+    let fx = WinnerFixture::new(ApprovedKind::Payment, false);
+    let clock = crate::clock::set_now_ms_for_test(fx.entry.expires_at_unix_ms);
+    let before = std::fs::read(fx.fixture.store_path()).unwrap();
+    let winner = fx.validate(fx.entry.created_at_unix_ms, None);
+    assert!(
+        winner.is_ok(),
+        "reuse must use the caller's live clock: {winner:?}"
+    );
+    assert_eq!(winner.unwrap().approval_nonce, fx.entry.approval_nonce);
+    let selected = ApprovalStatus::new(&fx.window, &fx.profile)
+        .find_by_operation(fx.handle.id())
+        .unwrap()
+        .unwrap()
+        .record;
+    ApprovalStatus::new(&fx.window, &fx.profile)
+        .check_reuse(&selected, fx.entry.created_at_unix_ms)
+        .unwrap();
+    clock.set(fx.entry.created_at_unix_ms);
+    assert!(matches!(
+        fx.validate(fx.entry.expires_at_unix_ms, None),
+        Err(ApprovalWinnerError::Inbox(ApprovalError::Expired))
+    ));
+    assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+}
+
+#[test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+fn caller_interval_persists_binding_expiry_after_authenticated_consent() {
+    use crate::policy_state::approvals::{ConsentEvidenceDisableGuard, ConsentPayload, ConsentRow};
+    use crate::policy_state::{ApprovalRecorder, OperationAudit};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use stellar_agent_core::approval::{store::PaymentRecoveryContext, witness::verify_approval};
+    struct Rows;
+    impl OperationAudit for Rows {
+        fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let fx = WinnerFixture::new(ApprovedKind::Payment, false);
+    let _unenforced = ConsentEvidenceDisableGuard::new(fx.fixture.name(), ApprovedKind::Payment);
+    PendingApprovalStore::open(fx.fixture.store_path())
+        .unwrap()
+        .remove(&fx.entry.approval_nonce)
+        .unwrap();
+    let (mut inbox, blob) = fx.fixture.consent(&fx.entry);
+    let approved = inbox.get(&fx.entry.approval_nonce).unwrap().clone();
+    let receipt = approved.mainnet_presence.as_ref().unwrap().clone();
+    let attestation: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(blob.unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let policy = fx.fixture.current_policy();
+    let witness = verify_approval(
+        &inbox,
+        &fx.profile,
+        fx.fixture.name(),
+        &fx.entry.approval_nonce,
+        &attestation,
+        &fx.expected,
+        &policy,
+        receipt.verified_at_unix_ms(),
+    )
+    .unwrap();
+    let clock = crate::clock::set_now_ms_for_test(receipt.verified_at_unix_ms());
+    let record = ApprovalStatus::new(&fx.window, &fx.profile)
+        .find_by_operation(fx.handle.id())
+        .unwrap()
+        .unwrap()
+        .record;
+    let consent = ApprovalRecorder::new(&fx.window, &fx.profile, &mut Rows, "consent")
+        .record_consent(
+            record.id,
+            &witness,
+            &ConsentPayload::new(
+                attestation,
+                receipt,
+                fx.entry.process_uid.clone(),
+                ConsentRow::Written,
+            ),
+        )
+        .unwrap()
+        .record;
+    let execution_end = consent.consent.as_ref().unwrap().execution_expires_at_ms;
+    assert!(fx.entry.expires_at_unix_ms < execution_end);
+    inbox.remove(&fx.entry.approval_nonce).unwrap();
+    inbox
+        .bind_payment(
+            PaymentRecoveryContext {
+                profile: fx.fixture.name(),
+                chain: fx.profile.chain_id,
+                requirements: fx.profile.protection_requirements(),
+                policy: &policy,
+                operation: Some((*fx.handle.id().as_bytes(), execution_end + 1000)),
+            },
+            approved,
+            fx.entry.created_at_unix_ms,
+        )
+        .unwrap();
+    drop(inbox);
+    clock.set(fx.entry.expires_at_unix_ms);
+    let before = std::fs::read(fx.fixture.store_path()).unwrap();
+    assert!(
+        fx.validate(fx.entry.expires_at_unix_ms, None).is_ok(),
+        "authenticated execution recovery outlives waiting"
+    );
+    assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+    assert!(matches!(
+        fx.validate(
+            fx.entry.expires_at_unix_ms,
+            Some((fx.entry.created_at_unix_ms, fx.entry.expires_at_unix_ms))
+        ),
+        Err(ApprovalWinnerError::Inbox(ApprovalError::Expired))
+    ));
+    assert!(
+        matches!(
+            PendingApprovalStore::open(fx.fixture.store_path())
+                .unwrap()
+                .check_payment_recovery(&fx.entry.approval_nonce),
+            Err(ApprovalError::Expired)
+        ),
+        "payment caller expiry remains recorded despite authenticated consent"
+    );
+    assert_ne!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_terminal_payloads_keep_typed_refusals() {
+    for consumed in [false, true] {
+        let fx = WinnerFixture::new(ApprovedKind::Payment, false);
+        let mut inbox = PendingApprovalStore::open(fx.fixture.store_path()).unwrap();
+        if consumed {
+            inbox
+                .record_sent_consumption(
+                    &fx.entry.approval_nonce,
+                    &"01".repeat(32),
+                    stellar_agent_core::approval::ConsumedOutcome::Confirmed,
+                )
+                .unwrap();
+        } else {
+            inbox
+                .reject(
+                    &fx.entry.approval_nonce,
+                    fx.entry.created_at_unix_ms,
+                    300_000,
+                )
+                .unwrap();
+        }
+        drop(inbox);
+        let before = std::fs::read(fx.fixture.store_path()).unwrap();
+        let result = fx.validate(fx.entry.created_at_unix_ms, None);
+        assert!(if consumed {
+            matches!(
+                result,
+                Err(ApprovalWinnerError::Inbox(ApprovalError::Consumed))
+            )
+        } else {
+            matches!(
+                result,
+                Err(ApprovalWinnerError::Inbox(ApprovalError::Rejected))
+            )
+        });
+        assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_refuses_foreign_recovery_identity() {
+    recovery_identity(false, true);
+}
+
+#[test]
+#[serial_test::serial]
+fn foreign_recovery_refuses_before_expiry_persistence() {
+    recovery_identity(true, true);
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_accepts_matching_recovery_identity() {
+    recovery_identity(false, false);
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_persists_matching_binding_expiry() {
+    recovery_identity(true, false);
+}
+
+fn recovery_identity(expired: bool, foreign_binding: bool) {
+    use crate::policy_state::{
+        BusinessId, OpenOutcome, OpenRequest, OperationAudit, OperationKind, OperationRecorder,
+        OperationTool,
+    };
+    use stellar_agent_core::approval::store::PaymentRecoveryContext;
+    struct Rows;
+    impl OperationAudit for Rows {
+        fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let fx = WinnerFixture::new(ApprovedKind::Payment, false);
+    let OpenOutcome::New(foreign) =
+        OperationRecorder::new(&fx.window, &fx.profile, &mut Rows, "foreign")
+            .open(&OpenRequest {
+                business_id: Some(BusinessId::parse("foreign").unwrap()),
+                tool: OperationTool::CliPay,
+                kind: OperationKind::Pay,
+                intent: fx.handle.intent().clone(),
+                envelope_xdr: fx.handle.envelope_xdr().map(str::to_owned),
+                prepared_decision: None,
+                rule_ttl_ms: Some(300_000),
+            })
+            .unwrap()
+    else {
+        panic!("new foreign operation")
+    };
+    let policy = fx.fixture.current_policy();
+    let mut inbox = PendingApprovalStore::open(fx.fixture.store_path()).unwrap();
+    inbox.remove(&fx.entry.approval_nonce).unwrap();
+    inbox
+        .bind_payment(
+            PaymentRecoveryContext {
+                profile: fx.fixture.name(),
+                chain: fx.profile.chain_id,
+                requirements: fx.profile.protection_requirements(),
+                policy: &policy,
+                operation: Some((
+                    *(if foreign_binding {
+                        foreign.id()
+                    } else {
+                        fx.handle.id()
+                    })
+                    .as_bytes(),
+                    fx.entry.expires_at_unix_ms + 1000,
+                )),
+            },
+            fx.entry.clone(),
+            fx.entry.created_at_unix_ms,
+        )
+        .unwrap();
+    assert_ne!(fx.handle.id(), foreign.id());
+    assert!(
+        inbox
+            .check_payment_recovery(&fx.entry.approval_nonce)
+            .is_ok()
+    );
+    assert!(
+        inbox
+            .check_payment_recovery_at(&fx.entry.approval_nonce, fx.entry.created_at_unix_ms)
+            .is_ok()
+    );
+    drop(inbox);
+    let before = std::fs::read(fx.fixture.store_path()).unwrap();
+    let result = fx.validate(
+        if expired {
+            fx.entry.expires_at_unix_ms
+        } else {
+            fx.entry.created_at_unix_ms
+        },
+        None,
+    );
+    if !foreign_binding {
+        if expired {
+            assert!(matches!(
+                result,
+                Err(ApprovalWinnerError::Inbox(ApprovalError::Expired))
+            ));
+            assert_ne!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+        } else {
+            assert!(result.is_ok(), "a matching bound winner is reusable");
+            assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+        }
+        return;
+    }
+    assert!(
+        matches!(
+            result,
+            Err(ApprovalWinnerError::Inbox(
+                ApprovalError::RecoveryInconsistent
+            ))
+        ),
+        "a foreign recovery operation cannot become the durable winner; returned_success={}",
+        result.is_ok()
+    );
+    assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_protected_testnet_checks_current_origin() {
+    let mut fx = WinnerFixture::on_chain(ApprovedKind::Payment, false, true);
+    let now = fx.entry.created_at_unix_ms;
+    assert!(
+        fx.validate(now, None).is_ok(),
+        "actual-chain storage grants no witness"
+    );
+    let before = std::fs::read(fx.fixture.store_path()).unwrap();
+    fx.profile = stellar_agent_core::profile::Profile::builder_testnet_named(
+        "producer",
+        "stellar-agent-signer-producer",
+        "default",
+        "nonce",
+        "nonce",
+    )
+    .build();
+    assert!(
+        matches!(fx.validate(now, None), Err(ApprovalWinnerError::Durable(error))
+        if error.code() == operation_refusal(crate::policy_state::WindowStoreError::BusinessIdConflict).code())
+    );
+    assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_origin_refusal_precedes_revocation() {
+    use crate::policy_state::{ApprovalRecorder, OperationAudit};
+    struct Rows;
+    impl OperationAudit for Rows {
+        fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let mut fx = WinnerFixture::on_chain(ApprovedKind::Payment, false, true);
+    let id = ApprovalStatus::new(&fx.window, &fx.profile)
+        .find_by_operation(fx.handle.id())
+        .unwrap()
+        .unwrap()
+        .record
+        .id;
+    ApprovalRecorder::new(&fx.window, &fx.profile, &mut Rows, "winner")
+        .revoke(id)
+        .unwrap();
+    fx.profile = stellar_agent_core::profile::Profile::builder_testnet_named(
+        "producer",
+        "stellar-agent-signer-producer",
+        "default",
+        "nonce",
+        "nonce",
+    )
+    .build();
+    let before = std::fs::read(fx.fixture.store_path()).unwrap();
+    assert!(matches!(
+        fx.validate(fx.entry.created_at_unix_ms, None),
+        Err(ApprovalWinnerError::Durable(error))
+            if error.code() == "operation.business_id_conflict"
+    ));
+    assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_status_read_failure_preserves_payload() {
+    let fx = WinnerFixture::new(ApprovedKind::Payment, false);
+    let selected = ApprovalStatus::new(&fx.window, &fx.profile)
+        .find_by_operation(fx.handle.id())
+        .unwrap()
+        .unwrap()
+        .record;
+    let before = std::fs::read(fx.fixture.store_path()).unwrap();
+    std::fs::write(fx.window.path(), "invalid authenticated state").unwrap();
+    assert!(matches!(
+        fx.validate(fx.entry.created_at_unix_ms, None),
+        Err(ApprovalWinnerError::Durable(error))
+            if error.code() == "submission.record_unavailable"
+    ));
+    assert!(matches!(
+        ApprovalStatus::new(&fx.window, &fx.profile).check_reuse(&selected, fx.entry.created_at_unix_ms),
+        Err(error) if error.code() == "submission.record_unavailable"
+    ));
+    assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+    assert_eq!(
+        std::fs::read(fx.window.path()).unwrap(),
+        b"invalid authenticated state"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_missing_duplicate_and_domain_refuse() {
+    let fx = WinnerFixture::new(ApprovedKind::X402Payment, false);
+    let now = fx.entry.created_at_unix_ms;
+    let mut entry = fx.entry.clone();
+    let ApprovalKind::X402Payment { home_domain, .. } = &mut entry.kind else {
+        panic!("x402")
+    };
+    *home_domain = Some("other.example".to_owned());
+    fx.replace(entry);
+    assert!(matches!(
+        fx.validate(now, None),
+        Err(ApprovalWinnerError::Inbox(
+            ApprovalError::RecoveryInconsistent
+        ))
+    ));
+    fx.replace(fx.entry.clone());
+    let bytes = std::fs::read_to_string(fx.fixture.store_path()).unwrap();
+    let start = bytes.find("[[pending]]").unwrap();
+    std::fs::write(
+        fx.fixture.store_path(),
+        format!("{bytes}\n{}", &bytes[start..]),
+    )
+    .unwrap();
+    assert!(matches!(
+        fx.validate(now, None),
+        Err(ApprovalWinnerError::Inbox(
+            ApprovalError::RecoveryInconsistent
+        ))
+    ));
+    std::fs::write(fx.fixture.store_path(), bytes).unwrap();
+    PendingApprovalStore::open(fx.fixture.store_path())
+        .unwrap()
+        .remove(&fx.entry.approval_nonce)
+        .unwrap();
+    assert!(matches!(
+        fx.validate(now, None),
+        Err(ApprovalWinnerError::Durable(WalletError::Approval(
+            ApprovalFailure::NotFound { .. }
+        )))
+    ));
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_requires_durable_record() {
+    use crate::policy_state::{
+        BusinessId, OpenOutcome, OpenRequest, OperationAudit, OperationKind, OperationRecorder,
+        OperationTool,
+    };
+    struct Rows;
+    impl OperationAudit for Rows {
+        fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let fx = WinnerFixture::new(ApprovedKind::Payment, false);
+    let OpenOutcome::New(handle) =
+        OperationRecorder::new(&fx.window, &fx.profile, &mut Rows, "no-approval")
+            .open(&OpenRequest {
+                business_id: Some(BusinessId::parse("no-approval").unwrap()),
+                tool: OperationTool::CliPay,
+                kind: OperationKind::Pay,
+                intent: fx.handle.intent().clone(),
+                envelope_xdr: fx.handle.envelope_xdr().map(str::to_owned),
+                prepared_decision: None,
+                rule_ttl_ms: Some(300_000),
+            })
+            .unwrap()
+    else {
+        panic!("new operation")
+    };
+    let result = validate_approval_winner(
+        &mut PendingApprovalStore::open(fx.fixture.store_path()).unwrap(),
+        &ApprovalStatus::new(&fx.window, &fx.profile),
+        &handle,
+        fx.expected,
+        &binding(),
+        None,
+        fx.entry.created_at_unix_ms,
+    );
+    assert!(matches!(
+        result,
+        Err(ApprovalWinnerError::Durable(WalletError::Approval(
+            ApprovalFailure::NotFound { .. }
+        )))
+    ));
+}
+
+#[test]
+#[serial_test::serial]
+fn winner_refuses_non_value_payload() {
+    let fx = WinnerFixture::new(ApprovedKind::Payment, false);
+    let mut entry = fx.entry.clone();
+    entry.kind = PendingApproval::new_trustline_clawback_opt_in_pending(
+        "stellar:mainnet".into(),
+        "USD".into(),
+        stellar_agent_core::approval::mainnet_fixtures::TRUSTLINE_ISSUER.into(),
+        "1000".into(),
+        300_000,
+    )
+    .unwrap()
+    .kind;
+    fx.replace(entry);
+    assert!(matches!(
+        fx.validate(fx.entry.created_at_unix_ms, None),
+        Err(ApprovalWinnerError::Inbox(
+            ApprovalError::RecoveryInconsistent
+        ))
+    ));
+}
+
 thread_local! {
     static ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }

@@ -134,7 +134,8 @@ fn successful(output: &std::process::Output) {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_payment_crashes_preserve_recovery_at_every_durable_write() {
     if let Ok(root) = std::env::var("TOOLSET_PAYMENT_PROCESS_ROOT") {
@@ -480,7 +481,8 @@ async fn public_payment_crashes_preserve_recovery_at_every_durable_write() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_stale_process_gate_cannot_overwrite_a_competing_payment() {
     use std::io::{BufRead, Write};
@@ -704,7 +706,8 @@ async fn public_stale_process_gate_cannot_overwrite_a_competing_payment() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_noninclusion_after_restart_releases_only_the_original_payment() {
     if let Ok(root) = std::env::var("TOOLSET_PAYMENT_ABSENT_ROOT") {
@@ -927,7 +930,8 @@ async fn prove_absence(run: &Run) {
 /// `nonce.replayed` before any queue write. The entry is reachable once its
 /// operation resumes, here after proved non-inclusion.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_consumed_preparation_refuses_before_queueing() {
     let run = Run::with_recording("require_approval", "allow", &["propose-transaction", "sign-payment"],
@@ -993,7 +997,8 @@ async fn public_consumed_preparation_refuses_before_queueing() {
 /// proofless toolset commit in a fresh process therefore refuses
 /// `nonce.expired` before any queue write, and the agent prepares again.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_proofless_commit_in_a_fresh_process_refuses_before_queueing() {
     if let Ok(root) = std::env::var("TOOLSET_PAYMENT_RESTART_ROOT") {

@@ -14,6 +14,94 @@ const START: u64 = 1_800_000_000_000;
 const END: u64 = START + 1_001;
 const RETAIN: u64 = START + 10_000;
 
+fn selected_identity_case(case: &str) {
+    let fixture = MainnetConsentFixture::new("recovery");
+    let policy = fixture.current_policy();
+    let path = fixture.store_path();
+    let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+    let chain = if case == "no_operation" {
+        Caip2::Testnet
+    } else {
+        Caip2::Mainnet
+    };
+    let entry = store
+        .recover_payment(
+            PaymentRecoveryContext {
+                profile: "recovery",
+                chain,
+                requirements: ProtectionRequirements::derive(chain, None).unwrap(),
+                policy: &policy,
+                operation: (case != "no_operation").then_some(([7; 16], RETAIN)),
+            },
+            &envelope(),
+            "1000".into(),
+            START,
+            END,
+            START,
+            &ApprovalRequest::new("review".into(), 600),
+            SubjectKind::EnvelopeText,
+        )
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let mut nonce = entry.approval_nonce.as_str();
+    let mut profile = "recovery";
+    let mut expected_chain = chain;
+    let mut operation = [7; 16];
+    let mut subject = crate::approval::subject::approval_subject_classic(&envelope());
+    match case {
+        "profile" => profile = "foreign",
+        "chain" => expected_chain = Caip2::Testnet,
+        "operation" | "no_operation" => operation = [8; 16],
+        "subject" => subject = [9; 32],
+        "absent" => {
+            nonce = "different-nonce";
+            profile = "foreign";
+        }
+        "metadata" => {
+            let key = &mut store.payment_recovery[0].key;
+            key.policy_digest = [6; 32];
+            key.policy_sequence += 1;
+            key.version = None;
+            key.protections = None;
+        }
+        "matching" => {}
+        _ => panic!("case"),
+    }
+    let result =
+        store.check_payment_recovery_identity(nonce, profile, expected_chain, operation, subject);
+    if matches!(case, "profile" | "chain" | "operation" | "subject") {
+        assert!(
+            matches!(result, Err(ApprovalError::RecoveryInconsistent)),
+            "{case}"
+        );
+    } else {
+        assert!(result.is_ok(), "{case}: {result:?}");
+    }
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "identity validation is read-only"
+    );
+}
+
+macro_rules! selected_identity {
+    ($name:ident, $case:literal) => {
+        #[test]
+        #[serial_test::serial]
+        fn $name() {
+            selected_identity_case($case);
+        }
+    };
+}
+selected_identity!(selected_identity_profile, "profile");
+selected_identity!(selected_identity_chain, "chain");
+selected_identity!(selected_identity_operation, "operation");
+selected_identity!(selected_identity_subject, "subject");
+selected_identity!(selected_identity_absent, "absent");
+selected_identity!(selected_identity_without_operation, "no_operation");
+selected_identity!(selected_identity_ignores_policy_metadata, "metadata");
+selected_identity!(selected_identity_matching, "matching");
+
 #[test]
 #[serial_test::serial]
 fn recovery_retains_explicit_protection_in_every_entry() {

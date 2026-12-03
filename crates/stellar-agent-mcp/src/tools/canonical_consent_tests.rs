@@ -2,6 +2,242 @@ use super::*;
 
 #[test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+fn producer_clock_failures_precede_writes() {
+    use std::sync::Arc;
+    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+    use stellar_agent_core::timefmt::MockClock;
+    use stellar_agent_core::wallet::WalletLifecycleError;
+    let fixture = MainnetConsentFixture::new("producer-clock-failure");
+    let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
+    let fail = || {
+        Err(WalletLifecycleError::ClockError {
+            detail: "insertion clock unavailable".into(),
+            source: None,
+        })
+    };
+    server.set_clock_for_test(Arc::new(MockClock::new(fail)));
+    let called = std::cell::Cell::new(false);
+    let result = server
+        .payment_pending_approval(None, PolicyDecision::RequireApproval, (1, 2), |_| {
+            called.set(true);
+            Staged {
+                build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                    Err(ApprovalError::Rejected)
+                },
+                insert: |_: PendingApproval| Err(ApprovalError::Rejected),
+            }
+        })
+        .unwrap();
+    assert!(
+        matches!(result, Err(ApprovalError::Io { source, .. }) if source.to_string().contains("insertion clock unavailable"))
+    );
+    assert!(
+        !called.get(),
+        "payment clock failure precedes the writer and admission"
+    );
+    let core_clock =
+        stellar_agent_core::timefmt::test_clock::install(Arc::new(MockClock::new(fail)));
+    let result = server.classic_pending_approval(
+        None,
+        ApprovedKind::Claim,
+        PolicyDecision::RequireApproval,
+        |_| {
+            called.set(true);
+            Staged {
+                build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                    Err("builder ran".into())
+                },
+                insert: |_: PendingApproval| Err("insert ran".into()),
+            }
+        },
+    );
+    assert!(
+        matches!(result, Err(crate::tools::common::ToolError::Protocol(ref error)) if error.message.contains("approval.store_error: approval store insert: current time unavailable:") && error.message.contains("insertion clock unavailable"))
+    );
+    assert!(
+        !called.get(),
+        "classic clock failure precedes the writer and admission"
+    );
+    drop(core_clock);
+    let _network_clock = stellar_agent_network::clock::set_clock_error_for_test();
+    let result =
+        server.x402_pending_approval(None, [1; 32], PolicyDecision::RequireApproval, |_| {
+            called.set(true);
+            Staged {
+                build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                    Err(operation_entry::approval_requires_prepared())
+                },
+                insert: |_: PendingApproval| Err(operation_entry::approval_requires_prepared()),
+            }
+        });
+    assert_eq!(result.unwrap_err().code(), "wallet.clock_error");
+    assert!(
+        !called.get(),
+        "x402 clock failure precedes the writer and admission"
+    );
+    let path = server
+        .resolve_approval_dir()
+        .unwrap()
+        .join(format!("{}.toml", fixture.name()));
+    assert!(!path.exists(), "failed insertion clocks write no inbox");
+}
+
+#[test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+fn authenticated_x402_uses_captured_insertion_time() {
+    use std::sync::Arc;
+    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+    use stellar_agent_network::policy_state::{IntentSlot, OpenOutcome, OpenRequest};
+
+    for published in [false, true] {
+        let fixture = MainnetConsentFixture::new("authenticated-clock");
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name());
+        let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
+        use base64::Engine as _;
+        keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+            .unwrap()
+            .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([4_u8; 32]))
+            .unwrap();
+        let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
+        let _unpublished = (!published).then(|| {
+            stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(fixture.name())
+        });
+        let mut entry = fixture.entry(ApprovedKind::X402Payment, 300_000);
+        let ApprovalKind::X402Payment {
+            home_domain,
+            intent_digest,
+            asset,
+            payee,
+            amount,
+            ..
+        } = &mut entry.kind
+        else {
+            unreachable!()
+        };
+        *home_domain = Some("merchant.example".into());
+        let insertion_time = entry.created_at_unix_ms + 1;
+        let _network_clock = stellar_agent_network::clock::set_now_ms_for_test(insertion_time);
+        let subject =
+            stellar_agent_core::approval::subject::approval_subject_x402_authenticated(
+                intent_digest,
+                "merchant.example",
+            );
+        let opened = server
+            .with_operation_recorder(|recorder| {
+                recorder
+                    .open(&OpenRequest {
+                        business_id: Some(BusinessId::parse("authenticated-clock").unwrap()),
+                        tool: OperationTool::X402AuthenticatedPayment,
+                        kind: OperationKind::X402AuthenticatedPayment,
+                        intent: IntentSlot::X402 {
+                            intent_digest: *intent_digest,
+                            intent: stellar_agent_network::policy_state::X402Intent {
+                                network: "stellar:mainnet".into(),
+                                asset: asset.clone(),
+                                payer: MainnetConsentFixture::x402_payer(),
+                                pay_to: payee.clone(),
+                                amount: amount.clone(),
+                            },
+                        },
+                        envelope_xdr: None,
+                        prepared_decision: None,
+                        rule_ttl_ms: Some(300_000),
+                    })
+                    .map_err(operation_entry::operation_refusal)
+            })
+            .unwrap();
+        let OpenOutcome::New(handle) = opened else {
+            unreachable!()
+        };
+        server.set_clock_for_test(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+            || {
+                Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "server clock unavailable".into(),
+                        source: None,
+                    },
+                )
+            },
+        )));
+        let server = &server;
+        let produce = |expected_time| {
+            server.x402_pending_approval(
+                Some(&handle),
+                subject,
+                PolicyDecision::RequireApproval,
+                |now| {
+                    assert_eq!(
+                        now, expected_time,
+                        "authenticated writer receives the insertion clock"
+                    );
+                    Staged {
+                        build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                            Ok(entry.clone())
+                        },
+                        insert: move |entry| server.insert_x402_pending(entry, || Ok(now)),
+                    }
+                },
+            )
+        };
+        let fresh = produce(insertion_time).unwrap();
+        assert_eq!(
+            fresh.approval_nonce, entry.approval_nonce,
+            "fresh authenticated approval uses insertion time"
+        );
+        let retry = produce(insertion_time).unwrap();
+        assert_eq!(
+            retry.approval_nonce, fresh.approval_nonce,
+            "retry uses its network insertion time with a failed server clock"
+        );
+        let _core_clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || Ok(insertion_time)),
+        ));
+        let early = entry.created_at_unix_ms - 1;
+        let _early_network_clock = stellar_agent_network::clock::set_now_ms_for_test(early);
+        let error = produce(early).unwrap_err();
+        assert_eq!(error.code(), "approval.expired");
+    }
+}
+
+struct PublicX402;
+impl X402Adapter for PublicX402 {
+    fn run(
+        server: &WalletServer,
+        handle: &OperationHandle,
+        subject: [u8; 32],
+        staged: impl InboxWrite<Error = WalletError>,
+    ) -> Result<PendingApproval, WalletError> {
+        server.x402_pending_approval(
+            Some(handle),
+            subject,
+            PolicyDecision::RequireApproval,
+            |_now| staged,
+        )
+    }
+}
+
+#[test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+fn public_x402_adapter_validates_fresh_and_existing() {
+    retained_winner_adapter_with::<PublicX402>(ApprovedKind::X402Payment, false);
+}
+
+#[test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+fn public_x402_adapter_validates_competing_winner() {
+    retained_winner_adapter_with::<PublicX402>(ApprovedKind::X402Payment, true);
+}
+
+#[test]
+#[serial_test::serial(keyring)]
 #[serial_test::serial]
 fn canonical_shared_producer_consent_uses_full_subject() {
     use crate::tools::common::tests::mainnet::Fixture;
@@ -134,25 +370,23 @@ fn canonical_shared_producer_consent_uses_full_subject() {
             }
             _ => {}
         }
+        let overflow = server.built_classic_pending_approval(
+            Some(&handle),
+            intent.approved_kind(),
+            PolicyDecision::RequireApproval,
+            u64::MAX,
+            Ok(entry.clone()),
+        );
+        assert!(
+            matches!(overflow, Err(crate::tools::common::ToolError::Protocol(error)) if error.message.contains("approval waiting interval overflows"))
+        );
         let result = server
-            .classic_pending_approval(
+            .built_classic_pending_approval(
                 Some(&handle),
                 intent.approved_kind(),
                 PolicyDecision::RequireApproval,
-                crate::tools::business_entry::Staged {
-                    build: |stored: Option<&stellar_agent_core::approval::ClassicIntent>| {
-                        let mut entry = entry.clone();
-                        operation_entry::stage_pending(&mut entry, stored, 120_000).unwrap();
-                        Ok(entry)
-                    },
-                    insert: |entry: PendingApproval| {
-                        open_inbox(&path)
-                            .unwrap()
-                            .insert(entry.clone(), entry.created_at_unix_ms)
-                            .unwrap();
-                        Ok(entry)
-                    },
-                },
+                120_000,
+                Ok(entry.clone()),
             )
             .unwrap();
         let proof = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.attest(&result)));
@@ -252,7 +486,9 @@ fn failed_open_without_record_cleans_only_disposable_candidate() {
             None,
             PolicyDecision::RequireApproval,
             Unlinked::Replace,
-            |path, view, _| linked_entry(path, &view.record.nonce).map(Ok::<_, ApprovalError>),
+            |path, handle| {
+                server.linked_winner(path, handle, ApprovedKind::Payment, None, None, now)
+            },
             Staged {
                 build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
                     Ok(candidate.clone())
@@ -376,7 +612,11 @@ fn replace_preserves_bound_work_before_insert() {
         None,
         PolicyDecision::RequireApproval,
         Unlinked::Replace,
-        |path, view, _| linked_entry(path, &view.record.nonce).map(Ok::<_, &str>),
+        |path, handle| {
+            server
+                .linked_winner(path, handle, ApprovedKind::Payment, None, None, now)
+                .and_then(|entry| entry.map(Ok).map_err(|e| record_error(&e)))
+        },
         Staged {
             build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
                 let inbox = open_inbox(&path).unwrap();

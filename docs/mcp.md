@@ -447,7 +447,11 @@ A retried mainnet preparation, and a commit of an operation recorded with its
 exact envelope, use the retained envelope, including the original sequence.
 Repeated preparation of the same envelope under the same verified policy,
 profile, chain, and retained operation returns the original approval nonce and
-interval. An attestation already recorded on that approval stays unchanged.
+interval while the applicable approval interval is open. An attestation already
+recorded on that approval stays unchanged.
+A preparation retried before the retained approval interval starts leaves the inbox unchanged.
+`stellar_create_account`, `stellar_claim`, `stellar_trustline`, and both x402 tools return `approval.expired`.
+`stellar_pay` returns `policy.approval_required`.
 The preparation may issue a new protocol nonce for committing that envelope.
 A preparation tries the approval producer lock five times, with 20 milliseconds
 between attempts. If it stays held, preparation refuses with

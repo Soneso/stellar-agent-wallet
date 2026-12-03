@@ -52,7 +52,9 @@ use crate::policy_state::{
 use crate::submission_record::{AuditWriterHandle, OperationAttempt};
 
 mod approval_reuse;
-pub use approval_reuse::{ApprovalProducer, ProducerWait};
+pub use approval_reuse::{
+    ApprovalProducer, ApprovalWinnerError, ProducerWait, validate_approval_winner,
+};
 mod preparation;
 pub use preparation::{
     Preparation, approval_producer_lock, intent_for_consent, lookup_canonical, preparation_intent,
@@ -1750,6 +1752,8 @@ impl ConsentAdmission<'_> {
     /// facts govern a retry, never the retry's own facts. Each step after the
     /// open runs outside the window lock. A refusal keeps the committed
     /// record and any reservation.
+    /// Authenticated state, origin, live linkage and expiry are checked before
+    /// evidence initialization and again before reservation.
     ///
     /// # Errors
     ///
@@ -1779,6 +1783,7 @@ impl ConsentAdmission<'_> {
                 Err(error) => committed()?.ok_or(error)?.record,
             },
         };
+        status.check_reuse(&record, crate::clock::now_ms()?)?;
         let evidence_refusal = |error: WriterError| audit_writer_refusal(&name, &error);
         self.writer
             .initialize_consent_evidence()
@@ -1799,12 +1804,14 @@ impl ConsentAdmission<'_> {
     /// all agree. Before the reservation, each migration pin that a live
     /// authenticated grant's queued reference matches exactly is adopted.
     /// This path never initializes from absent ownership or evidence files.
+    /// Current approval state and expiry refuse before evidence adoption or reservation.
     ///
     /// # Errors
     /// Returns readiness, adoption, evidence and authenticated record
     /// refusals, including `approval.evidence_capacity`. Absent evidence
     /// refuses with `consent evidence not initialized`, and a migration pin
     /// that no grant adopts refuses with `unresolved migration pin`.
+    /// A missing approval record returns `internal.unexpected_state`.
     pub fn reacquire(
         store: &PersistedWindowStore,
         profile: &Profile,
@@ -1813,6 +1820,17 @@ impl ConsentAdmission<'_> {
         outbox: &AuditOutbox,
     ) -> Result<EvidenceReservation, WalletError> {
         let name = profile_name_for_approval(profile);
+        let status = ApprovalStatus::new(store, profile);
+        let record = status
+            .find_by_operation(operation)
+            .map_err(operation_refusal)?
+            .ok_or_else(|| {
+                WalletError::Internal(InternalError::UnexpectedState {
+                    detail: "the approval record to reacquire is missing".to_owned(),
+                })
+            })?
+            .record;
+        status.check_reuse(&record, crate::clock::now_ms()?)?;
         require_consent_evidence_inventory(store, profile, outbox)?;
         adopt_consent_evidence_pins(store, profile, outbox)?;
         let evidence_refusal = |error: WriterError| audit_writer_refusal(&name, &error);

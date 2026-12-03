@@ -803,25 +803,21 @@ impl WalletServer {
         // ── Persist pending approval if policy requires it ───────────────────
         let approval_block = if let DispatchOutcome::RequireApproval(approval) = &dispatch_outcome {
             let profile_name = self.profile_name_for_approval();
-            match self.classic_pending_approval(
+            match self.built_classic_pending_approval(
                 prepared.handle.as_ref(),
                 stellar_agent_core::approval::witness::ApprovedKind::Payment,
                 dispatch_outcome.audit_decision(),
-                super::business_entry::Staged {
-                    build: |intent: Option<&stellar_agent_core::approval::ClassicIntent>| {
-                        Self::send_pending_entry(
-                            &envelope_xdr,
-                            &args.destination,
-                            "XLM",
-                            starting_balance_stroops,
-                            total_fee_stroops,
-                            source_sequence.saturating_add(1),
-                            &approval.request,
-                            intent,
-                        )
-                    },
-                    insert: |entry| self.insert_classic_pending(&profile_name, entry),
-                },
+                u64::from(approval.request.ttl_seconds) * 1000,
+                Self::send_pending_entry(
+                    &envelope_xdr,
+                    &args.destination,
+                    "XLM",
+                    starting_balance_stroops,
+                    total_fee_stroops,
+                    source_sequence.saturating_add(1),
+                    &approval.request,
+                    None,
+                ),
             ) {
                 Ok(entry) => Some(json!({
                     "approval_nonce": entry.approval_nonce,

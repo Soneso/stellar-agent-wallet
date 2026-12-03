@@ -183,6 +183,7 @@ fn tombstone(fx: &mut Fx) {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn release_authority_follows_terminal_operation_states() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -220,6 +221,7 @@ fn release_authority_follows_terminal_operation_states() {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn terminal_release_requires_committed_authority() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -295,6 +297,7 @@ fn terminal_release_requires_committed_authority() {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn failed_release_keeps_the_committed_revocation() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -319,11 +322,16 @@ fn failed_release_keeps_the_committed_revocation() {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn release_retries_after_terminal_commit() {
-    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-    for queued in [false, true] {
+    use super::super::operations::{
+        IntentSlot, OpenOutcome, OpenRequest, OperationKind, OperationTool,
+    };
+
+    for (queued, admission) in [(false, false), (true, false), (false, true), (true, true)] {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let mut fx = Fx::new(300_000);
         let name = fx.fixture.name().to_owned();
         let _enabled = ConsentEvidenceEnforcementGuard::new(&name, ApprovedKind::Payment);
@@ -341,6 +349,30 @@ fn release_retries_after_terminal_commit() {
         // The process ends after the terminal commit and before any release.
         fx.recorder().revoke(id).unwrap();
         assert!(holds(&outbox, &id), "the terminal commit alone keeps proof");
+        let mut live_facts = fx.facts.clone();
+        live_facts.nonce = "live-admission".to_owned();
+        let OpenOutcome::New(live) =
+            OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "live")
+                .open(&OpenRequest {
+                    business_id: Some(BusinessId::parse("order-2").unwrap()),
+                    tool: OperationTool::CliPay,
+                    kind: OperationKind::Pay,
+                    intent: IntentSlot::Envelope {
+                        intent_digest: live_facts.intent_digest,
+                        unsigned_envelope_sha256: [1; 32],
+                        max_time: 0,
+                    },
+                    envelope_xdr: Some("AAAA".to_owned()),
+                    prepared_decision: None,
+                    rule_ttl_ms: Some(live_facts.rule_ttl_ms),
+                })
+                .unwrap()
+        else {
+            panic!("a new live operation");
+        };
+        fx.recorder()
+            .open_pending(live.id(), &live_facts, PolicyDecision::RequireApproval)
+            .unwrap();
         let held = WindowStoreLock::acquire_for(
             fx.store.path(),
             &fx.fixture.profile().policy_window_state_key_id,
@@ -364,21 +396,39 @@ fn release_retries_after_terminal_commit() {
             |_, _| panic!("the committed record is reused"),
             |_, _| Ok(()),
         );
-        drop(observed);
-        drop(held);
         assert_eq!(
             admitted.unwrap_err().code(),
-            "internal.unexpected_state",
+            "approval.revoked",
             "a revoked record admits no new request"
         );
-        assert_eq!(
-            *requests.lock().unwrap(),
-            0,
-            "release takes no window lock while another holder owns it"
+        assert!(
+            holds(&outbox, &id),
+            "refused admission leaves evidence unchanged"
         );
+        if admission {
+            ConsentAdmission {
+                store: &fx.store,
+                profile: fx.fixture.profile(),
+                writer: &mut writer,
+                outbox: &outbox,
+            }
+            .admit(
+                live.id(),
+                &live_facts,
+                |_, _| panic!("the live committed record is reused"),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        } else {
+            assert_eq!(
+                consent_evidence_maintenance(&fx.store, fx.fixture.profile()).unwrap(),
+                1,
+                "maintenance retries release after the terminal commit"
+            );
+        }
         assert!(
             !holds(&outbox, &id),
-            "the next admission releases the ended identity"
+            "admission or maintenance releases the ended identity"
         );
         assert!(
             holds(&outbox, &other),
@@ -389,10 +439,18 @@ fn release_retries_after_terminal_commit() {
             0,
             "a repeated sweep has nothing left to release"
         );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            0,
+            "release takes no window lock while another holder owns it"
+        );
+        drop(observed);
+        drop(held);
     }
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn maintenance_keeps_live_outcomes_and_reads_nothing_unenforced() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -453,6 +511,7 @@ fn maintenance_keeps_live_outcomes_and_reads_nothing_unenforced() {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn consent_floor_uses_current_authenticated_scope() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -514,6 +573,7 @@ fn consent_floor_uses_current_authenticated_scope() {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn mint_refreshes_floor_after_validation() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -727,6 +787,7 @@ fn continuation_after_floor(offset: i64) -> Result<MintedRecord, WindowStoreErro
 /// on a record of that kind decides at a floor above wall time, and
 /// maintenance reads the evidence.
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn every_enforced_kind_reads_the_floor() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -888,6 +949,7 @@ fn use_after_floor(
 /// past the floor succeeds; X402Payment is listed, so that half covers the
 /// x402 fixture's test opt-out, not a production state.
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn issued_authorization_cannot_outlive_the_floor() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

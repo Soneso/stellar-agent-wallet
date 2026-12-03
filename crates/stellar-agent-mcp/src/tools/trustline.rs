@@ -1163,26 +1163,22 @@ impl WalletServer {
         let approval_block =
             if let DispatchOutcome::RequireApproval(ref approval) = dispatch_outcome {
                 let profile_name = self.profile_name_for_approval();
-                match self.classic_pending_approval(
+                match self.built_classic_pending_approval(
                     prepared.handle.as_ref(),
                     stellar_agent_core::approval::witness::ApprovedKind::Trustline,
                     dispatch_outcome.audit_decision(),
-                    super::business_entry::Staged {
-                        build: |intent: Option<&stellar_agent_core::approval::ClassicIntent>| {
-                            Self::trustline_pending_entry(
-                                &envelope_xdr,
-                                &args.from,
-                                &resolved.code,
-                                &resolved.issuer,
-                                limit_stroops,
-                                total_fee_stroops,
-                                source_sequence.saturating_add(1),
-                                &approval.request,
-                                intent,
-                            )
-                        },
-                        insert: |entry| self.insert_classic_pending(&profile_name, entry),
-                    },
+                    u64::from(approval.request.ttl_seconds) * 1000,
+                    Self::trustline_pending_entry(
+                        &envelope_xdr,
+                        &args.from,
+                        &resolved.code,
+                        &resolved.issuer,
+                        limit_stroops,
+                        total_fee_stroops,
+                        source_sequence.saturating_add(1),
+                        &approval.request,
+                        None,
+                    ),
                 ) {
                     Ok(entry) => {
                         let approval_expires = entry.expires_at_unix_ms;

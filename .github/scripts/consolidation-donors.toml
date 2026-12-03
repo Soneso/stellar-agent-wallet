@@ -7,6 +7,7 @@ landed = [
   "approval-consumption-store",
   "approval-producer-exclusion",
   "approval-recovery-migration",
+  "approval-winner-validation",
   "audit-acquisition-core",
   "chain-aware-endpoint-probes",
   "checked-write-context",
@@ -58,7 +59,8 @@ change = [
   {key = "approval-consumption-store", depends = ["operation-provenance-storage"], change = "Share approval witness, durable and store consumption so spent authority survives collection, restore and restart."},
   {key = "approval-recovery-migration", depends = ["approval-consumption-store"], change = "Carry protection through approval recovery and version migration; wrong or ambiguous links refuse."},
   {key = "approval-producer-exclusion", depends = ["approval-recovery-migration"], change = "Share producer exclusion and authenticated disposable-orphan cleanup across approval producers."},
-  {key = "approval-reuse-orphans", depends = ["approval-producer-exclusion"], change = "Give approval reuse and orphan coordination one owner so concurrent reuse yields one authority."},
+  {key = "approval-winner-validation", depends = ["approval-producer-exclusion"], change = "Validate retained approval winners and refuse ended authority before evidence effects."},
+  {key = "approval-reuse-orphans", depends = ["approval-winner-validation"], change = "Give approval reuse and orphan coordination one owner so concurrent reuse yields one authority."},
   {key = "consent-publication", depends = ["audit-acquisition-core", "approval-reuse-orphans"], change = "Share the publication and consent transaction and the decision-time helper in both builds; a delivery failure blocks the signer."},
   {key = "passkey-chain-verification", depends = ["feature-independent-policy-verification", "approval-recovery-migration", "consent-publication"], change = "Verify passkey assertions and attestations against the actual chain, origin and credential."},
   {key = "local-consent-admission", depends = ["passkey-chain-verification"], change = "Apply protected admission to the core views, the approval UI listener and the approve commands; operator status stays exempt and non-consuming."},
@@ -163,6 +165,7 @@ scanner = [
   {suite = "crates/stellar-agent-anchor/src/sep6.rs", reads = ["sep6.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-anchor/tests/anchor_adversarial.rs", reads = ["../src/sep6.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-approval-remote/tests/signed_origin_listener.rs", reads = ["crates/stellar-agent-approval-remote/src/lib.rs", "crates/stellar-agent-approval-remote/src/tls.rs", "crates/stellar-agent-core/src/approval/presence.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-cli/src/commands/approve/revoke.rs", reads = ["../../../../stellar-agent-network/src/policy_state/approvals/lifecycle_tests.rs", "../../../../stellar-agent-network/src/policy_state/approvals/readiness_tests.rs", "../../common/canonical_consent_tests.rs", "revoke.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-cli/src/commands/policy_engine.rs", reads = ["../../../stellar-agent-mcp/src/tools/common.rs", "policy_engine.rs", "profile/add_counterparty.rs", "profile/enable_mainnet.rs", "profile/init.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-cli/src/commands/pool/init.rs", reads = ["init.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-cli/src/commands/profile/add_counterparty.rs", reads = ["add_counterparty.rs", "owner_seed.rs"], allowlists = {}},
@@ -204,8 +207,8 @@ scanner = [
 # inline module block. Each row names the file Rust loads and its class.
 module_form = [
   {file = "crates/stellar-agent-cli/src/commands/approve/run.rs", line = 1719, target = "crates/stellar-agent-cli/src/commands/approve/run/tests/durable/publication.rs", class = "test"},
-  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1211, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
-  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1213, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1226, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1228, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
   {file = "crates/stellar-agent-mpp/src/store.rs", line = 1801, target = "crates/stellar-agent-mpp/src/store/tests/generation.rs", class = "test"},
   {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6943, target = "crates/stellar-agent-network/src/policy_state/operations/tests/ephemeral.rs", class = "test"},
   {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6944, target = "crates/stellar-agent-network/src/policy_state/operations/tests/progress.rs", class = "test"},
@@ -710,6 +713,21 @@ retain = ["fn remove_orphans", "fn start_approval"]
 delegates_to = "remove_disposable_orphans"
 sequences = [["snapshot", "attestation_blob_b64", "remove"]]
 reason = "The original durable-approval-reuse row owns the baseline spans. These empty claims check cleanup only; winner validation and full reconciliation remain with that original owner."
+
+[[donor]]
+key = "approval-winner-validation"
+summary = "One validator for every returned durable approval winner."
+owner = "approval-winner-validation"
+deletes = "execution-approval-wrapper-removal"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/operation_entry/approval_reuse.rs", "crates/stellar-agent-network/src/operation_entry.rs", "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", "crates/stellar-agent-mcp/src/tools/business_entry.rs"]
+single = "validate_approval_winner"
+retain = ["fn linked_durable_start", "fn linked_winner"]
+delegates_to = "validate_approval_winner"
+sequences = [["check_payment_recovery_at"], ["record.kind", "entry.subject_kind", "record.subject_kind"]]
+reason = "The original durable-approval-reuse donor reserves the baseline claims. Empty claims check the validator and its retained surface delegates without overlapping that ownership."
 
 [[donor]]
 key = "policy-dispatch-adapters"

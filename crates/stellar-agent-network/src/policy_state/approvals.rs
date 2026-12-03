@@ -25,6 +25,7 @@ use stellar_agent_core::audit_log::{
     AuditOutbox, BindingCheck, EvidenceReservation, OutboxRowRef, PolicyDecision, WriterError,
     audit_writer_refusal,
 };
+use stellar_agent_core::error::ApprovalFailure;
 use stellar_agent_core::policy::state_lock::WindowStoreLock;
 use stellar_agent_core::profile::{
     Profile,
@@ -743,6 +744,41 @@ fn check_live(
     Ok(())
 }
 
+/// Checks current origin, terminal state, live linkage and the authenticated interval.
+fn check_reusable(
+    wire: &WireFile,
+    record: &WireApproval,
+    profile: &Profile,
+    now: u64,
+) -> Result<(), WalletError> {
+    let refusal = crate::operation_entry::operation_refusal;
+    check_origin(wire, record, profile).map_err(refusal)?;
+    match record.state {
+        ApprovalState::Revoked => {
+            return Err(WalletError::Approval(ApprovalFailure::Revoked {
+                detail: "the operation's approval has been revoked".to_owned(),
+            }));
+        }
+        ApprovalState::Consumed => {
+            return Err(WalletError::Approval(ApprovalFailure::Consumed {
+                detail: "the operation's approval has been consumed".to_owned(),
+            }));
+        }
+        ApprovalState::Pending => {}
+    }
+    check_live(wire, record, profile).map_err(refusal)?;
+    let start = record
+        .consent
+        .as_ref()
+        .map_or(record.created_at_ms, |c| c.consent_at_ms);
+    if now < start || now >= record.expiry() {
+        return Err(WalletError::Approval(ApprovalFailure::Expired {
+            detail: "the operation's approval interval has ended or has not started".to_owned(),
+        }));
+    }
+    Ok(())
+}
+
 /// Records approval changes under one window lock and one generation commit.
 #[derive(Debug)]
 pub struct ApprovalRecorder<'a> {
@@ -969,11 +1005,13 @@ impl<'a> ApprovalRecorder<'a> {
     ///
     /// # Errors
     ///
-    /// `internal.unexpected_state` for an absent, revoked, unlinked or
+    /// `internal.unexpected_state` for an absent, unlinked or
     /// different record, `submission.record_unavailable` for store
     /// failures, and the evidence refusals of
     /// [`AuditOutbox::reserve_evidence`], including
     /// `approval.evidence_capacity`.
+    /// Revoked, consumed and expired records return their approval refusal
+    /// before evidence changes, including when the caller holds an older view.
     /// Current requirements must match the protected opening origin;
     /// standard or changed protection returns `operation.business_id_conflict`.
     pub fn reserve_consent_evidence(
@@ -1000,23 +1038,19 @@ impl<'a> ApprovalRecorder<'a> {
         });
         let record = records(&wire)
             .iter()
-            .find(|r| {
-                r.id == id
-                    && r.operation_id == operation
-                    && r.facts() == *facts
-                    && r.state != ApprovalState::Revoked
-            })
+            .find(|r| r.id == id && r.operation_id == operation && r.facts() == *facts)
             .filter(|_| linked)
             .ok_or_else(|| {
                 refusal(unexpected(
                     "the committed approval does not match the admitted facts",
                 ))
             })?;
-        check_live(&wire, record, self.profile).map_err(refusal)?;
+        let now = now_ms().map_err(refusal)?;
+        check_reusable(&wire, record, self.profile, now)?;
         let deadline =
             EvidenceReservation::deadline(record.waiting_expires_at_ms, record.rule_ttl_ms)
                 .map_err(|error| audit_writer_refusal(&name, &error))?;
-        outbox.reserve_evidence(id, deadline, now_ms().map_err(refusal)?)
+        outbox.reserve_evidence(id, deadline, now)
     }
 
     fn record_consent_inner(
@@ -1761,6 +1795,31 @@ impl<'a> ApprovalStatus<'a> {
     #[must_use]
     pub fn new(store: &'a PersistedWindowStore, profile: &'a Profile) -> Self {
         Self { store, profile }
+    }
+
+    /// Rereads a selected record before approval reuse or evidence effects.
+    /// Immutable identity must agree; current state, origin, linkage and expiry govern use.
+    /// `now` is the caller's clock reading, shared with its interval and expiry checks.
+    ///
+    /// # Errors
+    /// Returns typed revoked, consumed and expired refusals, or authenticated
+    /// storage, origin and live-link refusals through the operation error channel.
+    pub fn check_reuse(&self, selected: &WireApproval, now: u64) -> Result<(), WalletError> {
+        let refusal = crate::operation_entry::operation_refusal;
+        let wire = self
+            .store
+            .read_for_inspection(self.profile)
+            .map_err(refusal)?
+            .unwrap_or_default();
+        let record = records(&wire)
+            .iter()
+            .find(|r| {
+                r.id == selected.id
+                    && r.operation_id == selected.operation_id
+                    && r.facts() == selected.facts()
+            })
+            .ok_or_else(|| refusal(unexpected("the selected approval identity has changed")))?;
+        check_reusable(&wire, record, self.profile, now)
     }
 
     fn find(
@@ -2832,6 +2891,225 @@ pub(in crate::policy_state) mod tests {
         assert_eq!(
             fx.classify().unwrap(),
             VerifiedConsentDelivery::DirectAnchored { identity: fx.id() }
+        );
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn consumed_winner_keeps_the_inbox_error_channel() {
+        use crate::operation_entry::{ApprovalWinnerError, validate_approval_winner};
+        use crate::policy_state::operations::LookupOutcome;
+        use stellar_agent_core::approval::{
+            ApprovalError, AttestationBinding, PendingApprovalStore, witness::ApprovalExpectation,
+        };
+        let mut fx = Fx::new(300_000);
+        fx.open();
+        let Some(LookupOutcome::Resumable(handle)) =
+            OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "winner")
+                .lookup(&BusinessId::parse("order-1").unwrap())
+                .unwrap()
+        else {
+            panic!("retained operation");
+        };
+        fx.consent();
+        fx.edit(|wire| {
+            let record = &mut wire.approvals.as_mut().unwrap().records[0];
+            record.state = ApprovalState::Consumed;
+            record.consumed_at_ms = Some(record.consent.as_ref().unwrap().consent_at_ms);
+        });
+        let before = fx.bytes();
+        let result = validate_approval_winner(
+            &mut PendingApprovalStore::open(fx.fixture.store_path()).unwrap(),
+            &ApprovalStatus::new(&fx.store, fx.fixture.profile()),
+            &handle,
+            ApprovalExpectation {
+                kind: fx.witness.kind(),
+                subject: fx.witness.subject(),
+            },
+            &AttestationBinding::new(fx.fixture.name(), fx.fixture.profile().chain_id.caip2_str()),
+            None,
+            fx.entry.created_at_unix_ms,
+        );
+        assert!(matches!(
+            result,
+            Err(ApprovalWinnerError::Inbox(ApprovalError::Consumed))
+        ));
+        assert_eq!(fx.bytes(), before);
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn stale_winner_refuses_before_evidence_and_reservation() {
+        use crate::operation_entry::ConsentAdmission;
+        for (case, expected) in [
+            ("revoked", "approval.revoked"),
+            ("consumed", "approval.consumed"),
+            ("expired", "approval.expired"),
+            ("before_start", "approval.expired"),
+            ("closed", "internal.unexpected_state"),
+        ] {
+            let mut fx = Fx::new(300_000);
+            let selected = fx.open().record;
+            let (mut writer, outbox) =
+                super::lifecycle_tests::keyed_evidence(fx.fixture.profile(), fx.fixture.name());
+            match case {
+                "revoked" => {
+                    fx.recorder().revoke(selected.id).unwrap();
+                }
+                "consumed" => {
+                    fx.consent();
+                    fx.edit(|wire| {
+                        let record = &mut wire.approvals.as_mut().unwrap().records[0];
+                        record.state = ApprovalState::Consumed;
+                        record.consumed_at_ms =
+                            Some(record.consent.as_ref().unwrap().consent_at_ms);
+                    });
+                }
+                "expired" => fx.clock.set(selected.waiting_expires_at_ms),
+                "before_start" => fx.clock.set(selected.created_at_ms - 1),
+                "closed" => fx.edit(|wire| {
+                    wire.approvals.as_mut().unwrap().records[0].closed_at_ms =
+                        Some(selected.created_at_ms)
+                }),
+                _ => unreachable!(),
+            }
+            let before = fx.bytes();
+            let facts = selected.facts();
+            let operation = fx.operation;
+            let error = ApprovalStatus::new(&fx.store, fx.fixture.profile())
+                .check_reuse(&selected, crate::clock::now_ms().unwrap())
+                .unwrap_err();
+            assert_eq!(error.code(), expected, "{case}: selected view");
+            let error = ConsentAdmission::reacquire(
+                &fx.store,
+                fx.fixture.profile(),
+                operation,
+                &facts,
+                &outbox,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), expected, "{case}: reacquire");
+            let error = fx
+                .recorder()
+                .reserve_consent_evidence(operation, &facts, &outbox)
+                .unwrap_err();
+            assert_eq!(error.code(), expected, "{case}: reservation");
+            let error = ConsentAdmission {
+                store: &fx.store,
+                profile: fx.fixture.profile(),
+                writer: &mut writer,
+                outbox: &outbox,
+            }
+            .admit(
+                operation,
+                &facts,
+                |_, _| panic!("retained record never opens"),
+                |_, _| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), expected, "{case}: admission");
+            assert_eq!(
+                fx.bytes(),
+                before,
+                "{case}: authenticated state is unchanged"
+            );
+            assert!(
+                !outbox
+                    .evidence()
+                    .unwrap()
+                    .unwrap()
+                    .holds_record(&selected.id),
+                "{case}: no reservation"
+            );
+        }
+    }
+
+    fn selected_view_identity(field: &str) {
+        let mut fx = Fx::new(300_000);
+        let mut selected = fx.open().record;
+        match field {
+            "id" => selected.id = [0; 32],
+            "operation" => selected.operation_id = OperationId::from_bytes([0; 16]),
+            "facts" => selected.created_at_ms -= 1,
+            _ => unreachable!(),
+        }
+        let before = fx.bytes();
+        let error = ApprovalStatus::new(&fx.store, fx.fixture.profile())
+            .check_reuse(&selected, crate::clock::now_ms().unwrap())
+            .unwrap_err();
+        assert_eq!(error.code(), "internal.unexpected_state");
+        assert_eq!(fx.bytes(), before);
+    }
+
+    macro_rules! selected_view_test {
+        ($name:ident, $field:literal) => {
+            #[test]
+            #[serial(mainnet_clock)]
+            #[serial]
+            fn $name() {
+                selected_view_identity($field);
+            }
+        };
+    }
+    selected_view_test!(selected_view_checks_id, "id");
+    selected_view_test!(selected_view_checks_operation, "operation");
+    selected_view_test!(selected_view_checks_facts, "facts");
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn revoked_precheck_precedes_evidence_initialization_and_adoption() {
+        use crate::operation_entry::ConsentAdmission;
+        let mut fx = Fx::new(300_000);
+        let selected = fx.open().record;
+        fx.recorder().revoke(selected.id).unwrap();
+        super::lifecycle_tests::store_audit_key(fx.fixture.profile());
+        let access = crate::keyring::keyed_audit_access(
+            fx.fixture.profile(),
+            fx.fixture.name(),
+            BindingCheck::Enforce,
+        )
+        .unwrap();
+        let mut writer = stellar_agent_core::audit_log::AuditWriter::open(
+            fx.fixture.profile().audit_log_path.clone(),
+            Some(access),
+        )
+        .unwrap();
+        let outbox = consent_evidence_outbox(
+            fx.fixture.profile(),
+            fx.fixture.name(),
+            BindingCheck::Enforce,
+        )
+        .unwrap();
+        assert!(outbox.evidence().unwrap().is_none());
+        let error = ConsentAdmission::reacquire(
+            &fx.store,
+            fx.fixture.profile(),
+            fx.operation,
+            &selected.facts(),
+            &outbox,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "approval.revoked");
+        let error = ConsentAdmission {
+            store: &fx.store,
+            profile: fx.fixture.profile(),
+            writer: &mut writer,
+            outbox: &outbox,
+        }
+        .admit(
+            fx.operation,
+            &selected.facts(),
+            |_, _| panic!("retained record"),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "approval.revoked");
+        assert!(
+            outbox.evidence().unwrap().is_none(),
+            "refusal must not initialize evidence"
         );
     }
 

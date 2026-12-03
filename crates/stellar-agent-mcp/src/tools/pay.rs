@@ -657,7 +657,9 @@ pub(crate) struct ToolsetPaymentContext {
     pub(super) outer: Option<DispatchOutcome>,
 }
 
-fn approval_storage_error(error: impl std::error::Error + Send + Sync + 'static) -> ApprovalError {
+pub(super) fn approval_storage_error(
+    error: impl std::error::Error + Send + Sync + 'static,
+) -> ApprovalError {
     let source = std::io::Error::other(error);
     ApprovalError::Io {
         kind: source.kind(),
@@ -689,6 +691,34 @@ impl WalletServer {
         request: &stellar_agent_core::policy::ApprovalRequest,
         queue: PaymentQueue,
         subject_kind: SubjectKind,
+    ) -> Result<PendingApproval, ApprovalError> {
+        let now_ms = self.clock.now_unix_ms().map_err(approval_storage_error)?;
+        self.persist_pay_pending_approval_at(
+            envelope_xdr,
+            created_at_ms,
+            expires_at_ms,
+            profile_name,
+            request,
+            queue,
+            subject_kind,
+            now_ms,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the recovery binding and captured insertion time are explicit"
+    )]
+    fn persist_pay_pending_approval_at(
+        &self,
+        envelope_xdr: &str,
+        created_at_ms: u64,
+        expires_at_ms: u64,
+        profile_name: &str,
+        request: &stellar_agent_core::policy::ApprovalRequest,
+        queue: PaymentQueue,
+        subject_kind: SubjectKind,
+        now_ms: u64,
     ) -> Result<PendingApproval, ApprovalError> {
         let requirements = self.security_profile().protection_requirements();
         if requirements.chain() != self.context.chain_id {
@@ -722,7 +752,6 @@ impl WalletServer {
             open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)?;
 
         let uid = process_uid_for_attestation()?;
-        let now_ms = self.clock.now_unix_ms().map_err(approval_storage_error)?;
         let Some(policy) = policy else {
             let entry = PendingApproval::new_payment_pending_until(
                 envelope_xdr.to_owned(),
@@ -797,7 +826,8 @@ impl WalletServer {
             .map(|handle| (*handle.id().as_bytes(), handle.waiting_expires_at_ms()));
         let expires_at_ms = operation.map_or(expires_at_ms, |(_, end)| expires_at_ms.min(end));
         let profile = self.profile_name_for_approval();
-        let write = PaymentWrite {
+        let write = |now| PaymentWrite {
+            now_ms: now,
             server: self,
             envelope_xdr,
             interval: (created_at_ms, expires_at_ms),
@@ -816,7 +846,12 @@ impl WalletServer {
                 Ok(Err(error)) => return payment_store_refusal(&error, &profile),
                 Err(error) => return Ok(super::common::ledger_err_result(&error)),
             },
-            None => match super::business_entry::InboxWrite::persist(write, None) {
+            None => match self
+                .clock
+                .now_unix_ms()
+                .map_err(approval_storage_error)
+                .and_then(|now| super::business_entry::InboxWrite::persist(write(now), None))
+            {
                 Ok(entry) => entry,
                 Err(error) => return payment_recovery_refusal(&error, &profile, GATED_CREATE),
             },
@@ -979,6 +1014,7 @@ impl PaymentLedgerFacts {
 /// reserves: the bind refuses, the call answers `approval.entry_inconsistent`,
 /// and the new record keeps its reservation.
 pub(crate) struct PaymentWrite<'a> {
+    pub(crate) now_ms: u64,
     pub(crate) server: &'a WalletServer,
     pub(crate) envelope_xdr: &'a str,
     pub(crate) interval: (u64, u64),
@@ -994,11 +1030,7 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
         &self,
         intent: Option<&stellar_agent_core::approval::ClassicIntent>,
     ) -> Result<PendingApproval, ApprovalError> {
-        let now_ms = self
-            .server
-            .clock
-            .now_unix_ms()
-            .map_err(approval_storage_error)?;
+        let now_ms = self.now_ms;
         let mut entry = PendingApproval::new_payment_pending_until(
             self.envelope_xdr.to_owned(),
             process_uid_for_attestation()?,
@@ -1040,11 +1072,7 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
             DEFAULT_RETRY_ATTEMPTS,
             DEFAULT_RETRY_BACKOFF,
         )?;
-        let now_ms = self
-            .server
-            .clock
-            .now_unix_ms()
-            .map_err(approval_storage_error)?;
+        let now_ms = self.now_ms;
         store.bind_payment(
             PaymentRecoveryContext {
                 profile: self.profile_name,
@@ -1072,7 +1100,7 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
         } else {
             SubjectKind::EnvelopeText
         };
-        self.server.persist_pay_pending_approval(
+        self.server.persist_pay_pending_approval_at(
             self.envelope_xdr,
             self.interval.0,
             self.interval.1,
@@ -1080,6 +1108,7 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
             self.request,
             self.queue,
             subject_kind,
+            self.now_ms,
         )
     }
 }
@@ -1728,7 +1757,8 @@ impl WalletServer {
                     prepared.handle.as_ref(),
                     dispatch_outcome.audit_decision(),
                     (created_at_ms, expires_at_ms),
-                    PaymentWrite {
+                    |now| PaymentWrite {
+                        now_ms: now,
                         server: self,
                         envelope_xdr: &envelope_xdr,
                         interval: (created_at_ms, expires_at_ms),
@@ -3075,6 +3105,251 @@ pub(crate) mod tests {
     use stellar_xdr::{Hash, StringM};
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
+    async fn payment_writer_uses_captured_time() {
+        use crate::tools::business_entry::InboxWrite;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::audit_log::PolicyDecision;
+        let fixture = MainnetConsentFixture::new("payment-clock");
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name());
+        let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
+        use base64::Engine as _;
+        keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+            .unwrap()
+            .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([4_u8; 32]))
+            .unwrap();
+        let sample = fixture.payment(60_000);
+        let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
+            envelope_xdr_b64: envelope,
+            ..
+        } = &sample.kind
+        else {
+            unreachable!()
+        };
+        let profile = stellar_agent_core::profile::Profile::builder_testnet_named(
+            "producer",
+            "stellar-agent-signer-producer",
+            "acct",
+            "nonce",
+            "acct",
+        )
+        .with_noop_engine()
+        .build();
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_payment_recovery_policy_for_test(fixture.current_policy());
+        let request = stellar_agent_core::policy::ApprovalRequest::new("review".into(), 60);
+        let now = sample.created_at_unix_ms;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        server.set_clock_for_test(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+            move || {
+                if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(now)
+                } else {
+                    Err(
+                        stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                            detail: "second server read".into(),
+                            source: None,
+                        },
+                    )
+                }
+            },
+        )));
+        server.set_approval_dir_for_test(fixture.home().join("producer-clock"));
+        let result = server
+            .payment_pending_approval(
+                None,
+                PolicyDecision::RequireApproval,
+                (now, sample.expires_at_unix_ms),
+                |now_ms| PaymentWrite {
+                    now_ms,
+                    server: &server,
+                    envelope_xdr: envelope,
+                    interval: (now, sample.expires_at_unix_ms),
+                    profile_name: "producer",
+                    request: &request,
+                    queue: PaymentQueue::Toolset(None),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.created_at_unix_ms, now);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "payment producer reads its insertion clock once"
+        );
+        for built in [false, true] {
+            server.set_approval_dir_for_test(fixture.home().join(format!("payment-clock-{built}")));
+            let write = PaymentWrite {
+                now_ms: now,
+                server: &server,
+                envelope_xdr: envelope,
+                interval: (now, sample.expires_at_unix_ms),
+                profile_name: "producer",
+                request: &request,
+                queue: PaymentQueue::Toolset(None),
+            };
+            let entry = if built {
+                let entry = write.build(None).unwrap();
+                write.insert(entry).unwrap()
+            } else {
+                write.persist(None).unwrap()
+            };
+            assert_eq!(entry.created_at_unix_ms, now);
+            assert_eq!(entry.expires_at_unix_ms, sample.expires_at_unix_ms);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "payment writers reuse time during build, bind and recovery"
+            );
+        }
+        let directory = fixture.home().join("clock-refused");
+        server.set_approval_dir_for_test(directory.clone());
+        let result = server.persist_pay_pending_approval(
+            envelope,
+            now,
+            sample.expires_at_unix_ms,
+            "producer",
+            &request,
+            PaymentQueue::Toolset(None),
+            SubjectKind::EnvelopeText,
+        );
+        assert!(
+            matches!(result, Err(ApprovalError::Io { source, .. }) if source.to_string().contains("second server read"))
+        );
+        assert!(
+            !directory.exists(),
+            "standalone recovery reads time before creating its directory"
+        );
+        calls.store(0, Ordering::SeqCst);
+        let directory = fixture.home().join("toolset-clock");
+        server.set_approval_dir_for_test(directory.clone());
+        let mut approval = crate::tools::common::ApprovalOutcome::from(request.clone());
+        approval.now_ms = Some(now);
+        let outcome = DispatchOutcome::RequireApproval(approval);
+        let result = server
+            .queue_toolset_payment(
+                (envelope, "unused-off-mainnet", sample.expires_at_unix_ms),
+                &outcome,
+                &request,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "policy.approval_required"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "off-mainnet toolset queue captures once"
+        );
+        let path = directory.join("producer.toml");
+        assert!(
+            path.is_file(),
+            "successful toolset queue stores its approval at the captured time"
+        );
+        let before = std::fs::read(&path).unwrap();
+        let error = server
+            .queue_toolset_payment(
+                (envelope, "unused-off-mainnet", sample.expires_at_unix_ms),
+                &outcome,
+                &request,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            "toolset.gated_approval_create: approval I/O error: Other"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "retry reads its own insertion time once"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "failed toolset clock writes no state"
+        );
+
+        let clock = server.clock.clone();
+        let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
+        server.set_clock_for_test(clock);
+        server.set_approval_dir_for_test(fixture.home().join("payment-mainnet-clock"));
+
+        let _network_clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let stellar_agent_network::policy_state::OpenOutcome::New(handle) = server
+            .operation_step(|recorder| {
+                recorder
+                    .open(&stellar_agent_network::policy_state::OpenRequest {
+                        business_id: Some(
+                            stellar_agent_network::policy_state::BusinessId::parse("one-read")
+                                .unwrap(),
+                        ),
+                        tool: stellar_agent_network::policy_state::OperationTool::StellarPay,
+                        kind: stellar_agent_network::policy_state::OperationKind::Pay,
+                        intent: stellar_agent_network::policy_state::IntentSlot::Envelope {
+                            intent_digest: [9; 32],
+                            unsigned_envelope_sha256:
+                                stellar_agent_core::approval::subject::approval_subject_classic(
+                                    envelope,
+                                ),
+                            max_time: 0,
+                        },
+                        envelope_xdr: Some(envelope.to_owned()),
+                        prepared_decision: None,
+                        rule_ttl_ms: Some(300_000),
+                    })
+                    .map_err(stellar_agent_network::operation_entry::operation_refusal)
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+
+        for retry in [false, true] {
+            calls.store(0, Ordering::SeqCst);
+            let result = server.payment_pending_approval(
+                Some(&handle),
+                PolicyDecision::RequireApproval,
+                (now, sample.expires_at_unix_ms),
+                |now_ms| PaymentWrite {
+                    now_ms,
+                    server: &server,
+                    envelope_xdr: envelope,
+                    interval: (now, sample.expires_at_unix_ms),
+                    profile_name: fixture.name(),
+                    request: &request,
+                    queue: PaymentQueue::Direct(Some((
+                        *handle.id().as_bytes(),
+                        handle.waiting_expires_at_ms(),
+                    ))),
+                },
+            );
+            assert!(
+                matches!(result, Ok(Ok(_))),
+                "mainnet payment producer reuses captured time, retry={retry}: {result:?}"
+            );
+            assert_eq!(result.unwrap().unwrap().created_at_unix_ms, now);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "mainnet payment insertion and linked validation share one read"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
     async fn payment_recovery_producers_forward_stored_protection() {
@@ -3123,6 +3398,7 @@ pub(crate) mod tests {
                         PaymentQueue::Direct(Some(([7; 16], end + 1_000)))
                     };
                     let write = || PaymentWrite {
+                        now_ms: now,
                         server: &server,
                         envelope_xdr: envelope,
                         interval: (now, end),
@@ -3153,6 +3429,7 @@ pub(crate) mod tests {
                     server.set_approval_dir_for_test(mismatch.clone());
                     server.context.chain_id = stellar_agent_core::profile::caip2::Caip2::Mainnet;
                     let write = PaymentWrite {
+                        now_ms: now,
                         server: &server,
                         envelope_xdr: envelope,
                         interval: (now, end),

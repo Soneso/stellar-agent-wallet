@@ -491,7 +491,8 @@ mod producers {
     }
 
     #[tokio::test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn retried_preparation_reuses_the_linked_entry() {
         for tool in TOOLS {
@@ -502,8 +503,20 @@ mod producers {
                 if restart {
                     run.restart().unwrap();
                 }
+                run.f.server.set_clock_for_test(std::sync::Arc::new(
+                    stellar_agent_core::timefmt::MockClock::new(|| {
+                        Ok(stellar_agent_network::clock::now_ms().unwrap())
+                    }),
+                ));
                 let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
-                    run.entry.created_at_unix_ms - 1,
+                    status(&run)
+                        .find_by_nonce(&run.entry.approval_nonce)
+                        .unwrap()
+                        .unwrap()
+                        .record
+                        .consent
+                        .unwrap()
+                        .consent_at_ms,
                 );
                 let response = wire(&tool.prepare(&run.f.server, &run.args).await);
                 drop(clock);
@@ -521,6 +534,18 @@ mod producers {
                     "reuse writes no inbox entry"
                 );
             }
+            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+                run.entry.created_at_unix_ms - 1,
+            );
+            let early = run.entry.created_at_unix_ms - 1;
+            let core_clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || Ok(early)),
+            ));
+            let refused = wire(&tool.prepare(&run.f.server, &run.args).await);
+            assert_eq!(refused["error"]["code"], "approval.expired");
+            drop(core_clock);
+            assert_eq!(std::fs::read(store_path(&run.f)).unwrap(), before);
+            drop(clock);
             PendingApprovalStore::open(store_path(&run.f))
                 .unwrap()
                 .remove(&run.entry.approval_nonce)
@@ -799,7 +824,7 @@ mod producers {
             None,
             ApprovedKind::Claim,
             PolicyDecision::RequireApproval,
-            Persist(|| panic!("missing handle must refuse before insertion")),
+            |_now| Persist(|| panic!("missing handle must refuse before insertion")),
         );
         assert_eq!(
             result.unwrap_err().code(),
@@ -811,7 +836,7 @@ mod producers {
             Some(&handle),
             ApprovedKind::Claim,
             PolicyDecision::RequireApproval,
-            Persist(|| Err("fixture insertion failure".to_owned())),
+            |_now| Persist(|| Err("fixture insertion failure".to_owned())),
         );
         let super::super::common::ToolError::Protocol(error) = result.unwrap_err() else {
             panic!("insertion keeps its protocol channel")
@@ -827,27 +852,33 @@ mod producers {
                 Some(&handle),
                 ApprovedKind::Claim,
                 PolicyDecision::RequireApproval,
-                Persist(|| {
-                    let mut inbox = PendingApprovalStore::open(store_path(&run.f)).unwrap();
-                    inbox.insert(winner.clone(), now_ms()).unwrap();
-                    inbox.insert(loser.clone(), now_ms()).unwrap();
-                    drop(inbox);
-                    let facts = operation_entry::pending_approval_facts(
-                        &winner,
-                        &handle,
-                        ApprovedKind::Claim,
-                        mainnet_consent_subject(&winner, &binding()).unwrap(),
-                        300_000,
-                    );
-                    server
-                        .approval_step(|recorder| {
-                            recorder
-                                .open_pending(handle.id(), &facts, PolicyDecision::RequireApproval)
-                                .map_err(operation_entry::operation_refusal)
-                        })
-                        .unwrap();
-                    Ok(loser.clone())
-                }),
+                |_now| {
+                    Persist(|| {
+                        let mut inbox = PendingApprovalStore::open(store_path(&run.f)).unwrap();
+                        inbox.insert(winner.clone(), now_ms()).unwrap();
+                        inbox.insert(loser.clone(), now_ms()).unwrap();
+                        drop(inbox);
+                        let facts = operation_entry::pending_approval_facts(
+                            &winner,
+                            &handle,
+                            ApprovedKind::Claim,
+                            mainnet_consent_subject(&winner, &binding()).unwrap(),
+                            300_000,
+                        );
+                        server
+                            .approval_step(|recorder| {
+                                recorder
+                                    .open_pending(
+                                        handle.id(),
+                                        &facts,
+                                        PolicyDecision::RequireApproval,
+                                    )
+                                    .map_err(operation_entry::operation_refusal)
+                            })
+                            .unwrap();
+                        Ok(loser.clone())
+                    })
+                },
             )
             .unwrap();
         assert_eq!(
@@ -866,7 +897,7 @@ mod producers {
                 Some(&invalid_handle),
                 ApprovedKind::Claim,
                 PolicyDecision::RequireApproval,
-                Persist(|| Ok(invalid)),
+                |_now| Persist(|| Ok(invalid)),
             )
             .unwrap_err();
         let result = wire(&error.into_result().unwrap());
@@ -898,7 +929,7 @@ mod producers {
                 None,
                 ApprovedKind::Claim,
                 PolicyDecision::RequireApproval,
-                Persist(|| Ok(loser.clone())),
+                |_now| Persist(|| Ok(loser.clone())),
             )
             .unwrap();
         assert_eq!(
@@ -1336,7 +1367,7 @@ mod producers {
                 Some(&handle),
                 ApprovedKind::Claim,
                 PolicyDecision::RequireApproval,
-                super::super::business_entry::Staged {
+                |now| super::super::business_entry::Staged {
                     build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
                         PendingApprovalStore::open(store_path(&run.f))
                             .unwrap()
@@ -1362,7 +1393,10 @@ mod producers {
                             .unwrap();
                         Ok(loser.clone())
                     },
-                    insert: |entry| server.insert_classic_pending(&name, entry),
+                    insert: {
+                        let name = &name;
+                        move |entry| server.insert_classic_pending(name, entry, now)
+                    },
                 },
             )
             .map_err(|error| wire(&error.into_result().unwrap_or_else(|e| panic!("{e:?}"))));
@@ -1955,7 +1989,7 @@ mod producers {
                 Some(handle),
                 PolicyDecision::RequireApproval,
                 (entry.created_at_unix_ms, entry.expires_at_unix_ms),
-                Persist(persist),
+                |_now| Persist(persist),
             )
         }
 
@@ -2069,7 +2103,8 @@ mod producers {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_retry_checks_the_linked_entry() {
             let mut run = ClassicRun::new(Tool::Pay).await;
@@ -2907,13 +2942,15 @@ fn recorded_fresh_entry(run: &ClassicRun) -> (serde_json::Value, PendingApproval
             Some(&handle),
             stellar_agent_core::approval::witness::ApprovedKind::Payment,
             stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
-            producers::Persist(|| {
-                PendingApprovalStore::open(store_path(&run.f))
-                    .unwrap()
-                    .insert(entry.clone(), now_ms())
-                    .unwrap();
-                Ok(entry.clone())
-            }),
+            |_now| {
+                producers::Persist(|| {
+                    PendingApprovalStore::open(store_path(&run.f))
+                        .unwrap()
+                        .insert(entry.clone(), now_ms())
+                        .unwrap();
+                    Ok(entry.clone())
+                })
+            },
         )
         .unwrap();
     (args["business_id"].clone(), entry)
@@ -4370,7 +4407,8 @@ mod durable_gate {
     /// also after its lifetime ends, and names no nonce, proof or path. A
     /// corrupt window and another profile's proof stay uniform.
     #[tokio::test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn mcp_durable_state_envelopes() {
         for case in ["revoked", "revoked and expired"] {
