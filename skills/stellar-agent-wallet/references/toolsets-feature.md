@@ -320,10 +320,9 @@ record's approval took refuses that approval with `policy.approval_required`;
 commit the record directly instead.
 Keep the same business ID for recovery; reconcile an uncertain send by its hash.
 
-A gated payment call that meets an install, uninstall, or grant write in
-progress answers the business code `toolset.coordination_busy`. A gated
-rule-creation call in that state answers an internal error. Its message starts
-`toolset.enforcement_error:` and holds the nested `toolset.coordination_busy`.
+A gated payment or rule-creation call that meets an install, uninstall, or
+grant write in progress answers the business code `toolset.coordination_busy`.
+Rule-creation grant lookups share a read lock and do not block each other.
 Retry the call once that write ends.
 
 ## How an agent invokes a toolset action

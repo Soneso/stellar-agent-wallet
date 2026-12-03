@@ -2,14 +2,14 @@
 
 use rmcp::model::CallToolResult;
 use stellar_agent_core::approval::{RuleApprovalSpentStore, SpentSet, approval_nonce_spent_marker};
-use stellar_agent_core::policy::state_lock::WindowStoreLock;
+use stellar_agent_core::policy::state_lock::{StateLockError, WindowStoreLock};
 use stellar_agent_core::profile::schema::rule_approval_spent_entry_ref;
 
 use crate::server::WalletServer;
 
 /// Holds the spent-record lock before a caller opens its pending store.
-/// Callers release both locks before awaiting. One session loads the record
-/// once and writes all markers together before releasing authority.
+/// Callers release both locks before a future can suspend. One session loads
+/// the record once and writes all markers together before releasing authority.
 pub(crate) struct LockedApprovalSpent<'a> {
     _lock: WindowStoreLock,
     keyring: stellar_agent_network::keyring::KeyringRuleApprovalSpentStore,
@@ -24,7 +24,7 @@ pub(crate) struct LockedApprovalSpent<'a> {
 pub(crate) enum ApprovalSpentError {
     /// The approval nonce already appears in the protected spent record.
     Consumed,
-    /// The spent record or its lock cannot be used.
+    /// The record cannot be used, or its lock is unavailable without a matching marker.
     Unavailable(&'static str),
 }
 
@@ -80,22 +80,29 @@ impl LockedApprovalSpent<'_> {
 }
 
 impl WalletServer {
-    /// Acquires the first lock and checks the nonce before any payload read.
+    /// Checks the protected nonce before any payload read. A matching marker
+    /// proves consumption even when the writer still holds the lock. Only a
+    /// caller holding the lock can receive a session that permits writes.
     pub(crate) fn lock_approval_spent(
         &self,
         nonce: &str,
     ) -> Result<LockedApprovalSpent<'_>, ApprovalSpentError> {
         let path = self.resolve_policy_window_state_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|_| {
-                ApprovalSpentError::Unavailable("its lock directory cannot be created")
-            })?;
-        }
-        let lock = WindowStoreLock::acquire_for_with_retry(
-            &path,
-            &rule_approval_spent_entry_ref(&self.profile.attestation_key_id),
-        )
-        .map_err(|_| ApprovalSpentError::Unavailable("it is busy"))?;
+        let lock = (|| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|_| {
+                    ApprovalSpentError::Unavailable("its lock directory cannot be created")
+                })?;
+            }
+            WindowStoreLock::acquire_for_with_retry(
+                &path,
+                &rule_approval_spent_entry_ref(&self.profile.attestation_key_id),
+            )
+            .map_err(|error| match error {
+                StateLockError::WriterLocked => ApprovalSpentError::Unavailable("it is busy"),
+                _ => ApprovalSpentError::Unavailable("its lock cannot be opened"),
+            })
+        })();
         let keyring = stellar_agent_network::keyring::KeyringRuleApprovalSpentStore::new(
             &self.profile.attestation_key_id,
         );
@@ -118,7 +125,7 @@ impl WalletServer {
             return Err(ApprovalSpentError::Consumed);
         }
         Ok(LockedApprovalSpent {
-            _lock: lock,
+            _lock: lock?,
             keyring,
             backend_override,
             spent,
@@ -262,6 +269,107 @@ mod tests {
     #[test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
+    fn busy_record_requires_matching_nonce_evidence() {
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        let mut server = fixture.server();
+        let profile = server.profile_name_for_approval();
+        for markers in [
+            None,
+            Some(vec![]),
+            Some(vec![approval_nonce_spent_marker(
+                "foreign",
+                "stellar:testnet",
+                "nonce",
+            )]),
+            Some(vec![approval_nonce_spent_marker(
+                &profile,
+                "stellar:mainnet",
+                "nonce",
+            )]),
+            Some(vec![approval_nonce_spent_marker(
+                &profile,
+                "stellar:testnet",
+                "other",
+            )]),
+            Some(vec![
+                stellar_agent_core::approval::rule_approval_spent_marker(
+                    &profile,
+                    "stellar:testnet",
+                    "nonce",
+                    &[7; 32],
+                ),
+            ]),
+        ] {
+            let backend = Arc::new(InMemoryRuleApprovalSpentStore::default());
+            server.rule_approval_spent_store_override = Some(backend.clone());
+            let session = server.lock_approval_spent("nonce").unwrap();
+            let mut record = SpentSet::default();
+            if let Some(markers) = markers {
+                for marker in markers {
+                    record.insert(marker, 100, 10).unwrap();
+                }
+                backend.store(&record.encode()).unwrap();
+            }
+            assert_eq!(
+                server.lock_approval_spent("nonce").err().unwrap(),
+                ApprovalSpentError::Unavailable("it is busy"),
+                "missing, empty or foreign evidence cannot prove consumption"
+            );
+            record
+                .insert(
+                    approval_nonce_spent_marker(&profile, "stellar:testnet", "nonce"),
+                    100,
+                    10,
+                )
+                .unwrap();
+            backend.store(&record.encode()).unwrap();
+            assert_eq!(
+                server.lock_approval_spent("nonce").err().unwrap(),
+                ApprovalSpentError::Consumed
+            );
+            drop(session);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn busy_record_refuses_malformed_evidence() {
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        let mut server = fixture.server();
+        let backend = Arc::new(InMemoryRuleApprovalSpentStore::default());
+        server.rule_approval_spent_store_override = Some(backend.clone());
+        let _session = server.lock_approval_spent("nonce").unwrap();
+        backend.store("malformed").unwrap();
+        assert_eq!(
+            server.lock_approval_spent("nonce").err().unwrap(),
+            ApprovalSpentError::Unavailable("it does not parse")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn busy_record_refuses_unreadable_evidence() {
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        let mut server = fixture.server();
+        let backend = Arc::new(InMemoryRuleApprovalSpentStore::default());
+        server.rule_approval_spent_store_override = Some(backend.clone());
+        let mut session = server.lock_approval_spent("nonce").unwrap();
+        session.record(None, 100, 10).unwrap();
+        backend.fail_read.store(true, Ordering::SeqCst);
+        assert_eq!(
+            server.lock_approval_spent("nonce").err().unwrap(),
+            ApprovalSpentError::Unavailable("it cannot be read")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
     fn locked_record_refuses_a_busy_or_uncreatable_lock() {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let fixture = crate::tools::message_signing_tests::Fixture::new();
@@ -291,6 +399,52 @@ mod tests {
             message.contains("its lock directory cannot be created"),
             "{message}"
         );
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn lock_io_failure_preserves_evidence_precedence() {
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        let mut server = fixture.server();
+        let backend = Arc::new(InMemoryRuleApprovalSpentStore::default());
+        server.rule_approval_spent_store_override = Some(backend.clone());
+        let original = server.resolve_policy_window_state_path();
+        let coordinate = rule_approval_spent_entry_ref(&server.profile.attestation_key_id);
+        let file = fixture.dir.path().join("not-a-directory");
+        std::fs::write(&file, "fixture").unwrap();
+        let lock_path =
+            stellar_agent_core::policy::state_lock::window_lock_path(&original, &coordinate);
+        std::fs::create_dir_all(&lock_path).unwrap();
+        for (path, reason) in [
+            (file.join("state"), "its lock directory cannot be created"),
+            (original, "its lock cannot be opened"),
+        ] {
+            server.policy_window_state_path_override = Some(path);
+            backend.store(&SpentSet::default().encode()).unwrap();
+            assert_eq!(
+                server.lock_approval_spent("nonce").err().unwrap(),
+                ApprovalSpentError::Unavailable(reason)
+            );
+            let mut record = SpentSet::default();
+            record
+                .insert(
+                    approval_nonce_spent_marker(
+                        &server.profile_name_for_approval(),
+                        "stellar:testnet",
+                        "nonce",
+                    ),
+                    100,
+                    10,
+                )
+                .unwrap();
+            backend.store(&record.encode()).unwrap();
+            assert_eq!(
+                server.lock_approval_spent("nonce").err().unwrap(),
+                ApprovalSpentError::Consumed
+            );
+        }
     }
 
     #[test]

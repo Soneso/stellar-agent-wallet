@@ -988,21 +988,23 @@ fn grant_store_open_error(error: ApprovalError) -> ToolsetRuntimeError {
 /// This is a **DISTINCT entry point** from [`resolve_toolset_and_check`] — it is
 /// NOT a `route_to_matrix_tool` arm. It implements the full enforcement ordering:
 ///
-/// 1. **Four-part check** (via the gated matrix): toolset declared `sign-payment`;
+/// 1. **Four-part check** (via the gated matrix): toolset declared a gated signing capability;
 ///    the action maps to a gated constant; the tool is in `allowed_tools`.
 /// 2. **First-invoke gate**: check the grant store for a verified, current grant
 ///    from the current installation.
 ///    If none → queue `ToolsetFirstInvokeGate` approval, return
 ///    [`GatedResolveOutcome::FirstInvokeApprovalRequired`], REFUSE.
 /// 3. On grant match → return [`GatedResolveOutcome::Resolved`] with the
-///    [`VerifiedToolsetGrant`]. The caller composes the payment policies and
-///    acquires a matching lease before consuming the nonce or signing.
+///    [`VerifiedToolsetGrant`]. Payment callers compose policy and acquire a
+///    matching lease before consuming the nonce or signing. Rule callers require
+///    the dedicated proposal approval before installation.
 ///
 /// # Locks
 ///
-/// Steps 1 and 2 hold the shared root lock, and step 2 the exclusive grant
-/// lock, each taken without waiting and created when absent. Both release
-/// before a first-invoke approval is queued.
+/// Steps 1 and 2 hold the shared root lock, creating it when absent.
+/// Rule-creation lookup takes an existing grant lock shared; an absent lock
+/// means no grant. Other actions create and take the grant lock exclusively.
+/// Acquisition never waits. Both locks release before queuing first-invoke approval.
 ///
 /// # Security
 ///
@@ -1075,8 +1077,8 @@ pub fn resolve_toolset_sign_payment_gated(
 
     // ── Step 2: First-invoke gate check ──────────────────────────────────────
     //
-    // Under the exclusive grant lock, look for a verified, current grant
-    // from the current installation.
+    // Rule commits look up grants under a shared lock. Other actions open
+    // exclusively and prune expired grants in memory when looking up a current grant.
     // All matching is computed from the AUTHORITATIVE envelope params.
     #[cfg(feature = "test-helpers")]
     let override_path = params.grant_store_path_override.clone();
@@ -1093,24 +1095,32 @@ pub fn resolve_toolset_sign_payment_gated(
         toolsets_root: params.toolsets_root.to_path_buf(),
         grant_store_path: grant_store_path(params.profile_name, override_path)?,
     };
-    let grant_store =
-        ToolsetGrantStore::open(invocation.grant_store_path.clone(), params.now_unix_ms)
-            .map_err(grant_store_open_error)?;
-
     let capability_str = granting_capability.to_string();
     let query = grant_query(&invocation, &pin, &capability_str, params.now_unix_ms);
-    if let Some(grant) =
-        grant_store.find_matching(&query, params.attestation_key, params.attestation_binding)
-    {
-        // Grant found — the first-invoke gate is short-circuited.
-        // The caller still applies the composed payment policy gates.
+    let matching = if granting_capability == Capability::SignRuleCreate {
+        ToolsetGrantReader::open_existing(&invocation.grant_store_path)
+            .map_err(grant_store_open_error)?
+            .and_then(|reader| {
+                reader
+                    .find_matching(&query, params.attestation_key, params.attestation_binding)
+                    .cloned()
+            })
+    } else {
+        ToolsetGrantStore::open(invocation.grant_store_path.clone(), params.now_unix_ms)
+            .map_err(grant_store_open_error)?
+            .find_matching(&query, params.attestation_key, params.attestation_binding)
+            .cloned()
+    };
+    if let Some(grant) = matching {
+        // A matching grant clears first-invoke consent. The caller retains
+        // the action's policy and approval checks.
         tracing::debug!(
             toolset = %toolset_name,
             capability = %capability_str,
-            "first-invoke gate: matching grant found; routing to the payment policy gates"
+            "first-invoke gate: matching grant found; routing to the action's policy and approval checks"
         );
         let grant = Box::new(VerifiedToolsetGrant {
-            grant: grant.clone(),
+            grant,
             pin,
             invocation,
             requirements: params.requirements,
@@ -1121,7 +1131,7 @@ pub fn resolve_toolset_sign_payment_gated(
     // ── No current grant: queue the first-invoke gate approval ───────────────
     // Both locks release first, so a grant writer is never held up behind
     // the pending-approval store.
-    drop((grant_store, root_lock));
+    drop(root_lock);
     #[cfg(test)]
     tests::before_first_invoke_queue();
 
@@ -2995,8 +3005,12 @@ attestation_version = 3
             grant_store_path_override: Some(grant_dir.path().join("grants.json")),
         };
 
-        let outcome = resolve_toolset_sign_payment_gated(&params).unwrap();
-        match outcome {
+        let outcome = resolve_toolset_sign_payment_gated(&params);
+        assert!(
+            outcome.is_ok(),
+            "an absent grant queues consent: {outcome:?}"
+        );
+        match outcome.unwrap() {
             GatedResolveOutcome::FirstInvokeApprovalRequired {
                 approval_nonce,
                 toolset_name,

@@ -704,7 +704,10 @@ It also refuses an approval that was never spent when its expiry lies at or belo
 Testnet x402, SEP-43 sign-only and rule approvals consult the spent record's markers.
 Testnet x402 and SEP-43 sign-only approvals check a nonce's own marker after proof-field decoding and the receipt check, before the pending file is read.
 A direct rule commit checks its marker after the policy gate and before it opens the pending file. It decodes the proof fields after the payload checks and has no receipt check.
-The toolset route of a rule commit reads the pending file before the commit runs. For these approvals, payload expiry, including the protected floor, precedes rejection.
+It reads the attestation key after these checks, with both snapshot locks released.
+Toolset invoke checks the rule approval's protected nonce marker before opening pending. For direct rule commits, x402 and SEP-43 sign-only approvals, payload expiry, including the protected floor, precedes rejection when no matching marker exists.
+Toolset invoke checks only the protected floor before matching the entry kind.
+Without a matching marker, a rejected entry above that floor returns JSON-RPC error `-32602` with `toolset.gated_missing_approval_nonce`, even if expired.
 Testnet payment, account-creation and trustline commits, including SEP-43 sign-and-submit, read only the floor, after the rejection, consumption and subject checks. An unreadable or malformed record refuses them with `policy.approval_required`.
 Receipt-backed classic commits and SEP-43 sign-and-submit use receipts.
 Classic MCP commits decode arguments, check addresses, probe the endpoint and apply policy before checking consumption.
@@ -937,11 +940,10 @@ How a `RequireApproval` verdict is satisfied depends on the tool shape:
   contract forbids. The agent never holds rule-write authority at any point
   in this flow. `stellar_rule_create` only simulates and resolves the
   definition (no signing, no submission).
-  `stellar_rule_create_commit` verifies the operator's attestation over the
-  resolved definition through a dedicated gate
+  `stellar_rule_create_commit` first reconstructs the stored definition and
+  recomputes its digest, then verifies the operator's attestation through a dedicated gate
   (`PendingApprovalStore::verify_rule_proposal_gate`, distinct from the
-  shared pay/claim attestation gate) and unconditionally recomputes the
-  digest from the stored snapshot before installing. A mismatch is
+  shared pay/claim attestation gate). A digest mismatch is
   `simulation.divergence` regardless of the policy verdict. Before spending,
   the commit takes no rule lock and runs these checks: audit outbox drain,
   enrolled signer load, manager construction, and the local install checks
@@ -957,8 +959,12 @@ How a `RequireApproval` verdict is satisfied depends on the tool shape:
   coordinate, shared with testnet x402 and SEP-43 sign-only; each new rule
   approval uses two records. A nonce marker keeps the consumed
   refusal available after payload collection until the marker expires and is
-  pruned. When the record cannot be read
-  or written, does not parse, is busy,
+  pruned. A matching protected nonce marker returns `policy.approval_consumed`
+  on both commit routes and toolset invoke, even while the winner holds the
+  spent-record or pending-store lock. Without that evidence,
+  an unavailable lock refuses with `approval.spent_record_unavailable`.
+  When the record cannot be read
+  or written, does not parse,
   or lacks room for both consumption markers, the commit refuses
   with `approval.spent_record_unavailable` and installs nothing. A marker-write
   error leaves the pending entry unconsumed but can leave the marker stored. A
@@ -967,20 +973,32 @@ How a `RequireApproval` verdict is satisfied depends on the tool shape:
   installs nothing; the approval stays spent. While its nonce marker is held, a
   direct commit retry with the same spent approval returns
   `policy.approval_consumed` whether the install confirmed, failed, or lost its
-  confirmation. A pruned marker leaves `policy.approval_required`. The toolset
-  route reads the pending file first and refuses a collected entry with
-  `toolset.gated_missing_approval_nonce`. After a failed install, list the account's rules
-  before proposing the rule again. Every approval
+  confirmation. A pruned marker leaves `policy.approval_required`. Toolset
+  invoke checks protected evidence before pending and applies the protected
+  clock floor to retained entries. Without a nonce marker, a collected entry
+  returns `toolset.gated_missing_approval_nonce`. After a failed install, list the account's rules
+  before proposing the rule again. Audit access, signer access, and local install
+  checks run without approval store locks. The commit revalidates the current entry and protected floor
+  under both locks, using the current entry's expiry and a fresh clock read.
+  It holds both locks through marker publication and consume.
+  A clock read failure returns JSON-RPC error -32603 with a `clock_error:` message
+  and publishes no markers.
+  Every approval
   surface renders the full resolved rule: context, every signer, every policy,
   and the override flags. This includes CLI `approve` and both approval inboxes.
   Operator consent binds to the resolved rule that the wallet installs, not to
-  a name or a hash. Both tools refuse mainnet with
-  `network.mainnet_write_forbidden`, as every other smart-account write
-  surface does. `stellar_rule_create` refuses `chain_id=stellar:mainnet` with
-  JSON-RPC error -32602, and the message starts with the code.
-  `stellar_rule_create_commit` on a mainnet profile returns the code in the
-  business error envelope. On another profile it refuses
-  `chain_id=stellar:mainnet` with JSON-RPC error -32602.
+  a name or a hash. On a direct call with an unhalted mainnet server,
+  both tools return `network.mainnet_write_forbidden`
+  in the business error envelope before parsing or other effects.
+  On a direct call with a non-mainnet, unhalted server and an unprotected
+  profile, both refuse `chain_id=stellar:mainnet` with JSON-RPC error -32602,
+  whose message starts with the code. On the toolset route and on a halted
+  or protected profile, an earlier refusal can answer first. The toolset
+  proposal route on an unhalted mainnet server can answer `policy.deny.no_matching_rule`
+  first. Without a nonce marker, only a live
+  consumed rule proposal returns `policy.approval_consumed`; a consumed
+  payment or other kind returns `policy.approval_required` at direct commit.
+  The toolset resolver retains its earlier wrong-kind invalid-parameter error.
 
 Raw argument values are never written to the [audit log](./concepts.md); only
 key names and lifecycle metadata are recorded. Typed value events retain each leg's amount, asset, and redacted destination. Verify the chain with
@@ -1334,7 +1352,7 @@ Without `rpc_url`, the tool reads the profile's own endpoint.
 | `stellar_approval_status` | Inspect retained consent by `approval_id`, the public approval nonce. The chain comes from the active profile; no `chain_id` argument is accepted. See [approval status](cli-reference/profile-and-governance.md#approve-status) for fields and refusals. | Read-only; no consumption, collection, repair, or retry authority. Policy evaluation uses the same verified window image as the view. The policy gate runs before the view. A V1 rule set without a rule for `stellar_approval_status` refuses it with `policy.deny.no_matching_rule`. |
 | `stellar_rules_get` | Read one context rule's metadata and its signer-set `baseline` (as `stellar_rules_list` reports it) plus its attached policies (`address`, `identified_kind`: `threshold`, `spending-limit`, or `unknown`), and, when exactly one policy identifies as `spending-limit`, the budget snapshot (`spending_limit`, `period_ledgers`, `in_window_spent`, `remaining_budget`, `as_of_ledger`). `threshold` names the simple-threshold policy. Any other code hash, the weighted-threshold policy's included, reports `unknown`, and so does a missing hash. An RPC error during the classification fails the call with `sa.deployment_failed`, and a failed budget read leaves out the snapshot. An integrity error in the log refuses the call with `sa.audit_log`. | Read-only. Requires `source_account` under protection. Enumerates to the profile bound, default 50; incomplete scans refuse `sa.deployment_failed`. |
 | `stellar_rule_create` | Testnet-only. Resolve and simulate an agent-proposed `add_context_rule` installation from its signers, policies, context, name, expiry, and `auth_rule_ids`. Mints a domain-separated digest over the resolved arguments and parks the full definition as a pending approval. See [Rule creation checks and refusals](#rule-creation-checks-and-refusals). | No signing; no submission. Mints the pending-approval nonce the commit step consumes. |
-| `stellar_rule_create_commit` | Testnet-only. Verify the operator's attestation over the resolved definition through a dedicated gate and recompute its digest from the stored snapshot. Operator attestation is always required, regardless of the policy verdict. See [Rule creation checks and refusals](#rule-creation-checks-and-refusals). | Signs and submits. Two-phase verb; approval spine. |
+| `stellar_rule_create_commit` | Testnet-only. Recompute the digest from the stored snapshot, then verify the operator's attestation over the resolved definition through a dedicated gate. Operator attestation is always required, regardless of the policy verdict. See [Rule creation checks and refusals](#rule-creation-checks-and-refusals). | Signs and submits. Two-phase verb; approval spine. |
 
 `spending_limit`, `in_window_spent`, and `remaining_budget` are decimal
 strings (i128, stroops), not JSON numbers. A raw JSON number above `2^53`
@@ -1360,9 +1378,11 @@ separately from `read-balance`. The outer toolset gate runs first; actual-mainne
 
 A signer is delegated (to a G-strkey account or a C-strkey contract), raw external, or a WebAuthn passkey by credential name, resolved to bytes at propose time; a policy is raw or typed spending-limit.
 
-`stellar_rule_create` requires one to eight `auth_rule_ids`; an empty or oversized list refuses as invalid parameters before audit, dispatch, or simulation. A rule with only contract delegates needs no fallback acknowledgement; an External or WebAuthn signer without an account delegate requires `accept_no_delegated_fallback`.
+`stellar_rule_create` requires one to eight `auth_rule_ids`. Empty or oversized lists refuse as invalid parameters before audit and dispatch. These input validation answers for `stellar_rule_create` apply to a direct call on a server that is not mainnet and not halted and whose profile is not protected. On the toolset route and on a halted or protected profile, an earlier refusal can answer first. A rule with only contract delegates needs no fallback acknowledgement; an External or WebAuthn signer without an account delegate requires `accept_no_delegated_fallback`.
 
-In both tools, install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`. `stellar_rule_create` refuses empty `external` key data, duplicate signers, and malformed passkey metadata as invalid parameters before audit and the policy gate. Passkey metadata needs an unpadded base64url key of 65 bytes starting with `0x04` and a credential id of 1 to 191 bytes. The rebuilt commit definition is checked before attestation and spending; a malformed definition refuses with `simulation.divergence: snapshot reconstruction failed` and leaves the approval unspent.
+In both tools, install and simulation refuse an invalid simple-threshold parameter with `sa.simple_threshold_install_refused`. A duplicate policy address or two simple-threshold policies refuse with `sa.deployment_failed` at phase `build`.
+
+`stellar_rule_create` refuses empty `external` key data, duplicate signers, and malformed passkey metadata as invalid parameters before audit and the policy gate. These input validation answers for `stellar_rule_create` apply to a direct call on a server that is not mainnet and not halted and whose profile is not protected. On the toolset route and on a halted or protected profile, an earlier refusal can answer first. Passkey metadata needs an unpadded base64url key of 65 bytes starting with `0x04` and a credential id of 1 to 191 bytes. The rebuilt commit definition is checked before attestation and spending; a malformed definition refuses with `simulation.divergence: snapshot reconstruction failed` and leaves the approval unspent.
 
 In `stellar_rule_create`, a verifier or policy contract with no Wasm code returns `sa.contract_instance_unsupported` with reason `NoWasmCode` (displayed as `no Wasm code`). This covers an absent instance or a built-in executable such as the Stellar Asset Contract, neither of which has a Wasm hash to pin. Neither override flag admits it. The result carries the pins the install records: `pinned_verifier_wasm_hashes` and `pinned_policy_wasm_hashes` list each pinned contract's full code hash. When a pinned contract is an external reference, `pinned_verifier_executable_refs` / `pinned_policy_executable_refs` are aligned with those lists, an entry (`owner_redacted`, `tag`, `ref_key_hex`, `resolved_hash`) at a reference's position and `null` at a position pinned by its Wasm hash. Every hash, `resolved_hash` included, is a 64-character lowercase hex string.
 
@@ -1931,11 +1951,10 @@ session to a toolset; the operator policy and the approvals bound native and
 routed calls alike. A record that does not verify refuses with
 `toolset.pin_unverifiable`. The `toolset` and `action` arguments are compared
 exactly as sent, at the halt check and in routing; a decorated or altered name
-names no tool. A gated payment call that meets an install or grant change in
-progress answers the business code `toolset.coordination_busy`. A gated
-rule-creation call in that state answers an internal error whose message is
-`toolset.enforcement_error:` followed by the nested `toolset.coordination_busy`
-diagnostic. A `stellar_pay_commit` action of `stellar_toolset_invoke` rechecks
+names no tool. A gated payment or rule-creation call that meets an install or
+grant write in progress answers the business code `toolset.coordination_busy`.
+Rule-creation grant lookups share a read lock, so concurrent lookups do not
+block each other. A `stellar_pay_commit` action of `stellar_toolset_invoke` rechecks
 its grant before it uses the nonce and holds the grant lease through
 submission. The resolution and the recheck run under the server profile's
 protection requirements. That recheck answers its refusals as business codes:

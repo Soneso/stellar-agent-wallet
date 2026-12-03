@@ -24,6 +24,48 @@ const HEADLESS_KEY: [u8; 32] = [0x6c; 32];
 const ACCOUNT_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 const UNSET_SECRET_ENV: &str = "STELLAR_AGENT_PROTECTIONS_TEST_UNSET_SECRET";
 
+#[test]
+fn rules_create_protected_profile_refuses_before_input_resolution() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let profile = Profile::builder_testnet_named("prot", "s", "a", "n", "a")
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .rpc_url("https://127.0.0.1:1")
+        .audit_log_path(home.path().join("audit/prot.jsonl"))
+        .with_noop_engine()
+        .build();
+    save_new_to_dir("prot", &profile, &home.path().join("profiles")).unwrap();
+    for signer in [ACCOUNT_G, "invalid-competing-input"] {
+        let run = run_in(
+            home.path(),
+            &[
+                "smart-account",
+                "rules",
+                "create",
+                "--profile",
+                "prot",
+                "--account",
+                "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+                "--name",
+                "operator-rule",
+                "--signer-delegated",
+                signer,
+                "--signer-secret-env",
+                UNSET_SECRET_ENV,
+            ],
+        );
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        assert_eq!(
+            run.error_code(),
+            Some(PROTECTED_WRITES_UNAVAILABLE_CODE),
+            "{} {}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(!home.path().join("audit/prot.jsonl").exists());
+        assert!(!home.path().join("approvals").exists());
+    }
+}
+
 struct Run {
     code: i32,
     envelope: Value,

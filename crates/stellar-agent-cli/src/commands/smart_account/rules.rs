@@ -2,6 +2,8 @@
 //!
 //! CLI surface for the
 //! [`stellar_agent_smart_account::managers::rules::ContextRuleManager`].
+//! Creation delegates to the shared rule-creation workflow with explicit
+//! operator authority; the other verbs use their existing manager paths.
 //!
 //! # Subcommands
 //!
@@ -266,7 +268,7 @@ pub struct CommonRulesReadArgs {
 /// Used by the three simpler write handlers (`set_name_run`, `set_valid_until_run`,
 /// `delete_run`) to collapse the repeated boilerplate context-build block.
 /// `create_run` does not use this helper because it has substantial pre-validation
-/// before the context-build step.
+/// before the context-build step and delegates installation to the shared workflow.
 ///
 /// # Errors
 ///
@@ -1021,6 +1023,7 @@ async fn create_run(args: &CreateArgs) -> i32 {
     // `prepare_write_context` because it has substantial pre-validation above.
     // The explicit `context_rule_manager()` call is required to wire the
     // `SignersManager` for wasm-hash pin enforcement.
+    // Installation then enters the shared workflow with operator authority.
     let ctx = match CommonHandlerContext::new_admitted(
         args,
         resolved,
@@ -1046,19 +1049,39 @@ async fn create_run(args: &CreateArgs) -> i32 {
         .map(|id| ContextRuleId::new(*id))
         .collect();
 
-    match manager
-        .install_rule(
-            ctx.smart_account,
+    use stellar_agent_smart_account::managers::rule_creation::{
+        RuleCreation, RuleCreationError, RuleCreationOutput, RuleInstallRequest,
+        coordinate_rule_creation,
+    };
+    let result = coordinate_rule_creation::<std::convert::Infallible>(RuleCreation::Operator {
+        manager: &manager,
+        signer: ctx.signer.as_ref(),
+        request: RuleInstallRequest {
+            smart_account: ctx.smart_account,
             definition,
             auth_rule_ids,
-            ctx.signer.as_ref(),
-            None,
-            request_id.clone(),
-            args.accept_mutable_verifier,
-            args.accept_unknown_verifier,
-        )
-        .await
-    {
+            request_id: request_id.clone(),
+            accept_mutable_verifier: args.accept_mutable_verifier,
+            accept_unknown_verifier: args.accept_unknown_verifier,
+        },
+    })
+    .await;
+    let result = match result {
+        Ok(RuleCreationOutput::Installed(output)) => Ok(output),
+        Err(RuleCreationError::Manager(error)) => Err(error),
+        _ => {
+            return emit_error(
+                &WalletError::Internal(
+                    stellar_agent_core::error::InternalError::InvariantViolated {
+                        detail: "unexpected rule creation stage".into(),
+                    },
+                ),
+                args.common.output,
+                &request_id,
+            );
+        }
+    };
+    match result {
         Ok(InstallRuleOutput {
             rule_id,
             pin_result,
@@ -3280,8 +3303,9 @@ fn parse_weighted_signer_flag(spec: &str) -> Result<(String, u32), WalletError> 
 }
 
 /// Resolves one `--weighted-signer-webauthn` credential name to the raw
-/// External-signer `key_data` bytes (`pubkey_65_bytes || credential_id_bytes`),
-/// mirroring the decode step in `smart-account rules create --signer-webauthn`.
+/// External-signer `key_data` bytes (`pubkey_65_bytes || credential_id_bytes`).
+/// This weighted-signer decoder remains separate from the checked rule-create
+/// credential decoder and does not provide its complete validation contract.
 fn resolve_weighted_webauthn_key_data(
     creds_mgr: &CredentialsManager,
     credential_name: &str,

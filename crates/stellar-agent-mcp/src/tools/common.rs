@@ -4385,7 +4385,9 @@ pub(crate) fn authority_refusal_result(
 /// Off mainnet, nonce-marker tools (`stellar_sep43_sign_transaction`,
 /// `stellar_x402_create_payment`, `stellar_x402_authenticated_payment`)
 /// propagate `approval.spent_record_unavailable` when the protected spent
-/// record or its lock cannot be used. Other failures produce
+/// record cannot be used, or its lock is unavailable without a matching nonce
+/// marker. A matching marker reports consumption even while the lock is held.
+/// Other failures produce
 /// [`approval_required_indistinguishable`].
 /// Internal debug tracing identifies the refusal for operator forensics.
 ///
@@ -5970,6 +5972,7 @@ pub(crate) mod tests {
     /// envelope's shape, before the clock is read.
     /// The default guard also excludes clock readers serialized by that key.
     #[test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     fn a_presented_envelope_of_the_wrong_shape_names_the_shape() {
@@ -6007,6 +6010,7 @@ pub(crate) mod tests {
     /// none or a minimum time, an elapsed one, one beyond the ceiling. A
     /// valid one returns its `max_time`.
     #[test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     fn a_presented_deadline_refuses_with_its_label() {
@@ -6040,6 +6044,7 @@ pub(crate) mod tests {
     /// A deadline the send margin reaches refuses naming
     /// `deadline_within_margin`; one just outside the margin passes.
     #[test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     fn a_presented_deadline_refuses_inside_the_margin() {
@@ -6067,6 +6072,7 @@ pub(crate) mod tests {
     /// A mainnet clock that cannot be read refuses with the wallet's clock
     /// error, not a deadline label.
     #[test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     fn a_presented_deadline_keeps_the_clock_error() {

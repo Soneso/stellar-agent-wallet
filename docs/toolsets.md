@@ -429,8 +429,8 @@ Grant writers and installers coordinate through two advisory lock files:
 - `<grant store>.lock`, beside the per-profile grant store: every grant
   insertion and revocation holds it exclusively from before it loads the store
   until its last write. This includes `approve`, the approval UI, and
-  `audit acknowledge-outbox-loss`. The gated resolver holds it exclusively while it looks
-  for a grant.
+  `audit acknowledge-outbox-loss`. Rule-creation grant lookups hold it shared.
+  Other gated actions hold it exclusively while looking for a grant.
 
 The resolver takes the toolsets lock before the grant lock and never waits for
 either. It releases both before it queues a first-invoke approval. A held lock
@@ -439,18 +439,16 @@ revokes anything. The resolver and the grant writer `record_first_invoke_grant`
 return `toolset.coordination_busy` as a library result, which each surface
 wraps:
 
-- MCP payment invocation answers the business code `toolset.coordination_busy`.
+- MCP payment and rule-creation invocation answer the business code `toolset.coordination_busy`.
   Retry the same invocation after the writer returns.
-- MCP rule-creation invocation answers an internal error whose message is
-  `toolset.enforcement_error:` followed by the nested `toolset.coordination_busy`
-  diagnostic.
 - `approve` answers `approval.grant_persist`, whose detail is the nested
   `toolset.coordination_busy` diagnostic. Its consent audit row is already
   written, and the pending approval stays queued.
 - The approval UI answers HTTP 503 with status `unavailable` and
   `retriable: false` when the grant write fails, a busy grant lock included.
 
-Retry once the other operation ends. The resolver creates an absent lock file.
+Retry once the other operation ends. Rule-creation lookup treats an absent
+grant lock file as no grant. Other actions create an absent grant lock file.
 Stored grants and their expiry stay unchanged.
 
 A resolved grant can be rechecked for the same invocation under shared locks.

@@ -1218,6 +1218,30 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         );
     }
     assert_called_between(
+        "rule_create.rs",
+        include_str!("../../src/tools/rule_create.rs"),
+        "pub(crate) async fn stellar_rule_create_commit_impl(",
+        "coordinate_rule_creation::<RuleCommitError>(",
+        "verify_rule_proposal_gate(",
+        "enrolled_keyring_signer(",
+    );
+    assert_called_between(
+        "rule_creation.rs",
+        include_str!("../../../stellar-agent-smart-account/src/managers/rule_creation.rs"),
+        "pub async fn coordinate_rule_creation<E>(",
+        ".check_install_rule_local(",
+        "store.record(",
+        "store.consume(",
+    );
+    assert_called_between(
+        "rule_creation.rs",
+        include_str!("../../../stellar-agent-smart-account/src/managers/rule_creation.rs"),
+        "pub async fn coordinate_rule_creation<E>(",
+        "store.consume(",
+        "drop(store)",
+        ".install_rule(",
+    );
+    assert_called_between(
         "mpp.rs",
         include_str!("../../src/tools/mpp.rs"),
         "pub async fn stellar_mpp_charge_commit(",

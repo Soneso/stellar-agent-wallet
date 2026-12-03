@@ -206,7 +206,13 @@ receipt loss or rollback. At the MCP gate's approval-nonce check, the receipt
 hold refuses before the pending store opens, after proof-field decoding.
 Testnet x402 and SEP-43 sign-only approvals then check the nonce's own marker.
 A direct rule commit checks its marker outside this gate, after the policy gate and before it opens the pending store. It decodes its proof fields after the payload checks.
-For a present payload of these approvals, expiry and the protected floor precede rejection and consumption tombstones.
+It reads the attestation key after these checks, with both snapshot locks released.
+Before consumption it rereads the current entry and clock under both locks,
+checks that entry's expiry against the protected floor, and verifies its proof.
+Toolset invoke also checks the rule approval's protected nonce marker before opening pending.
+For a present payload of direct rule commits, x402 and SEP-43 sign-only approvals, expiry and the protected floor precede rejection and consumption tombstones.
+Toolset invoke checks only the protected floor before matching the entry kind.
+Without a matching marker, a rejected entry above that floor returns JSON-RPC error `-32602` with `toolset.gated_missing_approval_nonce`, even if expired.
 Testnet payment, account-creation and trustline commits read only the floor, after those tombstones and the subject check, before the attestation key loads.
 An unreadable or malformed record refuses them with `policy.approval_required`.
 Classic MCP commits check arguments, addresses, the endpoint and policy before this approval gate.

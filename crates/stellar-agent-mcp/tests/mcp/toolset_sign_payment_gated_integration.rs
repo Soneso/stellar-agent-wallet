@@ -1475,6 +1475,203 @@ fn insert_rule_proposal(
 /// `policy_owner_key_id.service`, giving `"acct"` for this builder call.
 const TEST_PROFILE_NAME: &str = "acct";
 
+#[tokio::test]
+#[serial]
+async fn rule_creation_terminal_and_consent_routes_preserve_authority() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stellar_agent_core::approval::spent::{
+        RuleApprovalSpentStore, SpentSet, approval_nonce_spent_marker,
+    };
+    use stellar_agent_core::approval::{ApprovalKind, ConsumedOutcome};
+    use stellar_agent_mcp::server::StellarRuleCreateCommitArgs;
+    use stellar_agent_network::keyring::KeyringRuleApprovalSpentStore;
+    use stellar_agent_smart_account::managers::rule_creation::observe_rule_install_for_test;
+
+    let _root = crate::common::isolated_data_root();
+    let installs = Arc::new(AtomicUsize::new(0));
+    let count = installs.clone();
+    observe_rule_install_for_test(Some(Box::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+    })));
+    for case in [
+        "missing",
+        "rejected",
+        "expired",
+        "foreign-consumed",
+        "consumed",
+        "expired-consumed",
+        "missing-spent",
+        "no-attestation",
+        "malformed-attestation",
+        "wrong-attestation",
+        "store-open",
+    ] {
+        let key = setup_mock_keyring();
+        let dir = TempDir::new().unwrap();
+        let approval_dir = dir.path().join("approvals");
+        let grant_file = dir.path().join("grants.toml");
+        let toolsets_dir = dir.path().join("toolsets");
+        write_pin_with_capabilities(&toolsets_dir, TOOLSET_NAME, &["sign-rule-create"]);
+        let mut profile = testnet_profile();
+        profile.rpc_url = "http://127.0.0.1:1".into();
+        profile.secondary_rpc_url = Some("http://127.0.0.2:1".into());
+        crate::common::install_test_audit_key(&mut profile);
+        seed_attestation_key(&profile, &key);
+        let record = KeyringRuleApprovalSpentStore::new(&profile.attestation_key_id);
+        let server = allow_server_for(profile, &approval_dir, &grant_file, &toolsets_dir);
+        insert_valid_grant(
+            &grant_file,
+            TOOLSET_NAME,
+            "sign-rule-create",
+            SMART_ACCOUNT,
+            SIGN_RULE_CREATE_ASSET_SENTINEL,
+            0,
+            SIGN_RULE_CREATE_AMOUNT_SENTINEL,
+            &key,
+        );
+        let seed_path = dir.path().join("seed.toml");
+        let (nonce, digest) =
+            insert_rule_proposal(&seed_path, TESTNET_PASSPHRASE, "stellar:testnet");
+        let mut entry = PendingApprovalStore::open(seed_path)
+            .unwrap()
+            .get(&nonce)
+            .unwrap()
+            .clone();
+        let now = now_unix_ms().unwrap();
+        if case == "rejected" {
+            entry.kind = ApprovalKind::Rejected {
+                original_kind_name: "RuleProposalSimulated".into(),
+            };
+        } else if case.contains("consumed") {
+            entry.kind = ApprovalKind::Consumed {
+                original_kind_name: if case == "foreign-consumed" {
+                    "PaymentSimulated"
+                } else {
+                    "RuleProposalSimulated"
+                }
+                .into(),
+                tx_hash: stellar_agent_core::hex::encode(&digest),
+                outcome: ConsumedOutcome::Unknown,
+            };
+        }
+        if case.starts_with("expired") {
+            entry.created_at_unix_ms = now - 60_000;
+            entry.expires_at_unix_ms = now - 30_000;
+        }
+        let store_path = approval_dir.join(format!("{TEST_PROFILE_NAME}.toml"));
+        if !case.starts_with("missing") {
+            let created = entry.created_at_unix_ms;
+            PendingApprovalStore::open(store_path.clone())
+                .unwrap()
+                .insert(entry, created)
+                .unwrap();
+        }
+        if case == "missing-spent" {
+            let mut spent = SpentSet::parse(None).unwrap();
+            spent
+                .insert(
+                    approval_nonce_spent_marker(
+                        &server.profile_name_for_approval(),
+                        "stellar:testnet",
+                        &nonce,
+                    ),
+                    now + 60_000,
+                    now,
+                )
+                .unwrap();
+            record.store(&spent.encode()).unwrap();
+        }
+        if case == "store-open" {
+            std::fs::write(&store_path, "invalid [").unwrap();
+        }
+        if case == "wrong-attestation" {
+            // Record valid consent so both routes refuse the presented wrong HMAC.
+            let mut store = PendingApprovalStore::open(store_path.clone()).unwrap();
+            let entry = store.get(&nonce).unwrap();
+            let blob = stellar_agent_core::approval::compute_attestation_v4(
+                &key,
+                &stellar_agent_core::approval::AttestationBinding::new(
+                    TEST_PROFILE_NAME,
+                    "stellar:testnet",
+                ),
+                &nonce,
+                &digest,
+                &entry.process_uid,
+                &entry.attested_lifetime(),
+                &stellar_agent_core::approval::AttestedApprover::Local,
+            );
+            store
+                .record_rule_proposal_attestation(
+                    &nonce,
+                    blob,
+                    stellar_agent_core::approval::AttestedApprover::Local,
+                )
+                .unwrap();
+        }
+        let pending_before = std::fs::read(&store_path).ok();
+        let spent_before = record.load().unwrap();
+        let attestation = match case {
+            "malformed-attestation" => Some("not base64!!".into()),
+            "wrong-attestation" => Some(URL_SAFE_NO_PAD.encode([0; 32])),
+            _ => None,
+        };
+        let direct = server
+            .call_stellar_rule_create_commit(StellarRuleCreateCommitArgs {
+                chain_id: "stellar:testnet".into(),
+                approval_nonce: nonce.clone(),
+                approval_attestation: attestation.clone(),
+            })
+            .await
+            .unwrap();
+        let expected = match case {
+            "rejected" => "policy.approval_rejected",
+            "consumed" | "missing-spent" => "policy.approval_consumed",
+            _ => "policy.approval_required",
+        };
+        assert_eq!(
+            crate::common::assert_business_envelope(&direct).0,
+            expected,
+            "direct {case}"
+        );
+        let gated = server.call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+            toolset: TOOLSET_NAME.into(), action: "stellar_rule_create_commit".into(), chain_id: Some("stellar:testnet".into()),
+            args: serde_json::json!({"approval_nonce": nonce, "approval_attestation": attestation, "chain_id": "stellar:testnet"}),
+        }).await;
+        if case == "store-open" {
+            let error = gated.unwrap_err();
+            assert_eq!(error.code.0, -32603);
+            assert!(error_message(&error).starts_with("approval.store_open:"));
+        } else if matches!(
+            case,
+            "missing" | "rejected" | "foreign-consumed" | "expired-consumed"
+        ) {
+            let error = gated.unwrap_err();
+            assert_eq!(error.code.0, -32602, "{case}");
+            assert!(
+                error_message(&error).contains("toolset.gated_missing_approval_nonce"),
+                "{case}: {error:?}"
+            );
+            if case == "rejected" {
+                assert!(error_message(&error).contains("Rejected"));
+            }
+            if case.contains("consumed") {
+                assert!(error_message(&error).contains("Consumed"));
+            }
+        } else {
+            assert_eq!(
+                crate::common::assert_business_envelope(&gated.unwrap()).0,
+                expected,
+                "gated {case}"
+            );
+        }
+        assert_eq!(std::fs::read(&store_path).ok(), pending_before, "{case}");
+        assert_eq!(record.load().unwrap(), spent_before, "{case}");
+        assert_eq!(installs.load(Ordering::SeqCst), 0, "{case}");
+    }
+    observe_rule_install_for_test(None);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Test 9 (structural invariant, no I/O): gated tool unreachable via resolve_action
 // ─────────────────────────────────────────────────────────────────────────────
