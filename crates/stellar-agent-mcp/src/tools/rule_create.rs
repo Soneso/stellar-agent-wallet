@@ -1167,82 +1167,206 @@ impl WalletServer {
         &self,
         args: StellarRuleCreateCommitArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        use crate::tools::common::approval_required_indistinguishable;
+        // Keep the large commit state machine out of enclosing routing futures.
+        Box::pin(async move {
+            use crate::tools::common::approval_required_indistinguishable;
 
-        // Structural mainnet refusal, keyed on the server's profile context:
-        // before the argument check below, the policy gate, any key access,
-        // and any RPC request, on the tool route and the toolset route alike.
-        if self.context.chain_id.is_mainnet() {
-            return Ok(crate::tools::common::mainnet_write_forbidden_result());
-        }
-
-        // ── Mainnet write defence (defense in depth) ──────────────────────────
-        // Does NOT rely solely on stellar_rule_create's propose-time refusal:
-        // this commit call's chain_id is caller-supplied and independent of
-        // whatever chain_id the (possibly different) propose call used.
-        if args.chain_id == "stellar:mainnet" {
-            return Err(rmcp::ErrorData::invalid_params(
-                "network.mainnet_write_forbidden: stellar_rule_create_commit is testnet-only; \
-                 rule-write authority changes are refused on mainnet",
-                None,
-            ));
-        }
-
-        // ── Dispatch gate ──────────────────────────────────────────────────────
-        let args_value = json!({
-            "chain_id": &args.chain_id,
-            "approval_nonce": &args.approval_nonce,
-        });
-
-        // ── Audit pre-flight: prove the writer is acquirable BEFORE any ──────
-        // manager construction, signing, or submit — surfacing the same
-        // audit.chain_key_unavailable wire code the other signing tools use.
-        if let Err(err) = crate::tools::value_audit::require_value_audit_writer(
-            &self.profile,
-            &self.profile_name_for_approval(),
-            self.audit_binding,
-        ) {
-            return Ok(crate::tools::common::business_error_result(
-                err.code(),
-                err.to_string(),
-            ));
-        }
-
-        if let Err(e) = self
-            .dispatch_gate("stellar_rule_create_commit", &args_value, &args.chain_id)
-            .await
-        {
-            return e.into_result();
-        }
-
-        let spent = match self.lock_approval_spent(&args.approval_nonce) {
-            Ok(spent) => spent,
-            Err(err) => {
-                return Ok(err.into_result(crate::tools::common::rule_proposal_consumed_error));
+            // Structural mainnet refusal, keyed on the server's profile context:
+            // before the argument check below, the policy gate, any key access,
+            // and any RPC request, on the tool route and the toolset route alike.
+            if self.context.chain_id.is_mainnet() {
+                return Ok(crate::tools::common::mainnet_write_forbidden_result());
             }
-        };
 
-        // ── Load the pending entry (the SOLE source of the definition) ───────
-        let approvals_dir = match self.resolve_approval_dir() {
-            Ok(dir) => dir,
-            Err(_) => {
+            // ── Mainnet write defence (defense in depth) ──────────────────────────
+            // Does NOT rely solely on stellar_rule_create's propose-time refusal:
+            // this commit call's chain_id is caller-supplied and independent of
+            // whatever chain_id the (possibly different) propose call used.
+            if args.chain_id == "stellar:mainnet" {
+                return Err(rmcp::ErrorData::invalid_params(
+                    "network.mainnet_write_forbidden: stellar_rule_create_commit is testnet-only; \
+                     rule-write authority changes are refused on mainnet",
+                    None,
+                ));
+            }
+
+            // ── Dispatch gate ──────────────────────────────────────────────────────
+            let args_value = json!({
+                "chain_id": &args.chain_id,
+                "approval_nonce": &args.approval_nonce,
+            });
+
+            // ── Audit pre-flight: prove the writer is acquirable BEFORE any ──────
+            // manager construction, signing, or submit — surfacing the same
+            // audit.chain_key_unavailable wire code the other signing tools use.
+            if let Err(err) = crate::tools::value_audit::require_value_audit_writer(
+                &self.profile,
+                &self.profile_name_for_approval(),
+                self.audit_binding,
+            ) {
+                return Ok(crate::tools::common::business_error_result(
+                    err.code(),
+                    err.to_string(),
+                ));
+            }
+
+            if let Err(e) = self
+                .dispatch_gate("stellar_rule_create_commit", &args_value, &args.chain_id)
+                .await
+            {
+                return e.into_result();
+            }
+
+            let spent = match self.lock_approval_spent(&args.approval_nonce) {
+                Ok(spent) => spent,
+                Err(err) => {
+                    return Ok(err.into_result(crate::tools::common::rule_proposal_consumed_error));
+                }
+            };
+
+            // ── Load the pending entry (the SOLE source of the definition) ───────
+            let approvals_dir = match self.resolve_approval_dir() {
+                Ok(dir) => dir,
+                Err(_) => {
+                    tracing::debug!(
+                        tool = "stellar_rule_create_commit",
+                        "approval dir resolution failed"
+                    );
+                    return Ok(approval_required_indistinguishable(
+                        &self.profile_name_for_approval(),
+                    ));
+                }
+            };
+            let store_path =
+                approvals_dir.join(format!("{}.toml", self.profile_name_for_approval()));
+            let store =
+                match open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        tracing::debug!(
+                            tool = "stellar_rule_create_commit",
+                            "approval store open failed"
+                        );
+                        return Ok(approval_required_indistinguishable(
+                            &self.profile_name_for_approval(),
+                        ));
+                    }
+                };
+
+            let entry = match store.get(&args.approval_nonce).cloned() {
+                Some(e) => e,
+                None => {
+                    return Ok(approval_required_indistinguishable(
+                        &self.profile_name_for_approval(),
+                    ));
+                }
+            };
+
+            let now_ms = now_unix_ms()
+                .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+            if entry.is_expired(now_ms) || spent.check_expiry(entry.expires_at_unix_ms).is_err() {
                 tracing::debug!(
                     tool = "stellar_rule_create_commit",
-                    "approval dir resolution failed"
+                    "approval entry expired"
                 );
                 return Ok(approval_required_indistinguishable(
                     &self.profile_name_for_approval(),
                 ));
             }
-        };
-        let store_path = approvals_dir.join(format!("{}.toml", self.profile_name_for_approval()));
-        let store =
-            match open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF) {
-                Ok(s) => s,
-                Err(_) => {
+
+            // Preparation uses an owned snapshot. The final gate rereads the entry
+            // under both locks before publishing markers and consuming approval.
+            drop(store);
+            drop(spent);
+
+            let (
+                smart_account_str,
+                entry_chain_id,
+                definition_snapshot,
+                stored_proposal_sha256,
+                entry_passphrase,
+                entry_summary,
+            ) = match &entry.kind {
+                stellar_agent_core::approval::ApprovalKind::Rejected { .. } => {
+                    return Ok(approval_rejected_error());
+                }
+                // A consumed rule proposal carries its spent state so the caller
+                // knows the install may have reached the network. Other consumed
+                // kinds fall through to approval-required.
+                stellar_agent_core::approval::ApprovalKind::Consumed {
+                    original_kind_name, ..
+                } if original_kind_name == "RuleProposalSimulated" => {
+                    return Ok(crate::tools::common::rule_proposal_consumed_error());
+                }
+                stellar_agent_core::approval::ApprovalKind::RuleProposalSimulated {
+                    smart_account,
+                    chain_id,
+                    definition,
+                    proposal_sha256,
+                    network_passphrase,
+                    summary_line,
+                    ..
+                } => (
+                    smart_account.clone(),
+                    chain_id.clone(),
+                    definition.clone(),
+                    *proposal_sha256,
+                    network_passphrase.clone(),
+                    summary_line.clone(),
+                ),
+                _ => {
+                    return Ok(approval_required_indistinguishable(
+                        &self.profile_name_for_approval(),
+                    ));
+                }
+            };
+
+            // The coordinator carries installation state even for an identity check.
+            let checked = match Box::pin(coordinate_rule_creation::<RuleCommitError>(
+                RuleCreation::Check(RuleProposalIdentity {
+                    smart_account: &smart_account_str,
+                    passphrase: &entry_passphrase,
+                    chain_id: &entry_chain_id,
+                    expected_chain_id: &args.chain_id,
+                    snapshot: &definition_snapshot,
+                    summary: &entry_summary,
+                    digest: stored_proposal_sha256,
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                }),
+            ))
+            .await
+            {
+                Ok(RuleCreationOutput::Checked(checked)) => checked,
+                Err(error) => {
+                    return creation_error_result(error, &self.profile_name_for_approval());
+                }
+                _ => return Err(unexpected_creation_stage()),
+            };
+            let recomputed_digest = *checked.digest();
+
+            // Every commit requires the dedicated proposal attestation.
+            let (nonce_str, attestation_b64) = match args.approval_attestation.as_deref() {
+                Some(a) => (args.approval_nonce.as_str(), a),
+                None => {
                     tracing::debug!(
                         tool = "stellar_rule_create_commit",
-                        "approval store open failed"
+                        "approval_attestation absent"
+                    );
+                    return Ok(approval_required_indistinguishable(
+                        &self.profile_name_for_approval(),
+                    ));
+                }
+            };
+            let attestation_bytes: [u8; 32] = match base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(attestation_b64)
+                .ok()
+                .and_then(|v| v.try_into().ok())
+            {
+                Some(bytes) => bytes,
+                None => {
+                    tracing::debug!(
+                        tool = "stellar_rule_create_commit",
+                        "attestation base64 decode failed"
                     );
                     return Ok(approval_required_indistinguishable(
                         &self.profile_name_for_approval(),
@@ -1250,256 +1374,12 @@ impl WalletServer {
                 }
             };
 
-        let entry = match store.get(&args.approval_nonce).cloned() {
-            Some(e) => e,
-            None => {
-                return Ok(approval_required_indistinguishable(
-                    &self.profile_name_for_approval(),
-                ));
-            }
-        };
-
-        let now_ms = now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
-        if entry.is_expired(now_ms) || spent.check_expiry(entry.expires_at_unix_ms).is_err() {
-            tracing::debug!(
-                tool = "stellar_rule_create_commit",
-                "approval entry expired"
-            );
-            return Ok(approval_required_indistinguishable(
-                &self.profile_name_for_approval(),
-            ));
-        }
-
-        // Preparation uses an owned snapshot. The final gate rereads the entry
-        // under both locks before publishing markers and consuming approval.
-        drop(store);
-        drop(spent);
-
-        let (
-            smart_account_str,
-            entry_chain_id,
-            definition_snapshot,
-            stored_proposal_sha256,
-            entry_passphrase,
-            entry_summary,
-        ) = match &entry.kind {
-            stellar_agent_core::approval::ApprovalKind::Rejected { .. } => {
-                return Ok(approval_rejected_error());
-            }
-            // A consumed rule proposal carries its spent state so the caller
-            // knows the install may have reached the network. Other consumed
-            // kinds fall through to approval-required.
-            stellar_agent_core::approval::ApprovalKind::Consumed {
-                original_kind_name, ..
-            } if original_kind_name == "RuleProposalSimulated" => {
-                return Ok(crate::tools::common::rule_proposal_consumed_error());
-            }
-            stellar_agent_core::approval::ApprovalKind::RuleProposalSimulated {
-                smart_account,
-                chain_id,
-                definition,
-                proposal_sha256,
-                network_passphrase,
-                summary_line,
-                ..
-            } => (
-                smart_account.clone(),
-                chain_id.clone(),
-                definition.clone(),
-                *proposal_sha256,
-                network_passphrase.clone(),
-                summary_line.clone(),
-            ),
-            _ => {
-                return Ok(approval_required_indistinguishable(
-                    &self.profile_name_for_approval(),
-                ));
-            }
-        };
-
-        let checked = match coordinate_rule_creation::<RuleCommitError>(RuleCreation::Check(
-            RuleProposalIdentity {
-                smart_account: &smart_account_str,
-                passphrase: &entry_passphrase,
-                chain_id: &entry_chain_id,
-                expected_chain_id: &args.chain_id,
-                snapshot: &definition_snapshot,
-                summary: &entry_summary,
-                digest: stored_proposal_sha256,
-                request_id: uuid::Uuid::new_v4().to_string(),
-            },
-        ))
-        .await
-        {
-            Ok(RuleCreationOutput::Checked(checked)) => checked,
-            Err(error) => return creation_error_result(error, &self.profile_name_for_approval()),
-            _ => return Err(unexpected_creation_stage()),
-        };
-        let recomputed_digest = *checked.digest();
-
-        // Every commit requires the dedicated proposal attestation.
-        let (nonce_str, attestation_b64) = match args.approval_attestation.as_deref() {
-            Some(a) => (args.approval_nonce.as_str(), a),
-            None => {
-                tracing::debug!(
-                    tool = "stellar_rule_create_commit",
-                    "approval_attestation absent"
-                );
-                return Ok(approval_required_indistinguishable(
-                    &self.profile_name_for_approval(),
-                ));
-            }
-        };
-        let attestation_bytes: [u8; 32] = match base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(attestation_b64)
-            .ok()
-            .and_then(|v| v.try_into().ok())
-        {
-            Some(bytes) => bytes,
-            None => {
-                tracing::debug!(
-                    tool = "stellar_rule_create_commit",
-                    "attestation base64 decode failed"
-                );
-                return Ok(approval_required_indistinguishable(
-                    &self.profile_name_for_approval(),
-                ));
-            }
-        };
-
-        let attestation_key = match load_attestation_key(&self.profile) {
-            Ok(k) => k,
-            Err(result) => return Ok(result),
-        };
-        if entry
-            .verify_rule_proposal_gate(
-                &recomputed_digest,
-                &attestation_key,
-                &stellar_agent_core::approval::AttestationBinding::new(
-                    &self.profile_name_for_approval(),
-                    self.context.chain_id.caip2_str(),
-                ),
-                &attestation_bytes,
-                now_ms,
-            )
-            .is_err()
-        {
-            // The owned snapshot's kind was checked above. Any remaining
-            // verification failure has the indistinguishable refusal code.
-            return Ok(approval_required_indistinguishable(
-                &self.profile_name_for_approval(),
-            ));
-        }
-
-        // ── Drain the audit outbox before the signing key loads ──────────────
-        // The proposal was read and attested above under either policy outcome.
-        // Acquiring the keyed writer
-        // drains the outbox at open or on the cache hit, so a consent row
-        // `stellar-agent approve` queued for this proposal is in the log before
-        // the key is touched. Fail closed: no drain, no signing.
-        if let Err(err) = crate::tools::value_audit::require_value_audit_writer(
-            &self.profile,
-            &self.profile_name_for_approval(),
-            self.audit_binding,
-        ) {
-            return Ok(crate::tools::common::business_error_result(
-                err.code(),
-                err.to_string(),
-            ));
-        }
-
-        // ── Load signer + build manager + run pre-spend local install checks ──
-        // Run synchronously before spending so a refusal of the enrolled
-        // signer load, the manager build, or the local install checks
-        // (mainnet-endpoint refusal, definition checks, witness configuration,
-        // smart-account validation, and non-zero auth-rule baseline reads)
-        // leaves the pending approval unspent and the spent record unchanged,
-        // without taking a rule lock. The coordinator performs its local checks
-        // and writes synchronously. Rule locks, deadline-bounded baseline reads,
-        // signing, and every RPC call run after the spend inside
-        // `install_rule`, and a refusal there leaves the approval spent.
-        let source_g = self.profile.mcp_signer_default.account.clone();
-        let handle = match enrolled_keyring_signer(
-            &self.profile_name_for_approval(),
-            &self.profile,
-            &source_g,
-            self.established_owner().as_ref(),
-        ) {
-            Ok(h) => h,
-            Err(err) => {
-                let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
-        };
-
-        let manager = match build_write_context_rule_manager(self) {
-            Ok(m) => m,
-            Err(err) => {
-                return Err(rmcp::ErrorData::internal_error(
-                    format!("smart_account_manager_error: {err}"),
-                    None,
-                ));
-            }
-        };
-
-        let result = coordinate_rule_creation(RuleCreation::Commit {
-            manager: &manager,
-            checked,
-            signer: &handle,
-            acquire: Box::new(|| {
-                #[cfg(test)]
-                BEFORE_RULE_RELOCK.with(|hook| {
-                    if let Some(hook) = hook.borrow_mut().take() {
-                        hook();
-                    }
-                });
-                let spent = match self.lock_approval_spent(&args.approval_nonce) {
-                    Ok(spent) => spent,
-                    Err(err) => {
-                        return Err(RuleCommitError::Business(
-                            err.into_result(crate::tools::common::rule_proposal_consumed_error),
-                        ));
-                    }
-                };
-                let store = match open_with_retry(
-                    &store_path,
-                    DEFAULT_RETRY_ATTEMPTS,
-                    DEFAULT_RETRY_BACKOFF,
-                ) {
-                    Ok(store) => store,
-                    Err(_) => {
-                        return Err(RuleCommitError::Business(
-                            approval_required_indistinguishable(&self.profile_name_for_approval()),
-                        ));
-                    }
-                };
-                // The current entry and protected floor must still admit this exact
-                // attested digest. Keep both locks through marker publication and consume.
-                let current = store.get(nonce_str).ok_or_else(|| {
-                    RuleCommitError::Business(approval_required_indistinguishable(
-                        &self.profile_name_for_approval(),
-                    ))
-                })?;
-                let expiry = current.expires_at_unix_ms;
-                let now_ms = now_unix_ms().map_err(|e| {
-                    RuleCommitError::Rpc(rmcp::ErrorData::internal_error(
-                        format!("clock_error: {e}"),
-                        None,
-                    ))
-                })?;
-                if spent.check_expiry(expiry).is_err() {
-                    return Err(RuleCommitError::Business(
-                        approval_required_indistinguishable(&self.profile_name_for_approval()),
-                    ));
-                }
-                if let Err(error) = store.verify_rule_proposal_gate(
-                    nonce_str,
+            let attestation_key = match load_attestation_key(&self.profile) {
+                Ok(k) => k,
+                Err(result) => return Ok(result),
+            };
+            if entry
+                .verify_rule_proposal_gate(
                     &recomputed_digest,
                     &attestation_key,
                     &stellar_agent_core::approval::AttestationBinding::new(
@@ -1508,48 +1388,181 @@ impl WalletServer {
                     ),
                     &attestation_bytes,
                     now_ms,
-                ) {
-                    return Err(RuleCommitError::Business(match error {
-                        RuleProposalGateError::Rejected => approval_rejected_error(),
-                        _ => approval_required_indistinguishable(&self.profile_name_for_approval()),
-                    }));
-                }
-
-                Ok(Box::new(LockedRuleProposal {
-                    store,
-                    spent,
-                    nonce: args.approval_nonce.clone(),
-                    profile: self.profile_name_for_approval(),
-                    chain_id: self.context.chain_id.caip2_str().to_owned(),
-                    expiry,
-                    now_ms,
-                }))
-            }),
-        })
-        .await;
-        match result {
-            Ok(RuleCreationOutput::Installed(output)) => {
-                tracing::info!(
-                    tool = "stellar_rule_create_commit",
-                    chain = %args.chain_id,
-                    rule_id = output.rule_id,
-                    decision = "committed",
-                    "stellar_rule_create_commit: rule installed"
-                );
-
-                let view = json!({
-                    "rule_id": output.rule_id,
-                    "tx_hash": output.tx_hash,
-                });
-                let envelope = stellar_agent_core::envelope::Envelope::ok(view);
-                let json_out = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json_out)]))
+                )
+                .is_err()
+            {
+                // The owned snapshot's kind was checked above. Any remaining
+                // verification failure has the indistinguishable refusal code.
+                return Ok(approval_required_indistinguishable(
+                    &self.profile_name_for_approval(),
+                ));
             }
-            Err(error) => creation_error_result(error, &self.profile_name_for_approval()),
-            _ => Err(unexpected_creation_stage()),
-        }
+
+            // ── Drain the audit outbox before the signing key loads ──────────────
+            // The proposal was read and attested above under either policy outcome.
+            // Acquiring the keyed writer
+            // drains the outbox at open or on the cache hit, so a consent row
+            // `stellar-agent approve` queued for this proposal is in the log before
+            // the key is touched. Fail closed: no drain, no signing.
+            if let Err(err) = crate::tools::value_audit::require_value_audit_writer(
+                &self.profile,
+                &self.profile_name_for_approval(),
+                self.audit_binding,
+            ) {
+                return Ok(crate::tools::common::business_error_result(
+                    err.code(),
+                    err.to_string(),
+                ));
+            }
+
+            // ── Load signer + build manager + run pre-spend local install checks ──
+            // Run synchronously before spending so a refusal of the enrolled
+            // signer load, the manager build, or the local install checks
+            // (mainnet-endpoint refusal, definition checks, witness configuration,
+            // smart-account validation, and non-zero auth-rule baseline reads)
+            // leaves the pending approval unspent and the spent record unchanged,
+            // without taking a rule lock. The coordinator performs its local checks
+            // and writes synchronously. Rule locks, deadline-bounded baseline reads,
+            // signing, and every RPC call run after the spend inside
+            // `install_rule`, and a refusal there leaves the approval spent.
+            let source_g = self.profile.mcp_signer_default.account.clone();
+            let handle = match enrolled_keyring_signer(
+                &self.profile_name_for_approval(),
+                &self.profile,
+                &source_g,
+                self.established_owner().as_ref(),
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
+                    let json = envelope
+                        .to_json_pretty()
+                        .unwrap_or_else(|_| String::from("{}"));
+                    let mut result = CallToolResult::success(vec![Content::text(json)]);
+                    result.is_error = Some(true);
+                    return Ok(result);
+                }
+            };
+
+            let manager = match build_write_context_rule_manager(self) {
+                Ok(m) => m,
+                Err(err) => {
+                    return Err(rmcp::ErrorData::internal_error(
+                        format!("smart_account_manager_error: {err}"),
+                        None,
+                    ));
+                }
+            };
+
+            // Keep the installation future on the heap through the commit.
+            let result = Box::pin(coordinate_rule_creation(RuleCreation::Commit {
+                manager: &manager,
+                checked,
+                signer: &handle,
+                acquire: Box::new(|| {
+                    #[cfg(test)]
+                    BEFORE_RULE_RELOCK.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().take() {
+                            hook();
+                        }
+                    });
+                    let spent = match self.lock_approval_spent(&args.approval_nonce) {
+                        Ok(spent) => spent,
+                        Err(err) => {
+                            return Err(RuleCommitError::Business(
+                                err.into_result(crate::tools::common::rule_proposal_consumed_error),
+                            ));
+                        }
+                    };
+                    let store = match open_with_retry(
+                        &store_path,
+                        DEFAULT_RETRY_ATTEMPTS,
+                        DEFAULT_RETRY_BACKOFF,
+                    ) {
+                        Ok(store) => store,
+                        Err(_) => {
+                            return Err(RuleCommitError::Business(
+                                approval_required_indistinguishable(
+                                    &self.profile_name_for_approval(),
+                                ),
+                            ));
+                        }
+                    };
+                    // The current entry and protected floor must still admit this exact
+                    // attested digest. Keep both locks through marker publication and consume.
+                    let current = store.get(nonce_str).ok_or_else(|| {
+                        RuleCommitError::Business(approval_required_indistinguishable(
+                            &self.profile_name_for_approval(),
+                        ))
+                    })?;
+                    let expiry = current.expires_at_unix_ms;
+                    let now_ms = now_unix_ms().map_err(|e| {
+                        RuleCommitError::Rpc(rmcp::ErrorData::internal_error(
+                            format!("clock_error: {e}"),
+                            None,
+                        ))
+                    })?;
+                    if spent.check_expiry(expiry).is_err() {
+                        return Err(RuleCommitError::Business(
+                            approval_required_indistinguishable(&self.profile_name_for_approval()),
+                        ));
+                    }
+                    if let Err(error) = store.verify_rule_proposal_gate(
+                        nonce_str,
+                        &recomputed_digest,
+                        &attestation_key,
+                        &stellar_agent_core::approval::AttestationBinding::new(
+                            &self.profile_name_for_approval(),
+                            self.context.chain_id.caip2_str(),
+                        ),
+                        &attestation_bytes,
+                        now_ms,
+                    ) {
+                        return Err(RuleCommitError::Business(match error {
+                            RuleProposalGateError::Rejected => approval_rejected_error(),
+                            _ => approval_required_indistinguishable(
+                                &self.profile_name_for_approval(),
+                            ),
+                        }));
+                    }
+
+                    Ok(Box::new(LockedRuleProposal {
+                        store,
+                        spent,
+                        nonce: args.approval_nonce.clone(),
+                        profile: self.profile_name_for_approval(),
+                        chain_id: self.context.chain_id.caip2_str().to_owned(),
+                        expiry,
+                        now_ms,
+                    }))
+                }),
+            }))
+            .await;
+            match result {
+                Ok(RuleCreationOutput::Installed(output)) => {
+                    tracing::info!(
+                        tool = "stellar_rule_create_commit",
+                        chain = %args.chain_id,
+                        rule_id = output.rule_id,
+                        decision = "committed",
+                        "stellar_rule_create_commit: rule installed"
+                    );
+
+                    let view = json!({
+                        "rule_id": output.rule_id,
+                        "tx_hash": output.tx_hash,
+                    });
+                    let envelope = stellar_agent_core::envelope::Envelope::ok(view);
+                    let json_out = envelope
+                        .to_json_pretty()
+                        .unwrap_or_else(|_| String::from("{}"));
+                    Ok(CallToolResult::success(vec![Content::text(json_out)]))
+                }
+                Err(error) => creation_error_result(error, &self.profile_name_for_approval()),
+                _ => Err(unexpected_creation_stage()),
+            }
+        })
+        .await
     }
 }
 
