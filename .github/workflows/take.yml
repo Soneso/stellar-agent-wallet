@@ -6,8 +6,9 @@ name: Take
 # `good first issue` or `help wanted`, and have no assignee, and the commenter
 # must hold no other open assigned issue in the repository. When the issue
 # already has an assignee, or the commenter holds another issue, one comment
-# names that assignee or that issue. A claim on an issue without either label,
-# or by the issue's own assignee, changes nothing and posts nothing.
+# names that assignee or that issue. A claim without either label gets one
+# reply per issue and commenter pointing to labeled issues.
+# A claim by an eligible issue's own assignee posts nothing.
 #
 # Two claims by one person on two issues can both pass the held-issue check.
 # After its own assignment, each run keeps the lowest-numbered issue the
@@ -84,8 +85,25 @@ jobs:
             end' <<<"$issue")
 
           case "$decision" in
-            not-open | unlabeled | own)
+            not-open | own)
               echo "No assignment: $decision."
+              exit 0
+              ;;
+            unlabeled)
+              marker="<!-- take-unlabeled:$(printf '%s' "$LOGIN" | tr '[:upper:]' '[:lower:]') -->"
+              comments=$(gh api --paginate "repos/$GH_REPO/issues/$NUMBER/comments")
+              replied=$(jq -ers --arg marker "$marker" '
+                if length > 0 and all(.[]; type == "array" and all(.[]; type == "object")) then
+                  any(.[][]; .user.login? == "github-actions[bot]"
+                    and .user.type? == "Bot" and (.body | type == "string")
+                    and (.body | endswith($marker)))
+                else error("Invalid comment listing") end
+                | tostring' <<<"$comments")
+              if [ "$replied" = false ]; then
+                gh api --method POST "repos/$GH_REPO/issues/$NUMBER/comments" \
+                  -f body="@$LOGIN, this issue is not open for claims. Choose an unassigned issue labeled [good first issue](https://github.com/$GH_REPO/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [help wanted](https://github.com/$GH_REPO/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22). $marker" >/dev/null
+              fi
+              echo "No assignment: unlabeled."
               exit 0
               ;;
             taken)
