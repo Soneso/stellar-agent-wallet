@@ -121,11 +121,24 @@ def push_checks(base, head, code_head, rename_head):
 
 def main():
     selected = sys.argv[2] if len(sys.argv) == 3 and sys.argv[1] == "--case" else None
-    unit_cases = ("unexpected exception", "one shared collection", "mixed reason", "unreadable diff")
+    unit_cases = ("unexpected exception", "one shared collection", "mixed reason", "unreadable diff",
+                  "protected inputs")
     if selected is None or selected in unit_cases:
         spec = importlib.util.spec_from_file_location("classifier", SCRIPT)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        if selected in (None, "protected inputs"):
+            for name in ("classify-self-tests.py", "install-packages.sh",
+                         "check-production-surface.py", "check-test-results.py"):
+                path = f".github/scripts/{name}"
+                for paths in ([path], [path, "docs/guide.md"]):
+                    with patch.object(module, "collect", return_value=(paths, "fixture")):
+                        assert module.classify({})[:2] == (False, True), paths
+                print(f"ok   protected {name}")
+            for paths, expected in (([".github/scripts/tool.py"], (False, False)),
+                                    (["docs/guide.md"], (True, False))):
+                with patch.object(module, "collect", return_value=(paths, "fixture")):
+                    assert module.classify({})[:2] == expected, paths
         if selected in (None, "unexpected exception"):
             output, error = io.StringIO(), io.StringIO()
             with patch.object(module, "collect", side_effect=RuntimeError("broken diff")), \

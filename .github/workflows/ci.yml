@@ -138,7 +138,8 @@ jobs:
       # stellar-ledger pulls hidapi, which links libudev on Linux for HID device
       # enumeration. The runner ships pkg-config but not the libudev headers.
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
@@ -167,7 +168,8 @@ jobs:
         with:
           toolchain: "1.100.0"
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
@@ -211,7 +213,8 @@ jobs:
         with:
           toolchain: "1.100.0"
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
@@ -257,7 +260,8 @@ jobs:
         with:
           toolchain: "1.100.0"
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
@@ -269,11 +273,8 @@ jobs:
       # The Friendbot helper tests run against loopback listeners only; `testnet-helpers` compiles the live client without reaching the network.
       - name: Run the test-support Friendbot unit tests
         run: cargo test -p stellar-agent-test-support --no-default-features --features testnet-helpers --lib
-      # Without test-helpers, the integration target also checks that the library excludes the revoked test fixture.
-      - name: Test the vendored Wasm release configuration
-        run: cargo test -p stellar-agent-smart-account --test vendored_wasm_release_cfg
-      - name: Test the policy pin release configuration
-        run: cargo test -p stellar-agent-core --doc policy::pin
+      - name: Check the production test-helper boundary
+        run: python3 .github/scripts/check-production-surface.py
       # stellar-agent-test-support is consumed with a different feature set by
       # each crate; every set must compile on its own.
       - name: Check each test-support feature set
@@ -301,7 +302,8 @@ jobs:
       # device enumeration. The runner ships pkg-config but not the libudev
       # headers.
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: feature-on
@@ -329,7 +331,8 @@ jobs:
         with:
           toolchain: "1.100.0"
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: feature-on
@@ -372,7 +375,8 @@ jobs:
         with:
           toolchain: "1.100.0"
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: feature-on
@@ -411,7 +415,8 @@ jobs:
         with:
           toolchain: "1.100.0"
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: feature-on
@@ -452,14 +457,13 @@ jobs:
         with:
           toolchain: "1.100.0"
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       # Restore the full test cache. This five-crate build never saves it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
           save-if: false
-      - name: Check the documentation reads
-        run: python3 .github/scripts/check-docs-reads.py
       - name: Run the documentation tests, feature off
         run: python3 .github/scripts/run-docs-tests.py --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry
       - name: Run the documentation tests, feature on
@@ -528,7 +532,13 @@ jobs:
         with:
           toolchain: "1.100.0"
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: release-shape
+          shared-key: release-shape
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/next' }}
       # The host recipe that preflight's release-shape row runs too: the
       # release build script for the host target, then the name, version, and marker check of
       # both binaries.
@@ -660,6 +670,15 @@ jobs:
       - name: Self-test the documentation read check
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: python3 .github/scripts/test-check-docs-reads.py
+      - name: Self-test the package installation
+        if: needs.changes.outputs.selftest_scripts != 'false'
+        run: python3 .github/scripts/test-install-packages.py
+      - name: Self-test the production surface check
+        if: needs.changes.outputs.selftest_scripts != 'false'
+        run: python3 .github/scripts/test-check-production-surface.py
+      - name: Self-test the test result check
+        if: needs.changes.outputs.selftest_scripts != 'false'
+        run: python3 .github/scripts/test-check-test-results.py
       - name: Self-test the unsigned archive validation
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: python3 .github/scripts/test-validate-unsigned-archive.py
@@ -730,6 +749,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: "1.100.0"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: windows-storage
@@ -765,7 +787,10 @@ jobs:
         run: cargo test -p stellar-agent-headless-keyring -p stellar-agent-windows-identity --no-default-features --lib --no-run
       - name: Headless keyring and Windows identity suites
         shell: bash
-        run: "timeout 600 cargo test -p stellar-agent-headless-keyring -p stellar-agent-windows-identity --no-default-features --lib"
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-headless-keyring -p stellar-agent-windows-identity --no-default-features --lib 2>&1 | tee test-results-identity.log
+          python3 .github/scripts/check-test-results.py test-results-identity.log --results 2 --expect stellar_agent_headless_keyring=lib --expect stellar_agent_windows_identity=lib
       - name: Build network tests (unbounded compile phase)
         shell: bash
         run: cargo test -p stellar-agent-network --no-default-features --lib --no-run
@@ -780,28 +805,43 @@ jobs:
         run: cargo test -p stellar-agent-core --no-default-features --lib --no-run
       - name: Audit-log regression (stellar-agent-core)
         shell: bash
-        run: "timeout 600 cargo test -p stellar-agent-core --no-default-features --lib audit_log::"
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-core --no-default-features --lib audit_log:: 2>&1 | tee test-results-audit.log
+          python3 .github/scripts/check-test-results.py test-results-audit.log --results 1 --expect stellar_agent_core=lib --require-prefix stellar_agent_core=lib=audit_log::
       - name: Approval + toolset-grant store persist regression (stellar-agent-core)
         shell: bash
-        run: "timeout 600 cargo test -p stellar-agent-core --no-default-features --lib -- approval::store::tests::persist approval::toolset_grant::tests::persist"
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-core --no-default-features --lib -- approval::store::tests::persist approval::toolset_grant::tests::persist 2>&1 | tee test-results-persist.log
+          python3 .github/scripts/check-test-results.py test-results-persist.log --results 1 --expect stellar_agent_core=lib --require-prefix stellar_agent_core=lib=approval::store::tests::persist --require-prefix stellar_agent_core=lib=approval::toolset_grant::tests::persist
       - name: Build MPP tests (unbounded compile phase)
         shell: bash
         run: cargo test -p stellar-agent-mpp --no-default-features --lib --no-run
       - name: MPP authorization-store regression
         shell: bash
-        run: "timeout 600 cargo test -p stellar-agent-mpp --no-default-features --lib store::tests::"
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-mpp --no-default-features --lib store::tests:: 2>&1 | tee test-results-mpp.log
+          python3 .github/scripts/check-test-results.py test-results-mpp.log --results 1 --expect stellar_agent_mpp=lib --require-prefix stellar_agent_mpp=lib=store::tests::
       - name: Build smart-account tests (unbounded compile phase)
         shell: bash
         run: cargo test -p stellar-agent-smart-account --no-default-features --lib --no-run
       - name: Smart-account wire-code suite
         shell: bash
-        run: "timeout 600 cargo test -p stellar-agent-smart-account --no-default-features --lib"
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-smart-account --no-default-features --lib 2>&1 | tee test-results-smart-account.log
+          python3 .github/scripts/check-test-results.py test-results-smart-account.log --results 1 --expect stellar_agent_smart_account=lib
       - name: Build MCP library tests (unbounded compile phase)
         shell: bash
         run: cargo test -p stellar-agent-mcp --no-default-features --lib --no-run
       - name: MCP rule-tool suite (audit path end-to-end)
         shell: bash
-        run: "timeout 600 cargo test -p stellar-agent-mcp --no-default-features --lib -- tools::rules:: tools::rule_create::"
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-mcp --no-default-features --lib -- tools::rules:: tools::rule_create:: 2>&1 | tee test-results-mcp.log
+          python3 .github/scripts/check-test-results.py test-results-mcp.log --results 1 --expect stellar_agent_mcp=lib --require-prefix stellar_agent_mcp=lib=tools::rules:: --require-prefix stellar_agent_mcp=lib=tools::rule_create::
       # 5. MCP shutdown on Windows console events. Each test starts the
       #    native stellar-agent executable under its stellar-agent-mcp alias
       #    in a pseudoconsole of its own. It sends a real Ctrl-Break or closes
@@ -862,9 +902,8 @@ jobs:
         with:
           toolchain: "1.100.0"
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
-      - name: Install gnome-keyring and dbus
-        run: sudo apt-get -o Acquire::Retries=3 install -y gnome-keyring dbus
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config gnome-keyring dbus
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: platform-keyring

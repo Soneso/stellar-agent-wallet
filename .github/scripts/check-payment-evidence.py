@@ -25,6 +25,16 @@ TESTS = {
 }
 
 
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def field(row, key, where):
+    require(isinstance(row, dict) and key in row, f"{where}: missing {key}")
+    return row[key]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -45,7 +55,7 @@ def main():
             parser.error("--share must be k/N with 1 <= k <= N")
         driver = Path(__file__).with_name("run-testnet-acceptance.sh").read_text()
         registry = re.search(r"^SUITES=\(\n(.*?)^\)", driver, re.M | re.S)
-        assert registry, "the acceptance driver registry is missing"
+        require(registry is not None, "the acceptance driver registry is missing")
         suites = shlex.split(registry.group(1), comments=True)
         for index, entry in enumerate(suites):
             package, _, target = entry.split()
@@ -64,34 +74,51 @@ def main():
         if not rows:
             raise ValueError(f"{path.name}: zero cases executed")
         cases = set()
-        test = rows[0]["test"]
+        test = field(rows[0], "test", f"{path.name}: row 1")
+        require(isinstance(test, str), f"{path.name}: row 1: invalid test")
         observed_tests.add(test)
         for row_number, row in enumerate(rows, 1):
-            assert row["schema"] == 1
-            assert row["test"] == test
-            assert row["execution"] == args.execution
+            where = f"{path.name}: row {row_number}"
+            for key in ("schema", "test", "execution", "revision", "feature_state", "envelope_hash",
+                        "transaction_hash", "audit_destination_sha256", "ledger", "amount_stroops",
+                        "send_count", "debit_count", "destination", "receipt", "asset", "case"):
+                field(row, key, where)
+            require(type(row["schema"]) is int and row["schema"] == 1, f"{where}: invalid schema")
+            require(row["test"] == test, f"{where}: test differs")
+            require(row["execution"] == args.execution, f"{where}: execution differs")
             if row["revision"] != args.expected_revision:
                 raise ValueError(f"{path.name}: row {row_number}: revision differs: expected {args.expected_revision!r}, found {row['revision']!r}")
             if row["feature_state"] != args.expected_feature_state:
                 raise ValueError(f"{path.name}: row {row_number}: feature state differs: expected {args.expected_feature_state!r}, found {row['feature_state']!r}")
             for key in ["envelope_hash", "transaction_hash", "audit_destination_sha256"]:
-                assert re.fullmatch(r"[0-9a-f]{64}", row[key]), key
-            assert row["ledger"] > 0
-            assert int(row["amount_stroops"]) > 0
-            assert row["send_count"] == row["debit_count"] == 1
-            assert row["audit_destination_sha256"] == hashlib.sha256(row["destination"].encode()).hexdigest()
-            assert row["receipt"]["transaction_hash"] == row["transaction_hash"]
-            assert row["asset"]
-            assert row["case"] not in cases, "duplicate case"
+                require(isinstance(row[key], str) and re.fullmatch(r"[0-9a-f]{64}", row[key]), f"{where}: invalid {key}")
+            require(type(row["ledger"]) is int and row["ledger"] > 0, f"{where}: invalid ledger")
+            require(not isinstance(row["amount_stroops"], bool), f"{where}: invalid amount_stroops")
+            try:
+                amount = int(row["amount_stroops"])
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(f"{where}: invalid amount_stroops") from error
+            require(amount > 0, f"{where}: invalid amount_stroops")
+            for key in ("send_count", "debit_count"):
+                require(type(row[key]) is int and row[key] == 1, f"{where}: invalid {key}")
+            require(isinstance(row["destination"], str), f"{where}: invalid destination")
+            require(row["audit_destination_sha256"] == hashlib.sha256(row["destination"].encode()).hexdigest(),
+                    f"{where}: audit_destination_sha256 differs from destination")
+            receipt_hash = field(row["receipt"], "transaction_hash", f"{where}: receipt")
+            require(receipt_hash == row["transaction_hash"], f"{where}: receipt.transaction_hash differs")
+            require(bool(row["asset"]), f"{where}: empty asset")
+            require(isinstance(row["case"], str), f"{where}: invalid case")
+            require(row["case"] not in cases, f"{where}: duplicate case")
             cases.add(row["case"])
         if test == "pay_v1_per_tx_cap_denies_over_cap_and_submits_under_cap":
             expected = {"/".join(case) for case in itertools.product(["native", "issued"], ["G", "M0", "Mmax"])}
         else:
-            assert test in set().union(*TESTS.values()) | {"direct_and_cross_route_payment_matrix_with_local_rpc"}
+            require(test in set().union(*TESTS.values()) | {"direct_and_cross_route_payment_matrix_with_local_rpc"},
+                    f"{path.name}: unknown test {test!r}")
             expected = {"/".join(case) for case in itertools.product(["native", "issued"], ["G", "M0", "Mmax"], ["allow", "approval"])}
-        assert cases == expected, f"{path.name}: incomplete payment matrix"
+        require(cases == expected, f"{path.name}: incomplete payment matrix")
         total += len(rows)
-    assert expected_tests <= observed_tests, f"missing executed tests: {sorted(expected_tests - observed_tests)}"
+    require(expected_tests <= observed_tests, f"missing executed tests: {sorted(expected_tests - observed_tests)}")
     print(f"payment evidence: {len(files)} files, {total} executed cases")
 
 

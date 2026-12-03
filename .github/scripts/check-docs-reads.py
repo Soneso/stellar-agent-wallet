@@ -81,6 +81,9 @@ The registry ``.github/docs-tests.tsv`` holds one row per test: package,
 target, and the exact test name with its module path. The target is ``lib``,
 ``bin:<name>``, ``test:<name>``, or ``doc`` for the doctests of a crate whose
 crate docs include a documentation file; a ``doc`` row has ``-`` as its name.
+Every row names a scanned read, or immediately follows ``# manual: reason``
+declaring a read the scanner cannot see. A declaration covers one row only.
+Duplicate rows and empty, orphaned, or ambiguous declarations are invalid.
 
 The rules:
 
@@ -591,20 +594,42 @@ def reaching_tests(read, holders):
 
 def load_registry(path):
     rows, problems = [], []
+    seen, pending = set(), None
     for number, raw in enumerate(path.read_text().splitlines(), 1):
+        marker = raw.strip().startswith("# manual")
+        if pending is not None and (marker or not raw.strip() or raw.lstrip().startswith("#")):
+            problems.append(f"{path.name}:{pending}: orphan manual declaration")
+            pending = None
+        if marker:
+            reason = re.fullmatch(r"# manual:\s*(\S.*)", raw.strip())
+            if reason is None:
+                problems.append(f"{path.name}:{number}: manual declaration needs a reason")
+            else:
+                pending = number
+            continue
         line = raw.split("#", 1)[0].rstrip()
         if not line.strip():
             continue
         fields = line.split("\t")
         if len(fields) != 3 or not all(fields):
             problems.append(f"{path.name}:{number}: expected package, target, and test name separated by tabs")
+            if pending is not None:
+                problems.append(f"{path.name}:{pending}: orphan manual declaration")
+                pending = None
             continue
         package, target, name = fields
         if not (target in ("lib", "doc") or re.fullmatch(r"(bin|test):[\w-]+", target)):
             problems.append(f"{path.name}:{number}: unknown target {target}")
         if (target == "doc") != (name == "-"):
             problems.append(f"{path.name}:{number}: a doc row, and only a doc row, has - as its test name")
-        rows.append((package, target, name, number))
+        key = (package, target, name)
+        if key in seen:
+            problems.append(f"{path.name}:{number}: duplicate row")
+        seen.add(key)
+        rows.append((package, target, name, number, pending is not None))
+        pending = None
+    if pending is not None:
+        problems.append(f"{path.name}:{pending}: orphan manual declaration")
     return rows, problems
 
 
@@ -621,7 +646,7 @@ def check(root, registry_path, listing=False):
         return 2
     names = {p.name for p in packages}
     registered = {(r[0], r[1], r[2]) for r in rows}
-    for package, _, _, number in rows:
+    for package, _, _, number, _ in rows:
         if package not in names:
             problems.append(f"{registry_path.name}:{number}: {package} is not a workspace member")
     # A file that several targets compile yields one read per target; a test
@@ -630,10 +655,12 @@ def check(root, registry_path, listing=False):
     for read in reads:
         grouped.setdefault((read.file, read.line, read.path, read.kind), []).append(read)
     uncovered = []
+    legitimate = set()
     for (file, line, path, kind), instances in grouped.items():
         where = f"{file}:{line}"
         package = instances[0].package
         if kind == "crate-doc include":
+            legitimate.update((read.package.name, "doc", "-") for read in instances)
             if (package.name, "doc", "-") not in registered:
                 uncovered.append(f"{where}: crate docs include {path}; add: {package.name}\tdoc\t-")
             elif listing:
@@ -652,6 +679,7 @@ def check(root, registry_path, listing=False):
             uncovered.append(f"{where}: {kind} of {path} in {holder}, which no test of {package.name} reaches")
             continue
         for (test_file, test_line, test_name), variants in sorted(tests.items()):
+            legitimate.update((v.package.name, v.target, v.full) for v in variants)
             if any((package.name, v.target, v.full) in registered for v in variants):
                 if listing:
                     print(f"{where}: {path}: {package.name} {variants[0].target} {variants[0].full}")
@@ -659,6 +687,10 @@ def check(root, registry_path, listing=False):
             wanted = "; ".join(f"{package.name}\t{v.target}\t{v.full}" for v in variants)
             uncovered.append(f"{where}: {kind} of {path} in test {test_name} ({test_file}:{test_line}) "
                              f"has no registry row; add: {wanted}")
+    for package, target, name, number, manual in rows:
+        if not manual and (package, target, name) not in legitimate:
+            problems.append(f"{registry_path.name}:{number}: row has no scanned documentation read: "
+                            f"{package}\t{target}\t{name}; declare an invisible read with # manual: reason")
     for problem in problems:
         print(problem)
     for problem in sorted(set(uncovered)):

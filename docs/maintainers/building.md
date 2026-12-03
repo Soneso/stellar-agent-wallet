@@ -292,7 +292,14 @@ crate-level doc include takes a `doc` row.
 The check does not see a test that walks the repository root, a helper in
 another package that holds the documentation path, an include whose file name
 arrives as a macro argument, a proc macro that reads a documentation file, or
-an embedding crate that takes a directory; review such code by hand.
+an embedding crate that takes a directory. Register those tests with an immediately preceding
+`# manual: <nonempty reason>` comment. Review the declaration against the source and verify the exact target and test with Cargo listing.
+Each declaration covers one following row. Empty, orphaned, and ambiguous declarations fail.
+Every other row must name a scanned read. Duplicate rows fail with their TSV line number.
+Shared reads accept any one matching target; all legitimate target variants remain valid rows.
+The conservative string-literal rule includes the recovery display-hint test.
+The unconditional `release-contracts` job runs the documentation-read check and its self-test.
+The `docs-tests` job compiles all targets and executes registered tests in both feature states.
 The full suite still covers them: every pull request into `main` and push to
 `main` runs the full `ci.yml` suite and coverage. A push to `next` skips
 coverage measurement only for a proven documentation-only change;
@@ -305,6 +312,7 @@ the merge, and a failed classification fails the `coverage` check. On a push to
 For pull requests and unforced pushes into `next`, the classifier also emits `rust_inputs` from the same changed paths.
 Documentation paths, every `changelog.d/` path, and `.github/scripts/` paths outside `RUST_INPUT_SCRIPTS` qualify as having no Rust input.
 The exceptions name scripts and data consumed by the skipped jobs or crates, plus the classifier, its helpers, and `ci-result.py`.
+They include `classify-self-tests.py`, `install-packages.sh`, `check-production-surface.py`, and `check-test-results.py`.
 Renames count both paths, and deletions count as changes.
 Unknown paths, empty or unreadable diffs, forced pushes, `main`, schedules, and dispatches require Rust jobs.
 Documentation-only events also have `rust_inputs=false` and retain their documentation tests.
@@ -313,6 +321,7 @@ The `docs-tests` job runs unless cancelled when `docs_only=true` or `rust_inputs
 This covers mixed documentation and script changes. Every other job keeps its existing condition.
 Outside documentation-only mode, missing or malformed `rust_inputs` runs the twelve jobs.
 The `ci-result` check rejects either classifier output unless it is `true` or `false`.
+It also rejects the contradictory pair `DOCS_ONLY=true` and `RUST_INPUTS=true`.
 In the no-Rust class, the aggregate requires those twelve jobs to skip and every other job, including `docs-tests`, to succeed.
 Each accepted Rust job skip prints `skipped: ok: no Rust input in this change`.
 The workflow invariant check pins the job conditions, the classifier output, and the aggregate environment.
@@ -436,6 +445,8 @@ matches:
   `.github/labels.yml` also selects `actionlint`.
 - A file under `.github/scripts/` selects the self-test of the script it
   changes, and a changed shell script also selects shellcheck.
+  For deleted self-test files, `select_self_tests` selects no rows, and
+  `shellcheck-changed` excludes the deleted paths. Other selectors can still select their rows.
   A change to `package-skill.sh` selects `test-preflight.sh`, which exercises it.
 - A file under `skills/` or `.claude-plugin/`, including deletion or rename,
   selects source validation with `package-skill.sh --check-source`.
@@ -527,13 +538,18 @@ gate except `shellcheck-changed`, which needs a changed shell script.
    `.github/actions/`. A file under `.github/scripts/` also selects this gate
    when a workflow in `preflight.sh`'s `INVARIANT_WORKFLOWS` list or a file under
    `.github/actions/` names it.
+   The workflow list includes `changelog`, so changes to `changelog.py` and
+   `test-changelog.py` select both invariant gates.
    `triage.yml` handles item events; `triage-review.yml` starts `triage-sweep.yml`
    after a submitted review, with a schedule as the fallback; an approving review
    leaves the labels alone.
-6. The other self-tests, in filename order. Each runs when the file it
-   tests or the self-test itself changes:
+6. The other self-tests, in registry order. Each runs when the file it tests
+   changes, or when the self-test itself changes and still exists:
    - `test-check-coverage.py`: `check-coverage.py`
    - `test-check-crates-exist.sh`: `check-crates-exist.sh`
+   - `test-install-packages.py`: `install-packages.sh`, or any workflow that calls it
+   - `test-check-production-surface.py`: `check-production-surface.py`
+   - `test-check-test-results.py`: `check-test-results.py`, `ci.yml`, or `release-rehearsal.yml`
    - `test-check-docs-reads.py`: `check-docs-reads.py`
    - `test-check-docs-style.py`: `check-docs-style.py`
    - `test-check-gate-tool-versions.sh`: `check-gate-tool-versions.sh`
@@ -551,6 +567,7 @@ gate except `shellcheck-changed`, which needs a changed shell script.
    - `test-classify-docs-only.py`: `classify-docs-only.py`, `changed_paths.py`, or
      `docs_paths.py`
    - `test-classify-self-tests.py`: `classify-self-tests.py` or `changed_paths.py`
+   - `test-ci-result.py` and its separate `--mutations` row: `ci-result.py`
    - `test-compare-crate-sums.py`: `compare-crate-sums.py`
    - `test-preflight.sh`: `preflight.sh` or `package-skill.sh`
    - `test-publish-crates-check.sh`: `publish-crates.sh`
@@ -570,7 +587,8 @@ gate except `shellcheck-changed`, which needs a changed shell script.
      `.github/workflows/triage-sweep.yml` for the sweep that follows each review,
      with a schedule as the fallback
    - `test-validate-unsigned-archive.py`: `validate-unsigned-archive.py`
-   - `test-welcome-workflow.py`: `.github/workflows/welcome.yml`
+   - `test-welcome-workflow.py` and its separate `--mutations` row:
+     `.github/workflows/welcome.yml` or the self-test itself while that file exists
 7. `shellcheck-preflight`: a change to `preflight.sh` or `test-preflight.sh`.
 8. `shellcheck-changed`: any other changed shell script under
    `.github/scripts/` or `.github/actions/` that still exists, under `--full`
@@ -596,20 +614,20 @@ gate except `shellcheck-changed`, which needs a changed shell script.
     [Feature discipline and release markers](#feature-discipline-and-release-markers).
 15. `test-support-friendbot`: a Rust change whose test packages include
     `stellar-agent-test-support`, or that selects the workspace command.
-16. `test-vendored-release-cfg`: a Rust change whose test packages include
-    `stellar-agent-smart-account`, or that selects the workspace command.
-17. `test-policy-pin-release-cfg`: a Rust change whose test packages include
-    `stellar-agent-core`, or that selects the workspace command.
-18. `machete`, `deny`, `coverage`, `coverage-floors`, `coverage:feature-on`,
+16. `production-surface`: a change to `check-production-surface.py`, or a Rust
+    change whose planned packages include `stellar-agent-core` or
+    `stellar-agent-smart-account`, including workspace selections. It needs Cargo
+    and libudev on Linux and runs in full mode.
+17. `machete`, `deny`, `coverage`, `coverage-floors`, `coverage:feature-on`,
     and `coverage-floors:feature-on`: `--full` only. Each floor check
     requires its own successful measurement in the current run.
-19. `inbox-js` and `mainnet-presence-js`: a change under
+18. `inbox-js` and `mainnet-presence-js`: a change under
     `crates/stellar-agent-approval-ui/src/web/` or
     `crates/stellar-agent-approval-ui/src/operator_enroll/web/`. `inbox-js`
     also runs on a change under `crates/stellar-agent-webauthn-bridge/src/web/`
     or `crates/stellar-agent-approval-remote/src/web/`, including deletions.
     Those two paths do not select `mainnet-presence-js`.
-20. `interop:mpp` and `interop:sdk-v17`: `--full` only.
+19. `interop:mpp` and `interop:sdk-v17`: `--full` only.
 
 `test-preflight.sh` exercises the source and archive modes of `package-skill.sh`.
 `release-preflight-version-check.sh` and `run-docs-tests.py` have no self-test.
@@ -691,14 +709,25 @@ The `test` and `feature-on-test` jobs each partition the workspace into three
 nextest shards, with matrix fail-fast disabled. The offline shards disable
 default features; the feature-on shards enable `mainnet-write`.
 `test-extra` runs offline doctests, the feature-off proof matrix, Friendbot
-unit tests, the vendored Wasm and policy pin release configurations, and the
+unit tests, the production test-helper boundary proof, and the
 test-support feature sets. `feature-on-test-extra` runs feature-on doctests,
 the isolated network check, and the feature-on proof matrix.
+Each proof matrix requires nonempty row, claim, and cell arrays and at least
+one applicable claim/row pair for the requested configuration. Excluded and
+delivery arrays may be absent or empty. Pending and not-applicable cells remain legal.
+An empty reference set needs an explicit listing file or workspace listing;
+otherwise validation fails before Cargo can select an unrestricted workspace.
 
 The offline shards and `test-extra` share the `test` cache that `docs-tests`
 restores. Only offline shard 1 saves it, on pushes; `test-extra` only restores.
 All feature-on build jobs share the `feature-on` cache. Only feature-on shard 1
 saves it, on pushes; the feature-on clippy, rustdoc, and extra jobs only restore.
+Release-shape uses its own `release-shape` prefix and shared key. Pull requests
+restore it; only pushes to `next` save it. Release and rehearsal remain cache-free.
+Plan for roughly 2 GiB per retained release-shape key, including release and debug artifacts.
+This is an unmeasured allowance, not a limit. Additional keys consume repository
+capacity and can evict `test` and `feature-on` caches. Record the first archive
+and target sizes, total occupancy, configured budget, and restore/save behavior.
 
 Reproduce shard 1 locally in either feature state (use 2 or 3 for the other shards):
 
@@ -886,6 +915,9 @@ The storage library suites pass `--no-default-features`, and the
 console-event suites use paired feature-off and feature-on builds.
 The log checks require one DPAPI pass, three shutdown passes, and four
 driver passes.
+The other six commands require positive totals for each named target and a
+passed test in every specified filter family. A positive aggregate cannot cover
+an empty target or filter. Command failure and timeout still fail the step.
 
 ### Platform keyring (CI-only) and deployment scripts
 
@@ -1180,6 +1212,13 @@ Both jobs explicitly check out `github.sha` and verify HEAD before the driver.
 Every evidence row must match that revision and the config feature state.
 The checker requires all selected payment tests, including the full filtered
 registry when live execution has no share. Local fixture selection stays separate.
+Validation also runs with Python optimization enabled. Missing fields name their
+row and key. Schema, ledger, and send/debit counts require integers excluding
+booleans; amounts reject booleans before conversion. File-level errors retain
+the filename followed immediately by the original matrix or zero-case diagnostic.
+The offline self-test accepts no arguments or exactly `--case` with `payment`,
+`workflow`, `binary`, `records`, `attempts`, or `parser`. Other arguments exit 2
+with usage before checks. The parser case verifies routing with stub check bodies.
 Every outcome uploads evidence and attempt records; artifact names include
 the feature state and `github.run_attempt`.
 Both shares keep the cache prefix `testnet` and share `testnet-on` or
@@ -1394,8 +1433,8 @@ publication verifies that Release run's evidence for the tag and commit.
   Both paths are relative to `crates/stellar-agent-smart-account/`.
   The integration target links the library compiled without `cfg(test)`.
   Its `test-helpers` and `deploy-cli` assertions run when those features are
-  enabled. Its fixture-exclusion test runs without `test-helpers`.
-  The `ci.yml` test shards and extra jobs run both feature selections.
+  enabled. These commands exercise positive identity and fixture-presence checks.
+  The `ci.yml` test shards retain both feature selections.
 - The exception list is empty, so the `rebuild` job rebuilds every vendored
   file. An exception is a vendored file that no pinned source rebuilds; the
   tree check holds its bytes at one frozen digest.
@@ -1425,10 +1464,36 @@ The step template does not pin inherited defaults or noncredential workflow
 environment variables.
 Job `defaults`, `strategy`, `container`, and `services` are unpinned.
 Trimming and dropping empty lines ignores `\` continuations.
-The `apt-retries` check joins lines after an inline comment ending in `\`.
+The `apt-bounds` check joins lines after an inline comment ending in `\`.
 The template does not judge the contents of pinned scripts, action behavior,
 downloaded artifacts, or runtime GitHub evidence.
 Runtime checks validate the artifacts and evidence.
+
+Every workflow package installation calls `install-packages.sh` with a five-minute step limit.
+Each root-owned timeout bounds update and install together to 120 seconds, with a five-second termination grace.
+The helper makes at most two attempts and waits five seconds between failures.
+Each apt call retains three retries and 30-second HTTP and HTTPS timeouts.
+An update failure prevents installation. Success ends retries; exhaustion names
+the `package mirror wait`, attempt count, and last status.
+Platform-keyring merges libudev, pkg-config, gnome-keyring, and dbus in one call.
+Each testnet job also includes libnss3-tools. All other calls retain their package sets.
+Publish uses the helper from its `wf` checkout. The invariant rejects direct apt-get calls in every workflow extension.
+
+`check-production-surface.py` builds core and smart-account libraries together,
+with locked dependencies, no default features, and helper-owned dev debug level zero.
+It selects both rlibs and dependency directories from that invocation's Cargo JSON.
+It rejects test profiles, foreign package identities, helper-enabled features,
+and missing or ambiguous artifacts, including on warm-cache builds.
+An external metadata-only library consumer const-checks every verifier hash against the test fixture.
+A second consumer must fail with E0432 at the exact `write_for_test` import.
+Successful writer compilation or any unrelated compiler failure fails the proof.
+Diagnostic and writer paths resolve symlinks before matching.
+Temporary consumers under `target/tmp/production-surface/` are removed on success or failure.
+Neither consumer links or executes. Reproduce the proof with:
+
+```sh
+CARGO_NET_OFFLINE=true python3 .github/scripts/check-production-surface.py
+```
 
 The release rehearsal runs the optimized Wasm identity and deployment security
 probes on its Linux x86_64 build, immediately after building the binaries.
@@ -1436,6 +1501,16 @@ A failed probe fails the build job. The `rehearsal-security-probes` invariant
 requires exactly one probe step on the x86_64 Linux leg, with the exact
 `cargo test --release` command and filters below, and no failure suppression.
 CI adds `--locked` and `--target x86_64-unknown-linux-gnu`.
+It captures both output streams with pipefail and validates the named library
+and integration results. Every original filter family must contain a passed test
+in its own target, including weighted and unweighted threshold filters separately.
+Each result must report a positive passed count and zero failed tests.
+The checker reads UTF-8 logs and accepts passing `should panic` test lines.
+Library results require a `Running unittests src/lib.rs` header.
+The Windows storage job applies the same checks to its six guarded commands.
+Each unchanged compile step precedes the timed execution and its result check.
+Its checker uses pinned Python 3.13 and normalizes ANSI color and Windows paths.
+Duplicate, missing, foreign, malformed, zero-test, or extra results fail.
 The probe, job, and workflow environments leave `CARGO_BUILD_JOBS`, `RUSTFLAGS`,
 `CARGO_ENCODED_RUSTFLAGS`, and every `CARGO_PROFILE_*` variable unset.
 Earlier build steps cannot write these variables to `$GITHUB_ENV`.
@@ -1449,6 +1524,7 @@ CARGO_BUILD_JOBS=6 cargo test -p stellar-agent-smart-account \
   --features test-helpers,deploy-cli
 CARGO_BUILD_JOBS=6 cargo test -p stellar-agent-smart-account \
   --test vendored_wasm_release_cfg
+set -euo pipefail
 CARGO_BUILD_JOBS=6 cargo test --release -p stellar-agent-smart-account \
   --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg -- \
   vendored_wasm_tests deployment::deploy::tests:: \
@@ -1456,7 +1532,8 @@ CARGO_BUILD_JOBS=6 cargo test --release -p stellar-agent-smart-account \
   verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes \
   deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run \
   deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run \
-  deploy_timelock_controller_dry_run deploy_policy_dry_run
+  deploy_timelock_controller_dry_run deploy_policy_dry_run 2>&1 | tee optimized-tests.log
+python3 .github/scripts/check-test-results.py optimized-tests.log --results 2 --expect stellar_agent_smart_account=lib --expect vendored_wasm_release_cfg=test:vendored_wasm_release_cfg --require-prefix stellar_agent_smart_account=lib=vendored_wasm_tests:: --require-prefix stellar_agent_smart_account=lib=deployment::deploy::tests:: --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=vendored_table_entries --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=embedded_wasm_constants --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=digest_constants --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=verifier_allowlist_ --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=threshold_policy_hashes --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=weighted_threshold_policy_hashes --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_smart_account_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_webauthn_verifier_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_ed25519_verifier_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_spending_limit_policy_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_timelock_controller_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_policy_dry_run
 ```
 
 ### Run the rebuild locally

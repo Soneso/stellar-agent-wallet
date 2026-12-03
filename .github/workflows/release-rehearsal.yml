@@ -82,7 +82,8 @@ jobs:
       # image, which carries its own cross-compiled libudev.
       - name: Install libudev (Linux hidapi)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
 
       - name: Install cross (for aarch64-unknown-linux-gnu)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -114,6 +115,7 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
+          set -euo pipefail
           cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account \
             --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg -- \
             vendored_wasm_tests deployment::deploy::tests:: \
@@ -121,7 +123,8 @@ jobs:
             verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes \
             deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run \
             deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run \
-            deploy_timelock_controller_dry_run deploy_policy_dry_run
+            deploy_timelock_controller_dry_run deploy_policy_dry_run 2>&1 | tee optimized-tests.log
+          python3 .github/scripts/check-test-results.py optimized-tests.log --results 2 --expect stellar_agent_smart_account=lib --expect vendored_wasm_release_cfg=test:vendored_wasm_release_cfg --require-prefix stellar_agent_smart_account=lib=vendored_wasm_tests:: --require-prefix stellar_agent_smart_account=lib=deployment::deploy::tests:: --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=vendored_table_entries --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=embedded_wasm_constants --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=digest_constants --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=verifier_allowlist_ --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=threshold_policy_hashes --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=weighted_threshold_policy_hashes --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_smart_account_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_webauthn_verifier_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_ed25519_verifier_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_spending_limit_policy_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_timelock_controller_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_policy_dry_run
 
       - name: Read the workspace version
         id: version
@@ -243,7 +246,8 @@ jobs:
       - name: Pin the toolchain for every later step
         run: echo "RUSTUP_TOOLCHAIN=$RELEASE_TOOLCHAIN" >> "$GITHUB_ENV"
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - name: Read workspace version
         id: version
         run: |

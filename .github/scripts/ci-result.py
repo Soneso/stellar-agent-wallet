@@ -32,6 +32,9 @@ def main():
     docs_only = os.environ.get("DOCS_ONLY", "")
     rust_inputs = os.environ.get("RUST_INPUTS", "")
     valid_mode = docs_only in ("true", "false") and rust_inputs in ("true", "false")
+    if docs_only == "true" and rust_inputs == "true":
+        print("FAIL: contradictory DOCS_ONLY=true and RUST_INPUTS=true")
+        valid_mode = False
     failed = not valid_mode
     if docs_only not in ("true", "false"):
         print(f"FAIL: DOCS_ONLY must be true or false, got {docs_only!r}")

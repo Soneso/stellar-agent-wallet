@@ -407,18 +407,6 @@ fn verifier_allowlist_holds_the_revoked_fixture_once() {
     );
 }
 
-/// Without `test-helpers`, the library has no revoked test fixture.
-#[cfg(not(feature = "test-helpers"))]
-#[test]
-fn verifier_allowlist_excludes_the_test_fixture() {
-    assert!(
-        VERIFIER_ALLOWLIST
-            .iter()
-            .all(|entry| entry.wasm_hash != TEST_ONLY_VERIFIER_FIXTURE),
-        "VERIFIER_ALLOWLIST must exclude the test-only fixture without test-helpers"
-    );
-}
-
 /// `THRESHOLD_POLICY_WASM_HASHES` is exactly the v0.7.2 and v0.7.1 threshold
 /// policy files, in that order.
 #[test]

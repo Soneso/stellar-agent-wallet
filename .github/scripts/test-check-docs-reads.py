@@ -227,7 +227,8 @@ def workspace(tmp, lib_extra="", tests=None, files=None):
 
 def run(root, registry):
     path = root / "registry.tsv"
-    path.write_text("".join("\t".join(row) + "\n" for row in registry))
+    path.write_text(registry if isinstance(registry, str) else
+                    "".join("\t".join(row) + "\n" for row in registry))
     result = subprocess.run([sys.executable, str(SCRIPT.resolve()), "--root", str(root), "--registry", str(path)],
                             capture_output=True, text=True, check=False)
     return result.returncode, result.stdout + result.stderr
@@ -235,6 +236,43 @@ def run(root, registry):
 
 # label, lib.rs extra, tests/ files, other files, registry rows, expected exit, fragments the output holds.
 CASES = [
+    ("surplus row", COVERED_TEST, None, None,
+     [("alpha", "lib", "tests::guide_names_the_value"), ("alpha", "lib", "unrelated")],
+     1, ["registry.tsv:2: row has no scanned documentation read"]),
+    ("surplus doc row", "", None, None, [("alpha", "doc", "-")],
+     1, ["row has no scanned documentation read"]),
+    ("duplicate row", COVERED_TEST, None, None,
+     [("alpha", "lib", "tests::guide_names_the_value")] * 2, 1, ["registry.tsv:2: duplicate row"]),
+    ("manual blind spot", '#[test] fn manual() {}', None, None,
+     "# manual: walks the root and filters by extension\nalpha\tlib\tmanual\n", 0, ["1 registry rows"]),
+    ("empty manual marker", "", None, None, "# manual: \nalpha\tlib\tmanual\n", 1, ["manual declaration needs a reason"]),
+    ("orphan manual marker", "", None, None, "# manual: root walk\n", 1, ["orphan manual declaration"]),
+    ("ambiguous manual markers", "", None, None,
+     "# manual: root walk\n# manual: extension filter\nalpha\tlib\tmanual\n", 1, ["orphan manual declaration"]),
+    ("separated manual marker", "", None, None,
+     "# manual: root walk\n\nalpha\tlib\tmanual\n", 1, ["orphan manual declaration"]),
+    ("manual applies once", "", None, None,
+     "# manual: root walk\nalpha\tlib\tmanual\nalpha\tlib\tother\n", 1,
+     ["registry.tsv:3: row has no scanned documentation read"]),
+    ("manual retains target validation", "", None, None,
+     "# manual: root walk\nalpha\tinvalid\tmanual\n", 1, ["unknown target invalid"]),
+    ("manual retains package validation", "", None, None,
+     "# manual: root walk\nmissing\tlib\tmanual\n", 1, ["missing is not a workspace member"]),
+    ("manual malformed row", "", None, None,
+     "# manual: root walk\nalpha\tlib\n", 1, ["expected package", "orphan manual declaration"]),
+    ("manual malformed marker", "", None, None,
+     "# manual root walk\nalpha\tlib\tmanual\n", 1, ["manual declaration needs a reason"]),
+    ("manual preserves missing reads", COVERED_TEST, None, None,
+     "# manual: root walk\nalpha\tlib\tunrelated\n", 1, ["has no registry row"]),
+    ("shared source one variant", COVERED_TEST, None,
+     {"crates/alpha/Cargo.toml": PACKAGE.format(name="alpha") + '\n[[bin]]\nname="other"\npath="src/lib.rs"\n'},
+     [("alpha", "lib", "tests::guide_names_the_value")], 0, ["1 documentation reads covered"]),
+    ("shared source every variant", COVERED_TEST, None,
+     {"crates/alpha/Cargo.toml": PACKAGE.format(name="alpha") + '\n[[bin]]\nname="other"\npath="src/lib.rs"\n'},
+     [("alpha", "lib", "tests::guide_names_the_value"), ("alpha", "bin:other", "tests::guide_names_the_value")],
+     0, ["1 documentation reads covered by 2 registry rows"]),
+    ("conservative display literal", '#[test] fn display() { let hint = "docs/guide.md"; }', None, None,
+     [("alpha", "lib", "display")], 0, ["1 documentation reads covered"]),
     ("covered read", COVERED_TEST, None, None,
      [("alpha", "lib", "tests::guide_names_the_value")], 0, ["1 documentation reads covered"]),
     ("uncovered read", COVERED_TEST + UNCOVERED_TEST, None, None,
@@ -345,6 +383,8 @@ def main():
             failures.append(f"shared documentation rule: {path}")
     with tempfile.TemporaryDirectory(prefix="check-docs-reads-", dir=scratch) as tmp:
         for label, lib_extra, tests, files, registry, expected, fragments in CASES:
+            if len(sys.argv) == 3 and sys.argv[1] == "--case" and label != sys.argv[2]:
+                continue
             root = workspace(tmp, lib_extra, tests, files)
             rc, output = run(root, registry)
             missing = [fragment for fragment in fragments if fragment not in output]

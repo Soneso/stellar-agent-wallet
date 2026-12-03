@@ -4,7 +4,9 @@
 # documentation file; a doc row has - as its name.
 # .github/scripts/run-docs-tests.py runs these rows in the docs-tests job of
 # ci.yml. .github/scripts/check-docs-reads.py fails when a documentation read
-# in the workspace sources has no row.
+# in the workspace sources has no row, or a row has no scanned read.
+# An invisible read needs an immediately preceding # manual: reason comment.
+# Each declaration covers one row. Duplicate rows and orphan declarations fail.
 stellar-agent-core	lib	audit_log::consent_evidence::tests::documented_domains_reproduce_snapshot_vector
 stellar-agent-core	lib	audit_log::outbox::tests::consent_delivery_user_contract
 stellar-agent-core	lib	audit_log::outbox::tests::evidence_protocol_documents_lifetime

@@ -30,6 +30,14 @@
 #     returns 3 before cargo; any other suite prepares nothing.
 set -uo pipefail
 
+if (($# != 0)); then
+  if (($# != 2)) || [[ "$1" != --case ]] ||
+    [[ ! "$2" =~ ^(payment|workflow|binary|records|attempts|parser)$ ]]; then
+    echo 'usage: test-run-testnet-acceptance.sh [--case payment|workflow|binary|records|attempts|parser]' >&2
+    exit 2
+  fi
+fi
+
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 DRIVER="$ROOT/.github/scripts/run-testnet-acceptance.sh"
 cd "$ROOT" || exit 2
@@ -198,6 +206,26 @@ if "binary" in selected:
                 r'    let binary = acceptance::require_acceptance_binary\(', body
             ), f"{test}: binary check must immediately follow keyring installation"
     print("ok binary preconditions precede network access")
+    source = (root / ".github/scripts/test-run-testnet-acceptance.sh").read_text()
+    build_check = source.split('  if [ "$want_rc" -eq 0 ]; then\n', 1)[1].split('\n  fi\n}', 1)[0]
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        for state, features in (("off", "test-helpers"), ("on", "mainnet-write,test-helpers")):
+            expected = ("build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features "
+                        f"--features {features} --features stellar-agent-network/test-helpers\n")
+            for label, calls, output in (
+                    ("one correct build", expected, ""),
+                    ("build before suite", expected + "test --test fixture\n", ""),
+                    ("build after suite", "test --test fixture\n" + expected, f"(g) exactly one {state} binary build precedes all suites in share 1/2\n"),
+                    ("wrong build", "build wrong\n", f"(g) exactly one {state} binary build precedes all suites in share 1/2\n"),
+                    ("duplicate build", expected * 2, f"(g) exactly one {state} binary build precedes all suites in share 1/2\n"),
+                    ("missing build", "", f"(g) exactly one {state} binary build precedes all suites in share 1/2\n")):
+                (directory / "args").write_text(calls)
+                fixture = 'STUB=$1; state=$2; share=1/2\nfail() { printf "%s\\n" "$*"; }\ncheck() {\n' + build_check + '\n}\ncheck\n'
+                result = subprocess.run(["bash", "-c", fixture, "fixture", str(directory), state],
+                                        capture_output=True, text=True)
+                assert result.returncode == 0 and result.stdout == output, (label, state, result)
+    print("ok selection build assertion rejects wrong, duplicate and missing builds")
 if "payment" in selected:
     names = [
         "pay_with_approval_commits_and_submits_on_testnet",
@@ -216,25 +244,53 @@ if "payment" in selected:
                      destination="destination", ledger=1, amount_stroops="1", send_count=1,
                      debit_count=1, receipt={"transaction_hash": "c" * 64}, asset=case[0])
                 for case in itertools.product(*dimensions)]
+    payment_cases = []
     def check(label, tests=names, options=(), mutate=None, error=None, execution="live-testnet"):
-        with tempfile.TemporaryDirectory(prefix="payment-") as temp:
-            directory = Path(temp)
-            for test in tests:
-                data = rows(test, execution)
-                if mutate:
-                    data = mutate(data)
-                (directory / f"{test}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in data))
-            result = subprocess.run(
-                [sys.executable, str(root / ".github/scripts/check-payment-evidence.py"), str(directory),
-                 "--execution", execution, "--expected-revision", "a" * 40,
-                 "--expected-feature-state", "on", *options], capture_output=True, text=True)
-            output = result.stdout + result.stderr
-            assert (result.returncode == 0) == (error is None), (label, result.returncode, output)
-            if error:
-                assert error in output, (label, output)
+        files = {}
+        for test in tests:
+            data = rows(test, execution)
+            files[f"{test}.jsonl"] = mutate(data) if mutate else data
+        payment_cases.append([label, files, list(options), error, execution])
     check("share 1", names[:4], ["--share", "1/2"])
     check("share 2", names[4:], ["--share", "2/2"])
     check("full live set")
+    for field in rows(names[0])[0]:
+        check(f"missing {field}", mutate=lambda data, field=field:
+              [{key: value for key, value in data[0].items() if key != field}, *data[1:]],
+              error=f"missing {field}")
+    for field in ("schema", "ledger", "send_count", "debit_count", "amount_stroops"):
+        check(f"boolean {field}", mutate=lambda data, field=field: [{**data[0], field: True}, *data[1:]],
+              error=field)
+    for field, value in (("schema", 2), ("test", "unknown"), ("execution", "unknown"),
+                         ("envelope_hash", "bad"), ("transaction_hash", "bad"),
+                         ("audit_destination_sha256", "bad"), ("ledger", 0),
+                         ("amount_stroops", "0"), ("send_count", 2), ("debit_count", 2),
+                         ("destination", "different"), ("asset", "")):
+        check(f"invalid {field}", mutate=lambda data, field=field, value=value:
+              [{**data[0], field: value}, *data[1:]], error="test differs" if field == "test" else field)
+    check("receipt mismatch", mutate=lambda data: [{**data[0], "receipt": {"transaction_hash": "d" * 64}}, *data[1:]],
+          error="receipt.transaction_hash")
+    check("missing receipt hash", mutate=lambda data: [{**data[0], "receipt": {}}, *data[1:]],
+          error="receipt: missing transaction_hash")
+    check("unknown test", mutate=lambda data: [{**row, "test": "unknown"} for row in data], error="unknown test")
+    for field in ("test", "destination", "case", "envelope_hash", "transaction_hash", "audit_destination_sha256"):
+        check(f"invalid type {field}", mutate=lambda data, field=field:
+              [{**data[0], field: []}, *data[1:]], error=field)
+    for field in ("schema", "ledger", "send_count", "debit_count"):
+        check(f"float {field}", mutate=lambda data, field=field: [{**data[0], field: 1.0}, *data[1:]], error=field)
+    for amount in (None, "one", -1):
+        check("invalid amount conversion", mutate=lambda data, amount=amount:
+              [{**data[0], "amount_stroops": amount}, *data[1:]], error="amount_stroops")
+    with tempfile.TemporaryDirectory() as temporary:
+        fixture = Path(temporary)
+        checker = fixture / "check-payment-evidence.py"
+        checker.write_text((root / ".github/scripts/check-payment-evidence.py").read_text())
+        (fixture / "run-testnet-acceptance.sh").write_text("# no suite registry\n")
+        for optimization in ([], ["-O"]):
+            result = subprocess.run([sys.executable, *optimization, str(checker), str(fixture),
+                                     "--execution", "live-testnet", "--expected-revision", "a" * 40,
+                                     "--expected-feature-state", "on"], capture_output=True, text=True)
+            assert result.returncode != 0 and "the acceptance driver registry is missing" in result.stderr, result
     check("valid off state", options=["--expected-feature-state", "off"],
           mutate=lambda data: [{**row, "feature_state": "off"} for row in data])
     check("another expected revision", options=["--expected-revision", "d" * 40],
@@ -279,9 +335,42 @@ if "payment" in selected:
                                  "--expected-revision", "a" * 40, "--expected-feature-state", "on"],
                                 capture_output=True, text=True)
         assert result.returncode and "no payment evidence files" in result.stderr
+    # Each child runs every fixture through fresh script globals. Both normal
+    # and optimized interpreters must enforce every validation condition.
+    batch = '''
+import contextlib, io, json, pathlib, runpy, sys, tempfile
+script = sys.argv[1]
+for label, files, options, error, execution in json.load(sys.stdin):
+    with tempfile.TemporaryDirectory(prefix="payment-") as temporary:
+        directory = pathlib.Path(temporary)
+        for name, rows in files.items():
+            (directory / name).write_text("".join(json.dumps(row) + "\\n" for row in rows))
+        sys.argv = [script, str(directory), "--execution", execution,
+                    "--expected-revision", "a" * 40, "--expected-feature-state", "on", *options]
+        output = io.StringIO()
+        failed = False
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            try:
+                runpy.run_path(script, run_name="__main__")
+            except BaseException as failure:
+                failed = True
+                print(f"{type(failure).__name__}: {failure}", file=sys.stderr)
+        if failed != (error is not None) or (error and error not in output.getvalue()):
+            raise RuntimeError(f"{label}: expected {error!r}, failed={failed}: {output.getvalue()}")
+'''
+    for optimization in ([], ["-O"]):
+        result = subprocess.run([sys.executable, *optimization, "-c", batch,
+                                 str(root / ".github/scripts/check-payment-evidence.py")],
+                                input=json.dumps(payment_cases), capture_output=True, text=True)
+        assert result.returncode == 0, (optimization, result.stdout, result.stderr)
     print("ok bound payment evidence and complete selections")
 if "workflow" in selected:
     text = (root / ".github/workflows/testnet.yml").read_text()
+    installation = ("        timeout-minutes: 5\n"
+                    "        run: bash .github/scripts/install-packages.sh "
+                    "libudev-dev pkg-config libnss3-tools gnome-keyring dbus\n")
+    assert text.count(installation) == 2, "each job needs the bounded merged package set"
+    assert not any("apt-get" in line for line in text.splitlines() if not line.lstrip().startswith("#"))
     assert re.search(r"mainnet_write:\n(?:(?!      \w).*\n)*?        default: true\n", text)
     assert re.search(r"full_run:\n(?:(?!      \w).*\n)*?        default: false\n", text)
     config = text.split("  config:\n", 1)[1].split("  acceptance-1:\n", 1)[0]
@@ -356,13 +445,49 @@ if "workflow" in selected:
 CONTRACTS
 }
 
+check_parser() {
+  python3 - <<'PARSER'
+from pathlib import Path
+import subprocess
+import tempfile
+
+source = Path(".github/scripts/test-run-testnet-acceptance.sh").read_text()
+prefix = source.split("ROOT=$(", 1)[0]
+dispatch = source.split("# Dispatch the selected checks.\n", 1)[1].split("# shellcheck source-path", 1)[0]
+fixture = prefix + '''check_contracts() { printf 'contracts:%s\\n' "$*"; }
+check_parser() { echo parser; }
+''' + dispatch + 'echo attempts\n'
+with tempfile.TemporaryDirectory() as temporary:
+    script = Path(temporary) / "dispatcher.sh"
+    script.write_text(fixture)
+    for args in (["--case"], ["--case", "unknown"], ["--case", "payment", "extra"], ["payment"], ["--other", "payment"]):
+        result = subprocess.run(["bash", str(script), *args], capture_output=True, text=True)
+        assert result.returncode == 2 and "usage:" in result.stderr and not result.stdout, (args, result)
+    for name in ("payment", "workflow", "binary", "records", "attempts", "parser", None):
+        args = [] if name is None else ["--case", name]
+        result = subprocess.run(["bash", str(script), *args], capture_output=True, text=True)
+        expected = ("parser\n" if name == "parser" else
+                    f"contracts:{name}\n" if name in ("payment", "workflow", "binary", "records") else
+                    "contracts:\nparser\nattempts\n")
+        assert result.returncode == 0 and result.stdout == expected, (args, result.stdout, result.stderr)
+print("ok strict argument parser and routing")
+PARSER
+}
+
+# Dispatch the selected checks.
+if [ "${1:-}" = --case ] && [ "$2" = parser ]; then
+  check_parser
+  exit $?
+fi
 if [ "${1:-}" = --case ] && [ "$2" != attempts ]; then
   check_contracts "$2"
   exit $?
 fi
 check_contracts || exit 1
+check_parser || exit 1
 
 # shellcheck source-path=SCRIPTDIR source=run-testnet-acceptance.sh
+# shellcheck disable=SC1091 # The gate omits -x; the driver is sourced dynamically.
 source "$DRIVER"
 
 test_failures=0
@@ -639,8 +764,10 @@ run_main_with_stubs() {
                    "stellar-agent-approval-remote operator-enroll-browser-acceptance operator_enroll_browser_acceptance")
   local -x PATH="$STUB:$PATH" STUB_MODE="$mode" GITHUB_STEP_SUMMARY="$STUB/summary"
   local -x TESTNET_ATTEMPT_DIR="$STUB/attempts-$mode"
+  # shellcheck disable=SC2034 # The sourced driver's main reads these local overrides.
   local FILTER='' MAINNET_WRITE=off
   if [ "$mode" = browser ]; then SUITES=("${SUITES[1]}"); fi
+  # shellcheck disable=SC2317,SC2329 # The sourced driver's main calls this fixture override.
   check_suite_completeness() { return 0; }
   main
 }
@@ -740,10 +867,10 @@ if [ "${1:-}" = --case ] && [ "$2" = attempts ]; then
 fi
 # (g) Run the real registry through every share and compare ordered targets.
 selection_case() {
-  local share="$1" filter="$2" want_rc="$3" state="${4:-off}" index crate feature target expected='' actual out rc count=0
+  local share="$1" filter="$2" want_rc="$3" state="${4:-off}" index crate target expected='' actual out rc count=0
   : > "$STUB/args"; : > "$STUB/sleeps"; : > "$STUB/summary"
   for index in "${!SUITES[@]}"; do
-    read -r crate feature target <<< "${SUITES[$index]}"
+    read -r crate _ target <<< "${SUITES[$index]}"
     if [ -n "$share" ] && [ "$((index % ${share#*/}))" -ne "$((${share%/*} - 1))" ]; then continue; fi
     [[ "$crate/$target" == *"$filter"* ]] || continue
     expected="${expected}${target} "
@@ -765,8 +892,9 @@ selection_case() {
     local features=test-helpers
     [ "$state" != on ] || features=mainnet-write,test-helpers
     local expected_build="build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features $features --features stellar-agent-network/test-helpers"
-    [ "$(head -1 "$STUB/args")" = "$expected_build" ] && [ "$(grep -c '^build ' "$STUB/args")" -eq 1 ] \
-      || fail "(g) exactly one $state binary build precedes all suites in share $share"
+    if [ "$(head -1 "$STUB/args")" != "$expected_build" ] || [ "$(grep -c '^build ' "$STUB/args")" -ne 1 ]; then
+      fail "(g) exactly one $state binary build precedes all suites in share $share"
+    fi
   fi
 }
 for denominator in 2 3; do
@@ -795,6 +923,7 @@ for share in 0/2 3/2 1/0 a/b 1/2/3; do
 done
 # Unset SHARE selects the full registry, including browser entries.
 # shellcheck source-path=SCRIPTDIR source=run-testnet-acceptance.sh
+# shellcheck disable=SC1091 # The gate omits -x; the driver is sourced dynamically.
 if (unset SHARE; source "$DRIVER"; check_share && in_share 60); then
   pass '(g) unset SHARE selects every entry'
 else
@@ -939,6 +1068,7 @@ done <<< "$expected_storage"
 if suite_features stellar-agent-cli testnet-acceptance unclassified_fixture >/dev/null 2>&1; then
   fail "unclassified suite must refuse"
 else pass "unclassified suite refuses"; fi
+# shellcheck disable=SC2317,SC2329 # The sourced driver's suite_features calls this failing grep stub.
 if (grep() { return 1; }; STELLAR_AGENT_TEST_KEYRING=platform suite_features stellar-agent-cli testnet-acceptance claim_testnet_acceptance) >/dev/null 2>&1; then
   fail "native route without its feature must refuse"
 else pass "native route without its feature refuses"; fi
