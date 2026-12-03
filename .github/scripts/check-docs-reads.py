@@ -650,7 +650,9 @@ def check(root, registry_path, listing=False):
         if package not in names:
             problems.append(f"{registry_path.name}:{number}: {package} is not a workspace member")
     # A file that several targets compile yields one read per target; a test
-    # is covered when one of its targets has its row.
+    # is covered when one of its targets has its row. Suggestions are unique
+    # in first-seen order; unreachable or untested reads name affected packages
+    # in sorted order.
     grouped = {}
     for read in reads:
         grouped.setdefault((read.file, read.line, read.path, read.kind), []).append(read)
@@ -658,19 +660,19 @@ def check(root, registry_path, listing=False):
     legitimate = set()
     for (file, line, path, kind), instances in grouped.items():
         where = f"{file}:{line}"
-        package = instances[0].package
+        packages = ", ".join(sorted({read.package.name for read in instances}))
         if kind == "crate-doc include":
             legitimate.update((read.package.name, "doc", "-") for read in instances)
             covered = [read for read in instances if (read.package.name, "doc", "-") in registered]
             if not covered:
-                wanted = "; ".join(f"{read.package.name}\tdoc\t-" for read in instances)
+                wanted = "; ".join(dict.fromkeys(f"{read.package.name}\tdoc\t-" for read in instances))
                 uncovered.append(f"{where}: crate docs include {path}; add: {wanted}")
             elif listing:
                 print(f"{where}: {path}: doctests of {covered[0].package.name}")
             continue
         if kind != "string literal" and not any(r.in_test for r in instances):
             uncovered.append(f"{where}: {kind} of {path} outside test code; a documentation change must "
-                             f"never change a built artifact")
+                             f"never change a built artifact (packages: {packages})")
             continue
         tests = {}
         for read in instances:
@@ -678,7 +680,7 @@ def check(root, registry_path, listing=False):
                 tests.setdefault((test.file, test.line, test.name), []).append(test)
         if not tests:
             holder = instances[0].holder.name if instances[0].holder else "module scope"
-            uncovered.append(f"{where}: {kind} of {path} in {holder}, which no test of {package.name} reaches")
+            uncovered.append(f"{where}: {kind} of {path} in {holder}, which no test of {packages} reaches")
             continue
         for (test_file, test_line, test_name), variants in sorted(tests.items()):
             legitimate.update((v.package.name, v.target, v.full) for v in variants)
@@ -688,7 +690,7 @@ def check(root, registry_path, listing=False):
                     v = covered[0]
                     print(f"{where}: {path}: {v.package.name} {v.target} {v.full}")
                 continue
-            wanted = "; ".join(f"{v.package.name}\t{v.target}\t{v.full}" for v in variants)
+            wanted = "; ".join(dict.fromkeys(f"{v.package.name}\t{v.target}\t{v.full}" for v in variants))
             uncovered.append(f"{where}: {kind} of {path} in test {test_name} ({test_file}:{test_line}) "
                              f"has no registry row; add: {wanted}")
     for package, target, name, number, manual in rows:

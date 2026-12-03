@@ -330,6 +330,10 @@ runs the function.
 - ``apt-bounds``: a workflow calls apt-get directly, or its package helper call,
   arguments, platform guard, five-minute step limit, or root-owned attempt body differs.
   Comments are ignored. Both workflow filename extensions are checked.
+  Non-mapping jobs, job entries, or steps and non-list steps containers each
+  report once when loaded. Invalid ``jobs`` and ``steps`` containers become an empty
+  mapping and list, respectively; invalid job and step entries are dropped before other checks.
+  Local actions report malformed ``runs``, ``steps``, or step entries once and skip them.
 - ``release-shape-cache``: the isolated next-push cache is missing, duplicated,
   changed, or placed after the build.
 - ``production-surface``: the normal build, metadata consumers, or unconditional
@@ -1311,6 +1315,8 @@ class Checker:
         self.violations = []
         self.jobs_checked = 0
         self.docs = {}
+        self.workflow_documents = {}
+        self.action_step_lists = {}
         self.unmodelled = set()
 
     def report(self, where, rule, message):
@@ -1324,6 +1330,62 @@ class Checker:
         except (OSError, yaml.YAMLError) as err:
             self.report(str(relative), "unreadable", str(err))
             return None
+
+    def load_workflow(self, relative):
+        """Cache workflows after reporting and normalizing malformed containers once."""
+        relative = pathlib.PurePosixPath(relative)
+        if relative not in self.workflow_documents:
+            doc = self.load(relative)
+            if isinstance(doc, dict):
+                self.normalize_workflow(relative.name, doc)
+            self.workflow_documents[relative] = doc
+        return self.workflow_documents[relative]
+
+    def normalize_workflow(self, workflow, doc):
+        """Keep only mapping jobs and steps, with a list for each steps container."""
+        jobs = doc.get("jobs", {})
+        if not isinstance(jobs, dict):
+            self.report(workflow, "apt-bounds", "jobs must be a mapping")
+            jobs = {}
+        doc["jobs"] = {}
+        for name, job in jobs.items():
+            where = f"{workflow}:{name}"
+            if not isinstance(job, dict):
+                self.report(where, "apt-bounds", "job must be a mapping")
+                continue
+            doc["jobs"][name] = job
+            steps = job.get("steps", [])
+            if not isinstance(steps, list):
+                self.report(where, "apt-bounds", "steps must be a list")
+                job["steps"] = []
+                continue
+            valid_steps = []
+            for index, step in enumerate(steps):
+                if not isinstance(step, dict):
+                    self.report(f"{where} step {index + 1}", "apt-bounds", "step must be a mapping")
+                    continue
+                valid_steps.append(step)
+            steps[:] = valid_steps
+
+    def action_steps(self, relative, doc):
+        """Cache valid action steps with their original indices; report malformed containers once."""
+        if relative not in self.action_step_lists:
+            valid = []
+            self.action_step_lists[relative] = valid
+            runs = doc.get("runs", {})
+            if not isinstance(runs, dict):
+                self.report(str(relative), "apt-bounds", "runs must be a mapping")
+                return valid
+            steps = runs.get("steps", [])
+            if not isinstance(steps, list):
+                self.report(str(relative), "apt-bounds", "steps must be a list")
+                return valid
+            for index, step in enumerate(steps):
+                if not isinstance(step, dict):
+                    self.report(f"{relative} step {index + 1}", "apt-bounds", "step must be a mapping")
+                    continue
+                valid.append((index, step))
+        return self.action_step_lists[relative]
 
     @staticmethod
     def expressions(text, require_closed=False):
@@ -1445,7 +1507,7 @@ class Checker:
         action = self.load(action_dir / "action.yml")
         if not isinstance(action, dict):
             return
-        for index, step in enumerate(action.get("runs", {}).get("steps", []) or []):
+        for index, step in self.action_steps(action_dir / "action.yml", action):
             step_where = f"{where} -> {action_dir}/action.yml step {index + 1}"
             uses = step.get("uses", "")
             if uses:
@@ -1661,17 +1723,17 @@ class Checker:
                 self.report(workflow, "coverage-condition", f"job {name} not found")
                 continue
             job = jobs[name]
-            condition = job.get("if") if isinstance(job, dict) else None
+            condition = job.get("if")
             if isinstance(condition, str):
                 condition = self.unwrap_expression(condition)
             if condition != COVERAGE_CONDITION:
                 self.report(workflow, "coverage-condition", f"{name} job runs without the measure condition")
-            if isinstance(job, dict) and job.get("needs") not in ("changes", ["changes"]):
+            if job.get("needs") not in ("changes", ["changes"]):
                 self.report(workflow, "coverage-condition", f"{name} must need changes")
         if COVERAGE_GATE not in jobs:
             self.report(workflow, "coverage-condition", f"job {COVERAGE_GATE} not found")
             return
-        gate = jobs[COVERAGE_GATE] if isinstance(jobs[COVERAGE_GATE], dict) else {}
+        gate = jobs[COVERAGE_GATE]
         gate_condition = gate.get("if")
         if isinstance(gate_condition, str):
             gate_condition = self.unwrap_expression(gate_condition)
@@ -1706,8 +1768,6 @@ class Checker:
                   COVERAGE_OFF_FLOORS: COVERAGE_GATE, COVERAGE_ON_FLOORS: COVERAGE_GATE}
         counts = {}
         for name, job in jobs.items():
-            if not isinstance(job, dict):
-                continue
             for step in job.get("steps", []) or []:
                 for line in self.normalized(self.run_text(step)):
                     if "cargo llvm-cov" not in line and "check-coverage.py" not in line:
@@ -1723,8 +1783,8 @@ class Checker:
             if count > 1:
                 self.report(workflow, rule, f"{owners[line]} has {count} occurrences of {line}, expected one")
         for name, (artifact, path) in COVERAGE_EXPORTS.items():
-            job = jobs.get(name)
-            steps = (job.get("steps", []) or []) if isinstance(job, dict) else []
+            job = jobs.get(name, {})
+            steps = job.get("steps", [])
             measured = [index for index, step in enumerate(steps)
                         if COVERAGE_MEASURES[name] in self.normalized(self.run_text(step))]
             uploads = []
@@ -1832,8 +1892,6 @@ class Checker:
         rule = "coverage-attempt"
         names = {artifact for artifact, _ in COVERAGE_EXPORTS.values()}
         for job_name, job in jobs.items():
-            if not isinstance(job, dict):
-                continue
             for index, step in enumerate(job.get("steps", []) or []):
                 uses = str(step.get("uses") or "")
                 download = uses.startswith("actions/download-artifact@")
@@ -1852,14 +1910,7 @@ class Checker:
         only on push runs."""
         directory = self.root / WORKFLOW_DIR
         for source in sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")]):
-            if source.name in WORKFLOWS:
-                doc = self.docs.get(source.name)
-            else:
-                # apt-bounds reports a file that does not parse.
-                try:
-                    doc = yaml.safe_load(source.read_text())
-                except (OSError, yaml.YAMLError):
-                    doc = None
+            doc = self.load_workflow(WORKFLOW_DIR / source.name)
             if not isinstance(doc, dict):
                 continue
             triggers = doc.get("on", doc.get(True))
@@ -1872,8 +1923,6 @@ class Checker:
             if not events & {"pull_request", "pull_request_target"}:
                 continue
             for name, job in (doc.get("jobs") or {}).items():
-                if not isinstance(job, dict):
-                    continue
                 for index, step in enumerate(job.get("steps", []) or []):
                     if not RUST_CACHE_ACTION.match(str(step.get("uses") or "")):
                         continue
@@ -1959,8 +2008,6 @@ class Checker:
                 self.check_credential_expressions(workflow, {key: value}, "rehearsal-credentials")
         for job_id, job in jobs.items():
             where = f"{workflow}:{job_id}"
-            if not isinstance(job, dict):
-                continue
             for reason in self.credential_reasons(job, doc):
                 self.report(where, "rehearsal-credentials", f"the job {reason}")
             permissions = job.get("permissions", workflow_permissions)
@@ -2503,10 +2550,9 @@ class Checker:
         paths = sorted([*directory.glob("*.yml"), *directory.glob("*.yaml"),
                         *(self.root / ".github/actions").rglob("action.yml")])
         for path in paths:
-            relative = path.relative_to(self.root)
+            relative = pathlib.PurePosixPath(path.relative_to(self.root))
             workflow = relative.parent == WORKFLOW_DIR
-            doc = (self.docs.get(path.name) if workflow and path.name in WORKFLOWS
-                   else self.load(relative))
+            doc = self.load_workflow(WORKFLOW_DIR / path.name) if workflow else self.load(relative)
             if not isinstance(doc, dict):
                 continue
             release = workflow and path.name in RELEASE_WORKFLOWS
@@ -2522,8 +2568,9 @@ class Checker:
                     scopes.append((where, job))
                     steps.extend((f"{where} step {i + 1}", step)
                                  for i, step in enumerate(job.get("steps") or []))
-            steps.extend((f"{relative} step {i + 1}", step)
-                         for i, step in enumerate((doc.get("runs") or {}).get("steps") or []))
+            if not workflow:
+                steps.extend((f"{relative} step {i + 1}", step)
+                             for i, step in self.action_steps(relative, doc))
             for where, step in steps:
                 if not isinstance(step, dict):
                     continue
@@ -2674,7 +2721,7 @@ class Checker:
             self.report(workflow, rule, "preflight must hold exactly contents: read and actions: read, unconditionally")
         for owner, node in [("the workflow", doc),
                             *((name, other) for name, other in (doc.get("jobs") or {}).items()
-                              if name != "preflight" and isinstance(other, dict))]:
+                              if name != "preflight")]:
             permissions = node.get("permissions")
             if (owner == "provenance" and permissions == RELEASE_PROVENANCE_PERMISSIONS
                     and node.get("uses") == RELEASE_PROVENANCE_USES and "steps" not in node):
@@ -2832,9 +2879,7 @@ class Checker:
 
     def check_ci_result(self):
         workflow, rule = "ci.yml", "ci-result"
-        # check_apt_bounds reports jobs that are not mappings.
-        jobs = {name: job for name, job in self.docs.get(workflow, {}).get("jobs", {}).items()
-                if isinstance(job, dict)}
+        jobs = self.docs.get(workflow, {}).get("jobs", {})
         job = jobs.get("ci-result", {})
         expected = set(jobs) - {"ci-result"}
         if job.get("name") != "ci-result (${{ github.base_ref || github.ref_name }})":
@@ -3062,22 +3107,13 @@ class Checker:
             self.report("install-packages.sh", "apt-bounds", "bounded root-owned attempt body differs")
         seen = set()
         for path in sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")]):
-            doc = self.docs.get(path.name) if path.name in WORKFLOWS else self.load(WORKFLOW_DIR / path.name)
+            doc = self.load_workflow(WORKFLOW_DIR / path.name)
             if not isinstance(doc, dict):
                 continue
             for name, job in (doc.get("jobs") or {}).items():
                 calls = []
-                if not isinstance(job, dict):
-                    self.report(f"{path.name}:{name}", "apt-bounds", "job must be a mapping")
-                    continue
                 steps = job.get("steps", [])
-                if not isinstance(steps, list):
-                    self.report(f"{path.name}:{name}", "apt-bounds", "steps must be a list")
-                    continue
                 for index, step in enumerate(steps):
-                    if not isinstance(step, dict):
-                        self.report(f"{path.name}:{name} step {index + 1}", "apt-bounds", "step must be a mapping")
-                        continue
                     for line in self.logical_lines(self.run_text(step)):
                         line = re.split(r"(?<![^ \t])#", line, maxsplit=1)[0]
                         if APT_GET_CALL.search(line):
@@ -3158,7 +3194,7 @@ class Checker:
         self.check_ci_triggers()
 
     def check_workflow(self, workflow):
-        doc = self.load(pathlib.PurePosixPath(".github/workflows") / workflow)
+        doc = self.load_workflow(WORKFLOW_DIR / workflow)
         if not isinstance(doc, dict):
             return
         self.docs[workflow] = doc
@@ -3179,23 +3215,20 @@ class Checker:
         if workflow == REHEARSAL_WORKFLOW:
             self.check_rehearsal_credentials(workflow, doc, jobs)
         for job_id, job in jobs.items():
-            # check_apt_bounds reports jobs that are not mappings.
-            if isinstance(job, dict):
-                self.check_job(workflow, doc, job_id, job)
+            self.check_job(workflow, doc, job_id, job)
 
     def check_composite_expressions(self):
         relative = COMPOSITE / "action.yml"
         action = self.load(relative)
         if not isinstance(action, dict):
             return
-        for index, step in enumerate(action.get("runs", {}).get("steps", []) or []):
+        for index, step in self.action_steps(relative, action):
             for expression in self.expressions(step.get("run", "")):
                 if expression != "github.action_path":
                     self.report(f"{relative} step {index + 1}", "composite-expression",
                                 f"run: holds ${{{{ {expression} }}}}")
 
-    @staticmethod
-    def local_references(doc):
+    def local_references(self, relative, doc):
         """Yields the local uses: values of a workflow's jobs and steps or of
         an action's steps."""
         steps = []
@@ -3203,9 +3236,8 @@ class Checker:
             if isinstance(job, dict):
                 yield job.get("uses")
                 steps.extend(job.get("steps") or [])
-        runs = doc.get("runs")
-        if isinstance(runs, dict):
-            steps.extend(runs.get("steps") or [])
+        if relative.parent != WORKFLOW_DIR:
+            steps.extend(step for _, step in self.action_steps(relative, doc))
         for step in steps:
             if isinstance(step, dict):
                 yield step.get("uses")
@@ -3233,11 +3265,8 @@ class Checker:
             if relative in seen:
                 continue
             seen.add(relative)
-            # A listed workflow that does not load is reported as unreadable once.
-            if relative.parent == WORKFLOW_DIR and relative.name in WORKFLOWS:
-                doc = self.docs.get(relative.name)
-            else:
-                doc = self.load(relative)
+            doc = (self.load_workflow(relative) if pathlib.PurePosixPath(relative).parent == WORKFLOW_DIR
+                   else self.load(relative))
             if not isinstance(doc, dict):
                 continue
             try:
@@ -3248,7 +3277,7 @@ class Checker:
             for expression in expressions:
                 if VARS_CONTEXT.search(EXPRESSION_STRING.sub("''", expression)):
                     self.report(str(relative), rule, f"an expression reads the vars context: {expression}")
-            for reference in self.local_references(doc):
+            for reference in self.local_references(relative, doc):
                 if not isinstance(reference, str) or not reference.startswith("./"):
                     continue
                 target = self.resolve_local(reference)
