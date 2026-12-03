@@ -218,13 +218,17 @@ fn build_info_url(
         detail: "transfer_server is not a valid base URL".to_owned(),
     })?;
     url.set_fragment(None);
+    let trailing_empty = url.path().bytes().rev().take_while(|&b| b == b'/').count();
     {
         let mut segments = url
             .path_segments_mut()
             .map_err(|()| AnchorError::InvalidDirectUrl {
                 detail: "transfer_server is not a valid base URL".to_owned(),
             })?;
-        segments.pop_if_empty().push("info");
+        for _ in 0..trailing_empty {
+            segments.pop_if_empty();
+        }
+        segments.push("info");
     }
 
     let has_params =
@@ -394,6 +398,20 @@ mod tests {
             },
             Case {
                 base: "https://transfer.anchor.org",
+                asset_code: None,
+                lang: None,
+                expected_path: "/info",
+                expected_query: &[],
+            },
+            Case {
+                base: "https://transfer.anchor.org/api//",
+                asset_code: None,
+                lang: None,
+                expected_path: "/api/info",
+                expected_query: &[],
+            },
+            Case {
+                base: "https://transfer.anchor.org///",
                 asset_code: None,
                 lang: None,
                 expected_path: "/info",

@@ -1,1 +1,1 @@
-- Append the SEP-6 `/info` path segment before existing query parameters and drop any URL fragment when building the info request URL.
+- Keep `/info` in the path of the SEP-6 info request when the transfer server URL carries a query string or a fragment. The request keeps the configured query parameters and drops the fragment.
