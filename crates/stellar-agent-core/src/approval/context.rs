@@ -7,6 +7,7 @@ use crate::profile::schema::Profile;
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ApprovalContext {
+    requirements: crate::profile::ProtectionRequirements,
     /// Approval store file stem.
     pub profile_name: String,
     /// CAIP-2 chain id of the environment-merged profile.
@@ -22,12 +23,58 @@ impl ApprovalContext {
     #[must_use]
     pub fn from_profile(profile_name: &str, profile: &Profile) -> Self {
         Self {
+            requirements: profile.protection_requirements(),
             profile_name: profile_name.to_owned(),
             chain_id: profile.chain_id.caip2_str().to_owned(),
             endpoint_host: crate::redact::redact_url_authority(&profile.rpc_url),
             signer_account: (!profile.mcp_signer_default.is_signer_placeholder())
                 .then(|| profile.mcp_signer_default.account.clone()),
         }
+    }
+
+    /// Effective requirements of the selected profile, independent of display fields.
+    #[must_use]
+    pub fn requirements(&self) -> crate::profile::ProtectionRequirements {
+        self.requirements
+    }
+
+    /// Checks mutable display identity before using it for consent.
+    ///
+    /// # Errors
+    /// Returns `approval.binding_mismatch` if the displayed chain changed.
+    pub fn check_binding(&self) -> Result<(), crate::WalletError> {
+        if self.chain_id != self.requirements.chain().caip2_str() {
+            return Err(crate::WalletError::Approval(
+                crate::ApprovalFailure::BindingMismatch {
+                    detail: "the approval context differs from its profile chain".to_owned(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks current protected authority against the selected profile scope.
+    ///
+    /// # Errors
+    /// Returns binding or policy-unavailable refusals before consent effects.
+    pub fn check_policy(
+        &self,
+        current: &super::CurrentMainnetApprovalPolicy,
+    ) -> Result<(), crate::WalletError> {
+        self.check_binding()?;
+        if !self.requirements.is_protected()
+            || current.profile().protection_requirements() != self.requirements
+            || current.policy().checked_requirements() != Some(self.requirements)
+            || current
+                .policy()
+                .mainnet()
+                .is_none_or(|body| body.profile != self.profile_name)
+        {
+            return Err(crate::WalletError::Approval(
+                crate::ApprovalFailure::PresencePolicyUnavailable,
+            ));
+        }
+        Ok(())
     }
 
     /// Borrows the profile and chain used by the attestation preimage.
@@ -74,6 +121,14 @@ mod tests {
         let context = ApprovalContext::from_profile("selected", &profile);
         assert_eq!(context.profile_name, "selected");
         assert_eq!(context.chain_id, "stellar:testnet");
+        assert_eq!(context.requirements(), profile.protection_requirements());
+        assert!(context.check_binding().is_ok());
+        let mut changed = context.clone();
+        changed.chain_id = "stellar:mainnet".to_owned();
+        assert!(matches!(
+            changed.check_binding(),
+            Err(error) if error.code() == "approval.binding_mismatch"
+        ));
         assert!(!context.endpoint_host.contains("secret"));
         assert!(!context.endpoint_host.contains("private"));
         assert!(context.endpoint_host.contains("rpc.example"));

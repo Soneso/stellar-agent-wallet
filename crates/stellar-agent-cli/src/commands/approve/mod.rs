@@ -114,9 +114,11 @@ pub enum ApproveSubcommand {
     ///
     /// Binds a loopback HTTP server so the operator can review and
     /// approve/reject pending approvals in a browser. Runs until Ctrl-C.
+    /// Mainnet and protected testnet use passkey consent on paired loopback
+    /// listeners in both builds; the page shows the actual chain.
     /// Pass `--remote` to bind the TLS-protected, passkey-authenticated
     /// remote-approval surface instead. On mainnet `--remote` requires a
-    /// signed approval origin.
+    /// signed approval origin. Protected-testnet remote selection refuses.
     Serve(serve::ServeArgs),
 
     /// Manage operator-approval credentials for the remote-approval surface.

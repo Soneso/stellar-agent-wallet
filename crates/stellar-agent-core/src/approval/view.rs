@@ -724,9 +724,12 @@ impl PendingApprovalView {
     /// origin is trusted from stored display metadata.
     ///
     /// # Errors
-    /// Returns `approval.entry_inconsistent` for mismatched facts and the
+    /// Returns `approval.binding_mismatch` for disagreeing chains,
+    /// `approval.presence_policy_unavailable` for an unbound or incompatible
+    /// policy, `approval.entry_inconsistent` for mismatched facts, and the
     /// closed SAC reasons for invalid data or insufficient fee consent.
     pub fn sac_payment(
+        requirements: crate::profile::ProtectionRequirements,
         entry: &PendingApproval,
         intent: &super::ClassicIntent,
         policy: Option<&crate::mainnet::verified_policy::VerifiedPolicy>,
@@ -746,8 +749,15 @@ impl PendingApprovalView {
             return Err(super::inconsistent("contract payment intent is required"));
         };
         let base = intent.base();
-        if base.chain_id() != context.chain().to_string()
-            || base.source() != summary.source
+        if requirements.chain() != context.chain() || base.chain_id() != context.chain().caip2_str()
+        {
+            return Err(crate::WalletError::Approval(
+                crate::ApprovalFailure::BindingMismatch {
+                    detail: "the contract consent chains differ".to_owned(),
+                },
+            ));
+        }
+        if base.source() != summary.source
             || base.policy_digest() != &policy.map_or([0; 32], |policy| policy.digest())
             || base.memo() != &super::MemoFact::None
             || intent.payload() != &payment.intent_payload(*explicit_inclusion_bid_stroops)
@@ -756,10 +766,21 @@ impl PendingApprovalView {
                 "contract intent differs from its payment or policy",
             ));
         }
+        if policy.is_some_and(|policy| {
+            policy
+                .checked_requirements()
+                .is_none_or(|scope| scope.chain() != requirements.chain())
+        }) || (requirements.is_protected()
+            && policy.is_none_or(|policy| policy.checked_requirements() != Some(requirements)))
+        {
+            return Err(crate::WalletError::Approval(
+                crate::ApprovalFailure::PresencePolicyUnavailable,
+            ));
+        }
         let (cap, origin) =
             match policy.and_then(|policy| policy.contract_transfer_max_fee_stroops()) {
                 Some(cap) => (cap, "signed_policy"),
-                None if context.chain().is_mainnet() => {
+                None if requirements.is_protected() => {
                     return Err(SacPaymentError::FeeConsentRequired.into());
                 }
                 None => (
@@ -998,18 +1019,162 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn testnet_requirements() -> crate::profile::ProtectionRequirements {
+        crate::profile::ProtectionRequirements::derive(crate::profile::caip2::Caip2::Testnet, None)
+            .unwrap()
+    }
+
     const TEST_NOW_MS: u64 = 1_700_000_000_000;
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_local_views_keep_actual_scope() {
+        use crate::approval::{IntentAsset, mainnet_fixtures::MainnetConsentFixture};
+        use crate::profile::{ProtectionRequirements, caip2::Caip2};
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            let fixture = MainnetConsentFixture::on_chain("local-view", chain);
+            let requirements = fixture.profile().protection_requirements();
+            let entry = fixtures::sac_payment_pending(chain, IntentAsset::Native);
+            let now = entry.created_at_unix_ms;
+            let unsigned = fixtures::sac_payment_intent(&entry, [0; 32], 1_000_000);
+            assert_eq!(
+                PendingApprovalView::sac_payment(requirements, &entry, &unsigned, None, now)
+                    .unwrap_err()
+                    .code(),
+                "approval.presence_policy_unavailable"
+            );
+            let policy = fixture.current_policy();
+            let intent = fixtures::sac_payment_intent(&entry, policy.digest(), 1_000_000);
+            assert_eq!(
+                PendingApprovalView::sac_payment(requirements, &entry, &intent, Some(&policy), now)
+                    .unwrap_err()
+                    .code(),
+                "validation.contract_transfer_fee_cap_required"
+            );
+            let other = if chain == Caip2::Mainnet {
+                Caip2::Testnet
+            } else {
+                Caip2::Mainnet
+            };
+            assert_eq!(
+                PendingApprovalView::sac_payment(
+                    ProtectionRequirements::derive(other, None).unwrap(),
+                    &entry,
+                    &intent,
+                    Some(&policy),
+                    now
+                )
+                .unwrap_err()
+                .code(),
+                "approval.binding_mismatch"
+            );
+            let foreign = fixtures::sac_payment_pending(other, IntentAsset::Native);
+            let foreign_intent = fixtures::sac_payment_intent(&foreign, policy.digest(), 1_000_000);
+            assert_eq!(
+                PendingApprovalView::sac_payment(
+                    ProtectionRequirements::derive(other, None).unwrap(),
+                    &foreign,
+                    &foreign_intent,
+                    Some(&policy),
+                    now
+                )
+                .unwrap_err()
+                .code(),
+                "approval.presence_policy_unavailable"
+            );
+            let body = fixture.policy_body(
+                2,
+                &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+            );
+            fixture.write_signed(&format!(
+                "contract_transfer_max_fee_stroops = 700000\n{body}"
+            ));
+            let policy = fixture.current_policy();
+            for asset in [
+                IntentAsset::Native,
+                IntentAsset::Issued {
+                    code: "USD".into(),
+                    issuer: DEST.into(),
+                },
+            ] {
+                let entry = fixtures::sac_payment_pending(chain, asset);
+                let intent = fixtures::sac_payment_intent(&entry, policy.digest(), 900_000);
+                let bytes = serde_json::to_vec(&intent).unwrap();
+                let view = PendingApprovalView::sac_payment(
+                    requirements,
+                    &entry,
+                    &intent,
+                    Some(&policy),
+                    now,
+                )
+                .unwrap();
+                assert_eq!(view.sac_fee_consent.unwrap().origin, "signed_policy");
+                assert_eq!(intent.base().chain_id(), chain.caip2_str());
+                assert_eq!(serde_json::to_vec(&intent).unwrap(), bytes);
+            }
+        }
+    }
+
+    fn refuses_sac_policy_scope(scope: Option<crate::profile::ProtectionRequirements>) {
+        use crate::approval::{IntentAsset, mainnet_fixtures::MainnetConsentFixture};
+        use crate::profile::caip2::Caip2;
+        let fixture = MainnetConsentFixture::on_chain("sac-scope", Caip2::Testnet);
+        let policy = crate::mainnet::verified_policy::VerifiedPolicy::from_verified(
+            1,
+            b"sac-scope",
+            [0; 32],
+            fixture.current_policy().engine(),
+            None,
+            Some(700_000),
+            scope,
+        );
+        let entry = fixtures::sac_payment_pending(Caip2::Testnet, IntentAsset::Native);
+        let intent = fixtures::sac_payment_intent(&entry, policy.digest(), 1_000_000);
+        // The unbound policy must refuse even on standard testnet, where
+        // the additional protected-scope equality check cannot mask it.
+        let requirements = if scope.is_none() {
+            testnet_requirements()
+        } else {
+            fixture.profile().protection_requirements()
+        };
+        assert_eq!(
+            PendingApprovalView::sac_payment(
+                requirements,
+                &entry,
+                &intent,
+                Some(&policy),
+                entry.created_at_unix_ms,
+            )
+            .unwrap_err()
+            .code(),
+            "approval.presence_policy_unavailable"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sac_refuses_unbound_policy() {
+        refuses_sac_policy_scope(None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sac_refuses_standard_policy() {
+        refuses_sac_policy_scope(Some(testnet_requirements()));
+    }
 
     #[test]
     #[serial_test::serial]
     fn contract_consent_checks_intent_policy_and_fee_parts() {
         use crate::approval::{IntentAsset, mainnet_fixtures::MainnetConsentFixture};
         use crate::profile::caip2::Caip2;
-        let fixture = MainnetConsentFixture::new("consent");
+        let fixture = MainnetConsentFixture::on_chain("consent", Caip2::Testnet);
         let entry = fixtures::sac_payment_pending(Caip2::Testnet, IntentAsset::Native);
         let now = entry.created_at_unix_ms;
         let intent = fixtures::sac_payment_intent(&entry, [0; 32], 1_000_000);
-        let view = PendingApprovalView::sac_payment(&entry, &intent, None, now).unwrap();
+        let view =
+            PendingApprovalView::sac_payment(testnet_requirements(), &entry, &intent, None, now)
+                .unwrap();
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(
             json["sac_fee_consent"],
@@ -1032,10 +1197,20 @@ mod tests {
             raw["base"][member] = value;
             let changed = serde_json::from_value(raw).unwrap();
             assert_eq!(
-                PendingApprovalView::sac_payment(&entry, &changed, None, now)
-                    .unwrap_err()
-                    .code(),
-                "approval.entry_inconsistent",
+                PendingApprovalView::sac_payment(
+                    testnet_requirements(),
+                    &entry,
+                    &changed,
+                    None,
+                    now
+                )
+                .unwrap_err()
+                .code(),
+                if member == "chain_id" {
+                    "approval.binding_mismatch"
+                } else {
+                    "approval.entry_inconsistent"
+                },
                 "{member}"
             );
         }
@@ -1045,6 +1220,7 @@ mod tests {
             serde_json::json!("101");
         assert_eq!(
             PendingApprovalView::sac_payment(
+                testnet_requirements(),
                 &entry,
                 &serde_json::from_value(wrong_bid).unwrap(),
                 None,
@@ -1060,6 +1236,7 @@ mod tests {
         }});
         assert_eq!(
             PendingApprovalView::sac_payment(
+                testnet_requirements(),
                 &entry,
                 &serde_json::from_value(raw).unwrap(),
                 None,
@@ -1084,9 +1261,15 @@ mod tests {
             raw["payload"]["contract_pay"][member] = value;
             let changed = serde_json::from_value(raw).unwrap();
             assert_eq!(
-                PendingApprovalView::sac_payment(&entry, &changed, None, now)
-                    .unwrap_err()
-                    .code(),
+                PendingApprovalView::sac_payment(
+                    testnet_requirements(),
+                    &entry,
+                    &changed,
+                    None,
+                    now
+                )
+                .unwrap_err()
+                .code(),
                 "approval.entry_inconsistent",
                 "{member}"
             );
@@ -1107,14 +1290,20 @@ mod tests {
                 }
             }
             assert_eq!(
-                PendingApprovalView::sac_payment(&invalid, &intent, None, now)
-                    .unwrap_err()
-                    .code(),
+                PendingApprovalView::sac_payment(
+                    testnet_requirements(),
+                    &invalid,
+                    &intent,
+                    None,
+                    now
+                )
+                .unwrap_err()
+                .code(),
                 "approval.entry_inconsistent"
             );
         }
         assert_eq!(
-            PendingApprovalView::sac_payment(&entry, &lower, None, now)
+            PendingApprovalView::sac_payment(testnet_requirements(), &entry, &lower, None, now)
                 .unwrap_err()
                 .code(),
             "validation.contract_transfer_fee_exceeded"
@@ -1122,10 +1311,16 @@ mod tests {
         let mainnet = fixtures::sac_payment_pending(Caip2::Mainnet, IntentAsset::Native);
         let main_intent = fixtures::sac_payment_intent(&mainnet, [0; 32], 1_000_000);
         assert_eq!(
-            PendingApprovalView::sac_payment(&mainnet, &main_intent, None, now)
-                .unwrap_err()
-                .code(),
-            "validation.contract_transfer_fee_cap_required"
+            PendingApprovalView::sac_payment(
+                crate::profile::ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap(),
+                &mainnet,
+                &main_intent,
+                None,
+                now
+            )
+            .unwrap_err()
+            .code(),
+            "approval.presence_policy_unavailable"
         );
         let body = fixture.policy_body(
             2,
@@ -1136,16 +1331,28 @@ mod tests {
         ));
         let policy = fixture.current_policy();
         let signed = fixtures::sac_payment_intent(&entry, policy.digest(), 900_000);
-        let signed_view =
-            PendingApprovalView::sac_payment(&entry, &signed, Some(&policy), now).unwrap();
+        let signed_view = PendingApprovalView::sac_payment(
+            testnet_requirements(),
+            &entry,
+            &signed,
+            Some(&policy),
+            now,
+        )
+        .unwrap();
         assert_eq!(
             serde_json::to_value(signed_view).unwrap()["sac_fee_consent"],
             serde_json::json!({"total_cap_stroops":"700000", "origin":"signed_policy"})
         );
         assert_eq!(
-            PendingApprovalView::sac_payment(&entry, &intent, Some(&policy), now)
-                .unwrap_err()
-                .code(),
+            PendingApprovalView::sac_payment(
+                testnet_requirements(),
+                &entry,
+                &intent,
+                Some(&policy),
+                now
+            )
+            .unwrap_err()
+            .code(),
             "approval.entry_inconsistent"
         );
     }
@@ -1158,7 +1365,14 @@ mod tests {
         entry.attestation_blob_b64 = Some("attested".into());
         let intent = fixtures::sac_payment_intent(&entry, [0; 32], 1_000_000);
         for now in [entry.created_at_unix_ms, entry.expires_at_unix_ms] {
-            let view = PendingApprovalView::sac_payment(&entry, &intent, None, now).unwrap();
+            let view = PendingApprovalView::sac_payment(
+                testnet_requirements(),
+                &entry,
+                &intent,
+                None,
+                now,
+            )
+            .unwrap();
             let mut bound = serde_json::to_value(view).unwrap();
             bound.as_object_mut().unwrap().remove("sac_fee_consent");
             assert_eq!(
@@ -1209,9 +1423,15 @@ mod tests {
                 }
             }
             assert_eq!(
-                PendingApprovalView::sac_payment(&invalid, &intent, None, entry.created_at_unix_ms)
-                    .unwrap_err()
-                    .code(),
+                PendingApprovalView::sac_payment(
+                    testnet_requirements(),
+                    &invalid,
+                    &intent,
+                    None,
+                    entry.created_at_unix_ms
+                )
+                .unwrap_err()
+                .code(),
                 "approval.entry_inconsistent",
                 "field {field}"
             );

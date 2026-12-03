@@ -101,7 +101,7 @@ fn canonical_entry(
     };
     let intent = ClassicIntent::new(
         IntentBase::new(
-            stellar_agent_core::approval::presence::MAINNET_CHAIN_ID.into(),
+            fixture.profile().chain_id.caip2_str().into(),
             source,
             fixture.current_policy().digest(),
             500,
@@ -129,7 +129,21 @@ struct Routes {
 
 impl Routes {
     fn new(signed: bool, one_shot: bool, kind: usize) -> Self {
-        let mut fixture = MainnetConsentFixture::new("canonical-routes");
+        Self::on_chain(
+            signed,
+            one_shot,
+            kind,
+            stellar_agent_core::profile::caip2::Caip2::Mainnet,
+        )
+    }
+
+    fn on_chain(
+        signed: bool,
+        one_shot: bool,
+        kind: usize,
+        chain: stellar_agent_core::profile::caip2::Caip2,
+    ) -> Self {
+        let mut fixture = MainnetConsentFixture::on_chain("canonical-routes", chain);
         if signed {
             fixture
                 .sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
@@ -474,6 +488,45 @@ async fn canonical_routes_share_stored_intent_and_recover() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn protected_testnet_canonical_routes_complete_before_response() {
+    for kind in 0..4 {
+        let h = Routes::on_chain(
+            false,
+            false,
+            kind,
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        let digest = hex::encode(
+            mainnet_intent_consent_view_digest(
+                &h.entry,
+                &h.fixture.binding(),
+                &h.fixture.current_policy(),
+                Some(&h.intent),
+            )
+            .unwrap(),
+        );
+        let (status, options) = h
+            .post("challenge", json!({"consent_view_digest": digest}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{options}");
+        let assertion = h.assertion(&options);
+        let (status, response) = h.post("assertion", assertion.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["status"], "attested");
+        assert_eq!(h.recording.calls().len(), 1);
+        let store = PendingApprovalStore::open(h.fixture.store_path()).unwrap();
+        let entry = store.get(&h.entry.approval_nonce).unwrap();
+        assert_eq!(entry.attestation_version, 6);
+        assert!(entry.mainnet_presence.is_some());
+        assert_eq!(h.intent.base().chain_id(), "stellar:testnet");
+        drop(store);
+        assert_ne!(h.post("assertion", assertion).await.0, StatusCode::OK);
+        assert_eq!(attested_rows(&h.fixture), 1);
     }
 }
 

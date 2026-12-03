@@ -1,4 +1,4 @@
-//! Durable consent of mainnet value approvals decided in the inbox.
+//! Durable consent of protected value approvals decided in the inbox.
 
 use stellar_agent_approval_ui::decision::{ConsentRecording, ConsentRowSource, VerifiedConsent};
 use stellar_agent_core::approval::witness::ApprovedKind;
@@ -62,6 +62,31 @@ impl DurableConsents {
 }
 
 impl ConsentRecording for DurableConsents {
+    fn check_revocation(&self, nonce: &str) -> Result<(), WalletError> {
+        use stellar_agent_network::mainnet::MainnetPrecondition;
+        use stellar_agent_network::policy_state::{
+            ApprovalState, ApprovalStatus, WindowStoreError,
+        };
+        let view = ApprovalStatus::new(&self.store, &self.profile)
+            .find_by_nonce(nonce)
+            .map_err(stellar_agent_network::operation_entry::operation_refusal)?;
+        if view.is_some_and(|view| view.record.state == ApprovalState::Revoked) {
+            return Err(stellar_agent_network::operation_entry::operation_refusal(
+                WindowStoreError::AuthorizationRefused {
+                    precondition: MainnetPrecondition::ApprovalRevoked,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_protected_origin(&self, nonce: &str) -> Result<bool, WalletError> {
+        stellar_agent_network::policy_state::ApprovalStatus::new(&self.store, &self.profile)
+            .states_by_nonce()
+            .map(|states| states.contains_key(nonce))
+            .map_err(stellar_agent_network::operation_entry::operation_refusal)
+    }
+
     /// For a published kind, the record's evidence slot is reacquired with
     /// its authenticated facts through the keyed outbox, which takes no
     /// window lock and no audit writer.
@@ -81,11 +106,9 @@ impl ConsentRecording for DurableConsents {
         self.check(entry, true)
     }
 
-    /// The mainnet check repeats the one the shared decision applies before
-    /// it asks; it is defense in depth, so this adapter never publishes off
-    /// mainnet whatever its caller checked.
+    /// Publication follows the profile's effective protection requirements.
     fn publishes(&self, kind: ApprovedKind) -> bool {
-        self.profile.chain_id.is_mainnet()
+        self.profile.protection_requirements().is_protected()
             && stellar_agent_network::policy_state::approvals::delivery_enforced(&self.name, kind)
     }
 
@@ -386,6 +409,514 @@ mod tests {
             .lines()
             .filter(|line| line.contains("\"approval_attested\""))
             .count()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn retained_testnet_origin_refuses_public_ordinary_consent() {
+        use stellar_agent_core::approval::{
+            ApprovalContext, mainnet_fixtures::MainnetConsentFixture,
+        };
+        use stellar_agent_core::profile::caip2::Caip2;
+        for attested in [false, true] {
+            let f = Fixture::from_core_of(
+                MainnetConsentFixture::on_chain("retained-local", Caip2::Testnet),
+                ApprovedKind::Payment,
+            );
+            if attested {
+                assert!(matches!(approve(&f, &f.entry), Outcome::Attested { .. }));
+            }
+            let mut encoded = serde_json::to_value(f.core.profile()).unwrap();
+            encoded["protections"] = json!("standard");
+            encoded["version"] = json!(2);
+            let profile = serde_json::from_value(encoded).unwrap();
+            stellar_agent_core::profile::loader::save(f.core.name(), &profile).unwrap();
+            let before = std::fs::read(f.store.path()).unwrap();
+            let rows = attested_rows(&f);
+            {
+                let mut context = f.context();
+                context.context = ApprovalContext::from_profile(f.core.name(), &profile);
+                let result = apply_decision(
+                    &context,
+                    Decision::Approve {
+                        nonce: f.entry.approval_nonce.clone(),
+                        shown_view_digest: Some(
+                            approval_view_digest(&f.entry, &context.context.binding()).unwrap(),
+                        ),
+                    },
+                    RequestIdentity::Local,
+                );
+                assert!(
+                    matches!(
+                        result,
+                        Outcome::PresenceRefused {
+                            code: "approval.presence_policy_unavailable",
+                            ..
+                        }
+                    ),
+                    "{result:?}"
+                );
+                if attested {
+                    assert!(matches!(
+                        apply_decision(
+                            &context,
+                            Decision::Reject {
+                                nonce: f.entry.approval_nonce.clone()
+                            },
+                            RequestIdentity::Local
+                        ),
+                        Outcome::AlreadyResolved { attestation: None }
+                    ));
+                }
+            }
+            crate::common::render::take_rendered_for_test();
+            let code = super::super::run::run(super::super::run::RunArgs {
+                id: Some(f.entry.approval_nonce.clone()),
+                profile: Some(f.core.name().into()),
+                yes: true,
+                open_by_operator: false,
+            })
+            .await;
+            let output = crate::common::render::take_rendered_for_test();
+            assert_eq!(code, 1, "{output:?}");
+            assert_eq!(
+                output[0]["error"]["code"],
+                "approval.presence_policy_unavailable"
+            );
+            assert_eq!(std::fs::read(f.store.path()).unwrap(), before);
+            assert_eq!(attested_rows(&f), rows);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_testnet_decision_publishes_all_durable_kinds() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::caip2::Caip2;
+        for kind in [
+            ApprovedKind::Payment,
+            ApprovedKind::Claim,
+            ApprovedKind::Trustline,
+            ApprovedKind::X402Payment,
+        ] {
+            let mut f = Fixture::from_core_of(
+                MainnetConsentFixture::on_chain("testnet-record", Caip2::Testnet),
+                kind,
+            );
+            let _published = publish(&mut f, true).await;
+            let result = approve(&f, &f.entry);
+            assert!(
+                matches!(result, Outcome::Attested { .. }),
+                "{kind:?}: {result:?}"
+            );
+            let consent = f.view().record.consent.unwrap();
+            assert_eq!(consent.delivery, direct(&f));
+            assert_eq!(attested_rows(&f), 1);
+            let store = PendingApprovalStore::open(f.core.store_path()).unwrap();
+            let entry = store.get(&f.entry.approval_nonce).unwrap();
+            assert_eq!(entry.attestation_version, 5);
+            assert!(entry.mainnet_presence.is_some());
+            drop(store);
+            assert!(!matches!(approve(&f, &f.entry), Outcome::Attested { .. }));
+            assert_eq!(f.view().record.consent.unwrap(), consent);
+            assert_eq!(attested_rows(&f), 1);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_local_consent_completes_once_before_response() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::caip2::Caip2;
+        for kind in [
+            ApprovedKind::Payment,
+            ApprovedKind::Claim,
+            ApprovedKind::Trustline,
+            ApprovedKind::X402Payment,
+        ] {
+            let core = MainnetConsentFixture::on_chain("local-completion", Caip2::Testnet);
+            let mut f = Fixture::from_core_of(core, kind);
+            let _published = publish(&mut f, true).await;
+            let (listener, browser) = Browser::start(&f, false).await;
+            let (options, csrf) = challenge(&browser, &f.entry.approval_nonce).await;
+            let (status, body, assertion) =
+                assert_once(&browser, &f.entry.approval_nonce, &options, &csrf).await;
+            assert_eq!(status, 200, "{kind:?}: {body}");
+            assert_eq!(body["status"], "attested");
+            let consent = f.view().record.consent.unwrap();
+            assert_eq!(consent.delivery, direct(&f));
+            assert_eq!(attested_rows(&f), 1);
+            let pending = PendingApprovalStore::open(f.core.store_path()).unwrap();
+            assert_eq!(
+                pending
+                    .get(&f.entry.approval_nonce)
+                    .unwrap()
+                    .attestation_version,
+                5
+            );
+            drop(pending);
+            let (_, repeated) = answer(&browser, &f.entry.approval_nonce, &csrf, &assertion).await;
+            assert_ne!(repeated["status"], "attested");
+            assert_eq!(f.view().record.consent.unwrap(), consent);
+            assert_eq!(attested_rows(&f), 1);
+            listener.shutdown().await;
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn durable_revocation_probe_refuses_corrupt_state() {
+        let f = Fixture::new();
+        let recording = DurableConsents::new(f.core.name(), f.core.profile());
+        recording.check_revocation(&f.entry.approval_nonce).unwrap();
+        let inbox = std::fs::read(f.core.store_path()).unwrap();
+        std::fs::write(f.store.path(), b"corrupt durable state").unwrap();
+        assert!(recording.check_revocation(&f.entry.approval_nonce).is_err());
+        assert_eq!(
+            std::fs::read(f.store.path()).unwrap(),
+            b"corrupt durable state"
+        );
+        assert_eq!(std::fs::read(f.core.store_path()).unwrap(), inbox);
+        assert_eq!(attested_rows(&f), 0);
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn revoked_consent_refuses_before_attestation_audit() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::caip2::Caip2;
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            for kind in [
+                ApprovedKind::Payment,
+                ApprovedKind::Claim,
+                ApprovedKind::Trustline,
+                ApprovedKind::X402Payment,
+            ] {
+                let f = Fixture::from_core_of(
+                    MainnetConsentFixture::on_chain("revoked-consent", chain),
+                    kind,
+                );
+                let context = f.context();
+                let presence = f.core.presence(&f.entry, &f.core.current_policy());
+                let access = super::super::revoke::DurableRevocations::new(
+                    f.core.name(),
+                    f.core.profile(),
+                    context.audit_writer.clone(),
+                );
+                assert_eq!(attested_rows(&f), 0);
+                let revoked =
+                    RevocationAccess::revoke(&access, &f.entry.approval_nonce, Surface::Cli, None)
+                        .unwrap();
+                assert_eq!(revoked.state, "revoked");
+                let audit = std::fs::read(f.core.audit_path()).unwrap();
+                let inbox = std::fs::read(f.core.store_path()).unwrap();
+                let durable = window(&f);
+                assert_eq!(
+                    String::from_utf8(audit.clone())
+                        .unwrap()
+                        .lines()
+                        .filter(|line| line.contains("\"approval_revoked\""))
+                        .count(),
+                    1
+                );
+                let outcome = apply_decision(
+                    &context,
+                    Decision::Approve {
+                        nonce: f.entry.approval_nonce.clone(),
+                        shown_view_digest: Some(
+                            approval_view_digest(&f.entry, &context.context.binding()).unwrap(),
+                        ),
+                    },
+                    RequestIdentity::Mainnet(presence),
+                );
+                assert_eq!(outcome, Outcome::Unavailable);
+                assert_eq!(attested_rows(&f), 0);
+                assert_eq!(std::fs::read(f.core.audit_path()).unwrap(), audit);
+                assert_eq!(std::fs::read(f.core.store_path()).unwrap(), inbox);
+                assert_eq!(window(&f), durable);
+                assert!(f.view().record.consent.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_local_revocation_survives_switch_and_race() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::caip2::Caip2;
+        for disabled in [false, true] {
+            let f = Fixture::from_core_of(
+                MainnetConsentFixture::on_chain("local-revoke", Caip2::Testnet),
+                ApprovedKind::Payment,
+            );
+            let context = f.context();
+            let audit_writer = context.audit_writer.clone();
+            let (listener, browser) = Browser::start_with_context(&f, false, context).await;
+            let (options, csrf) = challenge(&browser, &f.entry.approval_nonce).await;
+            let mut profile = f.core.profile().clone();
+            if disabled {
+                let mut encoded = serde_json::to_value(&profile).unwrap();
+                encoded["protections"] = json!("standard");
+                encoded["version"] = json!(2);
+                profile = serde_json::from_value(encoded).unwrap();
+                stellar_agent_core::profile::loader::save_to_dir(
+                    f.core.name(),
+                    &profile,
+                    &stellar_agent_core::profile::schema::default_profile_dir().unwrap(),
+                )
+                .unwrap();
+            }
+            let access = super::super::revoke::DurableRevocations::new(
+                f.core.name(),
+                &profile,
+                audit_writer,
+            );
+            let before = f.view().record;
+            let revoked =
+                RevocationAccess::revoke(&access, &f.entry.approval_nonce, Surface::Cli, None)
+                    .unwrap();
+            assert_eq!(revoked.state, "revoked");
+            let (status, body, _) =
+                assert_once(&browser, &f.entry.approval_nonce, &options, &csrf).await;
+            assert_ne!(status, 200, "{body}");
+            assert!(f.view().record.consent.is_none());
+            assert_eq!(f.view().record.provenance, before.provenance);
+            assert_eq!(
+                f.view().record.waiting_expires_at_ms,
+                before.waiting_expires_at_ms
+            );
+            assert_eq!(attested_rows(&f), 0);
+            listener.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn operator_status_of_local_protected_consent_is_read_only() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::caip2::Caip2;
+        let f = Fixture::from_core_of(
+            MainnetConsentFixture::on_chain("local-status", Caip2::Testnet),
+            ApprovedKind::Payment,
+        );
+        let (listener, browser) = Browser::start(&f, false).await;
+        let (options, csrf) = challenge(&browser, &f.entry.approval_nonce).await;
+        let (status, body, _) =
+            assert_once(&browser, &f.entry.approval_nonce, &options, &csrf).await;
+        assert_eq!(status, 200, "{body}");
+        listener.shutdown().await;
+        let paths = [
+            f.store.path().to_path_buf(),
+            f.core.store_path(),
+            f.core.audit_path(),
+            f.core.policy_path(),
+        ];
+        let before: Vec<_> = paths
+            .iter()
+            .map(|path| std::fs::read(path).unwrap())
+            .collect();
+        for _ in 0..2 {
+            crate::common::render::take_rendered_for_test();
+            let code = super::super::status::run(super::super::status::StatusArgs {
+                approval_id: f.entry.approval_nonce.clone(),
+                profile: Some(f.core.name().into()),
+            })
+            .await;
+            let output = crate::common::render::take_rendered_for_test();
+            assert_eq!(code, 0, "{output:?}");
+            assert_eq!(output[0]["data"]["state"], "attested");
+            assert_eq!(output[0]["data"]["reusable"], false);
+            assert_eq!(output[0]["data"]["reuse_kind"], "none");
+            assert_eq!(
+                paths
+                    .iter()
+                    .map(|path| std::fs::read(path).unwrap())
+                    .collect::<Vec<_>>(),
+                before
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn local_decision_status_is_read_only_on_both_surfaces() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::caip2::Caip2;
+        let f = Fixture::from_core_of(
+            MainnetConsentFixture::on_chain("status-local-decision", Caip2::Testnet),
+            ApprovedKind::Payment,
+        );
+        assert!(matches!(approve(&f, &f.entry), Outcome::Attested { .. }));
+        let original = f.core.profile().clone();
+        let mut server = stellar_agent_mcp::server::WalletServer::new(original.clone()).unwrap();
+        server.set_policy_engine_for_test(Arc::new(stellar_agent_core::policy::NoopPolicyEngine));
+        for disabled in [false, true, false] {
+            let mut encoded = serde_json::to_value(&original).unwrap();
+            if disabled {
+                encoded["protections"] = json!("standard");
+                encoded["version"] = json!(2);
+            }
+            let profile = serde_json::from_value(encoded).unwrap();
+            stellar_agent_core::profile::loader::save(f.core.name(), &profile).unwrap();
+            stellar_agent_core::profile::halt::write_halt(
+                f.core.home(),
+                f.core.name(),
+                &stellar_agent_core::profile::halt::HaltMarker::now(Some("status test".into()))
+                    .unwrap(),
+            )
+            .unwrap();
+            // The running read-only server retains its selected profile while disk settings change.
+            let before = crate::common::test_support::tree(f.core.home());
+            for _ in 0..2 {
+                crate::common::render::take_rendered_for_test();
+                let code = super::super::status::run(super::super::status::StatusArgs {
+                    approval_id: f.entry.approval_nonce.clone(),
+                    profile: Some(f.core.name().into()),
+                })
+                .await;
+                let output = crate::common::render::take_rendered_for_test();
+                assert_eq!(code, 0, "{output:?}");
+                let result = server
+                    .approval_status_for_test(f.entry.approval_nonce.clone())
+                    .await
+                    .unwrap();
+                let remote: Value =
+                    serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+                assert_eq!(output[0]["data"], remote["data"]);
+                assert_eq!(remote["data"]["state"], "attested");
+                assert_eq!(remote["data"]["reusable"], false);
+                assert_eq!(remote["data"]["reuse_kind"], "none");
+                assert_eq!(
+                    remote["data"]["verification"]["reason"],
+                    if disabled {
+                        "verification_unavailable"
+                    } else {
+                        "ok"
+                    }
+                );
+                assert_eq!(crate::common::test_support::tree(f.core.home()), before);
+            }
+        }
+        struct DenyStatus;
+        impl stellar_agent_core::policy::PolicyEngine for DenyStatus {
+            fn evaluate(
+                &self,
+                tool: &stellar_agent_core::policy::ToolDescriptor,
+                _: &Value,
+                _: &stellar_agent_core::profile::Profile,
+                _: Option<&dyn stellar_agent_core::policy::v1::AccountReservesView>,
+                _: Option<&dyn stellar_agent_core::policy::v1::AccountIdentityView>,
+                _: Option<&dyn stellar_agent_core::policy::v1::CounterpartyCacheView>,
+                _: Option<&dyn stellar_agent_core::policy::v1::Sep10SessionView>,
+                _: Option<&dyn stellar_agent_core::policy::v1::Sep45SessionView>,
+                _: u64,
+            ) -> Result<stellar_agent_core::policy::Decision, stellar_agent_core::policy::PolicyError>
+            {
+                assert_eq!(tool.name, "stellar_approval_status");
+                Ok(stellar_agent_core::policy::Decision::Deny(
+                    stellar_agent_core::policy::DenyReason::NoMatchingRule,
+                ))
+            }
+        }
+        let expiry = f
+            .view()
+            .record
+            .consent
+            .unwrap()
+            .execution_expires_at_ms
+            .max(f.entry.expires_at_unix_ms);
+        for stage in ["deny", "expiry", "revoked", "collected"] {
+            let now = if matches!(stage, "expiry" | "collected") {
+                expiry + 1
+            } else {
+                stellar_agent_core::timefmt::now_unix_ms().unwrap()
+            };
+            f.clock.set(now);
+            let fixed = Arc::new(stellar_agent_core::timefmt::MockClock::new(move || Ok(now)));
+            let _clock = stellar_agent_core::timefmt::test_clock::install(fixed.clone());
+            let mut server =
+                stellar_agent_mcp::server::WalletServer::new(original.clone()).unwrap();
+            server.set_clock_for_test(fixed);
+            if stage == "deny" {
+                server.set_policy_engine_for_test(Arc::new(DenyStatus));
+            } else {
+                server.set_policy_engine_for_test(Arc::new(
+                    stellar_agent_core::policy::NoopPolicyEngine,
+                ));
+            }
+            if stage == "revoked" {
+                RevocationAccess::revoke(&f.access(), &f.entry.approval_nonce, Surface::Cli, None)
+                    .unwrap();
+            }
+            if stage == "collected" {
+                crate::common::render::take_rendered_for_test();
+                assert_eq!(
+                    super::super::gc::run(super::super::gc::GcArgs {
+                        profile: Some(f.core.name().into()),
+                        include_consumed: true,
+                    })
+                    .await,
+                    0
+                );
+                assert!(
+                    PendingApprovalStore::open(f.core.store_path())
+                        .unwrap()
+                        .get(&f.entry.approval_nonce)
+                        .is_none()
+                );
+            }
+            let before = crate::common::test_support::tree(f.core.home());
+            for _ in 0..2 {
+                crate::common::render::take_rendered_for_test();
+                assert_eq!(
+                    super::super::status::run(super::super::status::StatusArgs {
+                        approval_id: f.entry.approval_nonce.clone(),
+                        profile: Some(f.core.name().into()),
+                    })
+                    .await,
+                    0
+                );
+                let output = crate::common::render::take_rendered_for_test();
+                let result = server
+                    .approval_status_for_test(f.entry.approval_nonce.clone())
+                    .await
+                    .unwrap();
+                let remote: Value =
+                    serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+                assert_eq!(
+                    output[0]["data"]["state"],
+                    match stage {
+                        "deny" => "attested",
+                        "expiry" => "expired",
+                        _ => "revoked",
+                    },
+                    "{stage}: {output:?}"
+                );
+                if stage == "deny" {
+                    assert_eq!(
+                        remote["error"]["code"], "policy.deny.no_matching_rule",
+                        "{remote:?}"
+                    );
+                } else {
+                    assert_eq!(output[0]["data"], remote["data"], "{stage}");
+                }
+                assert_eq!(output[0]["data"]["reusable"], false);
+                assert_eq!(output[0]["data"]["reuse_kind"], "none");
+                assert_eq!(
+                    crate::common::test_support::tree(f.core.home()),
+                    before,
+                    "{stage}"
+                );
+            }
+        }
     }
 
     /// A consent through either listener that `serve` starts commits to the
