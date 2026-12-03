@@ -1,0 +1,1 @@
+- Link the approval inspection and contract transfer fee bounds maintainer guides from the documentation index.
