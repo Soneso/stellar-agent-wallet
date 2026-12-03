@@ -129,8 +129,8 @@ the planned work for each release.
 Each tagged release publishes archives on the
 [releases page](https://github.com/Soneso/stellar-agent-wallet/releases) and
 the published crates on
-[crates.io](https://crates.io/crates/stellar-agent-cli). A source build of the
-`main` branch includes unreleased changes.
+[crates.io](https://crates.io/crates/stellar-agent-cli). The `main` branch holds
+the released state; contributions and unreleased changes go to `next`.
 
 ## Install
 

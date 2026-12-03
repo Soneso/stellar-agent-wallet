@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline behavior test for the take workflow.
 
-Usage: test-take-workflow.py [ROOT]
+Usage: test-take-workflow.py [ROOT] [--mutations]
 
 Loads .github/workflows/take.yml from ROOT (default: this repository) with
 PyYAML. One case checks the workflow structure: the trigger, the permissions,
@@ -18,6 +18,8 @@ malformed body, or drop the assignment. A hook can change the state or run a
 second claim before a call. Each case asserts the exact call list, the final
 assignees, the comments, the exit code, and a fragment of the output. Needs
 PyYAML, bash, and jq.
+With --mutations, also revert each reply guard in memory and require its
+selected cases to fail. The workflow on disk remains unchanged.
 """
 
 import json
@@ -30,12 +32,26 @@ from dataclasses import dataclass, field
 
 import yaml
 
-ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[2])
+ARGS = sys.argv[1:]
+MUTATIONS = "--mutations" in ARGS
+ROOT = pathlib.Path(next((arg for arg in ARGS if arg != "--mutations"),
+                         pathlib.Path(__file__).resolve().parents[2]))
 WORKFLOW = ".github/workflows/take.yml"
 REPO = "o/r"
 LISTING = f"repos/{REPO}/issues?state=open&assignee=bob&per_page=100"
 RULE = "Each contributor holds one open assignment at a time."
 CURLY = chr(8217)
+REFUSAL = (
+    "@bob, this issue is not open for claims. Choose an unassigned issue labeled "
+    f"[good first issue](https://github.com/{REPO}/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) "
+    f"or [help wanted](https://github.com/{REPO}/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22). "
+    "<!-- take-unlabeled:bob -->"
+)
+ALICE_REFUSAL = REFUSAL.replace("@bob", "@Alice").replace("take-unlabeled:bob", "take-unlabeled:alice")
+
+
+def bot_comment(body):
+    return {"user": {"login": "github-actions[bot]", "type": "Bot"}, "body": body}
 
 STUB = r'''#!PYTHON
 import json, os, subprocess, sys
@@ -122,6 +138,9 @@ if hook_key in state["fail"] or f"{hook_key} #{occurrence}" in state["fail"]:
 if hook_key in state["malformed"]:
     print("<html>bad gateway</html>")
     sys.exit(0)
+if hook_key in state["raw_responses"]:
+    sys.stdout.write(state["raw_responses"][hook_key])
+    sys.exit(0)
 
 prefix = f"repos/{os.environ['GH_REPO']}/issues"
 issues = state["issues"]
@@ -147,6 +166,14 @@ for item in fields:
     values.setdefault(key, []).append(value)
 if method == "GET" and len(parts) == 1:
     print(json.dumps(render(issue)))
+elif method == "GET" and parts[1:] == ["comments"]:
+    items = state["prior_comments"].get(parts[0], []) + [
+        {"user": {"login": "github-actions[bot]", "type": "Bot"}, "body": body}
+        for body in state["comments"].get(parts[0], [])
+    ]
+    size = state["page_size"]
+    for page in [items[start:start + size] for start in range(0, len(items), size)] or [[]]:
+        print(json.dumps(page))
 elif method == "POST" and parts[1:] == ["assignees"]:
     if not state["drop_assignment"]:
         for login in values["assignees[]"]:
@@ -182,6 +209,8 @@ def calls(run, number, *steps):
             expanded.append(f"{run} GET repos/{REPO}/issues/{arg or number}")
         elif kind == "list":
             expanded.append(f"{run} GET {LISTING} --paginate")
+        elif kind == "comments":
+            expanded.append(f"{run} GET repos/{REPO}/issues/{number}/comments --paginate")
         elif kind == "assign":
             expanded.append(f"{run} POST repos/{REPO}/issues/{number}/assignees assignees[]=bob")
         elif kind == "remove":
@@ -202,15 +231,19 @@ FAILS = "nonzero"
 class Case:
     name: str
     body: str = "I'll take this"
+    login: str = "bob"
     number: int = 7
     issues: list = field(default_factory=lambda: [issue(7)])
     noise: list = field(default_factory=list)
     page_size: int = 100
     fail: list = field(default_factory=list)
     malformed: list = field(default_factory=list)
+    raw_responses: dict = field(default_factory=dict)
     drop_assignment: bool = False
     canonical: dict = field(default_factory=dict)
     hooks: list = field(default_factory=list)
+    prior_comments: dict = field(default_factory=dict)
+    repeats: int = 1
     # FAILS accepts any nonzero exit code.
     want_rc: object = 0
     want_calls: list = None
@@ -221,7 +254,8 @@ class Case:
 
 
 def no_claim(name, body):
-    return Case(name, body=body, want_calls=[], want_assignees={7: []}, want_out="not a claim")
+    return Case(name, body=body, issues=[issue(7, labels=())],
+                want_calls=[], want_assignees={7: []}, want_out="not a claim")
 
 
 def claim(name, body):
@@ -245,12 +279,77 @@ CASES = [
     no_claim("second line", "I'll take this\nThanks"),
     no_claim("quotes and backslashes", "\"I'll take this\\\""),
     no_claim("shell payload", "I'll take this $(touch PWNED) `touch PWNED`; touch PWNED"),
-    Case("closed issue", issues=[issue(7, state="closed")], want_calls=calls("R", 7, "read"),
+    Case("closed issue", issues=[issue(7, labels=(), state="closed")], want_calls=calls("R", 7, "read"),
          want_assignees={7: []}, want_out="No assignment: not-open."),
-    Case("pull request", issues=[issue(7, pr=True)], want_calls=calls("R", 7, "read"),
+    Case("pull request", issues=[issue(7, labels=(), pr=True)], want_calls=calls("R", 7, "read"),
          want_assignees={7: []}, want_out="No assignment: not-open."),
-    Case("neither label", issues=[issue(7, labels=("bug",))], want_calls=calls("R", 7, "read"),
-         want_assignees={7: []}, want_out="No assignment: unlabeled."),
+    Case("neither label", issues=[issue(7, labels=("bug",))],
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}"),
+         want_comments={7: [REFUSAL]}, want_assignees={7: []}, want_out="No assignment: unlabeled."),
+    Case("agent-ready alone is not eligible", issues=[issue(7, labels=("agent-ready",))],
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}"),
+         want_comments={7: [REFUSAL]}, want_assignees={7: []}),
+    Case("normalized exact claim gets a reply", body=f"  I{CURLY}LL TAKE THIS.\r\n",
+         issues=[issue(7, labels=())],
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}"),
+         want_comments={7: [REFUSAL]}, want_assignees={7: []}),
+    Case("repeated claim gets one reply", issues=[issue(7, labels=())], repeats=2,
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}", "read", "comments"),
+         want_comments={7: [REFUSAL]}, want_assignees={7: []}),
+    Case("reply on a later page suppresses duplicates", issues=[issue(7, labels=())], page_size=1,
+         prior_comments={"7": [bot_comment("Unrelated reply"), bot_comment(REFUSAL)]},
+         want_calls=calls("R", 7, "read", "comments"), want_assignees={7: []}),
+    Case("another commenter gets a reply", issues=[issue(7, labels=())],
+         prior_comments={"7": [bot_comment(REFUSAL.replace("bob", "alice"))]},
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}"),
+         want_comments={7: [REFUSAL]}, want_assignees={7: []}),
+    Case("reply on another issue does not suppress", issues=[issue(7, labels=()), issue(8, labels=())],
+         prior_comments={"8": [bot_comment(REFUSAL)]},
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}"),
+         want_comments={7: [REFUSAL]}, want_assignees={7: [], 8: []}),
+    Case("human marker does not suppress", issues=[issue(7, labels=())],
+         prior_comments={"7": [{"user": {"login": "bob", "type": "User"}, "body": REFUSAL}]},
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}"),
+         want_comments={7: [REFUSAL]}, want_assignees={7: []}),
+    Case("mixed-case login recognizes earlier reply", login="BoB", issues=[issue(7, labels=())],
+         prior_comments={"7": [bot_comment(REFUSAL)]},
+         want_calls=calls("R", 7, "read", "comments"), want_assignees={7: []}),
+    Case("mixed-case login writes lowercase marker", login="BoB", issues=[issue(7, labels=())],
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL.replace('@bob', '@BoB')}"),
+         want_comments={7: [REFUSAL.replace("@bob", "@BoB")]}, want_assignees={7: []}),
+    Case("different login gets its own reply", login="Alice", issues=[issue(7, labels=())],
+         prior_comments={"7": [bot_comment(REFUSAL)]},
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{ALICE_REFUSAL}"),
+         want_comments={7: [ALICE_REFUSAL]}, want_assignees={7: []}),
+    Case("other bot marker does not suppress", issues=[issue(7, labels=())],
+         prior_comments={"7": [{"user": {"login": "other[bot]", "type": "Bot"}, "body": REFUSAL}]},
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}"),
+         want_comments={7: [REFUSAL]}, want_assignees={7: []}),
+    Case("user with bot login does not suppress", issues=[issue(7, labels=())],
+         prior_comments={"7": [{"user": {"login": "github-actions[bot]", "type": "User"}, "body": REFUSAL}]},
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}"),
+         want_comments={7: [REFUSAL]}, want_assignees={7: []}),
+    Case("null bot body does not suppress", issues=[issue(7, labels=())],
+         prior_comments={"7": [bot_comment(None)]},
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}"),
+         want_comments={7: [REFUSAL]}, want_assignees={7: []}),
+    Case("non-object comment user does not suppress", issues=[issue(7, labels=())],
+         prior_comments={"7": [{"user": "github-actions[bot]", "body": REFUSAL}]},
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}"),
+         want_comments={7: [REFUSAL]}, want_assignees={7: []}),
+    Case("marker inside body does not suppress", issues=[issue(7, labels=())],
+         prior_comments={"7": [bot_comment(REFUSAL + " quoted marker")]},
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}"),
+         want_comments={7: [REFUSAL]}, want_assignees={7: []}),
+    Case("comment listing fails closed", issues=[issue(7, labels=())],
+         fail=[f"GET repos/{REPO}/issues/7/comments"], want_rc=1,
+         want_calls=calls("R", 7, "read", "comments"), want_assignees={7: []}),
+    Case("malformed comment listing fails closed", issues=[issue(7, labels=())],
+         malformed=[f"GET repos/{REPO}/issues/7/comments"], want_rc=FAILS,
+         want_calls=calls("R", 7, "read", "comments"), want_assignees={7: []}),
+    Case("refusal post fails", issues=[issue(7, labels=())],
+         fail=[f"POST repos/{REPO}/issues/7/comments"], want_rc=1,
+         want_calls=calls("R", 7, "read", "comments", f"comment:7|{REFUSAL}"), want_assignees={7: []}),
     Case("own assignment, other case", issues=[issue(7, assignees=("BoB",))],
          want_calls=calls("R", 7, "read"), want_assignees={7: ["BoB"]}, want_out="No assignment: own."),
     Case("taken by one", issues=[issue(7, assignees=("alice",))],
@@ -337,6 +436,14 @@ CASES = [
          want_assignees={5: ["bob"], 9: ["bob"]}),
 ]
 
+for name, response in [("empty comment response", ""), ("non-array second page", "[]\n{}"),
+                       ("object comment page", "{}"),
+                       ("null comment entry", "[null]")]:
+    CASES.append(Case(name, issues=[issue(7, labels=())],
+                      raw_responses={f"GET repos/{REPO}/issues/7/comments": response},
+                      want_rc=FAILS, want_calls=calls("R", 7, "read", "comments"),
+                      want_assignees={7: []}))
+
 
 def check_structure(workflow_path):
     doc = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
@@ -381,7 +488,9 @@ def run_case(case, script, bindir):
             "issues": {str(i["number"]): i for i in case.issues},
             "noise": case.noise, "page_size": case.page_size, "fail": case.fail,
             "malformed": case.malformed, "drop_assignment": case.drop_assignment,
+            "raw_responses": case.raw_responses,
             "canonical": case.canonical, "hooks": [dict(h, fired=False) for h in case.hooks],
+            "prior_comments": case.prior_comments,
             "calls": [], "comments": {}, "nested": [],
         }
         state_path = tmp / "state.json"
@@ -390,10 +499,13 @@ def run_case(case, script, bindir):
             "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
             "TAKE_STATE": str(state_path), "TAKE_SCRIPT": script, "TAKE_RUN": "R",
             "GH_TOKEN": "test-token", "GH_REPO": REPO, "COMMENT_BODY": case.body,
-            "LOGIN": "bob", "NUMBER": str(case.number), "LC_ALL": "C.UTF-8",
+            "LOGIN": case.login, "NUMBER": str(case.number), "LC_ALL": "C.UTF-8",
         }
-        result = subprocess.run(["bash", "-c", script], env=env, cwd=tmp, capture_output=True,
-                                text=True, stdin=subprocess.DEVNULL, timeout=60)
+        for _ in range(case.repeats):
+            result = subprocess.run(["bash", "-c", script], env=env, cwd=tmp, capture_output=True,
+                                    text=True, stdin=subprocess.DEVNULL, timeout=60)
+            if result.returncode:
+                break
         final = json.loads(state_path.read_text(encoding="utf-8"))
         problems = []
         if case.want_rc == FAILS:
@@ -426,10 +538,72 @@ def run_case(case, script, bindir):
         return problems
 
 
+def run_mutations(script, bindir):
+    """Each single-guard regression must turn every named case red."""
+    mutations = [
+        ("lowercase login", " | tr '[:upper:]' '[:lower:]'", "",
+         ["mixed-case login recognizes earlier reply", "mixed-case login writes lowercase marker"]),
+        ("bot login", '.user.login? == "github-actions[bot]"', "true",
+         ["other bot marker does not suppress"]),
+        ("bot type", '.user.type? == "Bot"', "true",
+         ["user with bot login does not suppress"]),
+        ("optional user login", ".user.login?", ".user.login",
+         ["non-object comment user does not suppress"]),
+        ("optional user fields", '.user.login? == "github-actions[bot]"\n          and .user.type?',
+         '.user.login == "github-actions[bot]"\n          and .user.type',
+         ["non-object comment user does not suppress"]),
+        ("body type", '(.body | type == "string")', "true",
+         ["null bot body does not suppress"]),
+        ("marker suffix", "endswith($marker)", "contains($marker)",
+         ["marker inside body does not suppress"]),
+        ("nonempty response", "length > 0 and ", "",
+         ["empty comment response"]),
+        ("array page", 'type == "array" and ', "",
+         ["object comment page", "non-array second page"]),
+        ("all comment pages", 'all(.[]; type == "array"', 'any(.[]; type == "array"',
+         ["non-array second page"]),
+        ("object entry", 'all(.[]; type == "object")', "true",
+         ["null comment entry"]),
+        ("JSON shape guard", 'if length > 0 and all(.[]; type == "array" and all(.[]; type == "object")) then',
+         "if true then", ["empty comment response", "object comment page", "non-array second page",
+                          "null comment entry"]),
+        ("reply once", 'if [ "$replied" = false ]; then', "if true; then",
+         ["repeated claim gets one reply", "reply on a later page suppresses duplicates"]),
+        ("reply present", 'if [ "$replied" = false ]; then', "if false; then",
+         ["neither label"]),
+        ("exact claim", 'if [ "$is_claim" != true ]; then', "if false; then",
+         ["extra word", "second line", "empty body"]),
+        ("commenter scope", "endswith($marker)", 'contains("<!-- take-unlabeled:")',
+         ["another commenter gets a reply", "different login gets its own reply"]),
+        ("issue scope", '"repos/$GH_REPO/issues/$NUMBER/comments")',
+         '"repos/$GH_REPO/issues/8/comments")', ["reply on another issue does not suppress"]),
+        ("open issue", '.state != "open"', "false", ["closed issue"]),
+        ("issue only", ".pull_request != null", "false", ["pull request"]),
+    ]
+    failures = 0
+    cases = {case.name: case for case in CASES}
+    for name, old, new, selected in mutations:
+        if script.count(old) != 1:
+            print(f"FAIL  mutation {name}: expected one source match")
+            failures += 1
+            continue
+        mutant = script.replace(old, new, 1)
+        for case_name in selected:
+            problems = run_case(cases[case_name], mutant, bindir)
+            if not problems:
+                print(f"FAIL  mutation {name}: {case_name} stayed green")
+                failures += 1
+            else:
+                print(f"ok    mutation {name}: {case_name} turns red")
+    print(f"take mutation controls: {len(mutations)} probes, {failures} failures")
+    return failures
+
+
 def main():
     workflow_path = ROOT / WORKFLOW
     script, problems = check_structure(workflow_path)
     failures = 0
+    mutation_failures = 0
     total = 1 + len(CASES)
     if problems:
         failures += 1
@@ -447,8 +621,10 @@ def main():
                 print(f"FAIL  {case.name}\n        " + "\n        ".join(problems))
             else:
                 print(f"ok    {case.name}")
+        if MUTATIONS and not failures:
+            mutation_failures = run_mutations(script, bindir)
     print(f"take workflow test: {total - failures} of {total} passed")
-    return 1 if failures else 0
+    return 1 if failures or mutation_failures else 0
 
 
 if __name__ == "__main__":

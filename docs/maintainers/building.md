@@ -1,5 +1,8 @@
 # Building and testing
 
+The build and CI recipes below describe the `next` integration checkout.
+Use that checkout for contribution checks; `main` can have different toolchain and workflow definitions.
+
 See [Mainnet configurations and scope](../getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
 
@@ -100,6 +103,13 @@ cargo build --release
 
 A release build without `--all-targets` surfaces dead code that a test-targets
 build can mask.
+
+MCP integration tests start the CLI executable as a server child.
+Build both packages with the feature flags used by the test invocation:
+
+```bash
+cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-run
+```
 
 ### Platform note: `windows-identity`
 
@@ -356,6 +366,18 @@ reproductions. See the build-gate dimension of the
 CI also checks the skill archive.
 CI skips this check for pull requests into and pushes to the `next` integration branch.
 The pull request that merges that branch into `main` runs the check.
+
+### Skill source and line endings
+
+The [release procedure](releasing.md#cut-a-release-tag) owns skill archive preparation and validation.
+The integration checkout's packaging script refuses skill source containing CR bytes.
+Its `.gitattributes` selects LF line endings for `skills/stellar-agent-wallet/` on every platform.
+For an existing CRLF checkout, commit or stash changes in that folder first.
+Rewrite that folder with LF line endings:
+
+```bash
+git -c core.autocrlf=false archive HEAD skills/stellar-agent-wallet/ | tar -xf -
+```
 
 ### Preflight
 

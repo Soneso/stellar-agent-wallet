@@ -1,11 +1,20 @@
 # Releasing
 
+Workflow details below describe the `next` tree being prepared for release.
+Release preparation and tags use `main`; its released workflow definitions can differ.
+
 See [Mainnet configurations and scope](../getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
 
 This page covers cutting a release tag, the checks the release and publish
 workflows run, the GitHub settings they rely on, and the crates.io publish
 dispatch.
+
+## Contributor documentation
+
+After contributor-facing files change, copy the same files to `main` in a separate pull request.
+Inspect the difference with `git diff --stat origin/main origin/next -- <files>`, replacing `<files>` with their paths.
+Keep `.github/labels.yml`, `preflight.sh`, check scripts, and their tests specific to each branch.
 
 ## Cut a release tag
 
@@ -75,6 +84,7 @@ same script with `--warn`, annotates the run with one warning per missing
 member, and the release proceeds.
 
 The changelog guard checks pull requests into `next`.
+Remove direct `CHANGELOG.md` edits from branch history; a later revert still fails the guard.
 An eligible sync merge there has exactly two parents and brings new ancestry
 from `main` through its second parent.
 Its `CHANGELOG.md` equals the clean three-way merge over the parents' merge
