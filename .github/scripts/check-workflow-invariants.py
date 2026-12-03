@@ -839,7 +839,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                     {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
                      'with': {'shared-key': 'test',
                               'save-if': "${{ github.event_name == 'push' && matrix.shard == 1 }}"}},
-                    {'uses': 'taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e',
+                    {'uses': 'taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83',
                      'with': {'tool': 'cargo-nextest@0.9.152'}},
                     {'name': 'Run the shard tests',
                      'run': 'cargo nextest run --workspace --no-default-features --features '
@@ -912,7 +912,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                                 'with': {'shared-key': 'feature-on',
                                          'save-if': "${{ github.event_name == 'push' && matrix.shard == 1 "
                                                     '}}'}},
-                               {'uses': 'taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e',
+                               {'uses': 'taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83',
                                 'with': {'tool': 'cargo-nextest@0.9.152'}},
                                {'name': 'Run the shard tests',
                                 'run': 'cargo nextest run --workspace --features '
