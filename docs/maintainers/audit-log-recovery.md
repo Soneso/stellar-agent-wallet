@@ -318,7 +318,13 @@ The next drain recognizes that batch, truncates the outbox, and appends nothing.
 A crash before reset can repeat appends; repeated rows retain their `request_id`.
 An append that never returned `Ok` can leave a torn final segment; the next append or drain discards it with a warning.
 
-**A row can record a consent that did not take effect.** The consent row is written, or queued, before the approval is persisted. A persist failure after the row, or a crash between the row and the persist, leaves an `approval_attested` row for an approval that never took effect. To tell, find the entry whose nonce starts with the row's `nonce_prefix` in `stellar-agent approve list --profile <name> --include-expired`. The approval took effect when the entry shows `attested: true` or kind `Consumed`. It did not when the entry still shows its original kind with `attested: false`, or is a `Rejected` tombstone. A listed toolset gate entry is inconclusive, because its removal after a persisted grant is best-effort. An entry already removed by `approve gc` cannot be judged from the store.
+**A row alone does not prove persisted consent.** The consent row is written, or queued, before the approval is persisted.
+A crash before replacement leaves a row without an attestation; a persistence failure after replacement can leave both on disk.
+Recovery reopens the durable image and verifies it instead of treating the failed call's memory as committed state.
+Find the entry whose nonce starts with the row's `nonce_prefix` in `stellar-agent approve list --profile <name> --include-expired`.
+An attested entry records persisted consent, but protected signing also requires the authenticated publication, window commit and delivered evidence.
+A listed toolset gate entry is inconclusive because its removal after a persisted grant is best effort.
+An entry already removed by `approve gc` cannot be judged from the inbox alone.
 
 **Timestamps.** A drained row keeps the timestamp of the operator action it records. Every draining writer drains before its own rows, so the log stays in time order. Three cases can still put an older timestamp after a newer one. The first is a row from a writer that does not drain: the CLI startup advisory, an unkeyed zero-config writer, or the `audit reanchor` repair rows. The second is a repeated row after a crash. The third is the adoption row an acquisition appends when its drain refuses. `audit verify` can then report `backward_timestamp_jump`; with the `request_id` of a repeated row, or the row's kind, that warning is explained.
 
@@ -745,7 +751,7 @@ Live consumed approvals retain their provenance for same-operation retries.
 Ended classification requires authenticated expiry, revocation, or linked-operation termination and grants no authority.
 
 Consumers hold one writer mutex through a fresh drain and the subsequent evidence query.
-Queued consent requires exact Delivered identity and full-digest membership; queue coordinates alone never suffice.
+Queued consent requires a Delivered record with the exact identity, queue generation, sequence and full digest; queue coordinates alone never suffice.
 Direct and ended classifications still require an initialized image and its floor.
 A deferred zero drain does not bypass the explicit query's integrity refusal.
 The consumer requires `consent_at <= max(wall_time, evidence_floor) < execution_expires_at` before readiness, mint, signing, or sending.

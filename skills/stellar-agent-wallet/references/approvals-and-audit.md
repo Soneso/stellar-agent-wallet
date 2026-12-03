@@ -581,7 +581,7 @@ The 37-byte tag has no length prefix or NUL terminator; the digest is 32 bytes w
 The tag separates this HMAC from every other use of the key.
 The profile name and CAIP-2 chain id make a blob unverifiable under another profile or chain.
 A layout change bumps the tag; blobs under one tag do not verify under another.
-Pending approvals use version 4 of this input, under the tag `stellar-agent-approval-attestation:v4`: the fields above, then the approval's kind, creation time and expiry, then the approver.
+Standard pending approvals use version 4 of this input, under the tag `stellar-agent-approval-attestation:v4`: the fields above, then the approval's kind, creation time and expiry, then the approver.
 A testnet commit requires version 4. A mainnet commit requires version 5 or 6.
 An approval recorded under version 2 or 3 needs fresh consent.
 

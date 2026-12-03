@@ -370,6 +370,27 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn confirmation_uses_shared_completion_refusal() {
+        use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
+        let (fixture, context, envelope) = confirmation_fixture("completion-refusal");
+        let _enabled = enabled(&context, ApprovedKind::Payment);
+        let _presence = driver::install(driver::fixture_credential());
+        let handle = prepared_operation(&context, "publication", &envelope);
+        let fault = refuse_once(context.profile_name(), Stage::Completion);
+        let error = durable(&fixture, &context, &envelope, &handle, 300_000)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "approval.presence_changed");
+        assert!(fault.was_used());
+        assert!(durable_record(&context, &handle).unwrap().consent.is_none());
+        let retained = inbox(&fixture).remove(0);
+        assert!(retained.attestation_blob_b64.is_some());
+        assert!(retained.consent_publication.is_some());
+        assert_eq!(consent_rows(&context), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn confirmation_publication_precedes_witness() {
         for queued in [false, true] {
             for seam in [0, COMMIT_FAULT_AFTER_PREPARED, COMMIT_FAULT_AFTER_COUNTER] {

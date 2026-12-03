@@ -1031,6 +1031,22 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
         ),
         "proof delivery reads the durable record: {delivery:?}"
     );
+    let fault = stellar_agent_network::operation_entry::consent_test_seam::refuse_once(
+        &name,
+        stellar_agent_network::operation_entry::consent_test_seam::Stage::Delivery,
+    );
+    let refused = run.invoke("stellar_pay_commit", commit.clone()).await;
+    assert!(
+        fault.was_used(),
+        "the toolset commit reaches shared delivery: {refused}"
+    );
+    assert_eq!(
+        refused["error"]["code"], "policy.approval_required",
+        "{refused}"
+    );
+    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+    assert!(run.control.sent().is_empty());
+    assert!(authorizations(&run.f).is_empty());
     drop(enforced);
     let sent = run.invoke("stellar_pay_commit", commit).await;
     assert_eq!(sent["ok"], true, "{sent}");

@@ -995,6 +995,14 @@ fn publication_protocol_documents_commit_points() {
         "The x402 payment capability is enabled, so both x402 tools reserve, publish, and consume through the integrated route.",
         "A retry validates the retained winner before reacquiring the committed record's slot and returning the linked approval block, so a full scope still answers a valid retry.",
         "A crash between the reservation and the inbox insert leaves a reserved record without an entry, and a retry refuses with `approval.not_found`.",
+        concat!(
+            "After authenticated status and recovery identity checks, a missing or collected\n",
+            "linked payload returns `approval.not_found`, including after its waiting expiry.",
+        ),
+        concat!(
+            "Within the same invocation, only its original complete candidate can fill\n",
+            "that gap, and only if its facts match the authenticated record.",
+        ),
     ] {
         assert_eq!(recovery.matches(sentence).count(), 1, "{sentence}");
         assert!(sentence.split_whitespace().count() < 35, "{sentence}");

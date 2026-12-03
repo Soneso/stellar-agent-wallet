@@ -1466,6 +1466,54 @@ pub fn publication_completion(
     nonce: &str,
     policy: &VerifiedPolicy,
 ) -> Result<ConsentCompletion, WalletError> {
+    complete_publication(pending, store, profile, name, nonce, policy, None)
+}
+
+/// Verifies strict publication under the caller's held policy admission.
+/// Retained canonical intents and envelope subjects use their own verifiers.
+/// Release inbox, writer and admission guards before committing the completion.
+///
+/// # Errors
+/// Returns the refusals of [`publication_completion`] and admitted verification.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "completion retains the caller's admission"
+)]
+pub fn publication_completion_admitted(
+    pending: &PendingApprovalStore,
+    store: &PersistedWindowStore,
+    profile: &Profile,
+    name: &str,
+    nonce: &str,
+    policy: &VerifiedPolicy,
+    admission: &stellar_agent_core::approval::presence_policy::PolicyAdmission,
+) -> Result<ConsentCompletion, WalletError> {
+    complete_publication(
+        pending,
+        store,
+        profile,
+        name,
+        nonce,
+        policy,
+        Some(admission),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "publication retains explicit admission mode"
+)]
+fn complete_publication(
+    pending: &PendingApprovalStore,
+    store: &PersistedWindowStore,
+    profile: &Profile,
+    name: &str,
+    nonce: &str,
+    policy: &VerifiedPolicy,
+    admission: Option<&stellar_agent_core::approval::presence_policy::PolicyAdmission>,
+) -> Result<ConsentCompletion, WalletError> {
+    #[cfg(any(test, feature = "test-helpers"))]
+    consent_test_seam::check(name, consent_test_seam::Stage::Completion)?;
     complete(
         pending,
         store,
@@ -1473,7 +1521,7 @@ pub fn publication_completion(
         name,
         nonce,
         policy,
-        None,
+        admission,
         |record, entry| {
             let key = load_attestation_key(
                 &profile.attestation_key_id,
@@ -1484,23 +1532,31 @@ pub fn publication_completion(
                 &key,
                 &AttestationBinding::new(name, profile.chain_id.caip2_str()),
             )?;
-            if verified.subject() != record.subject {
-                return Err(WalletError::Approval(ApprovalFailure::AttestationInvalid {
-                    detail: "the consent publication names another subject".to_owned(),
-                }));
-            }
-            Ok(match verified.outbox_row() {
-                Some(reference) => (
-                    ConsentRow::Queued(*reference),
-                    Some(ConsentDeliveryV1::queued(record.id)),
-                ),
-                None => (
-                    ConsentRow::Written,
-                    Some(ConsentDeliveryV1::direct_anchored(record.id)),
-                ),
-            })
+            publication_row(record, &verified).map(|(row, delivery)| (row, Some(delivery)))
         },
     )
+}
+
+/// Binds the verified handoff to the durable subject and selects its row and delivery.
+fn publication_row(
+    record: &WireApproval,
+    publication: &VerifiedConsentPublication,
+) -> Result<(ConsentRow, ConsentDeliveryV1), WalletError> {
+    if publication.subject() != record.subject {
+        return Err(WalletError::Approval(ApprovalFailure::AttestationInvalid {
+            detail: "the consent publication names another subject".to_owned(),
+        }));
+    }
+    Ok(match publication.outbox_row() {
+        Some(reference) => (
+            ConsentRow::Queued(*reference),
+            ConsentDeliveryV1::queued(record.id),
+        ),
+        None => (
+            ConsentRow::Written,
+            ConsentDeliveryV1::direct_anchored(record.id),
+        ),
+    })
 }
 
 /// The shared body of the completions: `sink` names the row and delivery
@@ -1635,9 +1691,11 @@ pub fn witnessed_publication_completion(
     store: &PersistedWindowStore,
     profile: &Profile,
     witness: ApprovalWitness,
-    mut payload: ConsentPayload,
+    payload: ConsentPayload,
     publication: &VerifiedConsentPublication,
 ) -> Result<ConsentCompletion, WalletError> {
+    #[cfg(any(test, feature = "test-helpers"))]
+    consent_test_seam::check(witness.profile(), consent_test_seam::Stage::Completion)?;
     let record = ApprovalStatus::new(store, profile)
         .find_by_nonce(witness.nonce())
         .map_err(operation_refusal)?
@@ -1647,26 +1705,139 @@ pub fn witnessed_publication_completion(
             })
         })?
         .record;
-    if publication.subject() != record.subject {
-        return Err(WalletError::Approval(ApprovalFailure::AttestationInvalid {
-            detail: "the consent publication names another subject".to_owned(),
-        }));
-    }
-    payload.outbox_row = publication.outbox_row().copied();
-    payload.row_provenance = publication
-        .outbox_row()
-        .is_none()
-        .then_some(crate::policy_state::RowProvenance::Written);
+    let (row, delivery) = publication_row(&record, publication)?;
     Ok(ConsentCompletion {
         id: record.id,
         witness,
-        payload,
-        delivery: Some(if publication.is_direct_anchored() {
-            ConsentDeliveryV1::direct_anchored(record.id)
-        } else {
-            ConsentDeliveryV1::queued(record.id)
-        }),
+        payload: ConsentPayload {
+            challenge_subject: payload.challenge_subject,
+            ..ConsentPayload::new(
+                payload.attestation,
+                payload.receipt,
+                payload.process_uid,
+                row,
+            )
+        },
+        delivery: Some(delivery),
     })
+}
+
+/// Requires authenticated consent delivery and its fresh evidence floor.
+/// The caller supplies audit acquisition; the function holds the returned
+/// readiness guard until the delivery check ends.
+/// Unenforced kinds acquire no writer. Ended records still require evidence;
+/// the subsequent authorization checks decide expiry and revocation.
+///
+/// # Errors
+/// Returns authenticated status, acquisition, delivery and evidence-time refusals.
+pub fn require_consent_delivery<R>(
+    store: &PersistedWindowStore,
+    profile: &Profile,
+    name: &str,
+    witness: &ApprovalWitness,
+    acquire: impl FnOnce() -> Result<(AuditWriterHandle, R), WalletError>,
+) -> Result<(), WalletError> {
+    use crate::policy_state::approvals::{VerifiedConsentDelivery, require_consent_evidence_time};
+    let delivery = ApprovalStatus::new(store, profile)
+        .consent_delivery(witness)
+        .map_err(operation_refusal)?;
+    let (identity, reference) = match &delivery {
+        VerifiedConsentDelivery::Unenforced => return Ok(()),
+        VerifiedConsentDelivery::Queued {
+            identity,
+            reference,
+        } => (identity, Some(reference)),
+        VerifiedConsentDelivery::DirectAnchored { identity }
+        | VerifiedConsentDelivery::Ended { identity } => (identity, None),
+    };
+    #[cfg(any(test, feature = "test-helpers"))]
+    consent_test_seam::check(name, consent_test_seam::Stage::Delivery)?;
+    let (writer, _readiness) = acquire()?;
+    let mut writer = writer.lock().map_err(|_| {
+        WalletError::from(ValidationError::AuditWriterOpenFailed {
+            profile: name.to_owned(),
+        })
+    })?;
+    let floor = stellar_agent_core::audit_log::require_consent_delivered(
+        &mut writer,
+        identity,
+        reference,
+        name,
+    )?;
+    require_consent_evidence_time(witness, floor)
+}
+
+/// Scoped faults at the shared completion and delivery boundaries.
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod consent_test_seam {
+    use super::{ApprovalFailure, WalletError};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    /// The common boundary that refuses the next matching call.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Stage {
+        /// Before strict completion reads the retained consent.
+        Completion,
+        /// After enforced delivery classification and before audit acquisition.
+        Delivery,
+    }
+
+    type Fault = (String, Stage, Rc<Cell<bool>>);
+    thread_local! {
+        static FAULTS: RefCell<Vec<Fault>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Removes an unused fault when its scope ends.
+    #[must_use]
+    pub struct Guard {
+        name: String,
+        stage: Stage,
+        used: Rc<Cell<bool>>,
+    }
+
+    impl Guard {
+        /// Whether the shared boundary returned the injected refusal.
+        #[must_use]
+        pub fn was_used(&self) -> bool {
+            self.used.get()
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FAULTS.with_borrow_mut(|faults| {
+                faults.retain(|(name, stage, _)| name != &self.name || stage != &self.stage);
+            });
+        }
+    }
+
+    /// Refuses one call on this thread with `approval.presence_changed`.
+    pub fn refuse_once(name: &str, stage: Stage) -> Guard {
+        let used = Rc::new(Cell::new(false));
+        FAULTS.with_borrow_mut(|faults| faults.push((name.to_owned(), stage, used.clone())));
+        Guard {
+            name: name.to_owned(),
+            stage,
+            used,
+        }
+    }
+
+    pub(super) fn check(name: &str, stage: Stage) -> Result<(), WalletError> {
+        let refused = FAULTS.with_borrow_mut(|faults| {
+            let Some(index) = faults.iter().position(|(n, s, _)| n == name && *s == stage) else {
+                return false;
+            };
+            let (_, _, used) = faults.swap_remove(index);
+            used.set(true);
+            true
+        });
+        if refused {
+            Err(WalletError::Approval(ApprovalFailure::PresenceChanged))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// The audit sink of a consent commit, which appends no row. An append is a
@@ -2046,6 +2217,535 @@ pub(crate) mod tests {
     use crate::mainnet::MainnetPrecondition;
     use crate::policy_state::{OperationId, OperationResult};
     use stellar_agent_core::approval::IntentAsset;
+
+    struct PublicationFixture {
+        fixture: stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+        store: PersistedWindowStore,
+        entry: PendingApproval,
+        policy: VerifiedPolicy,
+        writer: AuditWriterHandle,
+        outbox: AuditOutbox,
+    }
+
+    impl PublicationFixture {
+        fn new(canonical: bool, queued: bool) -> Self {
+            use stellar_agent_core::approval::attest::{
+                ConsentAudit, ConsentAuthorization, Surface, attest_and_persist_with_row,
+            };
+            use stellar_agent_core::approval::mainnet_fixtures::{
+                ATTESTATION_KEY, MainnetConsentFixture,
+            };
+            struct Rows;
+            impl OperationAudit for Rows {
+                fn append(&mut self, _: AuditEntry) -> Result<(), String> {
+                    Ok(())
+                }
+            }
+            let fixture = MainnetConsentFixture::new("publication-completion");
+            let policy = fixture.current_policy();
+            let (entry, intent) = if canonical {
+                let (entry, intent) = fixture.intent_payment(300_000);
+                (entry, Some(intent))
+            } else {
+                (fixture.payment(300_000), None)
+            };
+            let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
+                envelope_xdr_b64: envelope,
+                ..
+            } = &entry.kind
+            else {
+                panic!("payment fixture")
+            };
+            let subject = stellar_agent_core::approval::subject::approval_subject_classic(envelope);
+            let slot = intent.as_ref().map_or_else(
+                || IntentSlot::Envelope {
+                    intent_digest: [9; 32],
+                    unsigned_envelope_sha256: subject,
+                    max_time: 0,
+                },
+                |intent| IntentSlot::Canonical {
+                    intent_digest: *intent.digest().as_bytes(),
+                    intent: serde_json::to_value(intent).unwrap(),
+                },
+            );
+            let store = PersistedWindowStore::for_profile(fixture.name());
+            let OpenOutcome::New(handle) =
+                OperationRecorder::new(&store, fixture.profile(), &mut Rows, "open")
+                    .open(&OpenRequest {
+                        business_id: Some(BusinessId::parse("publication").unwrap()),
+                        tool: crate::policy_state::OperationTool::CliPay,
+                        kind: OperationKind::Pay,
+                        intent: slot,
+                        envelope_xdr: Some(envelope.clone()),
+                        prepared_decision: None,
+                        rule_ttl_ms: Some(300_000),
+                    })
+                    .unwrap()
+            else {
+                panic!("new operation")
+            };
+            let facts =
+                pending_approval_facts(&entry, &handle, ApprovedKind::Payment, subject, 300_000);
+            ApprovalRecorder::new(&store, fixture.profile(), &mut Rows, "approval")
+                .open_pending(
+                    handle.id(),
+                    &facts,
+                    stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
+                )
+                .unwrap();
+            let (mut writer, outbox) =
+                crate::policy_state::approvals::lifecycle_tests::keyed_evidence(
+                    fixture.profile(),
+                    fixture.name(),
+                );
+            let reservation =
+                ApprovalRecorder::new(&store, fixture.profile(), &mut Rows, "reserve")
+                    .reserve_consent_evidence(handle.id(), &facts, &outbox)
+                    .unwrap();
+            let outbox = outbox.with_evidence_reservation(reservation);
+            let presence = intent.as_ref().map_or_else(
+                || fixture.presence(&entry, &policy),
+                |intent| fixture.intent_presence(&entry, &policy, intent),
+            );
+            let admission = fixture.authority().admit().unwrap();
+            let mut pending = PendingApprovalStore::open(fixture.store_path()).unwrap();
+            pending
+                .insert(entry.clone(), entry.created_at_unix_ms)
+                .unwrap();
+            attest_and_persist_with_row(
+                &mut pending,
+                &entry,
+                &ATTESTATION_KEY,
+                &fixture.binding(),
+                Surface::Cli,
+                if queued {
+                    ConsentAudit::Outbox(&outbox)
+                } else {
+                    ConsentAudit::Writer(&mut writer)
+                },
+                ConsentAuthorization::MainnetAdmitted {
+                    presence,
+                    policy: &policy,
+                    admission: &admission,
+                },
+                |_, _| panic!("value consent"),
+            )
+            .unwrap();
+            drop(pending);
+            drop(admission);
+            Self {
+                fixture,
+                store,
+                entry,
+                policy,
+                writer: std::sync::Arc::new(std::sync::Mutex::new(writer)),
+                outbox,
+            }
+        }
+
+        fn completion(&self, admitted: bool) -> Result<ConsentCompletion, WalletError> {
+            let admission = admitted.then(|| self.fixture.authority().admit().unwrap());
+            let pending = PendingApprovalStore::open(self.fixture.store_path()).unwrap();
+            match admission.as_ref() {
+                Some(admission) => publication_completion_admitted(
+                    &pending,
+                    &self.store,
+                    self.fixture.profile(),
+                    self.fixture.name(),
+                    &self.entry.approval_nonce,
+                    &self.policy,
+                    admission,
+                ),
+                None => publication_completion(
+                    &pending,
+                    &self.store,
+                    self.fixture.profile(),
+                    self.fixture.name(),
+                    &self.entry.approval_nonce,
+                    &self.policy,
+                ),
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn publication_completion_delegates_under_admission() {
+        for queued in [false, true] {
+            let fx = PublicationFixture::new(true, queued);
+            assert_eq!(
+                fx.completion(false).unwrap_err().code(),
+                "approval.wrong_kind"
+            );
+            let first = fx.completion(true).unwrap();
+            assert_eq!(
+                first.witness.subject_kind(),
+                stellar_agent_core::approval::subject::SubjectKind::IntentDigest
+            );
+            assert_eq!(first.payload.outbox_row.is_some(), queued);
+            let before = std::fs::read(fx.fixture.store_path()).unwrap();
+            let committed = commit_consent(&fx.store, fx.fixture.profile(), &first).unwrap();
+            let again = fx.completion(true).unwrap();
+            assert_eq!(again.id, first.id);
+            assert_eq!(again.payload, first.payload);
+            assert_eq!(again.delivery, first.delivery);
+            assert_eq!(again.witness.consent_at_ms(), first.witness.consent_at_ms());
+            assert_eq!(
+                commit_consent(&fx.store, fx.fixture.profile(), &again)
+                    .unwrap()
+                    .record,
+                committed.record,
+            );
+            assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn publication_envelope_completion_preserves_non_admitted_mode() {
+        for queued in [false, true] {
+            let fx = PublicationFixture::new(false, queued);
+            let original = fx.completion(false).unwrap();
+            let admitted = fx.completion(true).unwrap();
+            assert_eq!(original.id, admitted.id);
+            assert_eq!(original.payload, admitted.payload);
+            assert_eq!(original.delivery, admitted.delivery);
+            assert_eq!(
+                original.witness.subject_kind(),
+                stellar_agent_core::approval::subject::SubjectKind::EnvelopeText
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn publication_completion_shared_refusal_preserves_original_consent() {
+        for canonical in [false, true] {
+            for queued in [false, true] {
+                let fx = PublicationFixture::new(canonical, queued);
+                let before = std::fs::read(fx.fixture.store_path()).unwrap();
+                let fault = consent_test_seam::refuse_once(
+                    fx.fixture.name(),
+                    consent_test_seam::Stage::Completion,
+                );
+                assert_eq!(
+                    fx.completion(true).unwrap_err().code(),
+                    "approval.presence_changed"
+                );
+                assert!(fault.was_used());
+                assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+                let completion = fx.completion(true).unwrap();
+                assert_eq!(completion.payload.outbox_row.is_some(), queued);
+                commit_consent(&fx.store, fx.fixture.profile(), &completion).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn witnessed_publication_uses_the_shared_completion_boundary() {
+        use stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY;
+        for canonical in [false, true] {
+            for queued in [false, true] {
+                let fx = PublicationFixture::new(canonical, queued);
+                let pending = PendingApprovalStore::open(fx.fixture.store_path()).unwrap();
+                let publication = verify_consent_publication(
+                    pending.get(&fx.entry.approval_nonce).unwrap(),
+                    &ATTESTATION_KEY,
+                    &fx.fixture.binding(),
+                )
+                .unwrap();
+                drop(pending);
+                let original = fx.completion(true).unwrap();
+                let fault = consent_test_seam::refuse_once(
+                    fx.fixture.name(),
+                    consent_test_seam::Stage::Completion,
+                );
+                assert_eq!(
+                    witnessed_publication_completion(
+                        &fx.store,
+                        fx.fixture.profile(),
+                        original.witness,
+                        original.payload,
+                        &publication,
+                    )
+                    .unwrap_err()
+                    .code(),
+                    "approval.presence_changed"
+                );
+                assert!(fault.was_used());
+                let original = fx.completion(true).unwrap();
+                assert_eq!(
+                    original.payload.outbox_row,
+                    publication.outbox_row().copied()
+                );
+                assert_eq!(
+                    original.payload.row_provenance,
+                    (!queued).then_some(crate::policy_state::RowProvenance::Written)
+                );
+                assert_eq!(
+                    original.delivery,
+                    Some(if queued {
+                        ConsentDeliveryV1::queued(original.id)
+                    } else {
+                        ConsentDeliveryV1::direct_anchored(original.id)
+                    })
+                );
+                let mut expected = original.payload.clone();
+                expected.challenge_subject = Some([42; 32]);
+                let mut supplied = expected.clone();
+                supplied.outbox_row = None;
+                supplied.row_provenance = Some(crate::policy_state::RowProvenance::Recovered);
+                let witnessed = witnessed_publication_completion(
+                    &fx.store,
+                    fx.fixture.profile(),
+                    original.witness,
+                    supplied,
+                    &publication,
+                )
+                .unwrap();
+                assert_eq!(witnessed.id, original.id);
+                assert_eq!(witnessed.payload, expected);
+                assert_eq!(witnessed.delivery, original.delivery);
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn publication_row_refuses_a_foreign_subject() {
+        use stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY;
+        let fx = PublicationFixture::new(false, false);
+        let pending = PendingApprovalStore::open(fx.fixture.store_path()).unwrap();
+        let publication = verify_consent_publication(
+            pending.get(&fx.entry.approval_nonce).unwrap(),
+            &ATTESTATION_KEY,
+            &fx.fixture.binding(),
+        )
+        .unwrap();
+        let mut record = ApprovalStatus::new(&fx.store, fx.fixture.profile())
+            .find_by_nonce(&fx.entry.approval_nonce)
+            .unwrap()
+            .unwrap()
+            .record;
+        record.subject[0] ^= 1;
+        assert_eq!(
+            publication_row(&record, &publication).unwrap_err().code(),
+            "approval.attestation_invalid"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn only_compatibility_completion_allows_a_missing_record() {
+        use stellar_agent_core::approval::attest::{
+            ConsentAudit, ConsentAuthorization, Surface, attest_and_persist_with_row,
+        };
+        use stellar_agent_core::approval::mainnet_fixtures::{
+            ATTESTATION_KEY, MainnetConsentFixture,
+        };
+        let fx = MainnetConsentFixture::new("missing-publication-record");
+        let entry = fx.payment(300_000);
+        let policy = fx.current_policy();
+        let mut pending = PendingApprovalStore::open(fx.store_path()).unwrap();
+        pending
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        let (mut writer, _outbox) = crate::policy_state::approvals::lifecycle_tests::keyed_evidence(
+            fx.profile(),
+            fx.name(),
+        );
+        attest_and_persist_with_row(
+            &mut pending,
+            &entry,
+            &ATTESTATION_KEY,
+            &fx.binding(),
+            Surface::Cli,
+            ConsentAudit::Writer(&mut writer),
+            ConsentAuthorization::Mainnet {
+                presence: fx.presence(&entry, &policy),
+                policy: &policy,
+            },
+            |_, _| panic!("value consent"),
+        )
+        .unwrap();
+        let retained = pending.get(&entry.approval_nonce).unwrap();
+        let publication =
+            verify_consent_publication(retained, &ATTESTATION_KEY, &fx.binding()).unwrap();
+        let blob = persisted_attestation(&pending, &entry.approval_nonce).unwrap();
+        let witness = || {
+            verify_approval(
+                &pending,
+                fx.profile(),
+                fx.name(),
+                &entry.approval_nonce,
+                &blob,
+                &ApprovalExpectation {
+                    kind: ApprovedKind::Payment,
+                    subject: publication.subject(),
+                },
+                &policy,
+                stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+            )
+            .unwrap()
+        };
+        let payload = ConsentPayload::new(
+            blob,
+            retained.mainnet_presence.clone().unwrap(),
+            retained.process_uid.clone(),
+            ConsentRow::Recovered,
+        );
+        let compatibility_witness = witness();
+        let strict_witness = witness();
+        drop(pending);
+        drop(writer);
+        let store = PersistedWindowStore::for_profile(fx.name());
+        assert!(
+            witnessed_completion(&store, fx.profile(), compatibility_witness, payload.clone())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            witnessed_publication_completion(
+                &store,
+                fx.profile(),
+                strict_witness,
+                payload,
+                &publication
+            )
+            .unwrap_err()
+            .code(),
+            "approval.not_found"
+        );
+    }
+
+    fn shared_delivery_case(case: &str) {
+        struct Rows;
+        impl OperationAudit for Rows {
+            fn append(&mut self, _: AuditEntry) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let fx = PublicationFixture::new(false, case != "direct");
+        let completion = fx.completion(true).unwrap();
+        commit_consent(&fx.store, fx.fixture.profile(), &completion).unwrap();
+        let shared = (case == "shared").then(|| {
+            consent_test_seam::refuse_once(fx.fixture.name(), consent_test_seam::Stage::Delivery)
+        });
+        if case == "ended" {
+            ApprovalRecorder::new(&fx.store, fx.fixture.profile(), &mut Rows, "revoke")
+                .revoke(completion.id)
+                .unwrap();
+            crate::policy_state::approvals::release_ended_consent_evidence(
+                &fx.store,
+                fx.fixture.profile(),
+                &fx.outbox,
+                completion.id,
+            )
+            .unwrap();
+        }
+        if case == "poisoned" {
+            let interruption = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = fx.writer.lock().unwrap();
+                panic!("writer interrupted");
+            }))
+            .expect_err("poison the writer mutex");
+            assert_eq!(
+                interruption.downcast_ref::<&str>(),
+                Some(&"writer interrupted")
+            );
+        }
+        let _unenforced = (case == "unenforced").then(|| {
+            crate::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(
+                fx.fixture.name(),
+            )
+        });
+        if matches!(case, "floor" | "ended") {
+            fx.outbox
+                .advance_evidence_floor(completion.witness.execution_expires_at_ms())
+                .unwrap();
+        }
+        if case == "corrupt" {
+            crate::policy_state::approvals::lifecycle_tests::corrupt_evidence(fx.fixture.profile());
+        }
+        let acquired = std::cell::Cell::new(false);
+        let checked = require_consent_delivery(
+            &fx.store,
+            fx.fixture.profile(),
+            fx.fixture.name(),
+            &completion.witness,
+            || {
+                acquired.set(true);
+                if case == "acquisition" {
+                    return Err(WalletError::from(ValidationError::AuditWriterOpenFailed {
+                        profile: fx.fixture.name().to_owned(),
+                    }));
+                }
+                Ok((std::sync::Arc::clone(&fx.writer), ()))
+            },
+        );
+        if let Some(fault) = shared {
+            assert!(fault.was_used());
+        }
+        match case {
+            "shared" => assert_eq!(checked.unwrap_err().code(), "approval.presence_changed"),
+            "floor" | "ended" => assert_eq!(
+                checked.unwrap_err().code(),
+                "network.mainnet_authorization_refused"
+            ),
+            "corrupt" => assert_eq!(
+                checked.unwrap_err().code(),
+                "audit.outbox_evidence_unusable"
+            ),
+            "acquisition" | "poisoned" => {
+                assert_eq!(checked.unwrap_err().code(), "audit.chain_key_unavailable")
+            }
+            _ => checked.unwrap(),
+        }
+        assert_eq!(acquired.get(), !matches!(case, "unenforced" | "shared"));
+        if case == "queued" {
+            let rows = std::fs::read_to_string(fx.fixture.audit_path()).unwrap();
+            assert!(
+                rows.contains("approval_attested"),
+                "delivery drains the queued row"
+            );
+            let repeated = require_consent_delivery(
+                &fx.store,
+                fx.fixture.profile(),
+                fx.fixture.name(),
+                &completion.witness,
+                || Ok((std::sync::Arc::clone(&fx.writer), ())),
+            );
+            repeated.unwrap();
+        }
+    }
+
+    macro_rules! shared_delivery_tests {
+        ($($name:ident => $case:literal),+ $(,)?) => {$(
+            #[test]
+            #[serial_test::serial(mainnet_clock)]
+            #[serial_test::serial]
+            fn $name() { shared_delivery_case($case); }
+        )+};
+    }
+
+    shared_delivery_tests! {
+        shared_delivery_drains_exact_queued_consent => "queued",
+        shared_delivery_checks_direct_consent => "direct",
+        shared_delivery_refuses_floor_at_execution_end => "floor",
+        shared_delivery_refuses_corrupt_evidence => "corrupt",
+        shared_delivery_propagates_acquisition_refusal => "acquisition",
+        shared_delivery_unenforced_skips_acquisition => "unenforced",
+        shared_delivery_refuses_poisoned_writer => "poisoned",
+        shared_delivery_checks_ended_floor_after_release => "ended",
+        shared_delivery_shared_refusal_precedes_acquisition => "shared",
+    }
 
     #[test]
     fn claim_witness_binding_is_shared_on_testnet() {

@@ -466,8 +466,8 @@ impl From<EvidenceImage> for OutboxEvidence {
 }
 
 impl OutboxEvidence {
-    /// Whether the record of `identity` is Delivered with the full digest of
-    /// `reference`. Coordinates never substitute for the digest.
+    /// Whether the record of `identity` is Delivered with the generation,
+    /// sequence and full digest of `reference`. All three must match.
     #[must_use]
     pub fn contains_delivered(&self, identity: &[u8; 32], reference: &OutboxRowRef) -> bool {
         self.records
@@ -475,7 +475,10 @@ impl OutboxEvidence {
             .ok()
             .and_then(|index| self.records.get(index))
             .is_some_and(|record| {
-                record.state == RecordState::Delivered && record.digest == *reference.digest()
+                record.state == RecordState::Delivered
+                    && record.generation == reference.generation()
+                    && record.sequence == reference.sequence()
+                    && record.digest == *reference.digest()
             })
     }
 
@@ -553,6 +556,45 @@ pub(crate) mod tests {
             predecessor: [0x11; 32],
             records,
         }
+    }
+
+    fn altered_delivery_reference(field: &str) {
+        let record = delivered(1);
+        let evidence = OutboxEvidence::from(image(2, vec![record.clone()]));
+        let mut reference = serde_json::json!({
+            "g": record.generation,
+            "s": record.sequence,
+            "digest": format!("sha256:{}", crate::hex::encode(&record.digest)),
+        });
+        let original: OutboxRowRef = serde_json::from_value(reference.clone()).unwrap();
+        assert!(evidence.contains_delivered(&record.identity, &original));
+        reference[field] = match field {
+            "g" => (record.generation + 1).into(),
+            "s" => (record.sequence + 1).into(),
+            "digest" => format!("sha256:{}", "00".repeat(32)).into(),
+            _ => unreachable!(),
+        };
+        let altered = serde_json::from_value(reference).unwrap();
+        assert!(
+            !evidence.contains_delivered(&record.identity, &altered),
+            "{field}"
+        );
+        assert!(evidence.contains_delivered(&record.identity, &original));
+    }
+
+    #[test]
+    fn delivered_membership_requires_generation() {
+        altered_delivery_reference("g");
+    }
+
+    #[test]
+    fn delivered_membership_requires_sequence() {
+        altered_delivery_reference("s");
+    }
+
+    #[test]
+    fn delivered_membership_requires_digest() {
+        altered_delivery_reference("digest");
     }
 
     #[allow(

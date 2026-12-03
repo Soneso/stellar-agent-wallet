@@ -3394,8 +3394,9 @@ operation remains nonterminal and the approval has no closure marker. Recovery u
 route: a repeated approve, an approve that finds the entry attested by
 another handle, an assertion retry whose challenge is consumed, and the
 stored page. Each keeps its existing answer, and the page shows the blob only
-after the commit. An entry that no record names keeps its inbox path and
-writes nothing durable. Clawback opt-in entries and other chains never reach
+after the commit. Compatibility consent without a record writes nothing durable.
+Strict publication without a record refuses with `approval.not_found`.
+Clawback opt-in entries and other chains never reach
 the recording.
 
 A strict mainnet consent also stores a publication handoff in its inbox
@@ -3411,6 +3412,14 @@ no live grant of an enforced kind without delivery facts. Reacquisition then
 adopts only migration pins that a live grant's queued reference matches
 exactly; any other pin refuses.
 
+All HMAC consent kinds share one attestation transaction in the core.
+It computes the selected layout, accepts the consent row, and dispatches the existing atomic inbox replacement.
+Standard consent keeps its captured clock and ordinary direct writer behavior.
+Protected consent checks wall and monotonic deadlines immediately before its row.
+The caller must match the verified presence's complete pending snapshot before audit acquisition.
+A changed kind, subject convention, process identifier, or signed lifetime refuses with `approval.presence_changed`.
+Toolset-first consent keeps its row, grant callback, and best-effort removal sequence.
+
 The CLI confirmation and existing-record `approve --id` routes select integrated
 publication through the same kind capability as consumption. All four kind
 capabilities are enabled: payment, claim, trustline, and x402 payment.
@@ -3422,6 +3431,21 @@ admission before committing the authenticated delivery. Recovery preserves the
 original sink and receipt time. A missing handoff refuses instead of supplying
 direct provenance. The compatibility recovery described above still uses
 `recovered` provenance.
+
+CLI publication delegates admitted verification to the network completion owner.
+Canonical intents verify under the caller's held admission; envelope subjects keep their envelope verifier.
+The explicit non-admitted network entry continues to refuse intent subjects.
+The completion carries the original receipt time and authenticated sink into the existing window commit.
+Both completion builders share the handoff subject check and row selection.
+Witnessed completion preserves the payload's challenge subject and replaces its row claim with the authenticated sink.
+
+CLI and MCP consumers share network delivery classification, core delivery verification, and the fresh evidence-time check.
+Their adapters keep audit acquisition, readiness ordering, and surface-specific error rendering.
+An ended delivery classification still checks evidence and grants no renewed authority.
+The crate-private decision-time helper is available in both builds and rereads the authenticated evidence floor on every matching enforced approval.
+Without a matching enforced record it returns the supplied time.
+Missing ownership with no evidence slots means a zero floor; orphan slots and unreadable evidence refuse.
+Delivery verification still requires an evidence owner.
 
 Both inbox listeners select publication through the same capability. An
 enabled inbox consent reserves before its challenge and again before its row,

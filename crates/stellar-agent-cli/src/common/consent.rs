@@ -20,11 +20,8 @@ pub(crate) fn consent_outbox(profile: &Profile, name: &str) -> Result<AuditOutbo
     )
 }
 
-/// Verifies the original receipt and handoff while admitted, then releases
-/// both guards before constructing the durable publication. An entry whose
-/// operation stores an authenticated canonical intent verifies as a consent
-/// to that intent, any other entry as a consent to the record's envelope
-/// subject.
+/// Verifies the original receipt and handoff under the held admission.
+/// Both guards are released before the caller can commit the completion.
 pub(crate) fn publication_completion(
     pending: stellar_agent_core::approval::PendingApprovalStore,
     profile: &Profile,
@@ -33,84 +30,13 @@ pub(crate) fn publication_completion(
     policy: &stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
     admission: stellar_agent_core::approval::presence_policy::PolicyAdmission,
 ) -> Result<stellar_agent_network::operation_entry::ConsentCompletion, WalletError> {
-    use stellar_agent_core::approval::{
-        AttestationBinding, load_attestation_key, verify_consent_publication,
-        witness::{ApprovalExpectation, verify_approval_admitted, verify_intent_consent_admitted},
-    };
-    use stellar_agent_network::operation_entry::{
-        consent_intent, operation_refusal, persisted_attestation, witnessed_publication_completion,
-    };
-    use stellar_agent_network::policy_state::{
-        ApprovalStatus, ConsentPayload, ConsentRow, PersistedWindowStore,
-    };
-    let absent = || {
-        WalletError::Approval(stellar_agent_core::ApprovalFailure::NotFound {
-            detail: "the consent has no durable record or inbox entry".to_owned(),
-        })
-    };
-    let window = PersistedWindowStore::for_profile(name);
-    let record = ApprovalStatus::new(&window, profile)
-        .find_by_nonce(nonce)
-        .map_err(operation_refusal)?
-        .ok_or_else(absent)?
-        .record;
-    let entry = pending.get(nonce).ok_or_else(absent)?;
-    let attestation = persisted_attestation(&pending, nonce)?;
-    let receipt = entry.mainnet_presence.clone().ok_or(WalletError::Approval(
-        stellar_agent_core::ApprovalFailure::PresenceRequired,
-    ))?;
-    let now = stellar_agent_core::timefmt::now_unix_ms().map_err(|error| {
-        WalletError::Approval(stellar_agent_core::ApprovalFailure::ClockError {
-            detail: error.to_string(),
-        })
-    })?;
-    // An authenticated stored intent verifies as an intent consent, as the
-    // unpublished completion does; any other entry as an envelope consent.
-    let witness = match consent_intent(&window, profile, entry, policy)? {
-        Some(intent) => verify_intent_consent_admitted(
-            &pending,
-            profile,
-            name,
-            nonce,
-            &attestation,
-            &intent,
-            policy,
-            now,
-            &admission,
-        )?,
-        None => verify_approval_admitted(
-            &pending,
-            profile,
-            name,
-            nonce,
-            &attestation,
-            &ApprovalExpectation {
-                kind: record.kind,
-                subject: record.subject,
-            },
-            policy,
-            now,
-            &admission,
-        )?,
-    };
-    let key = load_attestation_key(
-        &profile.attestation_key_id,
-        &stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(name, profile),
-    )?;
-    let publication = verify_consent_publication(
-        entry,
-        &key,
-        &AttestationBinding::new(name, profile.chain_id.caip2_str()),
-    )?;
-    let payload = ConsentPayload::new(
-        attestation,
-        receipt,
-        entry.process_uid.clone(),
-        ConsentRow::Written,
+    let window = stellar_agent_network::policy_state::PersistedWindowStore::for_profile(name);
+    let completion = stellar_agent_network::operation_entry::publication_completion_admitted(
+        &pending, &window, profile, name, nonce, policy, &admission,
     );
     drop(pending);
     drop(admission);
-    witnessed_publication_completion(&window, profile, witness, payload, &publication)
+    completion
 }
 
 /// The sink an operator row is written through: the consent row of
@@ -202,6 +128,56 @@ mod tests {
     use stellar_agent_core::audit_log::AuditWriterRegistry;
 
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn publication_adapter_reaches_shared_refusal_and_releases_guards() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
+        let fixture = MainnetConsentFixture::new("completion-delegate");
+        let policy = fixture.current_policy();
+        for canonical in [false, true] {
+            let (entry, pending) = if canonical {
+                let (entry, intent) = fixture.intent_payment(300_000);
+                let (pending, _) = fixture.intent_consent(&entry, &intent);
+                (entry, pending)
+            } else {
+                let entry = fixture.payment(300_000);
+                let (pending, _) = fixture.consent(&entry);
+                (entry, pending)
+            };
+            let before = std::fs::read(fixture.store_path()).unwrap();
+            let admission = fixture.authority().admit().unwrap();
+            let fault = refuse_once(fixture.name(), Stage::Completion);
+            assert_eq!(
+                publication_completion(
+                    pending,
+                    fixture.profile(),
+                    fixture.name(),
+                    &entry.approval_nonce,
+                    &policy,
+                    admission,
+                )
+                .unwrap_err()
+                .code(),
+                "approval.presence_changed"
+            );
+            assert!(fault.was_used());
+            let _admission = fixture.authority().admit().unwrap();
+            let reopened =
+                stellar_agent_core::approval::PendingApprovalStore::open(fixture.store_path())
+                    .unwrap();
+            assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
+            assert!(
+                reopened
+                    .get(&entry.approval_nonce)
+                    .unwrap()
+                    .attestation_blob_b64
+                    .is_some()
+            );
+        }
+    }
 
     #[test]
     #[serial_test::serial]

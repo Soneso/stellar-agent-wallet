@@ -1662,10 +1662,13 @@ pub(super) fn decision_time(
         })
 }
 
-#[cfg(feature = "mainnet-write")]
 impl PersistedWindowStore {
     /// [`decision_time`] on the authenticated image of `profile`. The image
     /// is read only when one of the profile's kinds enforces delivery.
+    #[allow(
+        dead_code,
+        reason = "the feature-independent decision-time helper precedes its capability consumers"
+    )]
     pub(crate) fn approval_decision_time(
         &self,
         profile: &Profile,

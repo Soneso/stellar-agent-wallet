@@ -10,7 +10,7 @@ crate = [
   {name = "stellar-agent-approval-remote", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-approval-ui", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-claimable", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-cli", positive = 157, negative = 6, mixed = 0, cfg_attr = 0, cfg_macro = 5, required_features = 0, doctest = 0, unassigned = 1},
+  {name = "stellar-agent-cli", positive = 155, negative = 6, mixed = 0, cfg_attr = 0, cfg_macro = 5, required_features = 0, doctest = 0, unassigned = 1},
   {name = "stellar-agent-core", positive = 3, negative = 2, mixed = 0, cfg_attr = 0, cfg_macro = 6, required_features = 0, doctest = 0, unassigned = 2},
   {name = "stellar-agent-defi", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-defindex", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
@@ -20,7 +20,7 @@ crate = [
   {name = "stellar-agent-mcp", positive = 91, negative = 11, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-network", positive = 162, negative = 33, mixed = 1, cfg_attr = 4, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
+  {name = "stellar-agent-network", positive = 160, negative = 33, mixed = 1, cfg_attr = 4, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
   {name = "stellar-agent-nonce", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-pool", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-sep10", positive = 16, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
@@ -199,5 +199,9 @@ ungated = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::struct SubmitInner", change = "generic-authorization-representation"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::struct TxSignInner", change = "generic-authorization-representation"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::use crate::policy_state::DomainBinding", change = "generic-authorization-representation"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/approvals::impl PersistedWindowStore", change = "consent-publication"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/approvals/lifecycle_tests::fn every_enforced_kind_reads_the_floor", change = "consent-publication"},
+  {crate = "stellar-agent-cli", identity = "stellar-agent-cli:src/common/mainnet_write::fn consent_delivered", change = "consent-publication"},
+  {crate = "stellar-agent-cli", identity = "stellar-agent-cli:src/common/mainnet_write::mod consent_test", change = "consent-publication"},
 ]
 moved = []

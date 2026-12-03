@@ -193,6 +193,57 @@ fn record_dropped_delivery_fixture(
 
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
+async fn all_value_verbs_reach_shared_delivery_refusal() {
+    use stellar_agent_core::approval::witness::ApprovedKind;
+    use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
+    use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    for (verb, name) in Verb::ALL.into_iter().zip([
+        "shared-pay",
+        "shared-claim",
+        "shared-create",
+        "shared-trust",
+    ]) {
+        let fixture = verb.spec(name).build().await;
+        let enabled = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let at_consumer = enabled.clone();
+        let kind = match verb {
+            Verb::Pay | Verb::Create => ApprovedKind::Payment,
+            Verb::Claim => ApprovedKind::Claim,
+            Verb::Trustline => ApprovedKind::Trustline,
+        };
+        let _hook = crate::common::mainnet_write::consent_test::on_witness(
+            name,
+            move |profile, witness| {
+                record_dropped_delivery_fixture(profile, witness);
+                at_consumer.replace(Some(ConsentEvidenceEnforcementGuard::new(
+                    witness.profile(),
+                    kind,
+                )));
+            },
+        );
+        let fault = refuse_once(name, Stage::Delivery);
+        let before = signer_resolutions_on_this_thread();
+        let (code, envelope) = verb.run(&fixture).await;
+        assert!(fault.was_used(), "the shared delivery boundary ran");
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "approval.presence_changed",
+            "{envelope}"
+        );
+        assert_eq!(signer_resolutions_on_this_thread(), before);
+        assert!(fixture.sent_envelopes().await.is_empty());
+        assert!(
+            fixture
+                .open_authorizations(stellar_agent_core::timefmt::now_unix_ms().unwrap())
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
 async fn all_value_verbs_require_delivered_consent() {
     use stellar_agent_core::approval::witness::ApprovedKind;
     use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
