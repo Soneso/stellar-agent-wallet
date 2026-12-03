@@ -198,6 +198,612 @@ impl WinnerFixture {
     }
 }
 
+#[test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+fn missing_payload_expired_record_refuses_after_restart() {
+    for (kind, canonical) in [
+        (ApprovedKind::Payment, false),
+        (ApprovedKind::Payment, true),
+        (ApprovedKind::Claim, false),
+        (ApprovedKind::Trustline, false),
+        (ApprovedKind::X402Payment, false),
+    ] {
+        let fx = WinnerFixture::new(kind, canonical);
+        let now = fx.entry.expires_at_unix_ms;
+        let _clock = crate::clock::set_now_ms_for_test(now);
+        assert!(matches!(
+            fx.validate(now, None),
+            Err(ApprovalWinnerError::Inbox(ApprovalError::Expired))
+        ));
+        PendingApprovalStore::open(fx.fixture.store_path())
+            .unwrap()
+            .remove(&fx.entry.approval_nonce)
+            .unwrap();
+        let inbox = std::fs::read(fx.fixture.store_path()).unwrap();
+        let window = std::fs::read(fx.window.path()).unwrap();
+        // Validation reopens both stores without an original candidate.
+        assert!(
+            matches!(
+                fx.validate(now, None),
+                Err(ApprovalWinnerError::Durable(WalletError::Approval(
+                    ApprovalFailure::NotFound { .. }
+                )))
+            ),
+            "{kind:?}, canonical={canonical}: missing payload refuses after waiting expiry"
+        );
+        assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), inbox);
+        assert_eq!(std::fs::read(fx.window.path()).unwrap(), window);
+    }
+}
+
+fn reconcile_case(case: &str) {
+    if matches!(
+        case,
+        "before-rename" | "after-rename" | "reopen-fails" | "matching-write"
+    ) {
+        reconcile_persistence_failure(case);
+        return;
+    }
+    use crate::policy_state::{
+        BusinessId, OpenOutcome, OpenRequest, OperationAudit, OperationKind, OperationRecorder,
+        OperationTool,
+    };
+    use stellar_agent_core::approval::store::PaymentRecoveryContext;
+    use stellar_agent_core::audit_log::AuditEntry;
+    struct Rows;
+    impl OperationAudit for Rows {
+        fn append(&mut self, _: AuditEntry) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let kind = if case == "x402-subject" {
+        ApprovedKind::X402Payment
+    } else {
+        ApprovedKind::Payment
+    };
+    // The x402 payload fixture carries the mainnet network identity.
+    let mut fx = WinnerFixture::on_chain(kind, false, kind != ApprovedKind::X402Payment);
+    if case == "wrong-kind" {
+        fx.expected.kind = ApprovedKind::Claim;
+        fx.change_record(|wire| {
+            wire["approvals"]["records"][0]["kind"] = serde_json::json!("claim");
+        });
+    }
+    let now = fx.entry.created_at_unix_ms;
+    let _clock = crate::clock::set_now_ms_for_test(if case == "expired" {
+        fx.entry.expires_at_unix_ms
+    } else {
+        now
+    });
+    let path = fx.fixture.store_path();
+    let producer = ApprovalProducer::acquire(&path, ProducerWait::Once).unwrap();
+    let status = ApprovalStatus::new(&fx.window, &fx.profile);
+    let binding = AttestationBinding::new(fx.fixture.name(), fx.profile.chain_id.caip2_str());
+    let fresh = if case.starts_with("absent") {
+        let OpenOutcome::New(handle) =
+            OperationRecorder::new(&fx.window, &fx.profile, &mut Rows, "absent")
+                .open(&OpenRequest {
+                    business_id: Some(BusinessId::parse("absent").unwrap()),
+                    tool: OperationTool::CliPay,
+                    kind: OperationKind::Pay,
+                    intent: fx.handle.intent().clone(),
+                    envelope_xdr: fx.handle.envelope_xdr().map(str::to_owned),
+                    prepared_decision: None,
+                    rule_ttl_ms: Some(300_000),
+                })
+                .unwrap()
+        else {
+            panic!("prepared record")
+        };
+        Some(handle)
+    } else {
+        None
+    };
+    let handle = fresh.as_ref().unwrap_or(&fx.handle);
+    let mut entry = fx.entry.clone();
+    if matches!(
+        case,
+        "competing"
+            | "corrupt-winner"
+            | "bound-loser"
+            | "attested-loser"
+            | "cleanup-error"
+            | "cleanup-without-failure"
+            | "absent-replace"
+            | "absent-recover"
+    ) {
+        entry.approval_nonce = fx.fixture.payment(300_000).approval_nonce;
+        if case == "attested-loser" {
+            entry.attestation_blob_b64 = Some("retained".into());
+        }
+        let mut inbox = PendingApprovalStore::open(path.clone()).unwrap();
+        if case == "bound-loser" {
+            inbox
+                .bind_payment(
+                    PaymentRecoveryContext {
+                        profile: fx.fixture.name(),
+                        chain: fx.profile.chain_id,
+                        policy: &fx.fixture.current_policy(),
+                        requirements: fx.profile.protection_requirements(),
+                        operation: Some((*handle.id().as_bytes(), entry.expires_at_unix_ms + 1)),
+                    },
+                    entry.clone(),
+                    now,
+                )
+                .unwrap();
+        } else {
+            inbox.insert(entry.clone(), now).unwrap();
+        }
+    }
+    if matches!(
+        case,
+        "missing"
+            | "wrong-kind"
+            | "restart"
+            | "different-facts"
+            | "attested-candidate"
+            | "bound-missing"
+            | "x402-subject"
+            | "changed-clocks"
+            | "expired"
+            | "caller-expired"
+            | "caller-clock-error"
+            | "insert-without-payload"
+    ) {
+        PendingApprovalStore::open(path.clone())
+            .unwrap()
+            .remove(&fx.entry.approval_nonce)
+            .unwrap();
+    }
+    if case == "corrupt-winner" {
+        let mut changed = fx.entry.clone();
+        changed.created_at_unix_ms -= 1;
+        fx.replace(changed);
+    }
+    if case == "unreadable" {
+        std::fs::write(fx.window.path(), b"unreadable").unwrap();
+    }
+    if case == "bound-missing" {
+        PendingApprovalStore::open(path.clone())
+            .unwrap()
+            .bind_payment(
+                PaymentRecoveryContext {
+                    profile: fx.fixture.name(),
+                    chain: fx.profile.chain_id,
+                    policy: &fx.fixture.current_policy(),
+                    requirements: fx.profile.protection_requirements(),
+                    operation: Some((*handle.id().as_bytes(), entry.expires_at_unix_ms + 1)),
+                },
+                entry.clone(),
+                now,
+            )
+            .unwrap();
+        let mut contents: toml_edit::DocumentMut =
+            std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        contents.remove("pending");
+        std::fs::write(&path, contents.to_string()).unwrap();
+    }
+    let facts = pending_approval_facts(
+        &entry,
+        handle,
+        fx.expected.kind,
+        fx.expected.subject,
+        if case == "different-facts" {
+            300_001
+        } else {
+            300_000
+        },
+    );
+    if case == "changed-clocks" {
+        entry.created_at_unix_ms -= 1;
+    }
+    if case == "attested-candidate" {
+        entry.attestation_blob_b64 = Some("uncommitted".into());
+    }
+    let before = std::fs::read(&path).unwrap();
+    let window = std::fs::read(fx.window.path()).unwrap();
+    let opens = std::cell::Cell::new(0);
+    let clock_reads = std::cell::Cell::new(0);
+    let inserts = std::cell::Cell::new(0);
+    let original = || {
+        operation_refusal(crate::policy_state::WindowStoreError::Io {
+            kind: std::io::ErrorKind::Interrupted,
+        })
+    };
+    let result = producer.reconcile_approval(
+        &status,
+        handle,
+        &path,
+        || {
+            clock_reads.set(clock_reads.get() + 1);
+            match case {
+                "caller-expired" => Ok(fx.entry.expires_at_unix_ms),
+                "caller-clock-error" => Err(WalletError::Approval(ApprovalFailure::ClockError {
+                    detail: "candidate clock unavailable".into(),
+                })),
+                _ => crate::clock::now_ms(),
+            }
+        },
+        ApprovalAttempt::Open(
+            if matches!(
+                case,
+                "missing"
+                    | "wrong-kind"
+                    | "present"
+                    | "restart"
+                    | "different-facts"
+                    | "attested-candidate"
+                    | "bound-missing"
+                    | "x402-subject"
+                    | "changed-clocks"
+                    | "expired"
+                    | "caller-expired"
+                    | "caller-clock-error"
+                    | "absent-success"
+                    | "insert-without-payload"
+                    | "cleanup-without-failure"
+            ) {
+                Ok(())
+            } else {
+                Err(original())
+            },
+        ),
+        (!matches!(case, "absent-none" | "absent-success"))
+            .then_some(entry.approval_nonce.as_str()),
+        case != "absent-recover",
+        (case == "x402-subject").then_some([7; 32]),
+        (case != "restart").then_some((&entry, &facts, &binding)),
+        || {
+            opens.set(opens.get() + 1);
+            PendingApprovalStore::open(path.clone()).map_err(|e| record_error(&e))
+        },
+        |inbox, nonce| {
+            if matches!(case, "cleanup-error" | "cleanup-without-failure") {
+                return Err(io_error(std::io::ErrorKind::PermissionDenied.into()));
+            }
+            producer.remove_disposable_orphans(
+                inbox,
+                &status,
+                fx.expected,
+                entry.subject_kind,
+                &binding,
+                nonce,
+                now,
+            )
+        },
+        |mut inbox, entry| {
+            inserts.set(inserts.get() + 1);
+            if case == "insert-without-payload" {
+                return Ok(());
+            }
+            inbox
+                .insert(entry.clone(), now)
+                .map_err(|e| record_error(&e))
+        },
+        |error| record_error(&error),
+        |inbox, _| {
+            let expected = if case == "x402-subject" {
+                ApprovalExpectation {
+                    kind,
+                    subject: [7; 32],
+                }
+            } else {
+                fx.expected
+            };
+            validate_approval_winner(inbox, &status, handle, expected, &binding, None, now).map_err(
+                |error| match error {
+                    ApprovalWinnerError::Durable(error) => error,
+                    ApprovalWinnerError::Inbox(error) => record_error(&error),
+                },
+            )
+        },
+    );
+    assert_eq!(
+        clock_reads.get(),
+        usize::from(matches!(
+            case,
+            "missing"
+                | "wrong-kind"
+                | "attested-candidate"
+                | "x402-subject"
+                | "changed-clocks"
+                | "expired"
+                | "caller-expired"
+                | "caller-clock-error"
+                | "insert-without-payload"
+        )),
+        "only filling a missing payload consults the candidate clock"
+    );
+    assert_eq!(
+        inserts.get(),
+        usize::from(matches!(case, "missing" | "insert-without-payload")),
+        "only the original missing candidate is inserted, at most once"
+    );
+    assert_eq!(std::fs::read(fx.window.path()).unwrap(), window);
+    let inbox = PendingApprovalStore::open(path.clone()).unwrap();
+    match case {
+        "absent-success" => {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                super::super::approval_requires_prepared().to_string()
+            );
+            assert_eq!(opens.get(), 0);
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
+        "competing" | "bound-loser" | "attested-loser" | "missing" | "present" => {
+            assert!(
+                result.is_ok(),
+                "a validated winner must be returned: {result:?}"
+            );
+            assert_eq!(result.unwrap().approval_nonce, fx.entry.approval_nonce);
+            assert_eq!(
+                inbox.get(&entry.approval_nonce).is_none(),
+                case == "competing"
+            );
+        }
+        "restart"
+        | "wrong-kind"
+        | "different-facts"
+        | "attested-candidate"
+        | "bound-missing"
+        | "changed-clocks"
+        | "expired"
+        | "corrupt-winner"
+        | "unreadable"
+        | "x402-subject"
+        | "caller-expired"
+        | "caller-clock-error"
+        | "insert-without-payload" => {
+            assert!(result.is_err(), "invalid candidate must refuse: {result:?}");
+            let error = result.unwrap_err();
+            let code = error.code();
+            match case {
+                "restart" | "different-facts" | "bound-missing" | "insert-without-payload" => {
+                    assert_eq!(code, "approval.not_found")
+                }
+                "wrong-kind" | "changed-clocks" | "corrupt-winner" | "attested-candidate"
+                | "x402-subject" => {
+                    assert_eq!(code, "approval.entry_inconsistent")
+                }
+                "expired" | "caller-expired" => assert_eq!(code, "approval.expired"),
+                "caller-clock-error" => assert_eq!(code, "approval.clock_error"),
+                _ => assert_eq!(code, "submission.record_unavailable"),
+            }
+            if case == "unreadable" {
+                assert_eq!(
+                    error.to_string(),
+                    operation_refusal(status.find_by_operation(handle.id()).unwrap_err())
+                        .to_string(),
+                    "authenticated read failure must not be masked by the original open error"
+                );
+            }
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            if case == "corrupt-winner" {
+                assert_eq!(
+                    opens.get(),
+                    1,
+                    "validation refusal does not reopen the inbox"
+                );
+            }
+        }
+        "cleanup-without-failure" => {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                io_error(std::io::ErrorKind::PermissionDenied.into()).to_string()
+            );
+            assert_eq!(opens.get(), 1);
+        }
+        _ => {
+            assert_eq!(result.unwrap_err().to_string(), original().to_string());
+            assert_eq!(
+                inbox.get(&entry.approval_nonce).is_none(),
+                case == "absent-replace"
+            );
+            if case == "cleanup-error" {
+                assert_eq!(
+                    opens.get(),
+                    1,
+                    "cleanup failure drops its store without a discarded reopen"
+                );
+            }
+            if matches!(case, "matching" | "absent-none" | "absent-recover") {
+                assert_eq!(
+                    opens.get(),
+                    0,
+                    "no inbox is needed after a matching or absent failure without cleanup"
+                );
+            }
+        }
+    }
+}
+
+fn reconcile_persistence_failure(case: &str) {
+    use stellar_agent_core::approval::store::persist_test_seam::{self, Step};
+    let fx = WinnerFixture::on_chain(ApprovedKind::Payment, false, true);
+    let now = fx.entry.created_at_unix_ms;
+    let _clock = crate::clock::set_now_ms_for_test(now);
+    let path = fx.fixture.store_path();
+    let parent = path.parent().unwrap().to_path_buf();
+    let moved = fx.fixture.home().join("surviving-image");
+    let mut candidate = fx.entry.clone();
+    if case != "matching-write" {
+        candidate.approval_nonce = fx.fixture.payment(300_000).approval_nonce;
+    }
+    let producer = ApprovalProducer::acquire(&path, ProducerWait::Once).unwrap();
+    let mut inbox = PendingApprovalStore::open(path.clone()).unwrap();
+    if case == "matching-write" {
+        inbox.remove(&candidate.approval_nonce).unwrap();
+    }
+    let (from, to) = (parent.clone(), moved.clone());
+    persist_test_seam::on_step(
+        &path,
+        if matches!(case, "after-rename" | "matching-write") {
+            Step::Renamed
+        } else {
+            Step::TemporarySynced
+        },
+        move || std::fs::rename(from, to).unwrap(),
+    );
+    let failure = inbox.insert(candidate.clone(), now).unwrap_err();
+    assert!(matches!(failure, ApprovalError::Io { .. }));
+    let original = record_error(&failure).to_string();
+    drop(inbox);
+    if case != "reopen-fails" {
+        std::fs::rename(&moved, &parent).unwrap();
+    }
+    let status = ApprovalStatus::new(&fx.window, &fx.profile);
+    let binding = AttestationBinding::new(fx.fixture.name(), fx.profile.chain_id.caip2_str());
+    let opens = std::cell::Cell::new(0);
+    let result = producer.reconcile_approval(
+        &status,
+        &fx.handle,
+        &path,
+        || Ok(now),
+        ApprovalAttempt::InboxFailed(record_error(&failure)),
+        Some(&candidate.approval_nonce),
+        true,
+        None,
+        None,
+        || {
+            opens.set(opens.get() + 1);
+            PendingApprovalStore::open(path.clone()).map_err(|error| record_error(&error))
+        },
+        |store, nonce| {
+            producer.remove_disposable_orphans(
+                store,
+                &status,
+                fx.expected,
+                candidate.subject_kind,
+                &binding,
+                nonce,
+                now,
+            )
+        },
+        |_, _| panic!("a competing write never reinserts its candidate"),
+        |error| record_error(&error),
+        |store, _| {
+            assert_eq!(
+                store.get(&candidate.approval_nonce).is_some(),
+                case == "after-rename",
+                "validation reads the surviving atomic image"
+            );
+            validate_approval_winner(store, &status, &fx.handle, fx.expected, &binding, None, now)
+                .map_err(|error| match error {
+                    ApprovalWinnerError::Durable(error) => error,
+                    ApprovalWinnerError::Inbox(error) => record_error(&error),
+                })
+        },
+    );
+    if case == "reopen-fails" {
+        assert_eq!(result.unwrap_err().to_string(), original);
+        assert_eq!(opens.get(), 0);
+        assert!(!parent.exists());
+        std::fs::rename(moved, parent).unwrap();
+    } else if case == "matching-write" {
+        assert!(
+            matches!(
+                result,
+                Err(WalletError::Approval(ApprovalFailure::RecordFailed { .. }))
+            ),
+            "a matching write keeps its original refusal: {result:?}"
+        );
+        assert_eq!(result.unwrap_err().to_string(), original);
+        assert_eq!(opens.get(), 1);
+        assert_eq!(
+            serde_json::to_value(
+                PendingApprovalStore::open(path)
+                    .unwrap()
+                    .get(&candidate.approval_nonce)
+            )
+            .unwrap(),
+            serde_json::to_value(Some(&candidate)).unwrap(),
+            "the matching write preserves the candidate in the surviving image"
+        );
+    } else {
+        assert!(
+            result.is_ok(),
+            "a reopened competing winner remains usable: {result:?}"
+        );
+        assert_eq!(result.unwrap().approval_nonce, fx.entry.approval_nonce);
+        assert_eq!(opens.get(), 1);
+        assert!(
+            PendingApprovalStore::open(path)
+                .unwrap()
+                .get(&candidate.approval_nonce)
+                .is_none()
+        );
+    }
+}
+
+macro_rules! reconciliation {
+    ($name:ident, $case:literal) => {
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn $name() {
+            reconcile_case($case);
+        }
+    };
+}
+reconciliation!(approval_reconcile_absent_no_candidate, "absent-none");
+reconciliation!(
+    approval_reconcile_success_without_record_refuses,
+    "absent-success"
+);
+reconciliation!(
+    approval_reconcile_inserts_missing_payload_once,
+    "insert-without-payload"
+);
+reconciliation!(approval_reconcile_absent_replace, "absent-replace");
+reconciliation!(approval_reconcile_absent_recover, "absent-recover");
+reconciliation!(approval_reconcile_keeps_matching_commit, "matching");
+reconciliation!(approval_reconcile_competing_winner, "competing");
+reconciliation!(approval_reconcile_corrupt_winner, "corrupt-winner");
+reconciliation!(approval_reconcile_bound_loser, "bound-loser");
+reconciliation!(approval_reconcile_attested_loser, "attested-loser");
+reconciliation!(approval_reconcile_cleanup_error, "cleanup-error");
+reconciliation!(
+    approval_reconcile_cleanup_failure_without_attempt_error,
+    "cleanup-without-failure"
+);
+reconciliation!(approval_reconcile_same_invocation, "missing");
+reconciliation!(approval_reconcile_present_winner, "present");
+reconciliation!(approval_reconcile_restart_not_found, "restart");
+reconciliation!(
+    approval_reconcile_nonce_alone_insufficient,
+    "different-facts"
+);
+reconciliation!(
+    approval_reconcile_never_reinserts_attestation,
+    "attested-candidate"
+);
+reconciliation!(
+    approval_reconcile_missing_bound_payload_stays_missing,
+    "bound-missing"
+);
+reconciliation!(approval_reconcile_wrong_candidate, "changed-clocks");
+reconciliation!(approval_reconcile_wrong_kind, "wrong-kind");
+reconciliation!(
+    approval_reconcile_refuses_foreign_x402_candidate,
+    "x402-subject"
+);
+reconciliation!(approval_reconcile_expired_candidate, "expired");
+reconciliation!(approval_reconcile_uses_caller_time, "caller-expired");
+reconciliation!(
+    approval_reconcile_preserves_clock_error,
+    "caller-clock-error"
+);
+reconciliation!(approval_reconcile_unreadable, "unreadable");
+reconciliation!(approval_reconcile_reopens_old_image, "before-rename");
+reconciliation!(approval_reconcile_reopens_new_image, "after-rename");
+reconciliation!(approval_reconcile_failed_reopen_stops, "reopen-fails");
+reconciliation!(
+    approval_reconcile_matching_write_failure_preserves_error,
+    "matching-write"
+);
+
 fn assert_winner(kind: ApprovedKind, canonical: bool) {
     let fx = WinnerFixture::new(kind, canonical);
     let before = std::fs::read(fx.fixture.store_path()).unwrap();
@@ -643,6 +1249,48 @@ fn caller_interval_persists_binding_expiry_after_authenticated_consent() {
     let execution_end = consent.consent.as_ref().unwrap().execution_expires_at_ms;
     assert!(fx.entry.expires_at_unix_ms < execution_end);
     inbox.remove(&fx.entry.approval_nonce).unwrap();
+    drop(inbox);
+    let path = fx.fixture.store_path();
+    let producer = ApprovalProducer::acquire(&path, ProducerWait::Once).unwrap();
+    let status = ApprovalStatus::new(&fx.window, &fx.profile);
+    let mut inserted = false;
+    let result: Result<(), WalletError> = producer.reconcile_approval(
+        &status,
+        &fx.handle,
+        &path,
+        || Ok(consent.consent.as_ref().unwrap().consent_at_ms),
+        ApprovalAttempt::Open(Ok(())),
+        Some(&fx.entry.approval_nonce),
+        false,
+        None,
+        Some((&fx.entry, &consent.facts(), &binding())),
+        || PendingApprovalStore::open(path.clone()).map_err(|error| record_error(&error)),
+        |store, _| Ok(store),
+        |_, _| {
+            inserted = true;
+            Ok(())
+        },
+        |error| record_error(&error),
+        |store, _| match validate_approval_winner(
+            store,
+            &status,
+            &fx.handle,
+            fx.expected,
+            &binding(),
+            None,
+            consent.consent.as_ref().unwrap().consent_at_ms,
+        ) {
+            Ok(_) => Ok(()),
+            Err(ApprovalWinnerError::Durable(error)) => Err(error),
+            Err(ApprovalWinnerError::Inbox(error)) => Err(record_error(&error)),
+        },
+    );
+    assert_eq!(result.unwrap_err().code(), "approval.not_found");
+    assert!(
+        !inserted,
+        "a missing payload with authenticated consent cannot be recreated"
+    );
+    let mut inbox = PendingApprovalStore::open(path).unwrap();
     inbox
         .bind_payment(
             PaymentRecoveryContext {
@@ -723,6 +1371,152 @@ fn winner_terminal_payloads_keep_typed_refusals() {
         assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
     }
 }
+
+fn missing_payload_refusal(case: &str) {
+    use stellar_agent_core::approval::store::PaymentRecoveryContext;
+    let fx = WinnerFixture::new(ApprovedKind::Payment, false);
+    let now = fx.entry.created_at_unix_ms;
+    let _clock = crate::clock::set_now_ms_for_test(now);
+    let path = fx.fixture.store_path();
+    if case != "unbound-expired" {
+        let mut inbox = PendingApprovalStore::open(path.clone()).unwrap();
+        inbox.remove(&fx.entry.approval_nonce).unwrap();
+        inbox
+            .bind_payment(
+                PaymentRecoveryContext {
+                    profile: if case == "foreign" {
+                        "foreign"
+                    } else {
+                        fx.fixture.name()
+                    },
+                    chain: fx.profile.chain_id,
+                    requirements: fx.profile.protection_requirements(),
+                    policy: &fx.fixture.current_policy(),
+                    operation: Some((
+                        *fx.handle.id().as_bytes(),
+                        fx.entry.expires_at_unix_ms + 1000,
+                    )),
+                },
+                fx.entry.clone(),
+                now,
+            )
+            .unwrap();
+        match case {
+            "expired" => assert!(matches!(
+                inbox.check_payment_recovery_at(
+                    &fx.entry.approval_nonce,
+                    fx.entry.expires_at_unix_ms
+                ),
+                Err(ApprovalError::Expired)
+            )),
+            "rejected" => {
+                inbox.reject(&fx.entry.approval_nonce, now, 1).unwrap();
+                inbox.gc_expired(now + 2).unwrap();
+            }
+            "consumed" => {
+                inbox
+                    .record_sent_consumption(
+                        &fx.entry.approval_nonce,
+                        &"01".repeat(32),
+                        stellar_agent_core::approval::ConsumedOutcome::Confirmed,
+                    )
+                    .unwrap();
+            }
+            _ => {}
+        }
+        if matches!(case, "consumed" | "collected") {
+            assert!(inbox.remove(&fx.entry.approval_nonce).unwrap());
+        }
+    }
+    if matches!(case, "unbound-expired" | "expired" | "active" | "foreign") {
+        let mut contents: toml_edit::DocumentMut =
+            std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        contents.remove("pending");
+        std::fs::write(&path, contents.to_string()).unwrap();
+    }
+    {
+        let inbox = PendingApprovalStore::open(path.clone()).unwrap();
+        assert!(inbox.get(&fx.entry.approval_nonce).is_none());
+        assert_eq!(
+            inbox.has_recovery_binding(&fx.entry.approval_nonce),
+            case != "unbound-expired",
+            "{case}: collection must retain the recovery binding"
+        );
+        let recovery = inbox.check_payment_recovery(&fx.entry.approval_nonce);
+        assert!(
+            matches!(
+                (case, &recovery),
+                ("unbound-expired", Ok(()))
+                    | ("expired" | "collected", Err(ApprovalError::Expired))
+                    | ("rejected", Err(ApprovalError::Rejected))
+                    | ("consumed", Err(ApprovalError::Consumed))
+                    | (
+                        "active" | "foreign",
+                        Err(ApprovalError::RecoveryInconsistent)
+                    )
+            ),
+            "{case}: unexpected retained binding: {recovery:?}"
+        );
+    }
+    let before = std::fs::read(&path).unwrap();
+    let window = std::fs::read(fx.window.path()).unwrap();
+    let at = if case == "unbound-expired" {
+        fx.entry.expires_at_unix_ms
+    } else {
+        now
+    };
+    let error = fx.validate(at, None).unwrap_err();
+    assert!(
+        matches!(
+            (case, &error),
+            (
+                "foreign",
+                ApprovalWinnerError::Inbox(ApprovalError::RecoveryInconsistent)
+            ) | (
+                "unbound-expired" | "expired" | "rejected" | "consumed" | "collected" | "active",
+                ApprovalWinnerError::Durable(WalletError::Approval(
+                    ApprovalFailure::NotFound { .. }
+                ))
+            )
+        ),
+        "{case}: missing payload must preserve its typed refusal: {error:?}"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(std::fs::read(fx.window.path()).unwrap(), window);
+}
+
+macro_rules! missing_payload_test {
+    ($name:ident, $case:literal) => {
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn $name() {
+            missing_payload_refusal($case);
+        }
+    };
+}
+missing_payload_test!(
+    missing_payload_with_authenticated_expiry_returns_not_found,
+    "unbound-expired"
+);
+missing_payload_test!(
+    missing_payload_with_binding_expiry_returns_not_found,
+    "expired"
+);
+missing_payload_test!(
+    missing_payload_with_binding_rejection_returns_not_found,
+    "rejected"
+);
+missing_payload_test!(
+    missing_payload_with_binding_consumption_returns_not_found,
+    "consumed"
+);
+missing_payload_test!(missing_payload_active_binding_stays_not_found, "active");
+missing_payload_test!(missing_payload_checks_binding_identity, "foreign");
+missing_payload_test!(
+    missing_payload_collected_binding_refuses_after_restart,
+    "collected"
+);
 
 #[test]
 #[serial_test::serial]

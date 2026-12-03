@@ -278,6 +278,12 @@ fn the_committed_consent_is_verified_from_the_captured_proof_after_the_commit() 
     assert_calls_in_order(
         "common/mainnet_confirm.rs",
         MAINNET_CONFIRM,
+        "fn start_integrated(",
+        &["drop(guard)", ".reconcile_approval("],
+    );
+    assert_calls_in_order(
+        "common/mainnet_confirm.rs",
+        MAINNET_CONFIRM,
         "fn commit_durable(",
         &[
             "persisted_attestation(&pending, nonce)",

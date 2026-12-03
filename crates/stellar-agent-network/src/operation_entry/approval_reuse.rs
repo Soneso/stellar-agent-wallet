@@ -1,7 +1,9 @@
 //! Producer exclusion, validated approval winners and authenticated orphan removal.
 
-use super::operation_refusal;
-use crate::policy_state::{ApprovalStatus, OperationHandle, SlotKind};
+use super::{operation_refusal, pending_approval_facts};
+use crate::policy_state::{
+    ApprovalStatus, ApprovalView, OperationHandle, SlotKind, approvals::PendingApprovalFacts,
+};
 use std::path::Path;
 use stellar_agent_core::approval::{
     ApprovalError, ApprovalKind, AttestationBinding, PendingApproval, PendingApprovalStore,
@@ -36,6 +38,8 @@ pub enum ApprovalWinnerError {
 /// Returns distinct missing, terminal, expired, inconsistent and durable failures.
 /// Recovery linkage is checked before observing or persisting binding expiry.
 /// A retained binding must match the selected nonce's caller identity first.
+/// After authenticated status and recovery identity checks, a missing payload
+/// returns `approval.not_found`, including after its waiting expiry.
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit authenticated identity and caller interval"
@@ -77,7 +81,6 @@ pub fn validate_approval_winner(
     if copies > 1 {
         return Err(Inbox(ApprovalError::RecoveryInconsistent));
     }
-    let entry = inbox.get(&record.nonce).cloned().ok_or_else(missing)?;
     inbox
         .check_payment_recovery_identity(
             &record.nonce,
@@ -87,6 +90,7 @@ pub fn validate_approval_winner(
             expected.subject,
         )
         .map_err(Inbox)?;
+    let entry = inbox.get(&record.nonce).cloned().ok_or_else(missing)?;
     inbox.check_payment_recovery(&record.nonce).map_err(Inbox)?;
     let kind = match entry.kind {
         ApprovalKind::PaymentSimulated { .. } => ApprovedKind::Payment,
@@ -171,7 +175,137 @@ fn io_error(error: std::io::Error) -> WalletError {
     })
 }
 
+/// The last effect attempted before reconciling durable and inbox state.
+pub enum ApprovalAttempt<E> {
+    /// The recorder or published admission returned, or an existing record was selected.
+    Open(Result<(), E>),
+    /// An inbox write failed and its store has been dropped.
+    InboxFailed(E),
+}
+
 impl ApprovalProducer {
+    /// Reconciles the authenticated record with the inbox under this producer guard.
+    /// Supplies every returned winner to the caller's shared-validator adapter.
+    /// Only a still-owned original candidate may fill a missing committed payload.
+    /// Published callers reserve evidence before supplying that insertion.
+    /// `now` supplies the caller's time only when checking a record before insertion.
+    /// MCP supplies its captured insertion time; CLI reads its clock at that check.
+    ///
+    /// # Errors
+    /// Returns the original attempt error when reopening fails, no competing
+    /// winner exists, or competing-winner cleanup fails. Otherwise returns
+    /// authenticated status errors through `operation_refusal`,
+    /// `approval_requires_prepared` when no record or original failure exists,
+    /// inbox open or cleanup errors, and the caller's validation error.
+    /// Filling a missing payload can also return `check_reuse` state, expiry,
+    /// origin or live-link errors, `mainnet_consent_subject` errors, or
+    /// `ApprovalError::RecoveryInconsistent` through `inbox_error` when the
+    /// original candidate's attestation, kind, subject or facts disagree.
+    /// The caller's clock failure is returned before filling a missing payload.
+    /// Insertion errors are reconciled after reopening and returned unchanged
+    /// unless a validated competing winner can be recovered.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit candidate, phase and typed store adapters"
+    )]
+    pub fn reconcile_approval<T, E: From<WalletError>>(
+        &self,
+        status: &ApprovalStatus<'_>,
+        handle: &OperationHandle,
+        path: &Path,
+        now: impl Fn() -> Result<u64, WalletError>,
+        mut attempt: ApprovalAttempt<E>,
+        nonce: Option<&str>,
+        replace: bool,
+        subject: Option<[u8; 32]>,
+        original: Option<(
+            &PendingApproval,
+            &PendingApprovalFacts,
+            &AttestationBinding<'_>,
+        )>,
+        open: impl Fn() -> Result<PendingApprovalStore, WalletError>,
+        cleanup: impl Fn(
+            PendingApprovalStore,
+            Option<&str>,
+        ) -> Result<PendingApprovalStore, WalletError>,
+        insert: impl FnOnce(PendingApprovalStore, &PendingApproval) -> Result<(), E>,
+        inbox_error: impl FnOnce(ApprovalError) -> E,
+        validate: impl FnOnce(&mut PendingApprovalStore, ApprovalView) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut insert = Some(insert);
+        let reopen = || {
+            // A vanished directory cannot contain either surviving image.
+            if let Some(parent) = path.parent() {
+                parent.metadata().map_err(io_error)?;
+            }
+            open()
+        };
+        let discard = |store, nonce, failure: Option<E>| {
+            cleanup(store, nonce).map_err(|error| failure.unwrap_or_else(|| error.into()))
+        };
+        loop {
+            let (inbox, failure) = match attempt {
+                ApprovalAttempt::Open(result) => (None, result.err()),
+                ApprovalAttempt::InboxFailed(error) => match reopen() {
+                    Ok(store) => (Some(store), Some(error)),
+                    Err(_) => return Err(error),
+                },
+            };
+            let view = status
+                .find_by_operation(handle.id())
+                .map_err(operation_refusal)?;
+            let Some(view) = view else {
+                if replace
+                    && nonce.is_some()
+                    && let Ok(store) = inbox.map_or_else(&open, Ok)
+                {
+                    let _ = discard(store, nonce, None::<E>);
+                }
+                return Err(failure.unwrap_or_else(|| super::approval_requires_prepared().into()));
+            };
+            let competing = nonce.is_some_and(|n| view.record.nonce != n);
+            if !competing && let Some(error) = failure {
+                return Err(error);
+            }
+            let mut store = inbox.map_or_else(&open, Ok)?;
+            let record = &view.record;
+            if !competing
+                && store.get(&record.nonce).is_none()
+                && !store.has_recovery_binding(&record.nonce)
+                && record.consent.is_none()
+                && let Some((entry, facts, binding)) = original
+                && record.facts() == *facts
+                && let Some(insert) = insert.take()
+            {
+                status.check_reuse(record, now()?)?;
+                let expected = subject.or_else(|| {
+                    handle
+                        .envelope_xdr()
+                        .map(stellar_agent_core::approval::subject::approval_subject_classic)
+                });
+                let subject = mainnet_consent_subject(entry, binding)?;
+                if entry.attestation_blob_b64.is_some()
+                    || entry.kind.kind_name() != facts.kind.kind_name()
+                    || Some(subject) != expected
+                    || pending_approval_facts(entry, handle, facts.kind, subject, facts.rule_ttl_ms)
+                        != *facts
+                {
+                    return Err(inbox_error(ApprovalError::RecoveryInconsistent));
+                }
+                attempt = match insert(store, entry) {
+                    Ok(()) => ApprovalAttempt::Open(Ok(())),
+                    Err(error) => ApprovalAttempt::InboxFailed(error),
+                };
+                continue;
+            }
+            let winner = validate(&mut store, view)?;
+            if competing {
+                discard(store, nonce, failure)?;
+            }
+            return Ok(winner);
+        }
+    }
+
     /// Locks the inbox sibling `<profile>.producer.lock` with private permissions.
     /// A directory-establishing inbox open may precede this call only if dropped
     /// immediately, without selection or payload writes. Hold no other locks while waiting.

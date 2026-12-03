@@ -198,6 +198,60 @@ impl Recovery {
 }
 
 impl PendingApprovalStore {
+    /// Selects the original payment payload for an exact, live recovery identity.
+    /// Returns absence only when no binding matches. The owned payload can be
+    /// used after releasing the inbox lock. This read never records expiry.
+    ///
+    /// # Errors
+    /// Refuses invalid context, inconsistent links or conventions, terminal
+    /// bindings, and times outside the retained or caller interval.
+    pub fn select_payment_recovery(
+        &self,
+        context: PaymentRecoveryContext<'_>,
+        envelope: &str,
+        (created, expires): (u64, u64),
+        subject_kind: super::super::subject::SubjectKind,
+        now: u64,
+    ) -> Result<Option<PendingApproval>, ApprovalError> {
+        let key = RecoveryKey::new(&context, envelope);
+        key.check_context(&context, created, expires)?;
+        self.validate_recovery()?;
+        let Some(binding) = self
+            .payment_recovery
+            .iter()
+            .find(|b| b.key.same_identity(&key))
+        else {
+            return Ok(None);
+        };
+        if binding.key.requirements()? != context.requirements
+            || binding.retain_until != context.operation.map_or(binding.expires, |(_, end)| end)
+        {
+            return Err(ApprovalError::RecoveryInconsistent);
+        }
+        binding.check_link(&self.entries)?;
+        binding.status()?;
+        if now < binding.created || now >= binding.expires || now < created || now >= expires {
+            return Err(ApprovalError::Expired);
+        }
+        let entry = self
+            .get(&binding.nonce)
+            .ok_or(ApprovalError::RecoveryInconsistent)?;
+        if entry.subject_kind != subject_kind
+            || matches!(
+                &entry.kind,
+                ApprovalKind::PaymentSimulated { sac_payment_context: Some(sac), .. }
+                    if sac.chain() != context.chain
+            )
+            || !matches!(
+                super::super::classic_entry_summary(&entry.kind),
+                Some(Ok(_))
+            )
+        {
+            return Err(ApprovalError::RecoveryInconsistent);
+        }
+        Ok(Some(entry.clone()))
+    }
+
     /// Validates the identity of a recovery binding for an already selected nonce.
     /// An absent binding succeeds. A binding without an operation compares only
     /// profile, chain and subject. This read selects no payload and changes no state.
@@ -509,9 +563,8 @@ impl PendingApprovalStore {
     /// the same key refuses: its entry is recoverable work of an earlier
     /// write, which this entry never replaces.
     ///
-    /// The MCP payment producer calls this after the entry's durable record
-    /// reserves its consent evidence; other callers use
-    /// [`Self::recover_payment`].
+    /// Published MCP payments select retained work first and call this only
+    /// for a fresh entry after its durable record reserves consent evidence.
     ///
     /// # Errors
     /// [`ApprovalError::RecoveryInconsistent`] for a retained binding of the

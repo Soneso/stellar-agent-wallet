@@ -65,7 +65,13 @@ mod producers {
 
     /// A producer write of an unpublished kind that stores its entry in one
     /// step through `F`; the published route, which builds first, never runs it.
-    pub(super) struct Persist<F>(pub(super) F);
+    pub(super) struct Persist<F>(std::cell::RefCell<Option<F>>);
+
+    impl<F> Persist<F> {
+        pub(super) fn new(write: F) -> Self {
+            Self(std::cell::RefCell::new(Some(write)))
+        }
+    }
 
     impl<F, E> super::super::business_entry::InboxWrite for Persist<F>
     where
@@ -80,15 +86,16 @@ mod producers {
             panic!("an unpublished fixture write is never built alone")
         }
 
-        fn insert(self, _: PendingApproval) -> Result<PendingApproval, E> {
+        fn insert(&self, _: PendingApproval) -> Result<PendingApproval, E> {
             panic!("an unpublished fixture write is never inserted alone")
         }
 
-        fn persist(
-            self,
+        fn persist_candidate(
+            &self,
             _: Option<&stellar_agent_core::approval::ClassicIntent>,
+            _: &mut Option<PendingApproval>,
         ) -> Result<PendingApproval, E> {
-            (self.0)()
+            (self.0.borrow_mut().take().unwrap())()
         }
     }
 
@@ -824,7 +831,7 @@ mod producers {
             None,
             ApprovedKind::Claim,
             PolicyDecision::RequireApproval,
-            |_now| Persist(|| panic!("missing handle must refuse before insertion")),
+            |_now| Persist::new(|| panic!("missing handle must refuse before insertion")),
         );
         assert_eq!(
             result.unwrap_err().code(),
@@ -836,7 +843,7 @@ mod producers {
             Some(&handle),
             ApprovedKind::Claim,
             PolicyDecision::RequireApproval,
-            |_now| Persist(|| Err("fixture insertion failure".to_owned())),
+            |_now| Persist::new(|| Err("fixture insertion failure".to_owned())),
         );
         let super::super::common::ToolError::Protocol(error) = result.unwrap_err() else {
             panic!("insertion keeps its protocol channel")
@@ -853,7 +860,7 @@ mod producers {
                 ApprovedKind::Claim,
                 PolicyDecision::RequireApproval,
                 |_now| {
-                    Persist(|| {
+                    Persist::new(|| {
                         let mut inbox = PendingApprovalStore::open(store_path(&run.f)).unwrap();
                         inbox.insert(winner.clone(), now_ms()).unwrap();
                         inbox.insert(loser.clone(), now_ms()).unwrap();
@@ -897,7 +904,7 @@ mod producers {
                 Some(&invalid_handle),
                 ApprovedKind::Claim,
                 PolicyDecision::RequireApproval,
-                |_now| Persist(|| Ok(invalid)),
+                |_now| Persist::new(|| Ok(invalid)),
             )
             .unwrap_err();
         let result = wire(&error.into_result().unwrap());
@@ -929,7 +936,7 @@ mod producers {
                 None,
                 ApprovedKind::Claim,
                 PolicyDecision::RequireApproval,
-                |_now| Persist(|| Ok(loser.clone())),
+                |_now| Persist::new(|| Ok(loser.clone())),
             )
             .unwrap();
         assert_eq!(
@@ -1282,8 +1289,9 @@ mod producers {
     /// A published open keeps the prepared decision. A published retry
     /// reacquires the committed record's slot at capacity and answers with
     /// the same approval block. It refuses before exposure when the scope is
-    /// unproven, answers `approval.not_found` for a missing linked entry, and
-    /// answers `approval.revoked` for a revoked record. A conflicting open reserves and answers with the winner,
+    /// unproven, answers `approval.not_found` for a live record's missing entry
+    /// even with a retained binding, and answers `approval.revoked` for a revoked
+    /// record. A conflicting open reserves and answers with the winner,
     /// never storing the loser. A 300-second payment request whose signed
     /// interval the operation deadline shortens reserves that interval.
     #[tokio::test]
@@ -1989,7 +1997,7 @@ mod producers {
                 Some(handle),
                 PolicyDecision::RequireApproval,
                 (entry.created_at_unix_ms, entry.expires_at_unix_ms),
-                |_now| Persist(persist),
+                |_now| Persist::new(persist),
             )
         }
 
@@ -2943,7 +2951,7 @@ fn recorded_fresh_entry(run: &ClassicRun) -> (serde_json::Value, PendingApproval
             stellar_agent_core::approval::witness::ApprovedKind::Payment,
             stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
             |_now| {
-                producers::Persist(|| {
+                producers::Persist::new(|| {
                     PendingApprovalStore::open(store_path(&run.f))
                         .unwrap()
                         .insert(entry.clone(), now_ms())

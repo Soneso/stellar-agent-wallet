@@ -13,7 +13,7 @@ use super::consent::{OperatorRowSink, acquire_operator_row_sink, consent_outbox}
 use super::mainnet_presence::acquire_mainnet_presence;
 use std::io::Write;
 use std::path::Path;
-use stellar_agent_core::audit_log::{EvidenceReservation, PolicyDecision};
+use stellar_agent_core::audit_log::{AuditOutbox, EvidenceReservation, PolicyDecision};
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::{
     approval::{
@@ -49,8 +49,9 @@ use stellar_agent_core::{
 };
 use stellar_agent_network::mainnet::authority::{AuthorityRefusal, MainnetAuthority};
 use stellar_agent_network::operation_entry::{
-    ConsentAdmission, approval_requires_prepared, commit_consent, consent_completion,
-    operation_refusal, pending_approval_facts, persisted_attestation,
+    ApprovalAttempt, ApprovalWinnerError, ConsentAdmission, approval_requires_prepared,
+    commit_consent, consent_completion, operation_refusal, pending_approval_facts,
+    persisted_attestation,
 };
 use stellar_agent_network::policy_state::approvals::{
     consent_evidence_time_floor, delivery_enforced,
@@ -618,38 +619,24 @@ fn start_integrated(
     let outbox = consent_outbox(profile, name)?;
     #[cfg(test)]
     tests::producer_stage("selected");
-    let present = |record: &stellar_agent_network::policy_state::WireApproval,
-                   reservation: &EvidenceReservation| {
-        #[cfg(test)]
-        tests::producer_stage("present");
-        let mut pending = open_store(store_path)?;
-        match pending.get(&record.nonce) {
-            Some(_) => {}
-            None if record.facts() == *facts => {
-                pending =
-                    remove_orphans(&producer, pending, &status, handle, facts, context, None)?;
-                let created = entry.created_at_unix_ms;
-                pending.insert(entry, created).map_err(store_error)?;
-            }
-            None => {
-                return Err(WalletError::Approval(ApprovalFailure::NotFound {
-                    detail: "the operation's approval entry is gone; prepare the operation \
-                             again under a new --business-id"
-                        .to_owned(),
-                }));
-            }
-        }
-        let start = linked_durable_start(&mut pending, context, handle, facts)?;
-        Ok((start, reservation.clone()))
+    let reacquire = |record: &stellar_agent_network::policy_state::WireApproval,
+                     outbox: &AuditOutbox| {
+        ConsentAdmission::reacquire(
+            &window,
+            profile,
+            record.operation_id,
+            &record.facts(),
+            outbox,
+        )
     };
-    match acquire_operator_row_sink(profile, name)? {
+    let admitted = (|| match acquire_operator_row_sink(profile, name)? {
         OperatorRowSink::Writer(writer) => {
             let mut guard = writer.lock().map_err(|_| {
                 WalletError::from(ValidationError::AuditWriterOpenFailed {
                     profile: name.to_owned(),
                 })
             })?;
-            let (record, reservation) = ConsentAdmission {
+            let result = ConsentAdmission {
                 store: &window,
                 profile,
                 writer: &mut guard,
@@ -672,9 +659,9 @@ fn start_integrated(
                     .map_err(operation_refusal)
                 },
                 |record, reservation| Ok((record.clone(), reservation.clone())),
-            )?;
+            );
             drop(guard);
-            present(&record, &reservation)
+            result
         }
         OperatorRowSink::Outbox(outbox) => {
             let record = status
@@ -687,16 +674,44 @@ fn start_integrated(
                     )
                 })?
                 .record;
-            let reservation = ConsentAdmission::reacquire(
-                &window,
-                profile,
-                record.operation_id,
-                &record.facts(),
-                &outbox,
-            )?;
-            present(&record, &reservation)
+            let reservation = reacquire(&record, &outbox)?;
+            Ok((record, reservation))
         }
-    }
+    })();
+    #[cfg(test)]
+    tests::producer_stage("present");
+    let mut reserved = None;
+    let attempt = ApprovalAttempt::Open(admitted.map(|slot| reserved = Some(slot)));
+    let binding = AttestationBinding::new(name, profile.chain_id.caip2_str());
+    let cleanup = |store, nonce: Option<&str>| {
+        remove_orphans(&producer, store, &status, handle, facts, context, nonce)
+    };
+    let (start, view) = producer.reconcile_approval(
+        &status,
+        handle,
+        store_path,
+        clock_now,
+        attempt,
+        None,
+        true,
+        None,
+        Some((&entry, facts, &binding)),
+        || open_store(store_path),
+        cleanup,
+        |store, entry| {
+            cleanup(store, None)?
+                .insert(entry.clone(), entry.created_at_unix_ms)
+                .map_err(store_error)
+        },
+        |error| cli_winner_refusal(ApprovalWinnerError::Inbox(error)),
+        |store, view| Ok((linked_durable_start(store, context, handle, facts)?, view)),
+    )?;
+    drop(entry);
+    let reservation = match reserved {
+        Some((record, reservation)) if record.id == view.record.id => reservation,
+        _ => reacquire(&view.record, &outbox)?,
+    };
+    Ok((start, reservation))
 }
 
 /// Reads the durable record of `handle`'s operation and, without one, parks
@@ -726,43 +741,54 @@ fn start_durable(
     if handle.state() != OperationState::Prepared {
         return Err(approval_requires_prepared());
     }
-    let nonce = entry.approval_nonce.clone();
-    let created = entry.created_at_unix_ms;
-    {
-        let mut store = remove_orphans(
-            &producer,
-            open_store(store_path)?,
-            &status,
-            handle,
-            facts,
-            context,
-            None,
-        )?;
-        store.insert(entry, created).map_err(store_error)?;
-    }
-    let opened = approval_step(context, |recorder| {
-        recorder
-            .open_pending(handle.id(), facts, prepared)
-            .map_err(operation_refusal)
+    let cleanup = |store, nonce: Option<&str>| {
+        remove_orphans(&producer, store, &status, handle, facts, context, nonce)
+    };
+    let insert = |mut store: PendingApprovalStore| {
+        store
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .map_err(store_error)
+    };
+    let mut nonce = None;
+    let stored = cleanup(open_store(store_path)?, None).and_then(|store| {
+        nonce = Some(entry.approval_nonce.as_str());
+        insert(store)
     });
-    if let Err(error) = opened {
-        let linked = status.find_by_operation(handle.id());
-        if matches!(&linked, Ok(view) if view.as_ref().is_none_or(|v| v.record.nonce != nonce))
-            && let Ok(store) = open_store(store_path)
-        {
-            let _ = remove_orphans(
-                &producer,
-                store,
-                &status,
-                handle,
-                facts,
-                context,
-                Some(&nonce),
-            );
+    let attempt = match stored {
+        Ok(()) => {
+            #[cfg(test)]
+            tests::producer_stage("parked");
+            ApprovalAttempt::Open(approval_step(context, |recorder| {
+                recorder
+                    .open_pending(handle.id(), facts, prepared)
+                    .map(drop)
+                    .map_err(operation_refusal)
+            }))
         }
-        return Err(error);
-    }
-    linked_durable_start(&mut open_store(store_path)?, context, handle, facts)
+        Err(error) => ApprovalAttempt::InboxFailed(error),
+    };
+    let binding = AttestationBinding::new(
+        context.profile_name(),
+        context.profile().chain_id.caip2_str(),
+    );
+    let winner = producer.reconcile_approval(
+        &status,
+        handle,
+        store_path,
+        clock_now,
+        attempt,
+        nonce,
+        true,
+        None,
+        Some((&entry, facts, &binding)),
+        || open_store(store_path),
+        cleanup,
+        |store, _| insert(store),
+        |error| cli_winner_refusal(ApprovalWinnerError::Inbox(error)),
+        |store, _| linked_durable_start(store, context, handle, facts),
+    );
+    drop(entry);
+    winner
 }
 
 /// Maps shared validation to CLI refusals and missing-payload guidance.
@@ -792,7 +818,16 @@ fn linked_durable_start(
         None,
         clock_now()?,
     )
-    .map_err(|error| match error {
+    .map_err(cli_winner_refusal)?;
+    Ok(if linked.attestation_blob_b64.is_some() {
+        DurableStart::Recover(linked.approval_nonce)
+    } else {
+        DurableStart::Ceremony(Box::new(linked))
+    })
+}
+
+fn cli_winner_refusal(error: ApprovalWinnerError) -> WalletError {
+    match error {
         stellar_agent_network::operation_entry::ApprovalWinnerError::Durable(
             WalletError::Approval(ApprovalFailure::NotFound { .. }),
         ) => WalletError::Approval(ApprovalFailure::NotFound {
@@ -809,12 +844,7 @@ fn linked_durable_start(
         stellar_agent_network::operation_entry::ApprovalWinnerError::Inbox(error) => {
             store_error(error)
         }
-    })?;
-    Ok(if linked.attestation_blob_b64.is_some() {
-        DurableStart::Recover(linked.approval_nonce)
-    } else {
-        DurableStart::Ceremony(Box::new(linked))
-    })
+    }
 }
 
 /// Delegates classification under the guard with this caller's kind and convention.

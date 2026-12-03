@@ -850,7 +850,7 @@ impl WalletServer {
                 .clock
                 .now_unix_ms()
                 .map_err(approval_storage_error)
-                .and_then(|now| super::business_entry::InboxWrite::persist(write(now), None))
+                .and_then(|now| super::business_entry::InboxWrite::persist(&write(now), None))
             {
                 Ok(entry) => entry,
                 Err(error) => return payment_recovery_refusal(&error, &profile, GATED_CREATE),
@@ -1006,13 +1006,9 @@ impl PaymentLedgerFacts {
 }
 
 /// The inbox write of a payment approval, direct or toolset as `queue` names.
-/// Its persist reuses or creates the entry with the recovery binding `queue`
-/// selects. A published consent, which runs only on mainnet under a verified
-/// policy, builds the entry first and binds it only after its
-/// record reserves. A retained recovery binding of the same payment without
-/// a durable record is therefore found only after the new record opens and
-/// reserves: the bind refuses, the call answers `approval.entry_inconsistent`,
-/// and the new record keeps its reservation.
+/// A published payment selects the exact retained binding before building or
+/// opening. Only a fresh candidate is bound after its record reserves evidence.
+/// Selection, construction and insertion use the producer's captured `now_ms`.
 pub(crate) struct PaymentWrite<'a> {
     pub(crate) now_ms: u64,
     pub(crate) server: &'a WalletServer,
@@ -1023,8 +1019,52 @@ pub(crate) struct PaymentWrite<'a> {
     pub(crate) queue: PaymentQueue,
 }
 
+impl PaymentWrite<'_> {
+    fn recovery_context(&self) -> Result<PaymentRecoveryContext<'_>, ApprovalError> {
+        let requirements = self.server.security_profile().protection_requirements();
+        if requirements.chain() != self.server.context.chain_id {
+            return Err(ApprovalError::InvalidEntry {
+                detail: "payment recovery chain disagrees with stored profile".to_owned(),
+            });
+        }
+        let policy =
+            self.server
+                .verified_policy
+                .as_deref()
+                .ok_or_else(|| ApprovalError::InvalidEntry {
+                    detail: "payment recovery requires a verified policy".to_owned(),
+                })?;
+        Ok(PaymentRecoveryContext {
+            profile: self.profile_name,
+            chain: self.server.context.chain_id,
+            requirements,
+            policy,
+            operation: match self.queue {
+                PaymentQueue::Direct(operation) | PaymentQueue::Toolset(operation) => operation,
+            },
+        })
+    }
+}
+
 impl super::business_entry::InboxWrite for PaymentWrite<'_> {
     type Error = ApprovalError;
+
+    fn select(
+        &self,
+        path: &std::path::Path,
+        intent: Option<&stellar_agent_core::approval::ClassicIntent>,
+    ) -> Result<Option<PendingApproval>, ApprovalError> {
+        let context = self.recovery_context()?;
+        let now = self.now_ms;
+        open_with_retry(path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)?
+            .select_payment_recovery(
+                context,
+                self.envelope_xdr,
+                self.interval,
+                payment_subject_kind(intent),
+                now,
+            )
+    }
 
     fn build(
         &self,
@@ -1048,20 +1088,8 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
         Ok(entry)
     }
 
-    fn insert(self, entry: PendingApproval) -> Result<PendingApproval, ApprovalError> {
-        let requirements = self.server.security_profile().protection_requirements();
-        if requirements.chain() != self.server.context.chain_id {
-            return Err(ApprovalError::InvalidEntry {
-                detail: "payment recovery chain disagrees with stored profile".to_owned(),
-            });
-        }
-        let policy =
-            self.server
-                .verified_policy
-                .as_deref()
-                .ok_or_else(|| ApprovalError::InvalidEntry {
-                    detail: "payment recovery requires a verified policy".to_owned(),
-                })?;
+    fn insert(&self, entry: PendingApproval) -> Result<PendingApproval, ApprovalError> {
+        let context = self.recovery_context()?;
         let directory = self
             .server
             .resolve_approval_dir()
@@ -1072,34 +1100,17 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
             DEFAULT_RETRY_ATTEMPTS,
             DEFAULT_RETRY_BACKOFF,
         )?;
-        let now_ms = self.now_ms;
-        store.bind_payment(
-            PaymentRecoveryContext {
-                profile: self.profile_name,
-                chain: self.server.context.chain_id,
-                requirements,
-                policy,
-                operation: match self.queue {
-                    PaymentQueue::Direct(operation) | PaymentQueue::Toolset(operation) => operation,
-                },
-            },
-            entry,
-            now_ms,
-        )
+        store.bind_payment(context, entry, self.now_ms)
     }
 
-    fn persist(
-        self,
+    fn persist_candidate(
+        &self,
         intent: Option<&stellar_agent_core::approval::ClassicIntent>,
+        _candidate: &mut Option<PendingApproval>,
     ) -> Result<PendingApproval, ApprovalError> {
         // The store builds a new entry under its lock, or reuses the one its
         // recovery binding names, so the entry cannot be staged here; the
         // store records the subject kind on a new entry.
-        let subject_kind = if intent.is_some() {
-            SubjectKind::IntentDigest
-        } else {
-            SubjectKind::EnvelopeText
-        };
         self.server.persist_pay_pending_approval_at(
             self.envelope_xdr,
             self.interval.0,
@@ -1107,9 +1118,19 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
             self.profile_name,
             self.request,
             self.queue,
-            subject_kind,
+            payment_subject_kind(intent),
             self.now_ms,
         )
+    }
+}
+
+fn payment_subject_kind(
+    intent: Option<&stellar_agent_core::approval::ClassicIntent>,
+) -> SubjectKind {
+    if intent.is_some() {
+        SubjectKind::IntentDigest
+    } else {
+        SubjectKind::EnvelopeText
     }
 }
 
@@ -3103,6 +3124,233 @@ pub(crate) mod tests {
 
     use super::*;
     use stellar_xdr::{Hash, StringM};
+
+    #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
+    fn published_payment_selection(toolset: bool, mode: &str) {
+        use crate::tools::business_entry::InboxWrite;
+        use std::cell::Cell;
+        use stellar_agent_core::approval::PendingApprovalStore;
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::audit_log::{AuditWriterRegistry, PolicyDecision};
+        use stellar_agent_network::policy_state::{
+            ApprovalStatus, BusinessId, IntentSlot, OpenOutcome, OpenRequest, OperationAudit,
+            OperationKind, OperationRecorder, OperationTool,
+            approvals::ConsentEvidenceEnforcementGuard,
+        };
+
+        struct Counted<'a> {
+            write: PaymentWrite<'a>,
+            effects: &'a Cell<(usize, usize)>,
+        }
+        impl InboxWrite for Counted<'_> {
+            type Error = ApprovalError;
+            fn select(
+                &self,
+                path: &std::path::Path,
+                intent: Option<&stellar_agent_core::approval::ClassicIntent>,
+            ) -> Result<Option<PendingApproval>, ApprovalError> {
+                self.write.select(path, intent)
+            }
+            fn build(
+                &self,
+                intent: Option<&stellar_agent_core::approval::ClassicIntent>,
+            ) -> Result<PendingApproval, ApprovalError> {
+                let (builds, writes) = self.effects.get();
+                self.effects.set((builds + 1, writes));
+                self.write.build(intent)
+            }
+            fn insert(&self, entry: PendingApproval) -> Result<PendingApproval, ApprovalError> {
+                let (builds, writes) = self.effects.get();
+                self.effects.set((builds, writes + 1));
+                self.write.insert(entry)
+            }
+        }
+        let fixture = MainnetConsentFixture::new("published-recovery");
+        AuditWriterRegistry::remove_for_test(fixture.name());
+        let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
+        use base64::Engine as _;
+        keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+            .unwrap()
+            .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([4_u8; 32]))
+            .unwrap();
+        let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
+        let _published = ConsentEvidenceEnforcementGuard::new(
+            fixture.name(),
+            stellar_agent_core::approval::witness::ApprovedKind::Payment,
+        );
+        server.set_payment_recovery_policy_for_test(fixture.current_policy());
+        let policy = fixture.current_policy();
+        let mut original = fixture.payment(60_000);
+        original.reason = Some("original request".into());
+        let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
+            envelope_xdr_b64: envelope,
+            ..
+        } = &original.kind
+        else {
+            unreachable!()
+        };
+        struct Rows;
+        impl OperationAudit for Rows {
+            fn append(
+                &mut self,
+                _: stellar_agent_core::audit_log::AuditEntry,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let OpenOutcome::New(handle) = OperationRecorder::new(
+            &server.window_store,
+            server.security_profile(),
+            &mut Rows,
+            "payment",
+        )
+        .open(&OpenRequest {
+            business_id: Some(BusinessId::parse("retained-payment").unwrap()),
+            tool: OperationTool::StellarPay,
+            kind: OperationKind::Pay,
+            intent: IntentSlot::Envelope {
+                intent_digest: [9; 32],
+                unsigned_envelope_sha256:
+                    stellar_agent_core::approval::subject::approval_subject_classic(envelope),
+                max_time: 0,
+            },
+            envelope_xdr: Some(envelope.clone()),
+            prepared_decision: None,
+            rule_ttl_ms: Some(300_000),
+        })
+        .unwrap() else {
+            unreachable!()
+        };
+        let operation = Some((*handle.id().as_bytes(), handle.waiting_expires_at_ms()));
+        let now = if mode == "expired" {
+            original.expires_at_unix_ms
+        } else {
+            original.created_at_unix_ms + 1
+        };
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let clock_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_reads = clock_reads.clone();
+        server.set_clock_for_test(std::sync::Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || {
+                assert_eq!(
+                    observed_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "selection, insertion and validation share the captured payment time"
+                );
+                Ok(now)
+            }),
+        ));
+        let path = server
+            .resolve_approval_dir()
+            .unwrap()
+            .join(format!("{}.toml", fixture.name()));
+        let context = PaymentRecoveryContext {
+            profile: fixture.name(),
+            chain: server.context.chain_id,
+            requirements: server.security_profile().protection_requirements(),
+            policy: &policy,
+            operation,
+        };
+        if mode != "fresh" {
+            PendingApprovalStore::open(path.clone())
+                .unwrap()
+                .bind_payment(context, original.clone(), original.created_at_unix_ms)
+                .unwrap();
+        }
+        let before = std::fs::read(&path).ok();
+        let window_before = std::fs::read(server.window_store.path()).unwrap();
+        let effects = Cell::new((0, 0));
+        let request = stellar_agent_core::policy::ApprovalRequest::new("retry".into(), 5)
+            .with_reason("retry request".into());
+        let interval = (now, now + 5_000);
+        let write = |now_ms| {
+            assert_eq!(now_ms, now, "the writer receives the captured payment time");
+            Counted {
+                effects: &effects,
+                write: PaymentWrite {
+                    now_ms,
+                    server: &server,
+                    envelope_xdr: envelope,
+                    interval,
+                    profile_name: fixture.name(),
+                    request: &request,
+                    queue: if toolset {
+                        PaymentQueue::Toolset(operation)
+                    } else {
+                        PaymentQueue::Direct(operation)
+                    },
+                },
+            }
+        };
+        let result = server.payment_pending_approval(
+            Some(&handle),
+            PolicyDecision::RequireApproval,
+            interval,
+            write,
+        );
+        assert_eq!(clock_reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let status = ApprovalStatus::new(&server.window_store, server.security_profile());
+        let record = status.find_by_operation(handle.id()).unwrap();
+        if mode == "expired" {
+            assert!(
+                matches!(result, Ok(Err(ApprovalError::Expired))),
+                "{result:?}"
+            );
+            assert_eq!(effects.get(), (0, 0));
+            assert!(record.is_none());
+            assert_eq!(
+                std::fs::read(server.window_store.path()).unwrap(),
+                window_before
+            );
+            assert_eq!(std::fs::read(path).ok(), before);
+            return;
+        }
+        assert!(
+            matches!(&result, Ok(Ok(_))),
+            "published selection returns its validated payment: {result:?}"
+        );
+        let entry = result.unwrap().unwrap();
+        assert_eq!(entry.approval_nonce, record.unwrap().record.nonce);
+        if mode == "fresh" {
+            assert_eq!(effects.get(), (1, 1));
+            assert_eq!(entry.reason.as_deref(), Some("retry request"));
+        } else {
+            assert_eq!(effects.get(), (0, 0));
+            assert_eq!(
+                serde_json::to_value(entry).unwrap(),
+                serde_json::to_value(original).unwrap()
+            );
+            assert_eq!(std::fs::read(path).ok(), before);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn published_direct_selects_original_payment() {
+        published_payment_selection(false, "retained");
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn published_toolset_selects_original_payment() {
+        published_payment_selection(true, "retained");
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn published_payment_refuses_expired_recovery_before_open() {
+        published_payment_selection(true, "expired");
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn published_payment_absence_builds_and_binds_once() {
+        published_payment_selection(false, "fresh");
+    }
 
     #[tokio::test]
     #[serial_test::serial(keyring)]

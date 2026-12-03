@@ -1305,6 +1305,41 @@ fn cli_and_mcp_producers_converge_under_one_guard() {
 
 #[test]
 #[serial_test::serial]
+fn ordinary_cli_conflicting_open_reuses_committed_winner() {
+    let (fixture, context, envelope) = confirmation_fixture("cli-open-conflict");
+    let handle = prepared_operation(&context, "cli-conflict", &envelope);
+    let summary = MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+    let winner = summary.pending("1000".into(), 300_000).unwrap();
+    let mut candidate = summary.pending("2000".into(), 300_000).unwrap();
+    candidate.attestation_blob_b64 = Some("retained-loser".into());
+    let facts = |entry| pending_approval_facts(
+        entry, &handle, summary.kind, approval_subject_classic(&envelope), 300_000,
+    );
+    let win_facts = facts(&winner);
+    let candidate_facts = facts(&candidate);
+    let profile = context.profile().clone();
+    let operation = handle.id();
+    let path = fixture.store_path();
+    let target = path.clone();
+    let win_entry = winner.clone();
+    PRODUCER_STAGE.with_borrow_mut(|hook| *hook = Some(Box::new(move |stage| {
+        assert_eq!(stage, "parked");
+        open_store(&target).unwrap().insert(win_entry.clone(), win_entry.created_at_unix_ms).unwrap();
+        let window = PersistedWindowStore::for_profile("cli-open-conflict");
+        ApprovalRecorder::new(&window, &profile, &mut NoRows, "competing")
+            .open_pending(operation, &win_facts, PolicyDecision::RequireApproval).unwrap();
+    })));
+    let result = start_durable(&context, &path, &handle, candidate.clone(), &candidate_facts, PolicyDecision::RequireApproval);
+    PRODUCER_STAGE.with_borrow_mut(|hook| *hook = None);
+    let Ok(DurableStart::Ceremony(selected)) = result else { panic!("ordinary CLI must return the authenticated competing winner") };
+    assert_eq!(selected.approval_nonce, winner.approval_nonce);
+    let inbox = open_store(&path).unwrap();
+    assert_eq!(serde_json::to_value(inbox.get(&candidate.approval_nonce)).unwrap(),
+               serde_json::to_value(Some(candidate)).unwrap());
+}
+
+#[test]
+#[serial_test::serial]
 fn both_cli_fresh_winners_validate_the_persisted_payload() {
     for integrated in [false, true] {
         let (fixture, context, envelope) =
@@ -1360,6 +1395,28 @@ fn cli_outbox_refuses_revoked_before_reacquisition() {
 #[serial_test::serial]
 fn cli_outbox_refuses_expired_before_reacquisition() {
     assert_outbox_refuses_before_reacquisition(true);
+}
+
+#[test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+fn integrated_admission_preserves_expiry_without_payload() {
+    let (fixture, context, envelope) = confirmation_fixture("expired-admission");
+    let handle = prepared_operation(&context, "expired", &envelope);
+    let summary = MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+    let entry = summary.pending("1000".into(), 300_000).unwrap();
+    let facts = pending_approval_facts(&entry, &handle, summary.kind, approval_subject_classic(&envelope), 300_000);
+    let window = PersistedWindowStore::for_profile(context.profile_name());
+    ApprovalRecorder::new(&window, context.profile(), &mut NoRows, "expired")
+        .open_pending(handle.id(), &facts, PolicyDecision::RequireApproval).unwrap();
+    let mut candidate = entry.clone();
+    candidate.approval_nonce = "unpersisted-candidate".into();
+    let candidate_facts = pending_approval_facts(&candidate, &handle, summary.kind, approval_subject_classic(&envelope), 300_000);
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(entry.expires_at_unix_ms);
+    let result = start_integrated(&context, &fixture.store_path(), &handle, candidate, &candidate_facts, PolicyDecision::RequireApproval);
+    let Err(error) = result else { panic!("expired admission refuses") };
+    assert_eq!(error.code(), "approval.expired");
+    assert!(inbox(&fixture).is_empty());
 }
 
 fn assert_outbox_refuses_before_reacquisition(expired: bool) {

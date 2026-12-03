@@ -1202,6 +1202,21 @@ fn rule_create_audit_writer_routes_through_the_keyed_preflight() {
 /// counterparty between the two. Neither path builds a handle of its own.
 #[test]
 fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the_signer() {
+    let pay = include_str!("../../src/tools/pay.rs");
+    for (function, queue) in [
+        ("async fn queue_toolset_payment(", "PaymentQueue::Toolset"),
+        (
+            "pub(crate) async fn stellar_pay_impl(",
+            "PaymentQueue::Direct",
+        ),
+    ] {
+        assert_calls_in_order(
+            "pay.rs",
+            pay,
+            function,
+            &[queue, "payment_pending_approval("],
+        );
+    }
     assert_called_between(
         "mpp.rs",
         include_str!("../../src/tools/mpp.rs"),

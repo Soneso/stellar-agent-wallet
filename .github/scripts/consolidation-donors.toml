@@ -7,6 +7,7 @@ landed = [
   "approval-consumption-store",
   "approval-producer-exclusion",
   "approval-recovery-migration",
+  "approval-reuse-orphans",
   "approval-winner-validation",
   "audit-acquisition-core",
   "chain-aware-endpoint-probes",
@@ -207,8 +208,8 @@ scanner = [
 # inline module block. Each row names the file Rust loads and its class.
 module_form = [
   {file = "crates/stellar-agent-cli/src/commands/approve/run.rs", line = 1719, target = "crates/stellar-agent-cli/src/commands/approve/run/tests/durable/publication.rs", class = "test"},
-  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1226, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
-  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1228, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1256, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1258, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
   {file = "crates/stellar-agent-mpp/src/store.rs", line = 1801, target = "crates/stellar-agent-mpp/src/store/tests/generation.rs", class = "test"},
   {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6943, target = "crates/stellar-agent-network/src/policy_state/operations/tests/ephemeral.rs", class = "test"},
   {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 6944, target = "crates/stellar-agent-network/src/policy_state/operations/tests/progress.rs", class = "test"},
@@ -679,10 +680,13 @@ owner = "approval-reuse-orphans"
 deletes = "execution-approval-wrapper-removal"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/common/mainnet_confirm.rs:1-1198", "crates/stellar-agent-mcp/src/tools/business_entry.rs:1-1724"]
-symbols = []
-scope = ["crates/stellar-agent-cli/src/common/mainnet_confirm.rs", "crates/stellar-agent-mcp/src/tools/business_entry.rs"]
-reason = "Browser and MCP response handling are retained."
-pending_expansion = "Unresolved: the local orphan, reuse and store-transition bodies, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+symbols = ["start_integrated", "start_durable", "linked_durable_start", "remove_orphans", "approval_io", "producer_lock", "open_inbox", "linked_entry", "linked_entry_in", "Unlinked", "InboxWrite", "Staged", "x402_pending_approval", "classic_pending_approval", "payment_pending_approval", "linked_payment", "start_approval", "approval_facts", "admit_approval"]
+scope = ["crates/stellar-agent-cli/src/common/mainnet_confirm.rs", "crates/stellar-agent-mcp/src/tools/business_entry.rs", "crates/stellar-agent-mcp/src/tools/pay.rs", "crates/stellar-agent-core/src/approval/store/recovery.rs", "crates/stellar-agent-network/src/operation_entry.rs", "crates/stellar-agent-network/src/operation_entry/approval_reuse.rs"]
+single = "reconcile_approval"
+retain = ["fn start_integrated", "fn start_durable", "fn start_approval"]
+delegates_to = ".reconcile_approval"
+sequences = [["pending.get(&record.nonce)", "record.facts()", "pending.insert"], ["status.find_by_operation", "view.record.nonce", "cleanup"], ["view.record.nonce", "write.insert", "linked"]]
+reason = "Both CLI starts and every durable MCP mode delegate reconciliation. Surface adapters keep admission, browser and response handling; the guard, classifier and validator donors check their own shared bodies."
 
 [[donor]]
 key = "approval-producer-guard"

@@ -452,16 +452,23 @@ recorded on that approval stays unchanged.
 A preparation retried before the retained approval interval starts leaves the inbox unchanged.
 `stellar_create_account`, `stellar_claim`, `stellar_trustline`, and both x402 tools return `approval.expired`.
 `stellar_pay` returns `policy.approval_required`.
+For published Direct and Toolset payments, an interrupted preparation that
+keeps the exact recovery binding reuses its original payload before opening
+or reserving. An expired or inconsistent match refuses before either step.
+Within the same invocation, only its original complete candidate may fill a
+missing committed payload, and only when all its facts match the authenticated record.
 The preparation may issue a new protocol nonce for committing that envelope.
 A preparation tries the approval producer lock five times, with 20 milliseconds
 between attempts. If it stays held, preparation refuses with
 `approval.writer_locked`; retry with the same `business_id`.
-When the operation's linked approval entry is gone, the preparation refuses
-with `approval.not_found` and, except in the case below, the business id
+On a later preparation, authenticated status and recovery identity checks precede payload lookup.
+A missing or collected linked approval refuses with `approval.not_found`, including after its waiting expiry.
+Except in the case below, the business id
 ends; prepare the operation again under a new `business_id`.
 A payment whose own rules allow it, and whose lost entry is the outer toolset
 approval, still completes by a direct `stellar_pay_commit`. Its toolset
-preparation refuses with `approval.not_found`, and its toolset commit too
+preparation of a live approval refuses
+with `approval.not_found`, and its toolset commit too
 while the running server holds its nonce; after a restart that commit refuses
 with `nonce.expired`. A record a toolset preparation opened needs the stored
 envelope, a live nonce and its expiry for the direct commit; a direct
@@ -472,11 +479,13 @@ Direct preparation needs a signed, verified policy to queue a new payment
 approval. Without one, a policy-required toolset approval queues an entry with no
 recovery binding.
 
-Expired, rejected, consumed, or collected approvals retain their refusal while
-their recovery binding remains stored. A recorded terminal state stays terminal
+For retained payloads, expired, rejected, or consumed approvals keep their
+refusal while their recovery binding remains stored. A missing or collected
+linked mainnet payload follows the `approval.not_found` rule above. An off-mainnet
+binding marked collected retains its expiry refusal. A recorded terminal state stays terminal
 if the clock moves backward. Mainnet bindings last through the operation's
 waiting window; completed operations use their stored replay response.
-Off-mainnet bindings last through the original approval interval. Once a
+Off-mainnet bindings last through the original approval interval. Once such a
 binding's retention ends, the same request receives new consent. A binding that
 no longer matches its stored approval refuses only that payment, with
 `approval.entry_inconsistent`. Legacy approvals remain usable by nonce and gain
