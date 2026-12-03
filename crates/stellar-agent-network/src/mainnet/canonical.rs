@@ -6,8 +6,8 @@
 //! [`match_envelope`] reconstructs the payload and memo from the decoded
 //! XDR, takes the chain, policy digest and fee bound from the stored intent,
 //! and requires the digest of the result to equal the stored intent's digest.
-//! A claim's asset and amount come from the balance entry read after consent,
-//! so a changed balance refuses.
+//! Claim construction and rebuilds use the record owned by a successful bound
+//! witness. Resolution checks that record and an additional primary reread.
 
 use stellar_agent_core::approval::{
     ClassicIntent, IntentAsset, IntentBase, IntentDigest, IntentPayload, MemoFact,
@@ -20,7 +20,7 @@ use stellar_xdr::{
 
 use super::MainnetPrecondition;
 use super::resolve::check_classic_deadline;
-use crate::operation_entry::{account_strkey, asset_code, memo_fact, muxed_strkey};
+use crate::operation_entry::{account_strkey, memo_fact, muxed_strkey};
 
 /// The fact a canonical use refuses on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +117,8 @@ pub struct CanonicalCheck<'a> {
     pub fee_cap_stroops: u32,
     /// The check time in Unix milliseconds.
     pub now_ms: u64,
-    /// The balance entry read after consent, for a claim.
+    /// The independently read balance entry for a claim. Witness equality is
+    /// checked separately before canonical signing.
     pub claim_entry: Option<&'a ClaimableBalanceEntry>,
 }
 
@@ -240,18 +241,114 @@ fn exact_memo(memo: &Memo) -> Option<MemoFact> {
     }
 }
 
-/// The issued asset of a code and issuer. A twelve-byte code shorter than
-/// five characters names no asset the network accepts, so it gives `None`.
+/// A nonempty ASCII alphanumeric asset code with trailing zero padding and
+/// canonical width: 1-4 characters in four bytes or 5-12 in twelve bytes.
 fn exact_issued(code: &[u8], issuer: &stellar_xdr::AccountId, wide: bool) -> Option<IntentAsset> {
-    let code = asset_code(code);
-    (!wide || code.len() > 4).then(|| IntentAsset::Issued {
-        code,
+    let length = code
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(code.len());
+    if length == 0
+        || (wide && length <= 4)
+        || !code[..length].iter().all(u8::is_ascii_alphanumeric)
+        || code[length..].iter().any(|byte| *byte != 0)
+    {
+        return None;
+    }
+    Some(IntentAsset::Issued {
+        code: code[..length]
+            .iter()
+            .map(|byte| char::from(*byte))
+            .collect(),
         issuer: account_strkey(issuer),
     })
 }
 
-/// The intent asset of a ledger asset, in its canonical width only: `None`
-/// for a code of at most four characters in the twelve-byte form.
+/// Projects a requested balance and selected source from the exact ledger entry.
+///
+/// # Errors
+/// Refuses a different balance ID, noncanonical asset or absent selected claimant.
+pub fn claim_payload(
+    id: &ClaimableBalanceId,
+    source: &str,
+    entry: &ClaimableBalanceEntry,
+) -> Result<IntentPayload, CanonicalRefusal> {
+    require(entry.balance_id == *id, CanonicalPart::BalanceId)?;
+    require(
+        entry.claimants.iter().any(|claimant| {
+            let stellar_xdr::Claimant::ClaimantTypeV0(claimant) = claimant;
+            account_strkey(&claimant.destination) == source
+        }),
+        CanonicalPart::Source,
+    )?;
+    let ClaimableBalanceId::ClaimableBalanceIdTypeV0(hash) = id;
+    Ok(IntentPayload::Claim {
+        balance_id: format!("00000000{}", stellar_agent_core::hex::encode(&hash.0)),
+        asset: exact_asset(&entry.asset).ok_or(mismatch(CanonicalPart::ClaimFacts))?,
+        amount_stroops: entry.amount,
+        claimant: source.to_owned(),
+    })
+}
+
+/// Requires the stored claim facts to equal the supplied exact projection.
+///
+/// # Errors
+/// Returns the first differing claim fact, or another operation kind.
+pub fn require_claim_payload(
+    intent: &ClassicIntent,
+    payload: &IntentPayload,
+) -> Result<(), CanonicalRefusal> {
+    require(
+        matches!(intent.payload(), IntentPayload::Claim { .. })
+            && matches!(payload, IntentPayload::Claim { .. }),
+        CanonicalPart::Operation,
+    )?;
+    if intent.payload() != payload {
+        return Err(mismatch(difference(intent, intent.base().memo(), payload)));
+    }
+    Ok(())
+}
+
+/// The claim projection owned by a successful envelope-bound witness.
+///
+/// # Errors
+/// Returns `network.witness_unavailable` without present bound claim evidence,
+/// or `simulation.divergence` when its ledger facts fail the exact projection.
+pub fn witnessed_claim_payload(
+    witness: Option<&crate::cross_check::CrossCheckWitness>,
+) -> Result<IntentPayload, stellar_agent_core::error::WalletError> {
+    use stellar_agent_core::error::{NetworkError, WitnessUnavailableReason};
+    let evidence = witness
+        .and_then(crate::cross_check::CrossCheckWitness::claim)
+        .ok_or(NetworkError::WitnessUnavailable {
+            reason: WitnessUnavailableReason::EnvelopeMismatch {
+                part: "claim evidence",
+            },
+        })?;
+    claim_payload(evidence.balance_id(), evidence.source(), evidence.entry())
+        .map_err(|_| NetworkError::IntentDivergence.into())
+}
+
+/// Requires canonical claim facts to equal the record owned by the bound witness.
+/// Other operation kinds carry their value in their envelope.
+///
+/// # Errors
+/// Returns `network.witness_unavailable` for missing evidence and
+/// `simulation.divergence` for different approved facts.
+pub fn require_witnessed_claim(
+    intent: &ClassicIntent,
+    witness: Option<&crate::cross_check::CrossCheckWitness>,
+) -> Result<(), stellar_agent_core::error::WalletError> {
+    if matches!(intent.payload(), IntentPayload::Claim { .. }) {
+        let payload = witnessed_claim_payload(witness)?;
+        require_claim_payload(intent, &payload)
+            .map_err(|_| stellar_agent_core::error::NetworkError::IntentDivergence)?;
+    }
+    Ok(())
+}
+
+/// The intent asset of a ledger asset with canonical alphabet, padding and width.
+/// Invalid issued codes return `None`.
 #[must_use]
 pub fn exact_asset(asset: &Asset) -> Option<IntentAsset> {
     match asset {
@@ -259,6 +356,24 @@ pub fn exact_asset(asset: &Asset) -> Option<IntentAsset> {
         Asset::CreditAlphanum4(credit) => exact_issued(&credit.asset_code.0, &credit.issuer, false),
         Asset::CreditAlphanum12(credit) => exact_issued(&credit.asset_code.0, &credit.issuer, true),
     }
+}
+
+/// The canonical intent asset of a claimable balance ledger asset.
+///
+/// # Errors
+///
+/// Returns `protocol.xdr_codec_failed` when `asset` fails the canonical
+/// alphabet, padding or width checks of [`exact_asset`].
+pub fn require_exact_claim_asset(
+    asset: &Asset,
+) -> Result<IntentAsset, stellar_agent_core::error::WalletError> {
+    exact_asset(asset).ok_or_else(|| {
+        stellar_agent_core::error::WalletError::Protocol(
+            stellar_agent_core::error::ProtocolError::XdrCodecFailed {
+                detail: "the claimable balance asset is not canonical".to_owned(),
+            },
+        )
+    })
 }
 
 /// The payload `body` carries for an intent of `stored`'s type, with a
@@ -305,13 +420,7 @@ fn payload(
             let entry = claim_entry
                 .filter(|entry| entry.balance_id == claim.balance_id)
                 .ok_or(mismatch(Part::ClaimFacts))?;
-            let ClaimableBalanceId::ClaimableBalanceIdTypeV0(hash) = &claim.balance_id;
-            IntentPayload::Claim {
-                balance_id: format!("00000000{}", stellar_agent_core::hex::encode(&hash.0)),
-                asset: exact_asset(&entry.asset).ok_or(mismatch(Part::ClaimFacts))?,
-                amount_stroops: entry.amount,
-                claimant: source.to_owned(),
-            }
+            claim_payload(&claim.balance_id, source, entry)?
         }
         _ => return Err(mismatch(Part::Operation)),
     })
@@ -373,18 +482,18 @@ fn difference(stored: &ClassicIntent, memo: &MemoFact, payload: &IntentPayload) 
                 balance_id: b0,
                 asset: a0,
                 amount_stroops: n0,
-                ..
+                claimant: c0,
             },
             P::Claim {
                 balance_id,
                 asset,
                 amount_stroops,
-                ..
+                claimant,
             },
         ) => [
             (b0 != balance_id, Part::BalanceId),
             (a0 != asset || n0 != amount_stroops, Part::ClaimFacts),
-            (false, Part::Operation),
+            (c0 != claimant, Part::Source),
         ],
         _ => return Part::Operation,
     };

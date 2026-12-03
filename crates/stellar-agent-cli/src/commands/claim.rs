@@ -150,7 +150,8 @@ use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile};
 use stellar_agent_network::builder::ClassicOpBuilder;
 use stellar_agent_network::cross_check::{
     AccountObservation, ClaimWitnessInputs, ClaimableBalanceObservation, CrossCheckOutcome,
-    CrossCheckView, TrustlineObservation, obtain_classic_witness, obtain_classic_witness_bound,
+    CrossCheckView, claim_trustline_observation, obtain_classic_witness,
+    obtain_classic_witness_bound,
 };
 use stellar_agent_network::fees::{check_classic_fee_cap_signed, classic_fee_source};
 use stellar_agent_network::operational::OperationalReport;
@@ -1130,7 +1131,7 @@ struct StagedClaim {
 ///
 /// # Errors
 ///
-/// Returns `validation.asset_invalid` for a record asset outside the
+/// Returns `protocol.xdr_codec_failed` for a record asset outside the
 /// canonical classic alphabet, the observation build failure, and every
 /// refusal of [`obtain_classic_witness`].
 async fn witness_built_claim(
@@ -1149,56 +1150,20 @@ async fn witness_built_claim(
     .await
 }
 
-/// The intent payload of the claim `built` stages for `claimant`: its
-/// balance id, and the asset and amount of the balance record the build
-/// read.
-///
-/// # Errors
-///
-/// `internal.unexpected_state` for a record whose asset has no canonical
-/// form.
-fn claim_payload(
-    built: &BuiltClaimEnvelope,
-    claimant: &str,
-) -> Result<stellar_agent_core::approval::IntentPayload, WalletError> {
-    let asset = stellar_agent_network::mainnet::canonical::exact_asset(&built.record.asset)
-        .ok_or_else(|| {
-            WalletError::Internal(stellar_agent_core::error::InternalError::UnexpectedState {
-                detail: "the claimable balance's asset has no canonical form".to_owned(),
-            })
-        })?;
-    Ok(stellar_agent_core::approval::IntentPayload::Claim {
-        balance_id: built.balance_id_hex72.clone(),
-        claimant: claimant.to_owned(),
-        asset,
-        amount_stroops: built.record.amount,
-    })
-}
-
 /// The observations a built claim's witness compares: the source, the
 /// trustline of an issued balance, and the balance record.
 ///
 /// # Errors
 ///
-/// Returns `validation.asset_invalid` for a balance asset outside the
+/// Returns `protocol.xdr_codec_failed` for a balance asset outside the
 /// canonical classic alphabet, and the observation build failure.
 fn claim_witness_inputs(built: &BuiltClaimEnvelope) -> Result<ClaimWitnessInputs, WalletError> {
     let source = AccountObservation::from_view(&built.account_view)?;
-    let trustline = match (&built.preview.asset_code, &built.preview.asset_issuer) {
-        (Some(code), Some(issuer)) => {
-            let asset = stellar_agent_network::Asset::Credit {
-                code: code.clone(),
-                issuer: issuer.clone(),
-            }
-            .to_canonical()?;
-            Some(TrustlineObservation::from_entry(
-                &built.account_view.account_id,
-                asset,
-                built.trustline.as_ref(),
-            )?)
-        }
-        _ => None,
-    };
+    let trustline = claim_trustline_observation(
+        &built.account_view.account_id,
+        &built.record.asset,
+        built.trustline.as_ref(),
+    )?;
     Ok(ClaimWitnessInputs {
         source,
         trustline,
@@ -2098,8 +2063,9 @@ fn render_claim_table(
 /// endpoint checks and the reconcile run with the context's primary client.
 /// The business id lookup follows under the reloaded verified policy. A fresh
 /// readiness check then precedes the balance read and the build. The policy
-/// evaluation with the built fee, the signed fee cap, the audit pre-flight
-/// and the bound witness follow, and [`authorize_and_submit`] runs the rest.
+/// evaluation with the selected fee, the signed fee cap, the audit pre-flight,
+/// the bound witness, signing binding and retained-intent check follow, and
+/// [`authorize_and_submit`] runs the rest.
 async fn run_mainnet_pipeline<InitKeyring>(
     args: &ClaimArgs,
     resolved: &ResolvedProfileName,
@@ -2265,8 +2231,7 @@ where
     let preview = built.preview.clone();
     let failed = |envelope: Envelope<()>| ClaimOutcome::failed_after_preview(preview, envelope);
 
-    let candidate = operation.candidate(&built.envelope_xdr);
-    let total_fee = match envelope_total_fee(&candidate) {
+    let total_fee = match operation.selected_fee(&built.envelope_xdr) {
         Ok(fee) => fee,
         Err(e) => return failed(Envelope::<()>::err(&e)),
     };
@@ -2302,28 +2267,9 @@ where
             ));
         }
     };
-    let signing = match claim_payload(&built, &args.source).and_then(|payload| {
-        bind_signing(
-            &context,
-            operation,
-            Staging {
-                policy: &policy.verified,
-                tool: OperationTool::CliClaim,
-                kind: OperationKind::Claim,
-                built: &built.envelope_xdr,
-                payload,
-                verdict: evaluation.verdict,
-            },
-        )
-    }) {
-        Ok(Bound::Sign(signing)) => signing,
-        Ok(Bound::Replay(view)) => return ClaimOutcome::replayed(view),
-        Err(e) => return failed(Envelope::<()>::err(&e)),
-    };
-
     let body = &policy.body;
     if let Err(e) = check_classic_fee_cap_signed(
-        signing.fee_per_op_stroops(),
+        total_fee,
         classic_fee_source(built.fee_choice, FeeSource::CommandDefault),
         profile,
         Some(body.classic_max_fee_per_op_stroops),
@@ -2351,7 +2297,7 @@ where
         &net_context,
         stellar_agent_core::cross_check::CrossCheckValue::Unvalued,
         inputs.clone(),
-        signing.checked(),
+        operation.witness_envelope(&built.envelope_xdr),
         &thresholds,
         "stellar_claim",
     )
@@ -2360,6 +2306,36 @@ where
         Ok(outcome) => outcome,
         Err(e) => return failed(Envelope::<()>::err(&e)),
     };
+
+    let signing = match stellar_agent_network::mainnet::canonical::witnessed_claim_payload(
+        cross_check.witness(),
+    )
+    .and_then(|payload| {
+        bind_signing(
+            &context,
+            operation,
+            Staging {
+                policy: &policy.verified,
+                tool: OperationTool::CliClaim,
+                kind: OperationKind::Claim,
+                built: &built.envelope_xdr,
+                payload,
+                verdict: evaluation.verdict,
+            },
+        )
+    }) {
+        Ok(Bound::Sign(signing)) => signing,
+        Ok(Bound::Replay(view)) => return ClaimOutcome::replayed(view),
+        Err(e) => return failed(Envelope::<()>::err(&e)),
+    };
+    if let Err(e) = stellar_agent_network::operation_entry::require_retained_witnessed_claim(
+        signing.handle(),
+        profile,
+        &policy.verified,
+        cross_check.witness(),
+    ) {
+        return failed(Envelope::<()>::err(&e));
+    }
 
     match authorize_and_submit(MainnetWriteRequest {
         context: &context,
@@ -5748,6 +5724,122 @@ pub(crate) mod tests {
             stellar_agent_core::timefmt::now_unix_ms().unwrap()
         }
 
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn claim_witness_binding_preserves_policy_and_consent() {
+            for required in [false, true] {
+                for changed in [false, true] {
+                    let fixture = spec("claim-policy-witness")
+                        .rules(vec![claim_rule(
+                            if required {
+                                "require_approval"
+                            } else {
+                                "allow"
+                            },
+                            "",
+                        )])
+                        .primary(ledger(true, if changed { 200 } else { 100 }))
+                        .oracle(ledger(true, 100))
+                        .build()
+                        .await;
+                    let args = mainnet_args(&fixture);
+                    let signs = stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+                    let result = run(&fixture, &args).await;
+                    if changed {
+                        assert_eq!(
+                            result.code(),
+                            "simulation.divergence",
+                            "{}",
+                            result.envelope
+                        );
+                        assert_eq!(stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(), signs);
+                        assert!(fixture.sent_envelopes().await.is_empty());
+                        assert!(fixture.pending_entries().is_empty());
+                        assert!(fixture.summaries().is_empty());
+                    } else {
+                        assert_eq!(result.code, 0, "{}", result.envelope);
+                        let ceremonies = fixture.ceremonies().len();
+                        let replay = run(&fixture, &args).await;
+                        assert_eq!(replay.code, 1, "{}", replay.envelope);
+                        assert_eq!(replay.envelope["ok"], true, "{}", replay.envelope);
+                        assert_eq!(
+                            replay.envelope["data"]["status"], "replayed",
+                            "{}",
+                            replay.envelope
+                        );
+                        assert_eq!(
+                            replay.envelope["data"]["operation"]["state"], "sent_outcome_unknown",
+                            "{}",
+                            replay.envelope
+                        );
+                        assert_eq!(
+                            replay.envelope["data"]["next"], "wait",
+                            "{}",
+                            replay.envelope
+                        );
+                        assert_eq!(fixture.ceremonies().len(), ceremonies);
+                        assert_eq!(stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(), signs + 1);
+                        assert_eq!(fixture.sent_envelopes().await.len(), 1);
+                    }
+                    if !required {
+                        fixture.assert_no_consent_ceremony();
+                    }
+                }
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn cli_resumed_claim_equivocating_primary_never_signs() {
+            use serde_json::json;
+            use std::sync::{Arc, Mutex};
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let observed = Arc::clone(&trace);
+            let (key, _) = claimable_entry_with(&agent(), 100);
+            let primary = ledger(true, 100).with_script(move |method, _, body| {
+                if method != "getLedgerEntries"
+                    || !body["params"]["keys"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(key))
+                {
+                    return None;
+                }
+                let mut trace = observed.lock().unwrap();
+                let amount = if trace.len() == 1 { 100 } else { 200 };
+                trace.push(amount);
+                let (_, entry) = claimable_entry_with(&agent(), amount);
+                Some(json!({"entries": [{"key": key, "xdr": entry,
+                    "lastModifiedLedgerSeq": 1000}], "latestLedger": 1001}))
+            });
+            let fixture = spec("claim-equivocating-primary")
+                .primary(primary)
+                .oracle(ledger(true, 100))
+                .build()
+                .await;
+            let args = mainnet_args(&fixture);
+            let signs =
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+            let first = run(&fixture, &args).await;
+            let second = run(&fixture, &args).await;
+            assert_eq!(first.code(), "simulation.divergence", "{}", first.envelope);
+            assert_eq!(
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
+                signs,
+                "no signature for an equivocating primary; reads {:?}; retry {}",
+                trace.lock().unwrap(),
+                second.envelope
+            );
+            assert!(fixture.sent_envelopes().await.is_empty());
+            assert_eq!(*trace.lock().unwrap(), vec![200, 100, 200]);
+            assert_eq!(
+                second.code(),
+                "simulation.divergence",
+                "{}",
+                second.envelope
+            );
+        }
+
         fn records(fixture: &MainnetFixture) -> Vec<Value> {
             if !fixture.window_path().exists() {
                 return Vec::new();
@@ -5756,6 +5848,632 @@ pub(crate) mod tests {
                 .as_array()
                 .cloned()
                 .unwrap_or_default()
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn cli_claim_concurrent_different_digest_keeps_business_id_conflict() {
+            use crate::common::business_entry::{ClassicStart, bind_envelope, classic_start};
+            use stellar_agent_core::approval::{IntentAsset, IntentPayload, MemoFact};
+            use stellar_agent_network::fees::ClassicFeeChoice;
+            use stellar_agent_network::operation_entry::{
+                IdentityFacts, IntentBaseFacts, classic_intent, intent_envelope,
+            };
+            use stellar_agent_network::policy_state::{BusinessId, OperationKind, OperationTool};
+            let (fixture, context, original) =
+                crate::common::mainnet_confirm::tests::confirmation_fixture("claim-racing-winner");
+            let args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+                &original,
+                "stellar_pay_commit",
+            )
+            .unwrap();
+            let source = args["source"].as_str().unwrap();
+            let policy = fixture.current_policy();
+            let payload = |amount| IntentPayload::Claim {
+                balance_id: format!("00000000{}", "ab".repeat(32)),
+                claimant: source.into(),
+                asset: IntentAsset::Native,
+                amount_stroops: amount,
+            };
+            let id = BusinessId::parse("claim-racing-winner").unwrap();
+            let start = || match classic_start(
+                &context,
+                &policy,
+                id.clone(),
+                source,
+                ClassicFeeChoice::Explicit(100),
+                &stellar_xdr::Memo::None,
+                IdentityFacts::Intent(payload(10)),
+            )
+            .unwrap()
+            {
+                ClassicStart::Proceed(op) => op,
+                _ => panic!("fresh lookup"),
+            };
+            let first = start();
+            let stale = start();
+            let intent = classic_intent(
+                IntentBaseFacts::new(
+                    context.profile(),
+                    source,
+                    &policy,
+                    ClassicFeeChoice::Explicit(100),
+                    MemoFact::None,
+                ),
+                payload(10),
+            )
+            .unwrap();
+            let envelope = intent_envelope(
+                &intent,
+                context.network_passphrase(),
+                41,
+                100,
+                now() / 1000 + 90,
+            )
+            .unwrap();
+            let winner = bind_envelope(
+                &context,
+                &policy,
+                first,
+                OperationTool::CliClaim,
+                OperationKind::Claim,
+                &envelope,
+                payload(10),
+                crate::commands::policy_engine::MainnetVerdict::Allow,
+            )
+            .unwrap();
+            let store = stellar_agent_network::policy_state::PersistedWindowStore::for_profile(
+                fixture.name(),
+            );
+            let before = std::fs::read(store.path()).unwrap();
+            let signs =
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+            let error = bind_envelope(
+                &context,
+                &policy,
+                stale,
+                OperationTool::CliClaim,
+                OperationKind::Claim,
+                &envelope,
+                payload(20),
+                crate::commands::policy_engine::MainnetVerdict::Allow,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "operation.business_id_conflict");
+            assert_eq!(std::fs::read(store.path()).unwrap(), before);
+            assert!(matches!(
+                winner,
+                crate::common::business_entry::BoundEnvelope::Sign(_)
+            ));
+            assert_eq!(
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
+                signs
+            );
+        }
+
+        async fn retained_claim_mismatch(standalone: u8) {
+            use stellar_agent_core::error::{ApprovalFailure, WalletError};
+            let mut fixture = spec("retained-claim-value").build().await;
+            let args = mainnet_args(&fixture);
+            fixture.present_with(|_: &crate::common::mainnet_presence::driver::Ceremony| {
+                Err(WalletError::Approval(ApprovalFailure::PresenceCanceled))
+            });
+            let first = run(&fixture, &args).await;
+            assert_eq!(
+                first.code(),
+                "approval.presence_canceled",
+                "{}",
+                first.envelope
+            );
+            let entry = fixture.pending_entries().pop().unwrap();
+            for server in [&fixture.primary, &fixture.oracle] {
+                wiremock::Mock::given(wiremock::matchers::method("POST"))
+                    .respond_with(ledger(true, 200_000_000))
+                    .with_priority(1)
+                    .mount(server)
+                    .await;
+            }
+            fixture.present_with(crate::common::mainnet_presence::driver::fixture_credential());
+            if standalone != 0 {
+                let oracle_calls = fixture.oracle_methods().await.len();
+                if standalone == 2 {
+                    inbox_claim_consent(&fixture, &entry.approval_nonce).await;
+                } else {
+                    let code = crate::commands::approve::run::run(
+                        crate::commands::approve::run::RunArgs {
+                            id: Some(entry.approval_nonce),
+                            profile: Some(fixture.name.into()),
+                            yes: false,
+                            open_by_operator: false,
+                        },
+                    )
+                    .await;
+                    assert_eq!(code, 0);
+                }
+                assert_eq!(
+                    fixture.oracle_methods().await.len(),
+                    oracle_calls,
+                    "standalone consent reads no witness"
+                );
+                assert!(
+                    fixture
+                        .summaries()
+                        .last()
+                        .unwrap()
+                        .contains("Amount (ledger entry): 100000000 stroops")
+                );
+            }
+            let original = fixture.window_body()["operations"]["records"].clone();
+            let approvals = fixture.pending_entries();
+            let summaries = fixture.summaries().len();
+            let signs =
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+            let retried = run(&fixture, &args).await;
+            assert_eq!(
+                retried.code(),
+                "simulation.divergence",
+                "{}",
+                retried.envelope
+            );
+            assert_eq!(fixture.window_body()["operations"]["records"], original);
+            assert_eq!(fixture.pending_entries(), approvals);
+            assert_eq!(fixture.summaries().len(), summaries);
+            assert_eq!(
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
+                signs
+            );
+            assert!(fixture.sent_envelopes().await.is_empty());
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn resumed_claim_requires_witnessed_intent_equality() {
+            retained_claim_mismatch(0).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn resumed_canonical_claim_policy_uses_the_higher_selected_fee() {
+            let mut fixture = spec("claim-resume-policy-fee")
+                .profile_fee_cap(Some(200))
+                .rules(vec![claim_rule(
+                    "require_approval",
+                    &minimum_reserve(BALANCE - RESERVE - 150),
+                )])
+                .build()
+                .await;
+            let mut args = mainnet_args(&fixture);
+            args.fee = None;
+            fixture.present_with(|_: &crate::common::mainnet_presence::driver::Ceremony| {
+                Err(stellar_agent_core::WalletError::Approval(
+                    stellar_agent_core::error::ApprovalFailure::PresenceCanceled,
+                ))
+            });
+            let first = run(&fixture, &args).await;
+            assert_eq!(
+                first.code(),
+                "approval.presence_canceled",
+                "{}",
+                first.envelope
+            );
+            let original = fixture.window_body()["operations"]["records"].clone();
+            let approvals = fixture.pending_entries();
+            let oracle = fixture.oracle_methods().await.len();
+            let signs =
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+            args.fee = Some("200".into());
+            let second = run(&fixture, &args).await;
+            assert_eq!(
+                second.code(),
+                "policy.deny.minimum_reserve_breached",
+                "{}",
+                second.envelope
+            );
+            assert_eq!(fixture.oracle_methods().await.len(), oracle);
+            assert_eq!(fixture.pending_entries(), approvals);
+            assert_eq!(fixture.window_body()["operations"]["records"], original);
+            assert_eq!(
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
+                signs
+            );
+            assert!(fixture.sent_envelopes().await.is_empty());
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn standalone_approve_claim_checks_stored_facts_before_signing() {
+            retained_claim_mismatch(1).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn standalone_inbox_claim_checks_stored_facts_before_signing() {
+            retained_claim_mismatch(2).await;
+        }
+
+        async fn inbox_claim_consent(fixture: &MainnetFixture, nonce: &str) {
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+            use stellar_agent_approval_ui::{
+                DecisionContext, ServeConfig, presence::test_support::PresenceClient,
+            };
+            use stellar_agent_core::approval::{ApprovalContext, MainnetApprovalAuthority};
+            let profile = fixture.profile();
+            let audit = crate::commands::submission_record::accounting_audit_writer(
+                &profile,
+                fixture.name,
+                crate::common::profile_access::ProfileOrigin::Persisted,
+            )
+            .unwrap();
+            let context = DecisionContext::new(
+                ApprovalContext::from_profile(fixture.name, &profile),
+                fixture.approval_store_path(),
+                profile.attestation_key_id.clone(),
+                stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(
+                    fixture.name,
+                    &profile,
+                ),
+                audit,
+                None,
+            )
+            .with_mainnet_authority(MainnetApprovalAuthority::for_profile(fixture.name).unwrap());
+            let context =
+                crate::commands::approve::serve::tests::canonical_tests::durable_claim_context(
+                    context,
+                    fixture.name,
+                    &profile,
+                );
+            let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+            let handle = stellar_agent_approval_ui::start_serve(ServeConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                context,
+                sender,
+                false,
+            ))
+            .await
+            .unwrap();
+            let browser = PresenceClient::connect_inbox(&handle.bootstrap_url(), nonce)
+                .await
+                .unwrap();
+            assert!(
+                browser
+                    .html()
+                    .contains("<dt>Amount (stroops, ledger entry)</dt><dd>100000000</dd>")
+            );
+            assert!(
+                browser
+                    .html()
+                    .contains("<dt>Asset (ledger entry)</dt><dd>XLM</dd>")
+            );
+            assert!(browser.html().contains(&format!(
+                "<dt>Claimant (selected source in ledger entry)</dt><dd>{}</dd>",
+                fixture.agent.g
+            )));
+            assert!(!browser.html().contains("second endpoint"));
+            let options = browser.challenge().await.unwrap().json();
+            let challenge = URL_SAFE_NO_PAD
+                .decode(options["challenge"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let assertion = stellar_agent_test_support::webauthn::fixture_authenticator().assert(
+                challenge,
+                &browser.origin(),
+                stellar_agent_core::approval::presence::MAINNET_APPROVAL_RP_ID,
+                5,
+                7,
+            );
+            let posted = serde_json::json!({"request_id": options["request_id"], "credential_id_b64url": URL_SAFE_NO_PAD.encode(assertion.credential_id), "authenticator_data_b64url": URL_SAFE_NO_PAD.encode(assertion.authenticator_data), "client_data_json_b64url": URL_SAFE_NO_PAD.encode(assertion.client_data_json), "signature_der_b64url": URL_SAFE_NO_PAD.encode(assertion.signature_der)});
+            assert_eq!(
+                browser.post("assertion", &posted).await.unwrap().status,
+                200
+            );
+            handle.shutdown().await.unwrap();
+            let store = stellar_agent_core::approval::PendingApprovalStore::open(
+                fixture.approval_store_path(),
+            )
+            .unwrap();
+            assert!(store.get(nonce).unwrap().attestation_blob_b64.is_some());
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn claim_payload_is_created_only_from_witnessed_record() {
+            use std::sync::{Arc, Mutex};
+            use stellar_xdr::ReadXdr as _;
+            for issued in [false, true] {
+                let observed_ledger = || {
+                    if issued {
+                        let (key, xdr) = claimable_entry_with(&agent(), 100_000_000);
+                        let mut data =
+                            stellar_xdr::LedgerEntryData::from_xdr_base64(&xdr, Limits::none())
+                                .unwrap();
+                        let stellar_xdr::LedgerEntryData::ClaimableBalance(entry) = &mut data
+                        else {
+                            unreachable!()
+                        };
+                        entry.asset = stellar_xdr::Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
+                            asset_code: stellar_xdr::AssetCode4(*b"USD\0"),
+                            issuer: g_to_account_id(ISSUER),
+                        });
+                        let (line_key, line) = crate::test_rpc::trustline_xdr(
+                            &agent(),
+                            "USD",
+                            ISSUER,
+                            0,
+                            10_000_000_000,
+                            1,
+                        );
+                        ClassicRpc::mainnet(&[&agent(), DESTINATION, ISSUER])
+                            .with_entry(key, data.to_xdr_base64(Limits::none()).unwrap())
+                            .with_entry(line_key, line)
+                    } else {
+                        ledger(true, 100_000_000)
+                    }
+                };
+                let observations = Arc::new(Mutex::new(Vec::new()));
+                let seen = Arc::clone(&observations);
+                let oracle = observed_ledger().with_script(move |method, _, _| {
+                    if method == "getLedgerEntries" {
+                        let store =
+                            stellar_agent_network::policy_state::PersistedWindowStore::for_profile(
+                                "claim-stage-order",
+                            );
+                        let staged = match std::fs::read(store.path()) {
+                            Ok(state) => {
+                                String::from_utf8_lossy(&state).contains("claim-stage-order-id")
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(error) => panic!("window read: {error}"),
+                        };
+                        seen.lock().unwrap().push(staged);
+                    }
+                    None
+                });
+                let fixture = spec("claim-stage-order")
+                    .primary(observed_ledger())
+                    .oracle(oracle)
+                    .build()
+                    .await;
+                let mut args = mainnet_args(&fixture);
+                args.business_id = Some("claim-stage-order-id".into());
+                let result = run(&fixture, &args).await;
+                assert_eq!(result.code, 0, "{}", result.envelope);
+                assert_eq!(observations.lock().unwrap().first(), Some(&false));
+                assert_eq!(fixture.sent_envelopes().await.len(), 1);
+                let summaries = fixture.summaries();
+                assert!(summaries[0].contains("Amount (ledger entry): 100000000 stroops"));
+                assert!(summaries[0].contains(if issued {
+                    "Asset (ledger entry): USD"
+                } else {
+                    "Asset (ledger entry): XLM"
+                }));
+                if issued {
+                    assert!(summaries[0].contains(ISSUER));
+                }
+                assert!(summaries[0].contains(&format!(
+                    "Claimant (selected source in ledger entry): {}",
+                    agent()
+                )));
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn claim_build_rejects_noncanonical_asset_before_trustline_or_witness() {
+            use stellar_xdr::{
+                AlphaNum4, AlphaNum12, Asset, AssetCode4, AssetCode12, LedgerEntryData, LedgerKey,
+                Limits, ReadXdr as _, WriteXdr as _,
+            };
+            for code in [
+                b"USDC\0\0\0\0\0\0\0\0".to_vec(),
+                vec![255; 4],
+                vec![0; 4],
+                b"A\0B\0".to_vec(),
+                b"US$!".to_vec(),
+            ] {
+                let (key, raw) = claimable_entry_with(&agent(), 100);
+                let mut data = LedgerEntryData::from_xdr_base64(&raw, Limits::none()).unwrap();
+                let LedgerEntryData::ClaimableBalance(entry) = &mut data else {
+                    unreachable!()
+                };
+                let stellar_xdr::Claimant::ClaimantTypeV0(claimant) = &entry.claimants[0];
+                let issuer = claimant.destination.clone();
+                entry.asset = if code.len() == 4 {
+                    Asset::CreditAlphanum4(AlphaNum4 {
+                        asset_code: AssetCode4(code.try_into().unwrap()),
+                        issuer,
+                    })
+                } else {
+                    Asset::CreditAlphanum12(AlphaNum12 {
+                        asset_code: AssetCode12(code.try_into().unwrap()),
+                        issuer,
+                    })
+                };
+                let primary = ClassicRpc::mainnet(&[&agent(), DESTINATION, ISSUER])
+                    .with_entry(key, data.to_xdr_base64(Limits::none()).unwrap());
+                let fixture = spec("claim-invalid-asset").primary(primary).build().await;
+                let signs =
+                    stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(
+                    );
+                let result = run(&fixture, &mainnet_args(&fixture)).await;
+                assert_eq!(
+                    result.code(),
+                    "protocol.xdr_codec_failed",
+                    "{}",
+                    result.envelope
+                );
+                assert!(
+                    result.envelope["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("the claimable balance asset is not canonical"),
+                    "{}",
+                    result.envelope
+                );
+                assert!(fixture.summaries().is_empty());
+                assert!(fixture.pending_entries().is_empty());
+                assert!(fixture.oracle_methods().await.is_empty());
+                for request in fixture.primary.received_requests().await.unwrap() {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    if let Some(keys) = body["params"]["keys"].as_array() {
+                        assert!(keys.iter().all(|key| {
+                            !matches!(
+                                LedgerKey::from_xdr_base64(key.as_str().unwrap(), Limits::none())
+                                    .unwrap(),
+                                LedgerKey::Trustline(_)
+                            )
+                        }));
+                    }
+                }
+                assert_eq!(
+                    stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(
+                    ),
+                    signs
+                );
+                assert!(fixture.sent_envelopes().await.is_empty());
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn resumed_cli_envelope_checks_stored_cap_and_witness_before_binding() {
+            resumed_envelope_order(false).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn resumed_cli_envelope_caps_stored_fee_before_witness_or_binding() {
+            resumed_envelope_order(true).await;
+        }
+
+        async fn resumed_envelope_order(refuse_cap: bool) {
+            use std::sync::{Arc, Mutex, atomic::Ordering};
+            use stellar_agent_core::approval::{IntentAsset, IntentPayload, MemoFact};
+            use stellar_agent_network::operation_entry::{
+                self, IdentityFacts, IntentBaseFacts, Preparation,
+            };
+            use stellar_agent_network::policy_state::{
+                BusinessId, OperationRecorder, PersistedWindowStore,
+            };
+            let calls = crate::common::business_entry::BIND_CALLS.with(Arc::clone);
+            let before = calls.load(Ordering::SeqCst);
+            let observations = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&observations);
+            let fixture = spec("claim-envelope-witness-order")
+                .profile_fee_cap(Some(if refuse_cap { 150 } else { 1000 }))
+                .oracle(ledger(true, 100_000_000).with_script(move |method, _, _| {
+                    if method == "getLedgerEntries" {
+                        seen.lock().unwrap().push(calls.load(Ordering::SeqCst));
+                    }
+                    None
+                }))
+                .build()
+                .await;
+            let mut args = mainnet_args(&fixture);
+            let built_fee = if refuse_cap { 100 } else { 200 };
+            args.fee = Some(built_fee.to_string());
+            let profile = fixture.profile();
+            let context = crate::common::mainnet_write::mainnet_context(
+                &profile,
+                &stellar_agent_core::profile::name::resolve_profile_name(Some(fixture.name)),
+                stellar_agent_network::MainnetEndpointFlags::default(),
+            )
+            .unwrap();
+            let policy = crate::commands::policy_engine::load_mainnet_policy_engine(
+                "claim",
+                "policy.engine_unavailable",
+                &context,
+                stellar_agent_core::profile::name::ProfileNameSource::Flag,
+                &crate::common::mainnet_write::mainnet_profiles_dir().unwrap(),
+            )
+            .unwrap();
+            let balance_id = BalanceId::parse(&args.balance_id).unwrap().to_hex72();
+            let base = IntentBaseFacts::new(
+                &profile,
+                &args.source,
+                &policy.verified,
+                stellar_agent_network::fees::ClassicFeeChoice::Explicit(built_fee),
+                MemoFact::None,
+            );
+            let identity = operation_entry::operation_identity(
+                base.clone(),
+                IdentityFacts::Claim {
+                    balance_id: balance_id.clone(),
+                    claimant: args.source.clone(),
+                },
+            )
+            .unwrap();
+            let intent = operation_entry::classic_intent(
+                base,
+                IntentPayload::Claim {
+                    balance_id,
+                    claimant: args.source.clone(),
+                    asset: IntentAsset::Native,
+                    amount_stroops: 100_000_000,
+                },
+            )
+            .unwrap();
+            let stored = operation_entry::intent_envelope(
+                &intent,
+                profile.chain_id.network_passphrase(),
+                crate::test_rpc::ACCOUNT_SEQUENCE,
+                if refuse_cap { 200 } else { 100 },
+                now() / 1000 + 90,
+            )
+            .unwrap();
+            {
+                let writer = crate::commands::submission_record::accounting_audit_writer(
+                    &profile,
+                    fixture.name,
+                    crate::common::profile_access::ProfileOrigin::Persisted,
+                )
+                .unwrap();
+                let mut writer = writer.lock().unwrap();
+                Preparation::Envelope(identity)
+                    .open(
+                        &mut OperationRecorder::new(
+                            &PersistedWindowStore::for_profile(fixture.name),
+                            &profile,
+                            &mut *writer,
+                            "claim-fixture",
+                        ),
+                        BusinessId::parse(args.business_id.as_deref().unwrap()).unwrap(),
+                        OperationTool::CliClaim,
+                        OperationKind::Claim,
+                        &stored,
+                    )
+                    .unwrap();
+            }
+            let result = run(&fixture, &args).await;
+            let observed = observations.lock().unwrap().clone();
+            if refuse_cap {
+                assert_eq!(
+                    result.code(),
+                    "fees.percentile_exceeds_cap",
+                    "{}",
+                    result.envelope
+                );
+                assert!(observed.is_empty());
+                assert_eq!(
+                    crate::common::business_entry::BIND_CALLS
+                        .with(|calls| calls.load(Ordering::SeqCst)),
+                    before
+                );
+                assert!(fixture.pending_entries().is_empty());
+                assert!(fixture.sent_envelopes().await.is_empty());
+                return;
+            }
+            assert!(
+                !observed.is_empty(),
+                "the oracle compares the stored envelope: {}",
+                result.envelope
+            );
+            assert!(
+                observed.iter().all(|count| *count == before),
+                "the witness precedes signing binding: {observed:?}; before {before}"
+            );
+            assert_eq!(result.code, 0, "{}", result.envelope);
+            assert_eq!(fixture.sent_envelopes().await.len(), 1);
         }
 
         async fn assert_refused_before_confirmation(
@@ -6187,12 +6905,16 @@ pub(crate) mod tests {
         }
 
         /// Claim confirmation: the prompt shows the stored intent, with the
-        /// amount of the balance the preparation read and the fee bound; the
+        /// amount of the witnessed balance and the fee bound; the
         /// entry the confirmation writes carries the decoded envelope, and
         /// the authorization is minted for the claim before the device opens.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn the_claim_confirmation_shows_the_stored_value() {
+            assert_claim_confirmation().await;
+        }
+
+        pub(crate) async fn assert_claim_confirmation() {
             let fixture = spec("mainnet-claim-confirmation").build().await;
             let observed = Rc::new(std::cell::RefCell::new(Vec::new()));
             let seen = Rc::clone(&observed);
@@ -6245,8 +6967,16 @@ pub(crate) mod tests {
             let prompt = &summaries[0];
             assert!(prompt.contains(balance_id_strkey.as_str()), "{prompt}");
             assert!(prompt.contains(&fixture.agent.g), "{prompt}");
-            assert!(prompt.contains("Amount: 100000000 stroops"), "{prompt}");
+            assert!(
+                prompt.contains("Amount (ledger entry): 100000000 stroops"),
+                "{prompt}"
+            );
             assert!(prompt.contains("Fee at most: 500 stroops"), "{prompt}");
+            assert!(prompt.contains("Asset (ledger entry): XLM"), "{prompt}");
+            assert!(
+                prompt.contains("Claimant (selected source in ledger entry):"),
+                "{prompt}"
+            );
             assert!(
                 !prompt.contains("not known to the wallet before the claim"),
                 "{prompt}"
@@ -6256,6 +6986,75 @@ pub(crate) mod tests {
                 ["construct", "public_key", "sign_tx_payload"]
             );
             crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
+        }
+
+        pub(crate) async fn wrong_balance_before_consent() {
+            use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _, WriteXdr as _};
+            let (key, entry) = claimable_entry_with(&agent(), 100_000_000);
+            let mut data = LedgerEntryData::from_xdr_base64(&entry, Limits::none()).unwrap();
+            let LedgerEntryData::ClaimableBalance(balance) = &mut data else {
+                unreachable!()
+            };
+            balance.balance_id = stellar_xdr::ClaimableBalanceId::ClaimableBalanceIdTypeV0(
+                stellar_xdr::Hash([98; 32]),
+            );
+            let entry = data.to_xdr_base64(Limits::none()).unwrap();
+            for resumed in [false, true] {
+                let mut fixture = spec("claim-wrong-balance-consent").build().await;
+                let args = mainnet_args(&fixture);
+                if resumed {
+                    fixture.present_with(
+                        |_: &crate::common::mainnet_presence::driver::Ceremony| {
+                            Err(stellar_agent_core::WalletError::Approval(
+                                stellar_agent_core::error::ApprovalFailure::PresenceCanceled,
+                            ))
+                        },
+                    );
+                    let parked = run(&fixture, &args).await;
+                    assert_eq!(
+                        parked.code(),
+                        "approval.presence_canceled",
+                        "{}",
+                        parked.envelope
+                    );
+                }
+                let approvals = fixture.pending_entries();
+                let summaries = fixture.summaries().len();
+                wiremock::Mock::given(wiremock::matchers::method("POST"))
+                    .respond_with(
+                        ClassicRpc::mainnet(&[&agent(), DESTINATION, ISSUER])
+                            .with_entry(key.clone(), entry.clone()),
+                    )
+                    .with_priority(1)
+                    .mount(&fixture.primary)
+                    .await;
+                let before =
+                    stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(
+                    );
+                let result = run(&fixture, &args).await;
+                assert_eq!(
+                    result.code(),
+                    "protocol.xdr_codec_failed",
+                    "{}",
+                    result.envelope
+                );
+                assert!(
+                    result.envelope["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("claimable balance answer carries another kind or balance ID"),
+                    "{}",
+                    result.envelope
+                );
+                assert_eq!(fixture.pending_entries(), approvals);
+                assert_eq!(fixture.summaries().len(), summaries);
+                assert!(fixture.sent_envelopes().await.is_empty());
+                assert_eq!(
+                    stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(
+                    ),
+                    before
+                );
+            }
         }
 
         /// Pre-flight before the witness: without the audit chain key the
@@ -6279,8 +7078,7 @@ pub(crate) mod tests {
         ///
         /// Held from the start, the writer refuses the business id lookup in
         /// `classic_start`, before any confirmation entry. Taken after that
-        /// lookup, on a rerun that resumes a waiting operation and so binds
-        /// its stored envelope without the writer, it refuses the build's
+        /// lookup, on a rerun that resumes a waiting operation, it refuses the build's
         /// audit pre-flight: no summary is shown, no ceremony runs, and the
         /// waiting entry stays as it was.
         #[tokio::test(flavor = "current_thread")]

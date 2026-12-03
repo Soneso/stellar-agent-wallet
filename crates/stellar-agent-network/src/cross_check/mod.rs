@@ -111,9 +111,75 @@ pub struct CrossCheckWitness {
     /// hash of a classic envelope, or the Soroban intent digest of a payment.
     /// `None` from the producers that take no envelope.
     subject: Option<[u8; 32]>,
+    claim: Option<Box<WitnessedClaim>>,
+}
+
+/// Immutable balance evidence owned by a successful envelope-bound comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WitnessedClaim {
+    balance_id: stellar_xdr::ClaimableBalanceId,
+    source: String,
+    entry: stellar_xdr::ClaimableBalanceEntry,
+}
+
+/// Builds the issued-asset trustline observation of a claim witness from the
+/// balance's ledger asset and fetched trustline entry; native assets need none.
+///
+/// # Errors
+///
+/// Returns `protocol.xdr_codec_failed` when `asset` is not canonical, or the
+/// canonical-asset or observation construction error.
+pub fn claim_trustline_observation(
+    source: &str,
+    asset: &stellar_xdr::Asset,
+    entry: Option<&stellar_xdr::TrustLineEntry>,
+) -> Result<Option<TrustlineObservation>, WalletError> {
+    match crate::mainnet::canonical::require_exact_claim_asset(asset)? {
+        stellar_agent_core::approval::IntentAsset::Issued { code, issuer } => {
+            let asset = crate::Asset::Credit { code, issuer }.to_canonical()?;
+            Ok(Some(TrustlineObservation::from_entry(
+                source, asset, entry,
+            )?))
+        }
+        stellar_agent_core::approval::IntentAsset::Native => Ok(None),
+    }
+}
+
+impl WitnessedClaim {
+    /// The balance ID bound to the compared envelope.
+    #[must_use]
+    pub fn balance_id(&self) -> &stellar_xdr::ClaimableBalanceId {
+        &self.balance_id
+    }
+    /// The source bound to the compared envelope and account observation.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+    /// The complete record compared with the second endpoint.
+    #[must_use]
+    pub fn entry(&self) -> &stellar_xdr::ClaimableBalanceEntry {
+        &self.entry
+    }
 }
 
 impl CrossCheckWitness {
+    #[cfg(test)]
+    pub(crate) fn claim_for_crate_tests(
+        mut self,
+        source: &str,
+        entry: stellar_xdr::ClaimableBalanceEntry,
+        subject: [u8; 32],
+    ) -> Self {
+        self.subject = Some(subject);
+        self.claim = Some(Box::new(WitnessedClaim {
+            balance_id: entry.balance_id.clone(),
+            source: source.to_owned(),
+            entry,
+        }));
+        self
+    }
+
     /// Creates synthetic evidence for this crate's tests without an oracle
     /// request.
     #[cfg(test)]
@@ -133,6 +199,7 @@ impl CrossCheckWitness {
             inputs_digest,
             kinds,
             subject: None,
+            claim: None,
         }
     }
 
@@ -149,6 +216,12 @@ impl CrossCheckWitness {
     #[must_use]
     pub fn subject(&self) -> Option<[u8; 32]> {
         self.subject
+    }
+
+    /// The present balance record compared by this envelope-bound witness.
+    #[must_use]
+    pub fn claim(&self) -> Option<&WitnessedClaim> {
+        self.claim.as_deref()
     }
 
     /// The fact digest under `stellar-agent-authz-fact:witness:v1`.
@@ -653,6 +726,7 @@ async fn classic_witness(
         inputs_digest,
         kinds,
         subject,
+        claim: None,
     }))
 }
 
@@ -969,6 +1043,7 @@ impl SorobanCrossCheck {
             )?,
             kinds: vec![WitnessEntry::SorobanSimulation],
             subject,
+            claim: None,
         }))
     }
 }
@@ -1265,6 +1340,7 @@ mod tests {
             inputs_digest: [0; 32],
             kinds: vec![WitnessEntry::SourceAccount],
             subject: None,
+            claim: None,
         });
         let cases = [
             (
@@ -1469,6 +1545,7 @@ mod tests {
             inputs_digest: [3; 32],
             kinds: vec![],
             subject: Some([4; 32]),
+            claim: None,
         };
         assert_eq!(
             stellar_agent_core::hex::encode(&witness.fact_digest()),

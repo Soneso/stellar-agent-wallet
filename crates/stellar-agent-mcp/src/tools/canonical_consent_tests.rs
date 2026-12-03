@@ -1,5 +1,296 @@
 use super::*;
 
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn mcp_claim_concurrent_different_digest_keeps_business_id_conflict() {
+    use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
+    use stellar_agent_core::approval::{IntentPayload, IntentAsset, MemoFact};
+    let run = ClassicRun::allowed(Tool::Claim).await;
+    let server = &run.f.server;
+    let source = run.f.envelope.source();
+    let payload = |amount| IntentPayload::Claim { balance_id: format!("00000000{}", "ab".repeat(32)), claimant: source.into(), asset: IntentAsset::Native, amount_stroops: amount };
+    let id = BusinessId::parse("claim-concurrent-winner").unwrap();
+    let start = || server.canonical_prepare_entry(id.clone(), MainnetConsumer::McpClaim, source, ClassicFeeChoice::Explicit(100), &stellar_xdr::Memo::None, IdentityFacts::Intent(payload(10))).unwrap();
+    let mut first = start(); let mut stale = start();
+    for (operation, amount) in [(&mut first, 10), (&mut stale, 20)] {
+        let intent = operation_entry::classic_intent(IntentBaseFacts::new(server.security_profile(), source, server.current_mainnet_policy().unwrap(), ClassicFeeChoice::Explicit(100), MemoFact::None), payload(amount)).unwrap();
+        operation.preparation = Some(Preparation::Canonical { intent: Box::new(intent), decision: stellar_agent_core::audit_log::PolicyDecision::Allow, rule_ttl_ms: None });
+    }
+    let xdr = run.args["envelope_xdr"].as_str().unwrap().to_owned();
+    let winner = server.prepared_envelope(Some(&first), OperationTool::StellarClaim, OperationKind::Claim, xdr.clone()).unwrap();
+    let before = std::fs::read(server.window_store.path()).unwrap();
+    let error = server.prepared_envelope(Some(&stale), OperationTool::StellarClaim, OperationKind::Claim, xdr).unwrap_err();
+    assert_eq!(wire(&error)["error"]["code"], "operation.business_id_conflict");
+    assert_eq!(std::fs::read(server.window_store.path()).unwrap(), before);
+    assert!(winner.handle.is_some());
+    assert!(run.control.sent().is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn resumed_mcp_claim_envelope_keeps_stored_envelope_without_prepare_witness() {
+    use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
+    use stellar_agent_network::policy_state::{BusinessId, OperationStatus, SlotKind};
+    let run = ClassicRun::allowed(Tool::Claim).await;
+    let stored = run.args["envelope_xdr"].as_str().unwrap();
+    let id = run.bind_business_id_for(stored);
+    let mut args = Tool::Claim.prepare_args(&run.f);
+    args["business_id"] = serde_json::json!(id);
+    // A changed sequence makes a fresh candidate differ from the retained envelope.
+    *run.control.entries.lock().unwrap() = Some(claim_entries_with(&run.f, 10, true));
+    run.oracle_control.clear();
+    let result = wire(&Tool::Claim.prepare(&run.f.server, &args).await);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["data"]["envelope_xdr"], stored);
+    assert!(run.oracle_control.methods().is_empty());
+    let record = OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
+        .view(&BusinessId::parse(&id).unwrap()).unwrap().unwrap();
+    assert_eq!(record.slot_kind, SlotKind::Envelope);
+    assert!(run.control.sent().is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn unstaged_canonical_resume_refuses_unexpected_state() {
+    use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
+    let run = ClassicRun::allowed(Tool::Claim).await;
+    let server = &run.f.server;
+    let id = BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap();
+    let balance_id = format!("00000000{}", "ab".repeat(32));
+    let source = run.f.envelope.source();
+    let mut operation = server
+        .canonical_prepare_entry(
+            id,
+            MainnetConsumer::McpClaim,
+            source,
+            ClassicFeeChoice::ProfileDefault,
+            &stellar_xdr::Memo::None,
+            IdentityFacts::Claim {
+                balance_id: balance_id.clone(),
+                claimant: source.to_owned(),
+            },
+        )
+        .unwrap();
+    let stored = operation.stored_envelope().unwrap().to_owned();
+    let refused = server
+        .prepared_envelope(
+            Some(&operation),
+            OperationTool::StellarClaim,
+            OperationKind::Claim,
+            stored.clone(),
+        )
+        .unwrap_err();
+    assert_eq!(wire(&refused)["error"]["code"], "internal.unexpected_state");
+    let intent = operation_entry::classic_intent(
+        IntentBaseFacts::new(
+            server.security_profile(),
+            source,
+            server.current_mainnet_policy().unwrap(),
+            ClassicFeeChoice::ProfileDefault,
+            stellar_agent_core::approval::MemoFact::None,
+        ),
+        stellar_agent_core::approval::IntentPayload::Claim {
+            balance_id,
+            claimant: source.to_owned(),
+            asset: stellar_agent_core::approval::IntentAsset::Native,
+            amount_stroops: 10,
+        },
+    )
+    .unwrap();
+    let other_candidate = operation_entry::intent_envelope(
+        &intent,
+        server.security_profile().network_passphrase.as_str(),
+        99,
+        100,
+        stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000 + 120,
+    )
+    .unwrap();
+    assert_ne!(other_candidate, stored);
+    operation.preparation = Some(Preparation::Canonical {
+        intent: Box::new(intent),
+        decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
+        rule_ttl_ms: None,
+    });
+    let resumed = server
+        .prepared_envelope(
+            Some(&operation),
+            OperationTool::StellarClaim,
+            OperationKind::Claim,
+            stored.clone(),
+        )
+        .unwrap();
+    assert_eq!(resumed.xdr, stored);
+    assert!(resumed.stored.is_some());
+    let different = server
+        .prepared_envelope(
+            Some(&operation),
+            OperationTool::StellarClaim,
+            OperationKind::Claim,
+            other_candidate,
+        )
+        .unwrap();
+    assert_eq!(different.xdr, stored);
+}
+
+fn claim_entries_with(
+    f: &crate::tools::common::tests::mainnet::Fixture,
+    amount: i64,
+    advance: bool,
+) -> Vec<serde_json::Value> {
+    use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _, WriteXdr as _};
+    crate::tools::common::tests::mainnet::fixture_entries(f).into_iter().map(|mut entry| {
+        let mut data = LedgerEntryData::from_xdr_base64(entry["xdr"].as_str().unwrap(), Limits::none()).unwrap();
+        match &mut data {
+            LedgerEntryData::ClaimableBalance(balance) => balance.amount = amount,
+            LedgerEntryData::Account(account) if advance => account.seq_num.0 += 1,
+            _ => {},
+        }
+        entry["xdr"] = serde_json::json!(data.to_xdr_base64(Limits::none()).unwrap());
+        entry
+    }).collect()
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn repeated_mcp_claim_prepare_requires_witnessed_intent_equality() {
+    use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
+    let run = ClassicRun::new(Tool::Claim).await;
+    let before = std::fs::read(run.f.server.window_store.path()).unwrap();
+    let entries = claim_entries_with(&run.f, 20, false);
+    *run.control.entries.lock().unwrap() = Some(entries.clone());
+    *run.oracle_control.entries.lock().unwrap() = Some(entries);
+    let mut args = Tool::Claim.prepare_args(&run.f);
+    args["business_id"] = run.args["business_id"].clone();
+    let signs = stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+    let result = wire(&Tool::Claim.prepare(&run.f.server, &args).await);
+    assert_eq!(result["error"]["code"], "simulation.divergence", "{result}");
+    assert_eq!(std::fs::read(run.f.server.window_store.path()).unwrap(), before);
+    assert_eq!(stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(), signs);
+    assert!(run.control.sent().is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn repeated_mcp_claim_prepare_after_sequence_advance() {
+    use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire, stored_approval};
+    for changed in [false, true] {
+        let run = ClassicRun::new(Tool::Claim).await;
+        let entry = stored_approval(&run.f, &run.entry.approval_nonce).unwrap();
+        let entries = claim_entries_with(&run.f, if changed { 20 } else { 10 }, true);
+        *run.control.entries.lock().unwrap() = Some(entries.clone());
+        *run.oracle_control.entries.lock().unwrap() = Some(entries);
+        let mut args = Tool::Claim.prepare_args(&run.f);
+        args["business_id"] = run.args["business_id"].clone();
+        let result = wire(&Tool::Claim.prepare(&run.f.server, &args).await);
+        if changed {
+            assert_eq!(result["error"]["code"], "simulation.divergence", "{result}");
+        } else {
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(result["data"]["envelope_xdr"], run.args["envelope_xdr"]);
+        }
+        assert_eq!(serde_json::to_value(stored_approval(&run.f, &run.entry.approval_nonce).unwrap()).unwrap(), serde_json::to_value(entry).unwrap());
+        assert!(run.control.sent().is_empty());
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn claim_payload_is_created_only_from_witnessed_record() {
+    use crate::tools::common::tests::mainnet::{ClassicRun, Tool, wire};
+    use std::sync::{Arc, Mutex};
+    let run = ClassicRun::allowed(Tool::Claim).await;
+    let path = run.f.server.window_store.path().to_path_buf();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&observed);
+    *run.oracle_control.on_request.lock().unwrap() = Some(Arc::new(move |method| {
+        if method == "getLedgerEntries" {
+            let state = std::fs::read(&path).unwrap();
+            seen.lock().unwrap().push(
+                String::from_utf8_lossy(&state).contains("claim-witness-before-stage"),
+            );
+        }
+    }));
+    let mut args = Tool::Claim.prepare_args(&run.f);
+    args["business_id"] = serde_json::json!("claim-witness-before-stage");
+    let result = wire(&Tool::Claim.prepare(&run.f.server, &args).await);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(*observed.lock().unwrap(), vec![false], "comparison precedes staging");
+    assert_eq!(result["data"]["preview"]["amount_stroops"], "10");
+    assert!(run.control.sent().is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn claim_wrong_balance_refuses_before_approval() {
+    use crate::tools::common::tests::mainnet::{ClassicRun, Tool, fixture_entries, wire};
+    use stellar_xdr::{ClaimableBalanceId, Hash, LedgerEntryData, Limits, ReadXdr as _, WriteXdr as _};
+    let run = ClassicRun::new(Tool::Claim).await;
+    let entries = fixture_entries(&run.f).into_iter().map(|mut entry| {
+        let mut data = LedgerEntryData::from_xdr_base64(entry["xdr"].as_str().unwrap(), Limits::none()).unwrap();
+        if let LedgerEntryData::ClaimableBalance(balance) = &mut data {
+            balance.balance_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([99; 32]));
+            entry["xdr"] = serde_json::json!(data.to_xdr_base64(Limits::none()).unwrap());
+        }
+        entry
+    }).collect();
+    *run.control.entries.lock().unwrap() = Some(entries);
+    let signs = stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+    let before = std::fs::read(run.f.server.window_store.path()).unwrap();
+    for business_id in [serde_json::json!("wrong-balance"), run.args["business_id"].clone()] {
+        let mut args = Tool::Claim.prepare_args(&run.f);
+        args["business_id"] = business_id;
+        let result = wire(&Tool::Claim.prepare(&run.f.server, &args).await);
+        assert_eq!(result["error"]["code"], "protocol.xdr_codec_failed", "{result}");
+        assert!(result["data"]["approval"].is_null());
+        assert_eq!(std::fs::read(run.f.server.window_store.path()).unwrap(), before);
+    }
+    let committed = wire(&Tool::Claim.commit(&run.f.server, run.args.clone()).await.unwrap());
+    assert_eq!(committed["error"]["code"], "protocol.xdr_codec_failed", "{committed}");
+    assert_eq!(std::fs::read(run.f.server.window_store.path()).unwrap(), before);
+    assert_eq!(stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(), signs);
+    assert!(run.control.sent().is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn claim_prepare_rejects_noncanonical_asset() {
+    use crate::tools::common::tests::mainnet::{ClassicRun, Tool, fixture_entries, wire};
+    use stellar_xdr::{AlphaNum4, AlphaNum12, Asset, AssetCode4, AssetCode12, LedgerEntryData, LedgerKey, Limits, ReadXdr as _, WriteXdr as _};
+    for code in [b"USDC\0\0\0\0\0\0\0\0".to_vec(), vec![255; 4], vec![0; 4], b"A\0B\0".to_vec(), b"US$!".to_vec()] {
+        let run = ClassicRun::new(Tool::Claim).await;
+        let entries = fixture_entries(&run.f).into_iter().map(|mut entry| {
+            let mut data = LedgerEntryData::from_xdr_base64(entry["xdr"].as_str().unwrap(), Limits::none()).unwrap();
+            if let LedgerEntryData::ClaimableBalance(balance) = &mut data {
+                let stellar_xdr::Claimant::ClaimantTypeV0(claimant) = &balance.claimants[0];
+                let issuer = claimant.destination.clone();
+                balance.asset = if code.len() == 4 { Asset::CreditAlphanum4(AlphaNum4 { asset_code: AssetCode4(code.clone().try_into().unwrap()), issuer }) } else { Asset::CreditAlphanum12(AlphaNum12 { asset_code: AssetCode12(code.clone().try_into().unwrap()), issuer }) };
+                entry["xdr"] = serde_json::json!(data.to_xdr_base64(Limits::none()).unwrap());
+            }
+            entry
+        }).collect();
+        *run.control.entries.lock().unwrap() = Some(entries);
+        run.oracle_control.clear();
+        run.control.ledger_keys.lock().unwrap().clear();
+        let signs = stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+        let mut args = Tool::Claim.prepare_args(&run.f);
+        args["business_id"] = serde_json::json!("noncanonical-asset");
+        let result = wire(&Tool::Claim.prepare(&run.f.server, &args).await);
+        assert_eq!(result["error"]["code"], "protocol.xdr_codec_failed", "{result}");
+        assert!(run.oracle_control.methods().is_empty());
+        assert!(run.control.ledger_keys.lock().unwrap().iter().all(|key| !matches!(LedgerKey::from_xdr_base64(key, Limits::none()).unwrap(), LedgerKey::Trustline(_))), "invalid asset is never narrowed into a trustline key");
+        assert_eq!(stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(), signs);
+        assert!(run.control.sent().is_empty());
+    }
+}
+
 #[test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]

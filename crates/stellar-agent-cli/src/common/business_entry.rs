@@ -76,6 +76,22 @@ pub(crate) struct ClassicOperation {
 }
 
 impl ClassicOperation {
+    /// The envelope witnessed before binding: an envelope slot keeps its stored
+    /// transaction; canonical and fresh operations use the current build.
+    pub(crate) fn witness_envelope<'a>(&'a self, built: &'a str) -> &'a str {
+        self.resume
+            .as_ref()
+            .filter(|handle| handle.intent().kind() == SlotKind::Envelope)
+            .and_then(OperationHandle::envelope_xdr)
+            .unwrap_or(built)
+    }
+
+    /// The total fee shared by claim policy, cap and witness selection.
+    pub(crate) fn selected_fee(&self, built: &str) -> Result<u32, WalletError> {
+        operation_entry::envelope_facts(self.witness_envelope(built))
+            .map(|facts| facts.total_fee_stroops)
+    }
+
     /// The envelope the policy evaluates: a waiting record's stored
     /// envelope, otherwise `built`, the envelope the run just built.
     pub(crate) fn candidate(&self, built: &str) -> String {
@@ -187,6 +203,8 @@ pub(crate) fn bind_signing(
     operation: ClassicOperation,
     staging: Staging<'_>,
 ) -> Result<Bound, WalletError> {
+    #[cfg(test)]
+    BIND_CALLS.with(|calls| calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
     let handle = match bind_envelope(
         context,
         staging.policy,
@@ -206,6 +224,12 @@ pub(crate) fn bind_signing(
         built: staging.built.to_owned(),
         fee_per_op_stroops,
     }))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BIND_CALLS: std::sync::Arc<std::sync::atomic::AtomicUsize> =
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 }
 
 /// The request facts of a classic run's intent besides its payload.

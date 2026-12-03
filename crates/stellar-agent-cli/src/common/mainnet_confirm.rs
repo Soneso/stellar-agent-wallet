@@ -1251,6 +1251,18 @@ pub(crate) mod tests {
     #[allow(clippy::expect_used, reason = "behavior assertions")]
     pub(crate) mod canonical_consent_tests {
         include!("canonical_consent_tests.rs");
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn claim_summary_uses_preview_asset_amount_and_claimant() {
+            crate::commands::claim::tests::mainnet_full::assert_claim_confirmation().await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn a_claim_preview_for_another_balance_id_refuses() {
+            crate::commands::claim::tests::mainnet_full::wrong_balance_before_consent().await;
+        }
     }
     #[cfg(feature = "mainnet-write")]
     pub(crate) mod committed;

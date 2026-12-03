@@ -397,7 +397,7 @@ impl CanonicalFx {
         if self.claim.is_some() {
             req.consumer = MainnetConsumer::CliClaim;
         }
-        let oracle_witness = self.claim.as_ref().map(|_| {
+        let oracle_witness = self.claim.as_ref().map(|entry| {
             let decoded =
                 stellar_xdr::TransactionEnvelope::from_xdr_base64(envelope, Limits::none())
                     .unwrap();
@@ -415,7 +415,8 @@ impl CanonicalFx {
                 [1; 32],
                 vec![],
             )
-            .bound_for_crate_tests(stellar_agent_core::hex::decode_hex32(&hash).unwrap())
+            .claim_for_crate_tests(self.intent.base().source(), entry.clone(),
+                stellar_agent_core::hex::decode_hex32(&hash).unwrap())
         });
         req.witness = oracle_witness.as_ref();
         Ok(finish(resolve_canonical_tx_sign(req).await?))
@@ -566,7 +567,7 @@ async fn a_canonical_deadline_lies_strictly_before_the_authority_end() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn canonical_resolver_rereads_the_claim() {
-    for changed in ["same", "amount", "vanished", "transport", "decode"] {
+    for changed in ["same", "amount", "vanished", "transport", "decode", "key", "id", "kind", "extra"] {
         let fx = CanonicalFx::new(true, 900_000, claim_policy);
         let server = fx.f.server().await;
         let context = fx.context(&server);
@@ -574,9 +575,21 @@ async fn canonical_resolver_rereads_the_claim() {
         if changed == "amount" {
             entry.amount += 1;
         }
-        if !matches!(changed, "transport" | "decode") {
+        if matches!(changed, "same" | "amount" | "vanished") {
             fx.claim_response(&server, (changed != "vanished").then_some(&entry))
                 .await;
+        }
+        if matches!(changed, "key" | "id" | "kind" | "extra") {
+            let requested = stellar_xdr::LedgerKey::ClaimableBalance(stellar_xdr::LedgerKeyClaimableBalance { balance_id: entry.balance_id.clone() });
+            let mut answer_key = requested.clone();
+            if changed == "key" { answer_key = stellar_xdr::LedgerKey::ClaimableBalance(stellar_xdr::LedgerKeyClaimableBalance { balance_id: stellar_xdr::ClaimableBalanceId::ClaimableBalanceIdTypeV0(stellar_xdr::Hash([99; 32])) }); }
+            if changed == "id" { entry.balance_id = stellar_xdr::ClaimableBalanceId::ClaimableBalanceIdTypeV0(stellar_xdr::Hash([99; 32])); }
+            let data = if changed == "kind" { stellar_xdr::LedgerEntryData::Data(stellar_xdr::DataEntry { account_id: entry.claimants.iter().map(|c| { let stellar_xdr::Claimant::ClaimantTypeV0(c) = c; c.destination.clone() }).next().unwrap(), data_name: stellar_xdr::String64(b"other".to_vec().try_into().unwrap()), data_value: vec![1].try_into().unwrap(), ext: stellar_xdr::DataEntryExt::V0 }) } else { stellar_xdr::LedgerEntryData::ClaimableBalance(entry.clone()) };
+            let record = serde_json::json!({"key": answer_key.to_xdr_base64(Limits::none()).unwrap(), "xdr": data.to_xdr_base64(Limits::none()).unwrap(), "lastModifiedLedgerSeq": 1});
+            let entries = if changed == "extra" { vec![record.clone(), record] } else { vec![record] };
+            wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "getLedgerEntries", "params": {"keys": [requested.to_xdr_base64(Limits::none()).unwrap()]}})))
+                .respond_with(move |request: &wiremock::Request| wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"jsonrpc": "2.0", "id": serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["id"], "result": {"entries": entries, "latestLedger": 1}}))).with_priority(1).mount(&server).await;
+            entry.balance_id = fx.claim.as_ref().unwrap().balance_id.clone();
         }
         if matches!(changed, "transport" | "decode") {
             let response = move |request: &wiremock::Request| {
@@ -628,6 +641,108 @@ async fn canonical_resolver_rereads_the_claim() {
             |r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["params"]["keys"]
                 == serde_json::json!([key])
         ));
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_claim_witness_order_preserves_oracle_and_subject_refusals() {
+    for case in [
+        "oracle_missing",
+        "wrong_subject_and_amount",
+        "missing_claim_evidence",
+        "diverging_claim_evidence",
+    ] {
+        let mut fx = CanonicalFx::new(true, 900_000, claim_policy);
+        if case == "oracle_missing" {
+            fx.f.profile.oracle_provider_url = None;
+            if let Some(providers) = fx.f.profile.providers.as_mut() {
+                providers.oracle = None;
+            }
+            stellar_agent_core::profile::loader::save_to_dir(
+                "operator",
+                &fx.f.profile,
+                &fx.f.dir.path().join("profiles"),
+            )
+            .unwrap();
+        }
+        let server = fx.f.server().await;
+        let context = fx.context(&server);
+        let entry = fx.claim.clone().unwrap();
+        fx.claim_response(&server, Some(&entry)).await;
+        fx.f.clock.set(fx.f.now);
+        let decision = CanonicalFx::decision_for(&fx.f, 900_000, fx.f.now);
+        let authority = MainnetAuthority::from_decision(&decision, Some(&fx.witness)).unwrap();
+        let client = context.primary_client().unwrap();
+        let mut req = request(&fx.f, &context, &client, &authority);
+        req.unsigned_envelope_xdr = &fx.f.envelope;
+        req.operation = Some(fx.link);
+        req.consumer = MainnetConsumer::CliClaim;
+        let decoded =
+            stellar_xdr::TransactionEnvelope::from_xdr_base64(&fx.f.envelope, Limits::none())
+                .unwrap();
+        let tx_hash = stellar_agent_core::hex::decode_hex32(
+            &crate::submit::compute_local_tx_hash_hex(&decoded, context.network_passphrase())
+                .unwrap(),
+        )
+        .unwrap();
+        let mut other_entry = entry.clone();
+        other_entry.amount += 1;
+        let witness = match case {
+            "oracle_missing" => None,
+            "wrong_subject_and_amount" => {
+                let mut wrong_hash = tx_hash;
+                wrong_hash[0] ^= 0xff;
+                Some(
+                    crate::cross_check::CrossCheckWitness::for_crate_tests(
+                        fx.f.profile.oracle_provider_url.as_ref().unwrap().as_str(),
+                        1,
+                        [1; 32],
+                        vec![],
+                    )
+                    .claim_for_crate_tests(
+                        fx.intent.base().source(),
+                        other_entry,
+                        wrong_hash,
+                    ),
+                )
+            }
+            "missing_claim_evidence" => Some(
+                crate::cross_check::CrossCheckWitness::for_crate_tests(
+                    fx.f.profile.oracle_provider_url.as_ref().unwrap().as_str(),
+                    1,
+                    [1; 32],
+                    vec![],
+                )
+                .bound_for_crate_tests(tx_hash),
+            ),
+            "diverging_claim_evidence" => Some(
+                crate::cross_check::CrossCheckWitness::for_crate_tests(
+                    fx.f.profile.oracle_provider_url.as_ref().unwrap().as_str(),
+                    1,
+                    [1; 32],
+                    vec![],
+                )
+                .claim_for_crate_tests(fx.intent.base().source(), other_entry, tx_hash),
+            ),
+            _ => unreachable!(),
+        };
+        req.witness = witness.as_ref();
+        let before = fx.f.wire();
+        let refused = resolve_canonical_tx_sign(req).await.unwrap_err();
+        let expected = match case {
+            "oracle_missing" => P::WitnessOracleMissing,
+            "wrong_subject_and_amount" => P::WitnessSubject,
+            "missing_claim_evidence" => P::WitnessRequired,
+            "diverging_claim_evidence" => P::IntentDivergence,
+            _ => unreachable!(),
+        };
+        assert!(
+            matches!(refused, MainnetAuthorizationError::Refused(p) if p == expected),
+            "{case}: {refused:?}"
+        );
+        assert_eq!(fx.f.wire(), before);
     }
 }
 

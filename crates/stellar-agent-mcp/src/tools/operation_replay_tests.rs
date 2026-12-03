@@ -1023,6 +1023,8 @@ async fn commit_with_another_business_id_refuses_with_mismatch() {
             Tool::Trustline => other_args["limit_stroops"] = json!("11"),
             Tool::Claim => {
                 *run.control.entries.lock().unwrap() = Some(entries_with_second_balance(&run.f));
+                *run.oracle_control.entries.lock().unwrap() =
+                    Some(entries_with_second_balance(&run.f));
                 other_args["balance_id"] = json!(OTHER_BALANCE.repeat(32));
             }
         }

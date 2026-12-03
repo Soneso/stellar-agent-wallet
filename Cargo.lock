@@ -4654,7 +4654,6 @@ dependencies = [
  "stellar-agent-core",
  "stellar-agent-network",
  "stellar-agent-test-support",
- "stellar-agent-xdr-limits",
  "stellar-strkey 1.0.0",
  "stellar-xdr 30.0.0",
  "thiserror 2.0.21",

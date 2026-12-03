@@ -660,7 +660,8 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "intent_claim",
-        "d312ad91c8c553b131e4aeb76a8ea7b18f2d924fb08a134d29d618a3ba2ff515",
+        // Canonical claim labels name ledger-entry facts; other snapshots stay unchanged.
+        "868acfa84eb594c21b1ea727285b6ce2a343f884f3a4fe2ec50fe9381f472fcc",
     ),
     (
         "consent_intent",

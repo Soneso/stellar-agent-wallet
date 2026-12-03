@@ -82,6 +82,50 @@
 # Feature-on preservation: stellar-agent-mcp / lib / tools::common::tests::mainnet::pay_preparation_caps_the_deadline_to_its_governing_interval.
 # Feature-on preservation: stellar-agent-cli / bin:stellar-agent / commands::pay::tests::mainnet_full::a_confirmation_slower_than_the_deadline_signs_a_rebuilt_envelope.
 
+[[claim]]
+id = "approval.claim_witnessed_facts"
+family = "approval"
+statement = "canonical claim construction and reuse require witnessed ledger facts, and a commit refuses changed facts before signing while retaining the original intent and approval"
+applies = ["prepare", "commit", "verb"]
+builds = "feature-on"
+
+[[cell]]
+claim = "approval.claim_witnessed_facts"
+rows = ["cli.claim"]
+tests = [
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::cli_resumed_claim_equivocating_primary_never_signs", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::resumed_claim_requires_witnessed_intent_equality", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::claim_payload_is_created_only_from_witnessed_record", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::standalone_approve_claim_checks_stored_facts_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::standalone_inbox_claim_checks_stored_facts_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::claim_witness_binding_preserves_policy_and_consent", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::resumed_cli_envelope_caps_stored_fee_before_witness_or_binding", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "approval.claim_witnessed_facts"
+rows = ["mcp.claim"]
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::business_entry::tests::canonical_consent_tests::claim_payload_is_created_only_from_witnessed_record", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::business_entry::tests::canonical_consent_tests::repeated_mcp_claim_prepare_requires_witnessed_intent_equality", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::business_entry::tests::canonical_consent_tests::repeated_mcp_claim_prepare_after_sequence_advance", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::business_entry::tests::canonical_consent_tests::resumed_mcp_claim_envelope_keeps_stored_envelope_without_prepare_witness", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "approval.claim_witnessed_facts"
+rows = ["mcp.claim_commit"]
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mcp_claim_equivocating_primary_never_signs", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mcp_claim_prepare_equivocation_never_offers_consent_or_signs", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::claim_witness_binding_preserves_policy_and_consent", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "approval.claim_witnessed_facts"
+rows = ["mcp.pay", "mcp.pay_commit", "mcp.create_account", "mcp.create_account_commit", "mcp.trustline", "mcp.trustline_commit", "cli.pay", "cli.trustline", "cli.accounts_create", "mcp.toolset_pay", "mcp.toolset_pay_commit"]
+not_applicable = "These operations do not claim a balance record."
+
 # Rows: MCP.
 # Read-only rule enumeration is outside this value-tool matrix's row schema.
 # Both builds retain registry_walk, audit_path_discipline and halt_check_discipline.
@@ -96,6 +140,20 @@
 # stellar-agent-mcp / lib / tools::rules::source_tests::mcp_rule_get_honors_profile_scan_bound
 # stellar-agent-mcp / test:mcp / protections_integration::rule_read_router_validates_sources_before_handler_effects
 # These references claim no new write authority.
+# Claim ledger evidence shared by both feature states, with actual testnet identity:
+# stellar-agent-network / lib / account::tests::claim_single_key_read_rejects_wrong_key_and_extra_entries
+# stellar-agent-network / lib / mainnet::canonical::tests::claim_projection_checks_every_fact
+# stellar-agent-network / lib / mainnet::canonical::tests::exact_asset_requires_canonical_alphabet_padding_and_width
+# stellar-agent-network / lib / mainnet::canonical::tests::claim_final_match_requires_the_witnessed_record
+# stellar-agent-network / lib / operation_entry::tests::claim_witness_binding_is_shared_on_testnet
+# stellar-agent-network / lib / operation_entry::tests::claim_rebuild_requires_witnessed_intent_equality
+# These assert projection, retained equality, missing evidence and successive rebuilds.
+# stellar-agent-claimable / lib / entry::tests::claim_fetch_rejects_another_internal_id
+# stellar-agent-approval-ui / lib / templates::tests::claim_consent_page_labels_ledger_facts
+# stellar-agent-cli / bin:stellar-agent / common::intent_summary::tests::claim_labels_identify_exact_ledger_facts
+# stellar-agent-mcp / test:mcp / claim_integration::legacy_claim_commit_rechecks_trustline_before_signing
+# stellar-agent-mcp / test:mcp / claim_integration::issued_claim_witness_checks_the_trustline
+# Public protected-testnet execution remains behind its existing runtime latch.
 # Protected-testnet public writes remain latched; helper evidence does not
 # establish runtime admission.
 # Classic envelope library checks apply in both builds. Claim commit

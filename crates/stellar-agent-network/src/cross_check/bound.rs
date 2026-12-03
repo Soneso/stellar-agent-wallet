@@ -347,7 +347,7 @@ pub(crate) async fn obtain_classic_witness_bound_with_timing(
     let envelope = decode_classic_envelope(unsigned_envelope_b64)?;
     let subject = classic_subject(&inputs, &envelope, context.network_passphrase())?;
     check_classic_value(&inputs, value, &envelope)?;
-    classic_witness(
+    let mut outcome = classic_witness(
         profile,
         context,
         value,
@@ -357,7 +357,21 @@ pub(crate) async fn obtain_classic_witness_bound_with_timing(
         tool,
         timing,
     )
-    .await
+    .await?;
+    if let (CrossCheckOutcome::Passed(witness), ClassicInputs::Claim(claim)) =
+        (&mut outcome, &inputs)
+        && let Some(balance) = &claim.balance
+        && let Some(entry) = &balance.entry
+    {
+        witness.claim = Some(Box::new(super::WitnessedClaim {
+            balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(stellar_xdr::Hash(
+                balance.balance_id,
+            )),
+            source: claim.source.account_id.clone(),
+            entry: entry.clone(),
+        }));
+    }
+    Ok(outcome)
 }
 
 /// The Soroban payment a bound Soroban witness compares: the primary's
@@ -1261,6 +1275,212 @@ mod tests {
         assert_eq!(
             stellar_agent_core::hex::encode(&witness.fact_digest()),
             "ffe3aa935fa9b02b92a28ab0aeb86318111cef297565cb12b60bf8238ea92e0f"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn canonical_claim_requires_present_witness_entry() {
+        use crate::mainnet::canonical::witnessed_claim_payload;
+        use stellar_xdr::{
+            ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt, Claimant, ClaimantV0,
+            LedgerKeyClaimableBalance,
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let empty = super::super::CrossCheckWitness::for_crate_tests(
+            "https://oracle.example",
+            42,
+            [3; 32],
+            vec![],
+        );
+        assert_eq!(
+            witnessed_claim_payload(None).unwrap_err().code(),
+            "network.witness_unavailable"
+        );
+        assert_eq!(
+            witnessed_claim_payload(Some(&empty)).unwrap_err().code(),
+            "network.witness_unavailable"
+        );
+        let ClassicInputs::Claim(mut inputs) = claim_inputs() else {
+            unreachable!()
+        };
+        assert!(inputs.balance.as_ref().unwrap().entry.is_none());
+        let envelope = envelope_of(&transaction(7, 43, vec![claim(5)]), false);
+        assert!(
+            subject_of(&inputs.clone().into(), &envelope, TESTNET_PASSPHRASE).is_ok(),
+            "legacy absence remains a bound subject"
+        );
+
+        // Against an oracle serving absence for the claimable balance, both
+        // `entry: None` and `balance: None` pass the comparison but attach no
+        // canonical claim evidence, so `witnessed_claim_payload` refuses with
+        // `network.witness_unavailable`.
+        let absent_server = classic_oracle().await;
+        let profile = testnet_profile(Some(&absent_server));
+        let context = NetworkContext::from_profile(&profile);
+        let thresholds = ThresholdSet::from_profile(&profile);
+        for missing_inputs in [
+            inputs.clone(),
+            ClaimWitnessInputs {
+                balance: None,
+                ..inputs.clone()
+            },
+        ] {
+            let outcome = obtain_classic_witness_bound_with_timing(
+                &profile,
+                &context,
+                CrossCheckValue::Unvalued,
+                missing_inputs.into(),
+                &envelope,
+                &thresholds,
+                "test",
+                timing(),
+            )
+            .await
+            .unwrap();
+            let CrossCheckOutcome::Passed(witness) = outcome else {
+                panic!("expected passed absence witness, got {outcome:?}");
+            };
+            assert!(witness.claim().is_none());
+            assert_eq!(
+                witnessed_claim_payload(Some(&witness)).unwrap_err().code(),
+                "network.witness_unavailable"
+            );
+        }
+
+        // Positive control: a present balance compared with the oracle attaches
+        // the exact witnessed claim evidence.
+        let balance_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([5; 32]));
+        let entry = ClaimableBalanceEntry {
+            balance_id: balance_id.clone(),
+            claimants: vec![Claimant::ClaimantTypeV0(ClaimantV0 {
+                destination: account_id(7),
+                predicate: ClaimPredicate::Unconditional,
+            })]
+            .try_into()
+            .unwrap(),
+            asset: XdrAsset::Native,
+            amount: 55,
+            ext: ClaimableBalanceEntryExt::V0,
+        };
+        let present_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "getNetwork"})))
+            .respond_with(EchoIdResponder::new(
+                stellar_agent_test_support::signed_envelope::get_network_result(TESTNET_PASSPHRASE),
+            ))
+            .mount(&present_server)
+            .await;
+        let acct_key = LedgerKey::Account(LedgerKeyAccount {
+            account_id: account_id(7),
+        });
+        let cb_key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance { balance_id });
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "getLedgerEntries"})))
+            .respond_with(EchoIdResponder::new(json!({
+                "entries": [
+                    {
+                        "key": acct_key.to_xdr_base64(Limits::none()).unwrap(),
+                        "xdr": LedgerEntryData::Account(account(7))
+                            .to_xdr_base64(Limits::none())
+                            .unwrap(),
+                        "lastModifiedLedgerSeq": 100,
+                    },
+                    {
+                        "key": cb_key.to_xdr_base64(Limits::none()).unwrap(),
+                        "xdr": LedgerEntryData::ClaimableBalance(entry.clone())
+                            .to_xdr_base64(Limits::none())
+                            .unwrap(),
+                        "lastModifiedLedgerSeq": 100,
+                    }
+                ],
+                "latestLedger": 100,
+            })))
+            .mount(&present_server)
+            .await;
+        let present_profile = testnet_profile(Some(&present_server));
+        let present_context = NetworkContext::from_profile(&present_profile);
+        inputs.balance.as_mut().unwrap().entry = Some(entry.clone());
+        let outcome = obtain_classic_witness_bound_with_timing(
+            &present_profile,
+            &present_context,
+            CrossCheckValue::Unvalued,
+            inputs.clone().into(),
+            &envelope,
+            &thresholds,
+            "test",
+            timing(),
+        )
+        .await
+        .unwrap();
+        let CrossCheckOutcome::Passed(witness) = outcome else {
+            panic!("expected passed present witness, got {outcome:?}");
+        };
+        assert_eq!(witness.claim().map(|c| c.entry()), Some(&entry));
+        assert!(witnessed_claim_payload(Some(&witness)).is_ok());
+
+        inputs.balance = None;
+        assert!(
+            subject_of(&inputs.into(), &envelope, TESTNET_PASSPHRASE).is_ok(),
+            "legacy missing observation remains valid"
+        );
+    }
+
+    #[test]
+    fn claim_trustline_observation_projects_canonical_assets() {
+        use stellar_xdr::{
+            AlphaNum12, AssetCode12, TrustLineAsset, TrustLineEntry, TrustLineEntryExt,
+        };
+        assert!(
+            super::super::claim_trustline_observation(&address(7), &XdrAsset::Native, None)
+                .unwrap()
+                .is_none()
+        );
+        let entry = TrustLineEntry {
+            account_id: account_id(7),
+            asset: TrustLineAsset::CreditAlphanum4(AlphaNum4 {
+                asset_code: AssetCode4(*b"USDC"),
+                issuer: account_id(9),
+            }),
+            balance: 25,
+            limit: 1_000,
+            flags: 1,
+            ext: TrustLineEntryExt::V0,
+        };
+        let observed =
+            super::super::claim_trustline_observation(&address(7), &usdc_xdr(), Some(&entry))
+                .unwrap()
+                .expect("issued asset produces a trustline observation");
+        let expected = TrustlineObservation::from_entry(&address(7), usdc(), Some(&entry)).unwrap();
+        assert_eq!(observed.account_id, expected.account_id);
+        assert_eq!(observed.asset, expected.asset);
+        assert_eq!(observed.state, expected.state);
+        let absent = super::super::claim_trustline_observation(&address(7), &usdc_xdr(), None)
+            .unwrap()
+            .expect("issued asset without an entry still observes absence");
+        let expected_absent = TrustlineObservation::from_entry(&address(7), usdc(), None).unwrap();
+        assert_eq!(absent.account_id, expected_absent.account_id);
+        assert_eq!(absent.asset, expected_absent.asset);
+        assert_eq!(absent.state, expected_absent.state);
+        let mut wide_code = [0u8; 12];
+        wide_code[..4].copy_from_slice(b"USDC");
+        let wide = XdrAsset::CreditAlphanum12(AlphaNum12 {
+            asset_code: AssetCode12(wide_code),
+            issuer: account_id(9),
+        });
+        assert_eq!(
+            super::super::claim_trustline_observation(&address(7), &wide, None)
+                .unwrap_err()
+                .code(),
+            "protocol.xdr_codec_failed"
+        );
+        let mut bad_entry = entry;
+        bad_entry.balance = -1;
+        assert!(
+            super::super::claim_trustline_observation(&address(7), &usdc_xdr(), Some(&bad_entry))
+                .is_err()
         );
     }
 

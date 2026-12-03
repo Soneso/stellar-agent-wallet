@@ -28,14 +28,20 @@ Inbox cancellation shows the result and keeps Approve and Reject available for
 a new ceremony. Disabled buttons have half opacity and a not-allowed cursor.
 Retryable failures keep decisions available.
 Summary rows render challenge-bound entry data. Header rows come from the serving profile. The profile and network rows are inputs of the view digest the challenge covers; the endpoint authority and enrolled signer rows are display context.
-A payment, claim, or trustline summary is decoded from the transaction envelope whose digest the challenge and the attestation bind, so the page shows the transaction an approval signs.
+Canonical summaries render the stored intent. A canonical claim labels its balance
+ID, asset and amount as ledger-entry facts, and its claimant as the selected source
+in that entry. Legacy payment, claim and trustline summaries decode the attested envelope.
+Standalone `approve --id` and inbox consent show stored facts without a witness read.
+The wallet compares them with the second endpoint before signing.
+A mismatch refuses with `simulation.divergence`, preserving the operation and approval;
+use a new business ID for changed facts.
 The detail page carries a digest of the request it renders: its terms, nonce, requester, lifetime, profile, and network. Approve sends that digest when it asks for a challenge. The listener mints a challenge only while the digest names the current pending request, and the challenge is derived over it, so the passkey assertion commits to the request the page showed. The approval gate compares the same digest with the request it attests.
 A request that changed after the page loaded is refused with HTTP 409 `approval.presence_changed` before any passkey prompt, or at the decision when it changed after the prompt, and nothing is attested. Reload the page to review the current request.
 Every summary value renders control characters as visible escapes such as `\u{1b}` and `\u{202e}`.
 Memos retain their type: `none`, `text "<escaped value>"`, `id <n>`, `hash <hex>`, or `return <hex>`.
 MPP terms and the network are checked against the authorization fingerprint before display or attestation; the charge commit checks the transport, authority, and target against the prepared request.
 The simulated fee reads `not bound to this approval`.
-A request whose stored digest is not the digest of its stored envelope, whose envelope does not decode, whose MPP terms do not match its fingerprint, or whose rule proposal digest does not match what it shows appears as `INCONSISTENT` and offers only Reject; an approve of it answers HTTP 409 with `approval.entry_inconsistent` and status `inconsistent`.
+A legacy request whose stored digest is not the digest of its stored envelope, a canonical request whose stored intent digest or challenge envelope fails validation, a request whose envelope does not decode, one whose MPP terms do not match its fingerprint, or one whose rule proposal digest does not match what it shows appears as `INCONSISTENT` and offers only Reject; an approve of it answers HTTP 409 with `approval.entry_inconsistent` and status `inconsistent`.
 An approve of an entry of another kind answers HTTP 409 with `approval.wrong_kind` and status `wrong_kind`.
 Neither refusal attests anything.
 Each pending approval records who approved it: the local operator, or the operator credential the remote listener verified. The HMAC covers that approver, so an edited or deleted approver invalidates the approval.
@@ -322,12 +328,13 @@ approval, names another `rp_id` or another chain, or cannot be read.
 2. Click it and complete the passkey prompt your platform shows (Touch ID,
    Windows Hello, or a security key), same as any other passkey sign-in.
 3. You land on the inbox: the pending approvals list, updating automatically.
-4. Click an entry to see the wallet-decoded summary of the parked action:
-   payment, claim, or trustline, decoded from its transaction envelope. A
+4. Click an entry to see the summary of the parked action. Canonical entries
+   render their stored intent. Legacy payment, claim, or trustline entries
+   decode their transaction envelope. A
    trustline names the full holder and issuer, asset code, and limit.
    Its headline reads `Remove <code> trustline` for a zero limit and
-   `Add or change <code> trustline` otherwise, with the issuer in its own row. A claim
-   names the balance by id; its asset and amount are not part of the signed
+   `Add or change <code> trustline` otherwise, with the issuer in its own row. A legacy
+   envelope-only claim names the balance by ID; its asset and amount are not part of the signed
    claim transaction.
 5. Click Approve or Reject. Each one prompts a FRESH passkey assertion.
    The browser calls out to your authenticator again, over a challenge bound

@@ -22,7 +22,7 @@
 //!   `VecM<ClaimPredicate, 2>` of length 0 or 1, which stellar-core never
 //!   produces; treated as malformed input.
 //! - Nesting beyond [`MAX_PREDICATE_DEPTH`]: defense in depth. XDR decode
-//!   already bounds recursion via
+//!   in `stellar-agent-network` already bounds recursion via
 //!   `stellar_agent_xdr_limits::XDR_DECODE_MAX_DEPTH`; this explicit bound
 //!   protects the evaluator independently of that decode-time limit.
 
@@ -35,7 +35,7 @@ use crate::error::ClaimError;
 /// [`ClaimError::PredicateUnsupported`].
 ///
 /// Defense in depth alongside `stellar_agent_xdr_limits::XDR_DECODE_MAX_DEPTH`
-/// (500), which already bounds recursion at XDR-decode time.
+/// (500), which already bounds recursion at XDR-decode time in `stellar-agent-network`.
 pub const MAX_PREDICATE_DEPTH: u32 = 64;
 
 /// The verdict of evaluating a [`ClaimPredicate`] against a point in time.

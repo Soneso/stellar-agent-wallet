@@ -18,9 +18,11 @@
 
 use serde::{Deserialize, Serialize};
 use stellar_agent_core::amount::StellarAmount;
-use stellar_agent_core::approval::{ClassicIntent, IntentPayload};
-use stellar_agent_network::mainnet::canonical::{CanonicalPart, CanonicalRefusal, exact_asset};
-use stellar_xdr::{Asset, ClaimableBalanceEntry, ClaimableBalanceEntryExt, Claimant};
+use stellar_agent_core::approval::{ClassicIntent, IntentAsset, IntentPayload};
+use stellar_agent_network::mainnet::canonical::{
+    CanonicalPart, CanonicalRefusal, exact_asset, require_exact_claim_asset,
+};
+use stellar_xdr::{ClaimableBalanceEntry, ClaimableBalanceEntryExt, Claimant};
 
 use crate::entry::TrustlineState;
 use crate::error::ClaimError;
@@ -122,6 +124,8 @@ impl ClaimPreview {
     ///
     /// # Errors
     ///
+    /// Returns `protocol.xdr_codec_failed` for an asset with invalid alphabet,
+    /// padding or width, before callers can query its trustline or witness it.
     /// Returns [`ClaimError::PredicateUnsupported`] when `claimant_account`
     /// is a claimant (first match) and that claimant's predicate is one of
     /// the fail-closed forms documented in [`crate::predicate`]. An
@@ -138,7 +142,10 @@ impl ClaimPreview {
             h.0
         });
 
-        let (asset_code, asset_issuer) = asset_code_issuer(&entry.asset);
+        let (asset_code, asset_issuer) = match require_exact_claim_asset(&entry.asset)? {
+            IntentAsset::Native => (None, None),
+            IntentAsset::Issued { code, issuer } => (Some(code), Some(issuer)),
+        };
         let amount_display = StellarAmount::from_stroops(entry.amount).as_xlm_decimal_string();
 
         let mut claimants = Vec::with_capacity(entry.claimants.len());
@@ -221,29 +228,19 @@ pub fn require_intent_claim(
     now: u64,
 ) -> Result<ClaimPreview, IntentClaimRefusal> {
     let changed = |part| IntentClaimRefusal::Changed(CanonicalRefusal::Mismatch(part));
-    let IntentPayload::Claim {
-        balance_id,
-        asset,
-        amount_stroops,
-        claimant,
-    } = intent.payload()
-    else {
+    let IntentPayload::Claim { claimant, .. } = intent.payload() else {
         return Err(changed(CanonicalPart::Operation));
     };
-    let entry_asset =
-        exact_asset(&entry.asset).ok_or_else(|| changed(CanonicalPart::ClaimFacts))?;
+    exact_asset(&entry.asset).ok_or_else(|| changed(CanonicalPart::ClaimFacts))?;
     let preview = ClaimPreview::build(entry, claimant, now)?;
-    if &preview.balance_id_hex72 != balance_id {
-        return Err(changed(CanonicalPart::BalanceId));
-    }
-    if &entry_asset != asset {
-        return Err(changed(CanonicalPart::ClaimFacts));
-    }
-    if preview.amount_stroops != *amount_stroops {
-        return Err(changed(CanonicalPart::ClaimFacts));
-    }
     require_claimant(&preview)?;
     require_predicate_satisfied(&preview)?;
+    let payload = stellar_agent_network::mainnet::canonical::claim_payload(
+        &entry.balance_id,
+        claimant,
+        entry,
+    )?;
+    stellar_agent_network::mainnet::canonical::require_claim_payload(intent, &payload)?;
     Ok(preview)
 }
 
@@ -357,30 +354,6 @@ fn account_id_to_strkey(account_id: &stellar_xdr::AccountId) -> String {
     }
 }
 
-/// Splits a `stellar_xdr::Asset` into `(code, issuer)`, `(None, None)` for
-/// native.
-fn asset_code_issuer(asset: &Asset) -> (Option<String>, Option<String>) {
-    match asset {
-        Asset::Native => (None, None),
-        Asset::CreditAlphanum4(a) => (
-            Some(trim_asset_code(&a.asset_code.0)),
-            Some(account_id_to_strkey(&a.issuer)),
-        ),
-        Asset::CreditAlphanum12(a) => (
-            Some(trim_asset_code(&a.asset_code.0)),
-            Some(account_id_to_strkey(&a.issuer)),
-        ),
-    }
-}
-
-/// Trims trailing NUL padding from a fixed-length XDR asset-code byte array.
-fn trim_asset_code(bytes: &[u8]) -> String {
-    std::str::from_utf8(bytes)
-        .unwrap_or_default()
-        .trim_end_matches('\0')
-        .to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -391,8 +364,8 @@ mod tests {
     )]
 
     use stellar_xdr::{
-        AccountId as XdrAccountId, AlphaNum4, AlphaNum12, AssetCode4, AssetCode12, ClaimPredicate,
-        ClaimableBalanceEntryExtensionV1, ClaimableBalanceEntryExtensionV1Ext,
+        AccountId as XdrAccountId, AlphaNum4, AlphaNum12, Asset, AssetCode4, AssetCode12,
+        ClaimPredicate, ClaimableBalanceEntryExtensionV1, ClaimableBalanceEntryExtensionV1Ext,
         Claimant as XdrClaimant, ClaimantV0, Hash, PublicKey as XdrPublicKey,
         Uint256 as XdrUint256, VecM,
     };
@@ -840,9 +813,92 @@ mod tests {
             asset_code: AssetCode12(wide_code),
             issuer: g_account_id(ISSUER_G),
         });
-        let shown =
-            ClaimPreview::build(&entry(wide.clone(), 70, open()), CLAIMANT_G, 1_000).unwrap();
-        assert_eq!(shown.asset_code.as_deref(), Some("USDC"));
+        for (name, invalid) in [
+            ("four-char alphanum12", wide.clone()),
+            (
+                "empty alphanum4",
+                Asset::CreditAlphanum4(AlphaNum4 {
+                    asset_code: AssetCode4([0; 4]),
+                    issuer: g_account_id(ISSUER_G),
+                }),
+            ),
+            (
+                "empty alphanum12",
+                Asset::CreditAlphanum12(AlphaNum12 {
+                    asset_code: AssetCode12([0; 12]),
+                    issuer: g_account_id(ISSUER_G),
+                }),
+            ),
+            (
+                "embedded NUL alphanum4",
+                Asset::CreditAlphanum4(AlphaNum4 {
+                    asset_code: AssetCode4(*b"A\0B\0"),
+                    issuer: g_account_id(ISSUER_G),
+                }),
+            ),
+            (
+                "embedded NUL alphanum12",
+                Asset::CreditAlphanum12(AlphaNum12 {
+                    asset_code: AssetCode12(*b"ABCDE\0X\0\0\0\0\0"),
+                    issuer: g_account_id(ISSUER_G),
+                }),
+            ),
+            (
+                "punctuation alphanum4",
+                Asset::CreditAlphanum4(AlphaNum4 {
+                    asset_code: AssetCode4(*b"US$!"),
+                    issuer: g_account_id(ISSUER_G),
+                }),
+            ),
+            (
+                "punctuation alphanum12",
+                Asset::CreditAlphanum12(AlphaNum12 {
+                    asset_code: AssetCode12(*b"ABCDE$123456"),
+                    issuer: g_account_id(ISSUER_G),
+                }),
+            ),
+            (
+                "invalid UTF-8 alphanum4",
+                Asset::CreditAlphanum4(AlphaNum4 {
+                    asset_code: AssetCode4([0xff; 4]),
+                    issuer: g_account_id(ISSUER_G),
+                }),
+            ),
+        ] {
+            let refusal =
+                ClaimPreview::build(&entry(invalid, 70, open()), CLAIMANT_G, 1_000).unwrap_err();
+            assert_eq!(refusal.code(), "protocol.xdr_codec_failed", "{name}");
+        }
+        for (name, valid, code) in [
+            (
+                "one-char alphanum4",
+                Asset::CreditAlphanum4(AlphaNum4 {
+                    asset_code: AssetCode4(*b"A\0\0\0"),
+                    issuer: g_account_id(ISSUER_G),
+                }),
+                "A",
+            ),
+            (
+                "five-char alphanum12",
+                Asset::CreditAlphanum12(AlphaNum12 {
+                    asset_code: AssetCode12(*b"ABCDE\0\0\0\0\0\0\0"),
+                    issuer: g_account_id(ISSUER_G),
+                }),
+                "ABCDE",
+            ),
+            (
+                "twelve-char alphanum12",
+                Asset::CreditAlphanum12(AlphaNum12 {
+                    asset_code: AssetCode12(*b"Abcdef123456"),
+                    issuer: g_account_id(ISSUER_G),
+                }),
+                "Abcdef123456",
+            ),
+        ] {
+            let preview =
+                ClaimPreview::build(&entry(valid, 70, open()), CLAIMANT_G, 1_000).unwrap();
+            assert_eq!(preview.asset_code.as_deref(), Some(code), "{name}");
+        }
 
         let changed = |part| CanonicalRefusal::Mismatch(part);
         let mut other_balance = entry(usdc_asset(), 70, open());

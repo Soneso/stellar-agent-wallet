@@ -183,6 +183,27 @@ fn claim_error_result(err: &ClaimError) -> CallToolResult {
     result
 }
 
+/// Checks current issued-asset eligibility and retains the exact entry for the witness.
+async fn claim_trustline(
+    client: &stellar_agent_network::StellarRpcClient,
+    source: &str,
+    balance: &stellar_xdr::ClaimableBalanceEntry,
+    preview: &ClaimPreview,
+) -> Result<Option<stellar_agent_network::cross_check::TrustlineObservation>, ClaimError> {
+    let (Some(code), Some(issuer)) = (&preview.asset_code, &preview.asset_issuer) else {
+        return Ok(None);
+    };
+    let (state, entry) = fetch_trustline_state(client, source, code, issuer).await?;
+    check_trustline(&state, Some(code), Some(issuer), preview.amount_stroops)?;
+    Ok(
+        stellar_agent_network::cross_check::claim_trustline_observation(
+            source,
+            &balance.asset,
+            entry.as_ref(),
+        )?,
+    )
+}
+
 /// Derives the summary asset string (`"XLM"` or `"<code>:<G-strkey>"`) from a
 /// [`ClaimPreview`].
 fn preview_asset_string(preview: &ClaimPreview) -> String {
@@ -249,8 +270,10 @@ impl WalletServer {
 
     /// The commit of the canonical claim under `business_id`: the endpoint is
     /// checked as on the envelope route, the record is looked up, the balance
-    /// is read again and its claimant and predicate are checked, then the
-    /// envelope is rebuilt from the stored intent and signed.
+    /// is read again and its claimant, predicate and issued-asset trustline are
+    /// checked, then the envelope is rebuilt from the stored intent, witnessed
+    /// (with the balance record and trustline) and verified against the stored
+    /// intent before signing.
     async fn claim_canonical(
         &self,
         guard: &crate::server::MainnetWriteGuard<'_>,
@@ -297,7 +320,10 @@ impl WalletServer {
         }
         let witness_inputs = stellar_agent_network::cross_check::ClaimWitnessInputs {
             source: crate::tools::canonical_commit::placeholder_source(&target.intent),
-            trustline: None,
+            trustline: match claim_trustline(&client, &source, &entry, &preview).await {
+                Ok(trustline) => trustline,
+                Err(error) => return Ok(claim_error_result(&error)),
+            },
             balance: Some(
                 stellar_agent_network::cross_check::ClaimableBalanceObservation {
                     balance_id: id.hash(),
@@ -343,6 +369,10 @@ impl WalletServer {
     /// guards (claimant membership, predicate satisfaction, non-native
     /// trustline state, and native-XLM fee affordability) before minting a
     /// nonce.
+    /// Canonical preparation compares the whole record with the second endpoint
+    /// after policy and guards, before staging or approval recovery. Legacy
+    /// envelope preparation obtains no witness. Record and asset validation
+    /// precede trustline lookup; malformed records return `protocol.xdr_codec_failed`.
     ///
     /// # Tool annotations
     ///
@@ -373,7 +403,8 @@ impl WalletServer {
         description = "Build a ClaimClaimableBalance transaction envelope and mint a single-use \
                        nonce (simulate step). Fetches the on-chain claimable-balance entry, \
                        renders a typed preview, and enforces the claim guards (claimant, \
-                       predicate, trustline, fee affordability). Returns \
+                       predicate, trustline, fee affordability). Canonical preparation witnesses \
+                       the record before approval; legacy preparation remains unwitnessed. Returns \
                        {envelope_xdr, nonce, expires_at_unix_ms, preview}. \
                        The result carries operational {latest_ledger, close_time_unix, \
                        close_lag_seconds}, the endpoint ledger the readiness check observed. \
@@ -568,22 +599,10 @@ impl WalletServer {
         if let Err(err) = require_predicate_satisfied(&preview) {
             return Ok(claim_error_result(&err));
         }
-        if preview.asset_code.is_some() {
-            let code = preview.asset_code.as_deref().unwrap_or_default();
-            let issuer = preview.asset_issuer.as_deref().unwrap_or_default();
-            let (state, _) = match fetch_trustline_state(&client, &source, code, issuer).await {
-                Ok(read) => read,
-                Err(err) => return Ok(claim_error_result(&err)),
-            };
-            if let Err(err) = check_trustline(
-                &state,
-                preview.asset_code.as_deref(),
-                preview.asset_issuer.as_deref(),
-                preview.amount_stroops,
-            ) {
-                return Ok(claim_error_result(&err));
-            }
-        }
+        let trustline = match claim_trustline(&client, &source, &entry, &preview).await {
+            Ok(trustline) => trustline,
+            Err(error) => return Ok(claim_error_result(&error)),
+        };
 
         // Native fee affordability.
         let fee_stroops = i64::from(total_fee_stroops);
@@ -642,26 +661,54 @@ impl WalletServer {
             Ok(outcome) => outcome,
             Err(error) => return error.into_result(),
         };
-        if let Err(result) = self.stage_canonical(
-            operation.as_mut(),
-            stellar_agent_core::approval::IntentPayload::Claim {
-                balance_id: id.to_hex72(),
-                claimant: source.clone(),
-                asset: match (&preview.asset_code, &preview.asset_issuer) {
-                    (Some(code), Some(issuer)) => {
-                        stellar_agent_core::approval::IntentAsset::Issued {
-                            code: code.clone(),
-                            issuer: issuer.clone(),
-                        }
-                    }
-                    _ => stellar_agent_core::approval::IntentAsset::Native,
-                },
-                amount_stroops: preview.amount_stroops,
-            },
-            &dispatch_outcome,
-        ) {
-            return Ok(result);
-        }
+        let cross_check = if operation
+            .as_ref()
+            .is_some_and(crate::tools::business_entry::ClassicOperation::is_canonical_candidate)
+        {
+            let candidate = preparation.assemble(None)?;
+            let source_observation =
+                match stellar_agent_network::cross_check::AccountObservation::from_view(
+                    &account_view,
+                ) {
+                    Ok(source) => source,
+                    Err(error) => return Ok(ledger_err_result(&error)),
+                };
+            let checked = match self
+                .classic_witness(
+                    stellar_agent_core::cross_check::CrossCheckValue::Unvalued,
+                    stellar_agent_network::cross_check::ClaimWitnessInputs {
+                        source: source_observation,
+                        trustline,
+                        balance: Some(
+                            stellar_agent_network::cross_check::ClaimableBalanceObservation {
+                                balance_id: id.hash(),
+                                entry: Some(entry.clone()),
+                            },
+                        ),
+                    },
+                    &candidate,
+                    "stellar_claim",
+                )
+                .await
+            {
+                Ok(checked) => checked,
+                Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
+            };
+            let payload = match stellar_agent_network::mainnet::canonical::witnessed_claim_payload(
+                checked.witness(),
+            ) {
+                Ok(payload) => payload,
+                Err(error) => return Ok(ledger_err_result(&error)),
+            };
+            if let Err(result) =
+                self.stage_canonical(operation.as_mut(), payload, &dispatch_outcome)
+            {
+                return Ok(result);
+            }
+            Some(checked)
+        } else {
+            None
+        };
 
         let prepared = match self.prepared_envelope(
             operation.as_ref(),
@@ -673,6 +720,26 @@ impl WalletServer {
             Err(result) => return Ok(result),
         };
         let envelope_xdr = prepared.xdr;
+        if let Some(checked) = &cross_check
+            && let Some(handle) = &prepared.handle
+        {
+            let equality = self
+                .current_mainnet_policy()
+                .ok_or(stellar_agent_core::WalletError::Approval(
+                    stellar_agent_core::error::ApprovalFailure::PresencePolicyUnavailable,
+                ))
+                .and_then(|policy| {
+                    stellar_agent_network::operation_entry::require_retained_witnessed_claim(
+                        handle,
+                        self.security_profile(),
+                        policy,
+                        checked.witness(),
+                    )
+                });
+            if let Err(error) = equality {
+                return Ok(ledger_err_result(&error));
+            }
+        }
         let (source_sequence, total_fee_stroops) = prepared
             .stored
             .map_or((source_sequence, total_fee_stroops), |facts| {
@@ -779,7 +846,7 @@ impl WalletServer {
     ///
     /// A mainnet commit under a `business_id` whose record holds a stored
     /// intent takes none of the three: after the entry re-fetch and its
-    /// claimant and predicate checks it rebuilds the envelope from that intent
+    /// claimant, predicate and trustline checks it rebuilds the envelope from that intent
     /// with a fresh sequence and deadline at the fee per operation of the
     /// prepared envelope, takes its authority from the stored record, verifies
     /// no nonce, and refuses `simulation.divergence` when the balance no longer
@@ -792,13 +859,13 @@ impl WalletServer {
     ///    HMAC-bound `envelope_xdr` (not caller args).
     /// 2. Attestation-verification gate (when policy required approval).
     /// 3. Nonce HMAC + replay-window verification.
-    /// 4. Entry re-fetch: existence, claimant, and predicate are re-checked
+    /// 4. Entry re-fetch: identity, existence, claimant, predicate and issued-asset trustline eligibility are checked
     ///    against fresh on-chain state.
     /// 5. Envelope divergence check: the rebuilt envelope must byte-equal the
     ///    presented `envelope_xdr`, else `simulation.divergence`.
     /// 6. Cross-check witness: after the fee cap and before the audit
     ///    pre-flight, the nonce and the signer, the oracle witnesses the source
-    ///    account and the claimable-balance record. The nonce is verified
+    ///    account, claimable-balance record and current issued-asset trustline. The nonce is verified
     ///    against the clock read after the witness.
     ///
     /// # Tool annotations
@@ -1125,7 +1192,8 @@ impl WalletServer {
 
         // ── Re-fetch the entry and re-check the claim guards ─────────────────
         // Recheck the entry's existence, claimant, and predicate on the same client.
-        // The source reads precede policy; a trustline change is checked on-chain.
+        // The source reads precede policy; current issued-asset eligibility
+        // is checked before the witness and nonce consumption.
         let entry = match fetch_claimable_balance_entry(&client, &id).await {
             Ok(e) => e,
             Err(err) => return Ok(claim_error_result(&err)),
@@ -1197,12 +1265,16 @@ impl WalletServer {
                 Ok(source) => source,
                 Err(err) => return Ok(ledger_err_result(&err)),
             };
+        let trustline = match claim_trustline(&client, &source, &entry, &preview).await {
+            Ok(trustline) => trustline,
+            Err(error) => return Ok(claim_error_result(&error)),
+        };
         let cross_check = match self
             .classic_witness(
                 stellar_agent_core::cross_check::CrossCheckValue::Unvalued,
                 stellar_agent_network::cross_check::ClaimWitnessInputs {
                     source: source_observation,
-                    trustline: None,
+                    trustline,
                     balance: Some(
                         stellar_agent_network::cross_check::ClaimableBalanceObservation {
                             balance_id: id.hash(),

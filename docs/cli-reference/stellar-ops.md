@@ -47,8 +47,12 @@ waits signs the envelope it stores. A retained operation prints its stored
 state and does no new work: no confirmation, signature, send or audit row.
 The same id with another intent refuses with `operation.business_id_conflict`
 and leaves the record unchanged. A claim names its balance id and claimant. A
-rerun prints the stored claim after the balance left the ledger or its
-predicate expired, and another balance under the id refuses as a conflict.
+completed claim replays its stored state even after the balance left the ledger
+or its predicate expired, and another balance under the id refuses as a conflict.
+A waiting canonical claim rerun re-witnesses the balance record and compares it
+against the retained intent before offering or reusing consent; differing
+witnessed facts refuse with `simulation.divergence` and leave the operation and
+approval unchanged (use a new business id for changed facts).
 
 A replay prints one JSON envelope whose `data` holds `status: "replayed"`,
 `business_id`, `operation` (`id`, `state`, `tx_hash`, `ledger`, `error_code`)
@@ -476,12 +480,26 @@ included: the balance was already claimed, or the id is wrong.
   `validation.mainnet_fee_cap_required`.
 - Cross-check witness: The full pipeline, `--sign-only`, and
   `--submit-only` obtain a cross-check witness after the fee check and before
-  the audit pre-flight, the signer, and the send. A claim credits the source,
+  the signer and the send. Mainnet full claims check audit readiness before
+  witnessing and stage canonical consent only after comparison succeeds.
+  Other claim stages check audit readiness after witnessing. A claim credits the source,
   so the witness is unvalued. The full pipeline compares the source account,
   the claimable-balance record as a whole, and, for a non-native asset, the
   source's trustline. The staged stages compare the source account they
   re-read; a muxed source is witnessed on its G account. The refusal codes
   are those of `pay`. `--build-only` obtains no witness.
+- Canonical consent: Balance ID, asset and amount are labeled as ledger-entry
+  facts; claimant names the selected source in that entry. A resumed claim
+  compares its retained intent with the witnessed record before consent reuse.
+  Every rebuild and final signing check repeat the equality check.
+  `simulation.divergence` leaves the retained operation and approval unchanged.
+  Use a new business ID for changed facts. Standalone `approve --id` and inbox
+  consent show stored facts without a witness read; the wallet checks them
+  against the second endpoint before signing.
+- Record validation: Wrong keys, internal IDs, entry kinds, malformed XDR and
+  extra entries refuse with `protocol.xdr_codec_failed`. Asset codes are nonempty
+  ASCII alphanumeric with trailing zero padding: 1-4 characters in four bytes or
+  5-12 in twelve bytes. Validation precedes trustline lookup and witnessing.
 - Output: The command prints one JSON envelope. Success echoes a supplied id
   in `data.business_id`, including on mainnet, and omits it when absent.
   The build stage's typed

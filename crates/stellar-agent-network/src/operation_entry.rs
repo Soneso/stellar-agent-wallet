@@ -58,7 +58,7 @@ pub use approval_reuse::{
 mod preparation;
 pub use preparation::{
     Preparation, approval_producer_lock, intent_for_consent, lookup_canonical, preparation_intent,
-    stage_pending,
+    require_retained_witnessed_claim, stage_pending,
 };
 
 /// The facts every classic intent shares, as the prepare step knows them.
@@ -728,6 +728,7 @@ pub async fn rebuild_canonical(
         request.tool,
     )
     .await?;
+    crate::mainnet::canonical::require_witnessed_claim(intent, cross_check.witness())?;
     Ok(CanonicalRebuild {
         unsigned_envelope_b64: envelope,
         account,
@@ -2045,6 +2046,483 @@ pub(crate) mod tests {
     use crate::mainnet::MainnetPrecondition;
     use crate::policy_state::{OperationId, OperationResult};
     use stellar_agent_core::approval::IntentAsset;
+
+    #[test]
+    fn claim_witness_binding_is_shared_on_testnet() {
+        use crate::mainnet::canonical::{
+            CanonicalCheck, claim_payload, match_envelope, require_witnessed_claim,
+        };
+        use stellar_xdr::{
+            AccountId, Asset, ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt,
+            ClaimableBalanceId, Claimant, ClaimantV0, Hash, PublicKey, Uint256,
+        };
+        let account = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+            stellar_strkey::ed25519::PublicKey::from_string(SOURCE)
+                .unwrap()
+                .0,
+        )));
+        for asset in [
+            Asset::Native,
+            Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
+                asset_code: stellar_xdr::AssetCode4(*b"USD\0"),
+                issuer: account.clone(),
+            }),
+        ] {
+            let entry = ClaimableBalanceEntry {
+                balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([7; 32])),
+                asset,
+                amount: 71,
+                claimants: vec![Claimant::ClaimantTypeV0(ClaimantV0 {
+                    destination: account.clone(),
+                    predicate: ClaimPredicate::Unconditional,
+                })]
+                .try_into()
+                .unwrap(),
+                ext: ClaimableBalanceEntryExt::V0,
+            };
+            let payload = claim_payload(&entry.balance_id, SOURCE, &entry).unwrap();
+            assert_eq!(
+                payload,
+                IntentPayload::Claim {
+                    balance_id: format!("00000000{}", "07".repeat(32)),
+                    claimant: SOURCE.into(),
+                    asset: if matches!(entry.asset, Asset::Native) {
+                        stellar_agent_core::approval::IntentAsset::Native
+                    } else {
+                        stellar_agent_core::approval::IntentAsset::Issued {
+                            code: "USD".into(),
+                            issuer: SOURCE.into(),
+                        }
+                    },
+                    amount_stroops: 71,
+                }
+            );
+            let intent = ClassicIntent::new(
+                stellar_agent_core::approval::IntentBase::new(
+                    "stellar:testnet".into(),
+                    SOURCE.into(),
+                    [1; 32],
+                    300,
+                    MemoFact::None,
+                )
+                .unwrap(),
+                payload.clone(),
+            )
+            .unwrap();
+            let witness = crate::cross_check::CrossCheckWitness::for_crate_tests(
+                "https://oracle.example",
+                42,
+                [3; 32],
+                vec![],
+            )
+            .claim_for_crate_tests(SOURCE, entry.clone(), [4; 32]);
+            assert_eq!(
+                crate::mainnet::canonical::witnessed_claim_payload(Some(&witness)).unwrap(),
+                payload
+            );
+            require_witnessed_claim(&intent, Some(&witness)).unwrap();
+            let now = 1_800_000_000_000;
+            let envelope = intent_envelope(
+                &intent,
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                41,
+                100,
+                now / 1000 + 90,
+            )
+            .unwrap();
+            assert_eq!(
+                match_envelope(
+                    &envelope,
+                    &CanonicalCheck {
+                        intent: &intent,
+                        now_ms: now,
+                        fee_cap_stroops: 300,
+                        claim_entry: Some(&entry)
+                    }
+                )
+                .unwrap()
+                .digest,
+                intent.digest()
+            );
+            let mut changed = entry.clone();
+            changed.amount += 1;
+            let other = crate::cross_check::CrossCheckWitness::for_crate_tests(
+                "https://oracle.example",
+                42,
+                [3; 32],
+                vec![],
+            )
+            .claim_for_crate_tests(SOURCE, changed, [4; 32]);
+            assert_eq!(
+                require_witnessed_claim(&intent, Some(&other))
+                    .unwrap_err()
+                    .code(),
+                "simulation.divergence"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn claim_rebuild_requires_witnessed_intent_equality() {
+        use crate::cross_check::{
+            AccountObservation, ClaimWitnessInputs, ClaimableBalanceObservation,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicI64, Ordering},
+        };
+        use stellar_agent_core::profile::{
+            ProtectionSetting,
+            schema::{PrimaryProviderRecord, ProviderRecord, Providers},
+        };
+        use stellar_agent_core::{cross_check::ThresholdSet, error::FeeSource};
+        use stellar_agent_test_support::xdr_fixtures::{
+            account_entry_xdr_with_seq, account_ledger_key_xdr,
+        };
+        use stellar_xdr::{
+            ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt, Claimant, ClaimantV0,
+            LedgerEntryData, LedgerKey, LedgerKeyClaimableBalance,
+        };
+        use stellar_xdr::{ClaimableBalanceId, WriteXdr as _};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let sequence = Arc::new(AtomicI64::new(1));
+        let serve_balance = Arc::new(AtomicBool::new(true));
+        let primary = wiremock::MockServer::start().await;
+        let oracle = wiremock::MockServer::start().await;
+        let mut profile = Profile::builder_testnet_named("claim-proof", "s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .rpc_url("https://primary.example")
+            .build();
+        profile.oracle_provider_url = Some("https://oracle.example".parse().unwrap());
+        let mut providers = Providers::default();
+        providers.primary = Some(PrimaryProviderRecord::new("primary", "primary.example"));
+        providers.oracle = Some(ProviderRecord::new("oracle", "oracle.example", true));
+        profile.providers = Some(providers);
+        let network = crate::NetworkContext::from_profile(&profile)
+            .with_test_transport_routes(&[("oracle.example", &oracle.uri())]);
+        assert_eq!(
+            network.network_passphrase(),
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE
+        );
+        let client = crate::StellarRpcClient::new(&primary.uri()).unwrap();
+        let source_key = stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(
+            stellar_xdr::Uint256(
+                stellar_strkey::ed25519::PublicKey::from_string(SOURCE)
+                    .unwrap()
+                    .0,
+            ),
+        ));
+        for asset in [
+            stellar_xdr::Asset::Native,
+            stellar_xdr::Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
+                asset_code: stellar_xdr::AssetCode4(*b"USD\0"),
+                issuer: source_key.clone(),
+            }),
+        ] {
+            let entry = ClaimableBalanceEntry {
+                balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(stellar_xdr::Hash(
+                    [7; 32],
+                )),
+                claimants: vec![Claimant::ClaimantTypeV0(ClaimantV0 {
+                    destination: source_key.clone(),
+                    predicate: ClaimPredicate::Unconditional,
+                })]
+                .try_into()
+                .unwrap(),
+                asset,
+                amount: 70,
+                ext: ClaimableBalanceEntryExt::V0,
+            };
+            let key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
+                balance_id: entry.balance_id.clone(),
+            })
+            .to_xdr_base64(Limits::none())
+            .unwrap();
+            let data = LedgerEntryData::ClaimableBalance(entry.clone())
+                .to_xdr_base64(Limits::none())
+                .unwrap();
+            for endpoint in [&primary, &oracle] {
+                endpoint.reset().await;
+                let (key, data, sequence, serve_balance) = (
+                    key.clone(),
+                    data.clone(),
+                    Arc::clone(&sequence),
+                    Arc::clone(&serve_balance),
+                );
+                wiremock::Mock::given(wiremock::matchers::method("POST"))
+                    .respond_with(move |request: &wiremock::Request| {
+                        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000;
+                        let result = match body["method"].as_str().unwrap() {
+                            "getNetwork" => json!({"passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE, "protocolVersion": 30}),
+                            "getHealth" => json!({"status":"healthy", "latestLedger":100, "oldestLedger":1, "ledgerRetentionWindow":100, "latestLedgerCloseTime":now, "oldestLedgerCloseTime":1}),
+                            "getLedgers" => json!({"ledgers":[], "latestLedger":100, "oldestLedger":1, "latestLedgerCloseTime":now.to_string(), "oldestLedgerCloseTime":1, "cursor":"100"}),
+                            "getLedgerEntries" => {
+                                let mut entries = vec![json!({"key": account_ledger_key_xdr(SOURCE), "xdr": account_entry_xdr_with_seq(SOURCE, 1_000_000_000, 0, sequence.load(Ordering::SeqCst)), "lastModifiedLedgerSeq":100})];
+                                if serve_balance.load(Ordering::SeqCst) {
+                                    entries.push(json!({"key": key, "xdr": data, "lastModifiedLedgerSeq":100}));
+                                }
+                                json!({"entries":entries.into_iter().filter(|entry| body["params"]["keys"].as_array().unwrap().contains(&entry["key"])).collect::<Vec<_>>(), "latestLedger":100})
+                            },
+                            other => panic!("unexpected method {other}"),
+                        };
+                        wiremock::ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0", "id":body["id"], "result":result}))
+                    }).mount(endpoint).await;
+            }
+            let payload =
+                crate::mainnet::canonical::claim_payload(&entry.balance_id, SOURCE, &entry)
+                    .unwrap();
+            let intent = ClassicIntent::new(
+                stellar_agent_core::approval::IntentBase::new(
+                    profile.chain_id.caip2_str().into(),
+                    SOURCE.into(),
+                    [1; 32],
+                    500,
+                    MemoFact::None,
+                )
+                .unwrap(),
+                payload,
+            )
+            .unwrap();
+            let thresholds = ThresholdSet::from_profile(&profile);
+            let inputs = || ClaimWitnessInputs {
+                source: AccountObservation {
+                    account_id: SOURCE.into(),
+                    sequence: 0,
+                    native_balance: 0,
+                    subentry_count: 0,
+                    flags: None,
+                },
+                trustline: None,
+                balance: Some(ClaimableBalanceObservation {
+                    balance_id: [7; 32],
+                    entry: Some(entry.clone()),
+                }),
+            };
+            for case in ["same", "changed", "no observation", "no entry"] {
+                let mut inputs = inputs();
+                let mut stored = intent.clone();
+                serve_balance.store(case != "no entry", Ordering::SeqCst);
+                match case {
+                    "changed" => {
+                        let mut payload = stored.payload().clone();
+                        let IntentPayload::Claim { amount_stroops, .. } = &mut payload else {
+                            unreachable!()
+                        };
+                        *amount_stroops += 1;
+                        stored = ClassicIntent::new(stored.base().clone(), payload).unwrap();
+                    }
+                    "no observation" => inputs.balance = None,
+                    "no entry" => inputs.balance.as_mut().unwrap().entry = None,
+                    _ => {}
+                }
+                for next_sequence in [1, 2] {
+                    sequence.store(next_sequence, Ordering::SeqCst);
+                    let result = rebuild_canonical(CanonicalRebuildRequest {
+                        profile: &profile,
+                        network: &network,
+                        client: &client,
+                        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+                        intent: &stored,
+                        fee_choice: ClassicFeeChoice::Explicit(100),
+                        default_fee_per_op_stroops: 100,
+                        default_fee_source: FeeSource::CommandDefault,
+                        fee_cap_stroops: 500,
+                        witness_inputs: inputs.clone().into(),
+                        thresholds: &thresholds,
+                        tool: "stellar_claim",
+                        authority_end_ms: u64::MAX,
+                    })
+                    .await;
+                    if case == "same" {
+                        let rebuilt = result.unwrap();
+                        assert_eq!(
+                            envelope_facts(&rebuilt.unsigned_envelope_b64)
+                                .unwrap()
+                                .source_sequence,
+                            next_sequence
+                        );
+                        assert_eq!(
+                            crate::mainnet::canonical::witnessed_claim_payload(
+                                rebuilt.cross_check.witness()
+                            )
+                            .unwrap(),
+                            *intent.payload()
+                        );
+                    } else {
+                        let code = result.unwrap_err().code().to_owned();
+                        assert_eq!(
+                            code,
+                            if case == "changed" {
+                                "simulation.divergence"
+                            } else {
+                                "network.witness_unavailable"
+                            },
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn require_retained_witnessed_claim_checks_canonical_slots_only() {
+        use std::sync::Arc;
+        use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
+        use stellar_agent_core::policy::v1::{PolicyDocument, PolicyEngineV1, ScopeId};
+        use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+        use stellar_xdr::{
+            ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt, ClaimableBalanceId,
+            Claimant, ClaimantV0,
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = crate::policy_state::operations::tests::Fx::new();
+        let engine = Arc::new(PolicyEngineV1::new(
+            PolicyDocument {
+                version: 1,
+                scope: ScopeId::AllProfiles,
+                rules: Vec::new(),
+                signature: None,
+            },
+            "main".to_owned(),
+        ));
+        let policy = VerifiedPolicy::for_test([1; 32], Arc::clone(&engine));
+        let source_key = stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(
+            stellar_xdr::Uint256(
+                stellar_strkey::ed25519::PublicKey::from_string(SOURCE)
+                    .unwrap()
+                    .0,
+            ),
+        ));
+        let entry = ClaimableBalanceEntry {
+            balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(stellar_xdr::Hash([7; 32])),
+            claimants: vec![Claimant::ClaimantTypeV0(ClaimantV0 {
+                destination: source_key,
+                predicate: ClaimPredicate::Unconditional,
+            })]
+            .try_into()
+            .unwrap(),
+            asset: stellar_xdr::Asset::Native,
+            amount: 70,
+            ext: ClaimableBalanceEntryExt::V0,
+        };
+        let payload =
+            crate::mainnet::canonical::claim_payload(&entry.balance_id, SOURCE, &entry).unwrap();
+        let intent = classic_intent(
+            IntentBaseFacts {
+                chain_id: fx.profile.chain_id.caip2_str(),
+                source: SOURCE,
+                policy_digest: policy.digest(),
+                signed_fee_cap: Some(500),
+                profile_fee_cap: Some(500),
+                fee_choice: ClassicFeeChoice::Explicit(100),
+                memo: MemoFact::None,
+            },
+            payload,
+        )
+        .unwrap();
+        let now = crate::mainnet::clock::now_ms().unwrap();
+        let envelope =
+            intent_envelope(&intent, MAINNET_PASSPHRASE, 41, 100, now / 1000 + 120).unwrap();
+        let OpenOutcome::New(envelope_handle) = fx
+            .recorder()
+            .open(&OpenRequest {
+                business_id: Some(BusinessId::parse("retained-envelope-claim").unwrap()),
+                tool: crate::policy_state::OperationTool::CliClaim,
+                kind: OperationKind::Claim,
+                intent: IntentSlot::Envelope {
+                    unsigned_envelope_sha256: unsigned_envelope_sha256(&envelope),
+                    intent_digest: *intent.digest().as_bytes(),
+                    max_time: envelope_max_time(&envelope).unwrap(),
+                },
+                envelope_xdr: Some(envelope.clone()),
+                prepared_decision: None,
+                rule_ttl_ms: None,
+            })
+            .unwrap()
+        else {
+            panic!("envelope slot opens")
+        };
+        require_retained_witnessed_claim(&envelope_handle, &fx.profile, &policy, None).unwrap();
+
+        let OpenOutcome::New(canonical_handle) = fx
+            .recorder()
+            .open(&OpenRequest {
+                business_id: Some(BusinessId::parse("retained-canonical-claim").unwrap()),
+                tool: crate::policy_state::OperationTool::CliClaim,
+                kind: OperationKind::Claim,
+                intent: IntentSlot::Canonical {
+                    intent_digest: *intent.digest().as_bytes(),
+                    intent: serde_json::to_value(&intent).unwrap(),
+                },
+                envelope_xdr: Some(envelope),
+                prepared_decision: Some(json!(
+                    stellar_agent_core::audit_log::PolicyDecision::Allow
+                )),
+                rule_ttl_ms: None,
+            })
+            .unwrap()
+        else {
+            panic!("canonical slot opens")
+        };
+        assert_eq!(
+            require_retained_witnessed_claim(&canonical_handle, &fx.profile, &policy, None)
+                .unwrap_err()
+                .code(),
+            "network.witness_unavailable"
+        );
+        let matching = crate::cross_check::CrossCheckWitness::for_crate_tests(
+            "https://oracle.example",
+            42,
+            [3; 32],
+            vec![],
+        )
+        .claim_for_crate_tests(SOURCE, entry.clone(), [4; 32]);
+        require_retained_witnessed_claim(&canonical_handle, &fx.profile, &policy, Some(&matching))
+            .unwrap();
+
+        let mut changed = entry;
+        changed.amount += 1;
+        let diverging = crate::cross_check::CrossCheckWitness::for_crate_tests(
+            "https://oracle.example",
+            42,
+            [3; 32],
+            vec![],
+        )
+        .claim_for_crate_tests(SOURCE, changed, [4; 32]);
+        assert_eq!(
+            require_retained_witnessed_claim(
+                &canonical_handle,
+                &fx.profile,
+                &policy,
+                Some(&diverging)
+            )
+            .unwrap_err()
+            .code(),
+            "simulation.divergence"
+        );
+
+        let other_policy = VerifiedPolicy::for_test([2; 32], engine);
+        assert_eq!(
+            require_retained_witnessed_claim(
+                &canonical_handle,
+                &fx.profile,
+                &other_policy,
+                Some(&matching)
+            )
+            .unwrap_err()
+            .code(),
+            "operation.business_id_conflict"
+        );
+    }
 
     #[test]
     fn operation_refusal_keeps_each_store_outcome() {
