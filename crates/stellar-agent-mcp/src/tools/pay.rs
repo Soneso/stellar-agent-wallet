@@ -1539,12 +1539,12 @@ impl WalletServer {
         let total_fee_stroops =
             total_classic_fee_stroops(fee_per_op_stroops, CLASSIC_SINGLE_OPERATION_COUNT)?;
         args_value["total_fee_stroops"] = json!(total_fee_stroops);
+        let mut floor_tools = vec!["stellar_pay", "stellar_pay_commit"];
+        if toolset.is_some() {
+            floor_tools.push("stellar_toolset_invoke");
+        }
         let floor = match self
-            .classic_floor_source(
-                &client,
-                &args.source,
-                &["stellar_pay", "stellar_pay_commit"],
-            )
+            .classic_floor_source(&client, &args.source, &floor_tools)
             .await
         {
             Ok(floor) => floor,
@@ -1756,7 +1756,7 @@ impl WalletServer {
                     &context.action,
                     &authoritative,
                     &args.chain_id,
-                    Some(&source_adapter),
+                    Some(source_view),
                     dest_adapter
                         .as_ref()
                         .map(|a| a as &dyn stellar_agent_core::policy::v1::AccountIdentityView),
@@ -2313,8 +2313,15 @@ impl WalletServer {
             Ok(facts) => facts,
             Err(result) => return Ok(result),
         };
+        let mut floor_tools = vec!["stellar_pay_commit"];
+        if self.mainnet_context.is_some() {
+            floor_tools.push("stellar_pay");
+        }
+        if toolset.is_some() {
+            floor_tools.push("stellar_toolset_invoke");
+        }
         let floor = match self
-            .classic_commit_floor_source(&client, &args.source, "stellar_pay_commit", "stellar_pay")
+            .classic_floor_source(&client, &args.source, &floor_tools)
             .await
         {
             Ok(floor) => floor,
@@ -2372,7 +2379,7 @@ impl WalletServer {
                     &context.action,
                     &authoritative_args,
                     &args.chain_id,
-                    Some(&source_adapter),
+                    Some(source_view),
                     identity_view,
                 )
                 .await

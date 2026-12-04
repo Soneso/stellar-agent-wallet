@@ -2174,6 +2174,373 @@ async fn toolset_commit_keeps_the_commit_floor_rule() {
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
+async fn restricted_resolution_binds_inner_and_outer_floors() {
+    use super::common::tests::mainnet::{cover_native_history, with_floor};
+    async fn source_reads(run: &Run) -> usize {
+        let key = stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(
+            run.f.envelope.source(),
+        );
+        run._primary
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                body["method"] == "getLedgerEntries"
+                    && body["params"]["keys"]
+                        .as_array()
+                        .is_some_and(|keys| keys.iter().any(|entry| entry == &key))
+            })
+            .count()
+    }
+    for toolset_prepare in [false, true] {
+        let mut baseline = None;
+        for (inner, outer) in [
+            (None, None),
+            (Some(1), None),
+            (None, Some(1)),
+            (Some(1), Some(1)),
+            (Some(2), Some(1)),
+            (Some(1), Some(2)),
+        ] {
+            let run = Run::with_policy(
+                "allow",
+                "allow",
+                &["propose-transaction", "sign-payment"],
+                |mut raw| {
+                    if let Some(minimum) = inner {
+                        raw = with_floor(&raw, "stellar_pay_commit", minimum);
+                    }
+                    if let Some(minimum) = outer {
+                        raw = with_floor(&raw, "stellar_toolset_invoke", minimum);
+                    }
+                    raw
+                },
+            )
+            .await;
+            cover_native_history(&run.f);
+            let args = Tool::Pay.prepare_args(&run.f);
+            let before = source_reads(&run).await;
+            let prepared = run.prepare_route(&args, toolset_prepare).await;
+            assert_eq!(prepared["ok"], true, "{inner:?}/{outer:?}: {prepared}");
+            let after_prepare = source_reads(&run).await;
+            run.grant(args["destination"].as_str().unwrap());
+            let result = run
+                .invoke("stellar_pay_commit", run.commit_args(args, &prepared))
+                .await;
+            assert_eq!(result["ok"], true, "a funded outer floor admits: {result}");
+            assert_eq!(authorizations(&run.f).len(), 1);
+            assert_eq!(run.control.sent().len(), 1);
+            let prepare_reads = after_prepare - before;
+            let commit_reads = source_reads(&run).await - after_prepare;
+            if let Some((ordinary_prepare, ordinary_commit)) = baseline {
+                let selected_prepare = inner.is_some() || (toolset_prepare && outer.is_some());
+                assert_eq!(
+                    prepare_reads,
+                    ordinary_prepare + usize::from(selected_prepare),
+                    "one selected prepare floor workflow"
+                );
+                assert_eq!(
+                    commit_reads,
+                    ordinary_commit + 2,
+                    "one surface floor and one resolver floor workflow"
+                );
+            } else {
+                assert!(
+                    prepare_reads > 0 && commit_reads > 0,
+                    "ordinary source reads are separate"
+                );
+                baseline = Some((prepare_reads, commit_reads));
+            }
+        }
+    }
+}
+
+/// A direct canonical payment commit does not select `stellar_toolset_invoke`
+/// for its floor read. With a balance floor only on the outer toolset rule and
+/// no native history coverage, the direct commit succeeds with no floor read.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn direct_canonical_commit_does_not_select_outer_toolset_floor() {
+    use super::common::tests::mainnet::with_floor;
+    let run = Run::with_policy(
+        "allow",
+        "allow",
+        &["propose-transaction", "sign-payment"],
+        |raw| with_floor(&raw, "stellar_toolset_invoke", 1),
+    )
+    .await;
+    let args = Tool::Pay.prepare_args(&run.f);
+    let prepared = run.prepare_route(&args, false).await;
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    let health_before = run.control.count("getHealth");
+    let result = run
+        .commit_route(run.commit_args(args, &prepared), false)
+        .await;
+    assert_eq!(
+        result["ok"], true,
+        "a direct canonical commit ignores an outer-only toolset floor: {result}"
+    );
+    assert_eq!(authorizations(&run.f).len(), 1);
+    assert_eq!(run.control.sent().len(), 1);
+    assert_eq!(
+        run.control.count("getHealth") - health_before,
+        3,
+        "entry, canonical rebuild, and late pre-sign readiness only; no floor read"
+    );
+}
+
+/// A canonical toolset payment commit evaluates an outer-only or stricter outer
+/// balance floor against the observed floor source and refuses with
+/// `account.floor_refused` when the balance cannot cover it.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn restricted_canonical_commit_refuses_unfunded_outer_floor() {
+    use super::common::tests::mainnet::{cover_native_history, with_floor};
+    const UNFUNDED: i64 = 1_000_000_000_000;
+    for inner in [None, Some(1)] {
+        let run = Run::with_policy(
+            "allow",
+            "allow",
+            &["propose-transaction", "sign-payment"],
+            |mut raw| {
+                if let Some(minimum) = inner {
+                    raw = with_floor(&raw, "stellar_pay_commit", minimum);
+                }
+                with_floor(&raw, "stellar_toolset_invoke", UNFUNDED)
+            },
+        )
+        .await;
+        cover_native_history(&run.f);
+        let args = Tool::Pay.prepare_args(&run.f);
+        let prepared = run.prepare_route(&args, false).await;
+        assert_eq!(prepared["ok"], true, "{inner:?}: {prepared}");
+        run.grant(args["destination"].as_str().unwrap());
+        let result = run
+            .invoke("stellar_pay_commit", run.commit_args(args, &prepared))
+            .await;
+        assert_eq!(
+            result["error"]["code"], "account.floor_refused",
+            "{inner:?}: {result}"
+        );
+        assert!(
+            authorizations(&run.f).is_empty(),
+            "{inner:?}: nothing minted"
+        );
+        assert!(run.control.sent().is_empty(), "{inner:?}: nothing sent");
+    }
+}
+
+/// A later matching rule's balance floor is shadowed once the first matching
+/// rule decides: neither toolset preparation nor restricted commit reads or
+/// checks the shadowed floor.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn restricted_shadowed_later_rule_floor_adds_no_read_or_refusal() {
+    const SHADOWED_FLOOR: i64 = 1_000_000_000_000;
+    fn append_shadowed_floors(raw: &str) -> String {
+        let mut doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
+        let rules = doc["rules"].as_array_of_tables_mut().unwrap();
+        let clones: Vec<_> = rules
+            .iter()
+            .filter(|rule| {
+                matches!(
+                    rule.get("match")
+                        .and_then(|m| m.get("tool"))
+                        .and_then(toml_edit::Item::as_str),
+                    Some("stellar_pay" | "stellar_pay_commit" | "stellar_toolset_invoke")
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(clones.len(), 3);
+        for mut shadowed in clones {
+            let mut criterion = toml_edit::InlineTable::new();
+            criterion.insert("kind", "balance_floor".into());
+            criterion.insert("min_stroops", SHADOWED_FLOOR.to_string().into());
+            shadowed["criteria"].as_array_mut().unwrap().push(criterion);
+            rules.push(shadowed);
+        }
+        doc.to_string()
+    }
+    for toolset_prepare in [false, true] {
+        let run = Run::with_policy(
+            "allow",
+            "allow",
+            &["propose-transaction", "sign-payment"],
+            |raw| append_shadowed_floors(&raw),
+        )
+        .await;
+        // Native history is intentionally uncovered: any floor read would fail account.unread.
+        let args = Tool::Pay.prepare_args(&run.f);
+        let prepared = run.prepare_route(&args, toolset_prepare).await;
+        assert_eq!(
+            prepared["ok"], true,
+            "toolset_prepare={toolset_prepare}: {prepared}"
+        );
+        run.grant(args["destination"].as_str().unwrap());
+        let health_before = run.control.count("getHealth");
+        let result = run
+            .invoke("stellar_pay_commit", run.commit_args(args, &prepared))
+            .await;
+        assert_eq!(
+            result["ok"], true,
+            "toolset_prepare={toolset_prepare}: shadowed floor must not be read or enforced: {result}"
+        );
+        assert_eq!(authorizations(&run.f).len(), 1);
+        assert_eq!(run.control.sent().len(), 1);
+        assert_eq!(
+            run.control.count("getHealth") - health_before,
+            3,
+            "entry, canonical rebuild, and late pre-sign readiness only; no floor read"
+        );
+    }
+}
+
+/// A live legacy envelope payment committed through `stellar_toolset_invoke`
+/// selects the outer toolset floor and forwards the observed floor source to
+/// the outer evaluation: a funded outer floor admits and an unfunded outer
+/// floor refuses with `account.floor_refused`.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn restricted_legacy_envelope_commit_enforces_outer_toolset_floor() {
+    use super::common::tests::mainnet::{cover_native_history, with_floor};
+    use stellar_agent_network::operation_entry::IdentityFacts;
+    use stellar_agent_network::policy_state::{
+        BusinessId, OperationKind, OperationStatus, OperationTool, SlotKind,
+    };
+    use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};
+
+    const UNFUNDED: i64 = 1_000_000_000_000;
+    for (inner, outer, admits) in [
+        (None, Some(1), true),
+        (None, Some(UNFUNDED), false),
+        (Some(1), Some(2), true),
+        (Some(1), Some(UNFUNDED), false),
+    ] {
+        let run = Run::with_policy(
+            "allow",
+            "allow",
+            &["propose-transaction", "sign-payment"],
+            |mut raw| {
+                if let Some(minimum) = inner {
+                    raw = with_floor(&raw, "stellar_pay_commit", minimum);
+                }
+                if let Some(minimum) = outer {
+                    raw = with_floor(&raw, "stellar_toolset_invoke", minimum);
+                }
+                raw
+            },
+        )
+        .await;
+        cover_native_history(&run.f);
+
+        // Seed a retained pre-canonical legacy envelope record and prepare it
+        // through direct `stellar_pay` so `SlotKind::Envelope` is preserved
+        // even when `stellar_toolset_invoke` carries an unfunded floor.
+        let mut args = Tool::Pay.prepare_args(&run.f);
+        let preview = run.prepare_route(&args, false).await;
+        assert_eq!(preview["ok"], true, "{inner:?}/{outer:?}: {preview}");
+        args["business_id"] = super::common::tests::fresh_business_id().into();
+        let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
+        let operation = run
+            .f
+            .server
+            .classic_prepare_entry(
+                id.clone(),
+                stellar_agent_network::mainnet::MainnetConsumer::McpPay,
+                run.f.envelope.source(),
+                stellar_agent_network::fees::ClassicFeeChoice::Explicit(100),
+                &stellar_xdr::Memo::None,
+                IdentityFacts::Intent(stellar_agent_core::approval::IntentPayload::Pay {
+                    destination: args["destination"].as_str().unwrap().to_owned(),
+                    asset: stellar_agent_core::approval::IntentAsset::Native,
+                    amount_stroops: 10,
+                }),
+            )
+            .unwrap();
+        run.f
+            .server
+            .prepared_envelope(
+                Some(&operation),
+                OperationTool::StellarPay,
+                OperationKind::Pay,
+                preview["data"]["envelope_xdr"].as_str().unwrap().to_owned(),
+            )
+            .unwrap();
+        let prepared = run.prepare_route(&args, false).await;
+        assert_eq!(prepared["ok"], true, "{inner:?}/{outer:?}: {prepared}");
+        let status =
+            OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile());
+        assert_eq!(
+            status.view(&id).unwrap().unwrap().slot_kind,
+            SlotKind::Envelope,
+            "{inner:?}/{outer:?}: legacy record starts as SlotKind::Envelope"
+        );
+
+        run.grant(args["destination"].as_str().unwrap());
+        let result = run
+            .invoke("stellar_pay_commit", run.commit_args(args, &prepared))
+            .await;
+        assert_eq!(
+            status.view(&id).unwrap().unwrap().slot_kind,
+            SlotKind::Envelope,
+            "{inner:?}/{outer:?}: legacy commit keeps SlotKind::Envelope"
+        );
+        if admits {
+            assert_eq!(
+                result["ok"], true,
+                "{inner:?}/{outer:?}: funded outer floor must admit legacy envelope commit: {result}"
+            );
+            assert_eq!(authorizations(&run.f).len(), 1, "{inner:?}/{outer:?}");
+            let sent = run.control.sent();
+            assert_eq!(sent.len(), 1, "{inner:?}/{outer:?}");
+            let TransactionEnvelope::Tx(sent_tx) =
+                TransactionEnvelope::from_xdr_base64(&sent[0], Limits::none()).unwrap()
+            else {
+                panic!("classic")
+            };
+            let TransactionEnvelope::Tx(original_tx) = TransactionEnvelope::from_xdr_base64(
+                prepared["data"]["envelope_xdr"].as_str().unwrap(),
+                Limits::none(),
+            )
+            .unwrap() else {
+                panic!("classic")
+            };
+            assert_eq!(
+                sent_tx.tx, original_tx.tx,
+                "{inner:?}/{outer:?}: submitted the retained legacy envelope verbatim"
+            );
+        } else {
+            assert_eq!(
+                result["error"]["code"], "account.floor_refused",
+                "{inner:?}/{outer:?}: unfunded outer floor must refuse legacy envelope commit: {result}"
+            );
+            assert!(
+                authorizations(&run.f).is_empty(),
+                "{inner:?}/{outer:?}: nothing minted"
+            );
+            assert!(
+                run.control.sent().is_empty(),
+                "{inner:?}/{outer:?}: nothing sent"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
 async fn public_commit_is_unattended_or_queues_before_nonce_use() {
     for outer in ["allow", "require_approval", "deny"] {
         let run = Run::with_policy(

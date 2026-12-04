@@ -2835,8 +2835,9 @@ impl WalletServer {
     }
 
     /// Evaluates a toolset payment's effects before the routed account read.
-    /// Account reserve and balance floor checks run strictly at the routed
-    /// gate. This gate records no spending and supplies no account views.
+    /// The routed gate strictly checks its own reserve and floor criteria.
+    /// The Testnet route carries this provisional outer outcome.
+    /// This gate records no spending and supplies no account views.
     /// Its only caller passes a value on a server without mainnet context.
     pub(crate) async fn dispatch_gate_provisional(
         &self,
@@ -3527,8 +3528,9 @@ impl WalletServer {
     /// `wallet.clock_error`, when it cannot evaluate. `account.unread` when
     /// the preparation name's rule carries a native `balance_floor` and the
     /// commit name's rule carries none, or a lower one. Signing resolution
-    /// evaluates the commit name alone, so the locked mint rechecks only that
-    /// name's floor, which must be the highest floor that admitted the call.
+    /// binds the commit name's floor, which must cover the prepare name's floor.
+    /// A restricted payment also binds the outer toolset rule's floor;
+    /// the greater minimum constrains the same locked mint.
     pub(crate) async fn commit_governing_outcome(
         &self,
         outcome: DispatchOutcome,
@@ -3906,7 +3908,8 @@ enum GateMode<'a> {
     )]
     Preparation,
     /// Settles reservations like `Strict` and defers `minimum_reserve` and
-    /// `balance_floor` to a later strict gate with a live account read.
+    /// `balance_floor`. The routed gate checks its own criteria against a live
+    /// account read; Testnet retains the provisional outer outcome.
     Provisional,
     /// Hydrates from the approval facade's verified image. The frame
     /// evaluates at the instant the facade read that image.

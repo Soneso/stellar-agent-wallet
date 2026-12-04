@@ -398,6 +398,18 @@ async fn restricted_resolution_binds_the_checked_invocation() {
             P::ToolsetRestrictionMismatch,
         ),
         (
+            "requirements",
+            |facts| {
+                facts.requirements = stellar_agent_core::profile::Profile::builder_testnet_named(
+                    "operator", "s", "a", "n", "a",
+                )
+                .build()
+                .protection_requirements()
+            },
+            MainnetConsumer::McpPay,
+            P::ToolsetRestrictionMismatch,
+        ),
+        (
             "destination",
             |facts| facts.destination = crate::mainnet::fixtures::account([9; 32]),
             MainnetConsumer::McpPay,
@@ -1101,4 +1113,62 @@ async fn restriction_never_bypasses_routed_authority() {
     restricted(&f, &requiring, &approval, fixture_facts(&f), &live)
         .await
         .expect("an approval covers both permitting decisions");
+}
+
+/// The resolver compares captured requirements before it attempts an endpoint probe.
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn restricted_resolution_checks_requirements_before_endpoint() {
+    let f = ResolverFixture::new();
+    let host = endpoint_host(&f);
+    let context = f.context_with_routes(&[(&host, UNREACHABLE)]);
+    let client = context.primary_client().unwrap();
+    let decision = f.captured_decision();
+    let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
+    let envelope = envelope(&f, None);
+    let live = Arc::new(AtomicUsize::new(0));
+    let before = f.wire();
+    for canonical in [false, true] {
+        for mismatch in [false, true] {
+            let mut facts = Facts::new(&f, &destination_of(&envelope));
+            if mismatch {
+                facts.requirements = stellar_agent_core::profile::Profile::builder_testnet_named(
+                    "operator", "s", "a", "n", "a",
+                )
+                .build()
+                .protection_requirements();
+            }
+            let req = request(
+                &f,
+                &context,
+                &client,
+                &f.policy,
+                &authority,
+                &envelope,
+                MainnetConsumer::McpPay,
+                Some(facts.restriction(&live)),
+            );
+            let actual = if canonical {
+                refused(crate::mainnet::resolve::resolve_canonical_tx_sign(req).await)
+            } else {
+                refused(resolve_tx_sign(req).await)
+            };
+            assert_eq!(
+                actual,
+                if mismatch {
+                    P::ToolsetRestrictionMismatch
+                } else {
+                    P::EndpointUnavailable
+                },
+                "canonical={canonical}, requirements mismatch={mismatch}"
+            );
+            assert_eq!(
+                live.load(Ordering::SeqCst),
+                0,
+                "every refusal releases exactly the retained evidence"
+            );
+            assert_eq!(f.wire(), before);
+        }
+    }
 }

@@ -25,8 +25,9 @@
 //!   transaction's unmuxed source restriction and the operation source's account
 //!   key equality. Concrete mainnet engines produce and consume authority;
 //!   generic request storage grants no protected Testnet execution.
+//!   Accounting, restriction and unused-record invalidation checks share checked chains.
 //! - [`restriction`]: the live toolset grant evidence a restricted classic
-//!   payment binds.
+//!   payment binds to its checked profile, chain and protection requirements.
 //! - [`soroban`]: the check of a Soroban authorization preimage against an
 //!   intent authorization.
 //!

@@ -1832,3 +1832,53 @@ async fn canonical_resolver_checks_final_agreement_before_begin() {
         );
     }
 }
+
+/// The original grant also caps a canonical envelope while broader authority remains live.
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_deadline_preserves_original_restriction_end() {
+    let fx = CanonicalFx::new(false, 900_000, |raw| {
+        let rules = &raw[raw.find("[[rules]]").unwrap()..];
+        format!(
+            "{raw}\n{}\n{}",
+            rules.replace("stellar_pay", "stellar_pay_commit"),
+            rules.replace("stellar_pay", "stellar_toolset_invoke")
+        )
+    });
+    let server = fx.f.server().await;
+    let context = fx.context(&server);
+    let end = (fx.f.now / 1000 + 60) * 1000;
+    for seconds in [end / 1000, end / 1000 + 1, end / 1000 - 1] {
+        let envelope = fx.envelope_until(seconds, 1);
+        let args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+            &envelope,
+            "stellar_pay_commit",
+        )
+        .unwrap();
+        let decision = CanonicalFx::decision_for(&fx.f, 900_000, fx.f.now);
+        let authority = MainnetAuthority::from_decision(&decision, Some(&fx.witness)).unwrap();
+        let client = context.primary_client().unwrap();
+        let mut req = request(&fx.f, &context, &client, &authority);
+        req.unsigned_envelope_xdr = &envelope;
+        req.operation = Some(fx.link);
+        req.consumer = MainnetConsumer::McpPay;
+        req.restriction = Some(super::super::accounting_tests::Evidence::payment(
+            &context, &args, end,
+        ));
+        let before = fx.f.wire();
+        let result = resolve_canonical_tx_sign(req).await;
+        if seconds * 1000 < end {
+            assert!(result.is_ok(), "strictly before the grant end: {result:?}");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(MainnetAuthorizationError::Refused(P::DeadlineTooFar))
+                ),
+                "{result:?}"
+            );
+        }
+        assert_eq!(fx.f.wire(), before, "resolution alone begins no attempt");
+    }
+}

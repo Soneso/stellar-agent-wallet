@@ -326,8 +326,13 @@ read with its reservation sum. On testnet and mainnet, CLI `pay`, `claim`,
 Testnet `pay` and `claim` include build-only, sign-only, and submit-only
 routes; the staged signing and submission routes use their commit tool's rule.
 The MCP pay, claim, create-account, and trustline preparations and commits
-also supply both. Off mainnet, a commit reads floor facts only for its own
+also supply both. Off mainnet, a direct commit reads floor facts only for its own
 rule; a floor only on the preparation rule adds no floor read.
+Toolset payments also select the outer invocation rule for their shared floor read.
+On testnet, the outer toolset floor is read, and the carried provisional outer
+outcome does not enforce it.
+Mainnet resolution binds both routed and outer first-rule floors to the locked mint.
+The greater minimum applies under approval and policy authority.
 On mainnet, commits consider both rules, and signing resolution reads the
 facts again before the mint. On mainnet, both x402
 tools also read the payer and its reservations, so a breach refuses with

@@ -1124,7 +1124,6 @@ pub enum InvalidationStage {
     ConsumeRefused,
 }
 impl InvalidationStage {
-    #[cfg(feature = "mainnet-write")]
     fn reason(self) -> &'static str {
         match self {
             Self::SignerUnavailable => "signer_unavailable",
@@ -1144,32 +1143,23 @@ impl InvalidationStage {
 ///
 /// # Errors
 /// Returns `NotOpen` for a claimed or settled record, or the store's refusal.
-pub fn invalidate_unconsumed(
+pub fn invalidate_unconsumed<C: CheckedChain>(
     store: &PersistedWindowStore,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<C>,
     id: AuthorizationId,
     stage: InvalidationStage,
 ) -> Result<(), MainnetAuthorizationError> {
-    #[cfg(feature = "mainnet-write")]
-    {
-        report(
-            "invalidate_unconsumed",
-            invalidate(store, context, id, stage),
-        )
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        let _ = (store, id, stage);
-        context.absurd()
-    }
+    report(
+        "invalidate_unconsumed",
+        invalidate(store, context, id, stage),
+    )
 }
 
 /// The invalidation [`invalidate_unconsumed`] reports: `NotOpen` for a
 /// claimed or settled record, the store's refusal otherwise. Logs nothing.
-#[cfg(feature = "mainnet-write")]
-fn invalidate(
+fn invalidate<C: CheckedChain>(
     store: &PersistedWindowStore,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<C>,
     id: AuthorizationId,
     stage: InvalidationStage,
 ) -> Result<(), MainnetAuthorizationError> {
@@ -1186,10 +1176,13 @@ fn invalidate(
 /// keyring, lock, or integrity failure of the store, is logged once at warn
 /// as a cleanup failure and leaves the record open until its lifetime ends;
 /// the caller returns its own refusal either way.
-#[cfg(feature = "mainnet-write")]
-pub(crate) fn invalidate_after_refused_consume(
+#[allow(
+    dead_code,
+    reason = "shared message cleanup precedes protected Testnet message execution"
+)]
+pub(crate) fn invalidate_after_refused_consume<C: CheckedChain>(
     store: &PersistedWindowStore,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<C>,
     id: AuthorizationId,
 ) {
     use super::MainnetPrecondition as P;
@@ -1212,7 +1205,6 @@ pub(crate) fn invalidate_after_refused_consume(
     }
 }
 
-#[cfg(feature = "mainnet-write")]
 fn report<T>(
     path: &'static str,
     result: Result<T, MainnetAuthorizationError>,
@@ -1220,7 +1212,6 @@ fn report<T>(
     report_detail(path, result, None)
 }
 
-#[cfg(feature = "mainnet-write")]
 fn report_detail<T>(
     path: &'static str,
     result: Result<T, MainnetAuthorizationError>,
@@ -1756,24 +1747,180 @@ mod checks {
     }
 }
 
+/// Accounting adapters shared by checked protected chains; execution stays concrete.
+mod accounting_checks {
+    use super::*;
+    use crate::mainnet::{
+        AccountingRefusal, MainnetPrecondition as P, restriction::RestrictionBinding,
+    };
+    use crate::policy_state::{
+        CheckedFloor, FloorSource, FloorSourceError, MintRequest, NativeReservation,
+    };
+    use stellar_agent_core::{
+        asset_id::CanonicalAsset,
+        policy::{Evaluation, ToolDescriptor},
+    };
+
+    /// Account read failures are unavailable; projection preserves the store refusal.
+    #[allow(
+        dead_code,
+        reason = "shared floor reads precede protected Testnet execution"
+    )]
+    pub(super) fn floor_refusal(error: FloorSourceError) -> MainnetAuthorizationError {
+        match error {
+            FloorSourceError::Read(_) => MainnetAuthorizationError::Refused(P::AccountUnavailable),
+            FloorSourceError::Store(error) => crate::mainnet::refusal::store_error(error),
+        }
+    }
+
+    /// Native payment and creation debit their decoded amount and the envelope fee.
+    #[allow(
+        dead_code,
+        reason = "shared classic reservations precede protected Testnet execution"
+    )]
+    pub(super) fn classic_native_reservation(
+        asset: Option<&CanonicalAsset>,
+        amount: i128,
+        fee: u32,
+    ) -> Result<NativeReservation, MainnetAuthorizationError> {
+        Ok(NativeReservation {
+            debit_stroops: if asset == Some(&CanonicalAsset::Native) {
+                i64::try_from(amount)
+                    .map_err(|_| MainnetAuthorizationError::Refused(P::EnvelopeShape))?
+            } else {
+                0
+            },
+            fee_stroops: i64::from(fee),
+        })
+    }
+
+    /// Native SAC intent amounts use the checked actual network; the facilitator pays fees.
+    #[allow(
+        dead_code,
+        reason = "shared intent reservations precede protected Testnet intent execution"
+    )]
+    pub(super) fn intent_native_reservation<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        asset: &str,
+        amount: i128,
+    ) -> Result<NativeReservation, MainnetAuthorizationError> {
+        use stellar_agent_core::policy::v1::asset_equivalence::total_budget_identity;
+        let debit_stroops = if total_budget_identity(asset, context.network_passphrase())
+            == "native"
+        {
+            if amount < 0 {
+                return Err(MainnetAuthorizationError::Accounting(
+                    AccountingRefusal::Invalid,
+                ));
+            }
+            i64::try_from(amount)
+                .map_err(|_| MainnetAuthorizationError::Accounting(AccountingRefusal::Overflow))?
+        } else {
+            0
+        };
+        Ok(NativeReservation {
+            debit_stroops,
+            fee_stroops: 0,
+        })
+    }
+
+    /// Locked admission reprojects the observed source with this request's native amounts.
+    /// Without a floor, the restriction binding and end must still agree in presence.
+    #[allow(
+        dead_code,
+        reason = "shared singleton floors precede protected Testnet intent execution"
+    )]
+    pub(super) fn bind_floor<C: CheckedChain>(
+        floor: Option<&FloorSource>,
+        (context, policy, signer): (&CheckedWriteContext<C>, &VerifiedPolicy, &EnrolledSigner),
+        descriptor: &ToolDescriptor,
+        evaluation: &Evaluation,
+        request: &MintRequest,
+    ) -> Result<Option<CheckedFloor>, MainnetAuthorizationError> {
+        floor.map_or_else(
+            || {
+                request
+                    .check_restriction_coherence()
+                    .map(|()| None)
+                    .map_err(crate::mainnet::refusal::store_error)
+            },
+            |floor| {
+                floor
+                    .checked_floor(context, policy, descriptor, evaluation, signer, request)
+                    .map_err(crate::mainnet::refusal::store_error)
+            },
+        )
+    }
+
+    /// A restricted payment binds both evaluated rules with its checked grant.
+    /// Every no-floor path requires coherent restriction binding and end presence.
+    #[allow(
+        dead_code,
+        reason = "shared composed floors precede protected Testnet classic execution"
+    )]
+    pub(super) fn bind_classic_floor<C: CheckedChain>(
+        floor: Option<&FloorSource>,
+        (context, policy, signer): (&CheckedWriteContext<C>, &VerifiedPolicy, &EnrolledSigner),
+        routed: (&ToolDescriptor, &Evaluation),
+        outer: Option<(&ToolDescriptor, &Evaluation)>,
+        restriction: Option<&RestrictionBinding>,
+        request: &MintRequest,
+    ) -> Result<Option<CheckedFloor>, MainnetAuthorizationError> {
+        match (outer, restriction) {
+            (None, None) => bind_floor(
+                floor,
+                (context, policy, signer),
+                routed.0,
+                routed.1,
+                request,
+            ),
+            (Some(outer), Some(restriction)) => floor.map_or_else(
+                || {
+                    request
+                        .check_restriction_coherence()
+                        .map(|()| None)
+                        .map_err(crate::mainnet::refusal::store_error)
+                },
+                |floor| {
+                    floor
+                        .checked_composed_floor(
+                            context,
+                            policy,
+                            routed,
+                            outer,
+                            restriction,
+                            signer,
+                            request,
+                        )
+                        .map_err(crate::mainnet::refusal::store_error)
+                },
+            ),
+            _ => Err(MainnetAuthorizationError::PolicyDenied(Box::new(
+                stellar_agent_core::policy::DenyReason::AccountUnread,
+            ))),
+        }
+    }
+}
+
 #[cfg(feature = "mainnet-write")]
 mod enabled {
     use super::super::restriction::ToolsetRestriction;
     use super::super::{
-        AccountingRefusal, AuthorizationDomain, MainnetPrecondition as P, RecomputedFacts,
+        AuthorizationDomain, MainnetPrecondition as P, RecomputedFacts,
         authorization::{SorobanIntentInner, SubmitInner, TxSignInner},
         digest::{BindingFacts, content_digest, entries_digest},
         mint,
         refusal::require,
     };
+    use super::accounting_checks::*;
     use super::checks::*;
     use super::*;
     use crate::{
         account::fetch_account,
         endpoint_identity::EndpointIdentity,
         policy_state::{
-            ApprovalStatus, ConsumptionBinding, DomainBinding, FloorSource, FloorSourceError,
-            MintAuthority, MintRequest, NativeReservation, floor_rule_matches,
+            ApprovalStatus, ClassicFloorRequest, ConsumptionBinding, DomainBinding, FloorSource,
+            MintAuthority, MintRequest, floor_rule_matches, read_classic_floor,
         },
         policy_view::AccountViewAdapter,
     };
@@ -1819,54 +1966,6 @@ mod enabled {
         )
         .map_err(|_| refused(p))
     }
-    /// The refusal of a floor source that could not be read: the account read
-    /// fails as unavailable, and the projection keeps its store refusal.
-    fn floor_refusal(error: FloorSourceError) -> MainnetAuthorizationError {
-        match error {
-            FloorSourceError::Read(_) => refused(P::AccountUnavailable),
-            FloorSourceError::Store(error) => crate::mainnet::refusal::store_error(error),
-        }
-    }
-
-    /// The native amounts an x402 intent of `amount` on contract `asset`
-    /// reserves. The facilitator pays the envelope fee, so the fee is zero.
-    /// The debit is the amount when `asset` is the network's native asset
-    /// contract, and zero for any other contract.
-    pub(super) fn intent_native_reservation(
-        asset: &str,
-        amount: i128,
-        network_passphrase: &str,
-    ) -> Result<NativeReservation, MainnetAuthorizationError> {
-        use stellar_agent_core::policy::v1::asset_equivalence::total_budget_identity;
-        let debit_stroops = if total_budget_identity(asset, network_passphrase) == "native" {
-            i64::try_from(amount)
-                .map_err(|_| MainnetAuthorizationError::Accounting(AccountingRefusal::Overflow))?
-        } else {
-            0
-        };
-        Ok(NativeReservation {
-            debit_stroops,
-            fee_stroops: 0,
-        })
-    }
-
-    /// The locked admission of a read floor: the mint rechecks `floor`'s
-    /// observation against its locked image, the native coverage marker
-    /// and both admissible floors included, with this request's amounts.
-    fn bind_floor(
-        floor: Option<&FloorSource>,
-        (context, policy, signer): (&MainnetWriteContext, &VerifiedPolicy, &EnrolledSigner),
-        descriptor: &ToolDescriptor,
-        evaluation: &Evaluation,
-        request: &MintRequest,
-    ) -> Result<Option<crate::policy_state::CheckedFloor>, MainnetAuthorizationError> {
-        floor.map_or(Ok(None), |floor| {
-            floor
-                .checked_floor(context, policy, descriptor, evaluation, signer, request)
-                .map_err(crate::mainnet::refusal::store_error)
-        })
-    }
-
     /// The authority a mint records.
     fn mint_authority(authority: &MainnetAuthority<'_>) -> MintAuthority {
         match authority {
@@ -1941,7 +2040,7 @@ mod enabled {
     }
     /// The engine, context, source account view, and instant a restricted
     /// payment's two evaluations share. The account view is the floor source
-    /// when a floor rule matches the routed descriptor.
+    /// when a floor rule matches either the routed or outer descriptor.
     struct RestrictedFrame<'a> {
         engine: &'a PolicyEngineV1,
         context: &'a MainnetWriteContext,
@@ -2164,22 +2263,22 @@ mod enabled {
         .await?;
         let descriptor = descriptor(req.context, policy_tool);
         let engine = req.policy.engine();
-        let floor = if floor_rule_matches(&engine, &descriptor) {
-            Some(
-                FloorSource::read_requesting(
-                    req.client,
-                    source,
-                    &requested,
-                    req.store,
-                    req.context.profile(),
-                    crate::operational::readiness_deadline(),
-                )
-                .await
-                .map_err(floor_refusal)?,
-            )
-        } else {
-            None
-        };
+        let mut floor_tools = vec![descriptor.clone()];
+        if bound.is_some() {
+            floor_tools.push(self::descriptor(req.context, "stellar_toolset_invoke"));
+        }
+        let floor = read_classic_floor(ClassicFloorRequest {
+            client: req.client,
+            source,
+            trustline_assets: &requested,
+            store: req.store,
+            profile: req.context.profile(),
+            engine: &engine,
+            tools: &floor_tools,
+            deadline: crate::operational::readiness_deadline(),
+        })
+        .await
+        .map_err(floor_refusal)?;
         // The evaluation instant follows every awaited read.
         let now = self::now()?;
         let adapter = AccountViewAdapter::new(&view);
@@ -2308,7 +2407,7 @@ mod enabled {
                 }
             }
             .min(resolution.execution_end_ms.unwrap_or(u64::MAX))
-            .min(bound.as_ref().map_or(u64::MAX, |bound| bound.end_ms));
+            .min(bound.as_ref().map_or(u64::MAX, |binding| binding.end_ms()));
             require(
                 chain_deadline.saturating_mul(1000) < end_ms,
                 P::DeadlineTooFar,
@@ -2338,23 +2437,19 @@ mod enabled {
         request.operation = req.operation;
         request.intent_digest = canonical.as_ref().map(|c| c.digest);
         request.predecessor = canonical.as_ref().and_then(|c| c.predecessor);
-        request.restriction_end_ms = bound.map(|bound| bound.end_ms);
-        request.bindings.restriction = bound.map(|bound| bound.fact_digest);
-        // The native debit is the action's native amount, zero for another
-        // asset; the fee is the envelope's own fee cap.
-        request.native_reservation = Some(NativeReservation {
-            debit_stroops: if asset == Some(CanonicalAsset::Native) {
-                i64::try_from(amount).map_err(|_| refused(P::EnvelopeShape))?
-            } else {
-                0
-            },
-            fee_stroops: i64::from(tx.tx.fee),
-        });
-        request.floor = bind_floor(
+        request.restriction_end_ms = bound.as_ref().map(|bound| bound.end_ms());
+        request.bindings.restriction = bound.as_ref().map(|bound| bound.fact_digest());
+        request.native_reservation = Some(classic_native_reservation(
+            asset.as_ref(),
+            amount,
+            tx.tx.fee,
+        )?);
+        request.floor = bind_classic_floor(
             floor.as_ref(),
             (req.context, req.policy, req.signer),
-            &descriptor,
-            &evaluation,
+            (&descriptor, &evaluation),
+            outer.as_ref().map(|(tool, evaluation)| (tool, evaluation)),
+            bound.as_ref(),
             &request,
         )?;
         let pending = Pending {
@@ -2537,10 +2632,15 @@ mod enabled {
                 now,
             )
             .map_err(|error| engine_refusal(&error))?;
-        let value = check_evaluation(&engine, &evaluation, req.authority, account_view)?;
-        let entries = engine
-            .size_window_entries(&descriptor, req.context.profile(), &value, now)
-            .map_err(|error| engine_refusal(&error))?;
+        check_evaluation(&engine, &evaluation, req.authority, account_view)?;
+        let entries = crate::mainnet::holds::size_evaluated_holds(
+            &engine,
+            req.context.profile(),
+            (&descriptor, &evaluation),
+            None,
+            now,
+        )
+        .map_err(|error| engine_refusal(&error))?;
         witness(
             req.context,
             body,
@@ -2590,11 +2690,7 @@ mod enabled {
         // message record of the same approval.
         request.parent = authenticated.map(MessageUseReceipt::id);
         request.operation = req.operation;
-        request.native_reservation = Some(intent_native_reservation(
-            &asset,
-            amount,
-            req.context.network_passphrase(),
-        )?);
+        request.native_reservation = Some(intent_native_reservation(req.context, &asset, amount)?);
         request.floor = bind_floor(
             floor.as_ref(),
             (req.context, req.policy, req.signer),
@@ -2966,6 +3062,10 @@ mod enabled {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "resolve_accounting_tests.rs"]
+mod accounting_tests;
 
 #[cfg(test)]
 #[path = "resolve_identity_tests.rs"]
@@ -5533,10 +5633,13 @@ mod tests {
     /// up to `i64::MAX`, and refuses `policy.accounting_overflow` above it;
     /// another contract, and the testnet native SAC on mainnet, count zero.
     #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
     fn intent_native_debit_limits_and_spellings() {
-        use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+        use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+        let f = ResolverFixture::new();
         let reserve = |asset: &str, amount| {
-            enabled::intent_native_reservation(asset, amount, MAINNET_PASSPHRASE)
+            accounting_checks::intent_native_reservation(&f.context, asset, amount)
         };
         let native = |debit_stroops| {
             Ok(crate::policy_state::NativeReservation {
@@ -5545,6 +5648,12 @@ mod tests {
             })
         };
         assert_eq!(reserve(&native_sac(), 10), native(10));
+        assert_eq!(
+            reserve(&native_sac(), -1),
+            Err(MainnetAuthorizationError::Accounting(
+                AccountingRefusal::Invalid
+            ))
+        );
         assert_eq!(
             reserve(&native_sac(), i128::from(i64::MAX)),
             native(i64::MAX)

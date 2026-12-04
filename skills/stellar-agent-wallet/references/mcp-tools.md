@@ -332,7 +332,7 @@ Both prepare and commit policy names need matching rules. Under Allow, a
 mainnet commit signs without an approval. Under RequireApproval, it needs a
 verified approval. On mainnet a commit evaluates both its own name and its
 preparation's name, and the stricter decision governs.
-On testnet the commit's own rule alone decides, so a commit rule needs its own
+For a direct Testnet commit, its own rule decides, so a commit rule needs its own
 `decision = "require_approval"` to require an approval.
 On mainnet a pending approval uses the shorter lifetime from the two evaluations. Allow
 contributes 600 seconds; RequireApproval supplies its configured lifetime.
@@ -356,8 +356,13 @@ bounded to the earlier of two seconds and half remaining authority. A matched `b
 operating account read with retained reservations to the preparation and commit
 of `stellar_pay`, `stellar_claim`, `stellar_trustline`, and
 `stellar_create_account`.
-Off mainnet, each commit selects floors from its own rule. A floor only on
+Off mainnet, each direct commit selects floors from its own rule. A floor only on
 the preparation rule adds no floor readiness, account, or history read to the commit.
+Toolset payment preparation and commit also select the outer invocation rule
+and forward one observed floor source to their evaluations. On testnet, the
+outer toolset floor is read, and the carried provisional outer outcome does not
+enforce it.
+Mainnet resolution enforces the greater routed and outer first-rule floor under the mint lock.
 On mainnet, commits consider both rules and refuse `account.unread` when the
 commit rule's floor is missing or below the preparation rule's floor.
 A denied rule retains its wire code, `policy.deny.*` or a balance floor's
