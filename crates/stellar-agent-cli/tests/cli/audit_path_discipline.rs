@@ -261,6 +261,11 @@ fn check_audit_order(
              (fail-closed pre-flight), not after"
         ));
     }
+    if first_direct_signer >= submit {
+        return Err(format!(
+            "{file}: the signing key must be loaded BEFORE the submit call"
+        ));
+    }
     if all_signers_between
         && !pos
             .signers
@@ -273,6 +278,18 @@ fn check_audit_order(
         ));
     }
     Ok(())
+}
+
+fn check_ceremony_call(file: &str, helper_source: &str) -> Result<(), String> {
+    let pos = scan_audit_order(helper_source, "software_signer_after_preflight", "");
+    if pos.signers.iter().any(|call| !call.from_macro) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{file}: resolve_rule_signer must load the software signer through \
+             software_signer_after_preflight"
+        ))
+    }
 }
 
 #[test]
@@ -589,12 +606,127 @@ fn audit_order_scan_macro_tokens_cannot_satisfy_acquire_or_submit() {
     }
 }
 
+#[test]
+fn audit_order_scan_requires_the_signer_before_the_submit() {
+    let signer_after_submit = r#"
+        fn run() {
+            open_audit_writer();
+            submit_multicall_bundle();
+            resolve_signer();
+        }
+    "#;
+    for all_signers_between in [false, true] {
+        assert!(
+            check_audit_order(
+                "signer_after_submit.rs",
+                signer_after_submit,
+                "resolve_signer",
+                "submit_multicall_bundle",
+                all_signers_between
+            )
+            .is_err(),
+            "signer after submit must be refused (all_signers_between={all_signers_between})"
+        );
+    }
+
+    let valid = r#"
+        fn run() {
+            open_audit_writer();
+            resolve_signer();
+            submit_multicall_bundle();
+        }
+    "#;
+    for all_signers_between in [false, true] {
+        assert!(
+            check_audit_order(
+                "valid.rs",
+                valid,
+                "resolve_signer",
+                "submit_multicall_bundle",
+                all_signers_between
+            )
+            .is_ok(),
+            "acquire, signer, submit order must be accepted \
+             (all_signers_between={all_signers_between})"
+        );
+    }
+}
+
+#[test]
+fn ceremony_check_counts_only_real_calls() {
+    for (label, snippet) in [
+        (
+            "path call",
+            r#"
+                async fn resolve_rule_signer() {
+                    ceremony::software_signer_after_preflight();
+                }
+            "#,
+        ),
+        (
+            "method call",
+            r#"
+                async fn resolve_rule_signer() {
+                    ceremony.software_signer_after_preflight();
+                }
+            "#,
+        ),
+    ] {
+        assert!(
+            check_ceremony_call(label, snippet).is_ok(),
+            "{label}: real call must be accepted"
+        );
+    }
+
+    for (label, snippet) in [
+        (
+            "string literal",
+            r#"
+                async fn resolve_rule_signer() {
+                    let _ = "software_signer_after_preflight(";
+                }
+            "#,
+        ),
+        (
+            "block comment",
+            r#"
+                async fn resolve_rule_signer() {
+                    /* software_signer_after_preflight() */
+                }
+            "#,
+        ),
+        (
+            "comment after code",
+            r#"
+                async fn resolve_rule_signer() {
+                    let _ = 1; // software_signer_after_preflight()
+                }
+            "#,
+        ),
+        (
+            "stringify macro body",
+            r#"
+                async fn resolve_rule_signer() {
+                    let _ = stringify!(software_signer_after_preflight());
+                }
+            "#,
+        ),
+    ] {
+        assert!(
+            check_ceremony_call(label, snippet).is_err(),
+            "{label}: decoy must be refused"
+        );
+    }
+}
+
 /// The two on-chain smart-account signing verbs acquire the audit writer as
-/// a fail-closed PRE-FLIGHT: the acquisition must appear before the signing
-/// key is loaded and before the submit call in each source file.
+/// a fail-closed PRE-FLIGHT: in each source file, the acquisition must appear
+/// before the signing key is loaded, and the first signer load must precede
+/// the first submit call.
 /// Execute has at least one rule-signer call, and every such call follows
 /// the first audit acquisition and precedes the first submission.
-/// Its rule-signer helper loads the software signer through the shared ceremony.
+/// Its rule-signer helper loads the software signer through a real call to
+/// the shared `software_signer_after_preflight` ceremony outside macros.
 #[test]
 fn signing_verbs_acquire_the_writer_before_submit() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -621,11 +753,9 @@ fn signing_verbs_acquire_the_writer_before_submit() {
         if is_execute {
             let production = production.replace("\r\n", "\n");
             let helper = function_body(file, &production, "async fn resolve_rule_signer(");
-            assert!(
-                !call_indices(helper, &["software_signer_after_preflight("]).is_empty(),
-                "{file}: resolve_rule_signer must load the software signer through \
-                 software_signer_after_preflight"
-            );
+            if let Err(msg) = check_ceremony_call(file, helper) {
+                panic!("{msg}");
+            }
         }
     }
 }
