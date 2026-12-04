@@ -1093,7 +1093,8 @@ WebAuthn bridge, or the SEP-48, DeFi, DeFindex, and soroban-spec-tools
 crates, so a test build of `stellar-agent-smart-account` alone compiles none
 of them.
 
-These tests require network reachability to testnet RPC and Friendbot. Testnet is
+Transaction suites require network reachability to testnet RPC and Friendbot.
+The provider preflight below uses only RPC `getNetwork` requests. Testnet is
 the default network; Friendbot funding is testnet-only. The local driver defaults
 to `MAINNET_WRITE=off`; workflow dispatch defaults to `mainnet_write=true`.
 The driver passes `--no-default-features` to every suite.
@@ -1103,6 +1104,97 @@ binaries ship by default. A crate without the feature builds as with
 `MAINNET_WRITE=off`. Any other value fails the run before the first suite.
 Either way the suites run against testnet, so these tests establish no
 live-mainnet acceptance.
+
+#### Three-provider preflight
+
+`provider_preflight_testnet_acceptance` in `stellar-agent-cli` checks three
+configured providers using protected Stellar Testnet identity rules. Each role
+must report the actual Testnet passphrase and a supported protocol version.
+Only `getNetwork` is called. Successful responses cannot establish independent
+administration: the acceptance operator attests that all three operators are
+independent. All three normalized hosts and operators must differ, including
+the secondary/oracle pair. Missing prerequisites fail the test.
+
+Supply `STELLAR_AGENT_ACCEPTANCE_PROVIDERS` as inline TOML text, never a filename.
+It has no profile defaults or overlays. Schema version 1 requires these fields:
+
+| Table | Required fields |
+| --- | --- |
+| Root | `schema = 1`, `environment`, `configuration`, `chain = "stellar:testnet"`, `pairwise_independent = true` |
+| `primary`, `secondary`, `oracle` | Credential-free `url`, matching `host`, nonempty administering `operator`, and an `authentication` table |
+| `secondary`, `oracle` | `independent_of_primary = true` |
+| `platform` | Public `reference`, explicit `no_secret`, and `secret_refs` array |
+| `remote` | Public `origin`, `rp`, `reference`, and `tls` table |
+| `remote.tls` | Public `reference`, explicit `no_secret`, and `secret_refs` array |
+
+The `environment` and `configuration` identifiers contain 1–128 ASCII letters,
+digits, underscores, dots or hyphens. `STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT`
+must equal the manifest's environment. Every setup reference is nonempty;
+`no_secret = true` requires an empty `secret_refs` array, while false requires
+nonempty reference strings. These are public provisioning references, not
+wallet readiness or signed-origin/TLS proof. This stage opens no wallet keyring
+or TLS key. Unknown fields, including secret-value fields, are refused.
+
+Each role's authentication is explicit: `mode = "public"` permits no secret
+reference, placement or injected slot. `mode = "credential"` requires
+`secret_ref` and an existing RPC credential `placement` table (header, query or
+path, as described in [Provider credentials](../profiles.md#provider-credentials)).
+All placements and URL compatibility are validated before credentials resolve.
+Use these fixed per-role process environment slots:
+
+| Role | Selected reference | Secret value |
+| --- | --- | --- |
+| Primary | `STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF` | `STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL` |
+| Secondary | `STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF` | `STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL` |
+| Oracle | `STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF` | `STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL` |
+
+The selected reference must equal that role's `secret_ref`. Values stay in the
+process environment and zeroizing memory, never the manifest or attempt logs.
+All credentials must resolve before the first request. No role borrows another
+role's credential, retries anonymously, or switches endpoints. Do not put
+secrets in provider URLs, including arbitrary path segments.
+
+Run the direct CLI integration target with `--no-default-features --features
+testnet-acceptance --test provider_preflight_testnet_acceptance`, then repeat
+with `--features mainnet-write,testnet-acceptance`. Alternatively select
+`FILTER=provider_preflight_testnet_acceptance` through the serialized driver,
+with `MAINNET_WRITE=off` and `on`. This target needs no keyring. Its registry
+index is 61, so it belongs to `SHARE=2/2`; an unset share selects it too.
+A complete result records the configuration identifier, actual chain, compiled
+build capability and each role's authority/protocol observations. Every invocation
+revalidates configuration and probes again using one bounded deadline.
+
+CI obtains the maintained environment name from repository configuration
+`TESTNET_ACCEPTANCE_ENVIRONMENT`, validates it in the uncredentialed config job,
+and uses the output to select the credentialed execution environment. Supply
+`TESTNET_ACCEPTANCE_PROVIDERS` there, plus each role's
+`TESTNET_ACCEPTANCE_<ROLE>_SECRET_REF` variable selecting its environment secret.
+The workflow maps these values to the fixed process slots above. Empty CI role
+bindings are unset; nonempty public-role bindings are refused.
+
+The uncredentialed `provider-build` job compiles only the selected preflight
+target without running it. The credentialed `provider-execution` job installs
+and compiles nothing. It downloads this run's artifact beneath `runner.temp`
+and verifies revision, target, feature state, share and filter metadata before
+executing the binary. Missing or mismatched artifacts fail without rebuilding.
+The runner requires `PROVIDER_ARTIFACT` and `TESTNET_ATTEMPT_DIR` before work.
+It also requires `FILTER` to be set; an empty value selects preflight.
+The build driver and runner resolve relative artifact and attempt paths from the caller's working directory.
+Temporary output lives in the attempt directory and is removed on exit;
+retained attempt logs, statuses and metrics remain available.
+The legacy second share explicitly delegates only this target; the final
+workflow result requires both legacy shares and the separate execution result.
+Local driver execution still runs the target directly. Both paths reuse
+cargo-free attempt handling and retain first failures even after diagnostic
+retry success. The existing suites keep their uncredentialed route.
+
+Provider acceptance requires successful observations in both feature states.
+The helper labels injected adapters with `evidence = "provider-preflight-offline"`.
+Only successful execution through the live adapter emits
+`evidence = "provider-preflight-complete"`. This check
+does not establish platform readiness, signed provisioning, witness freshness,
+signed fee authority, consent, payment or runtime activation. Later acceptance
+stages must revalidate their consumed configuration and satisfy those checks.
 
 The MPP acceptance target also requires Node.js and pnpm for the pinned released
 `@stellar/mpp` server harness. Its package and lock files must contain the exact
@@ -1142,8 +1234,8 @@ MAINNET_WRITE=on .github/scripts/run-testnet-acceptance.sh   # mainnet-write bui
 `FILTER` applies inside the selected share. A filter matching no registered suite refuses in every share. A share with no matching entries reports zero selected suites and succeeds.
 
 The driver enforces a completeness guard: it fails the run if any
-`tests/*testnet*.rs` or `tests/*_browser_acceptance.rs` file on disk is missing
-from its suite list, so a new live suite must be added to `SUITES` in
+`tests/*testnet*.rs` or `tests/*_browser_acceptance.rs` file outside paths containing
+`fixtures` is missing from its suite list, so a new live suite must be added to `SUITES` in
 `.github/scripts/run-testnet-acceptance.sh`. The self-test
 `.github/scripts/test-run-testnet-acceptance.sh` checks the suite list against
 the files in both directions, the browser suite list, the feature selection,
@@ -1180,6 +1272,12 @@ and the skip count across the logging pipeline. A directory or record reservatio
 failure fails the share with its own note in the summary.
 `TESTNET_ATTEMPT_DIR` overrides that directory. Existing records are never
 replaced or deleted; another invocation continues the numbering.
+Executing or sourcing the driver preserves the caller's working directory.
+Relative output, temporary, summary, evidence, and executable paths keep that base.
+The driver locates its own repository files through a single repository root.
+Suite discovery matches paths relative to the repository root, so checkout directory names do not affect the inventory.
+If changing to that root or listing suite files fails, the driver reports the failure on stderr and refuses the run.
+A successful empty listing remains valid.
 The summary lists every attempt status for each suite whose first attempt failed.
 
 Each result line carries the wall seconds of the last attempt.
@@ -1208,6 +1306,8 @@ The workflow chains `acceptance-1` with `SHARE=1/2` and `acceptance-2` with
 and requires successful config and either successful share 1, or failed share 1
 with `full_run=true`. A canceled workflow never starts share 2.
 Scheduled jobs require `refs/heads/main` and honor `TESTNET_SCHEDULE=off`.
+The completion job uses the same schedule guard with `always()`.
+For enabled runs it fails if any required job fails or is skipped.
 Manual dispatch bypasses the schedule switch. Workflow concurrency serializes runs,
 and each driver serializes its selected suites. Both jobs use the filter,
 build selection, browser setup, and secondary RPC environment. Each job then
@@ -1223,10 +1323,11 @@ the filename followed immediately by the original matrix or zero-case diagnostic
 The offline self-test accepts no arguments or exactly `--case` with `payment`,
 `workflow`, `binary`, `records`, `attempts`, or `parser`. Other arguments exit 2
 with usage before checks. The parser case verifies routing with stub check bodies.
-Every outcome uploads evidence and attempt records; artifact names include
-the feature state and `github.run_attempt`.
+Each legacy share uploads evidence and attempt records on every outcome; its
+artifact names include the feature state and `github.run_attempt`.
 Both shares keep the cache prefix `testnet` and share `testnet-on` or
-`testnet-off` through the config output. No artifacts transfer between shares.
+`testnet-off` through the config output. No artifacts transfer between the two
+legacy shares; the separate provider build hands its artifact to provider execution.
 
 The browser suites need a Chromium binary on `PATH` (or the `CHROME` env var).
 Among them, the mainnet consent browser suite
@@ -1480,7 +1581,8 @@ Each apt call retains three retries and 30-second HTTP and HTTPS timeouts.
 An update failure prevents installation. Success ends retries; exhaustion names
 the `package mirror wait`, attempt count, and last status.
 Platform-keyring merges libudev, pkg-config, gnome-keyring, and dbus in one call.
-Each testnet job also includes libnss3-tools. All other calls retain their package sets.
+Each legacy testnet acceptance job also includes libnss3-tools. The provider build
+installs only libudev-dev and pkg-config; provider execution installs no packages.
 Publish uses the helper from its `wf` checkout. The invariant rejects direct apt-get calls in every workflow extension.
 
 `check-production-surface.py` builds core and smart-account libraries together,
@@ -1832,7 +1934,9 @@ Each error message names its rule:
   the metadata must list exactly that one; its graph view includes the MCP
   closure. The paired CLI and MCP prebuild and the isolated CLI build of the
   testnet driver each have one reviewed record per share and feature state.
-  The isolated build's function, call count, and feature lists are pinned.
+  The isolated build's function, call count, and feature lists are pinned. The
+  separate provider target has two build-only records, one per feature state,
+  selected from share 2/2; it is not the paired CLI/MCP prebuild.
   Nextest `run` resolves dev-dependencies; each shard matrix expands into three
   invocations. Accepted flags are `--workspace`, `--no-default-features`,
   `--features`, `--partition count:1/3` (or 2/3 or 3/3), and `--profile ci`.
@@ -1917,7 +2021,9 @@ Each error message names its rule:
 - D9: `feature-on-clippy`, `feature-on-doc`, `feature-on-test`,
   and `feature-on-test-extra` in CI, and
   `coverage-on` in coverage, may name `mainnet-write` in feature lists. The testnet driver's resolved suite lists
-  and exact isolated on-state build are allowed only in its two acceptance jobs.
+  and exact isolated on-state build run in its two legacy acceptance jobs. The
+  separate `provider-build` job permits only its reviewed build entry and exact
+  provider target command; the credentialed execution job activates no feature.
   Release-shaped builds activate the feature through the binary defaults.
 - D10: the feature list of `ci.yml` and the list in this guide equal the
   declared features except `default` and `mainnet-write`.

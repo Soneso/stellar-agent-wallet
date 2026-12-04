@@ -237,6 +237,10 @@ testnet-acceptance = [
 ]
 
 [[test]]
+name = "provider_preflight_testnet_acceptance"
+required-features = ["testnet-acceptance"]
+
+[[test]]
 name = "cap85_external_ref_cli_testnet_acceptance"
 required-features = ["testnet-acceptance"]
 

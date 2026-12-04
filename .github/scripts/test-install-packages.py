@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -94,7 +95,7 @@ if name == "timeout":
 
     def test_workflow_bounds(self):
         expected = {"ci.yml": 11, "coverage.yml": 2, "release.yml": 1,
-                    "release-rehearsal.yml": 2, "publish.yml": 2, "testnet.yml": 2}
+                    "release-rehearsal.yml": 2, "publish.yml": 2, "testnet.yml": 3}
         for filename, count in expected.items():
             with self.subTest(workflow=filename):
                 source = (ROOT / ".github/workflows" / filename).read_text()
@@ -108,8 +109,19 @@ if name == "timeout":
                     helper = ('"$GITHUB_WORKSPACE/wf/.github/scripts/install-packages.sh"'
                               if filename == "publish.yml" else ".github/scripts/install-packages.sh")
                     self.assertTrue(line.startswith(f"        run: bash {helper} libudev-dev pkg-config"), line)
-                    if filename == "testnet.yml":
-                        self.assertTrue(line.endswith("libudev-dev pkg-config libnss3-tools gnome-keyring dbus"), line)
+                if filename == "testnet.yml":
+                    calls_by_job = {}
+                    for index, line in calls:
+                        job = next(candidate.strip()[:-1] for candidate in reversed(lines[:index])
+                                   if re.fullmatch(r"  [A-Za-z0-9_-]+:", candidate))
+                        calls_by_job.setdefault(job, []).append(line)
+                    build_call = "        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config"
+                    acceptance_call = build_call + " libnss3-tools gnome-keyring dbus"
+                    self.assertEqual(calls_by_job, {
+                        "acceptance-1": [acceptance_call],
+                        "acceptance-2": [acceptance_call],
+                        "provider-build": [build_call],
+                    })
                 if filename == "ci.yml":
                     self.assertEqual(sum(line.endswith("libudev-dev pkg-config gnome-keyring dbus") for _, line in calls), 1)
 

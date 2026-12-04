@@ -542,6 +542,14 @@ Provider refusals use `validation.provider_attestation_invalid`; the message ide
 On standard testnet, an oracle sharing the primary host emits the degraded-verification warning.
 This also applies when its path or query differs, or its record names the primary's operator.
 
+
+Acceptance preflight has a stronger configuration contract: it requires primary,
+secondary and oracle providers with pairwise-distinct hosts and operators, plus
+an explicit attestation of independent administration. Ordinary profiles still
+permit secondary and oracle to share a host/operator, and unused optional roles
+may be absent. Provider responses establish Testnet identity and supported
+protocol versions; they cannot establish independent administration.
+
 ### Provider credentials
 
 A provider record can name the keyring entry that holds the provider's key for its endpoint, and where requests carry the key.

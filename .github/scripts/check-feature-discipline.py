@@ -80,7 +80,8 @@ Rules:
   D9  CI's feature-on-clippy, feature-on-doc, feature-on-test,
       feature-on-test-extra, and coverage-on in
       coverage.yml may name mainnet-write in feature lists; the testnet driver's resolved suite lists
-      and exact isolated on-state build are allowed only in its acceptance jobs;
+      and exact isolated on-state build are allowed in its two legacy acceptance jobs;
+      the exact provider prebuild is allowed in provider-build;
       release-shaped builds activate it through the binary defaults
   D10 the CI and documented feature lists equal the declared features
       except default and mainnet-write
@@ -173,19 +174,22 @@ POSITIVE_CONTROLS = {
     ('-p', 'stellar-agent-approval-remote'): tuple(name for name in PACKAGES if name != PACKAGES[2]),
 }
 # The testnet acceptance driver passes each suite the feature list that this
-# function prints and run_suite assigns to features in this one line. D3
-# reads both as this reviewed text and resolves $features for each value
+# function prints and run_suite and build_provider_preflight assign to features.
+# D3 reads both assignments as reviewed text and resolves $features for each value
 # of MAINNET_WRITE the driver accepts: off gives the suite's feature, on
 # gives mainnet-write before it when the crate's manifest has a line that
 # starts with a mainnet-write assignment, as the grep reads it.
 TESTNET_DRIVER = '.github/scripts/run-testnet-acceptance.sh'
 TESTNET_ACTIVATION_ALLOWANCE = tuple(
-    ('testnet.yml', job, TESTNET_DRIVER) for job in ('acceptance-1', 'acceptance-2'))
+    ('testnet.yml', job, TESTNET_DRIVER) for job in ('acceptance-1', 'acceptance-2', 'provider-build'))
+TESTNET_PROVIDER_TARGET = 'provider_preflight_testnet_acceptance'
+TESTNET_PROVIDER_BUILD = 'cargo test -p stellar-agent-cli --no-default-features --features "$features" --test provider_preflight_testnet_acceptance --no-run --message-format=json'
+TESTNET_PROVIDER_ENTRY = 'bash .github/scripts/run-testnet-acceptance.sh --build-provider-preflight'
 TESTNET_FEATURES_FUNCTION = '''suite_features() {
   local crate="$1" feature="$2" target="$3" storage
   storage=$(suite_storage "$crate" "$target") || return 1
   if [ "$storage" = native-capable ]; then
-    if ! grep -qE '^live-platform-keyring *=' "crates/$crate/Cargo.toml"; then
+    if ! grep -qE '^live-platform-keyring *=' "$REPO_ROOT/crates/$crate/Cargo.toml"; then
       echo "error: native suite $crate/$target lacks live-platform-keyring" >&2
       return 1
     fi
@@ -193,7 +197,7 @@ TESTNET_FEATURES_FUNCTION = '''suite_features() {
       feature="$feature,live-platform-keyring"
     fi
   fi
-  if [ "$MAINNET_WRITE" = "on" ] && grep -qE '^mainnet-write *=' "crates/$crate/Cargo.toml"; then
+  if [ "$MAINNET_WRITE" = "on" ] && grep -qE '^mainnet-write *=' "$REPO_ROOT/crates/$crate/Cargo.toml"; then
     printf 'mainnet-write,%s\\n' "$feature"
   else
     printf '%s\\n' "$feature"
@@ -244,7 +248,8 @@ ENV_FILE_READERS = {
 }
 # D3 and D9 read the cargo and cross text of these scripts as data, each
 # for the reason given. Every other named script is scanned for commands.
-# D9 allows the driver's resolved lists and exact isolated on-state build only in the two acceptance jobs.
+# D9 allows legacy suite/build commands in the two acceptance jobs and the exact
+# provider prebuild in provider-build.
 DATA_SCRIPTS = {
     '.github/scripts/test-check-production-surface.py':
         'drives metadata-only consumers with local cargo and rustc fixtures',
@@ -1027,7 +1032,7 @@ def testnet_feature_lists(root, source, entry):
         raise ValueError(f'{TESTNET_DRIVER}: suite_features differs from the reviewed text')
     assignments = [line.strip(BLANKS) for line in source.split('\n')
                    if re.search(r'(?<![\w-])features=', line)]
-    if assignments != [TESTNET_FEATURES_ASSIGNMENT]:
+    if assignments != [TESTNET_FEATURES_ASSIGNMENT, TESTNET_FEATURES_ASSIGNMENT]:
         raise ValueError(f'{TESTNET_DRIVER}: the features assignment differs from the reviewed text')
     manifest = pathlib.Path(root) / 'crates' / entry['crate'] / 'Cargo.toml'
     if not manifest.is_file():
@@ -1038,14 +1043,32 @@ def testnet_feature_lists(root, source, entry):
     return lists
 
 
+def provider_entry(text):
+    return [line for line in text.splitlines() if TESTNET_DRIVER in line] == [TESTNET_PROVIDER_ENTRY]
+
+
+def check_provider_build(source):
+    bodies = re.findall(r'^build_provider_preflight\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
+    if len(bodies) != 1 or list(script_commands(pathlib.Path(TESTNET_DRIVER), bodies[0])) != [TESTNET_PROVIDER_BUILD]:
+        raise ValueError('provider build command differs from the reviewed command')
+
+
 def inventory(root, workflows, scripts):
     if TESTNET_DRIVER in scripts:
         source = scripts[TESTNET_DRIVER]
+        check_provider_build(source)
         functions = re.findall(r'^build_acceptance_binary\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
         if functions != [TESTNET_BINARY_FUNCTION] or source.splitlines().count(TESTNET_BINARY_CALL) != 1:
             raise ValueError(f'{TESTNET_DRIVER}: isolated binary build differs from the reviewed text')
     rows = []
     def add(workflow, job, step, source, command, env, runner, matrix):
+        provider_build = source == TESTNET_DRIVER and command == TESTNET_PROVIDER_BUILD
+        if source == TESTNET_DRIVER:
+            build_job = (workflow, job) == ('testnet.yml', 'provider-build')
+            if build_job and not provider_entry(env['_run']):
+                raise ValueError('provider build entry differs from the reviewed command')
+            if provider_build != build_job:
+                return
         words = shlex.split(command)
         family, _ = subcommand(words)
         # Packaged and installed sources are checked by their binary markers.
@@ -1070,12 +1093,17 @@ def inventory(root, workflows, scripts):
             variants = builds
         if source.endswith('run-testnet-acceptance.sh') and family != 'build':
             prebuild = command == TESTNET_PREBUILD
-            if '--no-run' in words and not prebuild:
+            if '--no-run' in words and not (prebuild or provider_build):
                 raise ValueError(f'{TESTNET_DRIVER}: the paired prebuild differs from the reviewed text')
             children = testnet_child_suites(scripts[source]) if prebuild else set()
             contexts, variants, seen = variants, [], set()
             for values in contexts:
                 for entry in testnet_suite_entries(scripts[source], values.get('SHARE', '')):
+                    provider = entry['target'] == TESTNET_PROVIDER_TARGET
+                    if provider_build and not provider:
+                        continue
+                    if provider and '--delegate-provider-preflight' in values['_run']:
+                        continue
                     if prebuild and (entry['crate'] != PACKAGES[3] or entry['target'] not in children):
                         continue
                     for features in testnet_feature_lists(root, scripts[source], entry):
@@ -1588,7 +1616,7 @@ class Checker:
         yield 'building.md', (self.root / 'docs/maintainers/building.md').read_text()
 
     def D9(self):
-        """Allow the reviewed testnet suite lists and isolated build only in the two acceptance jobs."""
+        """Allow legacy acceptance and the exact separate provider build entry."""
         for workflow, document in self.workflows.items():
             top = document.get('env', {})
             jobs = document.get('jobs') or {'composite': {'steps': document.get('runs', {}).get('steps', [])}}
@@ -1602,6 +1630,13 @@ class Checker:
                     scripts = list(step_scripts(text, self.scripts))
                     for path, source in scripts:
                         if path.as_posix() == TESTNET_DRIVER:
+                            if job_name == 'provider-build' and (workflow != 'testnet.yml' or
+                                    not provider_entry(text)):
+                                self.fail('D9', f'{where}: provider build entry differs')
+                            try:
+                                check_provider_build(source)
+                            except ValueError as error:
+                                self.fail('D9', f'{where}: {error}')
                             activations = [features for entry in testnet_suite_entries(source)
                                            for features in testnet_feature_lists(self.root, source, entry)
                                            if FEATURE in features.split(',')]
@@ -1964,6 +1999,8 @@ INVOCATIONS = [
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --test "toolset_sign_payment_gated_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "mainnet-write,testnet-acceptance" --test "toolset_sign_payment_gated_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --test "trustline_classic_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'provider-build', 'step': 'Build provider preflight', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli --no-default-features --features "testnet-acceptance" --test provider_preflight_testnet_acceptance --no-run --message-format=json', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'provider-build', 'step': 'Build provider preflight', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli --no-default-features --features "mainnet-write,testnet-acceptance" --test provider_preflight_testnet_acceptance --no-run --message-format=json', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     # The paired prebuild of the child-driver suites, once per job and state.
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli -p "stellar-agent-mcp" --no-default-features --features "mainnet-write,testnet-acceptance" --no-run', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
