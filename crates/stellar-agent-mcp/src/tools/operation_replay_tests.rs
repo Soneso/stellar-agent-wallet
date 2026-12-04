@@ -624,7 +624,7 @@ async fn a_retained_claim_replays_after_its_predicate_expires() {
         .unwrap();
     let due_ms = (max_time + 6) * 1_000;
     let system_secs = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
-    let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(due_ms + 1_000);
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(due_ms + 1_000);
     for control in [&run.control, &run.oracle_control] {
         control
             .health_lead_secs
@@ -1152,10 +1152,7 @@ async fn compacted_run(
     tool: Tool,
     business_id: &str,
     fee: Option<&'static str>,
-) -> (
-    ClassicRun,
-    stellar_agent_network::mainnet::clock::TestClockGuard,
-) {
+) -> (ClassicRun, stellar_agent_network::clock::TestClockGuard) {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
     let id = business_id.to_owned();
     let run = ClassicRun::with(
@@ -1193,7 +1190,7 @@ async fn compacted_run(
     assert_eq!(record(&run.f, business_id)["state"], "not_sent", "{tool:?}");
 
     let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-    let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(
         now + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS + 60_000,
     );
     let view = OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
@@ -1725,7 +1722,7 @@ async fn transaction_status_forwards_retry_on_a_managed_attempt() {
         .unwrap();
     let due_ms = (max_time + 6) * 1_000;
     let system_secs = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
-    let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(due_ms + 1_000);
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(due_ms + 1_000);
     for control in [&run.control, &run.oracle_control] {
         control
             .health_lead_secs

@@ -1671,7 +1671,7 @@ async fn every_value_verb_commits_on_consent_at_the_signed_origin() {
             .collect();
         assert_eq!(held.len(), 1, "{context}: the sent receipt holds the nonce");
         let approval_dir = fixture.approval_store_path().parent().unwrap().to_owned();
-        let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(end - 1);
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(end - 1);
         let repair = || {
             stellar_agent_network::submission_record::repair_approval_consumption(
                 &receipts,

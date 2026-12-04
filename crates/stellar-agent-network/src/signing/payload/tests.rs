@@ -262,8 +262,8 @@ mod authorized {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::clock::{set_clock_error_for_test, set_now_ms_for_test};
     use crate::mainnet::authorization::MainnetSorobanIntentAuthorization;
-    use crate::mainnet::clock::{set_clock_error_for_test, set_now_ms_for_test};
     use crate::mainnet::fixtures::{self, SIGNER_SEED, TTL_MS};
     use crate::policy_state::DomainBinding;
     use crate::signing::test_doubles::CountingSigner;

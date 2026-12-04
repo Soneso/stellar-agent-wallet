@@ -429,9 +429,7 @@ async fn committed_check_refuses_a_released_payload() {
             .consent
             .unwrap()
             .execution_expires_at_ms;
-        *held.borrow_mut() = Some(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
-            end,
-        ));
+        *held.borrow_mut() = Some(stellar_agent_network::clock::set_now_ms_for_test(end));
         let released = committed_record(&profile, &name, nonce).consent.unwrap();
         assert_eq!(
             released.payload, None,

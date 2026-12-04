@@ -1208,7 +1208,7 @@ mod tests {
     async fn transaction_signing_rechecks_the_authorization_after_the_key_exchange() {
         let own_key = [7; 32];
         let payload = TxSigningPayload::bound_between_for_test([0x3c; 32], own_key, 1_000, 2_000);
-        let clock = Arc::new(crate::mainnet::clock::set_now_ms_for_test(1_500));
+        let clock = Arc::new(crate::clock::set_now_ms_for_test(1_500));
         for (answered_at_ms, refusal) in [
             (999, Some("not_yet_valid")),
             (2_000, Some("expired")),

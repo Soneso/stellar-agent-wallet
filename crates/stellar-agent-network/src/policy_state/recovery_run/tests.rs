@@ -1379,7 +1379,7 @@ fn isolated_run_preserves_expiry_and_clear_lifecycle() {
     let raw = "{ \"version\":99,\"automatic_runs\":2 }";
     fx.rewrite(|wire| install(wire, id, raw));
     let auth_id = fx.record(id).attempts[0].authorization_id;
-    let later = crate::mainnet::clock::now_ms().unwrap() + 8 * 86400000;
+    let later = crate::clock::now_ms().unwrap() + 8 * 86400000;
     fx.clock.set(later);
     fx.recorder().expire_due(later).unwrap();
     assert_eq!(fx.record(id).state, OperationState::SentOutcomeUnknown);

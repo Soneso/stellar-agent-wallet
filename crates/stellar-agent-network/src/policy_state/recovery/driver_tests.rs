@@ -1874,7 +1874,7 @@ async fn driver_process_child() {
     let config: Value = serde_json::from_str(&config).unwrap();
     let address = config["bridge"].as_str().unwrap().to_owned();
     keyring_core::set_default_store(Arc::new(ProxyStore(address.clone())));
-    let _clock = crate::mainnet::clock::set_now_ms_for_test(NOW);
+    let _clock = crate::clock::set_now_ms_for_test(NOW);
     let profile: Profile = serde_json::from_value(config["profile"].clone()).unwrap();
     let store = PersistedWindowStore::at_path(config["window"].as_str().unwrap().into());
     let audit_path = profile
@@ -2223,7 +2223,7 @@ async fn replaced_owner(stages: &[u8]) {
                 let (store, profile, writer, urls) =
                     (store.clone(), profile.clone(), writer.clone(), urls.clone());
                 let guard = std::thread::spawn(move || {
-                    let guard = crate::mainnet::clock::set_now_ms_for_test(NOW + 50_000);
+                    let guard = crate::clock::set_now_ms_for_test(NOW + 50_000);
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -2389,8 +2389,7 @@ async fn driver_remaining_lease_bounds_pending_future() {
     WRITE_HOOK.with_borrow_mut(|hook| {
         *hook = Some(Box::new(move |stage| {
             if stage == 1 {
-                *changed.lock().unwrap() =
-                    Some(crate::mainnet::clock::set_now_ms_for_test(NOW + 19_000));
+                *changed.lock().unwrap() = Some(crate::clock::set_now_ms_for_test(NOW + 19_000));
             }
         }))
     });
@@ -2482,8 +2481,7 @@ async fn driver_clock_regression_stores_one_stable_stop() {
     WRITE_HOOK.with_borrow_mut(|hook| {
         *hook = Some(Box::new(move |stage| {
             if stage == 1 {
-                *changed.lock().unwrap() =
-                    Some(crate::mainnet::clock::set_now_ms_for_test(NOW - 1_000));
+                *changed.lock().unwrap() = Some(crate::clock::set_now_ms_for_test(NOW - 1_000));
             }
         }))
     });

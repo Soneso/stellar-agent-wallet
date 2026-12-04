@@ -1682,7 +1682,7 @@ mod signed {
         let decision = evaluate_mainnet(
             current.policy(),
             EvaluationScope::Classic,
-            stellar_agent_network::mainnet::clock::now_ms().unwrap(),
+            stellar_agent_network::clock::now_ms().unwrap(),
             MainnetEvaluationRequest {
                 chain_id: profile.chain_id.caip2_str(),
                 tool: &descriptor,

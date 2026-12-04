@@ -192,7 +192,7 @@ async fn consumed_resolver_refusals_precede_expiry_for_another_operation() {
             }
         }
         let facts = record_facts(&f, &witness);
-        let now = super::super::clock::now_ms().unwrap();
+        let now = crate::clock::now_ms().unwrap();
         assert_eq!(
             enabled::check_approval_facts(Some(&facts), &witness, None, now),
             Err(MainnetAuthorizationError::Refused(P::ApprovalNonceReused)),
@@ -319,7 +319,7 @@ async fn resolver_state_matrix() {
                     Some(&facts),
                     &witness,
                     operation.map(|link| link.operation_id),
-                    super::super::clock::now_ms().unwrap()
+                    crate::clock::now_ms().unwrap()
                 ),
                 expected.map_or(Ok(()), |p| Err(MainnetAuthorizationError::Refused(p))),
                 "facts state {case}"

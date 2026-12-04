@@ -38,7 +38,7 @@ pub struct CountingSigner {
     key_bytes: [u8; 32],
     corrupt: bool,
     #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
-    advance_clock: Option<Arc<crate::mainnet::clock::TestClockGuard>>,
+    advance_clock: Option<Arc<crate::clock::TestClockGuard>>,
     #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
     advance_to: u64,
     #[cfg(all(feature = "mainnet-write", any(test, feature = "test-hooks")))]
@@ -90,8 +90,8 @@ impl CountingSigner {
     )]
     pub fn advancing_clock_to(seed: [u8; 32], ms: u64) -> Self {
         Self {
-            advance_clock: Some(Arc::new(crate::mainnet::clock::set_now_ms_for_test(
-                crate::mainnet::clock::now_ms().unwrap(),
+            advance_clock: Some(Arc::new(crate::clock::set_now_ms_for_test(
+                crate::clock::now_ms().unwrap(),
             ))),
             advance_to: ms,
             ..Self::new(seed)

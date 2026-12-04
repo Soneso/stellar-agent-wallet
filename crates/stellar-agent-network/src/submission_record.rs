@@ -203,7 +203,7 @@ pub struct SubmissionIntent {
 
     /// The instant after which no `sendTransaction` attempt of this
     /// submission starts, in Unix milliseconds on the clock of
-    /// [`crate::mainnet::clock::now_ms`]; `None` when the attempt has no
+    /// [`crate::clock::now_ms`]; `None` when the attempt has no
     /// send-by instant.
     ///
     /// A mainnet submission derives it from the envelope's `maxTime` less the
@@ -4741,7 +4741,7 @@ mod tests {
         .with_signing_sizing(
             CheckedSizing::for_test(SizingBasis::MeasuredValue, plan.legs().to_vec()).unwrap(),
         );
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let _clock = crate::clock::set_now_ms_for_test(1000);
         let exposure = recorder.admit_signed_intent(&plan).await.unwrap().expose();
         let before = std::fs::read(window.path()).unwrap();
         let before_views =
@@ -4843,7 +4843,7 @@ mod tests {
             .unwrap()
             .with_envelope_max_ledger(100)
             .unwrap();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let _proof = recorder.admit_signed_intent(&plan).await.unwrap();
         assert!(!window.path().exists());
         let _exposure = window
@@ -5215,7 +5215,7 @@ mod tests {
         .with_signing_sizing(
             CheckedSizing::for_test(SizingBasis::MeasuredValue, plan.legs().to_vec()).unwrap(),
         );
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let exposure = recorder.admit_signed_intent(&plan).await.unwrap().expose();
         let facts = crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
             .unwrap();
@@ -6047,7 +6047,7 @@ mod tests {
         use stellar_xdr::{Limits, ReadXdr};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let _clock = crate::clock::set_now_ms_for_test(1000);
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let sample = fixtures::sac_payment_pending(Caip2::Testnet, IntentAsset::Native);
         let ApprovalKind::PaymentSimulated {
@@ -6346,7 +6346,7 @@ mod tests {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let _clock = crate::clock::set_now_ms_for_test(1000);
         let (payment, envelope, original) = contract_submission(Caip2::Testnet);
         let stellar_xdr::OperationBody::InvokeHostFunction(op) =
             &payment.transaction().operations[0].body

@@ -4122,7 +4122,7 @@ pub(crate) async fn commit_envelope_and_verify_nonce(
     // A restricting grant must still be live after both waits above, on a
     // clock read now, before the window records the nonce.
     if let Some(restriction) = restriction {
-        let now = stellar_agent_network::mainnet::clock::now_ms().map_err(|e| {
+        let now = stellar_agent_network::clock::now_ms().map_err(|e| {
             ToolError::Protocol(ErrorData::internal_error(
                 format!("internal_error: clock unavailable: {e}"),
                 None,
@@ -4919,7 +4919,7 @@ pub(crate) fn durable_proof_witness(
     let facts = ApprovalStatus::new(&server.window_store, profile)
         .facts_by_nonce(nonce)
         .map_err(stellar_agent_network::operation_entry::operation_refusal)?;
-    let wall = stellar_agent_network::mainnet::clock::now_ms()?;
+    let wall = stellar_agent_network::clock::now_ms()?;
     let now = match &facts {
         Some(facts) if delivery_enforced(&profile_name, facts.record().kind) => {
             wall.max(consent_evidence_time_floor(profile, &profile_name)?)
@@ -4965,7 +4965,7 @@ fn live_rejection(server: &WalletServer, nonce: &str) -> Option<rmcp::model::Cal
         .ok()?
         .join(format!("{}.toml", server.profile_name_for_approval()));
     let store = open_with_retry(&path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF).ok()?;
-    let now = stellar_agent_network::mainnet::clock::now_ms().ok()?;
+    let now = stellar_agent_network::clock::now_ms().ok()?;
     store
         .get(nonce)
         .filter(|entry| {
@@ -5541,7 +5541,7 @@ mod signed_intent_observation_tests {
                 ),
             )
             .unwrap();
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
             let query_clock =
                 stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
                     1000,
@@ -5957,7 +5957,7 @@ pub(crate) mod tests {
             Limits, Memo, SequenceNumber, TimeBounds, TimePoint, TransactionEnvelope,
             TransactionV0, TransactionV0Envelope, TransactionV0Ext, Uint256, VecM, WriteXdr as _,
         };
-        let _failing = stellar_agent_network::mainnet::clock::set_clock_error_for_test();
+        let _failing = stellar_agent_network::clock::set_clock_error_for_test();
         let now_s = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000;
         let v0 = TransactionEnvelope::TxV0(TransactionV0Envelope {
             tx: TransactionV0 {
@@ -5992,7 +5992,7 @@ pub(crate) mod tests {
     #[serial_test::serial]
     fn a_presented_deadline_refuses_with_its_label() {
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         let now_s = now / 1000;
         let untimed = stellar_agent_test_support::SignedTestEnvelope::builder([8; 32])
             .unsigned()
@@ -6028,7 +6028,7 @@ pub(crate) mod tests {
         use stellar_agent_network::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
         let now = now - now % 1000;
-        let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         let now_s = now / 1000;
         for deadline_s in [now_s + 1, now_s + MAINNET_SEND_MARGIN_SECONDS] {
             let (code, message) = deadline_refusal(&timed_envelope(0, deadline_s));
@@ -6054,7 +6054,7 @@ pub(crate) mod tests {
     #[serial_test::serial]
     fn a_presented_deadline_keeps_the_clock_error() {
         let now_s = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000;
-        let _failing = stellar_agent_network::mainnet::clock::set_clock_error_for_test();
+        let _failing = stellar_agent_network::clock::set_clock_error_for_test();
         let (code, message) = deadline_refusal(&timed_envelope(0, now_s + 60));
         assert_eq!(code, "wallet.clock_error", "{message}");
         assert!(!message.contains("deadline"), "{message}");
@@ -10009,9 +10009,7 @@ pub(crate) mod tests {
             pub nonce_reads: Arc<AtomicU32>,
             pub freshness_reads: Arc<AtomicU32>,
             clock_after_seed: Arc<std::sync::atomic::AtomicU64>,
-            _clock: Arc<
-                std::sync::Mutex<Option<stellar_agent_network::mainnet::clock::TestClockGuard>>,
-            >,
+            _clock: Arc<std::sync::Mutex<Option<stellar_agent_network::clock::TestClockGuard>>>,
             /// Runs before every read of the signing seed.
             pub on_seed_read: Observer,
             /// Runs before every read of the enrolled signer identity record.
@@ -10067,7 +10065,7 @@ pub(crate) mod tests {
                     .network_passphrase(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE)
                     .time_bounds(
                         0,
-                        stellar_agent_network::mainnet::clock::now_ms().unwrap() / 1000 + 120,
+                        stellar_agent_network::clock::now_ms().unwrap() / 1000 + 120,
                     )
                     .amount_stroops(10)
                     .sequence(2)
@@ -10150,9 +10148,8 @@ pub(crate) mod tests {
                             if now != 0
                                 && let Some(clock) = clock_hook.upgrade()
                             {
-                                *clock.lock().unwrap() = Some(
-                                    stellar_agent_network::mainnet::clock::set_now_ms_for_test(now),
-                                );
+                                *clock.lock().unwrap() =
+                                    Some(stellar_agent_network::clock::set_now_ms_for_test(now));
                             }
                             notify(&seed);
                         }),
@@ -12229,7 +12226,7 @@ pub(crate) mod tests {
                         Some("policy.approval_required")
                     }
                     "age" => {
-                        clock = Some(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+                        clock = Some(stellar_agent_network::clock::set_now_ms_for_test(
                             entry.expires_at_unix_ms,
                         ));
                         Some("policy.approval_required")
@@ -14244,7 +14241,7 @@ pub(crate) mod tests {
             /// seconds after its preparation, which a canonical preparation
             /// caps at its authority's end.
             pub(crate) async fn pay_envelope_record(mut self) -> Self {
-                let deadline = stellar_agent_network::mainnet::clock::now_ms().unwrap() / 1000
+                let deadline = stellar_agent_network::clock::now_ms().unwrap() / 1000
                     + stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS;
                 let xdr = self.crafted_xdr(|tx| {
                     if let stellar_xdr::Preconditions::Time(bounds) = &mut tx.cond {
@@ -14647,7 +14644,7 @@ pub(crate) mod tests {
                 .dispatch_gate("stellar_pay_commit", &run.f.args(), "stellar:mainnet")
                 .await
                 .unwrap();
-            let reversed = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let reversed = stellar_agent_network::clock::set_now_ms_for_test(
                 run.entry.created_at_unix_ms - 60_000,
             );
             let witness = verify_attestation_subject_gate(
@@ -15214,7 +15211,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn mainnet_previews_carry_the_deadline() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
             for tool in Tool::ALL {
                 let run = ClassicRun::new(tool).await;
                 let max_time =
@@ -15231,7 +15228,7 @@ pub(crate) mod tests {
         async fn mainnet_time_bounds_prepare_and_commit_preserve_the_deadline() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
             let held = Arc::new(std::sync::atomic::AtomicU64::new(now));
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
             let wall = Arc::clone(&held);
             let _wall_clock =
                 install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
@@ -15274,7 +15271,7 @@ pub(crate) mod tests {
         async fn mainnet_time_bounds_commit_after_the_deadline_signs_nothing() {
             use stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS;
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
             // An envelope record's operation ends at the envelope deadline,
             // which ends the payment approval's signed interval, so a proven
             // commit refuses at the approval gate. A commit under policy
@@ -15319,7 +15316,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn commit_refuses_an_untimed_envelope() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
             let _wall_clock = install_wall_clock(Arc::new(
                 stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
             ));
@@ -15536,7 +15533,7 @@ pub(crate) mod tests {
                     .unwrap()
                     .parse()
                     .unwrap();
-                let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
                 let _wall_clock = install_wall_clock(Arc::new(
                     stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
                 ));
@@ -15988,8 +15985,8 @@ pub(crate) mod tests {
                 let f = routed_fixture_with(|raw| raw, |_| {}, &primary, &oracle);
                 let control = mount_rpc(&f, &primary).await;
                 let _oracle_control = mount_rpc(&f, &oracle).await;
-                let now = stellar_agent_network::mainnet::clock::now_ms().unwrap();
-                let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+                let now = stellar_agent_network::clock::now_ms().unwrap();
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
                 let old_id = BusinessId::parse("settlement-before-refusal").unwrap();
                 f.server
                     .operation_step(|recorder| {
@@ -16010,7 +16007,7 @@ pub(crate) mod tests {
                             .map_err(stellar_agent_network::operation_entry::operation_refusal)
                     })
                     .unwrap();
-                let _later = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now + 2);
+                let _later = stellar_agent_network::clock::set_now_ms_for_test(now + 2);
                 let args = Tool::Pay.prepare_args(&f);
                 *control.refused_key.lock().unwrap() = Some((
                     stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(
@@ -16200,8 +16197,7 @@ pub(crate) mod tests {
             // The commit decides on the mainnet authorization clock just past
             // the signed expiry, where the consent's execution window is
             // still open: the durable proof refuses with the uniform envelope.
-            let _mainnet_clock =
-                stellar_agent_network::mainnet::clock::set_now_ms_for_test(end + 1);
+            let _mainnet_clock = stellar_agent_network::clock::set_now_ms_for_test(end + 1);
             let result = run.commit().await;
             assert_eq!(
                 result["error"],
@@ -16776,7 +16772,7 @@ pub(crate) mod tests {
         /// that the endpoint reports closed now.
         pub(crate) fn cover_native_history(f: &Fixture) {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now - 310_000);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now - 310_000);
             f.server
                 .window_store
                 .record_and_persist(f.server.security_profile(), &[])
@@ -21349,7 +21345,7 @@ mod restricted_nonce_tests {
         });
         let (live, grants, end) = lease(&sandbox.path().join("toolsets"));
         let window = TokioMutex::new(ReplayWindow::new());
-        let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         if during_hmac {
             armed.store(true, Ordering::SeqCst);
             let (result, ()) =

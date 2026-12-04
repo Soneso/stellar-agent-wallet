@@ -41,7 +41,7 @@ pub struct IntentViewFixture {
     clients_before: usize,
     endpoint: MockServer,
     expected_requests: usize,
-    _clock: crate::mainnet::clock::TestClockGuard,
+    _clock: crate::clock::TestClockGuard,
     _home: stellar_agent_test_support::StellarAgentHomeGuard,
     _dir: stellar_agent_test_support::sandbox::StateSandbox,
 }
@@ -61,7 +61,7 @@ impl IntentViewFixture {
             "owned wallet root is marked before the home guard"
         );
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let endpoint = MockServer::start().await;
         let state = ScVal::U32(u32::from(mode == "done"))
             .to_xdr_base64(Limits::none())

@@ -95,7 +95,7 @@ async fn payment_process_lost_response_replays_without_effects() {
             crate::common::mainnet_presence::driver::fixture_credential(),
         );
         let now: u64 = std::env::var("CLI_PAYMENT_TIME").unwrap().parse().unwrap();
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         #[derive(clap::Parser)]
         struct Payment {
             #[command(flatten)]
@@ -639,11 +639,11 @@ async fn a_claim_rerun_after_its_balance_left_replays_the_stored_claim() {
     assert_eq!(Effects::of(&fixture).await, before);
 
     let fresh = fresh_business_id();
-    let pass_from = stellar_agent_network::mainnet::clock::now_ms().unwrap();
+    let pass_from = stellar_agent_network::clock::now_ms().unwrap();
     let other = Verb::Claim
         .run(&fixture, Some(&fresh), Intent::Default, false)
         .await;
-    let pass_to = stellar_agent_network::mainnet::clock::now_ms().unwrap();
+    let pass_to = stellar_agent_network::clock::now_ms().unwrap();
     assert_eq!(other.code, 1, "{}", other.envelope);
     assert_eq!(
         other.error_code(),
@@ -795,7 +795,7 @@ async fn claim_replays_its_business_id_after_the_predicate_expires() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(due_ms + 1_000);
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(due_ms + 1_000);
     for endpoint in &endpoints {
         endpoint.close_health_ahead(due_ms / 1_000 + 1 - system_secs);
     }
@@ -1006,7 +1006,7 @@ async fn a_delayed_replay_runs_no_recovery_stage() {
     for verb in Verb::ALL {
         let fixture = verb.mainnet(Row::Delayed).await;
         let id = fresh_business_id();
-        let started_ms = stellar_agent_network::mainnet::clock::now_ms().unwrap();
+        let started_ms = stellar_agent_network::clock::now_ms().unwrap();
         let first = verb.run(&fixture, Some(&id), Intent::Default, false).await;
         assert_eq!(first.code, 0, "{verb:?}: {}", first.envelope);
         let stored = record(&fixture, &id);
@@ -1023,8 +1023,7 @@ async fn a_delayed_replay_runs_no_recovery_stage() {
                 fixture.primary_methods().await.len(),
                 fixture.oracle_methods().await.len(),
             );
-            let _clock =
-                stellar_agent_network::mainnet::clock::set_now_ms_for_test(started_ms + delay_ms);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(started_ms + delay_ms);
             verb.run(&fixture, Some(&id), Intent::Default, false).await;
             assert_eq!(
                 fixture.primary_methods().await[requests.0..],

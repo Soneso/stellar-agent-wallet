@@ -1383,7 +1383,7 @@ async fn grant_end_is_checked_again_at_the_nonce() {
     let prepared = h.prepare(DEST_G, AMOUNT).await;
     let args = h.commit_args(&prepared, DEST_G, AMOUNT);
     let later = now_unix_ms().unwrap() + TOOLSET_GRANT_DEFAULT_TTL_MS + 60_000;
-    let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(later);
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(later);
     let body = h.protocol_commit(&args).await;
     assert_eq!(code(&body), "toolset.grant_expired", "{body}");
     assert_eq!(h.sends().await, 0);

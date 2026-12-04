@@ -5293,8 +5293,7 @@ mod tests {
             );
         }
         // A mainnet proof is decided on the mainnet authorization clock.
-        let _clock =
-            stellar_agent_network::mainnet::clock::set_now_ms_for_test(entry.expires_at_unix_ms);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(entry.expires_at_unix_ms);
         let refusal = verify_attestation_subject_gate(
             &f.server,
             &outcome,

@@ -2127,7 +2127,7 @@ mod tests {
                 )
                 .unwrap_err();
                 let expected = serde_json::to_value(Envelope::<()>::err(&expected)).unwrap();
-                let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+                let clock = stellar_agent_network::clock::set_now_ms_for_test(
                     receipt
                         .verified_at_unix_ms()
                         .checked_add_signed(offset)

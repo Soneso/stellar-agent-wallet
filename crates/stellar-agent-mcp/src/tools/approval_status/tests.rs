@@ -271,7 +271,7 @@ async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(root.path());
     stellar_agent_test_support::keyring_mock::install().unwrap();
     let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-    let _store_clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+    let _store_clock = stellar_agent_network::clock::set_now_ms_for_test(now);
     let profile =
         Profile::builder_testnet_named("rated", "rated-sign", "key", "rated-nonce", "key")
             .with_noop_engine()

@@ -106,7 +106,7 @@ pub async fn recorder_refusal(case: &str) -> stellar_agent_core::WalletError {
     )
     .build();
     let store = PersistedWindowStore::at_path(dir.path().join("intent.window"));
-    let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let _clock = crate::clock::set_now_ms_for_test(1000);
     let pin_scope = PinScope::for_profile(store.path(), &profile);
     {
         let lock = WindowStoreLock::acquire_for(store.path(), &profile.policy_window_state_key_id)
@@ -234,7 +234,7 @@ pub async fn assert_linked_recorder(mixed: bool) {
     )
     .build();
     let store = PersistedWindowStore::at_path(dir.path().join("intent.window"));
-    let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let _clock = crate::clock::set_now_ms_for_test(1000);
     {
         let lock = WindowStoreLock::acquire_for(store.path(), &profile.policy_window_state_key_id)
             .unwrap();

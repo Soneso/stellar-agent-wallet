@@ -235,7 +235,7 @@ mod tests {
 
     /// The fixture's store clock.
     fn now() -> u64 {
-        crate::mainnet::clock::now_ms().unwrap()
+        crate::clock::now_ms().unwrap()
     }
 
     /// Stores the last-attempt disagreement count `count` on `id`.
@@ -424,7 +424,7 @@ mod tests {
             OperationRecorder, OperationTool, TERMINAL_RETENTION_MS, TransitionEvidence,
         };
         use super::super::{PersistedWindowStore, StateDefect};
-        use crate::mainnet::clock::set_now_ms_for_test;
+        use crate::clock::set_now_ms_for_test;
 
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =

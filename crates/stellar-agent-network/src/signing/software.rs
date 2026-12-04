@@ -376,7 +376,7 @@ mod tests {
         let own_key = key.public_key().await.unwrap().0;
         let bytes = [0x3c; 32];
         let payload = TxSigningPayload::bound_between_for_test(bytes, own_key, 1_000, 2_000);
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1_000);
+        let clock = crate::clock::set_now_ms_for_test(1_000);
         for (now_ms, label) in [(999, "not_yet_valid"), (2_000, "expired")] {
             clock.set(now_ms);
             KEY_ADDRESSES.with_borrow_mut(Vec::clear);

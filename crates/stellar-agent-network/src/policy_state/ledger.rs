@@ -2859,7 +2859,7 @@ pub(crate) mod tests {
         WIRE_VERSION_POLICY_AUTHORITY, deliver_accounting_expiries,
     };
     use super::*;
-    use crate::mainnet::clock::{TestClockGuard, set_now_ms_for_test};
+    use crate::clock::{TestClockGuard, set_now_ms_for_test};
     use crate::mainnet::types::RecomputedFacts;
 
     #[test]
@@ -3086,7 +3086,7 @@ pub(crate) mod tests {
                 OperationTool,
             };
             let fixture = self.consent.as_ref().expect("a ledger with approvals");
-            let now = crate::mainnet::clock::now_ms().unwrap();
+            let now = crate::clock::now_ms().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.home());
             let _wall = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
                 FixedWall(now),

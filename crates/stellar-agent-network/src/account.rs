@@ -674,7 +674,7 @@ pub(crate) async fn fetch_account_observed_requesting(
     report: &crate::operational::OperationalReport,
 ) -> Result<ObservedAccount<AccountView>, WalletError> {
     let (view, latest_ledger) = fetch_account_at(client, account_id, trustline_assets).await?;
-    let observed_at_ms = crate::mainnet::clock::now_ms()?;
+    let observed_at_ms = crate::clock::now_ms()?;
     let latest_ledger = account_coverage(latest_ledger, report.latest_ledger)?;
     Ok(ObservedAccount::new(
         view,
@@ -899,7 +899,7 @@ pub(crate) async fn fetch_account_recovery(
     Ok(ObservedAccount::new(
         view,
         latest,
-        crate::mainnet::clock::now_ms()?,
+        crate::clock::now_ms()?,
         report.close_time_unix.saturating_mul(1_000),
     ))
 }
@@ -1770,7 +1770,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let client = StellarRpcClient::new(&server.uri()).unwrap();
-            let before = crate::mainnet::clock::now_ms().unwrap();
+            let before = crate::clock::now_ms().unwrap();
             let read = fetch_account_observed(&client, OWNER, &report).await;
             match (read, expected) {
                 (Ok(observed), Ok(ledger)) => {

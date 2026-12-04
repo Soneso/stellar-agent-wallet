@@ -4904,7 +4904,7 @@ async fn selected_usage_keeps_existing_expiry() {
     let start = stellar_agent_core::timefmt::now_unix_ms().unwrap();
     let policy_clock =
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(start);
-    let store_clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(start);
+    let store_clock = stellar_agent_network::clock::set_now_ms_for_test(start);
     let set_clock = |now| {
         policy_clock.set(now);
         store_clock.set(now);

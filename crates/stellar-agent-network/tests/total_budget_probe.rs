@@ -24,7 +24,7 @@ use stellar_agent_core::policy::{
 };
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile};
-use stellar_agent_network::mainnet::clock::set_now_ms_for_test;
+use stellar_agent_network::clock::set_now_ms_for_test;
 use stellar_agent_network::policy_state::{
     ChainScope, PersistedWindowStore, SubmissionHold, WindowStoreError,
 };

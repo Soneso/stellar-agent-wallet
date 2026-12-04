@@ -674,7 +674,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_secs();
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(due_ms + 1_000);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(due_ms + 1_000);
         for endpoint in &endpoints {
             endpoint.close_health_ahead(due_ms / 1_000 + 1 - system_secs);
         }
@@ -1540,7 +1540,7 @@ mod tests {
         /// The wallet clock in seconds, fixed or not, as the close time of
         /// each endpoint's latest ledger.
         fn wallet_close_secs() -> u64 {
-            stellar_agent_network::mainnet::clock::now_ms().expect("clock") / 1_000
+            stellar_agent_network::clock::now_ms().expect("clock") / 1_000
         }
 
         /// A mainnet endpoint funding the payment's accounts, with its
@@ -1824,7 +1824,7 @@ mod tests {
             let paid = Paid::new("settle-mcp").await;
             let server = super::status_server(&paid.fixture);
             let digest = paid.arm_agreeing_success();
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(paid.due_ms());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
 
             let (failed, mcp) = super::mcp_status(&server, &paid.tx_hash).await;
 
@@ -1841,7 +1841,7 @@ mod tests {
         async fn cli_status_settles_an_agreed_success_at_the_due_time() {
             let paid = Paid::new("settle-cli").await;
             let digest = paid.arm_agreeing_success();
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(paid.due_ms());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
 
             let (code, cli) = paid.cli().await;
 
@@ -1862,7 +1862,7 @@ mod tests {
         async fn cli_status_with_a_held_audit_writer_refuses_then_settles() {
             let paid = Paid::new("settle-cli-locked").await;
             let digest = paid.arm_agreeing_success();
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(paid.due_ms());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
             stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(paid.fixture.name);
             let holder = crate::commands::value_audit::open_best_effort_audit_writer(
                 &paid.fixture.profile(),
@@ -1908,8 +1908,7 @@ mod tests {
             let paid = Paid::new("settle-early").await;
             let server = super::status_server(&paid.fixture);
             paid.arm_agreeing_success();
-            let _clock =
-                stellar_agent_network::mainnet::clock::set_now_ms_for_test(paid.due_ms() - 1_000);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms() - 1_000);
             let requests = paid.requests().await;
 
             let (code, cli) = paid.cli().await;
@@ -1947,7 +1946,7 @@ mod tests {
         async fn cli_status_with_an_absent_oracle_answer_keeps_the_hold() {
             let paid = Paid::new("settle-oracle-absent-cli").await;
             paid.arm_oracle_not_found();
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(paid.due_ms());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
             let reads = paid.oracle_reads().await;
 
             let (code, cli) = paid.cli().await;
@@ -1967,7 +1966,7 @@ mod tests {
             let paid = Paid::new("settle-oracle-absent-mcp").await;
             let server = super::status_server(&paid.fixture);
             paid.arm_oracle_not_found();
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(paid.due_ms());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
             let reads = paid.oracle_reads().await;
 
             let (failed, mcp) = super::mcp_status(&server, &paid.tx_hash).await;

@@ -1433,7 +1433,7 @@ mod tests {
         for legacy in [false, true] {
             let linked = StoreLinked::new();
             let attempt = linked.begin(&mut CommittedBatch::default()).unwrap();
-            let later = crate::mainnet::clock::now_ms().unwrap() + 120_001;
+            let later = crate::clock::now_ms().unwrap() + 120_001;
             linked.fx.clock.set(later);
             let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
             let writer = || Ok(Arc::clone(&linked.writer));

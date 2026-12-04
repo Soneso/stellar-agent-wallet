@@ -2237,7 +2237,7 @@ async fn the_sibling_refuses_an_expired_authorization() {
             (b, prepared, receipt)
         };
         let expires = used_message_record(&b.f)["expires_ms"].as_u64().unwrap();
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(expires + 1);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(expires + 1);
         let (capture, _guard) =
             stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
         let error = b.complete(prepared, &receipt).await;
@@ -2334,7 +2334,7 @@ async fn the_sibling_refuses_a_receipt_with_another_digest() {
 async fn the_sibling_refuses_a_failing_clock() {
     let b = Boundary::new().await;
     let (prepared, receipt) = b.prepared_with_receipt().await;
-    let _clock = stellar_agent_network::mainnet::clock::set_clock_error_for_test();
+    let _clock = stellar_agent_network::clock::set_clock_error_for_test();
     let (capture, _guard) =
         stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
     let error = b.complete(prepared, &receipt).await;
@@ -2402,7 +2402,7 @@ async fn the_sibling_fails_to_attach_to_a_full_envelope() {
 async fn the_identity_gate_refuses_a_future_created_approval() {
     let b = Boundary::new().await;
     let (entry, approval) = b.approval().await;
-    let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(
         entry.created_at_unix_ms - 8 * 24 * 60 * 60 * 1000,
     );
     let guard =
@@ -2461,8 +2461,7 @@ async fn the_identity_gate_refuses_an_ended_policy_authority() {
     else {
         panic!("an allowed decision without a witness is policy authority")
     };
-    let _clock =
-        stellar_agent_network::mainnet::clock::set_now_ms_for_test(policy.governing_until_ms());
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(policy.governing_until_ms());
     let guard =
         b.f.server
             .mainnet_write_admission(MainnetConsumer::X402Authenticated)

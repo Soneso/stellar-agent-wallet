@@ -8094,7 +8094,7 @@ pub(crate) mod tests {
 
         /// The authorization clock, which a test may hold fixed.
         fn mainnet_now() -> u64 {
-            stellar_agent_network::mainnet::clock::now_ms().unwrap()
+            stellar_agent_network::clock::now_ms().unwrap()
         }
 
         /// Every authorization record of the window store, open or settled.
@@ -8226,9 +8226,8 @@ pub(crate) mod tests {
                 .build()
                 .await;
 
-            let built_at_ms =
-                stellar_agent_network::mainnet::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(built_at_ms);
+            let built_at_ms = stellar_agent_network::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(built_at_ms);
             let run = run(&fixture, &memo_args(&fixture)).await;
 
             assert_eq!(run.code, 0, "{}", run.envelope);
@@ -9314,7 +9313,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn a_confirmation_slower_than_the_deadline_signs_a_rebuilt_envelope() {
             let mut fixture = Spec::new("mainnet-pay-slow-confirm").build().await;
-            let clock = Rc::new(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(
                 now() + CLOCK_LEAD_MS,
             ));
             let advance = Rc::clone(&clock);
@@ -9322,7 +9321,7 @@ pub(crate) mod tests {
             fixture.present_with(move |ceremony| {
                 // The operator answers one second past the envelope's
                 // on-chain deadline, chosen when the envelope was built.
-                let prompted_at = stellar_agent_network::mainnet::clock::now_ms().unwrap();
+                let prompted_at = stellar_agent_network::clock::now_ms().unwrap();
                 advance.set(
                     prompted_at
                         + (stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
@@ -9699,7 +9698,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn an_expired_authorization_refuses_at_the_attach() {
             let fixture = Spec::new("mainnet-pay-expired-attach").build().await;
-            let clock = Rc::new(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(
                 now() + CLOCK_LEAD_MS,
             ));
             let advance = Rc::clone(&clock);
@@ -9768,7 +9767,7 @@ pub(crate) mod tests {
                 .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
                 .build()
                 .await;
-            let clock = Arc::new(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
                 now() + CLOCK_LEAD_MS,
             ));
             let advance = Arc::clone(&clock);
@@ -9811,7 +9810,7 @@ pub(crate) mod tests {
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn an_expiry_inside_the_pre_send_hook_is_the_hooks_refusal() {
-            let clock = Arc::new(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
                 now() + CLOCK_LEAD_MS,
             ));
             // The script lives on in the pooled mock server after the test,

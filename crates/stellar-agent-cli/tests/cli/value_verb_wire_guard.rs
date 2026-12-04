@@ -316,7 +316,7 @@ fn cover_native_history(home: &IsolatedHome) {
     with_home_store(home, || {
         let profile = home.load_profile(PROFILE);
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(
             now - NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS,
         );
         PersistedWindowStore::for_profile(PROFILE)

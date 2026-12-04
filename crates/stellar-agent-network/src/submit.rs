@@ -591,7 +591,7 @@ where
 }
 
 /// A send-by instant, and the same instant in Unix milliseconds on the clock
-/// of [`crate::mainnet::clock::now_ms`], the form a
+/// of [`crate::clock::now_ms`], the form a
 /// [`SubmissionIntent`] carries.
 #[derive(Clone, Copy)]
 struct SendBy {
@@ -606,7 +606,7 @@ impl SendBy {
     ///
     /// `wallet.clock_error` when the clock cannot be read.
     fn from_instant(at: tokio::time::Instant) -> Result<Self, WalletError> {
-        let now_ms = crate::mainnet::clock::now_ms()?;
+        let now_ms = crate::clock::now_ms()?;
         let ahead = at.saturating_duration_since(tokio::time::Instant::now());
         Ok(Self {
             at,
@@ -969,7 +969,7 @@ impl MainnetSubmitGrant {
 ///
 /// 1. The local gate, before any request: `network_passphrase` and the bound
 ///    chain must be mainnet's, `consumer` the bound consuming verb, the grant
-///    unexpired on the clock of [`crate::mainnet::clock::now_ms`], and the
+///    unexpired on the clock of [`crate::clock::now_ms`], and the
 ///    client's authority and identity the bound endpoint. The endpoint
 ///    binding is the authority on the endpoint, so the URL heuristic of
 ///    [`refuse_mainnet_write`] does not apply.
@@ -1109,7 +1109,7 @@ pub(crate) async fn authorized_submission(
     let (grant, _restriction) = grant.detach_restriction();
     let MainnetSubmitGrant::Tx(authorization) = &grant;
     let authority = client.url.authority();
-    let now_ms = crate::mainnet::clock::now_ms()?;
+    let now_ms = crate::clock::now_ms()?;
     mainnet_submit_gate(
         network_passphrase,
         &authority,

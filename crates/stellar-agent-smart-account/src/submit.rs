@@ -5023,7 +5023,7 @@ mod tests {
             .unwrap();
             let store = PersistedWindowStore::at_path(dir.path().join("intent.window"))
                 .with_profile_directory("intent", dir.path().to_owned());
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
             let retained_key = StateKey::new("intent", 1, "retained-rate", 60);
             let retained_entries = [WindowEntry::new(
                 retained_key.clone(),

@@ -48,9 +48,9 @@ use super::authorization::{
     MainnetSorobanIntentAuthorization, MainnetTxSignAuthorization, PolicyBinding, SignerBinding,
     SorobanIntentInner, TxSignInner,
 };
-use super::clock::{TestClockGuard, set_now_ms_for_test};
 use super::digest::{BindingFacts, approval_subject_classic};
 use super::{AuthorizationDomain, AuthorizationId, MainnetConsumer, SignerRole};
+use crate::clock::{TestClockGuard, set_now_ms_for_test};
 use crate::operation_entry;
 use crate::policy_state::{
     BusinessId, DomainBinding, IntentSlot, MintRequest, OpenOutcome, OpenRequest, OperationHandle,
@@ -414,7 +414,7 @@ fn soroban_over(
 pub(crate) fn unsigned_envelope() -> SignedTestEnvelope {
     SignedTestEnvelope::builder(SIGNER_SEED)
         .network_passphrase(MAINNET_PASSPHRASE)
-        .time_bounds(0, super::clock::now_ms().unwrap() / 1000 + 120)
+        .time_bounds(0, crate::clock::now_ms().unwrap() / 1000 + 120)
         .sequence(SEQUENCE)
         .unsigned()
         .build()
@@ -424,7 +424,7 @@ pub(crate) fn unsigned_envelope() -> SignedTestEnvelope {
 pub(crate) fn signed_envelope() -> SignedTestEnvelope {
     SignedTestEnvelope::builder(SIGNER_SEED)
         .network_passphrase(MAINNET_PASSPHRASE)
-        .time_bounds(0, super::clock::now_ms().unwrap() / 1000 + 120)
+        .time_bounds(0, crate::clock::now_ms().unwrap() / 1000 + 120)
         .sequence(SEQUENCE)
         .build()
 }
@@ -1003,7 +1003,7 @@ impl ResolverFixture {
         // transaction carries sequence 2.
         let source = SignedTestEnvelope::builder(SIGNER_SEED)
             .network_passphrase(MAINNET_PASSPHRASE)
-            .time_bounds(0, super::clock::now_ms().unwrap() / 1000 + 120)
+            .time_bounds(0, crate::clock::now_ms().unwrap() / 1000 + 120)
             .amount_stroops(10)
             .sequence(2)
             .unsigned()
@@ -1505,7 +1505,7 @@ impl ResolverFixture {
         // entry's lifetime consents at that bound: an operator approves a
         // live entry.
         let created = entry.created_at_unix_ms;
-        let presence_at = super::clock::now_ms().unwrap().clamp(
+        let presence_at = crate::clock::now_ms().unwrap().clamp(
             created,
             created + entry.expires_at_unix_ms.saturating_sub(created) / 2,
         );

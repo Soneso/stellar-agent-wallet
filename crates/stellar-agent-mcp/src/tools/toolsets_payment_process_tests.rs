@@ -707,9 +707,8 @@ async fn public_noninclusion_after_restart_releases_only_the_original_payment() 
         let changes = restore_process_keyring(&root.join("keys.json"));
         let (server, _unenforced) = child_server(&root);
         let info = read_json(&root.join("absence.json"));
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
-            info["now"].as_u64().unwrap(),
-        );
+        let _clock =
+            stellar_agent_network::clock::set_now_ms_for_test(info["now"].as_u64().unwrap());
         let mut result = Value::Null;
         for _ in 0..4 {
             result = wire(

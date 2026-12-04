@@ -3254,7 +3254,7 @@ async fn dispatch_stored_endpoints_environment_child() {
         "intent".into(),
     ));
     server.set_policy_engine_for_test(engine.clone());
-    let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
     let query_clock =
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(1000);
     let store = PersistedWindowStore::for_profile("intent");
@@ -5595,7 +5595,7 @@ async fn the_gate_reconcile_client_reads_the_primary_credential() {
         10_000_000_000,
         "1d",
     )));
-    let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
     let query_clock =
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(1000);
     let (plan, envelope) =

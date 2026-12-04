@@ -209,7 +209,7 @@ async fn public_refreshed_commit_clock_failure_is_a_business_refusal() {
         assert_eq!(prepared["ok"], true, "{prepared}");
         run.source_sequence(8);
         let now = now_unix_ms().unwrap();
-        let _network = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+        let _network = stellar_agent_network::clock::set_now_ms_for_test(now);
         let _clock = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
             move || {
                 if FAIL_COMMIT_CLOCK.get() {
@@ -275,9 +275,7 @@ async fn public_refreshed_commit_at_send_by_sends_nothing() {
         let _policy_clock = install_wall_clock(Arc::new(
             stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
         ));
-        let clock = Arc::new(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
-            now,
-        ));
+        let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(now));
         *super::canonical_commit::candidate_hook::NEXT
             .lock()
             .unwrap() = Some(|envelope| {
@@ -369,7 +367,7 @@ async fn public_identical_envelopes_cannot_queue_another_operation() {
         .await;
         run.grant(DESTINATIONS[0].0);
         let now = now_unix_ms().unwrap();
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         let _policy =
             stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
         let args = Tool::Pay.prepare_args(&run.f);
@@ -488,8 +486,7 @@ async fn public_refreshed_grant_expiry_during_nonce_wait_consumes_nothing() {
                 released.wait();
             }
         });
-        let clock =
-            stellar_agent_network::mainnet::clock::set_now_ms_for_test(now_unix_ms().unwrap());
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now_unix_ms().unwrap());
         let (result, ()) = tokio::join!(run.commit_route(commit, true), async {
             waiting.notified().await;
             clock.set(grant.expires_at_unix_ms);
@@ -522,7 +519,7 @@ async fn public_refreshed_toolset_deadline_respects_authority_and_send_margin() 
             max_time: TimePoint(if remaining == 0 {
                 0
             } else {
-                stellar_agent_network::mainnet::clock::now_ms().unwrap() / 1000 + remaining
+                stellar_agent_network::clock::now_ms().unwrap() / 1000 + remaining
             }),
         });
         *text = env.to_xdr_base64(Limits::none()).unwrap();
@@ -557,7 +554,7 @@ async fn public_refreshed_toolset_deadline_respects_authority_and_send_margin() 
             let prepared = run.prepare_route(&args, first).await;
             assert_eq!(prepared["ok"], true, "{prepared}");
             let now = now_unix_ms().unwrap() / 1000 * 1000;
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
             let _policy =
                 stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
             run.source_sequence(8);
@@ -1015,7 +1012,7 @@ async fn public_refreshed_toolset_deadline_clips_to_grant_end() {
             )
             .await;
             let now = now_unix_ms().unwrap() / 1000 * 1000 - 1000 + fraction;
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
             let _policy =
                 stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
             let key = super::common::load_attestation_key(run.f.server.security_profile()).unwrap();
@@ -4560,7 +4557,7 @@ async fn public_mainnet_terminal_consent_survives_restart_and_clock_rollback() {
                 entry.expires_at_unix_ms
             };
             let policy_clock = set_query_time_for_test(end);
-            let network_clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(end);
+            let network_clock = stellar_agent_network::clock::set_now_ms_for_test(end);
             run.f.server.clock =
                 Arc::new(stellar_agent_core::timefmt::MockClock::new(move || Ok(end)));
             if mode == "expired" {
@@ -4701,7 +4698,7 @@ async fn public_mainnet_terminal_consent_survives_restart_and_clock_rollback() {
 #[serial_test::serial]
 async fn public_direct_and_toolset_payment_audit_bodies_match() {
     let now = now_unix_ms().unwrap();
-    let _network_clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+    let _network_clock = stellar_agent_network::clock::set_now_ms_for_test(now);
     let _policy_clock =
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
     let mut bodies = Vec::new();
@@ -5244,7 +5241,7 @@ async fn public_operation_capacity_expires_waiting_without_releasing_uncertainty
     assert_eq!(recorded_amount(&run, "native"), (10, 1));
     assert_eq!(status.view(&original_id).unwrap().unwrap(), protected);
     let later = waiting_end + 1;
-    let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(later);
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(later);
     let _policy =
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(later);
     run.f.server.clock = Arc::new(stellar_agent_core::timefmt::MockClock::new(move || {
@@ -5483,7 +5480,7 @@ async fn public_toolset_tombstone_replay_is_status_only() {
             status.view(&id).unwrap().unwrap().state.wire_name(),
             "not_sent"
         );
-        let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(
             now_unix_ms().unwrap()
                 + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
                 + 60_000,
@@ -5685,7 +5682,7 @@ async fn public_retry_after_a_lost_first_entry_completes() {
         let args = Tool::Pay.prepare_args(&run.f);
         // The retry remains inside the signed window with a sendable remainder.
         let opened_at = now_unix_ms().unwrap() - 5_000;
-        let network = stellar_agent_network::mainnet::clock::set_now_ms_for_test(opened_at);
+        let network = stellar_agent_network::clock::set_now_ms_for_test(opened_at);
         let policy = stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
             opened_at,
         );
@@ -5853,7 +5850,7 @@ async fn public_canonical_preparation_ending_on_a_whole_second_stores_the_second
     run.grant(DESTINATIONS[0].0);
     let args = Tool::Pay.prepare_args(&run.f);
     let whole_ms = now_unix_ms().unwrap() / 1_000 * 1_000;
-    let network = stellar_agent_network::mainnet::clock::set_now_ms_for_test(whole_ms);
+    let network = stellar_agent_network::clock::set_now_ms_for_test(whole_ms);
     let policy =
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(whole_ms);
     let prepared = run.prepare_route(&args, false).await;
@@ -5898,7 +5895,7 @@ async fn public_toolset_commit_clips_to_consent_execution_end() {
         );
         let entry = run.pending().pop().unwrap();
         let consent_ms = now_unix_ms().unwrap();
-        let _network = stellar_agent_network::mainnet::clock::set_now_ms_for_test(consent_ms);
+        let _network = stellar_agent_network::clock::set_now_ms_for_test(consent_ms);
         let _policy =
             stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
                 consent_ms,

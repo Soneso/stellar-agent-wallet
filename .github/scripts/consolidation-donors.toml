@@ -14,6 +14,7 @@ landed = [
   "authorization-claim-consume-checks",
   "chain-aware-endpoint-probes",
   "checked-write-context",
+  "clock-helper-move",
   "commit-bounds-trustline-fee-gate",
   "consent-publication",
   "consolidation-donors",
@@ -473,17 +474,16 @@ absent = ["mainnet_x402_payment"]
 
 [[donor]]
 key = "shared-helper-owners"
-summary = "The clock, error, fee and endpoint helpers."
+summary = "The clock, fee arithmetic and endpoint validation helpers."
 owner = "clock-helper-move"
 deletes = "oracle-outcome-verification"
 kind = "retain"
-spans = []
-symbols = []
-scope = []
-retain = []
-delegates_to = "pending"
-reason = "Contextual rendering and actual-network data."
-pending_expansion = "Unresolved: the clock, fee arithmetic and endpoint validation helpers, with no path or symbol named; the owner fixes their spans, symbols and sequences."
+spans = ["crates/stellar-agent-network/src/mainnet/clock.rs:1-125", "crates/stellar-agent-network/src/operational.rs:221-229", "crates/stellar-agent-cli/src/commands/approve/gc.rs:169-175", "crates/stellar-agent-core/src/approval/store.rs:7122-7126", "crates/stellar-agent-core/src/policy/v1/criteria/state_store.rs:1525-1539", "crates/stellar-agent-approval-ui/src/presence.rs:956-958", "crates/stellar-agent-network/src/mainnet/resolve.rs:797-799", "crates/stellar-agent-network/src/policy_state/store.rs:5181-5187", "crates/stellar-agent-cli/src/commands/pool/init.rs:389-391", "crates/stellar-agent-pool/src/init.rs:113-121", "crates/stellar-agent-network/src/fees.rs:446-450", "crates/stellar-agent-network/src/fees.rs:456-482", "crates/stellar-agent-network/src/operation_entry.rs:109-122", "crates/stellar-agent-core/src/profile/schema.rs:1937-1956", "crates/stellar-agent-core/src/profile/schema.rs:2648-2655", "crates/stellar-agent-core/src/profile/schema.rs:2669-2706", "crates/stellar-agent-network/src/fees.rs:573-593", "crates/stellar-agent-network/src/friendbot.rs:192-234", "crates/stellar-agent-cli/src/common/network.rs:272-302", "crates/stellar-agent-mcp/src/server.rs:1226-1256", "crates/stellar-agent-mpp/src/context.rs:248-258", "crates/stellar-agent-network/src/counterparty/parser.rs:381-419"]
+symbols = ["now_ms", "host_clock_unix", "approval_gc_now_unix_ms", "approval_now_unix_ms", "policy_now_ms", "presence::now_ms", "enabled::now", "execute::fee_per_op", "total_init_fee", "effective_classic_fee_cap", "select_signed_classic_fee_cap", "check_classic_fee_cap_signed", "fee_bound", "check_endpoint_url", "check_endpoint_url_for_requirements", "is_loopback_endpoint", "check_rpc_credential_endpoint", "validate_rpc_url_inner", "validate_friendbot_url_inner", "EndpointUrlFlag::parse_ref", "secondary_override", "parse_https_url", "validate_https_url"]
+scope = ["crates/stellar-agent-network/src/policy_state/store.rs"]
+retain = ["fn now_ms"]
+delegates_to = "crate::clock::now_ms"
+reason = "The store adapter preserves WindowStoreError rendering and delegates to the shared clock. Reserved clock, fee and endpoint bodies keep their contextual rendering and actual-network rules until oracle-outcome-verification."
 
 [[donor]]
 key = "profile-builders"

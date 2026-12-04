@@ -323,7 +323,7 @@ async fn entryless_admission_commits_progress() {
     let candidate = plan(&host, Vec::new(), 2)
         .classify_purpose(&host, None)
         .unwrap();
-    let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let clock = crate::clock::set_now_ms_for_test(1000);
     let proof = admission.admit(&candidate).await.unwrap();
     assert!(proof.intent_id.is_none());
     assert!(!store.path().exists());
@@ -490,7 +490,7 @@ fn envelope_bound_mismatch_keeps_admitted_charge() {
     assert_eq!(plan.facts.greatest_expiration_ledger, Some(100));
     set_bound(&mut envelope, Some(50));
     assert_eq!(plan.check_envelope(&envelope), Ok(()));
-    let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let _clock = crate::clock::set_now_ms_for_test(1000);
     let exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
     let intent_id = exposure.intent_id().unwrap();
     let before = std::fs::read(store.path()).unwrap();

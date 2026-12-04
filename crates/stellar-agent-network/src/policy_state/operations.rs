@@ -6933,7 +6933,7 @@ pub(crate) mod tests {
 
     use super::super::reset_test::{owner_of, signed_by};
     use super::*;
-    use crate::mainnet::clock::{TestClockGuard, set_now_ms_for_test};
+    use crate::clock::{TestClockGuard, set_now_ms_for_test};
     use crate::mainnet::digest::BindingFacts;
     use crate::mainnet::types::{AuthorizationDomain, MainnetConsumer};
     use crate::policy_state::ledger::{ClaimExpect, DomainBinding, PolicyAuthorityBinding};
@@ -7226,7 +7226,7 @@ pub(crate) mod tests {
         }
 
         fn now(&self) -> u64 {
-            crate::mainnet::clock::now_ms().unwrap()
+            crate::clock::now_ms().unwrap()
         }
 
         pub(in crate::policy_state) fn wire(&self) -> WireFile {

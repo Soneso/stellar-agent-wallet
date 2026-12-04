@@ -27,7 +27,7 @@ fn a_stale_second_process_keeps_the_destination() {
     keyring_core::set_default_store(backend);
     let profile = test_profile(dir, "destinations");
     let store = PersistedWindowStore::at_path(dir.join("destinations.window"));
-    let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let clock = crate::clock::set_now_ms_for_test(1000);
     let first = destination_hold(&"a1".repeat(32), 1);
     let mut second = destination_hold(&"a2".repeat(32), 2);
     second.destinations = verified_contract_destinations();
@@ -181,7 +181,7 @@ fn contract_provenance_selects_and_retains_version_nineteen() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
     let (_dir, profile, store) = destination_fixture();
-    let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let _clock = crate::clock::set_now_ms_for_test(1000);
     let destination = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
     let mut hold = destination_hold(&"a1".repeat(32), 1);
     hold.destinations = verified_contract_destinations();
@@ -300,7 +300,7 @@ fn reservations_carry_destinations_at_the_current_version() {
         StoredDestinations::Null
     );
     let (_dir, profile, store) = destination_fixture();
-    let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let _clock = crate::clock::set_now_ms_for_test(1000);
     let hold = destination_hold(&"a1".repeat(32), 1);
     store
         .record_pending(&profile, &[destination_entry(7)], &hold)
@@ -497,7 +497,7 @@ fn an_unusable_destination_is_recorded_as_absent() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let (_dir, profile, store) = destination_fixture();
-    let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let _clock = crate::clock::set_now_ms_for_test(1000);
     let mut hold = destination_hold(&"a1".repeat(32), 1);
     hold.destinations = PaymentDestinations::Single("invalid".to_owned());
     store
@@ -535,7 +535,7 @@ fn unusable_provenance_projects_none() {
         serde_json::json!([{"operation": 0, "destination": "invalid"}]),
     ] {
         let (dir, profile, store) = destination_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let first = destination_hold(&"a1".repeat(32), 1);
         let second = destination_hold(&"a2".repeat(32), 2);
         store
@@ -600,7 +600,7 @@ fn every_rebuilt_receipt_keeps_its_destination() {
         verified_contract_destinations(),
     ] {
         let (dir, profile, store) = destination_fixture();
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let _clock = crate::clock::set_now_ms_for_test(1000);
         let mut hold = destination_hold(&"a1".repeat(32), 1);
         hold.destinations = destinations;
         store
@@ -640,7 +640,7 @@ fn a_destination_commit_survives_every_cut_after_counter() {
 
 fn destination_commit_survives_cut(fault: u8) {
     let (_dir, profile, store) = destination_fixture();
-    let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let _clock = crate::clock::set_now_ms_for_test(1000);
     let first = destination_hold(&"a1".repeat(32), 1);
     let mut second = destination_hold(&"a2".repeat(32), 2);
     second.destinations = verified_contract_destinations();
@@ -702,7 +702,7 @@ fn an_expiry_keeps_its_destination_across_clock_moves() {
         verified_contract_destinations(),
     ] {
         let (dir, profile, store) = destination_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let mut hold = destination_hold(&"a1".repeat(32), 1);
         hold.destinations = destinations;
         hold.max_time = 61;

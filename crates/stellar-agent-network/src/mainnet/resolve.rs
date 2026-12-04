@@ -797,7 +797,7 @@ mod enabled {
         MainnetAuthorizationError::Refused(p)
     }
     fn now() -> Result<u64, MainnetAuthorizationError> {
-        super::super::clock::now_ms().map_err(|_| refused(P::ClockUnavailable))
+        crate::clock::now_ms().map_err(|_| refused(P::ClockUnavailable))
     }
     fn decode(text: &str, p: P) -> Result<TransactionEnvelope, MainnetAuthorizationError> {
         TransactionEnvelope::from_xdr_base64(
@@ -2576,7 +2576,7 @@ mod tests {
         let client = f.context.primary_client().unwrap();
         let authority = f.approval_authority(&approval);
         let req = request(&f, &f.context, &client, &authority);
-        let guard = super::super::clock::set_clock_error_for_test();
+        let guard = crate::clock::set_clock_error_for_test();
         assert!(matches!(
             resolve_tx_sign(req).await,
             Err(MainnetAuthorizationError::Refused(P::ClockUnavailable))
@@ -2985,9 +2985,7 @@ mod tests {
         f.envelope = changed_envelope(&f, |tx| {
             tx.tx.cond = Preconditions::Time(stellar_xdr::TimeBounds {
                 min_time: stellar_xdr::TimePoint(0),
-                max_time: stellar_xdr::TimePoint(
-                    super::super::clock::now_ms().unwrap() / 1000 + 120,
-                ),
+                max_time: stellar_xdr::TimePoint(crate::clock::now_ms().unwrap() / 1000 + 120),
             });
         });
         let approval = f.approval(&f.envelope, created, 600_000);
@@ -6999,7 +6997,7 @@ mod tests {
         let authority = f.approval_authority(&approval);
         let req = f.message_request(&intent, &message, &authority);
         let before = f.wire();
-        let guard = super::super::clock::set_clock_error_for_test();
+        let guard = crate::clock::set_clock_error_for_test();
         let result = resolve_message_sign(req);
         drop(guard);
         f.clock.set(f.now);
@@ -7765,7 +7763,7 @@ mod tests {
         let authority = f.approval_authority(&approval);
         let req = request(&f, &context, &client, &authority);
         let before = f.wire();
-        let broken = super::super::clock::set_clock_error_for_test();
+        let broken = crate::clock::set_clock_error_for_test();
         let (result, labels) = logged_preconditions(resolve_tx_sign(req)).await;
         drop(broken);
         f.clock.set(f.now);
@@ -8352,7 +8350,7 @@ mod tests {
     impl wiremock::Respond for AccountReadTakesTime {
         fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-            std::mem::forget(super::super::clock::set_now_ms_for_test(self.at));
+            std::mem::forget(crate::clock::set_now_ms_for_test(self.at));
             wiremock::ResponseTemplate::new(200).set_body_json(
                 serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "result": self.result}),
             )

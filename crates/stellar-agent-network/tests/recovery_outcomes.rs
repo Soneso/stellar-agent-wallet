@@ -20,8 +20,8 @@ use stellar_agent_core::policy::v1::criteria::state_store::{StateKey, WindowEntr
 use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::StellarRpcClient;
+use stellar_agent_network::clock::{TestClockGuard, set_now_ms_for_test};
 use stellar_agent_network::mainnet::MainnetConsumer;
-use stellar_agent_network::mainnet::clock::{TestClockGuard, set_now_ms_for_test};
 use stellar_agent_network::mainnet::digest::BindingFacts;
 use stellar_agent_network::policy_state::ledger::MintAuthority;
 use stellar_agent_network::policy_state::*;

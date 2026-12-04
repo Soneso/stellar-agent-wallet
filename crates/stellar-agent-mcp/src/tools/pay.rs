@@ -1790,7 +1790,7 @@ impl WalletServer {
                     Ok(interval) => interval,
                     Err(error) => return error.into_result(),
                 };
-                let now_ms = stellar_agent_network::mainnet::clock::now_ms()
+                let now_ms = stellar_agent_network::clock::now_ms()
                     .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))?;
                 let cap = stellar_agent_network::operation_entry::canonical_max_time_s(now_ms, end);
                 match crate::tools::common::presented_classic_deadline(&envelope_xdr) {
@@ -3416,7 +3416,7 @@ pub(crate) mod tests {
         };
         use stellar_agent_network::policy_state::{BusinessId, OperationKind, OperationTool};
         let now = now_unix_ms().unwrap();
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         let intent = classic_intent(
             IntentBaseFacts {
                 chain_id: "stellar:mainnet",
