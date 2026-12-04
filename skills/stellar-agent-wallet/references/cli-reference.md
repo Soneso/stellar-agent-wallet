@@ -1620,10 +1620,11 @@ Binds a TLS-protected, passkey-authenticated remote-approval surface instead of 
 
 Every approve or reject on this surface requires a fresh WebAuthn passkey assertion bound to the exact pending entry, in addition to the session login. Mainnet requires an origin and SPKI pin in the verified policy.
 Without them, startup refuses with `approval.mainnet_remote_unsupported`.
+Protected-testnet remote serving remains unavailable through the CLI; its signed listener admission is a library capability.
 
 Use absolute paths for `cert_path` and `key_path`; relative values resolve against the process working directory.
 Signed-origin serving requires explicit `cert_path` and `key_path`, enabled remote configuration, and a profile RP matching the signed host.
-The listener trusts current policy credentials and enforces their counters once per login or decision.
+Signed listeners trust current policy credentials and enforce their counters once per login or decision.
 Restart it after policy signing or TLS replacement.
 Persistent serve requires `--confirm-remote-exposure`, accepts `--no-open`, and uses no display or browser opener.
 One-shot consent needs no exposure flag and prints `<signed-origin>/approvals/<id>` to stderr without a token.
@@ -1684,7 +1685,7 @@ Removes an enrolled operator credential from the profile's operator-credential s
 stellar-agent approve operator remove --credential-id <B64URL> --profile default
 ```
 
-To revoke a credential, remove its id from `[remote_approval] allowed_credentials` first, then remove the enrollment. Either step alone revokes it: the running listener reads both at every login and decision. Operator credentials approve remote testnet requests only and do not change the mainnet approval credentials of the signed policy.
+To revoke a credential, remove its id from `[remote_approval] allowed_credentials` first, then remove the enrollment. Either step alone revokes it: the running listener reads both at every login and decision. Operator credentials approve ordinary remote standard-testnet requests only and do not change the protected approval credentials of the signed policy.
 
 ### `approve credential enroll`
 

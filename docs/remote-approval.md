@@ -45,9 +45,10 @@ A legacy request whose stored digest is not the digest of its stored envelope, a
 An approve of an entry of another kind answers HTTP 409 with `approval.wrong_kind` and status `wrong_kind`.
 Neither refusal attests anything.
 Each pending approval records who approved it: the local operator, or the operator credential the remote listener verified. The HMAC covers that approver, so an edited or deleted approver invalidates the approval.
-Mainnet remote consent requires an approval origin and leaf SPKI pin in the current verified owner-signed policy.
-Without them, startup refuses with `approval.mainnet_remote_unsupported` before binding.
-Ordinary remote authorization never supplies mainnet presence.
+Mainnet and protected Stellar Testnet remote consent require an approval origin and leaf SPKI pin in the current verified owner-signed policy.
+A mainnet context without protected authority retains its early unsupported-start refusal before profile or TLS access.
+Ordinary remote authorization refuses protected requirements with `approval.remote_authorization_unavailable` before allowlist or enrollment lookup.
+The CLI retains its `approval.mainnet_remote_unsupported` refusal for unavailable remote ceremonies.
 Signed-origin consent records attestation version 5 for an envelope and version 6 for a canonical intent digest. Each carries a version 2 presence receipt and a mainnet passkey approver.
 The receipt binds the signed origin, policy digest and served leaf pin.
 The audit log distinguishes remote `approval_attested_remote` / `approval_rejected_remote` events from loopback `approval_attested` / `approval_rejected` events.
@@ -58,7 +59,7 @@ per-operation fee when chosen, otherwise the tighter profile or signed policy ca
 Contract payment intent pages show `Total fee cap (stroops)` and a separate
 `Inclusion bid (stroops)` row.
 
-On testnet, two independent layers must hold for an approve or reject to take effect:
+On standard testnet, two independent layers must hold for an approve or reject to take effect:
 
 - The HTTP layer verifies a fresh WebAuthn passkey assertion, computed over a
   challenge cryptographically bound to the exact pending entry you are
@@ -93,23 +94,23 @@ allowed_credentials = ["c9k3JGxPq1c_..."]
   listener. The block alone is not consent; both are required.
 - `bind`: the socket address to bind, e.g. `"0.0.0.0:8443"` to listen on
   all interfaces, or a specific interface address. Validated as a real socket
-  address before anything else happens; a malformed value refuses to start.
+  address before TLS provisioning or binding; a malformed value refuses to start.
 - `rp_id`: the WebAuthn Relying Party ID. This must be a DNS hostname
   that resolves to the wallet host from the device you will approve from. An
   IP address is not a valid Relying Party ID per WebAuthn Level 2 §5.1.2 and
   is refused outright, not silently accepted. See the worked example below.
-- `cert_path` and `key_path`: explicit PEM files, both required on mainnet.
+- `cert_path` and `key_path`: explicit PEM files, both required for protected profiles.
   Use absolute paths for both files.
   Relative values resolve against the process working directory.
-  Testnet loads an explicit pair or provisions its default pair when both fields are absent.
+  Standard testnet loads an explicit pair or provisions its default pair when both fields are absent.
   An incomplete pair refuses on every network; configured files never trigger generation.
-- `allowed_credentials` (testnet only): the base64url WebAuthn credential IDs permitted
+- `allowed_credentials` (standard testnet only): the base64url WebAuthn credential IDs permitted
   to approve or reject. A credential enrolled (see below) but absent from
   this list is refused exactly like an unrecognized credential. Enrollment
   and authorization are two separate, both-required steps. The running
   listener reads this list at every login and every decision. Removing an
   id revokes that credential at once: its next login is refused, and its open
-  sessions cannot approve or reject. This list does not change the mainnet
+  sessions cannot approve or reject. This list does not change the protected
   approval credentials of the signed policy. An empty list authorizes no
   one. To revoke a credential for good, remove its id here first, then run
   `approve operator remove --credential-id <B64URL>` (see
@@ -137,7 +138,21 @@ ways, depending on your setup:
 Either way, `rp_id` is never an IP literal. WebAuthn binds credentials to a
 domain, not an address, and a browser will not run the ceremony against one.
 
-## Signed-origin mainnet consent
+## Signed-origin protected consent
+
+The library admits mainnet and protected Stellar Testnet using their actual stored requirements.
+Protected-testnet CLI serving, enrollment and complete provisioning remain unavailable.
+Listener admission and verified presence grant no transaction execution authority; protected-testnet runtime writes remain latched.
+`from_profile` validates current profile identity, enabled configuration and RP before TLS preparation; `start_remote_serve` repeats admission.
+Standalone one-shot presence retains its admission snapshots through TLS preparation and startup, including remote and backend bind settings.
+The remote authority must use the default profile directory, including for standard Testnet.
+Protected source profiles must be structurally equal in every parsed field, including wallet, thresholds, fees, MCP, scan, Horizon, pool and remote settings.
+Both stored and requested backend addresses are validated; a caller may override the backend without changing the signed public origin.
+`start_remote_serve` rereads the policy and validates the actual public PEM fields after preparation.
+One-shot context, authority, store and presented-entry checks finish before binding.
+One-shot consent on standard Testnet returns `MainnetPresenceUnsupported` before checking the inner protected authority.
+With signed authority supplied, an absent or disabled remote section refuses consent startup with `approval.remote_authorization_unavailable`.
+The CLI `approve serve --remote` reports `approve.remote_not_configured` for an absent or disabled remote section.
 
 Sign `approval_origin` and `approval_cert_spki_sha256` in the policy.
 The pin is SHA-256 over the leaf certificate's SPKI DER.
@@ -147,8 +162,9 @@ Configure the backend `bind`, `enabled = true`, `cert_path` and `key_path`.
 The public origin may use a different port from the backend socket.
 
 Only credentials in the current verified policy authorize login, approval and rejection.
-The profile allowlist and enrolled public keys grant no mainnet trust.
-The operator store supplies counters only; missing rows are created with policy metadata.
+The profile allowlist and enrolled public keys grant no protected trust.
+The canonical profile operator store supplies counters only; a custom store path refuses signed startup.
+Missing counter rows are created with policy metadata.
 Each verified login or decision updates the counter once under the store lock.
 Login waits up to two seconds for the credential store lock.
 If the store stays busy, the listener returns HTTP 503 with `{"error":"store_busy","retriable":true}`.
@@ -169,7 +185,10 @@ Certificate issuance, renewal automation and TLS-terminating proxies are outside
 Replace files and restart after TLS rotation.
 Running listeners never reload TLS.
 Restart after policy signing, including a same-pin re-sign.
-Fresh challenges and persistence reject a stale policy identity with `approval.listener_policy_stale`.
+A same-pin re-sign preserves the login/session gate, but fresh consent challenges and persistence reject the stale identity with `approval.listener_policy_stale`.
+A changed pin invalidates the session gate, so consent challenge requests return redacted HTTP 404 before snapshot checks.
+Login challenges, authenticated reads and actions reread current scope, profile, RP, origin and pin.
+Switching protection in either direction invalidates the running listener's mode and requires restart.
 
 Missing, unreadable, malformed or mismatched PEM files report `approve.remote_tls_unavailable`, naming the field.
 On Unix, a private key with permissions looser than `0600` refuses startup with `internal.unexpected_state`; the message names `approve.remote_tls_provision_failed`.
@@ -211,13 +230,13 @@ The command writes no profile, policy, store or keyring item.
 Add the entry to `approval_credentials`, sign the policy and restart the listener.
 Run enrollment and the `[remote_approval]` setup in the provisioning tier, never as a runtime service.
 
-## Starting the testnet listener
+## Starting the standard-testnet listener
 
 ```bash
 stellar-agent approve serve --remote --confirm-remote-exposure --profile default
 ```
 
-When both TLS paths are absent, testnet provisions a self-signed TLS certificate (via
+When both TLS paths are absent, standard testnet provisions a self-signed TLS certificate (via
 `rcgen`) for `rp_id` and prints:
 
 ```

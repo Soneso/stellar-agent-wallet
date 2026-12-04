@@ -1347,12 +1347,15 @@ mod signed {
         let (code, out, err) = finish(home.command(false).spawn().unwrap()).await;
         assert_eq!(code, 1, "{out} {err}");
         let json: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(json["error"]["code"], "internal.unexpected_state");
+        assert_eq!(
+            json["error"]["code"],
+            "approval.remote_authorization_unavailable"
+        );
         assert!(
             json["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("approve.remote_not_configured")
+                .contains("remote approval is disabled in the profile")
         );
         assert!(!err.contains("Approve at the signed origin:"));
     }

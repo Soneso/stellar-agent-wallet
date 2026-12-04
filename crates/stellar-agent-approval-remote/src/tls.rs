@@ -7,7 +7,7 @@
 //!
 //! # Generated certificates
 //!
-//! On first testnet start without configured TLS paths, generates a self-signed
+//! On first standard-testnet start without configured TLS paths, generates a self-signed
 //! `rcgen` key + certificate for the configured `rp_id` under the profile
 //! state directory (private key mode `0600` on Unix; the process refuses to
 //! start if an existing key file has looser permissions). Subsequent starts
@@ -40,7 +40,7 @@
 //! lengths within their enclosing element and the expected tag at each step,
 //! and no byte after the certificate. A missing or unreadable file names its
 //! field, and nothing is generated in its place.
-//! Mainnet always requires both configured paths, even when default files exist.
+//! Protected listeners require both configured paths, even when default files exist.
 //! The SPKI pin differs from a fingerprint of the complete certificate.
 //! Browsers separately trust a public CA or an installed private CA.
 //! Policy signing and certificate replacement require restart; TLS never reloads in place.
@@ -365,7 +365,7 @@ pub(crate) fn verify_pin(tls: &ProvisionedTls, pin: &[u8; 32]) -> Result<(), Tls
     Ok(())
 }
 
-/// Selects explicit files, or testnet provisioning when both paths are absent.
+/// Selects explicit files, or standard-testnet provisioning when both paths are absent.
 ///
 /// A signed pin requires both paths. An incomplete pair always refuses.
 ///

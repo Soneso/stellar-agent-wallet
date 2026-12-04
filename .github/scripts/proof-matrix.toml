@@ -67,6 +67,28 @@
 # Public presence, single-use, decision, durable, intent, revocation, audit-before-signing
 # and feature-off claims retain their existing applicability and surface evidence.
 
+# Remote consent admission and transport library coverage in both builds:
+# stellar-agent-core / lib /
+# approval::remote_authorization::tests::remote_authority_refuses_protected_allowlist_fallback
+# stellar-agent-approval-remote / lib /
+# routes::tests::ordinary_remote_switch_to_protected_refuses_without_effects
+# routes::tests::signed_live_scope_and_login_gate
+# mainnet_presence_tests::remote_security_identity_refuses_substitution
+# stellar-agent-approval-remote / test:signed_origin_listener /
+# remote_start_checks_every_profile_before_bind
+# remote_profile_directory_refuses_identical_copy
+# remote_preparation_refuses_before_provisioning
+# remote_prepared_start_rechecks_profile_policy_and_leaf
+# remote_standard_prepared_tls_uses_current_bytes
+# remote_validated_backend_override_keeps_signed_origin
+# remote_protected_one_shot_admits_actual_scope
+# remote_standalone_presence_refuses_before_bind
+# remote_live_authorization_keeps_captured_scope
+# protected_remote_transport_uses_signed_authority
+# These cover actual-scope library admission and presence, not protected-testnet
+# CLI provisioning, durable delivery or transaction execution. The existing
+# mainnet consent/commit cells and operator/feature-off exemptions remain unchanged.
+
 # D11b library evidence, separate from the public-route cells below:
 # Rule 1: policy_state::ledger::tests::chain_tests::ledger_accounting_uses_actual_chain (both builds).
 # Rule 2: policy_state::ledger::tests::chain_tests::each_chain_claims_and_consumes_holds_once (both builds).
@@ -716,7 +738,7 @@ builds = "feature-on"
 [[claim]]
 id = "remote.refused_without_signed_origin"
 family = "remote-approval"
-statement = "the remote listener refuses mainnet without the signed origin"
+statement = "the remote listener refuses mainnet without the signed origin; protected-testnet library startup also requires signed authority before binding"
 applies = ["commit", "single", "verb"]
 
 [[claim]]
@@ -1644,6 +1666,8 @@ claim = "remote.refused_without_signed_origin"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment", "cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
   { package = "stellar-agent-approval-remote", target = "lib", name = "mainnet_presence_tests::mainnet_remote_refuses_before_bind" },
+  { package = "stellar-agent-approval-remote", target = "test:signed_origin_listener", name = "remote_preparation_refuses_before_provisioning" },
+  { package = "stellar-agent-approval-remote", target = "test:signed_origin_listener", name = "remote_start_checks_every_profile_before_bind" },
 ]
 
 [[cell]]
@@ -1947,6 +1971,8 @@ claim = "remote.refused_without_signed_origin"
 rows = ["mcp.toolset_pay_commit"]
 tests = [
   { package = "stellar-agent-approval-remote", target = "lib", name = "mainnet_presence_tests::mainnet_remote_refuses_before_bind" },
+  { package = "stellar-agent-approval-remote", target = "test:signed_origin_listener", name = "remote_preparation_refuses_before_provisioning" },
+  { package = "stellar-agent-approval-remote", target = "test:signed_origin_listener", name = "remote_start_checks_every_profile_before_bind" },
 ]
 
 [[cell]]

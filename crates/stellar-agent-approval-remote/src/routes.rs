@@ -1,9 +1,9 @@
 //! HTTP router and handlers for the remote-approval server.
 //!
-//! The table describes testnet routes. Signed mode mounts the shared consent router.
+//! The table describes standard-testnet routes. Signed mode mounts the shared consent router.
 //! Signed login uses current verified policy credentials and the signed RP and origin.
 //! The store supplies counters only, checked once per verified login or decision.
-//! Signed consent uses the page CSRF header; testnet retains its remote header.
+//! Signed consent uses the page CSRF header; standard testnet retains its remote header.
 //! One-shot links preserve the selected nonce through login and restrict every listing.
 //!
 //! | Method | Path | Handler | Auth |
@@ -45,7 +45,7 @@
 //!
 //! `/static/login.js` is deliberately ungated: it runs the passkey login
 //! ceremony, which IS the authentication step, so no session can exist yet
-//! for it to run behind. On testnet, `/enroll` and `/static/enroll.js` are
+//! for it to run behind. On standard testnet, `/enroll` and `/static/enroll.js` are
 //! pre-auth for the same reason. A WebAuthn credential is bound to its rp.id
 //! at creation, so enrollment must run from this origin before any session
 //! exists. `/enroll` (the page load, the only work this pre-auth surface
@@ -287,7 +287,7 @@ fn policy_credential(
 }
 
 /// The shared policy-state guard of a signed-origin login, taken before the
-/// login consumes its challenge. `None` on testnet, which reads no policy.
+/// login consumes its challenge. Standard testnet reads no policy and returns `None`.
 ///
 /// The guard covers the policy loads, the counter commit, and the session
 /// publication, so no writer changes the pin between them. Every policy read
@@ -312,18 +312,16 @@ fn signed_admission(state: &RemoteServeState) -> Result<Option<PolicyAdmission>,
 }
 
 /// The credential `id` of the loaded policy `current`, when the policy serves
-/// this listener's origin and relying party.
+/// this listener's scope, profile, origin, relying party and certificate pin.
 fn listed_credential(
     state: &RemoteServeState,
     current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
     id: &str,
 ) -> Option<MainnetApprovalCredential> {
-    crate::enabled_remote_config(current.profile()).ok()?;
-    let body = current.policy().mainnet()?;
-    let origin = body.approval_origin.as_ref()?;
-    if origin.as_str() != state.expected_origin.as_ref() || origin.rp_id() != state.rp_id.as_ref() {
+    if !crate::current_listener_matches(state, current) {
         return None;
     }
+    let body = current.policy().mainnet()?;
     body.approval_credentials
         .iter()
         .find(|credential| credential.credential_id_b64url() == id)
@@ -410,7 +408,7 @@ fn store_unavailable() -> Response {
 /// leaving a dead entry around indefinitely.
 ///
 /// The session's credential must also pass current authorization through [`authorize`].
-/// Signed-origin sessions require a current policy credential; testnet sessions require allowlisting and enrollment.
+/// Signed-origin sessions require a current policy credential; standard-testnet sessions require allowlisting and enrollment.
 /// A failed authorization drops the session and returns the same `404`.
 /// A busy policy-state lock keeps the session and returns `503` `store_busy`.
 #[allow(
@@ -474,9 +472,9 @@ fn drop_session(state: &RemoteServeState, session: &SessionState) {
 }
 
 /// Checks current policy credentials for signed-origin consent.
-/// Testnet requires a current allowlist entry and enrollment with matching chain and RP.
+/// Standard testnet requires current allowlisting and enrollment with matching chain and RP.
 /// A read failure refuses either mode. A busy policy-state lock is
-/// [`Authorization::Busy`]; testnet reads no policy and never answers it.
+/// [`Authorization::Busy`]; standard testnet reads no policy and never answers it.
 /// A request that holds `admission` reads the policy through its guard.
 fn authorize(
     state: &RemoteServeState,
@@ -639,9 +637,20 @@ async fn login_challenge_post(State(state): State<RemoteServeState>) -> Response
 
     if let Some(authority) = &state.ctx.mainnet_authority {
         match authority.load_current() {
-            Ok(_) => {}
+            Ok(current) if crate::current_listener_matches(&state, &current) => {}
+            Ok(_) => return assertion_invalid(),
             Err(error) if is_policy_busy(&error) => return store_busy(),
             Err(_) => return assertion_invalid(),
+        }
+    } else {
+        let Ok(current) = state.authority.load_current() else {
+            return assertion_invalid();
+        };
+        if current.requirements().is_protected()
+            || current.chain() != state.chain
+            || current.rp_id() != state.rp_id.as_ref()
+        {
+            return assertion_invalid();
         }
     }
     let challenge = {
@@ -671,7 +680,7 @@ async fn login_challenge_post(State(state): State<RemoteServeState>) -> Response
 /// session.
 ///
 /// Reads current authorization before verification and before creating the session.
-/// Signed mode verifies with the policy key; testnet requires enrollment and allowlisting.
+/// Signed mode verifies with the policy key; standard testnet requires enrollment and allowlisting.
 /// Unknown and removed credentials receive the same refusal.
 ///
 /// Signed mode first takes the policy admission of [`signed_admission`]. It
@@ -871,7 +880,7 @@ fn base64_url(bytes: &[u8]) -> String {
 // Handlers — enrollment helper page
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `GET /enroll`: the testnet passkey-enrollment helper page. No session
+/// `GET /enroll`: the standard-testnet passkey-enrollment helper page. No session
 /// required: a WebAuthn credential is bound to its `rp.id` at creation, so
 /// enrollment must run from this origin before any session can exist. The
 /// signed router does not mount it.
@@ -1735,7 +1744,7 @@ mod tests {
             .try_into()
             .unwrap();
 
-        let assertion = auth.sign_valid(&challenge, RP_ID, ORIGIN, 1);
+        let assertion = auth.sign_valid(&challenge, &state.rp_id, &state.expected_origin, 1);
         let resp = router
             .clone()
             .with_state(state.clone())
@@ -3380,6 +3389,254 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn signed_live_scope_and_login_gate() {
+        use stellar_agent_core::approval::mainnet_fixtures::{
+            MainnetConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
+        };
+        use stellar_agent_core::approval::{
+            ApprovalContext, ListenerIdentity, RemoteApprovalAuthority,
+        };
+        use stellar_agent_core::profile::caip2::Caip2;
+        use stellar_agent_test_support::webauthn::TestAuthenticator;
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            for change in [
+                "same pin",
+                "pin",
+                "rp",
+                "chain",
+                "context profile",
+                "origin",
+            ] {
+                let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+                let fx = fixture("signed-live");
+                let mut signed = MainnetConsentFixture::on_chain("signed-live", chain);
+                let mut profile = signed.profile().clone();
+                profile.remote_approval = Some(
+                    serde_json::from_value(json!({
+                        "enabled": true, "bind": "127.0.0.1:0", "rp_id": SIGNED_RP_ID,
+                        "allowed_credentials": []
+                    }))
+                    .unwrap(),
+                );
+                stellar_agent_core::profile::loader::save_to_dir(
+                    signed.name(),
+                    &profile,
+                    &signed.home().join("profiles"),
+                )
+                .unwrap();
+                let signer = TestAuthenticator::from_seed([0x11; 32], vec![0x42; 16]);
+                signed.sign_signed_origin_policy(&[&signer], &[7; 32]);
+                let current = signed.authority().load_current().unwrap();
+                let mut state = fx.state.clone();
+                state.listener_identity =
+                    Some(ListenerIdentity::capture(current.policy()).unwrap());
+                state.rp_id = SIGNED_RP_ID.into();
+                state.expected_origin = SIGNED_ORIGIN.into();
+                state.chain = chain;
+                state.authority =
+                    Arc::new(RemoteApprovalAuthority::for_profile(signed.name()).unwrap());
+                state.operator_credentials = Arc::new(OperatorApprovalCredentialStore::new(
+                    state.authority.credentials_path().to_path_buf(),
+                ));
+                state.ctx = Arc::new(crate::RemoteContext {
+                    context: ApprovalContext::from_profile(signed.name(), &profile),
+                    store_path: signed.store_path(),
+                    mainnet_authority: Some(signed.authority()),
+                    decision: None,
+                });
+                let router = signed_router();
+                let cookie = login(&router, &state, &fx.authenticator).await;
+                let counters = std::fs::read(state.authority.credentials_path()).unwrap();
+                match change {
+                    "same pin" => signed.sign_signed_origin_policy(&[&signer], &[7; 32]),
+                    "pin" => signed.sign_signed_origin_policy(&[&signer], &[8; 32]),
+                    "rp" => {
+                        profile.remote_approval.as_mut().unwrap().rp_id = "foreign.example".into();
+                        stellar_agent_core::profile::loader::save_to_dir(
+                            signed.name(),
+                            &profile,
+                            &signed.home().join("profiles"),
+                        )
+                        .unwrap();
+                    }
+                    "chain" => {
+                        state.chain = if chain.is_mainnet() {
+                            Caip2::Testnet
+                        } else {
+                            Caip2::Mainnet
+                        }
+                    }
+                    "context profile" => {
+                        state.ctx = Arc::new(crate::RemoteContext {
+                            context: ApprovalContext::from_profile("foreign", &profile),
+                            store_path: signed.store_path(),
+                            mainnet_authority: Some(signed.authority()),
+                            decision: None,
+                        })
+                    }
+                    "origin" => state.expected_origin = "https://foreign.example".into(),
+                    _ => unreachable!(),
+                }
+                let response = router
+                    .clone()
+                    .with_state(state.clone())
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/login/challenge")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let valid = change == "same pin";
+                assert_eq!(
+                    response.status(),
+                    if valid {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    },
+                    "{change}"
+                );
+                assert_eq!(body_json(response).await.get("challenge").is_some(), valid);
+                let admission = signed.authority().admit().unwrap();
+                assert_eq!(
+                    matches!(
+                        policy_credential(
+                            &state,
+                            fx.authenticator.credential_id_b64url(),
+                            Some(&admission)
+                        ),
+                        PolicyCredential::Listed(_)
+                    ),
+                    valid,
+                    "{change}"
+                );
+                drop(admission);
+                assert_eq!(
+                    get_status(&router, &state, &cookie, "/static/app-shared.js").await,
+                    if valid {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::NOT_FOUND
+                    },
+                    "{change}"
+                );
+                assert_eq!(
+                    std::fs::read(state.authority.credentials_path()).unwrap(),
+                    counters
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn ordinary_remote_switch_to_protected_refuses_without_effects() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for action in ["approve", "reject"] {
+            let fx = fixture("protection-switch");
+            let nonce = insert_payment_entry(&fx.state.ctx.store_path);
+            let router = build_router(fx.state.ctx.decision.clone().unwrap());
+            let cookie = login(&router, &fx.state, &fx.authenticator).await;
+            let csrf = get_csrf(&router, &fx.state, &cookie, &nonce).await;
+            let challenge = mint_action_challenge(&router, &fx.state, &cookie, &csrf, &nonce).await;
+            let assertion = fx.authenticator.sign_valid(&challenge, RP_ID, ORIGIN, 2);
+            let bytes = std::fs::read(fx.state.authority.credentials_path()).unwrap();
+            let profile = fx.state.authority.load_current().unwrap().profile().clone();
+            let mut value = serde_json::to_value(profile).unwrap();
+            value["protections"] = json!("mainnet-equivalent");
+            value["version"] = json!(3);
+            let profile = serde_json::from_value(value).unwrap();
+            stellar_agent_core::profile::loader::save_to_dir(PROFILE, &profile, &fx.profile_dir())
+                .unwrap();
+            let public_key: [u8; 65] = URL_SAFE_NO_PAD
+                .decode(fx.authenticator.pubkey_uncompressed_b64())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let verified =
+                verify_wire_assertion(&assertion, &challenge, RP_ID, &public_key, ORIGIN);
+            let witness =
+                VerifiedPasskeyAssertion::new_verified(nonce.clone(), verified.map(|_| ()))
+                    .unwrap();
+            let identity = ApproverIdentity::from_verified_passkey_assertion(
+                fx.authenticator.credential_id_b64url().to_owned(),
+                witness,
+            );
+            let decision = if action == "approve" {
+                Decision::Approve {
+                    nonce: nonce.clone(),
+                    shown_view_digest: None,
+                }
+            } else {
+                Decision::Reject {
+                    nonce: nonce.clone(),
+                }
+            };
+            assert!(matches!(
+                apply_decision(
+                    fx.state.ctx.decision.as_ref().unwrap(),
+                    decision,
+                    RequestIdentity::Remote {
+                        identity,
+                        authority: fx.state.authority.clone(),
+                        chain: fx.state.chain,
+                        rp_id: RP_ID.to_owned(),
+                    },
+                ),
+                stellar_agent_approval_ui::Outcome::Unauthorized
+            ));
+            let response = router
+                .clone()
+                .with_state(fx.state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/login/challenge")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(body_json(response).await.get("challenge").is_none());
+            let response = router
+                .clone()
+                .with_state(fx.state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/approval/{nonce}/decision"))
+                        .header(header::COOKIE, &cookie)
+                        .header(CSRF_HEADER_NAME, &csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(decision_body(action, &assertion)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_entry_untouched(&fx.state.ctx.store_path, &nonce);
+            assert_eq!(fx.audit_rows("approval_attested_remote"), 0);
+            assert_eq!(fx.audit_rows("approval_rejected_remote"), 0);
+            assert_eq!(
+                std::fs::read(fx.state.authority.credentials_path()).unwrap(),
+                bytes
+            );
+            assert!(fx.state.session.lock().unwrap().is_none());
+            assert_eq!(
+                get_status(&router, &fx.state, &cookie, "/pending.json").await,
+                StatusCode::NOT_FOUND
+            );
+        }
     }
 
     /// Removing one credential from the list leaves a still-listed one

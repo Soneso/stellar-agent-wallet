@@ -703,9 +703,9 @@ Optional; absent by default. Enables `approve serve --remote`; see
 | `enabled` | bool | no | `false` | Must be `true`, together with the CLI's `--confirm-remote-exposure` flag, for `--remote` to take effect. The profile block alone does not start remote mode. |
 | `bind` | string | yes (if block present) | none | Socket address to bind, e.g. `"0.0.0.0:8443"`. Must parse as a valid address; validated fail-closed before any TLS provisioning or bind attempt. |
 | `rp_id` | string | yes (if block present) | none | The WebAuthn Relying Party ID, a DNS hostname that resolves to this host from the approving device. Must not be an IP literal (WebAuthn Level 2 §5.1.2 forbids IP-literal Relying Party IDs); rejected fail-closed if it is one. |
-| `cert_path` | string (path) | mainnet | none | PEM certificate chain for the HTTPS listener, with the served leaf first. Use an absolute path; a relative one resolves against the process working directory. Testnet generates a self-signed pair when both paths are absent. An incomplete pair refuses on every network. |
-| `key_path` | string (path) | mainnet | none | PEM private key for `cert_path`. On Unix the file must grant no group or other access. |
-| `allowed_credentials` | array of strings | no | `[]` | Base64url WebAuthn credential IDs authorized to approve or reject. A credential enrolled via `approve operator enroll` but absent from this list is refused identically to an unknown credential. A running listener reads this list at every login and decision, so removing an id revokes that credential at once. This list authorizes testnet requests only. Signed-origin mainnet consent on the listener uses the [approval credentials](#approval-credentials) of the signed policy, which this list does not revoke. To revoke a credential, remove its id here first, then remove its enrollment with `approve operator remove`. |
+| `cert_path` | string (path) | protected profiles | none | PEM certificate chain for the HTTPS listener, with the served leaf first. Use an absolute path; a relative one resolves against the process working directory. Standard testnet generates a self-signed pair when both paths are absent. An incomplete pair refuses on every network. |
+| `key_path` | string (path) | protected profiles | none | PEM private key for `cert_path`. On Unix the file must grant no group or other access. |
+| `allowed_credentials` | array of strings | no | `[]` | Base64url WebAuthn credential IDs authorized to approve or reject. A credential enrolled via `approve operator enroll` but absent from this list is refused identically to an unknown credential. A running listener reads this list at every login and decision, so removing an id revokes that credential at once. This list authorizes standard-testnet requests only. Signed-origin protected consent in the library uses the [approval credentials](#approval-credentials) of the signed policy, which this list does not revoke. To revoke a credential, remove its id here first, then remove its enrollment with `approve operator remove`. |
 
 ### `[served_pages]` block
 
@@ -1288,14 +1288,19 @@ the operating balance of the plan in the asset, and `R` in XLM.
 
 #### Approval origin configuration
 
-The signed origin and certificate pin authorize mainnet consent through the HTTPS listener.
+The signed origin and certificate pin admit mainnet and protected Stellar Testnet consent through the HTTPS library listener.
+Stored scope, profile identity, enabled RP configuration, current policy and actual TLS bytes are checked before binding, including after preparation.
+Standalone one-shot presence retains its admitted configuration through TLS preparation and startup.
+The requested backend may differ from stored `bind`; both are validated and neither changes the signed public origin.
+Signed listeners use the canonical profile counter store. Ordinary authorization refuses after protection is enabled on disk.
+Protected-testnet remote CLI provisioning and serving remain unavailable; library consent does not unlock runtime writes.
 The origin's host is the relying-party ID; the profile's `rp_id` must match it.
 Configure `enabled = true`, `cert_path` and `key_path` in `[remote_approval]`.
 Use absolute paths for both TLS files.
 Relative `cert_path` and `key_path` values resolve against the process working directory.
 The pin hashes the leaf certificate's SPKI DER, not the complete certificate.
 Login and decisions trust only credentials in the current verified policy.
-The operator store supplies counters; enrollment and the profile allowlist grant no mainnet trust.
+The operator store supplies counters; enrollment and the profile allowlist grant no protected trust.
 Counters advance once per verified login or decision, except that zero may follow zero.
 Receipt verification and commit do not update counters.
 Restart the listener after policy signing or certificate replacement; running listeners never reload TLS.
@@ -1495,8 +1500,8 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.presence_required` | Protected consent requires a verified assertion from an approval credential in the owner-signed policy. On protected testnet, `approve --yes` refuses before store access in either build. |
 | `approval.presence_policy_unavailable` | The current owner-signed protected policy cannot be verified, lists no approval credential, or changed since the consent was recorded. |
 | `approval.presence_policy_busy` | The required policy-state lock stays busy through the retries. Freshness cannot be checked; retry the operation. A writer causes it, and so does a reader when the load must advance the pin. The signature and body checks may already have passed. The approval listener returns HTTP 503 `store_busy`. No busy answer grants a session, a consent, or a pin change. |
-| `approval.listener_policy_stale` | The approval listener serves an earlier owner-signed mainnet policy; restart it under the current policy. |
-| `approval.origin_signed_remote` | The owner-signed policy serves mainnet consent at its approval origin; approve there. |
+| `approval.listener_policy_stale` | The approval listener serves an earlier owner-signed protected policy; restart it under the current policy. |
+| `approval.origin_signed_remote` | The owner-signed policy serves protected consent at its approval origin; approve there. |
 | `approval.mainnet_remote_unsupported` | Remote mainnet approval requires a signed approval origin. |
 | `approve.remote_tls_unavailable` | Configure both TLS paths and a readable, matching PEM pair; the message names the field. |
 | `approval.cert_pin_mismatch` | The served leaf key differs from the policy's SPKI pin. |
