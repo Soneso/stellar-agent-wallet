@@ -9584,7 +9584,7 @@ pub(crate) mod tests {
         let canonical_attempt = signed(classic_exposure(1));
 
         let envelope_record = fx.open_new(&request("order-2", envelope(9, 2, 0)));
-        let mint = fx.mint_request(tx(2), fx.policy(), vec![]);
+        let mint = fx.operation_mint_request(&envelope_record, tx(2), fx.policy(), vec![]);
         let started = fx.begin_mint(&envelope_record, &mint).unwrap();
         fx.claim(&mint, started.minted.as_ref().unwrap());
         fx.recorder()
@@ -9685,7 +9685,7 @@ pub(crate) mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut fx = Fx::new();
         let protected = fx.open_new(&request("order-1", x402([1; 32])));
-        let mint = fx.mint_request(soroban(1), fx.fresh_policy(), vec![]);
+        let mint = fx.operation_mint_request(&protected, soroban(1), fx.fresh_policy(), vec![]);
         let started = fx.begin_mint(&protected, &mint).unwrap();
         fx.claim(&mint, started.minted.as_ref().unwrap());
         fx.recorder()
@@ -15454,7 +15454,7 @@ pub(crate) mod tests {
     /// ledger 500 and moved to `to`, without window entries.
     pub(crate) fn x402_exposed(fx: &mut Fx, n: u8, to: OperationState) -> OperationHandle {
         let handle = fx.open_new(&request(&format!("order-x{n}"), x402([n; 32])));
-        let mint = fx.mint_request(soroban(n), fx.fresh_policy(), vec![]);
+        let mint = fx.operation_mint_request(&handle, soroban(n), fx.fresh_policy(), vec![]);
         let started = fx.begin_mint(&handle, &mint).unwrap();
         fx.claim(&mint, started.minted.as_ref().unwrap());
         fx.recorder()

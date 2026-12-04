@@ -510,7 +510,7 @@ mod chain_tests {
                         else {
                             panic!("a new operation")
                         };
-                        recorder
+                        let started = recorder
                             .begin_attempt(
                                 &handle,
                                 &AttemptRequest {
@@ -524,9 +524,12 @@ mod chain_tests {
                                     send_by_ms: u64::MAX,
                                 },
                             )
-                            .unwrap()
-                            .minted
-                            .unwrap()
+                            .unwrap();
+                        request.operation = Some(OperationLink {
+                            operation_id: handle.id(),
+                            attempt_index: started.attempt_index,
+                        });
+                        started.minted.unwrap()
                     };
                     let wire = l.wire();
                     let generation = wire.generation;

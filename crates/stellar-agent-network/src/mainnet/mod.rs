@@ -6,7 +6,9 @@
 //! - [`authority`]: the authority an action proceeds under, an operator
 //!   approval or the verified policy's own decision.
 //! - [`authorization`]: sealed chain/use authority with shared typed Header
-//!   storage, compatible mainnet aliases, and mainnet operational checks.
+//!   storage, compatible mainnet aliases, and shared binding, expiry, claim and
+//!   consumption-expectation checks. Protected Testnet execution stays latched;
+//!   Mainnet authority remains unconstructible without mainnet write support.
 //! - [`canonical`]: the match of a rebuilt classic envelope against its
 //!   stored canonical intent.
 //! - [`clock`]: [`crate::clock`], the clock the ledger, the signing points, and

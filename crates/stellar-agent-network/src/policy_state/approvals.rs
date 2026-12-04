@@ -1665,10 +1665,6 @@ pub(super) fn decision_time(
 impl PersistedWindowStore {
     /// [`decision_time`] on the authenticated image of `profile`. The image
     /// is read only when one of the profile's kinds enforces delivery.
-    #[allow(
-        dead_code,
-        reason = "the feature-independent decision-time helper precedes its capability consumers"
-    )]
     pub(crate) fn approval_decision_time(
         &self,
         profile: &Profile,
@@ -2423,6 +2419,52 @@ pub(in crate::policy_state) mod tests {
     }
 
     impl Fx {
+        pub(in crate::policy_state) fn protected_testnet(kind: ApprovedKind, ttl: u64) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let name = format!(
+                "generic-consent-{}",
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            );
+            let fixture = MainnetConsentFixture::on_chain(
+                &name,
+                stellar_agent_core::profile::caip2::Caip2::Testnet,
+            );
+            let entry = fixture.entry(kind, ttl);
+            let intent = if let stellar_agent_core::approval::store::ApprovalKind::X402Payment {
+                intent_digest,
+                ..
+            } = &entry.kind
+            {
+                let address = |byte| {
+                    stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(stellar_xdr::Hash(
+                        [byte; 32],
+                    )))
+                    .to_string()
+                };
+                IntentSlot::X402 {
+                    intent_digest: *intent_digest,
+                    intent: super::super::operations::X402Intent {
+                        network: fixture.profile().chain_id.to_string(),
+                        asset: address(3),
+                        payer: address(4),
+                        pay_to: address(5),
+                        amount: "10".into(),
+                    },
+                }
+            } else {
+                IntentSlot::Envelope {
+                    intent_digest: [1; 32],
+                    unsigned_envelope_sha256: [1; 32],
+                    max_time: 0,
+                }
+            };
+            let unenforced = ConsentEvidenceDisableGuard::new(&name, kind);
+            Self {
+                _unenforced: Some(unenforced),
+                ..Self::with_entry(fixture, entry, ttl, intent, Some(ttl))
+            }
+        }
+
         pub(in crate::policy_state) fn new(ttl: u64) -> Self {
             Self::with_intent(
                 ttl,

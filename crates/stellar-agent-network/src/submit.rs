@@ -4386,6 +4386,58 @@ mod tests {
         use crate::submission_record::WalletSubmissionRecorder;
 
         const NOW: u64 = 1_800_000_000_000;
+
+        #[test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        fn detaching_restriction_retains_lease_after_grant_drop() {
+            use stellar_agent_core::mainnet::toolset_grant::{
+                ToolsetGrantEvidence, ToolsetGrantFacts,
+            };
+            struct Lease(
+                Arc<AtomicUsize>,
+                stellar_agent_core::profile::ProtectionRequirements,
+            );
+            impl Drop for Lease {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            impl ToolsetGrantEvidence for Lease {
+                fn facts(&self) -> ToolsetGrantFacts<'_> {
+                    panic!("detachment must not inspect evidence")
+                }
+                fn requirements(&self) -> stellar_agent_core::profile::ProtectionRequirements {
+                    self.1
+                }
+            }
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            let fx = LedgerFixture::new("detach-lease", NOW);
+            let envelope = fixtures::unsigned_envelope();
+            let mut auth = fx.mint(
+                fixtures::tx_binding(envelope.envelope_xdr(), envelope.tx_hash_hex()),
+                &[],
+                None,
+                "detach",
+            );
+            let drops = Arc::new(AtomicUsize::new(0));
+            auth.payload._restriction = Some(crate::mainnet::restriction::ToolsetRestriction::new(
+                Box::new(Lease(
+                    Arc::clone(&drops),
+                    fx.profile.protection_requirements(),
+                )),
+            ));
+            let (grant, lease) = MainnetSubmitGrant::Tx(auth).detach_restriction();
+            assert!(lease.is_some());
+            let MainnetSubmitGrant::Tx(ref auth) = grant;
+            assert!(auth.payload._restriction.is_none());
+            drop(grant);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            drop(lease);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+
         const OTHER_SEED: [u8; 32] = [0x3b; 32];
         const TIMEOUT: Duration = Duration::from_secs(10);
 

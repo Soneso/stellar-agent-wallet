@@ -1360,11 +1360,40 @@ One `Authorization<C, U>` owns this Header and the sealed use's payload.
 The eight uses retain distinct types, with shared unsigned and signed Soroban payload storage.
 Existing mainnet names are aliases of their corresponding specializations.
 The stored Mainnet marker makes authority uninhabited without mainnet writes.
-Testnet storage and observations work in both builds, with no public authorization factory.
+Testnet storage, observations and authorization checks work in both builds, with no public authorization factory.
 Only existing mainnet execution is wired; protected Testnet writes remain latched.
 Shared observations expose identity, expiry, signer, and endpoint without claiming authority.
 Signed Soroban exposes only identity and redacted Debug output.
 Its consuming transition relinquishes signing authority and need not produce a signature.
+Its private continuation checks the same retained header and intent facts.
+
+Common checks compare profile, actual chain, consumer, signer, endpoint, policy,
+enablement, authority nonce, optional reservation and witness, and audit history.
+Absent optional facts are compared too.
+A Testnet header requires both its stored chain and the candidate to be Testnet;
+either mismatch refuses with `ChainMismatch`.
+A Mainnet header retains `ChainNotMainnet` for a non-Mainnet candidate.
+Signer key precedes role, endpoint presence precedes authority and client,
+policy sequence precedes digest, and audit path precedes segment and count.
+A larger audit count passes only on the same path and segment.
+
+Expiry first requires the authorization end within its authority's governing end,
+then checks the issue-inclusive, end-exclusive wall interval.
+Approval authority rereads the authenticated evidence floor through its retained
+profile and store and requires the decision time strictly below the authorization end.
+An unreadable floor refuses as storage unavailable.
+Policy authority uses wall time without reading consent evidence.
+Passing expiry does not establish consent delivery.
+
+Claim compares operation identity even when both canonical intent digests are absent.
+A missing, extra or different operation refuses before predecessor, authority and pin checks.
+The claim transition durably permits only one use.
+
+A consumption expectation contains retained bindings alongside recomputed content
+and entries digests and fresh audit facts.
+Constructing or cloning it is inert and grants no capability.
+The existing locked ledger transition accepts open or claimed authority once.
+A failed batch commits no prefix.
 
 Binding or rebinding an enrolled signer on a profile with mainnet protections
 requires the owner's seed to sign its identity binding.
