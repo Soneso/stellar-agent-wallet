@@ -1,0 +1,1 @@
+- Bind shared resolver final checks to the checked network and current signed policy in both builds. Refuse an enablement record that differs from the signed policy or names another primary host. Protected Testnet execution remains latched.

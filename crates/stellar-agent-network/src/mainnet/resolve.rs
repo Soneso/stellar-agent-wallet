@@ -1,7 +1,10 @@
-//! Checked-chain requests, mainnet proof resolution and one-use continuation.
+//! Checked-chain requests and admission, mainnet resolution and one-use continuation.
 //!
 //! Requests combine proposed work with checked configuration identity. They
 //! grant no approval, freshness, endpoint evidence or signing authority.
+//! Shared checks bind policies, endpoints, decisions, witnesses and final proofs
+//! to protected checked contexts in both builds. Audit evidence cannot be dated
+//! after resolution; enablement must agree with the signed policy before mint.
 //! Execution and receipt production remain concrete mainnet operations.
 //!
 //! Public type controls (no execution or receipt production):
@@ -968,17 +971,28 @@ pub fn consume_soroban_intent(
 /// authenticated x402 payment.
 ///
 /// The checks run in this order: the clock; both consumers are
-/// [`MainnetConsumer::X402Authenticated`]; the policy has a mainnet body
-/// bound to the context's profile and the enablement; the intent is for the
-/// mainnet network id and its digest encodes; under an approval, the
-/// approval is the profile's, for mainnet, of the x402 kind, for the
-/// authenticated subject over the intent digest and the message's home
-/// domain, created no later than now and not expired; under a policy
-/// authority, the authority names the profile, mainnet, and the verified
-/// policy, governs past now, and its authenticated x402 scope names the
-/// message's home domain; the audit lease is the profile's and fresh. The
-/// mint then records a zero-value message record with no holds and no
-/// parent. The resolver evaluates no policy and makes no network request.
+/// [`MainnetConsumer::X402Authenticated`]; the policy has a protected body
+/// bound to the context's profile, the enablement's sequence, and
+/// loader-checked protected policy scope on the checked chain; the intent is
+/// for the context's network id and its digest encodes; under an approval,
+/// the approval names the context's profile, checked chain, and verified
+/// policy digest, has the x402 kind and the authenticated subject over the
+/// intent digest and the message's home domain, was created no later than now
+/// and is not expired, its bound policy authority names the profile, chain,
+/// and verified policy digest and sequence and is valid at now with an
+/// authenticated x402 scope naming the message's home domain, and the durable
+/// approval facts exist, are live and unrevoked, and agree with the witness
+/// and named operation; under a policy authority, the authority names the
+/// profile, chain, and verified policy digest and sequence, is valid at now,
+/// and its authenticated x402 scope names the message's home domain; the
+/// audit lease is for the profile and fresh (an audit older than 120 seconds
+/// or dated after resolution refuses as `AuditStale`); then enablement
+/// agreement verifies that the context authority, stored primary RPC URL,
+/// enablement primary host, and signed policy primary host agree and that the
+/// enablement's installation nonce digest, oracle host, fee cap, optional
+/// authorization TTL, and optional cross-check thresholds match the signed
+/// body. The mint then records a zero-value message record with no holds and
+/// no parent. The resolver evaluates no policy and makes no network request.
 ///
 /// # Errors
 /// Returns a logged authorization refusal: the first failed check, or the
@@ -1223,76 +1237,46 @@ fn report_detail<T>(
     result
 }
 
-#[cfg(feature = "mainnet-write")]
-mod enabled {
-    use super::super::authority::PolicyAuthority;
-    use super::super::restriction::ToolsetRestriction;
+/// Shared admission and final checks bind evidence to a checked protected chain without minting authority.
+mod checks {
     use super::super::{
-        AccountingRefusal, AuthorizationDomain, MainnetPrecondition as P, RecomputedFacts,
-        authorization::{SorobanIntentInner, SubmitInner, TxSignInner},
-        digest::{BindingFacts, content_digest, entries_digest},
-        mint,
-        refusal::require,
+        AccountingRefusal, MainnetPrecondition as P,
+        authority::PolicyAuthority,
+        refusal::{MainnetAuthorizationError::Refused as refused, require},
     };
     use super::*;
     use crate::{
-        account::fetch_account,
         endpoint_identity::EndpointIdentity,
         keyring::EnrolledRole,
-        policy_state::{
-            ApprovalStatus, ConsumptionBinding, DomainBinding, FloorSource, FloorSourceError,
-            MintAuthority, MintRequest, NativeReservation, floor_rule_matches, uncovered_floor_use,
-        },
-        policy_view::AccountViewAdapter,
+        policy_state::{ApprovalStatus, uncovered_floor_use},
     };
-    use stellar_agent_core::mainnet::decision::AuthorityScope;
-    use stellar_agent_core::profile::caip2::Caip2;
     use stellar_agent_core::{
         approval::{
-            store::governing_ttl_ms,
-            subject::{
-                SubjectKind, approval_subject_classic, approval_subject_x402,
-                approval_subject_x402_authenticated, root_invocation_digest, soroban_intent_digest,
-            },
-            witness::{ApprovalDisposition, ApprovalFacts, ApprovalWitness, ApprovedKind},
+            subject::SubjectKind,
+            witness::{ApprovalDisposition, ApprovalFacts, ApprovalWitness},
         },
-        asset_id::CanonicalAsset,
         cross_check::{
             CrossCheckRequirement, CrossCheckSkip, CrossCheckValue, ThresholdSet,
             cross_check_requirement_for_requirements,
         },
-        envelope_decode::{MemoKind, decode_authoritative_args, payment_memo_shape},
-        error::{FeeSource, NetworkError, WalletError, WitnessUnavailableReason},
+        error::{NetworkError, WalletError, WitnessUnavailableReason},
         mainnet::{enablement::normalize_endpoint_host, verified_policy::MainnetBody},
         policy::{
-            Decision, DenyReason, Evaluation, McpToolRegistration, PolicyEngine, PolicyError,
-            PolicyEvaluationInputs, PolicyEvaluationSnapshot, ToolDescriptor, ToolValueKind,
-            v1::{
-                AccountReservesView, ActionKind, PolicyEngineV1, PolicyStateStore, ValueClass,
-                ValueLeg, criteria::state_store::WindowEntry, value::derive_value_class,
-            },
+            Decision, DenyReason, Evaluation, McpToolRegistration, PolicyError, ToolDescriptor,
+            ToolValueKind,
+            v1::{AccountReservesView, PolicyEngineV1, ValueClass},
         },
-        profile::schema::same_provider_host,
-    };
-    use stellar_xdr::{
-        HostFunction, OperationBody, ReadXdr as _, ScAddress, ScVal, SorobanAuthorizedFunction,
-        TransactionEnvelope,
+        profile::{caip2::Caip2, schema::same_provider_host},
     };
 
-    fn refused(p: P) -> MainnetAuthorizationError {
-        MainnetAuthorizationError::Refused(p)
-    }
-    fn now() -> Result<u64, MainnetAuthorizationError> {
-        crate::clock::now_ms().map_err(|_| refused(P::ClockUnavailable))
-    }
-    fn decode(text: &str, p: P) -> Result<TransactionEnvelope, MainnetAuthorizationError> {
-        TransactionEnvelope::from_xdr_base64(
-            text,
-            stellar_agent_xdr_limits::untrusted_decode_limits(text.len()),
-        )
-        .map_err(|_| refused(p))
-    }
-    fn descriptor(name: &'static str) -> ToolDescriptor {
+    #[allow(
+        dead_code,
+        reason = "shared admission for classic transaction resolution"
+    )]
+    pub(super) fn descriptor<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        name: &'static str,
+    ) -> ToolDescriptor {
         let mut tool = ToolDescriptor::from_registration(&McpToolRegistration {
             name,
             destructive_hint: true,
@@ -1300,17 +1284,19 @@ mod enabled {
             chain_id_required: true,
             value_kind: ToolValueKind::MovesValue,
         });
-        tool.chain_id = "stellar:mainnet".to_owned();
+        tool.chain_id = context.chain().caip2_str().to_owned();
         tool
     }
-    fn policy_body<'a>(
-        context: &MainnetWriteContext,
+    #[allow(
+        dead_code,
+        reason = "shared admission for classic transaction resolution"
+    )]
+    pub(super) fn policy_body<'a, C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
         policy: &'a VerifiedPolicy,
         enablement: &EnablementRecord,
     ) -> Result<&'a MainnetBody, MainnetAuthorizationError> {
-        let body = policy
-            .mainnet()
-            .ok_or_else(|| refused(P::PolicyNotMainnet))?;
+        let body = policy.mainnet().ok_or(refused(P::PolicyNotMainnet))?;
         require(
             context.profile_name() == body.profile
                 && context.profile_name() == enablement.profile(),
@@ -1320,32 +1306,62 @@ mod enabled {
             enablement.policy_sequence() == policy.sequence(),
             P::EnablementSequenceMismatch,
         )?;
+        let scope = policy
+            .checked_requirements()
+            .filter(|scope| scope.is_protected())
+            .ok_or(refused(P::PolicyNotMainnet))?;
+        require(scope.chain() == context.chain(), P::ChainMismatch)?;
         Ok(body)
     }
-    async fn endpoint(
-        context: &MainnetWriteContext,
+    /// Probes the endpoint strictly before `deadline` and checks authority and primary-host agreement.
+    ///
+    /// Refuses with `EndpointUnavailable` when `deadline` has already passed before the probe starts
+    /// or passes before its answer is used.
+    #[allow(
+        dead_code,
+        reason = "shared admission for classic transaction resolution"
+    )]
+    pub(super) async fn endpoint<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
         client: &StellarRpcClient,
         deadline: tokio::time::Instant,
         enablement: &EnablementRecord,
     ) -> Result<EndpointIdentity, MainnetAuthorizationError> {
-        let identity = client
-            .mainnet_endpoint_identity(deadline)
-            .await
-            .map_err(|error| {
-                refused(match error {
-                    WalletError::Network(NetworkError::UnsupportedProtocolVersion { .. }) => {
-                        P::EndpointProtocolUnsupported
-                    }
-                    WalletError::Network(NetworkError::EndpointNetworkMismatch { .. }) => {
-                        P::EndpointNotMainnet
-                    }
-                    _ => P::EndpointUnavailable,
-                })
-            })?;
+        let identity = crate::operational::await_before_deadline(
+            deadline,
+            client.probe_endpoint(context.profile().protection_requirements(), deadline),
+        )
+        .await
+        .ok_or(refused(P::EndpointUnavailable))?
+        .map_err(|error| {
+            refused(match error {
+                WalletError::Network(NetworkError::UnsupportedProtocolVersion { .. }) => {
+                    P::EndpointProtocolUnsupported
+                }
+                WalletError::Network(
+                    NetworkError::EndpointNetworkMismatch { .. }
+                    | NetworkError::MainnetWriteForbidden,
+                ) => P::EndpointNotMainnet,
+                _ => P::EndpointUnavailable,
+            })
+        })?;
         require(
             identity.authority() == context.authority(),
             P::EndpointAuthority,
         )?;
+        host_agreement(context, enablement)?;
+        Ok(identity)
+    }
+
+    /// Compares the enabled primary host with the checked snapshot's authority and URL.
+    #[allow(
+        dead_code,
+        reason = "shared admission for classic transaction resolution"
+    )]
+    pub(super) fn host_agreement<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        enablement: &EnablementRecord,
+    ) -> Result<(), MainnetAuthorizationError> {
         let host = normalize_endpoint_host(context.authority())
             .map_err(|_| refused(P::EnablementHostMismatch))?;
         let stored = normalize_endpoint_host(&context.profile().rpc_url)
@@ -1353,8 +1369,7 @@ mod enabled {
         require(
             enablement.endpoint_host() == host && host == stored,
             P::EnablementHostMismatch,
-        )?;
-        Ok(identity)
+        )
     }
 
     /// The value the resolver sizes, from its own evaluation.
@@ -1366,7 +1381,11 @@ mod enabled {
     /// except that an account denial keeps its reason under either authority.
     /// A permitting decision whose rule carries a balance floor refuses as
     /// [`uncovered_floor_use`] states for the evaluated `account_view`.
-    fn check_evaluation(
+    #[allow(
+        dead_code,
+        reason = "shared admission for classic transaction resolution"
+    )]
+    pub(super) fn check_evaluation(
         engine: &PolicyEngineV1,
         evaluation: &Evaluation,
         authority: &MainnetAuthority<'_>,
@@ -1401,6 +1420,405 @@ mod enabled {
         }
     }
 
+    /// The refusal of an engine error: an accounting error keeps its code.
+    #[allow(
+        dead_code,
+        reason = "shared admission for classic transaction resolution"
+    )]
+    pub(super) fn engine_refusal(error: &PolicyError) -> MainnetAuthorizationError {
+        match error {
+            PolicyError::AccountingOverflow => {
+                MainnetAuthorizationError::Accounting(AccountingRefusal::Overflow)
+            }
+            PolicyError::AccountingInvalid => {
+                MainnetAuthorizationError::Accounting(AccountingRefusal::Invalid)
+            }
+            _ => refused(P::PolicyEvaluationFailed),
+        }
+    }
+
+    /// The checks a policy authority must pass at `now`: it names the
+    /// context's profile and chain and the verified policy's digest and
+    /// sequence, and its governing end lies after `now`.
+    #[allow(
+        dead_code,
+        reason = "shared admission for classic transaction resolution"
+    )]
+    pub(super) fn check_policy_authority<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        policy: &VerifiedPolicy,
+        authority: &PolicyAuthority,
+        now: u64,
+    ) -> Result<(), MainnetAuthorizationError> {
+        require(
+            authority.profile() == context.profile_name(),
+            P::ProfileMismatch,
+        )?;
+        require(
+            authority.chain_id().parse::<Caip2>().ok() == Some(context.chain()),
+            P::ChainMismatch,
+        )?;
+        require(
+            authority.policy_digest() == policy.digest(),
+            P::PolicyDigest,
+        )?;
+        require(
+            authority.policy_sequence() == policy.sequence(),
+            P::PolicySequence,
+        )?;
+        require(authority.evaluated_at_ms() <= now, P::NotYetValid)?;
+        require(now < authority.governing_until_ms(), P::Expired)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "shared admission for classic transaction resolution"
+    )]
+    pub(super) fn witness<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        body: &MainnetBody,
+        value: CrossCheckValue<'_>,
+        memo: bool,
+        content: [u8; 32],
+        witness: Option<&CrossCheckWitness>,
+    ) -> Result<(), MainnetAuthorizationError> {
+        let thresholds = ThresholdSet::from_profile_and_signed(
+            context.profile(),
+            body.cross_check_thresholds.as_ref(),
+        );
+        let requirement = cross_check_requirement_for_requirements(
+            context.profile().protection_requirements(),
+            value,
+            &thresholds,
+            context.profile().oracle_provider_url.is_some(),
+            memo,
+        )
+        .map_err(|error| {
+            refused(match error {
+                NetworkError::WitnessUnavailable {
+                    reason: WitnessUnavailableReason::NoThresholdForAsset { .. },
+                } => P::WitnessThresholdMissing,
+                _ => P::WitnessOracleMissing,
+            })
+        })?;
+        match requirement {
+            CrossCheckRequirement::Required => require(witness.is_some(), P::WitnessRequired)?,
+            CrossCheckRequirement::Skipped(CrossCheckSkip::NoThresholdForAsset) => {
+                return Err(refused(P::WitnessThresholdMissing));
+            }
+            CrossCheckRequirement::Skipped(CrossCheckSkip::OracleNotConfigured) => {
+                return Err(refused(P::WitnessOracleMissing));
+            }
+            CrossCheckRequirement::NotRequired => {}
+        }
+        if let Some(witness) = witness {
+            require(witness.subject() == Some(content), P::WitnessSubject)?;
+            require(
+                !same_provider_host(witness.authority(), context.authority()),
+                P::WitnessSameHost,
+            )?;
+            // The signed oracle host, not the profile's URL, names the only
+            // oracle whose witness a protected signature accepts.
+            require(
+                normalize_endpoint_host(witness.authority())
+                    .is_ok_and(|host| host == body.oracle_host),
+                P::WitnessOracleUnbound,
+            )?;
+        }
+        Ok(())
+    }
+    /// The authority, audit and signer checks every signing resolution ends
+    /// with. An approval must approve `subject` as `kind` for the context's
+    /// profile, actual chain and the verified policy, and be live at `now`.
+    /// Envelope proofs live at most `rule_ttl_ms`, the shortest lifetime the
+    /// evaluated rules permit; intent proofs keep their execution expiry.
+    /// A policy authority passes
+    /// [`check_policy_authority`]; the subject and kind are bound by the
+    /// authorization it mints.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "authority, audit and signer checks share one clock and context"
+    )]
+    #[allow(dead_code, reason = "shared checks for classic transaction resolution")]
+    pub(super) fn final_checks<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        policy: &VerifiedPolicy,
+        authority: &MainnetAuthority<'_>,
+        subject: [u8; 32],
+        kind: ApprovedKind,
+        rule_ttl_ms: u64,
+        audit: &AuditReadiness,
+        signer: &EnrolledSigner,
+        now: u64,
+        store: &PersistedWindowStore,
+        operation: Option<OperationLink>,
+    ) -> Result<(), MainnetAuthorizationError> {
+        match authority {
+            MainnetAuthority::Approval(approval) => {
+                let facts = ApprovalStatus::new(store, context.profile())
+                    .facts_by_nonce(approval.witness().nonce())
+                    .map_err(crate::mainnet::refusal::store_error)?;
+                check_approval_facts(
+                    facts.as_ref(),
+                    approval.witness(),
+                    operation.map(|link| link.operation_id),
+                    now,
+                )?;
+                approval_checks(
+                    context,
+                    policy,
+                    approval.witness(),
+                    subject,
+                    kind,
+                    rule_ttl_ms,
+                    now,
+                )?;
+                check_policy_authority(context, policy, approval.bound(), now)?;
+            }
+            MainnetAuthority::Policy(authority) => {
+                check_policy_authority(context, policy, authority, now)?;
+            }
+        }
+        check_audit(context, audit, now)?;
+        require(signer.role() == EnrolledRole::Agent, P::SignerRoleMismatch)?;
+        require(
+            signer.seed_entry() == context.signer_coordinate(),
+            P::SignerCoordinateMismatch,
+        )
+    }
+
+    /// Compares a witness with the retained consent after ordered state checks.
+    ///
+    /// A missing record refuses `ApprovalNotFound`, so no approval admits on
+    /// inbox material alone. A revoked record refuses `ApprovalRevoked`, also
+    /// for the payment that continues a used message proof of the record.
+    #[allow(dead_code, reason = "shared checks for classic transaction resolution")]
+    pub(super) fn check_approval_facts(
+        facts: Option<&ApprovalFacts>,
+        approval: &ApprovalWitness,
+        operation: Option<crate::policy_state::OperationId>,
+        now: u64,
+    ) -> Result<(), MainnetAuthorizationError> {
+        let facts = facts.ok_or(refused(P::ApprovalNotFound))?;
+        let record = facts.record();
+        let same_operation = operation.is_some_and(|id| *id.as_bytes() == record.operation_id);
+        require(
+            record.disposition != ApprovalDisposition::Revoked,
+            P::ApprovalRevoked,
+        )?;
+        if record.disposition == ApprovalDisposition::Consumed {
+            require(same_operation, P::ApprovalNonceReused)?;
+        }
+        let Some(consent) = &record.consent else {
+            return Err(refused(if now < record.expires_at_ms {
+                P::ApprovalConsentMissing
+            } else {
+                P::ApprovalExpired
+            }));
+        };
+        let end = if record.subject_kind == SubjectKind::EnvelopeText {
+            consent.execution_expires_at_ms.min(record.expires_at_ms)
+        } else {
+            consent.execution_expires_at_ms
+        };
+        require(
+            now >= consent.consent_at_ms && now < end,
+            P::ApprovalExpired,
+        )?;
+        let payload = consent
+            .payload
+            .as_ref()
+            .ok_or(refused(P::ApprovalExpired))?;
+        require(same_operation, P::ApprovalNonceReused)?;
+        require(approval.nonce() == record.nonce, P::ApprovalNonce)?;
+        require(approval.kind() == record.kind, P::ApprovalKindMismatch)?;
+        require(
+            approval.subject() == record.subject,
+            P::ApprovalSubjectMismatch,
+        )?;
+        require(
+            approval.created_at_ms() == record.created_at_ms
+                && approval.expires_at_ms() == record.expires_at_ms,
+            P::ApprovalExpiry,
+        )?;
+        require(
+            payload.receipt.policy_digest_hex()
+                == stellar_agent_core::hex::encode(&approval.policy_digest()),
+            P::ApprovalPolicyMismatch,
+        )?;
+        require(
+            approval.presence_receipt_digest() == consent.receipt_sha256,
+            P::ApprovalReceiptMismatch,
+        )
+    }
+
+    /// The checks an approval witness must pass under [`final_checks`].
+    #[allow(dead_code, reason = "shared checks for classic transaction resolution")]
+    pub(super) fn approval_checks<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        policy: &VerifiedPolicy,
+        approval: &stellar_agent_core::approval::witness::ApprovalWitness,
+        subject: [u8; 32],
+        kind: ApprovedKind,
+        rule_ttl_ms: u64,
+        now: u64,
+    ) -> Result<(), MainnetAuthorizationError> {
+        approval_scope(context, policy, approval)?;
+        require(approval.subject() == subject, P::ApprovalSubjectMismatch)?;
+        require(approval.kind() == kind, P::ApprovalKindMismatch)?;
+        require(approval.created_at_ms() <= now, P::NotYetValid)?;
+        if approval.subject_kind() == SubjectKind::IntentDigest {
+            return require(now < approval.execution_expires_at_ms(), P::ApprovalExpired);
+        }
+        require(now < approval.expires_at_ms(), P::ApprovalExpired)?;
+        let lifetime = approval
+            .expires_at_ms()
+            .checked_sub(approval.created_at_ms())
+            .ok_or(refused(P::ApprovalTtlExceedsRule))?;
+        require(lifetime <= rule_ttl_ms, P::ApprovalTtlExceedsRule)
+    }
+
+    /// Binds current-policy consent to the checked profile and actual chain.
+    #[allow(dead_code, reason = "shared checks for message authorization")]
+    pub(super) fn approval_scope<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        policy: &VerifiedPolicy,
+        approval: &ApprovalWitness,
+    ) -> Result<(), MainnetAuthorizationError> {
+        require(
+            approval.profile() == context.profile_name(),
+            P::ApprovalProfileMismatch,
+        )?;
+        require(
+            approval.chain() == context.chain(),
+            P::ApprovalChainMismatch,
+        )?;
+        // The consent names the owner-signed policy whose credential it was
+        // verified against; an authorization minted under any other policy
+        // would carry a consent that policy never admitted.
+        require(
+            approval.policy_digest() == policy.digest(),
+            P::ApprovalPolicyMismatch,
+        )?;
+        Ok(())
+    }
+
+    /// Audit evidence must name this profile, not be dated after resolution, and be at most 120 seconds old.
+    #[allow(dead_code, reason = "shared checks for message authorization")]
+    pub(super) fn check_audit<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        audit: &AuditReadiness,
+        now: u64,
+    ) -> Result<(), MainnetAuthorizationError> {
+        require(
+            audit.profile() == context.profile_name(),
+            P::AuditProfileMismatch,
+        )?;
+        require(
+            now.checked_sub(audit.verified_at_ms())
+                .is_some_and(|age| age <= MAINNET_AUDIT_READINESS_TTL_SECONDS * 1000),
+            P::AuditStale,
+        )
+    }
+
+    /// Separately loaded enablement and signed policy must agree before mint.
+    #[allow(dead_code, reason = "shared checks for message authorization")]
+    pub(super) fn enablement_agreement<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        body: &MainnetBody,
+        enablement: &EnablementRecord,
+    ) -> Result<(), MainnetAuthorizationError> {
+        host_agreement(context, enablement)?;
+        require(
+            enablement.endpoint_host() == body.endpoint_host,
+            P::EnablementHostMismatch,
+        )?;
+        require(
+            enablement.nonce_digest() == &body.installation_nonce_sha256,
+            P::EnablementMismatch,
+        )?;
+        require(
+            enablement.oracle_host() == body.oracle_host,
+            P::EnablementMismatch,
+        )?;
+        require(
+            enablement.fee_cap() == body.classic_max_fee_per_op_stroops,
+            P::EnablementMismatch,
+        )?;
+        require(
+            enablement.authorization_ttl() == body.authorization_ttl_seconds,
+            P::EnablementMismatch,
+        )?;
+        require(
+            enablement.thresholds() == body.cross_check_thresholds.as_ref(),
+            P::EnablementMismatch,
+        )
+    }
+}
+
+#[cfg(feature = "mainnet-write")]
+mod enabled {
+    use super::super::restriction::ToolsetRestriction;
+    use super::super::{
+        AccountingRefusal, AuthorizationDomain, MainnetPrecondition as P, RecomputedFacts,
+        authorization::{SorobanIntentInner, SubmitInner, TxSignInner},
+        digest::{BindingFacts, content_digest, entries_digest},
+        mint,
+        refusal::require,
+    };
+    use super::checks::*;
+    use super::*;
+    use crate::{
+        account::fetch_account,
+        endpoint_identity::EndpointIdentity,
+        policy_state::{
+            ApprovalStatus, ConsumptionBinding, DomainBinding, FloorSource, FloorSourceError,
+            MintAuthority, MintRequest, NativeReservation, floor_rule_matches,
+        },
+        policy_view::AccountViewAdapter,
+    };
+    use stellar_agent_core::mainnet::decision::AuthorityScope;
+    use stellar_agent_core::{
+        approval::{
+            store::governing_ttl_ms,
+            subject::{
+                approval_subject_classic, approval_subject_x402,
+                approval_subject_x402_authenticated, root_invocation_digest, soroban_intent_digest,
+            },
+            witness::ApprovedKind,
+        },
+        asset_id::CanonicalAsset,
+        cross_check::CrossCheckValue,
+        envelope_decode::{MemoKind, decode_authoritative_args, payment_memo_shape},
+        error::{FeeSource, NetworkError},
+        mainnet::verified_policy::MainnetBody,
+        policy::{
+            Evaluation, PolicyEngine, PolicyEvaluationInputs, PolicyEvaluationSnapshot,
+            ToolDescriptor,
+            v1::{
+                AccountReservesView, ActionKind, PolicyEngineV1, PolicyStateStore, ValueClass,
+                ValueLeg, criteria::state_store::WindowEntry, value::derive_value_class,
+            },
+        },
+    };
+    use stellar_xdr::{
+        HostFunction, OperationBody, ReadXdr as _, ScAddress, ScVal, SorobanAuthorizedFunction,
+        TransactionEnvelope,
+    };
+
+    fn refused(p: P) -> MainnetAuthorizationError {
+        MainnetAuthorizationError::Refused(p)
+    }
+    fn now() -> Result<u64, MainnetAuthorizationError> {
+        crate::clock::now_ms().map_err(|_| refused(P::ClockUnavailable))
+    }
+    fn decode(text: &str, p: P) -> Result<TransactionEnvelope, MainnetAuthorizationError> {
+        TransactionEnvelope::from_xdr_base64(
+            text,
+            stellar_agent_xdr_limits::untrusted_decode_limits(text.len()),
+        )
+        .map_err(|_| refused(p))
+    }
     /// The refusal of a floor source that could not be read: the account read
     /// fails as unavailable, and the projection keeps its store refusal.
     fn floor_refusal(error: FloorSourceError) -> MainnetAuthorizationError {
@@ -1449,48 +1867,6 @@ mod enabled {
         })
     }
 
-    /// The refusal of an engine error: an accounting error keeps its code.
-    fn engine_refusal(error: &PolicyError) -> MainnetAuthorizationError {
-        match error {
-            PolicyError::AccountingOverflow => {
-                MainnetAuthorizationError::Accounting(AccountingRefusal::Overflow)
-            }
-            PolicyError::AccountingInvalid => {
-                MainnetAuthorizationError::Accounting(AccountingRefusal::Invalid)
-            }
-            _ => refused(P::PolicyEvaluationFailed),
-        }
-    }
-
-    /// The checks a policy authority must pass at `now`: it names the
-    /// context's profile and chain and the verified policy's digest and
-    /// sequence, and its governing end lies after `now`.
-    fn check_policy_authority(
-        context: &MainnetWriteContext,
-        policy: &VerifiedPolicy,
-        authority: &PolicyAuthority,
-        now: u64,
-    ) -> Result<(), MainnetAuthorizationError> {
-        require(
-            authority.profile() == context.profile_name(),
-            P::ProfileMismatch,
-        )?;
-        require(
-            authority.chain_id().parse::<Caip2>().ok() == Some(context.chain()),
-            P::ChainMismatch,
-        )?;
-        require(
-            authority.policy_digest() == policy.digest(),
-            P::PolicyDigest,
-        )?;
-        require(
-            authority.policy_sequence() == policy.sequence(),
-            P::PolicySequence,
-        )?;
-        require(authority.evaluated_at_ms() <= now, P::NotYetValid)?;
-        require(now < authority.governing_until_ms(), P::Expired)
-    }
-
     /// The authority a mint records.
     fn mint_authority(authority: &MainnetAuthority<'_>) -> MintAuthority {
         match authority {
@@ -1509,228 +1885,6 @@ mod enabled {
             MainnetAuthority::Approval(approval) => approval.witness().fact_digest(),
             MainnetAuthority::Policy(policy) => policy.binding().digest(),
         }
-    }
-    fn witness(
-        context: &MainnetWriteContext,
-        body: &MainnetBody,
-        value: CrossCheckValue<'_>,
-        memo: bool,
-        content: [u8; 32],
-        witness: Option<&CrossCheckWitness>,
-    ) -> Result<(), MainnetAuthorizationError> {
-        let thresholds = ThresholdSet::from_profile_and_signed(
-            context.profile(),
-            body.cross_check_thresholds.as_ref(),
-        );
-        let requirement = cross_check_requirement_for_requirements(
-            context.profile().protection_requirements(),
-            value,
-            &thresholds,
-            context.profile().oracle_provider_url.is_some(),
-            memo,
-        )
-        .map_err(|error| {
-            refused(match error {
-                NetworkError::WitnessUnavailable {
-                    reason: WitnessUnavailableReason::NoThresholdForAsset { .. },
-                } => P::WitnessThresholdMissing,
-                _ => P::WitnessOracleMissing,
-            })
-        })?;
-        match requirement {
-            CrossCheckRequirement::Required => require(witness.is_some(), P::WitnessRequired)?,
-            CrossCheckRequirement::Skipped(CrossCheckSkip::NoThresholdForAsset) => {
-                return Err(refused(P::WitnessThresholdMissing));
-            }
-            CrossCheckRequirement::Skipped(CrossCheckSkip::OracleNotConfigured) => {
-                return Err(refused(P::WitnessOracleMissing));
-            }
-            CrossCheckRequirement::NotRequired => {}
-        }
-        if let Some(witness) = witness {
-            require(witness.subject() == Some(content), P::WitnessSubject)?;
-            require(
-                !same_provider_host(witness.authority(), context.authority()),
-                P::WitnessSameHost,
-            )?;
-            // The signed oracle host, not the profile's URL, names the only
-            // oracle whose witness a mainnet signature accepts.
-            require(
-                normalize_endpoint_host(witness.authority())
-                    .is_ok_and(|host| host == body.oracle_host),
-                P::WitnessOracleUnbound,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// The authority, audit and signer checks every signing resolution ends
-    /// with. An approval must approve `subject` as `kind` for the context's
-    /// profile, mainnet and the verified policy, be live at `now`, and live
-    /// at most `rule_ttl_ms`, the shortest lifetime the evaluated rules
-    /// permit. A policy authority passes
-    /// [`check_policy_authority`]; the subject and kind are bound by the
-    /// authorization it mints.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "authority, audit and signer checks share one clock and context"
-    )]
-    pub(super) fn final_checks(
-        context: &MainnetWriteContext,
-        policy: &VerifiedPolicy,
-        authority: &MainnetAuthority<'_>,
-        subject: [u8; 32],
-        kind: ApprovedKind,
-        rule_ttl_ms: u64,
-        audit: &AuditReadiness,
-        signer: &EnrolledSigner,
-        now: u64,
-        store: &PersistedWindowStore,
-        operation: Option<OperationLink>,
-    ) -> Result<(), MainnetAuthorizationError> {
-        match authority {
-            MainnetAuthority::Approval(approval) => {
-                let facts = ApprovalStatus::new(store, context.profile())
-                    .facts_by_nonce(approval.witness().nonce())
-                    .map_err(crate::mainnet::refusal::store_error)?;
-                check_approval_facts(
-                    facts.as_ref(),
-                    approval.witness(),
-                    operation.map(|link| link.operation_id),
-                    now,
-                )?;
-                approval_checks(
-                    context,
-                    policy,
-                    approval.witness(),
-                    subject,
-                    kind,
-                    rule_ttl_ms,
-                    now,
-                )?;
-                check_policy_authority(context, policy, approval.bound(), now)?;
-            }
-            MainnetAuthority::Policy(authority) => {
-                check_policy_authority(context, policy, authority, now)?;
-            }
-        }
-        require(
-            audit.profile() == context.profile_name(),
-            P::AuditProfileMismatch,
-        )?;
-        require(audit_is_fresh(audit, now), P::AuditStale)?;
-        require(signer.role() == EnrolledRole::Agent, P::SignerRoleMismatch)?;
-        require(
-            signer.seed_entry() == context.signer_coordinate(),
-            P::SignerCoordinateMismatch,
-        )
-    }
-
-    /// Returns true when `audit` was verified at or before `now` and within
-    /// [`MAINNET_AUDIT_READINESS_TTL_SECONDS`].
-    fn audit_is_fresh(audit: &AuditReadiness, now: u64) -> bool {
-        now.checked_sub(audit.verified_at_ms())
-            .is_some_and(|age| age <= MAINNET_AUDIT_READINESS_TTL_SECONDS * 1000)
-    }
-
-    /// Compares a witness with the retained consent after ordered state checks.
-    ///
-    /// A missing record refuses `ApprovalNotFound`, so no approval admits on
-    /// inbox material alone. A revoked record refuses `ApprovalRevoked`, also
-    /// for the payment that continues a used message proof of the record.
-    pub(super) fn check_approval_facts(
-        facts: Option<&ApprovalFacts>,
-        approval: &ApprovalWitness,
-        operation: Option<crate::policy_state::OperationId>,
-        now: u64,
-    ) -> Result<(), MainnetAuthorizationError> {
-        let facts = facts.ok_or_else(|| refused(P::ApprovalNotFound))?;
-        let record = facts.record();
-        let same_operation = operation.is_some_and(|id| *id.as_bytes() == record.operation_id);
-        require(
-            record.disposition != ApprovalDisposition::Revoked,
-            P::ApprovalRevoked,
-        )?;
-        if record.disposition == ApprovalDisposition::Consumed {
-            require(same_operation, P::ApprovalNonceReused)?;
-        }
-        let Some(consent) = &record.consent else {
-            return Err(refused(if now < record.expires_at_ms {
-                P::ApprovalConsentMissing
-            } else {
-                P::ApprovalExpired
-            }));
-        };
-        let end = if record.subject_kind == SubjectKind::EnvelopeText {
-            consent.execution_expires_at_ms.min(record.expires_at_ms)
-        } else {
-            consent.execution_expires_at_ms
-        };
-        require(
-            now >= consent.consent_at_ms && now < end,
-            P::ApprovalExpired,
-        )?;
-        let payload = consent
-            .payload
-            .as_ref()
-            .ok_or_else(|| refused(P::ApprovalExpired))?;
-        require(same_operation, P::ApprovalNonceReused)?;
-        require(approval.nonce() == record.nonce, P::ApprovalNonce)?;
-        require(approval.kind() == record.kind, P::ApprovalKindMismatch)?;
-        require(
-            approval.subject() == record.subject,
-            P::ApprovalSubjectMismatch,
-        )?;
-        require(
-            approval.created_at_ms() == record.created_at_ms
-                && approval.expires_at_ms() == record.expires_at_ms,
-            P::ApprovalExpiry,
-        )?;
-        require(
-            payload.receipt.policy_digest_hex()
-                == stellar_agent_core::hex::encode(&approval.policy_digest()),
-            P::ApprovalPolicyMismatch,
-        )?;
-        require(
-            approval.presence_receipt_digest() == consent.receipt_sha256,
-            P::ApprovalReceiptMismatch,
-        )
-    }
-
-    /// The checks an approval witness must pass under [`final_checks`].
-    pub(super) fn approval_checks(
-        context: &MainnetWriteContext,
-        policy: &VerifiedPolicy,
-        approval: &stellar_agent_core::approval::witness::ApprovalWitness,
-        subject: [u8; 32],
-        kind: ApprovedKind,
-        rule_ttl_ms: u64,
-        now: u64,
-    ) -> Result<(), MainnetAuthorizationError> {
-        require(
-            approval.profile() == context.profile_name(),
-            P::ApprovalProfileMismatch,
-        )?;
-        require(approval.chain().is_mainnet(), P::ApprovalChainMismatch)?;
-        // The consent names the owner-signed policy whose credential it was
-        // verified against; an authorization minted under any other policy
-        // would carry a consent that policy never admitted.
-        require(
-            approval.policy_digest() == policy.digest(),
-            P::ApprovalPolicyMismatch,
-        )?;
-        require(approval.subject() == subject, P::ApprovalSubjectMismatch)?;
-        require(approval.kind() == kind, P::ApprovalKindMismatch)?;
-        require(approval.created_at_ms() <= now, P::NotYetValid)?;
-        if approval.subject_kind() == SubjectKind::IntentDigest {
-            return require(now < approval.execution_expires_at_ms(), P::ApprovalExpired);
-        }
-        require(now < approval.expires_at_ms(), P::ApprovalExpired)?;
-        let lifetime = approval
-            .expires_at_ms()
-            .checked_sub(approval.created_at_ms())
-            .ok_or_else(|| refused(P::ApprovalTtlExceedsRule))?;
-        require(lifetime <= rule_ttl_ms, P::ApprovalTtlExceedsRule)
     }
     #[allow(
         clippy::too_many_arguments,
@@ -1851,7 +2005,7 @@ mod enabled {
                     )
                     .map_err(|error| engine_refusal(&error))
             };
-            let outer = descriptor("stellar_toolset_invoke");
+            let outer = descriptor(self.context, "stellar_toolset_invoke");
             let routed = evaluate(routed, args)?;
             let outer_evaluation = evaluate(&outer, &outer_args)?;
             Ok((routed, (outer, outer_evaluation)))
@@ -2008,7 +2162,7 @@ mod enabled {
             now,
         )
         .await?;
-        let descriptor = descriptor(policy_tool);
+        let descriptor = descriptor(req.context, policy_tool);
         let engine = req.policy.engine();
         let floor = if floor_rule_matches(&engine, &descriptor) {
             Some(
@@ -2160,6 +2314,7 @@ mod enabled {
                 P::DeadlineTooFar,
             )?;
         }
+        enablement_agreement(req.context, body, req.enablement)?;
         let mut request = request(
             req.context,
             DomainBinding::Transaction {
@@ -2340,11 +2495,14 @@ mod enabled {
             destination: Some(address_string(to)?),
         });
         // The policy evaluates the rule of the tool the operator approved.
-        let descriptor = descriptor(if authenticated.is_some() {
-            "stellar_x402_authenticated_payment"
-        } else {
-            "stellar_x402_create_payment"
-        });
+        let descriptor = descriptor(
+            req.context,
+            if authenticated.is_some() {
+                "stellar_x402_authenticated_payment"
+            } else {
+                "stellar_x402_create_payment"
+            },
+        );
         let engine = req.policy.engine();
         let floor = if floor_rule_matches(&engine, &descriptor) {
             Some(
@@ -2410,6 +2568,7 @@ mod enabled {
             req.store,
             req.operation,
         )?;
+        enablement_agreement(req.context, body, req.enablement)?;
         let mut request = request(
             req.context,
             DomainBinding::Soroban {
@@ -2485,15 +2644,7 @@ mod enabled {
             MainnetAuthority::Approval(approval) => {
                 let bound = approval.bound();
                 let approval = approval.witness();
-                require(
-                    approval.profile() == req.context.profile_name(),
-                    P::ApprovalProfileMismatch,
-                )?;
-                require(approval.chain().is_mainnet(), P::ApprovalChainMismatch)?;
-                require(
-                    approval.policy_digest() == req.policy.digest(),
-                    P::ApprovalPolicyMismatch,
-                )?;
+                approval_scope(req.context, req.policy, approval)?;
                 require(
                     approval.kind() == ApprovedKind::X402Payment,
                     P::ApprovalKindMismatch,
@@ -2538,11 +2689,8 @@ mod enabled {
                 )?;
             }
         }
-        require(
-            req.audit.profile() == req.context.profile_name(),
-            P::AuditProfileMismatch,
-        )?;
-        require(audit_is_fresh(&req.audit, now), P::AuditStale)?;
+        check_audit(req.context, &req.audit, now)?;
+        enablement_agreement(req.context, body, req.enablement)?;
         let message = req.message;
         let request = MintRequest {
             intent_digest: None,
@@ -2823,6 +2971,14 @@ mod enabled {
 #[path = "resolve_identity_tests.rs"]
 mod identity_tests;
 
+#[cfg(test)]
+#[path = "resolve_admission_tests.rs"]
+mod admission_tests;
+
+#[cfg(test)]
+#[path = "resolve_final_tests.rs"]
+mod final_tests;
+
 #[cfg(all(test, feature = "mainnet-write"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, reason = "test assertions")]
@@ -2831,6 +2987,7 @@ mod tests {
     use stellar_agent_core::approval::witness::ApprovalWitness;
 
     include!("resolve_approval_tests.rs");
+    include!("resolve_final_mainnet_tests.rs");
 
     #[allow(
         clippy::expect_used,
@@ -5764,7 +5921,7 @@ mod tests {
         let audit = f.audit();
         let authority = f.approval_authority(&approval);
         let check = |kind| {
-            enabled::final_checks(
+            checks::final_checks(
                 &f.context,
                 &f.policy,
                 &authority,
@@ -8747,7 +8904,7 @@ mod tests {
         let governing = f.now + 60_000;
         let witness = f.approval(&f.envelope, f.now, 600_000);
         let check = |authority: &MainnetAuthority<'_>, now| {
-            enabled::final_checks(
+            checks::final_checks(
                 &f.context,
                 &f.policy,
                 authority,

@@ -20,7 +20,7 @@ crate = [
   {name = "stellar-agent-mcp", positive = 91, negative = 11, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-network", positive = 139, negative = 23, mixed = 0, cfg_attr = 4, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
+  {name = "stellar-agent-network", positive = 138, negative = 23, mixed = 0, cfg_attr = 4, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
   {name = "stellar-agent-nonce", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-pool", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-sep10", positive = 16, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
@@ -56,7 +56,7 @@ owner = [
   {change = "refusal-classification-core", treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/refusal.rs:454", "crates/stellar-agent-network/src/mainnet/refusal.rs:499"]},
   {changes = ["typed-authorization-header", "generic-authorization-representation", "authorization-claim-consume-checks"], treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/authorization.rs:355", "crates/stellar-agent-network/src/mainnet/authorization.rs:361-1465", "crates/stellar-agent-network/src/mainnet/authorization.rs:1214"]},
   {change = "authorization-claim-consume-checks", treatment = "migrate", spans = ["crates/stellar-agent-network/src/policy_state/ledger.rs:1571"]},
-  {changes = ["resolver-requests", "resolver-endpoint-policy-witness-checks", "resolver-floor-reservation-restriction", "classic-authorization-mint", "soroban-authorization-use", "message-authorization-receipts"], treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/resolve.rs:271-737"]},
+  {changes = ["resolver-requests", "resolver-endpoint-policy-witness-admission", "resolver-endpoint-policy-witness-checks", "resolver-floor-reservation-restriction", "classic-authorization-mint", "soroban-authorization-use", "message-authorization-receipts"], treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/resolve.rs:271-737"]},
   {change = "resolver-endpoint-policy-witness-checks", treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/authority.rs:64"]},
   {change = "resolver-floor-reservation-restriction", treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/restriction.rs:58", "crates/stellar-agent-network/src/mainnet/restriction.rs:110"]},
   {changes = ["refusal-classification-core", "classic-authorization-mint", "message-authorization-receipts"], treatment = "migrate", spans = ["crates/stellar-agent-network/src/mainnet/mod.rs:40"]},
@@ -227,6 +227,7 @@ ungated = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::struct IntentUseReceipt::field intent", change = "resolver-requests"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::struct IntentUseReceipt::field never", change = "resolver-requests"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::struct IntentUseReceipt::field root", change = "resolver-requests"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authority::impl ApprovalAuthority<'_>::fn bound", change = "resolver-endpoint-policy-witness-checks"},
 ]
 moved = [
   {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign", to = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},

@@ -1798,3 +1798,37 @@ async fn canonical_divergence_renders_at_the_resolver_exit() {
         assert_eq!(fx.f.wire(), before);
     }
 }
+
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_resolver_checks_final_agreement_before_begin() {
+    for future in [false, true] {
+        let fx = CanonicalFx::new(false, 900_000, str::to_owned);
+        let server = fx.f.server().await;
+        let context = fx.context(&server);
+        let client = context.primary_client().unwrap();
+        let decision = CanonicalFx::decision_for(&fx.f, 900_000, fx.f.now);
+        let authority = MainnetAuthority::from_decision(&decision, Some(&fx.witness)).unwrap();
+        let enablement = changed_fee_enablement(&fx.f);
+        let mut req = request(&fx.f, &context, &client, &authority);
+        req.operation = Some(fx.link);
+        req.enablement = &enablement;
+        if future {
+            fx.f.clock.set(fx.f.now + 1);
+            req.audit = fx.f.audit();
+            fx.f.clock.set(fx.f.now);
+        }
+        let before = fx.f.wire();
+        assert_refused(
+            resolve_canonical_tx_sign(req).await,
+            if future {
+                P::AuditStale
+            } else {
+                P::EnablementMismatch
+            },
+            &fx.f,
+            &before,
+        );
+    }
+}

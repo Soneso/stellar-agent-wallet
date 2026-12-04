@@ -265,6 +265,13 @@ impl StellarRpcClient {
         self.inner.base_url()
     }
 
+    /// The number of `getNetwork` identity probe attempts started through this client.
+    #[cfg(test)]
+    pub(crate) fn identity_requests(&self) -> usize {
+        self.identity_requests
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn with_test_transport(
         endpoint_url: &str,

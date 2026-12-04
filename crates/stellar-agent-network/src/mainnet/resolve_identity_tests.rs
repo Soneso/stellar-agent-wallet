@@ -443,6 +443,7 @@ fn resolver_continuation_types_keep_chain_and_ownership() {
 }
 
 #[test]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 fn resolver_requests_carry_checked_chain() {
     use stellar_agent_core::{

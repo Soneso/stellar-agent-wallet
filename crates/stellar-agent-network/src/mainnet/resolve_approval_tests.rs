@@ -194,12 +194,12 @@ async fn consumed_resolver_refusals_precede_expiry_for_another_operation() {
         let facts = record_facts(&f, &witness);
         let now = crate::clock::now_ms().unwrap();
         assert_eq!(
-            enabled::check_approval_facts(Some(&facts), &witness, None, now),
+            checks::check_approval_facts(Some(&facts), &witness, None, now),
             Err(MainnetAuthorizationError::Refused(P::ApprovalNonceReused)),
             "consumed nonce reuse precedes expiry: {case}"
         );
         assert_eq!(
-            enabled::check_approval_facts(Some(&facts), &witness, Some(link.operation_id), now),
+            checks::check_approval_facts(Some(&facts), &witness, Some(link.operation_id), now),
             Err(MainnetAuthorizationError::Refused(P::ApprovalExpired)),
             "the same operation keeps its expiry refusal: {case}"
         );
@@ -315,7 +315,7 @@ async fn resolver_state_matrix() {
             };
             let facts = record_facts(&f, &witness);
             assert_eq!(
-                enabled::check_approval_facts(
+                checks::check_approval_facts(
                     Some(&facts),
                     &witness,
                     operation.map(|link| link.operation_id),
@@ -364,7 +364,7 @@ async fn resolver_state_matrix() {
             if case == "consumed" {
                 let facts = record_facts(&f, &witness);
                 assert!(
-                    enabled::check_approval_facts(
+                    checks::check_approval_facts(
                         Some(&facts),
                         &witness,
                         Some(link.operation_id),
@@ -401,7 +401,7 @@ fn facts_comparisons_refuse_alone() {
     let other_link = durable_record(&f, &other, true);
     f.clock.set(other.consent_at_ms());
     assert_eq!(
-        enabled::check_approval_facts(
+        checks::check_approval_facts(
             Some(&record_facts(&f, &other)),
             &witness,
             Some(other_link.operation_id),
@@ -437,7 +437,7 @@ fn facts_comparisons_refuse_alone() {
         }
         let changed = ApprovalFacts::new(facts.profile().to_owned(), facts.chain(), record);
         assert_eq!(
-            enabled::check_approval_facts(
+            checks::check_approval_facts(
                 Some(&changed),
                 &witness,
                 Some(link.operation_id),
@@ -524,7 +524,7 @@ async fn gates_never_fall_back_to_the_inbox() {
         )
         .unwrap();
     assert_eq!(
-        enabled::final_checks(
+        checks::final_checks(
             &context,
             &f.policy,
             &authority,
@@ -579,7 +579,7 @@ async fn released_payload_refuses_as_expired() {
     let facts = record_facts(&f, &witness);
     assert!(facts.record().consent.as_ref().unwrap().payload.is_none());
     assert_eq!(
-        enabled::check_approval_facts(
+        checks::check_approval_facts(
             Some(&facts),
             &witness,
             Some(link.operation_id),
@@ -605,7 +605,7 @@ async fn released_payload_refuses_as_expired() {
     );
     revoke_record(&f, &witness);
     assert_eq!(
-        enabled::check_approval_facts(
+        checks::check_approval_facts(
             Some(&record_facts(&f, &witness)),
             &witness,
             Some(link.operation_id),
@@ -824,7 +824,7 @@ fn intent_restart_seam() {
             now,
         )
         .unwrap();
-    let check = enabled::approval_checks(
+    let check = checks::approval_checks(
         &context,
         &fx.policy,
         &witness,
@@ -854,7 +854,7 @@ fn intent_restart_seam() {
         attempt_index: 1,
     };
     assert!(
-        enabled::check_approval_facts(Some(&facts), &witness, Some(link.operation_id), now).is_ok()
+        checks::check_approval_facts(Some(&facts), &witness, Some(link.operation_id), now).is_ok()
     );
     let mint = MintRequest {
         intent_digest: Some(facts.record().intent_digest),
@@ -1073,7 +1073,7 @@ async fn missing_record_refuses_with_its_own_precondition() {
             .unwrap();
         assert!(facts.is_none(), "the nonce lookup is exact");
         assert_eq!(
-            enabled::check_approval_facts(
+            checks::check_approval_facts(
                 facts.as_ref(),
                 &recorded,
                 f.link(recorded.nonce()).map(|link| link.operation_id),
@@ -1387,7 +1387,7 @@ async fn used_parent_payment_refuses_after_revocation() {
                 f.clock.set(cap);
                 let facts = record_facts(&f, &witness);
                 assert_eq!(
-                    enabled::check_approval_facts(
+                    checks::check_approval_facts(
                         Some(&facts),
                         &witness,
                         Some(link.operation_id),
@@ -1403,7 +1403,7 @@ async fn used_parent_payment_refuses_after_revocation() {
             // record for its operation, before the mint's check.
             let facts = record_facts(&f, &witness);
             assert_eq!(
-                enabled::check_approval_facts(
+                checks::check_approval_facts(
                     Some(&facts),
                     &witness,
                     Some(link.operation_id),
