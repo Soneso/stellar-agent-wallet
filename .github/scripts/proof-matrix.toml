@@ -62,6 +62,27 @@
 # Dispatch snapshots and runtime activation retain their pending delivery cells below.
 #
 # Actual-chain library evidence, separate from the public-route cells below, in both builds:
+# Shared resolver admission; protected Testnet public execution remains latched.
+# Shared final verification evidence, separate from public execution rows:
+# stellar-agent-network / lib / mainnet::resolve::final_tests::resolver_final_agreement_refuses_mixed_enablement_and_future_audit (both)
+# stellar-agent-network / lib / mainnet::resolve::final_tests::resolver_enablement_agreement_binds_every_signed_field (both)
+# stellar-agent-network / lib / mainnet::resolve::final_tests::resolver_authority_binds_current_scope_receipt_and_operation (both)
+# stellar-agent-network / lib / mainnet::resolve::final_tests::resolver_intent_approval_keeps_execution_expiry (both)
+# stellar-agent-network / lib / mainnet::resolve::tests::message_final_agreement_preserves_audit_and_host_order (feature-on)
+# stellar-agent-network / lib / mainnet::resolve::tests::message_foreign_chain_precedes_policy_kind_and_subject (feature-on)
+# stellar-agent-network / lib / mainnet::resolve::tests::message_refuses_mixed_enablement_before_mint (feature-on)
+# stellar-agent-network / lib / mainnet::resolve::tests::resolver_shared_checks_preserve_routes_order_and_capability_barriers (feature-on; transport fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve::tests::canonical_cases::canonical_resolver_checks_final_agreement_before_begin (feature-on; transport fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve::admission_tests::resolver_descriptor_and_policy_scope_follow_checked_chain (both)
+# stellar-agent-network / lib / mainnet::resolve::admission_tests::resolver_foreign_protected_policy_refuses_on_same_profile (both)
+# stellar-agent-network / lib / mainnet::resolve::admission_tests::resolver_local_host_agreement_uses_the_checked_snapshot (both)
+# stellar-agent-network / lib / mainnet::resolve::admission_tests::resolver_endpoint_matches_checked_chain_and_enabled_host (both; transport fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve::admission_tests::resolver_policy_decisions_and_observed_floor_keep_their_refusals (both)
+# stellar-agent-network / lib / mainnet::resolve::admission_tests::resolver_authority_binds_captured_policy_interval (both)
+# stellar-agent-network / lib / mainnet::resolve::admission_tests::resolver_witness_thresholds_remain_required_on_protected_testnet (both)
+# stellar-agent-network / lib / mainnet::resolve::admission_tests::resolver_asset_thresholds_use_the_actual_network (both)
+# stellar-agent-network / lib / mainnet::resolve::admission_tests::resolver_witness_requires_subject_and_signed_independent_oracle (both; transport fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve::admission_tests::resolver_observed_floor_precedes_permitting_decisions (both; transport fixture requires loopback)
 # Request representation does not activate execution.
 # stellar-agent-network / lib / mainnet::resolve::identity_tests::resolver_requests_carry_checked_chain (both)
 # stellar-agent-network / lib / mainnet::resolve::identity_tests::resolver_continuation_types_keep_chain_and_ownership (both)

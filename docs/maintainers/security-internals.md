@@ -1358,6 +1358,37 @@ envelopes, invocation facts and supplied proofs remain proposed work.
 Construction performs no admission, endpoint probe, clock read or signing.
 Intent and message receipts retain the same chain parameter and one-use ownership.
 Only concrete mainnet execution produces these receipts or resolves the requests.
+Shared resolver admission and final checks accept protected Testnet contexts in both builds.
+Descriptors retain their tool names and flags and use the checked actual chain,
+including the toolset outer rule and both x402 payment descriptors.
+Policy admission checks the protected body, both profile names, and enablement sequence,
+then requires loader-checked protected scope on the context's chain.
+The strict endpoint probe verifies that network and protocol before comparing
+the exact redacted authority and normalized enabled and stored primary hosts.
+Endpoint admission enforces its probe deadline before polling and before using
+the answer, refusing with `EndpointUnavailable` once the deadline has passed.
+`EndpointNotMainnet` also names a wrong protected-Testnet network report.
+The returned endpoint identity retains the probed client's identity and protocol.
+Captured policy authority keeps its profile, chain, digest, sequence and decision interval.
+Fresh evaluation preserves account-floor denials and accounting errors under either authority.
+Approval authority accepts Allow or RequireApproval; policy authority requires fresh Allow.
+Witness admission uses actual-chain asset identity and protected threshold requirements.
+Every supplied witness must bind the content, an independent provider host,
+and the owner-signed oracle host, including witnesses supplied below threshold.
+Final approval checks compare retained consent and operation identity before witness
+scope, subject, kind and captured policy authority. Scope uses the checked actual chain.
+The current-policy proof binds the receipt digest; an origin string grants no authority.
+Envelope consent keeps signed expiry and governing TTL; canonical intent consent keeps execution expiry.
+Message checks retain kind before subject and authenticated home-domain scope before record facts.
+All final paths require matching audit profile and a representable age from zero
+through 120,000 milliseconds. Older or future readiness returns `AuditStale`.
+Classic and intent checks then require Agent role and the exact enrolled coordinate.
+After existing final checks, enablement must match the context and signed primary host,
+including the message path, which performs no RPC probe.
+Host disagreement returns `EnablementHostMismatch` before other enablement comparisons.
+Installation nonce, oracle host, fee cap, optional authorization TTL and optional
+thresholds must then match the signed body, in that order, or return `EnablementMismatch`.
+These checks do not mint, sign or submit, and public protected-Testnet execution remains latched.
 Classic source checks require an unmuxed transaction source matching the signer.
 The authoritative decoder normalizes operation-source overrides to their account key,
 so matching muxed overrides pass; foreign keys refuse. M destinations retain their identity.
@@ -2638,7 +2669,7 @@ pruned. An approval nonce stays single use while its approval can be presented,
 through pruning and through a window state reset.
 
 `resolve_message_sign` reads the clock before checking both consumers, verified policy and enablement,
-intent network, approval binding and lifetime, and audit readiness before
+intent network, approval binding and lifetime, audit readiness, and enablement agreement before
 minting. The Message record binds the home domain, web-auth domain, server key,
 challenge digest, ephemeral key, policy, enablement, and approval. It reserves
 no value. The Message authorization is consumed before the SEP-10 signature.

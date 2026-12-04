@@ -1,4 +1,4 @@
-//! The authority a mainnet action proceeds under: an operator approval, or
+//! The authority a protected action proceeds under: an operator approval, or
 //! the verified policy's own decision.
 //!
 //! [`MainnetAuthority::from_decision`] is the one way from a
@@ -43,7 +43,7 @@ use stellar_agent_core::policy::Decision;
 
 use crate::policy_state::PolicyAuthorityBinding;
 
-/// The authority one mainnet action proceeds under.
+/// The authority one protected action proceeds under.
 #[derive(Debug)]
 pub enum MainnetAuthority<'w> {
     /// The verified policy allowed the action without an approval.
@@ -61,7 +61,6 @@ pub struct ApprovalAuthority<'w> {
 
 impl ApprovalAuthority<'_> {
     /// The policy decision that bounds the witness.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn bound(&self) -> &PolicyAuthority {
         &self.bound
     }
@@ -183,7 +182,7 @@ pub enum AuthorityError {
     },
 }
 
-/// Why an action that needs mainnet authority does not have it.
+/// Why an action that needs protected authority does not have it.
 ///
 /// `E` is the refusal of the caller's own gate.
 #[derive(Debug)]

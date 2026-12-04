@@ -5840,10 +5840,31 @@ mod tests {
             case.server.verify().await;
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         #[serial(mainnet_clock)]
         #[serial]
         async fn authorized_submission_resend_past_margin_keeps_records() {
+            use std::sync::atomic::AtomicBool;
+            use std::sync::mpsc;
+            use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
+
+            struct GatedDelayedResponder {
+                inner: DelayedResponder,
+                arrived: Arc<AtomicBool>,
+                release: Mutex<Option<mpsc::Receiver<()>>>,
+            }
+
+            impl wiremock::Respond for GatedDelayedResponder {
+                fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+                    self.arrived.store(true, Ordering::SeqCst);
+                    if let Some(rx) = self.release.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                    wiremock::Respond::respond(&self.inner, request)
+                }
+            }
+
+            let _hold = ClockHold::new();
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -5860,19 +5881,25 @@ mod tests {
                     .mount(&case.server)
                     .await;
             }
+            let first_send = Arc::new(AtomicBool::new(false));
+            let (release_tx, release_rx) = mpsc::channel();
             Mock::given(method("POST"))
                 .and(body_partial_json(json!({ "method": "sendTransaction" })))
-                .respond_with(DelayedResponder {
-                    inner: SubmissionEchoResponder::new(
-                        json!({
-                            "hash": case.envelope.tx_hash_hex(),
-                            "status": "TRY_AGAIN_LATER",
-                            "latestLedger": 1000,
-                            "latestLedgerCloseTime": "1699999999"
-                        }),
-                        MAINNET_PASSPHRASE,
-                    ),
-                    delay: Duration::from_millis(1500),
+                .respond_with(GatedDelayedResponder {
+                    inner: DelayedResponder {
+                        inner: SubmissionEchoResponder::new(
+                            json!({
+                                "hash": case.envelope.tx_hash_hex(),
+                                "status": "TRY_AGAIN_LATER",
+                                "latestLedger": 1000,
+                                "latestLedgerCloseTime": "1699999999"
+                            }),
+                            MAINNET_PASSPHRASE,
+                        ),
+                        delay: Duration::from_millis(1500),
+                    },
+                    arrived: Arc::clone(&first_send),
+                    release: Mutex::new(Some(release_rx)),
                 })
                 .expect(1)
                 .named("sendTransaction")
@@ -5882,7 +5909,17 @@ mod tests {
             let authorization = case.grant_for(case.endpoint(), binding);
             let id = authorization.id();
 
-            let result = case.submit(&recorder, authorization).await;
+            let result = drive_call(case.submit(&recorder, authorization), |probe| async move {
+                wait_until("first sendTransaction", || {
+                    first_send.load(Ordering::SeqCst) || probe.finished()
+                })
+                .await;
+                if !probe.finished() {
+                    tokio::time::advance(Duration::from_millis(1500)).await;
+                }
+                let _ = release_tx.send(());
+            })
+            .await;
             assert!(
                 matches!(
                     &result,

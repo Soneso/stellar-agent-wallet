@@ -28,7 +28,7 @@ pub enum MainnetPrecondition {
     DiskViewMismatch,
     /// The authorization clock is unavailable.
     ClockUnavailable,
-    /// The signed policy has no mainnet body.
+    /// The signed policy lacks a protected body or loader-checked protected scope.
     PolicyNotMainnet,
     /// The enablement names another policy sequence.
     EnablementSequenceMismatch,
@@ -36,9 +36,10 @@ pub enum MainnetPrecondition {
     EndpointUnavailable,
     /// The endpoint protocol is unsupported.
     EndpointProtocolUnsupported,
-    /// The endpoint does not report mainnet.
+    /// The endpoint does not report the checked context's protected network.
+    /// The legacy label also covers a Mainnet report on protected Testnet.
     EndpointNotMainnet,
-    /// The enabled endpoint host differs.
+    /// The context, stored primary URL, enablement or signed primary host differs.
     EnablementHostMismatch,
     /// Fee bump resolution is forbidden.
     FeeBumpRefused,
@@ -62,8 +63,8 @@ pub enum MainnetPrecondition {
     AccountUnavailable,
     /// Policy evaluation or sizing failed.
     PolicyEvaluationFailed,
-    /// No threshold applies to the asset: off mainnet neither table names
-    /// one, and on mainnet the signed table names none for a token.
+    /// No threshold applies to the asset under the profile's actual chain
+    /// and protection requirements, including its signed threshold table.
     WitnessThresholdMissing,
     /// The profile has no oracle.
     WitnessOracleMissing,
@@ -98,7 +99,7 @@ pub enum MainnetPrecondition {
     ApprovalPolicyMismatch,
     /// The audit lease names another profile.
     AuditProfileMismatch,
-    /// The audit readiness proof is stale.
+    /// Audit readiness is older than 120 seconds or dated after resolution.
     AuditStale,
     /// The signer coordinate differs from the stored profile.
     SignerCoordinateMismatch,
@@ -139,7 +140,7 @@ pub enum MainnetPrecondition {
     PolicySequence,
     /// The policy digest differs.
     PolicyDigest,
-    /// The enablement nonce digest differs.
+    /// The enablement nonce, oracle, fee cap, lifetime or thresholds differ.
     EnablementMismatch,
     /// The approval nonce differs.
     ApprovalNonce,
