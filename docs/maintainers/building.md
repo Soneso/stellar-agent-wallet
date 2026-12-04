@@ -1182,8 +1182,9 @@ It also requires `FILTER` to be set; an empty value selects preflight.
 The build driver and runner resolve relative artifact and attempt paths from the caller's working directory.
 Temporary output lives in the attempt directory and is removed on exit;
 retained attempt logs, statuses and metrics remain available.
-The legacy second share explicitly delegates only this target; the final
-workflow result requires both legacy shares and the separate execution result.
+Both legacy shares explicitly delegate the provider and platform targets; the
+final workflow result requires both legacy shares and both separate execution
+results, together with their uncredentialed builds.
 Local driver execution still runs the target directly. Both paths reuse
 cargo-free attempt handling and retain first failures even after diagnostic
 retry success. The existing suites keep their uncredentialed route.
@@ -1195,6 +1196,141 @@ Only successful execution through the live adapter emits
 does not establish platform readiness, signed provisioning, witness freshness,
 signed fee authority, consent, payment or runtime activation. Later acceptance
 stages must revalidate their consumed configuration and satisfy those checks.
+
+#### Protected platform provisioning
+
+`platform_provisioning_testnet_acceptance` requires a real Linux Secret Service
+store and the same three-provider configuration. Its exact live test is
+`protected_testnet_platform_provisioning_is_ready`. A successful provider
+preflight or backend label alone is insufficient. Every invocation validates
+public inputs and references, resolves all values, and probes the three actual
+Testnet endpoints before creating wallet state or opening the native store.
+
+Supply `STELLAR_AGENT_ACCEPTANCE_PLATFORM` as inline TOML with schema 1 and no
+unknown or duplicate fields. These public fields are required:
+
+| Fields | Meaning |
+| --- | --- |
+| `schema`, `environment`, `configuration` | Version 1 and the same provider-manifest identity |
+| `setup`, `no_unlock_secret` | `linux-secret-service-session-v1` and `true` |
+| `prefix` | ASCII profile-name prefix beginning `acceptance-`, at most 48 bytes |
+| `owner_secret_ref`, `signer_secret_ref` | Distinct selected operator reference names |
+| `approval_export` | TOML string containing the existing public enrollment JSON export |
+| `rp_id`, `origin_mode` | Explicit RP and `local` or `signed` mode |
+| `preset`, `asset` | Existing spending preset and `XLM` or Testnet `USDC` |
+| `unlisted_budget`, `total_budget` | Explicit boolean preset settings |
+| `classic_max_fee_per_op_stroops`, `contract_transfer_max_fee_stroops` | Nonzero signed fee caps |
+
+`tolerated_loss` and `typical_payment` are amount strings required by the chosen
+preset. Signed origin mode requires `approval_origin` and its matching
+`approval_cert_spki_sha256`; the existing origin/pin validators apply. Local
+mode uses the existing `localhost` RP and has neither field. Only credential ID
+and public key are consumed from the export. Its profile, RP, fingerprint and
+rendered policy entry supply no binding authority. The owner signs the
+credential in this attempt's policy. Obtain a genuine public export from the
+existing enrollment ceremony; this harness does not exercise its authenticator.
+
+The provider manifest's `platform.reference` must equal the fixed setup above,
+with `no_secret = true` and `secret_refs = []`. There is no keyring-unlock
+reference or secret-value slot. Each attempt, including a diagnostic retry,
+starts a dedicated D-Bus session and a foreground GNOME Keyring daemon with
+private temporary data and runtime directories. A fresh random unlock value is
+generated inside that execution step, retained in memory and sent through
+stdin. It is never a command argument, file or log.
+The Python session process owns a foreground `dbus-daemon` with its socket inside the attempt's mode-0700 directory.
+On TERM, INT, or HUP, it terminates and waits for the worker while the keyring daemon and bus still run.
+Teardown stops the worker, keyring daemon, and bus daemon in that order, then removes the directories.
+A teardown failure fails the attempt. Operators supply package/service
+availability, session permissions and these fixed process bindings:
+
+| Selected reference | Secret value |
+| --- | --- |
+| `STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF` | `STELLAR_AGENT_ACCEPTANCE_OWNER_SEED` |
+| `STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF` | `STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED` |
+
+The owner and signer must be distinct dedicated Testnet identities. Each value
+goes only to its explicit seed ceremony through process environment. Provider
+reference/value slots remain those listed above; credential-mode values are
+enrolled via stdin with their exact role placement. Public roles create no
+credential entry. Actual repository secret names are operator configuration,
+not defaults supplied by the harness.
+
+Set `EXPECTED_REVISION` to the checked-out 40-character lowercase commit SHA.
+Direct execution and platform bundle creation compare it with the checkout before
+reading seed values or compiling the bundle.
+For direct Cargo execution, set `STELLAR_AGENT_TEST_KEYRING=platform` and
+`STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring`, and unset both
+`STELLAR_AGENT_KEYRING_BACKEND` and `STELLAR_AGENT_HEADLESS_KEYRING_KEY`. Run from
+the checkout with all required operator inputs:
+
+```bash
+cargo test -p stellar-agent-cli --no-default-features \
+  --features testnet-acceptance,live-platform-keyring \
+  --test platform_provisioning_testnet_acceptance \
+  protected_testnet_platform_provisioning_is_ready -- --exact --nocapture
+```
+
+Repeat with `mainnet-write,testnet-acceptance,live-platform-keyring`. Both legs
+contact actual Testnet and must pass at the same source/configuration revision.
+Through the driver, select `FILTER=platform_provisioning_testnet_acceptance`,
+`STELLAR_AGENT_TEST_KEYRING=platform` and `MAINNET_WRITE=off`, then `on`.
+The driver clears headless selectors on explicit platform selection; direct
+execution refuses contradictions. Index 62 belongs to share `1/2` in the
+63-suite registry (32/31). An unfiltered local headless run now fails before
+building. Unrelated headless legacy filters remain supported.
+
+CI keeps legacy storage selection separate. `platform-build` installs only
+`libudev-dev pkg-config` and performs one integration-only `cargo test --no-run
+--message-format=json` invocation per selected feature leg. The artifact records
+must identify exactly one non-test `stellar-agent` binary and one test harness,
+with matching features. `platform-execution` installs `gnome-keyring dbus`, uses
+the maintained environment and executes no Cargo, compiler, toolchain or cache.
+It consumes `TESTNET_ACCEPTANCE_PLATFORM`, owner/signer reference variables and
+the secrets they select, plus the provider inputs. The shared
+`run-testnet-attempt.sh --platform-prebuilt` entrance requires
+`STELLAR_AGENT_ACCEPTANCE_BUNDLE`, `TESTNET_ATTEMPT_DIR`, `EXPECTED_REVISION`,
+`MAINNET_WRITE`, `SHARE` and `FILTER`. The last two must be set; empty values
+select all shares and targets. It verifies
+current-run metadata and digests, then sets `STELLAR_AGENT_ACCEPTANCE_CLI` to the
+verified sibling executable. A prebuilt run never falls back to
+`CARGO_BIN_EXE_stellar-agent` or searches PATH. Missing or stale artifacts fail
+without rebuilding. Runtime libraries must be installed on the execution host.
+Local attempts remove their temporary build bundle on exit, including build
+failures. Temporary platform output logs are removed on exit; retained attempt
+logs, statuses and metrics remain in the attempts directory.
+
+Each attempt creates a fresh nondefault profile and marked temporary home.
+After protected V1 init and oracle authoring, it losslessly edits only the
+configured secondary URL and provider fields, preserving other profile bytes,
+then uses the ordinary profile loader with no overlays. All three persisted
+role records must match the manifest before audit creation or enrollment.
+Equivalent quoted values keep their original bytes.
+Audit-key creation precedes owner enrollment, signer enrollment/binding and key
+ceremonies. Initial owner signing, enablement, re-signing, a verified production
+policy load and two compare-only enablement checks must all succeed.
+Each check compares the owned files and provisioned keyring coordinates before
+and after the call and refuses any change.
+`--state` reports nonce presence; `--check` verifies the installation. Live
+readiness additionally requires current keyed/anchored audit facts and the
+primary endpoint's identity, health and ledger time under one bounded deadline.
+
+Owned keyring coordinates are registered before creation, including audit
+companions and window generation. Explicit cleanup verifies absence and fails
+the attempt on removal failure, preserving any earlier error.
+Cancellation signals the Python session process, which terminates the worker and waits for its cleanup with both services available.
+Cancellation
+observed after worker exit also refuses success. Abrupt process or host loss
+cannot guarantee cleanup: identify residual temporary directories by the
+`platform-session-` prefix and the dedicated attempt profile namespace. With
+all attempt processes stopped, operators remove only that attempt's session,
+home and helper-derived coordinates; never enumerate/delete an unrelated store.
+No wallet-home archive or raw child transcript is retained. Successful evidence
+contains source/build/configuration/setup identity, public verification results,
+audit count/digest/time and readiness time, and is complete only after cleanup.
+Offline fixtures cannot emit the live completion label. Neither this result nor
+provider preflight authorizes a later transaction. Browser consent, payments,
+transaction-time witnesses and runtime activation require their own evidence;
+protected runtime writes remain latched.
 
 The MPP acceptance target also requires Node.js and pnpm for the pinned released
 `@stellar/mpp` server harness. Its package and lock files must contain the exact
@@ -1222,11 +1358,15 @@ no evidence.
 To run the full live leg, use the serialized driver, which paces the suites so
 Friendbot and the RPC load balancer are not hit back-to-back:
 
+The full and first-share selections require the provider and platform inputs
+listed above, including the owner and signer references and values and the public
+approval export. Set `EXPECTED_REVISION` to the checkout's full commit hash.
+
 ```bash
-.github/scripts/run-testnet-acceptance.sh                # everything
+STELLAR_AGENT_TEST_KEYRING=platform .github/scripts/run-testnet-acceptance.sh # everything
 FILTER=stellar-agent-dex .github/scripts/run-testnet-acceptance.sh   # one crate
-SHARE=1/2 .github/scripts/run-testnet-acceptance.sh          # first share
-MAINNET_WRITE=on .github/scripts/run-testnet-acceptance.sh   # mainnet-write build
+SHARE=1/2 STELLAR_AGENT_TEST_KEYRING=platform .github/scripts/run-testnet-acceptance.sh # first share
+MAINNET_WRITE=on STELLAR_AGENT_TEST_KEYRING=platform .github/scripts/run-testnet-acceptance.sh # mainnet-write build
 ```
 
 `SHARE=k/N` selects zero-based registry indices `i` where `i % N == k - 1`, preserving registry order. Unset or empty `SHARE` selects all suites. Other values require positive decimal integers with `k <= N`; invalid values refuse before any build.
@@ -1244,9 +1384,10 @@ job runs it with a 30-minute job timeout. The budget covers the signer-set
 baseline self-test, workflow invariant cases and mutation controls, and the
 other release contract checks.
 
-Before the first suite, each share builds the isolated CLI, even when its
-selection contains no smart-account CLI test. A failed build stops the share
-before any suite. The feature-off command is:
+A share with locally selected legacy suites first builds their isolated CLI.
+A failed build stops the share before any suite. The protected platform target
+builds its own matching harness and CLI bundle as described above. The legacy
+feature-off command is:
 
 ```bash
 cargo build --locked --release -p stellar-agent-cli --bin stellar-agent \
@@ -1266,14 +1407,16 @@ failures get one diagnostic retry after 60 seconds; browser suites can get
 a third attempt after 90 seconds. A build error, zero-test pass, or record setup
 failure gets no retry.
 Each attempt retains `<suite>.attempt-<n>.log` and
-`<suite>.attempt-<n>.status` under `target/tmp/testnet-attempts/`.
+`<suite>.attempt-<n>.status` under the repository's `target/tmp/testnet-attempts/`.
 Output streams live to the job log. A `.metrics` sidecar retains elapsed seconds
 and the skip count across the logging pipeline. A directory or record reservation
 failure fails the share with its own note in the summary.
 `TESTNET_ATTEMPT_DIR` overrides that directory. Existing records are never
 replaced or deleted; another invocation continues the numbering.
-Executing or sourcing the driver preserves the caller's working directory.
-Relative output, temporary, summary, evidence, and executable paths keep that base.
+Sourcing the driver preserves the caller's working directory.
+The driver resolves relative `STELLAR_AGENT_ACCEPTANCE_BUNDLE`, `STELLAR_AGENT_ACCEPTANCE_CLI`, `PROVIDER_ARTIFACT`, `TESTNET_ATTEMPT_DIR`, `GITHUB_STEP_SUMMARY`, and `STELLAR_AGENT_PAYMENT_EVIDENCE_DIR` paths from the caller's working directory.
+The attempt runner resolves relative `STELLAR_AGENT_ACCEPTANCE_BUNDLE`, `STELLAR_AGENT_ACCEPTANCE_CLI`, and `TESTNET_ATTEMPT_DIR` paths from the caller's working directory.
+`main` then changes to the repository root before running Cargo or the harness, and `--platform-once` creates a missing attempt directory before writing temporary logs.
 The driver locates its own repository files through a single repository root.
 Suite discovery matches paths relative to the repository root, so checkout directory names do not affect the inventory.
 If changing to that root or listing suite files fails, the driver reports the failure on stderr and refuses the run.
@@ -1291,7 +1434,7 @@ The same script backs the `Testnet acceptance` workflow
 (`.github/workflows/testnet.yml`), which runs on manual dispatch and on a
 weekly schedule; it is deliberately not part of per-push CI. A dispatch takes
 an optional suite filter input, a `keyring` choice of `headless` (the default)
-or `platform` for native-capable suites, and the boolean `mainnet_write` input,
+or `platform` for legacy native-capable suites, and the boolean `mainnet_write` input,
 which defaults to `true`. The boolean `full_run` defaults to `false` and controls
 continuation after failure; it never changes the selection.
 
@@ -1327,7 +1470,8 @@ Each legacy share uploads evidence and attempt records on every outcome; its
 artifact names include the feature state and `github.run_attempt`.
 Both shares keep the cache prefix `testnet` and share `testnet-on` or
 `testnet-off` through the config output. No artifacts transfer between the two
-legacy shares; the separate provider build hands its artifact to provider execution.
+legacy shares. Separate provider and platform builds transfer their current-run
+artifacts to the corresponding credentialed execution jobs.
 
 The browser suites need a Chromium binary on `PATH` (or the `CHROME` env var).
 Among them, the mainnet consent browser suite
@@ -1581,8 +1725,9 @@ Each apt call retains three retries and 30-second HTTP and HTTPS timeouts.
 An update failure prevents installation. Success ends retries; exhaustion names
 the `package mirror wait`, attempt count, and last status.
 Platform-keyring merges libudev, pkg-config, gnome-keyring, and dbus in one call.
-Each legacy testnet acceptance job also includes libnss3-tools. The provider build
-installs only libudev-dev and pkg-config; provider execution installs no packages.
+Each legacy testnet acceptance job also includes libnss3-tools. Provider
+and platform builds install only libudev-dev and pkg-config. Provider execution
+installs no packages; protected platform execution installs gnome-keyring and dbus.
 Publish uses the helper from its `wf` checkout. The invariant rejects direct apt-get calls in every workflow extension.
 
 `check-production-surface.py` builds core and smart-account libraries together,
@@ -2022,8 +2167,10 @@ Each error message names its rule:
   and `feature-on-test-extra` in CI, and
   `coverage-on` in coverage, may name `mainnet-write` in feature lists. The testnet driver's resolved suite lists
   and exact isolated on-state build run in its two legacy acceptance jobs. The
-  separate `provider-build` job permits only its reviewed build entry and exact
-  provider target command; the credentialed execution job activates no feature.
+  separate `provider-build` and `platform-build` jobs permit only their reviewed
+  build entries and exact target commands; credentialed execution activates no
+  feature. The platform integration-only no-run invocation also builds its
+  matching non-test CLI executable.
   Release-shaped builds activate the feature through the binary defaults.
 - D10: the feature list of `ci.yml` and the list in this guide equal the
   declared features except `default` and `mainnet-write`.

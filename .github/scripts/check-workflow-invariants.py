@@ -1194,6 +1194,12 @@ INSTALL_STEPS = {('ci.yml', 'clippy'): {'name': 'Install libudev (Linux hidapi)'
                                      'timeout-minutes': 5,
                                      'run': 'bash "$GITHUB_WORKSPACE/wf/.github/scripts/install-packages.sh" '
                                             'libudev-dev pkg-config'},
+ ('testnet.yml', 'platform-build'): {'name': 'Install libudev (Linux hidapi)',
+                                   'timeout-minutes': 5,
+                                   'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('testnet.yml', 'platform-execution'): {'name': 'Install platform session services',
+                                       'timeout-minutes': 5,
+                                       'run': 'bash .github/scripts/install-packages.sh gnome-keyring dbus'},
  ('testnet.yml', 'provider-build'): {'name': 'Install libudev (Linux hidapi)',
                                    'timeout-minutes': 5,
                                    'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},

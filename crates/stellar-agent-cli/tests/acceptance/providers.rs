@@ -42,7 +42,7 @@ const ROLES: [ProviderRole; 3] = [
 ];
 
 /// Only fixed fields and categories cross the diagnostic boundary.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Refusal {
     pub(crate) role: &'static str,
     pub(crate) field: &'static str,
@@ -63,10 +63,10 @@ pub(crate) trait Environment {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Setup {
-    reference: String,
-    no_secret: bool,
-    secret_refs: Vec<String>,
+pub(crate) struct Setup {
+    pub(crate) reference: String,
+    pub(crate) no_secret: bool,
+    pub(crate) secret_refs: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,7 +78,7 @@ struct Remote {
 }
 #[derive(Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-enum Authentication {
+pub(crate) enum Authentication {
     Public {},
     Credential {
         secret_ref: String,
@@ -87,25 +87,25 @@ enum Authentication {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Role {
-    url: String,
-    host: String,
-    operator: String,
-    independent_of_primary: Option<bool>,
-    authentication: Authentication,
+pub(crate) struct Role {
+    pub(crate) url: String,
+    pub(crate) host: String,
+    pub(crate) operator: String,
+    pub(crate) independent_of_primary: Option<bool>,
+    pub(crate) authentication: Authentication,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+pub(crate) struct Manifest {
     schema: u32,
-    environment: String,
-    configuration: String,
+    pub(crate) environment: String,
+    pub(crate) configuration: String,
     chain: String,
     pairwise_independent: bool,
-    primary: Role,
-    secondary: Role,
-    oracle: Role,
-    platform: Setup,
+    pub(crate) primary: Role,
+    pub(crate) secondary: Role,
+    pub(crate) oracle: Role,
+    pub(crate) platform: Setup,
     remote: Remote,
 }
 fn nonempty(value: &str) -> bool {
@@ -265,16 +265,22 @@ fn validate(manifest: &Manifest, env: &impl Environment) -> Result<Profile, Refu
     Ok(profile)
 }
 
+/// Validates the complete public configuration without resolving credential values.
+pub(crate) fn configuration(env: &impl Environment) -> Result<(Manifest, Profile), Refusal> {
+    let text = required(env, MANIFEST, "configuration", "manifest")?;
+    let manifest: Manifest = toml::from_str(&text)
+        .map_err(|_| refusal("configuration", "manifest", "invalid_schema"))?;
+    let profile = validate(&manifest, env)?;
+    Ok((manifest, profile))
+}
+
 /// Revalidates and re-probes every role, labeling injected adapters as offline evidence.
 pub(crate) async fn preflight(
     env: &impl Environment,
     factory: &impl ClientFactory,
 ) -> Result<serde_json::Value, Refusal> {
     let deadline = readiness_deadline();
-    let text = required(env, MANIFEST, "configuration", "manifest")?;
-    let manifest: Manifest = toml::from_str(&text)
-        .map_err(|_| refusal("configuration", "manifest", "invalid_schema"))?;
-    let profile = validate(&manifest, env)?;
+    let (manifest, profile) = configuration(env)?;
     let roles = [&manifest.primary, &manifest.secondary, &manifest.oracle];
     let mut credentials = Vec::new();
     for (index, record) in roles.iter().enumerate() {

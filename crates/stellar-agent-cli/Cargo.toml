@@ -237,6 +237,10 @@ testnet-acceptance = [
 ]
 
 [[test]]
+name = "platform_provisioning_testnet_acceptance"
+required-features = ["testnet-acceptance", "live-platform-keyring"]
+
+[[test]]
 name = "provider_preflight_testnet_acceptance"
 required-features = ["testnet-acceptance"]
 

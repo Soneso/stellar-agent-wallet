@@ -29,6 +29,19 @@
 # test's path in that target's list, and the builds that hold it: both (the
 # default), feature-off or feature-on.
 
+# Platform provisioning supporting assertions in both builds, separate from public routes:
+# stellar-agent-cli / test:platform_provisioning /
+# platform_inputs_and_preflight_precede_effects
+# platform_requires_native_parent_and_children
+# platform_provisions_and_verifies_signed_installation
+# platform_secondary_merge_refuses_invalid_or_missing_entries_before_ceremonies
+# platform_secondary_merge_preserves_unrelated_bytes
+# platform_readiness_requires_audit_and_live_operational_checks
+# platform_driver_and_prebuilt_route_are_mandatory
+# platform_attempts_are_owned_redacted_and_truthful
+# Loopback assertions require an unrestricted runner; native and live readiness
+# require both feature legs through the driver and prebuilt route. No transaction
+# cell or live completion is established by these offline supporting assertions.
 # Acceptance helper supporting evidence in both builds, separate from public routes:
 # stellar-agent-cli / test:provider_preflight /
 # acceptance_manifest_requires_complete_inputs_before_effects

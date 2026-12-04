@@ -81,7 +81,7 @@ Rules:
       feature-on-test-extra, and coverage-on in
       coverage.yml may name mainnet-write in feature lists; the testnet driver's resolved suite lists
       and exact isolated on-state build are allowed in its two legacy acceptance jobs;
-      the exact provider prebuild is allowed in provider-build;
+      the exact provider and platform prebuilds are allowed in their build jobs;
       release-shaped builds activate it through the binary defaults
   D10 the CI and documented feature lists equal the declared features
       except default and mainnet-write
@@ -181,10 +181,16 @@ POSITIVE_CONTROLS = {
 # starts with a mainnet-write assignment, as the grep reads it.
 TESTNET_DRIVER = '.github/scripts/run-testnet-acceptance.sh'
 TESTNET_ACTIVATION_ALLOWANCE = tuple(
-    ('testnet.yml', job, TESTNET_DRIVER) for job in ('acceptance-1', 'acceptance-2', 'provider-build'))
+    ('testnet.yml', job, TESTNET_DRIVER) for job in ('acceptance-1', 'acceptance-2', 'provider-build', 'platform-build'))
 TESTNET_PROVIDER_TARGET = 'provider_preflight_testnet_acceptance'
 TESTNET_PROVIDER_BUILD = 'cargo test -p stellar-agent-cli --no-default-features --features "$features" --test provider_preflight_testnet_acceptance --no-run --message-format=json'
 TESTNET_PROVIDER_ENTRY = 'bash .github/scripts/run-testnet-acceptance.sh --build-provider-preflight'
+TESTNET_PLATFORM_TARGET = 'platform_provisioning_testnet_acceptance'
+TESTNET_PLATFORM_ENTRY = 'bash .github/scripts/run-testnet-acceptance.sh --build-platform-provisioning'
+TESTNET_PLATFORM_BUILDS = (
+    'cargo test -p stellar-agent-cli --no-default-features --features mainnet-write,testnet-acceptance,live-platform-keyring --test platform_provisioning_testnet_acceptance --no-run --message-format=json',
+    'cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance,live-platform-keyring --test platform_provisioning_testnet_acceptance --no-run --message-format=json',
+)
 TESTNET_FEATURES_FUNCTION = '''suite_features() {
   local crate="$1" feature="$2" target="$3" storage
   storage=$(suite_storage "$crate" "$target") || return 1
@@ -193,7 +199,7 @@ TESTNET_FEATURES_FUNCTION = '''suite_features() {
       echo "error: native suite $crate/$target lacks live-platform-keyring" >&2
       return 1
     fi
-    if [ "${STELLAR_AGENT_TEST_KEYRING-headless}" = platform ]; then
+    if [ "${STELLAR_AGENT_TEST_KEYRING-headless}" = platform ] && [[ ",$feature," != *,live-platform-keyring,* ]]; then
       feature="$feature,live-platform-keyring"
     fi
   fi
@@ -249,7 +255,7 @@ ENV_FILE_READERS = {
 # D3 and D9 read the cargo and cross text of these scripts as data, each
 # for the reason given. Every other named script is scanned for commands.
 # D9 allows legacy suite/build commands in the two acceptance jobs and the exact
-# provider prebuild in provider-build.
+# provider and platform prebuilds in their respective build jobs.
 DATA_SCRIPTS = {
     '.github/scripts/test-check-production-surface.py':
         'drives metadata-only consumers with local cargo and rustc fixtures',
@@ -1053,17 +1059,34 @@ def check_provider_build(source):
         raise ValueError('provider build command differs from the reviewed command')
 
 
+def platform_entry(text):
+    return [line for line in text.splitlines() if TESTNET_DRIVER in line] == [TESTNET_PLATFORM_ENTRY]
+
+
+def check_platform_build(source):
+    bodies = re.findall(r'^build_platform_provisioning\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
+    if len(bodies) != 1 or tuple(script_commands(pathlib.Path(TESTNET_DRIVER), bodies[0])) != TESTNET_PLATFORM_BUILDS:
+        raise ValueError('platform build commands differ from the reviewed commands')
+
+
 def inventory(root, workflows, scripts):
     if TESTNET_DRIVER in scripts:
         source = scripts[TESTNET_DRIVER]
         check_provider_build(source)
+        check_platform_build(source)
         functions = re.findall(r'^build_acceptance_binary\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
         if functions != [TESTNET_BINARY_FUNCTION] or source.splitlines().count(TESTNET_BINARY_CALL) != 1:
             raise ValueError(f'{TESTNET_DRIVER}: isolated binary build differs from the reviewed text')
     rows = []
     def add(workflow, job, step, source, command, env, runner, matrix):
         provider_build = source == TESTNET_DRIVER and command == TESTNET_PROVIDER_BUILD
+        platform_build = source == TESTNET_DRIVER and command in TESTNET_PLATFORM_BUILDS
         if source == TESTNET_DRIVER:
+            platform_job = (workflow, job) == ('testnet.yml', 'platform-build')
+            if platform_job and not platform_entry(env['_run']):
+                raise ValueError('platform build entry differs from the reviewed command')
+            if platform_build != platform_job:
+                return
             build_job = (workflow, job) == ('testnet.yml', 'provider-build')
             if build_job and not provider_entry(env['_run']):
                 raise ValueError('provider build entry differs from the reviewed command')
@@ -1091,7 +1114,7 @@ def inventory(root, workflows, scripts):
                 if (words[0] == 'cross') == (target == 'aarch64-unknown-linux-gnu'):
                     builds.append({**values, 'TARGET': target})
             variants = builds
-        if source.endswith('run-testnet-acceptance.sh') and family != 'build':
+        if source.endswith('run-testnet-acceptance.sh') and family != 'build' and not platform_build:
             prebuild = command == TESTNET_PREBUILD
             if '--no-run' in words and not (prebuild or provider_build):
                 raise ValueError(f'{TESTNET_DRIVER}: the paired prebuild differs from the reviewed text')
@@ -1102,7 +1125,7 @@ def inventory(root, workflows, scripts):
                     provider = entry['target'] == TESTNET_PROVIDER_TARGET
                     if provider_build and not provider:
                         continue
-                    if provider and '--delegate-provider-preflight' in values['_run']:
+                    if entry['target'] in (TESTNET_PROVIDER_TARGET, TESTNET_PLATFORM_TARGET) and '--delegate-provider-preflight' in values['_run']:
                         continue
                     if prebuild and (entry['crate'] != PACKAGES[3] or entry['target'] not in children):
                         continue
@@ -1616,7 +1639,7 @@ class Checker:
         yield 'building.md', (self.root / 'docs/maintainers/building.md').read_text()
 
     def D9(self):
-        """Allow legacy acceptance and the exact separate provider build entry."""
+        """Allow legacy acceptance and the exact provider and platform build entries."""
         for workflow, document in self.workflows.items():
             top = document.get('env', {})
             jobs = document.get('jobs') or {'composite': {'steps': document.get('runs', {}).get('steps', [])}}
@@ -1633,8 +1656,11 @@ class Checker:
                             if job_name == 'provider-build' and (workflow != 'testnet.yml' or
                                     not provider_entry(text)):
                                 self.fail('D9', f'{where}: provider build entry differs')
+                            if job_name == 'platform-build' and (workflow != 'testnet.yml' or not platform_entry(text)):
+                                self.fail('D9', f'{where}: platform build entry differs')
                             try:
                                 check_provider_build(source)
+                                check_platform_build(source)
                             except ValueError as error:
                                 self.fail('D9', f'{where}: {error}')
                             activations = [features for entry in testnet_suite_entries(source)
@@ -1650,7 +1676,7 @@ class Checker:
                     for path, source in scripts:
                         calls.extend(command for command in script_commands(path, source)
                                      if not (path.as_posix() == TESTNET_DRIVER
-                                             and command == TESTNET_BINARY_ON
+                                             and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0])
                                              and (workflow, job_name, TESTNET_DRIVER) in TESTNET_ACTIVATION_ALLOWANCE))
                     for command in calls:
                         if activates(command, env):
@@ -1659,7 +1685,7 @@ class Checker:
             if path in DATA_SCRIPTS:
                 continue
             for command in script_commands(pathlib.Path(path), text):
-                if path == TESTNET_DRIVER and command == TESTNET_BINARY_ON:
+                if path == TESTNET_DRIVER and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0]):
                     continue
                 if activates(command, {}):
                     self.fail('D9', f'{path}: feature activation: {command}')
@@ -1753,6 +1779,7 @@ class Checker:
             'crates/stellar-agent-cli/tests/pay_policy_v1_testnet_acceptance.rs',
             'crates/stellar-agent-cli/tests/pay_timeout_reconcile_testnet_acceptance.rs',
             'crates/stellar-agent-cli/tests/profile_init_enroll_signer_testnet_acceptance.rs',
+            'crates/stellar-agent-cli/tests/platform_provisioning_testnet_acceptance.rs',
         }
         acceptance_children = acceptance | {
             'crates/stellar-agent-cli/src/acceptance_storage.rs',
@@ -2077,6 +2104,8 @@ INVOCATIONS = [
     {'workflow': 'release-rehearsal.yml', 'job': 'verify-crates', 'step': 'Build and package every crate', 'source': 'release-rehearsal.yml', 'command': 'cargo package --workspace --locked', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'publish.yml', 'job': 'publish', 'step': 'Publish all crates in dependency order', 'source': '.github/scripts/publish-crates.sh', 'command': 'cargo publish -p "$name" --locked --no-verify', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'ci.yml', 'job': 'release-contracts', 'step': 'Check the publish tiers', 'source': '.github/scripts/publish-crates.sh', 'command': 'cargo publish -p "$name" --locked --no-verify', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
+    {'workflow': 'testnet.yml', 'job': 'platform-build', 'step': 'Build protected provisioning bundle', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli --no-default-features --features mainnet-write,testnet-acceptance,live-platform-keyring --test platform_provisioning_testnet_acceptance --no-run --message-format=json', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance,live-platform-keyring'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'platform-build', 'step': 'Build protected provisioning bundle', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance,live-platform-keyring --test platform_provisioning_testnet_acceptance --no-run --message-format=json', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'testnet-acceptance,live-platform-keyring'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
 ]
 
 
