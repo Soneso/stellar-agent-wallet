@@ -4936,3 +4936,228 @@ fn runtime_binding_requirements_unchanged() {
         }
     }
 }
+
+#[test]
+#[serial]
+fn nested_and_inline_criteria_produce_identical_minimum_and_schema_diagnostics() {
+    use stellar_agent_core::policy::v1::validate_policy_keys;
+
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let p = profile(true);
+    let header = "\
+version = 2
+scope = \"profile:operator\"
+sequence = 7
+
+[mainnet]
+endpoint_host = \"rpc.example.invalid\"
+oracle_host = \"oracle.example.invalid\"
+profile = \"operator\"
+installation_nonce_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"
+classic_max_fee_per_op_stroops = 500
+authorization_ttl_seconds = 60
+approval_credentials = [
+    { credential_id_b64url = \"WlpaWlpaWlpaWlpaWlpaWg\", public_key_sec1_b64url = \"BEYtuhrk_BqWi02s8gzdbb4frjSqlxUUpj00BcPRz9ODtYu7CMEzg0KMWFPHHEyFHhNLBWgh5Gj-Cpd6v0MT3eE\" },
+]
+[mainnet.cross_check_thresholds]
+native = \"10000000000\"
+\"USD:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\" = \"100\"
+
+[[rules]]
+match = { tool = \"stellar_pay\", chain = \"stellar:mainnet\" }
+decision = \"require_approval\"
+allow_opaque_signing = false
+ttl_secs = 3600
+reason = \"review\"
+";
+    let dest = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let usd = format!("USD:{dest}");
+
+    // Shape and unsupported-kind errors belong to the loader, not the key checker.
+    for source in [
+        "",
+        "rules = 7",
+        "rules = [{ criteria = 7 }]",
+        "rules = [{ criteria = [{}] }]",
+        "rules = [{ criteria = [{ kind = 7, bogus = 1 }] }]",
+        "rules = [{ criteria = [{ kind = \"unknown\", bogus = 1 }] }]",
+    ] {
+        let result = std::panic::catch_unwind(|| validate_policy_keys(&source.parse().unwrap()));
+        assert!(matches!(result, Ok(Ok(()))), "{source}: {result:?}");
+    }
+
+    // 1. Passing complete criteria in both representations.
+    let inline_pass = format!(
+        "{header}criteria = [\n\
+         {{ kind = \"asset_allowlist\", assets = [\"native\"] }},\n\
+         {{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [\"{dest}\"] }},\n\
+         {{ kind = \"per_tx_cap\", asset = \"native\", max_stroops = \"100\" }},\n\
+         {{ kind = \"per_period_cap\", window = \"1d\", asset = \"native\", max_stroops = \"200\" }},\n\
+         {{ kind = \"rate_limit\", window = \"1d\", max_calls = 10 }},\n\
+         ]\n"
+    );
+    let nested_pass = format!(
+        "{header}\n\
+         [[rules.criteria]]\nkind = \"asset_allowlist\"\nassets = [\"native\"]\n\
+         [[rules.criteria]]\nkind = \"counterparty_allowlist\"\nkinds = [\"G_ACCOUNT\"]\nallowlist = [\"{dest}\"]\n\
+         [[rules.criteria]]\nkind = \"per_tx_cap\"\nasset = \"native\"\nmax_stroops = \"100\"\n\
+         [[rules.criteria]]\nkind = \"per_period_cap\"\nwindow = \"1d\"\nasset = \"native\"\nmax_stroops = \"200\"\n\
+         [[rules.criteria]]\nkind = \"rate_limit\"\nwindow = \"1d\"\nmax_calls = 10\n"
+    );
+    let inline_doc: DocumentMut = inline_pass.parse().unwrap();
+    let nested_doc: DocumentMut = nested_pass.parse().unwrap();
+    assert_eq!(
+        mainnet_minimum::evaluate(&nested_doc, &p, "operator"),
+        mainnet_minimum::evaluate(&inline_doc, &p, "operator")
+    );
+    assert!(mainnet_minimum::failures(&nested_doc, &p, "operator").is_empty());
+    validate_policy_keys(&inline_doc).unwrap();
+    validate_policy_keys(&nested_doc).unwrap();
+    // Canonical encoding still refuses nested array-of-tables criteria.
+    assert!(canonical_bytes(&nested_pass).is_err());
+
+    // 2. Missing minimums, home_domain forbidden, and uncapped listed asset.
+    let inline_missing = format!(
+        "{header}criteria = [\n\
+         {{ kind = \"asset_allowlist\", assets = [\"native\", \"{usd}\"] }},\n\
+         {{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\", \"HOME_DOMAIN\"], allowlist = [\"{dest}\"] }},\n\
+         {{ kind = \"per_tx_cap\", asset = \"native\", max_stroops = \"100\" }},\n\
+         ]\n"
+    );
+    let nested_missing = format!(
+        "{header}\n\
+         [[rules.criteria]]\nkind = \"asset_allowlist\"\nassets = [\"native\", \"{usd}\"]\n\
+         [[rules.criteria]]\nkind = \"counterparty_allowlist\"\nkinds = [\"G_ACCOUNT\", \"HOME_DOMAIN\"]\nallowlist = [\"{dest}\"]\n\
+         [[rules.criteria]]\nkind = \"per_tx_cap\"\nasset = \"native\"\nmax_stroops = \"100\"\n"
+    );
+    let inline_doc: DocumentMut = inline_missing.parse().unwrap();
+    let nested_doc: DocumentMut = nested_missing.parse().unwrap();
+    let inline_eval = mainnet_minimum::evaluate(&inline_doc, &p, "operator");
+    let nested_eval = mainnet_minimum::evaluate(&nested_doc, &p, "operator");
+    assert_eq!(nested_eval, inline_eval);
+    let failed: Vec<&str> = mainnet_minimum::failures(&nested_doc, &p, "operator")
+        .into_iter()
+        .map(|err| match err {
+            PolicyError::MainnetMinimumUnmet { requirement, .. } => Ok(requirement),
+            other => Err(other),
+        })
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        failed,
+        vec![
+            "destination",
+            "home_domain",
+            "per_tx_cap",
+            "per_period_cap",
+            "rate_limit"
+        ]
+    );
+
+    // 3. Unknown criterion key, unknown unlisted key, and unknown binding key.
+    let key_cases = [
+        (
+            format!(
+                "{header}criteria = [{{ kind = \"rate_limit\", window = \"1d\", max_calls = 10, bogus = 1 }}]\n"
+            ),
+            format!(
+                "{header}\n[[rules.criteria]]\nkind = \"rate_limit\"\nwindow = \"1d\"\nmax_calls = 10\nbogus = 1\n"
+            ),
+            "rule[0].criteria[0]: unknown key",
+        ),
+        (
+            format!(
+                "{header}criteria = [1, {{ kind = \"rate_limit\", window = \"1d\", max_calls = 10, bogus = 1 }}]\n"
+            ),
+            format!(
+                "{header}\n[[rules.criteria]]\nkind = \"rate_limit\"\nwindow = \"1d\"\nmax_calls = 10\n[[rules.criteria]]\nkind = \"rate_limit\"\nwindow = \"1d\"\nmax_calls = 10\nbogus = 1\n"
+            ),
+            "rule[0].criteria[1]: unknown key",
+        ),
+        (
+            format!(
+                "{header}criteria = [{{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [\"{dest}\"], unlisted = {{ mode = \"budget\", asset = \"native\", bogus = 1 }} }}]\n"
+            ),
+            format!(
+                "{header}\n[[rules.criteria]]\nkind = \"counterparty_allowlist\"\nkinds = [\"G_ACCOUNT\"]\nallowlist = [\"{dest}\"]\n[rules.criteria.unlisted]\nmode = \"budget\"\nasset = \"native\"\nbogus = 1\n"
+            ),
+            "rule[0].criteria[0].unlisted: unknown key",
+        ),
+        (
+            format!(
+                "{header}criteria = [{{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [\"{dest}\"], unlisted = {{ mode = \"budget\", asset = \"native\", bogus = 1 }} }}]\n"
+            ),
+            format!(
+                "{header}\n[[rules.criteria]]\nkind = \"counterparty_allowlist\"\nkinds = [\"G_ACCOUNT\"]\nallowlist = [\"{dest}\"]\nunlisted = {{ mode = \"budget\", asset = \"native\", bogus = 1 }}\n"
+            ),
+            "rule[0].criteria[0].unlisted: unknown key",
+        ),
+        (
+            format!(
+                "{header}criteria = [{{ kind = \"memo_binding\", bindings = [{{ destination = \"{dest}\", kind = \"text\", value = \"a\", bogus = 1 }}] }}]\n"
+            ),
+            format!(
+                "{header}\n[[rules.criteria]]\nkind = \"memo_binding\"\n[[rules.criteria.bindings]]\ndestination = \"{dest}\"\nkind = \"text\"\nvalue = \"a\"\nbogus = 1\n"
+            ),
+            "rule[0].criteria[0].bindings[0]: unknown key",
+        ),
+        (
+            format!(
+                "{header}criteria = [{{ kind = \"memo_binding\", bindings = [{{ destination = \"{dest}\", kind = \"text\", value = \"a\", bogus = 1 }}] }}]\n"
+            ),
+            format!(
+                "{header}\n[[rules.criteria]]\nkind = \"memo_binding\"\nbindings = [{{ destination = \"{dest}\", kind = \"text\", value = \"a\", bogus = 1 }}]\n"
+            ),
+            "rule[0].criteria[0].bindings[0]: unknown key",
+        ),
+    ];
+    for (inline_src, nested_src, expected_prefix) in key_cases {
+        let inline_err = validate_policy_keys(&inline_src.parse().unwrap()).unwrap_err();
+        let nested_err = validate_policy_keys(&nested_src.parse().unwrap()).unwrap_err();
+        assert_eq!(nested_err.to_string(), inline_err.to_string());
+        assert!(
+            matches!(
+                nested_err,
+                PolicyError::PolicyFileParseFailed { ref detail } if detail.starts_with(expected_prefix)
+            ),
+            "expected prefix {expected_prefix:?}, got {nested_err:?}"
+        );
+    }
+
+    // 4. Inline `rules = [...]` matches `[[rules]]` for both minimum evaluation and schema validation.
+    let top_header = header.split("\n[mainnet]").next().unwrap();
+    let mainnet_section = &header[top_header.len()..header.find("[[rules]]").unwrap()];
+    let inline_rules_pass = format!(
+        "{top_header}\n\
+         rules = [{{ match = {{ tool = \"stellar_pay\", chain = \"stellar:mainnet\" }}, \
+         decision = \"require_approval\", allow_opaque_signing = false, ttl_secs = 3600, \
+         reason = \"review\", criteria = [\
+         {{ kind = \"asset_allowlist\", assets = [\"native\"] }}, \
+         {{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [\"{dest}\"] }}, \
+         {{ kind = \"per_tx_cap\", asset = \"native\", max_stroops = \"100\" }}, \
+         {{ kind = \"per_period_cap\", window = \"1d\", asset = \"native\", max_stroops = \"200\" }}, \
+         {{ kind = \"rate_limit\", window = \"1d\", max_calls = 10 }}\
+         ] }}]{mainnet_section}"
+    );
+    let inline_pass_doc: DocumentMut = inline_pass.parse().unwrap();
+    let inline_rules_doc: DocumentMut = inline_rules_pass.parse().unwrap();
+    assert_eq!(
+        mainnet_minimum::evaluate(&inline_rules_doc, &p, "operator"),
+        mainnet_minimum::evaluate(&inline_pass_doc, &p, "operator")
+    );
+    validate_policy_keys(&inline_rules_doc).unwrap();
+    let inline_rules_bad = format!(
+        "{top_header}\n\
+         rules = [{{ match = {{ tool = \"stellar_pay\", chain = \"stellar:mainnet\" }}, bogus = 1 }}]{mainnet_section}"
+    );
+    let inline_rules_err = validate_policy_keys(&inline_rules_bad.parse().unwrap()).unwrap_err();
+    assert!(
+        matches!(
+            inline_rules_err,
+            PolicyError::PolicyFileParseFailed { ref detail } if detail.starts_with("rule[0]: unknown key")
+        ),
+        "{inline_rules_err:?}"
+    );
+}

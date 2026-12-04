@@ -286,12 +286,13 @@ fn envelope_proof_precedence(operation: Option<&[u8; 16]>, presence: bool) {
     fx.open();
     fx.consent();
     let original = facts(&fx);
-    let damaged = invalid_presence(&original);
-    let wrong_subject = changed(&original, |record| record.subject = [0x98; 32]);
     let (facts, code) = if presence {
-        (&damaged, "approval.presence_invalid")
+        (invalid_presence(&original), "approval.presence_invalid")
     } else {
-        (&wrong_subject, "approval.attestation_invalid")
+        (
+            changed(&original, |record| record.subject = [0x98; 32]),
+            "approval.attestation_invalid",
+        )
     };
     let blob = facts
         .record()
@@ -303,7 +304,7 @@ fn envelope_proof_precedence(operation: Option<&[u8; 16]>, presence: bool) {
         .unwrap()
         .attestation;
     let result = verify_durable_approval(
-        Some(facts),
+        Some(&facts),
         operation,
         &blob,
         fx.fixture.profile(),
@@ -327,12 +328,13 @@ fn envelope_proof_precedence(operation: Option<&[u8; 16]>, presence: bool) {
 
 fn intent_proof_precedence(operation: Option<&[u8; 16]>, presence: bool) {
     let fx = IntentFx::new(300_000);
-    let damaged = invalid_presence(&fx.facts);
-    let wrong_subject = changed(&fx.facts, |record| record.subject = [0x98; 32]);
     let (facts, code) = if presence {
-        (&damaged, "approval.presence_invalid")
+        (invalid_presence(&fx.facts), "approval.presence_invalid")
     } else {
-        (&wrong_subject, "approval.attestation_invalid")
+        (
+            changed(&fx.facts, |record| record.subject = [0x98; 32]),
+            "approval.attestation_invalid",
+        )
     };
     let blob = facts
         .record()
@@ -344,7 +346,7 @@ fn intent_proof_precedence(operation: Option<&[u8; 16]>, presence: bool) {
         .unwrap()
         .attestation;
     let result = verify_durable_intent_approval(
-        Some(facts),
+        Some(&facts),
         operation,
         &blob,
         fx.fixture.profile(),
@@ -1149,7 +1151,7 @@ impl IntentFx {
             fixture.intent_payment(ttl)
         } else {
             use stellar_agent_core::approval::{IntentAsset, IntentBase, IntentPayload, MemoFact};
-            let source = format!("{}", stellar_strkey::ed25519::PublicKey([1; 32]));
+            let source = ToString::to_string(&stellar_strkey::ed25519::PublicKey([1; 32]));
             let mut entry = fixture.entry(kind, ttl);
             entry.subject_kind = SubjectKind::IntentDigest;
             let payload = match kind {

@@ -185,8 +185,8 @@ earlier CLI runs. The consolidated full-suite run reported
 same Python checks that need PyYAML and build nothing: `workflow-invariants` and
 the `test-check-workflow-invariants.py`, `test-sync-labels.py`,
 `test-take-workflow.py`, and `test-triage-workflow.py` self-tests.
-These figures record the runs at the named commits. Seven gates of the current
-`--full` registry need PyYAML, and `--full --list` names the set.
+These figures record the runs at the named commits. Eight gates of the current
+`--full` registry need PyYAML; `--full --list` names the set.
 The docs-only run selected no Cargo gate, so its target directory stayed empty. The
 earlier coverage-alone run shared the machine with three unrelated builds, so
 its elapsed time is not comparable. The consolidated coverage-alone run executed
@@ -308,7 +308,9 @@ CI still runs the documentation tests and the
 required `coverage` job passes without measuring. On a pull request into `next`
 without the `coverage` label, an uncertain classification defers measurement to
 the merge, and a failed classification fails the `coverage` check. On a push to
-`next`, either a failed or uncertain classification measures the change.
+`next`, either a failed or uncertain classification attempts measurement.
+A failed classifier still fails the final `coverage` result because the `changes`
+job did not succeed.
 
 For pull requests and unforced pushes into `next`, the classifier also emits `rust_inputs` from the same changed paths.
 Documentation paths, every `changelog.d/` path, and `.github/scripts/` paths outside `RUST_INPUT_SCRIPTS` qualify as having no Rust input.
@@ -363,7 +365,9 @@ All groups include `.github/**`, every `Cargo.toml` and `Cargo.lock`, the root
 The `scripts` group also includes `.config/nextest.toml` for the workflow
 invariant self-test, and any deletion or rename source for CODEOWNERS.
 The `rust` group includes `crates/**`, every `build.rs`, and this building guide.
-The `docs` group includes every Markdown file, `skills/**`, and `.claude-plugin/**`. The
+The `docs` group includes every Markdown file, `skills/**`, and `.claude-plugin/**`.
+It also declares `crates/stellar-agent-mcp/src/tools/transaction_status.rs` and
+`crates/stellar-agent-approval-remote/Cargo.toml` as maintenance documentation inputs. The
 `preflight` group includes changelog files, `CONTRIBUTING.md`, this guide,
 `skills/**`, the smart-account vendor reference, and the sep7, sep5,
 windows-identity, and test-support `src/lib.rs` files. Both rename endpoints
@@ -522,11 +526,16 @@ gate except `shellcheck-changed`, which needs a changed shell script.
 3. `feature-discipline` and its self-test: a change to a manifest, the
    lockfile, a workflow, a composite action, a file under `.github/scripts/`,
    `Cross.toml`, a cargo config path, a build script, a Rust source under
-   `crates/`, or this guide. Preflight runs the checker alone, using cached
+   `crates/`, `tests/`, or `examples/`, or this guide. Preflight runs the checker alone, using cached
    locked dependencies to check the topology, workflow commands, and resolved
    features offline. CI keeps its separate fetch step. The same changes
    select `consolidation`, which runs `check-consolidation.py base` with the
    preflight base, and its self-test `test-check-consolidation.py --mutations`.
+   They also select `serial-order` and its normal and `--mutations` self-tests.
+   In each test binary, shared serial keys follow `keyring` > `mainnet_clock` > `default`.
+   Every test body naming `ClassicRun` holds `mainnet_clock`; comments and literals do not count.
+   Other named keys retain a consistent order within the binary.
+   The checker also requires `mint_tests.rs` and both named mint tests, each holding `mainnet_clock`.
 4. Three self-tests, each on a change to itself or to a file in its list:
    - `test-check-binary-marker.sh`: `check-binary-marker.sh`
    - `test-release-checks.sh`: `check-binary-marker.sh`,
@@ -552,6 +561,9 @@ gate except `shellcheck-changed`, which needs a changed shell script.
    - `test-check-production-surface.py`: `check-production-surface.py`
    - `test-check-test-results.py`: `check-test-results.py`, `ci.yml`, or `release-rehearsal.yml`
    - `test-check-docs-reads.py`: `check-docs-reads.py` or `docs_paths.py`
+   - `test-maintenance-docs.py`: `README.md`, this guide, `docs/mcp.md`, the skill's
+     `troubleshooting.md` and `mcp-tools.md`, and the maintenance validation fragment.
+     Its inputs also include MCP's `transaction_status.rs` and approval-remote's `Cargo.toml`.
    - `test-check-docs-style.py` and its separate `--mutations` row:
      `check-docs-style.py`
    - `test-check-gate-tool-versions.sh`: `check-gate-tool-versions.sh`
@@ -585,7 +597,12 @@ gate except `shellcheck-changed`, which needs a changed shell script.
      `check-payment-evidence.py`
    - `test-sync-labels.py`: `sync-labels.py`, `.github/labels.yml`, or
      `.github/workflows/labels.yml`
-   - `test-take-workflow.py`: `.github/workflows/take.yml`
+   - `test-shell-exit-sentinels.py`: the eight cleanup targets in its `TARGETS` table,
+     or `test-rebuild-vendored-wasm.sh`. Deleted self-tests select no sentinel row.
+     The vendored-wasm self-test runs this probe once per parent invocation with its selected Bash,
+     including Bash 3.2 in the portability job.
+   - `test-take-workflow.py` and its separate `--mutations` row:
+     `.github/workflows/take.yml` or the existing self-test. Both rows require PyYAML and `jq`.
    - `test-triage-workflow.py`: `.github/workflows/triage.yml` for item events,
      `.github/workflows/triage-review.yml` for submitted reviews, and
      `.github/workflows/triage-sweep.yml` for the sweep that follows each review,
@@ -2232,7 +2249,7 @@ feature to each suite whose crate declares it.
 from growing. `feature-gates.toml` records the measured gate count of every
 member per class: `positive`, `negative`, `mixed`, `cfg_attr`, `cfg_macro`,
 `required_features`, and `doctest`. Its `unassigned` count holds the
-production sites that no owner row or retained row covers.
+production sites that no owner row, retained row or moved destination covers.
 `consolidation-donors.toml` records the baseline commit, the change keys
 with their dependencies, the landed keys, the donor rows, and the
 source-scanning suites.

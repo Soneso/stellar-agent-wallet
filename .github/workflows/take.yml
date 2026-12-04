@@ -92,10 +92,10 @@ jobs:
             unlabeled)
               marker="<!-- take-unlabeled:$(printf '%s' "$LOGIN" | tr '[:upper:]' '[:lower:]') -->"
               comments=$(gh api --paginate "repos/$GH_REPO/issues/$NUMBER/comments")
-              replied=$(jq -ers --arg marker "$marker" '
+              replied=$(jq -rs --arg marker "$marker" '
                 if length > 0 and all(.[]; type == "array" and all(.[]; type == "object")) then
                   any(.[][]; .user.login? == "github-actions[bot]"
-                    and .user.type? == "Bot" and (.body | type == "string")
+                    and .user.type == "Bot" and (.body | type == "string")
                     and (.body | endswith($marker)))
                 else error("Invalid comment listing") end
                 | tostring' <<<"$comments")

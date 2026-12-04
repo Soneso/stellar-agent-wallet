@@ -116,6 +116,7 @@ fn claim_amount_entries(run: &ClassicRun, amount: i64) -> Vec<Value> {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mcp_claim_prepare_equivocation_never_offers_consent_or_signs() {
     let run = ClassicRun::new(Tool::Claim).await;
@@ -173,6 +174,7 @@ async fn mcp_claim_prepare_equivocation_never_offers_consent_or_signs() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn claim_witness_binding_preserves_policy_and_consent() {
     for required in [false, true] {
@@ -226,6 +228,7 @@ async fn claim_witness_binding_preserves_policy_and_consent() {
 /// approval. Under `Allow` no approval record opens.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mcp_four_classics_prepare_canonical_records() {
     for tool in Tool::ALL {
@@ -310,6 +313,7 @@ fn sent_transaction(xdr: &str) -> stellar_xdr::Transaction {
 /// 200 stroops send 200.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_canonical_commit_pays_the_prepared_fee() {
     for tool in [Tool::Pay, Tool::CreateAccount, Tool::Trustline] {
@@ -339,6 +343,7 @@ async fn a_canonical_commit_pays_the_prepared_fee() {
 /// a fresh sequence, and sends 200.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_canonical_claim_commit_pays_the_prepared_fee() {
     use stellar_agent_core::audit_log::PolicyDecision;
@@ -412,6 +417,7 @@ async fn a_canonical_claim_commit_pays_the_prepared_fee() {
 /// or sent and no attempt begins.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn the_rebuilt_fee_refusal_names_the_prepared_envelope() {
     use stellar_agent_core::audit_log::PolicyDecision;
@@ -521,6 +527,7 @@ fn entries_with_source_sequence(f: &Fixture, sequence: i64) -> Vec<Value> {
 /// later read with the advanced one.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn consecutive_canonical_commits_wait_for_the_sequence_floor() {
     let run = ClassicRun::new(Tool::CreateAccount).await;
@@ -1160,6 +1167,7 @@ async fn assert_conflicts(run: &ClassicRun, changes: &[(&str, Value)], stage: &s
 /// answers with the stored state.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mcp_four_classics_restart_without_process_nonce() {
     for tool in Tool::ALL {
@@ -1209,6 +1217,7 @@ async fn mcp_four_classics_restart_without_process_nonce() {
 /// approval record is consumed; a repeat sends nothing.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mcp_canonical_full_path_matrix() {
     for tool in Tool::ALL {
@@ -1276,6 +1285,7 @@ fn entries_with_claim_amount(f: &Fixture, amount: i64) -> Vec<Value> {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mcp_claim_equivocating_primary_never_signs() {
     use stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread;
@@ -1349,6 +1359,7 @@ async fn assert_canonical_refusal(run: &ClassicRun, args: Value, entries: Vec<Va
 /// nothing, as it does while the create-account record waits.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_retained_record_of_another_tool_refuses_the_conflict() {
     let run = ClassicRun::allowed(Tool::Trustline).await;
@@ -1395,6 +1406,7 @@ async fn a_retained_record_of_another_tool_refuses_the_conflict() {
 /// `operation.business_id_conflict`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn canonical_commits_repeat_the_ledger_gates() {
     use stellar_xdr::{AccountFlags, ClaimPredicate, Claimant, LedgerEntryData};
@@ -1469,6 +1481,7 @@ async fn canonical_commits_repeat_the_ledger_gates() {
 /// outside printable ASCII refuses `validation.business_id_invalid`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn canonical_refusals_reach_the_mcp_result() {
     use stellar_xdr::ReadXdr as _;
@@ -1534,6 +1547,7 @@ async fn canonical_refusals_reach_the_mcp_result() {
 /// the envelope route's policy gate gives for it.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn nonce_free_commits_resolve_their_business_id() {
     for tool in Tool::ALL {
@@ -1578,6 +1592,7 @@ async fn nonce_free_commits_resolve_their_business_id() {
 /// that destination, returns it, and records its hash in the audit leg.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn pay_destination_spellings_are_distinct_intents() {
     let mut digests = Vec::new();
@@ -1720,6 +1735,7 @@ async fn transport_call(
 /// present empty nonce or zero expiry the uniform nonce refusal.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn envelope_records_keep_the_nonce_contract() {
     for tool in Tool::ALL {
@@ -1770,6 +1786,7 @@ async fn envelope_records_keep_the_nonce_contract() {
 /// one record over the canonical slot and adds no entry.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn pay_prepare_recovers_its_nonce_after_a_fault_before_the_record_opens() {
     use stellar_agent_network::policy_state::store::commit_faults::{
@@ -1858,6 +1875,7 @@ async fn pay_prepare_recovers_its_nonce_after_a_fault_before_the_record_opens() 
 /// any new attempt, authorization or live hold.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mcp_canonical_rebuild_ready_last_observation_unready_counterexample() {
     use std::sync::Arc;

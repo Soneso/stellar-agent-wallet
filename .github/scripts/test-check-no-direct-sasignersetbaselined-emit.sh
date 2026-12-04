@@ -8,6 +8,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+python3 "$ROOT/.github/scripts/test-shell-exit-sentinels.py" --bash "$BASH" --target check-no-direct-sasignersetbaselined-emit.sh
 GATE="$ROOT/.github/scripts/check-no-direct-sasignersetbaselined-emit.sh"
 tmp_root=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${tmp_root%/}/test-check-no-direct-sasignersetbaselined-emit.XXXXXX")

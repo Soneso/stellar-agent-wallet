@@ -759,8 +759,13 @@ fn validate_origin_domain_syntax(domain: String) -> Result<String, Sep7Error> {
     Ok(domain)
 }
 
-/// Validates an `amount` string as a positive decimal number.
+/// Validates an `amount` string as a positive decimal number with at most
+/// seven fractional digits and at most `i64::MAX` stroops, returning the
+/// trimmed spelling.
 fn validate_amount(amount: String) -> Result<String, Sep7Error> {
+    const MAX_FRACTIONAL_DIGITS: usize = 7;
+    const STROOPS_PER_UNIT: i64 = 10_000_000;
+
     // Must be a valid positive decimal (e.g. "120.1234567", "1", "0.0000001").
     let trimmed = amount.trim();
     if trimmed.is_empty() {
@@ -798,13 +803,46 @@ fn validate_amount(amount: String) -> Result<String, Sep7Error> {
             detail: "amount must contain at least one digit".to_owned(),
         });
     }
-    if !trimmed.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+    let (whole_str, frac_str) = trimmed.split_once('.').unwrap_or((trimmed, ""));
+    if frac_str.len() > MAX_FRACTIONAL_DIGITS {
+        return Err(Sep7Error::InvalidParamValue {
+            param: "amount",
+            detail: "amount must have at most 7 fractional digits".to_owned(),
+        });
+    }
+    let mut whole: i64 = 0;
+    for b in whole_str.bytes() {
+        let digit = i64::from(b - b'0');
+        whole = whole
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or_else(|| Sep7Error::InvalidParamValue {
+                param: "amount",
+                detail: "amount exceeds maximum representable stroops".to_owned(),
+            })?;
+    }
+    let mut frac: i64 = 0;
+    for b in frac_str.bytes() {
+        let digit = i64::from(b - b'0');
+        frac = frac * 10 + digit;
+    }
+    for _ in frac_str.len()..MAX_FRACTIONAL_DIGITS {
+        frac *= 10;
+    }
+    let stroops = whole
+        .checked_mul(STROOPS_PER_UNIT)
+        .and_then(|v| v.checked_add(frac))
+        .ok_or_else(|| Sep7Error::InvalidParamValue {
+            param: "amount",
+            detail: "amount exceeds maximum representable stroops".to_owned(),
+        })?;
+    if stroops <= 0 {
         return Err(Sep7Error::InvalidParamValue {
             param: "amount",
             detail: "amount must be greater than zero".to_owned(),
         });
     }
-    Ok(amount)
+    Ok(trimmed.to_owned())
 }
 
 /// Validates an `asset_code`: 1–12 alphanumeric ASCII characters.
@@ -1606,12 +1644,59 @@ mod tests {
                 "amount {bad:?} must fail with {expected_detail:?}, got: {result:?}"
             );
         }
-        for good in ["1", "120.1234567", "0.0000001", ".5", "01"] {
+        for good in ["1", "120.1234567", "0.0000001", ".5", "1.", "01"] {
             let uri = format!("web+stellar:pay?destination={DEST}&amount={good}");
             match parse_sep7_uri(&uri).unwrap() {
                 Sep7Request::Pay(p) => assert_eq!(p.amount.as_deref(), Some(good)),
                 Sep7Request::Tx(_) => panic!("expected Pay"),
             }
+        }
+        // Surrounding whitespace is trimmed in the returned spelling.
+        let uri = format!("web+stellar:pay?destination={DEST}&amount=%20%2012.5%09");
+        match parse_sep7_uri(&uri).unwrap() {
+            Sep7Request::Pay(p) => assert_eq!(p.amount.as_deref(), Some("12.5")),
+            Sep7Request::Tx(_) => panic!("expected Pay"),
+        }
+        // Exact i64::MAX stroops is accepted.
+        let max_uri = format!("web+stellar:pay?destination={DEST}&amount=922337203685.4775807");
+        match parse_sep7_uri(&max_uri).unwrap() {
+            Sep7Request::Pay(p) => assert_eq!(p.amount.as_deref(), Some("922337203685.4775807")),
+            Sep7Request::Tx(_) => panic!("expected Pay"),
+        }
+        // Eighth fractional digit, one stroop beyond i64::MAX, and huge whole numbers fail.
+        for (bad, expected_detail) in [
+            ("0.00000001", "amount must have at most 7 fractional digits"),
+            ("1.12345678", "amount must have at most 7 fractional digits"),
+            ("0.00000000", "amount must have at most 7 fractional digits"),
+            (
+                "922337203685.4775808",
+                "amount exceeds maximum representable stroops",
+            ),
+            (
+                "922337203685.5",
+                "amount exceeds maximum representable stroops",
+            ),
+            (
+                "922337203686",
+                "amount exceeds maximum representable stroops",
+            ),
+            (
+                "99999999999999999999999999",
+                "amount exceeds maximum representable stroops",
+            ),
+        ] {
+            let uri = format!("web+stellar:pay?destination={DEST}&amount={bad}");
+            let result = parse_sep7_uri(&uri);
+            assert!(
+                matches!(
+                    result,
+                    Err(Sep7Error::InvalidParamValue {
+                        param: "amount",
+                        ref detail
+                    }) if detail == expected_detail
+                ),
+                "amount {bad:?} must fail with {expected_detail:?}, got: {result:?}"
+            );
         }
         let uri = format!("web+stellar:pay?destination={DEST}");
         match parse_sep7_uri(&uri).unwrap() {

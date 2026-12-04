@@ -367,10 +367,11 @@ pub const MAINNET_SEND_MARGIN_SECONDS: u64 = 30;
 ///
 /// # Errors
 ///
-/// Refuses missing or nonzero minimum bounds, elapsed deadlines, deadlines
-/// within [`MAINNET_SEND_MARGIN_SECONDS`] of `now_ms`
-/// ([`MainnetPrecondition::DeadlineWithinMargin`]), and deadlines beyond the
-/// authorization ceiling.
+/// Refuses missing or nonzero minimum bounds, millisecond-overflowing or
+/// beyond-ceiling deadlines ([`MainnetPrecondition::DeadlineTooFar`]), elapsed
+/// deadlines ([`MainnetPrecondition::DeadlineElapsed`]), and deadlines within
+/// [`MAINNET_SEND_MARGIN_SECONDS`] of `now_ms`
+/// ([`MainnetPrecondition::DeadlineWithinMargin`]).
 pub fn check_classic_deadline(
     cond: &Preconditions,
     now_ms: u64,
@@ -382,14 +383,15 @@ pub fn check_classic_deadline(
         }
         _ => return Err(P::DeadlineMissing),
     };
-    let deadline_ms = max_time.saturating_mul(1000);
+    let deadline_ms = max_time.checked_mul(1000).ok_or(P::DeadlineTooFar)?;
     if now_ms >= deadline_ms {
         return Err(P::DeadlineElapsed);
     }
-    if now_ms.saturating_add(MAINNET_SEND_MARGIN_SECONDS.saturating_mul(1000)) >= deadline_ms {
+    let remaining_ms = deadline_ms - now_ms;
+    if remaining_ms <= MAINNET_SEND_MARGIN_SECONDS * 1000 {
         return Err(P::DeadlineWithinMargin);
     }
-    if deadline_ms > now_ms.saturating_add(MAINNET_CLASSIC_DEADLINE_SECONDS.saturating_mul(1000)) {
+    if remaining_ms > MAINNET_CLASSIC_DEADLINE_SECONDS * 1000 {
         return Err(P::DeadlineTooFar);
     }
     Ok(max_time)
@@ -9670,7 +9672,7 @@ mod deadline_tests {
     }
 
     #[test]
-    fn classic_deadline_checks_shape_edges_and_saturation() {
+    fn classic_deadline_checks_shape_edges_and_overflow() {
         let time = |min, max| {
             Preconditions::Time(stellar_xdr::TimeBounds {
                 min_time: stellar_xdr::TimePoint(min),
@@ -9709,7 +9711,74 @@ mod deadline_tests {
         );
         assert_eq!(
             check_classic_deadline(&time(0, u64::MAX), u64::MAX),
+            Err(P::DeadlineTooFar)
+        );
+    }
+
+    #[test]
+    fn classic_deadline_checked_arithmetic_and_near_max_precedence() {
+        let time = |min, max| {
+            Preconditions::Time(stellar_xdr::TimeBounds {
+                min_time: stellar_xdr::TimePoint(min),
+                max_time: stellar_xdr::TimePoint(max),
+            })
+        };
+        let near_max = u64::MAX - 50_000;
+        let max_representable_secs = u64::MAX / 1000;
+        let just_above_near_max_secs = near_max / 1000 + 1;
+
+        // Multiplication overflow refuses with DeadlineTooFar even near u64::MAX.
+        assert_eq!(
+            check_classic_deadline(&time(0, u64::MAX), near_max),
+            Err(P::DeadlineTooFar)
+        );
+        assert_eq!(
+            check_classic_deadline(&time(0, max_representable_secs + 1), near_max),
+            Err(P::DeadlineTooFar)
+        );
+        assert_eq!(
+            check_classic_deadline(&time(0, u64::MAX), u64::MAX),
+            Err(P::DeadlineTooFar)
+        );
+
+        // Near u64::MAX, elapsed, within-margin, and valid deadlines preserve precedence.
+        assert_eq!(
+            check_classic_deadline(&time(0, 10), near_max),
             Err(P::DeadlineElapsed)
+        );
+        assert_eq!(
+            check_classic_deadline(&time(0, just_above_near_max_secs), near_max),
+            Err(P::DeadlineWithinMargin)
+        );
+        assert_eq!(
+            check_classic_deadline(&time(0, max_representable_secs), near_max),
+            Ok(max_representable_secs)
+        );
+
+        // Exact margin and ceiling boundaries plus ordinary valid and too-far values.
+        let deadline_s = 1_800_000_200_u64;
+        let deadline_ms = deadline_s * 1000;
+        let margin_ms = MAINNET_SEND_MARGIN_SECONDS * 1000;
+        let ceiling_ms = MAINNET_CLASSIC_DEADLINE_SECONDS * 1000;
+        assert_eq!(
+            check_classic_deadline(&time(0, deadline_s), deadline_ms),
+            Err(P::DeadlineElapsed)
+        );
+        assert_eq!(
+            check_classic_deadline(&time(0, deadline_s), deadline_ms - margin_ms),
+            Err(P::DeadlineWithinMargin)
+        );
+        assert_eq!(
+            check_classic_deadline(&time(0, deadline_s), deadline_ms - margin_ms - 1),
+            Ok(deadline_s)
+        );
+        assert_eq!(
+            check_classic_deadline(&time(0, deadline_s), deadline_ms - ceiling_ms),
+            Ok(deadline_s)
+        );
+        assert_eq!(
+            check_classic_deadline(&time(0, deadline_s), deadline_ms - ceiling_ms - 1),
+            Err(P::DeadlineTooFar)
         );
     }
 

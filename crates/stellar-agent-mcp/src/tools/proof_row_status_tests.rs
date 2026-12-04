@@ -256,6 +256,7 @@ fn without_request_id(mut view: Value) -> Value {
 /// reports it `consumed` and no longer valid.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn every_mcp_row_reports_its_approval_without_consuming_it() {
     let mut checks = Checks::default();
@@ -334,6 +335,7 @@ async fn every_mcp_row_reports_its_approval_without_consuming_it() {
 /// `TargetedStatus`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn every_classic_mcp_row_reports_its_operation_and_next_step() {
     let mut checks = Checks::default();
@@ -470,6 +472,7 @@ fn delivered(prepared: &Prepared, row: Row, marker: &str) -> bool {
 /// consuming call, the next draining writer, delivers it.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn every_mcp_row_drains_or_keeps_its_queued_approval_row_at_shutdown() {
     let mut checks = Checks::default();
@@ -566,6 +569,7 @@ fn value_rows(prepared: &Prepared) -> Vec<String> {
 /// none.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn every_mcp_row_writes_one_value_row_on_mainnet() {
     let mut failures = Vec::new();

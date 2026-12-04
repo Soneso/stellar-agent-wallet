@@ -173,6 +173,7 @@ change = [
 
 # Suites that read Rust source through include_str! or path literals, with their allowlists.
 scanner = [
+  {suite = "crates/stellar-agent-network/tests/network/headless_keyring_dispatch.rs", reads = ["../../src/mainnet/audit_readiness.rs", "../../../stellar-agent-cli/src/commands/profile/enable_mainnet.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-anchor/src/sep24.rs", reads = ["sep24.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-anchor/src/sep6.rs", reads = ["sep6.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-anchor/tests/anchor_adversarial.rs", reads = ["../src/sep6.rs"], allowlists = {}},

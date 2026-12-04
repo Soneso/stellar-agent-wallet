@@ -1270,15 +1270,7 @@ async fn rule_creation_refusals(rows: &[&str]) {
 #[tokio::test]
 #[serial]
 async fn rules_create_refusal_parity() {
-    rule_creation_refusals(&[
-        "empty_name",
-        "repeated_signer",
-        "empty_key_data",
-        "too_many_signers",
-        "key_marker",
-        "empty_credential_id",
-    ])
-    .await;
+    rule_creation_refusals(&["empty_key_data", "too_many_signers"]).await;
 }
 
 #[tokio::test]

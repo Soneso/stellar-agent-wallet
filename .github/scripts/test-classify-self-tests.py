@@ -29,6 +29,8 @@ PATHS = {
     "nested/deep/build.rs": {"rust"},
     "nested/notbuild.rs": set(),
     "crates/example/src/lib.rs": {"rust"},
+    "crates/stellar-agent-mcp/src/tools/transaction_status.rs": {"rust", "docs"},
+    "crates/stellar-agent-approval-remote/Cargo.toml": GROUPS,
     "docs/maintainers/building.md": {"rust", "docs", "preflight"},
     "README.md": {"docs"},
     "nested/deep/guide.md": {"docs"},
@@ -51,6 +53,29 @@ PATHS = {
 
 
 class Selection(unittest.TestCase):
+    def test_documentation_input_contract(self):
+        for path in ('crates/stellar-agent-mcp/src/tools/transaction_status.rs',
+                     'crates/stellar-agent-approval-remote/Cargo.toml'):
+            self.assertIn(path, selector.GROUPS['docs'])
+
+    def test_documentation_input_mutations(self):
+        source = Path(selector.__file__).read_bytes()
+        for path in ('crates/stellar-agent-mcp/src/tools/transaction_status.rs',
+                     'crates/stellar-agent-approval-remote/Cargo.toml'):
+            with tempfile.TemporaryDirectory() as temporary:
+                script = Path(temporary) / 'selector.py'
+                for mutated in (True, False):
+                    script.write_bytes(source.replace(path.encode(), b'absent') if mutated else source)
+                    module_spec = importlib.util.spec_from_file_location('mutant_selector', script)
+                    module = importlib.util.module_from_spec(module_spec)
+                    # Compile bytes directly so same-size restores cannot reuse cached bytecode.
+                    exec(compile(script.read_bytes(), str(script), 'exec'), module.__dict__)
+                    result = unittest.TestResult()
+                    with patch(__name__ + '.selector', module):
+                        unittest.TestSuite([Selection('test_paths'),
+                                           Selection('test_documentation_input_contract')]).run(result)
+                    self.assertEqual(result.wasSuccessful(), not mutated, result.failures)
+
     def assert_groups(self, actual, expected):
         self.assertEqual(actual, {group: group in expected for group in GROUPS})
 

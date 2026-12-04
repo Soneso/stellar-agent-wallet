@@ -6804,7 +6804,11 @@ mod tests {
     #[test]
     fn snapshot_checks_shapes_and_duplicates_without_fallback() {
         use stellar_agent_core::approval::RuleProposalSigner;
-        let verifier = stellar_strkey::Contract([3; 32]).to_string().to_string();
+        let verifier = stellar_strkey::Contract([3; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+        let expected_verifier = ScAddress::Contract(ContractId(Hash([3; 32])));
         let duplicate = snapshot_with_delegates(&[SIMULATE_SENTINEL_G, SIMULATE_SENTINEL_G]);
         let mut empty = snapshot_with_delegates(&[SIMULATE_SENTINEL_G]);
         empty.signers = vec![RuleProposalSigner::external(
@@ -6827,16 +6831,29 @@ mod tests {
                 error => panic!("unexpected error: {error:?}"),
             }
         }
+        let expected_pubkey: Vec<u8> = (0u8..66).collect();
         let mut accepted = snapshot_with_delegates(&[&verifier]);
-        accepted
-            .signers
-            .push(RuleProposalSigner::external(verifier, vec![7; 66], false));
+        accepted.signers.push(RuleProposalSigner::external(
+            verifier,
+            expected_pubkey.clone(),
+            false,
+        ));
+        let reconstructed = context_rule_definition_from_snapshot(&accepted).unwrap();
+        assert_eq!(reconstructed.context_type, RuleContext::Default);
+        assert_eq!(reconstructed.name, "spend-daily");
+        assert_eq!(reconstructed.valid_until, None);
+        assert!(reconstructed.policies.is_empty());
         assert_eq!(
-            context_rule_definition_from_snapshot(&accepted)
-                .unwrap()
-                .signers
-                .len(),
-            2
+            reconstructed.signers,
+            vec![
+                ContextRuleSignerInput::Delegated {
+                    address: expected_verifier.clone(),
+                },
+                ContextRuleSignerInput::External {
+                    verifier: expected_verifier,
+                    pubkey_data: expected_pubkey,
+                },
+            ]
         );
     }
 

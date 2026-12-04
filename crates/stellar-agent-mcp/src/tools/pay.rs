@@ -4019,6 +4019,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn pay_memo_policy_prepare_commit_parity() {
         use crate::tools::common::tests::mainnet::{ClassicRun, Tool, authorizations, wire};
@@ -4157,6 +4158,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[allow(clippy::unwrap_used, reason = "test assertions")]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn a_malformed_payment_leg_refuses_before_exposure() {
         use crate::tools::common::tests::mainnet::{ClassicRun, Tool, authorizations};

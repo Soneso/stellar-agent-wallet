@@ -34,10 +34,12 @@
 //! to one. It never resubmits and authorizes no successor.
 //!
 //! On mainnet the lookup reconciles, recovers and releases only when the
-//! startup enablement record exists and the per-call freshness check of it
-//! succeeds, with the startup snapshot clients whose hosts that record binds.
-//! A failed check answers `network.mainnet_write_forbidden`, as the value
-//! tools do. Without a record the lookup runs none of those steps and answers
+//! startup mainnet write context has a verified policy, enablement record,
+//! and explicit profiles directory. The operation requires build support and
+//! successful halt and freshness checks. It uses the startup snapshot clients
+//! whose hosts the record binds. A failed freshness check answers
+//! `network.mainnet_write_forbidden`, as the value tools do.
+//! Without those startup prerequisites the lookup runs none of those steps and answers
 //! from the stored state and the primary endpoint's lookup.
 //!
 //! `business_id` selects a mainnet operation by its business id, alone or
@@ -196,8 +198,9 @@ impl WalletServer {
                 },
             );
         };
-        // On mainnet the lookup settles only on the startup enablement record
-        // and a fresh check of it, with the startup snapshot clients.
+        // Settlement requires the startup write context, verified policy,
+        // enablement and profiles directory, plus build, halt and freshness checks.
+        // It uses the startup snapshot clients.
         let settle = match self.settlement_allowed() {
             Ok(settle) => settle,
             Err(refusal) => return Ok(refusal),

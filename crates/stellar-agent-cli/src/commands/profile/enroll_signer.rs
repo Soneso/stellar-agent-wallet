@@ -119,7 +119,9 @@ use stellar_agent_core::error::{AuthError, InternalError, ValidationError, Walle
 use stellar_agent_core::observability::RedactedStrkey;
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, signer_identity_entry_ref};
-use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
+use stellar_agent_core::profile::signer_identity::{
+    SignerIdentityRecord, SignerIdentityRecordError,
+};
 use stellar_agent_network::Signer as _;
 use stellar_agent_network::keyring::{
     KeyringOperation, init_platform_keyring_store, read_keyring_string, signer_from_keyring,
@@ -502,10 +504,13 @@ where
         Ok(value) => value,
         Err(error) => return render::write_envelope(out, &Envelope::<()>::err(&error), 1),
     };
-    if existing_identity
+    let parsed_identity = existing_identity
         .as_deref()
-        .and_then(|raw| SignerIdentityRecord::parse(raw).ok())
-        .and_then(|record| record.binding)
+        .map(SignerIdentityRecord::parse);
+    if parsed_identity
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .and_then(|record| record.binding.as_ref())
         .is_some_and(|binding| binding.profile != profile_name || binding.chain != profile.chain_id)
     {
         return render::write_envelope(
@@ -518,9 +523,9 @@ where
         );
     }
     if args.repair_identity
-        && existing_identity
-            .as_deref()
-            .and_then(|raw| SignerIdentityRecord::parse(raw).ok())
+        && parsed_identity
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
             .is_some_and(|record| record.binding.is_none())
     {
         let remedy = if profile.protection_requirements().is_protected() {
@@ -546,7 +551,7 @@ where
             &profile,
             &profile_name,
             &signer_ref,
-            existing_identity.as_deref(),
+            parsed_identity.as_ref().map(Result::as_ref),
             &write_identity,
             out,
         )
@@ -895,7 +900,7 @@ async fn repair_identity<WriteIdentity>(
     profile: &Profile,
     profile_name: &str,
     signer_ref: &KeyringEntryRef,
-    existing_identity: Option<&str>,
+    existing_identity: Option<Result<&SignerIdentityRecord, &SignerIdentityRecordError>>,
     write_identity: &WriteIdentity,
     out: &mut dyn std::io::Write,
 ) -> i32
@@ -905,8 +910,7 @@ where
     let pinned = signer_ref.account.clone();
     let identity_ref = signer_identity_entry_ref(signer_ref);
     if let Some(stored) = existing_identity
-        && !SignerIdentityRecord::parse(stored)
-            .is_ok_and(|stored| stored.public_key_strkey() == pinned)
+        && !stored.is_ok_and(|record| record.public_key_strkey() == pinned)
     {
         return render::write_envelope(
             out,
@@ -1149,7 +1153,7 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn repair_checks_public_identity_before_seed() {
+    async fn repair_public_identity_malformed() {
         repair_public_identity_case("malformed").await;
     }
 

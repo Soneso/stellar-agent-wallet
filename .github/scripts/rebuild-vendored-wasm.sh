@@ -1700,7 +1700,9 @@ mode_full() {
 # _CS_DARWIN_USER_TEMP_DIR (mktemp(1)), which a sandbox can deny.
 tmp_root=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${tmp_root%/}/$NAME.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT
+DONE=0
+# shellcheck disable=SC2154 # rc is assigned inside the trap.
+trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
 [ $# -gt 0 ] || usage
 case "$1" in
@@ -1728,3 +1730,4 @@ case "$1" in
   --repo-root | --oz-clone | --stellar-25 | --stellar-28 | --work) mode_full "$@" ;;
   *) usage ;;
 esac
+DONE=1

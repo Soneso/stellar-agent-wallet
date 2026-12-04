@@ -3927,8 +3927,7 @@ pub(crate) mod tests {
             base(idx, src)
         }));
         let server = mount_claim_rpc(&g).await;
-        let context = NetworkContext::from_profile(&profile)
-            .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
+        let context = NetworkContext::from_profile(&profile);
         let mut args = minimal_args();
         args.source = g;
         args.sign_with_ledger = true;
@@ -4019,8 +4018,7 @@ pub(crate) mod tests {
             base(idx, src)
         }));
         let server = mount_claim_rpc(&g).await;
-        let context = NetworkContext::from_profile(&profile)
-            .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
+        let context = NetworkContext::from_profile(&profile);
         let mut args = minimal_args();
         args.source = g.clone();
         args.sign_with_ledger = true;

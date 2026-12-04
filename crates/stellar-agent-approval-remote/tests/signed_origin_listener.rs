@@ -1727,11 +1727,6 @@ async fn signed_origin_refuses_missing_pem_without_fallback() {
                 continue;
             }
             let f = Fixture::new();
-            let address = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap();
-            f.edit_remote(|remote| remote["bind"] = json!(address.to_string()));
             f.edit_remote(|remote| match problem {
                 "absent" => {
                     remote.as_object_mut().unwrap().remove(field);
@@ -1776,8 +1771,9 @@ async fn signed_origin_refuses_missing_pem_without_fallback() {
             let error = f.listen(false).await.unwrap_err().into_wallet_error();
             assert_eq!(error.code(), "approve.remote_tls_unavailable", "{error}");
             assert!(error.to_string().contains(field), "{error}");
-            assert!(std::net::TcpListener::bind(address).is_ok());
-            let held = std::net::TcpListener::bind(address).unwrap();
+            let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = held.local_addr().unwrap();
+            f.edit_remote(|remote| remote["bind"] = json!(address.to_string()));
             let error = f.listen(false).await.unwrap_err().into_wallet_error();
             assert_eq!(
                 error.code(),

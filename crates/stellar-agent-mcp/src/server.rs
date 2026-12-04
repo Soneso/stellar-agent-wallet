@@ -3158,6 +3158,7 @@ pub(crate) mod tests {
         }
         for (mainnet, identity_written, enabled) in [
             (false, true, true),
+            (false, false, true),
             (true, true, true),
             (true, false, true),
             (true, false, false),

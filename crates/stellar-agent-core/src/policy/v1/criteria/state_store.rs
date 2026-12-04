@@ -20,7 +20,8 @@
 //! retained fallback totals, with checked addition and refuses an overflow
 //! with `StateStoreError::SumOverflow`. An `unlisted:` bucket also refuses a
 //! negative contributor with `StateStoreError::NegativeAmount`. The call-count
-//! field stays `u32` and saturates.
+//! field stays `u32`, accumulates with checked addition, and refuses an
+//! overflow with `StateStoreError::CountOverflow`.
 //!
 //! # Sliding-window API pattern
 //!
@@ -598,6 +599,35 @@ pub enum StateStoreError {
     /// An unlisted-recipient window holds a negative amount.
     #[error("the unlisted-recipient window holds a negative amount")]
     NegativeAmount,
+
+    /// The call count of one window or total-budget epoch overflows `u32`.
+    #[error("the call count overflows")]
+    CountOverflow,
+}
+
+fn checked_add_count(total: u32, delta: u32) -> Result<u32, StateStoreError> {
+    total
+        .checked_add(delta)
+        .ok_or(StateStoreError::CountOverflow)
+}
+
+fn accumulate_retained_fallback<'a>(
+    mut sum: i128,
+    mut count: u32,
+    fallback: HashMap<(&'a str, u64), (i128, u32)>,
+    add: impl Fn(i128, i128) -> Result<i128, StateStoreError>,
+) -> Result<(i128, u32), StateStoreError> {
+    let mut retained: HashMap<&'a str, (i128, u32)> = HashMap::new();
+    for ((id, _), total) in fallback {
+        let maximum = retained.entry(id).or_default();
+        maximum.0 = maximum.0.max(total.0);
+        maximum.1 = maximum.1.max(total.1);
+    }
+    for total in retained.values() {
+        sum = add(sum, total.0)?;
+        count = checked_add_count(count, total.1)?;
+    }
+    Ok((sum, count))
 }
 
 /// Checks inclusive exposure accounting for the queried window.
@@ -660,6 +690,7 @@ impl PolicyStateStore {
     ///   amounts, including the retained fallback totals, overflows.
     /// - [`StateStoreError::NegativeAmount`]: an `unlisted:` bucket holds a
     ///   negative contributor.
+    /// - [`StateStoreError::CountOverflow`]: the checked call count overflows `u32`.
     ///
     /// # Examples
     ///
@@ -760,24 +791,15 @@ impl PolicyStateStore {
                             .entry((&exposure.reservation_id, stored_key.window_secs))
                             .or_default();
                         total.0 = add(total.0, entry.amount)?;
-                        total.1 = total.1.saturating_add(1);
+                        total.1 = checked_add_count(total.1, 1)?;
                     }
                 } else {
                     sum = add(sum, entry.amount)?;
-                    count = count.saturating_add(1);
+                    count = checked_add_count(count, 1)?;
                 }
             }
         }
-        let mut retained: HashMap<&str, (i128, u32)> = HashMap::new();
-        for ((id, _), total) in fallback {
-            let maximum = retained.entry(id).or_default();
-            maximum.0 = maximum.0.max(total.0);
-            maximum.1 = maximum.1.max(total.1);
-        }
-        for total in retained.values() {
-            sum = add(sum, total.0)?;
-            count = count.saturating_add(total.1);
-        }
+        let (sum, count) = accumulate_retained_fallback(sum, count, fallback, add)?;
         for (stored_key, deque) in guard.iter_mut() {
             deque.retain(|entry| {
                 entry.epoch.is_some()
@@ -923,8 +945,9 @@ impl PolicyStateStore {
     /// charge. Assigning a new sequence changes the body digest.
     ///
     /// # Errors
-    /// Returns [`StateStoreError::LockPoisoned`] if the mutex is poisoned, and
-    /// [`StateStoreError::SumOverflow`] when the epoch's amounts overflow.
+    /// Returns [`StateStoreError::LockPoisoned`] if the mutex is poisoned,
+    /// [`StateStoreError::SumOverflow`] when the epoch's amounts overflow, and
+    /// [`StateStoreError::CountOverflow`] when the call count overflows `u32`.
     pub fn query_epoch(
         &self,
         key: &StateKey,
@@ -943,7 +966,7 @@ impl PolicyStateStore {
                 sum = sum
                     .checked_add(entry.amount)
                     .ok_or(StateStoreError::SumOverflow)?;
-                count = count.saturating_add(1);
+                count = checked_add_count(count, 1)?;
             }
         }
         Ok((sum, count))
@@ -1428,6 +1451,48 @@ mod tests {
             "an overflowing total admits"
         );
         assert!(entry.refusal(i128::MAX - 1, 0).is_none());
+    }
+
+    #[test]
+    fn checked_count_addition_accepts_max_and_refuses_overflow() {
+        assert_eq!(checked_add_count(u32::MAX - 1, 1), Ok(u32::MAX));
+        assert_eq!(
+            checked_add_count(u32::MAX, 1),
+            Err(StateStoreError::CountOverflow)
+        );
+        assert_eq!(
+            checked_add_count(u32::MAX - 2, 3),
+            Err(StateStoreError::CountOverflow)
+        );
+
+        let add = |total: i128, amount: i128| {
+            total
+                .checked_add(amount)
+                .ok_or(StateStoreError::SumOverflow)
+        };
+        let mut at_max = HashMap::new();
+        at_max.insert(("res-a", 60), (10, u32::MAX - 1));
+        at_max.insert(("res-a", 300), (10, 5));
+        at_max.insert(("res-b", 60), (20, 1));
+        assert_eq!(
+            accumulate_retained_fallback(0, 0, at_max, add),
+            Ok((30, u32::MAX))
+        );
+
+        let mut over_max = HashMap::new();
+        over_max.insert(("res-a", 60), (10, u32::MAX));
+        over_max.insert(("res-b", 60), (20, 1));
+        assert_eq!(
+            accumulate_retained_fallback(0, 0, over_max, add),
+            Err(StateStoreError::CountOverflow)
+        );
+
+        let mut base_overflow = HashMap::new();
+        base_overflow.insert(("res-a", 60), (10, 1));
+        assert_eq!(
+            accumulate_retained_fallback(0, u32::MAX, base_overflow, add),
+            Err(StateStoreError::CountOverflow)
+        );
     }
 }
 

@@ -10,6 +10,9 @@
 //! `set_now_ms_for_test` fixes the clock for every caller in the process
 //! until its guard drops. Every caller holds the `mainnet_clock` serial key
 //! beside its other keys; the override itself serializes nothing.
+//! In each test binary, acquire shared serial keys in this order:
+//! `keyring` > `mainnet_clock` > `default`.
+//! Every test body naming `ClassicRun` also holds `mainnet_clock`.
 
 use stellar_agent_core::error::{WalletError, WalletStateError};
 

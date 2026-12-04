@@ -115,6 +115,7 @@ class Fixture:
         # A departed member keeps its zero row, as the inventory records it.
         counts = {crate: dict.fromkeys(CLASSES + ('unassigned',), 0) for crate in sorted({A, B} | members.keys())}
         kept = {row['identity'] for row in self.tables.get('retained', [])}
+        kept |= {row['to'] for row in self.tables.get('moved', [])}
         for site in sites:
             counts[site['crate']][site['cls']] += 1
             if not site['test'] and site['cls'] != 'doctest' and site['identity'] not in kept:
@@ -397,6 +398,28 @@ def case_r3_moved(m, tmp):
     fixture.change({LIB: SOURCE.replace(FEATURE + '\npub fn gamma() {}\n', 'mod moved;\n'),
                     'crates/a/src/moved.rs': FEATURE + '\npub fn gamma() {}\n'}, moved=moved)
     clean(fixture.pair_errors(), 'r3-moved-accept')
+    clean(fixture.tree_errors(), 'r3-moved-accept covered')
+
+
+@unit('moved-delivery')
+def case_moved_delivery(m, tmp):
+    fixture = Fixture(m, tmp)
+    fixture.change(retained=[{'identity': f'{A}:src/lib::fn gamma', 'change': 'g', 'crate': A, 'reason': 'fixture'}])
+    parent = fixture.git('rev-parse', 'HEAD')
+    moved = {'crate': A, 'from': f'{A}:src/lib::fn gamma',
+             'to': f'{A}:src/moved::fn gamma', 'change': 'h'}
+    fixture.change({LIB: SOURCE.replace(FEATURE + '\npub fn gamma() {}\n', 'mod moved;\n'),
+                    'crates/a/src/moved.rs': FEATURE + '\npub fn gamma() {}\n'},
+                   landed=['h'], moved=[moved])
+    clean(fixture.pair_errors(parent), 'moved-delivery')
+    clean(fixture.tree_errors(), 'moved-delivery covered')
+    fixture.tables['moved'] = [{**moved, 'to': f'{B}:src/lib::fn other'}]
+    fixture.commit(data=True)
+    expect(fixture.pair_errors(parent), 'crosses crates', 'moved-delivery invalid')
+    fixture.tables['moved'] = [moved]
+    fixture.change({LIB: SOURCE.replace(FEATURE + '\npub fn gamma() {}\n', 'mod moved;\n')
+                    + FEATURE + '\npub fn extra() {}\n'})
+    expect(fixture.pair_errors(parent), 'unassigned rose', 'moved-delivery unassigned')
 
 
 @unit('r3-moved-ungated-from')
@@ -1236,6 +1259,18 @@ def case_scanner_rows(m, tmp):
     fixture.tables['scanner'] = [{**row, 'allowlists': {'ALLOWED': 3}}]
     fixture.change({SCAN: scan_source('abc')})
     expect(fixture.pair_errors(parent), f'pair: {SCAN} allowlist ALLOWED rose to 3', 'scanner-rows rose')
+    reads = ['../../src/mainnet/audit_readiness.rs',
+             '../../../stellar-agent-cli/src/commands/profile/enable_mainnet.rs']
+    row = {'suite': SCAN, 'reads': reads, 'allowlists': {}}
+    fixture.tables['scanner'] = [row]
+    fixture.change({SCAN: '\n'.join(f'const SOURCE_{i}: &str = include_str!({q(p)});'
+                                    for i, p in enumerate(reads))})
+    clean(fixture.tree_errors(), 'scanner-rows exact keyring reads')
+    for i in range(2):
+        for altered in (reads[:i] + reads[i + 1:], [p if j != i else 'wrong.rs' for j, p in enumerate(reads)]):
+            fixture.tables['scanner'] = [{**row, 'reads': altered}]
+            fixture.data()
+            expect(fixture.tree_errors(), f'scanner {SCAN}: reads differ', 'scanner-rows keyring mismatch')
 
 
 @unit('scanner-unresolved-read')
@@ -1624,6 +1659,7 @@ def case_event_range_unchanged(m, tmp):
 
 
 MUTATIONS = {
+    'moved-covered': ('moved-delivery', "        covered.add(row['to'])", '        pass', 'moved-delivery:'),
     'landed-multiline-order': ('landed-multiline', 'return set(value) if L(value) else set()',
                               'return value if L(value) else []', 'landed-multiline pull request:'),
     'landed-multiline-parse': ('landed-multiline', "value = tomllib.loads(text[1]).get('landed', [])",

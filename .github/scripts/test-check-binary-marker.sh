@@ -4,7 +4,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$root/target/tmp"
 tmp=$(mktemp -d "$root/target/tmp/marker.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$tmp"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 checker="$root/.github/scripts/check-binary-marker.sh"
 prefix=STELLAR_AGENT_BUILD_MAINNET_WRITE=
 run_case() {
@@ -59,3 +60,4 @@ for count in 0 1 2 4; do
   [ "$actual" -eq 2 ] || { echo "FAIL argument count $count: $actual"; exit 1; }
 done
 echo 'binary marker tests passed'
+DONE=1

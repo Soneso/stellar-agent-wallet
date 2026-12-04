@@ -156,9 +156,9 @@ pub(crate) const CRITERION_KEY_SETS: &[(&str, &[&str])] = &[
     ("memo_binding", &["kind", "bindings"]),
 ];
 
-/// Keys of the inline `unlisted` table of a `counterparty_allowlist`
-/// criterion. Modes `deny` and `approval` admit `mode` alone; the loader
-/// refuses the other keys with them.
+/// Keys of the `unlisted` table of a `counterparty_allowlist` criterion. Modes
+/// `deny` and `approval` admit `mode` alone; the loader refuses the other keys
+/// with them.
 pub(crate) const UNLISTED_KEYS: &[&str] = &[
     "mode",
     "per_tx_stroops",
@@ -192,10 +192,11 @@ pub(crate) fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
 ///    asset identity.
 /// 3. The `[signature]` and `[owner_rotation]` tables.
 /// 4. Each rule of a `[[rules]]` array or an inline `rules = [...]` array in
-///    order, with its `match` table and its criteria. Each criterion is checked
-///    against the key set of its `kind`, then an inline `unlisted` table of a
-///    `counterparty_allowlist` criterion and each inline element of a
-///    `memo_binding` criterion's `bindings` array against their own sets.
+///    order, with its `match` table and its criteria (whether an inline
+///    `criteria = [...]` array or nested `[[rules.criteria]]` tables). Each
+///    criterion is checked against the key set of its `kind`, then any
+///    `unlisted` table of a `counterparty_allowlist` criterion and each element
+///    of a `memo_binding` criterion's `bindings` array against their own sets.
 ///
 /// A container of another shape, and a criterion whose `kind` is absent, not
 /// a string, or not a supported kind, is left to the loader's own diagnostics.
@@ -303,20 +304,8 @@ pub fn validate_policy_keys(doc: &DocumentMut) -> Result<(), PolicyError> {
         )?;
     }
 
-    match doc.get("rules") {
-        Some(Item::ArrayOfTables(rules)) => {
-            for (idx, rule) in rules.iter().enumerate() {
-                validate_rule_keys(rule, idx)?;
-            }
-        }
-        Some(Item::Value(Value::Array(rules))) => {
-            for (idx, rule) in rules.iter().enumerate() {
-                if let Some(rule) = rule.as_inline_table() {
-                    validate_rule_keys(rule, idx)?;
-                }
-            }
-        }
-        _ => {}
+    for (idx, rule) in indexed_tables(doc.get("rules")) {
+        validate_rule_keys(rule, idx)?;
     }
 
     Ok(())
@@ -364,6 +353,29 @@ pub(super) fn signed_engine(
     }
 }
 
+/// Collects table items from either an array of tables (`[[...]]`) or an
+/// inline array of inline tables (`[{ ... }]`), preserving original element
+/// indexes.
+pub(super) fn indexed_tables(item: Option<&Item>) -> Vec<(usize, &dyn TableLike)> {
+    match item {
+        Some(Item::ArrayOfTables(tables)) => tables
+            .iter()
+            .enumerate()
+            .map(|(idx, table)| (idx, table as &dyn TableLike))
+            .collect(),
+        Some(Item::Value(Value::Array(values))) => values
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, value)| {
+                value
+                    .as_inline_table()
+                    .map(|table| (idx, table as &dyn TableLike))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Checks the keys of the rule at index `idx`, its `match` table, and its
 /// criteria.
 fn validate_rule_keys(rule: &dyn TableLike, idx: usize) -> Result<(), PolicyError> {
@@ -379,54 +391,43 @@ fn validate_rule_keys(rule: &dyn TableLike, idx: usize) -> Result<(), PolicyErro
         )?;
     }
 
-    if let Some(Item::Value(Value::Array(criteria))) = rule.get("criteria") {
-        for (criterion_idx, criterion) in criteria.iter().enumerate() {
-            let Some(criterion) = criterion.as_inline_table() else {
-                continue;
-            };
-            let Some((kind, keys)) = criterion
-                .get("kind")
-                .and_then(Value::as_str)
-                .and_then(|kind| criterion_keys(kind).map(|keys| (kind, keys)))
-            else {
-                continue;
-            };
-            let criterion_loc = format!("{loc}.criteria[{criterion_idx}]");
-            reject_unknown_keys(
-                criterion,
-                keys,
-                Some(&criterion_loc),
-                &format!("a `{kind}` criterion"),
-            )?;
-            match kind {
-                "counterparty_allowlist" => {
-                    if let Some(unlisted) =
-                        criterion.get("unlisted").and_then(Value::as_inline_table)
-                    {
-                        reject_unknown_keys(
-                            unlisted,
-                            UNLISTED_KEYS,
-                            Some(&format!("{criterion_loc}.unlisted")),
-                            "an `unlisted` table",
-                        )?;
-                    }
+    for (criterion_idx, criterion) in indexed_tables(rule.get("criteria")) {
+        let Some((kind, keys)) = criterion
+            .get("kind")
+            .and_then(Item::as_str)
+            .and_then(|kind| criterion_keys(kind).map(|keys| (kind, keys)))
+        else {
+            continue;
+        };
+        let criterion_loc = format!("{loc}.criteria[{criterion_idx}]");
+        reject_unknown_keys(
+            criterion,
+            keys,
+            Some(&criterion_loc),
+            &format!("a `{kind}` criterion"),
+        )?;
+        match kind {
+            "counterparty_allowlist" => {
+                if let Some(unlisted) = criterion.get("unlisted").and_then(Item::as_table_like) {
+                    reject_unknown_keys(
+                        unlisted,
+                        UNLISTED_KEYS,
+                        Some(&format!("{criterion_loc}.unlisted")),
+                        "an `unlisted` table",
+                    )?;
                 }
-                "memo_binding" => {
-                    if let Some(bindings) = criterion.get("bindings").and_then(Value::as_array) {
-                        for (binding_idx, binding) in bindings.iter().enumerate() {
-                            if let Some(binding) = binding.as_inline_table() {
-                                reject_unknown_keys(
-                                    binding,
-                                    MEMO_BINDING_KEYS,
-                                    Some(&format!("{criterion_loc}.bindings[{binding_idx}]")),
-                                    "a binding",
-                                )?;
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
+            "memo_binding" => {
+                for (binding_idx, binding) in indexed_tables(criterion.get("bindings")) {
+                    reject_unknown_keys(
+                        binding,
+                        MEMO_BINDING_KEYS,
+                        Some(&format!("{criterion_loc}.bindings[{binding_idx}]")),
+                        "a binding",
+                    )?;
+                }
+            }
+            _ => {}
         }
     }
 

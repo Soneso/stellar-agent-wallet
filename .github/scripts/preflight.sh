@@ -134,6 +134,9 @@ self-test:test-release-checks.sh	bash .github/scripts/test-release-checks.sh	-	c
 self-test:test-check-provenance.py	python3 .github/scripts/test-check-provenance.py --mutations	-	ci.yml	feature-discipline	Self-test feature discipline and assertions
 consolidation	python3 .github/scripts/check-consolidation.py base $quoted_base	-	ci.yml	feature-discipline	Check the consolidation inventory
 self-test:test-check-consolidation.py	python3 .github/scripts/test-check-consolidation.py --mutations	-	ci.yml	feature-discipline	Self-test feature discipline and assertions
+serial-order	python3 .github/scripts/check-serial-order.py	-	ci.yml	feature-discipline	Check serial key order
+self-test:test-check-serial-order.py	python3 .github/scripts/test-check-serial-order.py	-	ci.yml	feature-discipline	Self-test feature discipline and assertions
+self-test:test-check-serial-order.py-mutations	python3 .github/scripts/test-check-serial-order.py --mutations	-	ci.yml	feature-discipline	Self-test feature discipline and assertions
 workflow-invariants	python3 .github/scripts/check-workflow-invariants.py	yaml	ci.yml	release-contracts	Check the workflow structure and the label sync
 self-test:test-check-coverage.py	python3 .github/scripts/test-check-coverage.py	-	ci.yml	release-contracts	Self-test the coverage floor gate
 self-test:test-check-crates-exist.sh	bash .github/scripts/test-check-crates-exist.sh	jq	ci.yml	release-contracts	Self-test the crates.io existence check
@@ -141,6 +144,7 @@ self-test:test-install-packages.py	python3 .github/scripts/test-install-packages
 self-test:test-check-production-surface.py	python3 .github/scripts/test-check-production-surface.py	-	ci.yml	release-contracts	Self-test the production surface check
 self-test:test-check-test-results.py	python3 .github/scripts/test-check-test-results.py	-	ci.yml	release-contracts	Self-test the test result check
 self-test:test-check-docs-reads.py	python3 .github/scripts/test-check-docs-reads.py	-	ci.yml	release-contracts	Self-test the documentation read check
+self-test:test-maintenance-docs.py	python3 .github/scripts/test-maintenance-docs.py	-	ci.yml	release-contracts	Self-test maintenance documentation
 self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style.py	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-docs-style.py-mutations	python3 .github/scripts/test-check-docs-style.py --mutations	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-gate-tool-versions.sh	bash .github/scripts/test-check-gate-tool-versions.sh	-	install-surface.yml	install-surface	Self-test the gate tool version check
@@ -164,7 +168,9 @@ self-test:test-rebuild-vendored-wasm.sh	bash .github/scripts/test-rebuild-vendor
 self-test:test-rebuild-vendored-wasm.sh-mutations	bash .github/scripts/test-rebuild-vendored-wasm.sh --mutations	shasum	vendored-wasm.yml	check	Mutation controls
 self-test:test-run-testnet-acceptance.sh	bash .github/scripts/test-run-testnet-acceptance.sh	-	ci.yml	release-contracts	Self-test the testnet acceptance driver
 self-test:test-sync-labels.py	python3 .github/scripts/test-sync-labels.py	yaml	ci.yml	release-contracts	Self-test the workflow structure and the label sync
+self-test:test-shell-exit-sentinels.py	python3 .github/scripts/test-shell-exit-sentinels.py	-	ci.yml	release-contracts	Self-test shell exit sentinels
 self-test:test-take-workflow.py	python3 .github/scripts/test-take-workflow.py	yaml,jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
+self-test:test-take-workflow.py-mutations	python3 .github/scripts/test-take-workflow.py --mutations	yaml,jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
 self-test:test-triage-workflow.py	python3 .github/scripts/test-triage-workflow.py	yaml,jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
 self-test:test-validate-unsigned-archive.py	python3 .github/scripts/test-validate-unsigned-archive.py	-	ci.yml	release-contracts	Self-test the unsigned archive validation
 self-test:test-welcome-workflow.py	python3 .github/scripts/test-welcome-workflow.py	jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
@@ -351,6 +357,18 @@ is_invariant_script() {
 # that still exists.
 select_self_tests() {
   case "$1" in
+    README.md | docs/maintainers/building.md | docs/mcp.md | skills/stellar-agent-wallet/references/troubleshooting.md | skills/stellar-agent-wallet/references/mcp-tools.md | changelog.d/maintenance-validation-and-tooling.fixed.md | crates/stellar-agent-mcp/src/tools/transaction_status.rs | crates/stellar-agent-approval-remote/Cargo.toml)
+      select_gate self-test:test-maintenance-docs.py ;;
+  esac
+  case "$1" in
+    .github/scripts/package-skill.sh | .github/scripts/check-packaged-markers.sh | .github/scripts/rebuild-vendored-wasm.sh | .github/scripts/check-no-direct-sasignersetbaselined-emit.sh | .github/scripts/preflight.sh | .github/scripts/release/verify-archive.sh | .github/scripts/release/verify-install.sh)
+      select_gate self-test:test-shell-exit-sentinels.py ;;
+    .github/scripts/test-check-binary-marker.sh | .github/scripts/test-shell-exit-sentinels.py)
+      if [ -f "$1" ]; then
+        select_gate self-test:test-shell-exit-sentinels.py
+      fi ;;
+  esac
+  case "$1" in
     changelog.d/* | .github/scripts/changelog.py) select_gate self-test:test-changelog.py ;;
     .github/scripts/check-coverage.py) select_gate self-test:test-check-coverage.py ;;
     .github/scripts/check-crates-exist.sh) select_gate self-test:test-check-crates-exist.sh ;;
@@ -399,13 +417,21 @@ select_self_tests() {
       if [ -f "$1" ]; then
         select_gate self-test:test-rebuild-vendored-wasm.sh
         select_gate self-test:test-rebuild-vendored-wasm.sh-mutations
+        select_gate self-test:test-shell-exit-sentinels.py
       fi
       ;;
     .github/scripts/run-testnet-acceptance.sh | .github/scripts/check-payment-evidence.py) select_gate self-test:test-run-testnet-acceptance.sh ;;
     .github/scripts/sync-labels.py | .github/labels.yml | .github/workflows/labels.yml)
       select_gate self-test:test-sync-labels.py
       ;;
-    .github/workflows/take.yml) select_gate self-test:test-take-workflow.py ;;
+    .github/workflows/take.yml)
+      select_gate self-test:test-take-workflow.py
+      select_gate self-test:test-take-workflow.py-mutations ;;
+    .github/scripts/test-take-workflow.py)
+      if [ -f "$1" ]; then
+        select_gate self-test:test-take-workflow.py
+        select_gate self-test:test-take-workflow.py-mutations
+      fi ;;
     .github/workflows/triage.yml) select_gate self-test:test-triage-workflow.py ;;
     .github/workflows/triage-review.yml) select_gate self-test:test-triage-workflow.py ;;
     .github/workflows/triage-sweep.yml) select_gate self-test:test-triage-workflow.py ;;
@@ -464,11 +490,14 @@ select_for_path() {
     changelog.d/* | .github/scripts/changelog.py | .github/scripts/test-changelog.py) select_gate changelog ;;
   esac
   case "$path" in
-    Cargo.toml | */Cargo.toml | Cargo.lock | .github/workflows/* | .github/actions/* | .github/scripts/* | Cross.toml | .cargo/config* | */.cargo/config* | */build.rs | crates/*.rs | docs/maintainers/building.md)
+    Cargo.toml | */Cargo.toml | Cargo.lock | .github/workflows/* | .github/actions/* | .github/scripts/* | Cross.toml | .cargo/config* | */.cargo/config* | */build.rs | crates/*.rs | tests/*.rs | examples/*.rs | docs/maintainers/building.md)
       select_gate feature-discipline
       select_gate self-test:test-check-feature-discipline.py
       select_gate consolidation
       select_gate self-test:test-check-consolidation.py
+      select_gate serial-order
+      select_gate self-test:test-check-serial-order.py
+      select_gate self-test:test-check-serial-order.py-mutations
       ;;
   esac
   case "$path" in
@@ -1008,6 +1037,7 @@ run_gates() {
   printf '\n%s' "$table"
   printf 'preflight: %s gates run, %s failed, %s unavailable\n' "$run" "$failed" "$unavailable"
   if [ "$failed" -eq 0 ] && [ "$unavailable" -eq 0 ]; then
+    PREFLIGHT_DONE=1
     exit 0
   fi
   exit 1
@@ -1052,7 +1082,8 @@ main() {
   fi
   tmp_root=${TMPDIR:-/tmp}
   SCRATCH=$(mktemp -d "${tmp_root%/}/preflight.XXXXXX")
-  trap 'rm -rf "$SCRATCH"' EXIT
+  PREFLIGHT_DONE=0
+  trap 'rc=$?; rm -rf "$SCRATCH"; [ "$rc" -ne 0 ] || [ "${PREFLIGHT_DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
   if [ "$quick" -eq 0 ]; then
     collect_changed_set
   fi
@@ -1060,6 +1091,7 @@ main() {
   plan "$full" "$quick"
   if [ "$list" -eq 1 ]; then
     print_list
+    PREFLIGHT_DONE=1
     exit 0
   fi
   run_gates "$full"

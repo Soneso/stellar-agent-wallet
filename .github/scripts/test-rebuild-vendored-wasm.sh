@@ -32,6 +32,10 @@ SELF="$ROOT/.github/scripts/test-rebuild-vendored-wasm.sh"
 SCRIPT="$ROOT/.github/scripts/rebuild-vendored-wasm.sh"
 CRATE="crates/stellar-agent-smart-account"
 BASH_BIN=${BASH:-/bin/bash}
+# Mutation children retain their case name after argument parsing.
+if [ "${1:-}" = "" ]; then
+  python3 "$ROOT/.github/scripts/test-shell-exit-sentinels.py" --bash "$BASH_BIN"
+fi
 REAL_GIT=$(command -v git)
 tmp_root=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${tmp_root%/}/test-rebuild-vendored-wasm.XXXXXX")

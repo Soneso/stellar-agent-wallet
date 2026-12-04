@@ -22,6 +22,7 @@ import ast
 import concurrent.futures
 import hashlib
 import itertools
+import json
 import multiprocessing
 import multiprocessing.connection
 import os
@@ -1817,14 +1818,16 @@ CASES = [
      "release-rehearsal.yml:${{ github.token }}: rehearsal-credentials: "
      "an expression reads the workflow token: github.token", [
         (REHEARSAL, "  build:\n", "  '${{ github.token }}':\n", 1)], 8),
-    ("rehearsal step env key with an unterminated expression", "rehearsal-credentials",
-     "release-rehearsal.yml:build: rehearsal-credentials: unterminated expression", [
+    ("rehearsal step env key with an unterminated expression", ("rehearsal-credentials", "signing-env"),
+     ("release-rehearsal.yml:build: rehearsal-credentials: unterminated expression",
+      "release-rehearsal.yml:build: signing-env:"), [
         (REHEARSAL, REHEARSAL_SODIUM_STEP,
-         REHEARSAL_SODIUM_STEP + '        env:\n          "${{ format(\'x\')": v\n', 1)], 1),
-    ("rehearsal step env with a set node", "rehearsal-credentials",
-     "release-rehearsal.yml:build: rehearsal-credentials: unsupported workflow node type: set", [
+         REHEARSAL_SODIUM_STEP + '        env:\n          "${{ format(\'x\')": v\n', 1)], 8),
+    ("rehearsal step env with a set node", ("rehearsal-credentials", "signing-env"),
+     ("release-rehearsal.yml:build: rehearsal-credentials: unsupported workflow node type: set",
+      "release-rehearsal.yml:build: signing-env:"), [
         (REHEARSAL, REHEARSAL_SODIUM_STEP,
-         REHEARSAL_SODIUM_STEP + "        env: !!set\n          ? UNEXPECTED\n", 1)], 1),
+         REHEARSAL_SODIUM_STEP + "        env:\n          VALUE: !!set\n            ? UNEXPECTED\n", 1)], 8),
     ("rehearsal workflow env that reads a secret in another case", "rehearsal-credentials",
      "release-rehearsal.yml: rehearsal-credentials: an expression reads secrets: Secrets.RELEASE_KEY", [
         (REHEARSAL, REHEARSAL_ENV, REHEARSAL_ENV + "  RELEASE_KEY: ${{ Secrets.RELEASE_KEY }}\n", 1)]),
@@ -1839,12 +1842,14 @@ CASES = [
      "release-rehearsal.yml:build: rehearsal-credentials: an expression reads the workflow token: "
      "format('}}{0}', github.token)", [
         in_rehearsal_version_step("          echo \"${{ format('}}{0}', github.token) }}\"\n")]),
-    ("rehearsal run token after double-quoted closing braces", "rehearsal-credentials",
-     "release-rehearsal.yml:build: rehearsal-credentials: double quote outside a single-quoted string in expression", [
-        in_rehearsal_version_step('          echo \'${{ format("}}{0}", github.token) }}\'\n')], 1),
-    ("rehearsal double-quoted apostrophes around the workflow token", "rehearsal-credentials",
-     "release-rehearsal.yml:build: rehearsal-credentials: double quote outside a single-quoted string in expression", [
-        in_rehearsal_version_step('          echo ${{ format("\'", github.token, "\'") }}\n')], 1),
+    ("rehearsal run token after double-quoted closing braces", ("rehearsal-credentials", "signing-env"),
+     ("release-rehearsal.yml:build: rehearsal-credentials: double quote outside a single-quoted string in expression",
+      "release-rehearsal.yml:build: signing-env:"), [
+        in_rehearsal_version_step('          echo \'${{ format("}}{0}", github.token) }}\'\n')], 8),
+    ("rehearsal double-quoted apostrophes around the workflow token", ("rehearsal-credentials", "signing-env"),
+     ("release-rehearsal.yml:build: rehearsal-credentials: double quote outside a single-quoted string in expression",
+      "release-rehearsal.yml:build: signing-env:"), [
+        in_rehearsal_version_step('          echo ${{ format("\'", github.token, "\'") }}\n')], 8),
     ("rehearsal run token in a second expression", "rehearsal-credentials",
      "release-rehearsal.yml:build: rehearsal-credentials: an expression reads the workflow token: "
      "format('it''s }}{0}', github.token)", [
@@ -1855,9 +1860,10 @@ CASES = [
     ("rehearsal workflow env with an unterminated string", "rehearsal-credentials",
      "release-rehearsal.yml: rehearsal-credentials: unterminated string in expression", [
         (REHEARSAL, REHEARSAL_ENV, REHEARSAL_ENV + "  LITERAL: ${{ 'x }}\n", 1)], 1),
-    ("rehearsal run with an unterminated double-quoted string", "rehearsal-credentials",
-     "release-rehearsal.yml:build: rehearsal-credentials: double quote outside a single-quoted string in expression", [
-        in_rehearsal_version_step('          echo ${{ "x }}\n')], 1),
+    ("rehearsal run with an unterminated double-quoted string", ("rehearsal-credentials", "signing-env"),
+     ("release-rehearsal.yml:build: rehearsal-credentials: double quote outside a single-quoted string in expression",
+      "release-rehearsal.yml:build: signing-env:"), [
+        in_rehearsal_version_step('          echo ${{ "x }}\n')], 8),
     ("rehearsal bare condition with an unterminated string", "rehearsal-credentials",
      "release-rehearsal.yml:build: rehearsal-credentials: unterminated string in expression", [
         (REHEARSAL, REHEARSAL_SODIUM_STEP,
@@ -2917,7 +2923,7 @@ MUTATIONS = {
         ['token in the job env', 'token name in the job env', 'token in the workflow env',
          'token variable in another preflight step']),
     "release-evidence-expressions": (
-        '        self.check_credential_expressions(f"{workflow}:preflight", {"preflight": scanned, **inherited}, rule)\n',
+        '        self.check_credential_expressions(f"{workflow}:preflight", {"jobs": {"preflight": scanned}, **inherited}, rule)\n',
         '', ['github token under another name in the job env', 'token in another preflight step',
              'indexed github token in a preflight step', 'whole github context in a preflight step',
              'token in the workflow defaults', 'token in the preflight outputs']),
@@ -3387,12 +3393,14 @@ for name, addition, message in (
 ):
     label = "evidence credential-" + name
     edited = evidence_job_edit(lambda job: job["steps"].append(dict(name="Extra", run="true", **addition)))
-    CASES.append((label, "publish-release-evidence", message, [(PUBLISH, PUBLISH_EVIDENCE, edited, 1)]))
+    rules = ("signing-env", "publish-release-evidence") if name == "malformed-expression" else "publish-release-evidence"
+    messages = ("publish.yml:release-evidence: signing-env:", message) if name == "malformed-expression" else message
+    CASES.append((label, rules, messages, [(PUBLISH, PUBLISH_EVIDENCE, edited, 1)]))
     if "variable" in message:
         needle = '                if str(key).upper() in TOKEN_ENV:\n                    self.report(workflow, rule, f"release-evidence'
         replacement = '                if False:\n                    self.report(workflow, rule, f"release-evidence'
     else:
-        needle = '        self.check_credential_expressions(workflow, {"release-evidence": scanned, **inherited}, rule)\n'
+        needle = '        self.check_credential_expressions(workflow, {"jobs": {"release-evidence": scanned}, **inherited}, rule)\n'
         replacement = ""
     MUTATIONS[label] = (needle, replacement, [label])
 
@@ -3409,7 +3417,7 @@ for name, change, message in (
     label = "evidence credential-" + name
     CASES.append((label, "publish-release-evidence", message,
                   [(PUBLISH, PUBLISH_EVIDENCE, evidence_job_edit(change), 1)]))
-    needle = ('        self.check_credential_expressions(workflow, {"release-evidence": scanned, **inherited}, rule)\n'
+    needle = ('        self.check_credential_expressions(workflow, {"jobs": {"release-evidence": scanned}, **inherited}, rule)\n'
               if "expression" in message else
               '                if str(key).upper() in TOKEN_ENV:\n                    self.report(workflow, rule, f"release-evidence')
     replacement = "" if "expression" in message else needle.replace('str(key).upper() in TOKEN_ENV', 'False')
@@ -3578,9 +3586,9 @@ EVIDENCE_INHERITED = {
 for label, (_, message) in EVIDENCE_INHERITED.items():
     CASES.append((label, "publish-release-evidence", message, [], 1))
     needle = ('inherited.get("env"), job.get("env")' if label.endswith("token") else
-              'self.check_credential_expressions(workflow, {"release-evidence": scanned, **inherited}, rule)')
+              'self.check_credential_expressions(workflow, {"jobs": {"release-evidence": scanned}, **inherited}, rule)')
     replacement = ('job.get("env")' if label.endswith("token") else
-                   'self.check_credential_expressions(workflow, {"release-evidence": scanned}, rule)')
+                   'self.check_credential_expressions(workflow, {"jobs": {"release-evidence": scanned}}, rule)')
     MUTATIONS[label] = (needle, replacement, [label])
 
 
@@ -5003,6 +5011,418 @@ for key, needle, label in (
         ("python-order", 'setup[0] >= index', "Windows Python after execution"),
         ("python-version", 'steps[setup[0]] != TEST_RESULTS_PYTHON', "Windows Python version")):
     MUTATIONS[key] = (needle, "False", [label])
+
+
+# Each equivalent secret expression has both a permitted signing-job control
+# and forbidden signing/compilation fixtures outside that job.
+for label, expression in (
+        ('dot', 'secrets.APPLE_ASC_KEY_ID'),
+        ('bracket', "secrets['APPLE_ASC_KEY_ID']"),
+        ('mixed', "SeCrEtS['apple_asc_key_id']"),
+        ('whole', 'toJSON(secrets)'),
+        ('dynamic', 'secrets[inputs.name]'),
+        ('wildcard', 'secrets.*')):
+    value = '${{ ' + expression + ' }}'
+    CASES.append(('secret signing ' + label, 'signing-env', 'references an APPLE_ secret', [
+        (RELEASE, '        id: subjects\n        env:\n', '        id: subjects\n        env:\n          LEAK: ' + value + '\n', 1)]))
+    CASES.append(('secret credential ' + label, 'cred-compile', 'release.yml:build', [
+        (RELEASE, '  build:\n', '  build:\n    env:\n      LEAK: ' + value + '\n', 1)]))
+    PASSING.append(('secret signing allowed ' + label, [
+        (RELEASE, '${{ secrets.APPLE_ASC_KEY_ID }}', value, 1)]))
+for label, expression in (('dot', 'secrets.READ_TOKEN'),
+                          ('bracket', "secrets['READ_TOKEN']"),
+                          ('mixed', "SeCrEtS['read_token']")):
+    PASSING.append(('non-signing secret ' + label, [
+        ('.github/workflows/take.yml', '          GH_TOKEN: ${{ github.token }}',
+         '          GH_TOKEN: ${{ ' + expression + ' }}', 1)]))
+for label, value in (('prose', 'secrets.APPLE_ASC_KEY_ID'),
+                     ('quoted', "${{ 'secrets.APPLE_ASC_KEY_ID' }}"),
+                     ('escaped', "${{ 'it''s secrets.APPLE_ASC_KEY_ID' }}")):
+    PASSING.append(('secret literal ' + label, [
+        (RELEASE, '  build:\n', '  build:\n    env:\n      TEXT: ' + value + '\n', 1)]))
+
+VARIABLE_SECRET = 'secrets[vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF]'
+SECRET_JOB = '.github/workflows/take.yml'
+SECRET_ENVIRONMENT = (SECRET_JOB, '  take:\n', '  take:\n    environment: testnet\n', 1)
+CASES.extend([
+    ('secret signing variable', 'signing-env', 'references an APPLE_ secret', [
+        (RELEASE, '        id: subjects\n        env:\n',
+         '        id: subjects\n        env:\n          LEAK: ${{ ' + VARIABLE_SECRET + ' }}\n', 1)]),
+    ('secret credential variable', 'cred-compile', 'release.yml:build', [
+        (RELEASE, '  build:\n', '  build:\n    env:\n      LEAK: ${{ ' + VARIABLE_SECRET + ' }}\n', 1)]),
+])
+
+
+def variable_secret_edit(expression):
+    return (SECRET_JOB, '          GH_TOKEN: ${{ github.token }}',
+            '          GH_TOKEN: ${{ ' + expression + ' }}', 1)
+
+
+for label, expression, environment in (
+        ('literal environment', VARIABLE_SECRET, 'testnet'),
+        ('expression environment', VARIABLE_SECRET, '${{ needs.config.outputs.environment }}'),
+        ('mixed contexts', 'SeCrEtS[VaRs.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF]', 'testnet'),
+        ('spaced property', 'secrets [ vars . _secret-ref2 ]', 'testnet'),
+        ('mapping environment', VARIABLE_SECRET, '\n      name: testnet')):
+    PASSING.append(('variable secret ' + label, [
+        (SECRET_JOB, '  take:\n', '  take:\n    environment: ' + environment + '\n', 1),
+        variable_secret_edit(expression)]))
+CASES.append(('variable secret without environment', 'signing-env', 'take.yml:take: signing-env:', [
+    variable_secret_edit(VARIABLE_SECRET)]))
+
+REJECTED_SECRET_INDICES = [
+    (context, 'secrets[' + context + '.name]')
+    for context in ('inputs', 'github', 'needs', 'matrix', 'env', 'steps', 'job', 'runner', 'strategy', 'secrets')
+] + [
+    ('format', "secrets[format('{0}', vars.X)]"),
+    ('join', "secrets[join(vars.X, '')]"),
+    ('toJSON', 'secrets[toJSON(vars.X)]'),
+    ('or', "secrets[vars.X || 'APPLE_KEY']"),
+    ('and', 'secrets[vars.X && vars.Y]'),
+    ('variable bracket', "secrets[vars['X']]"),
+    ('nested property', 'secrets[vars.X.name]'),
+    ('context suffix', 'secrets[myvars.X]'),
+    ('context digit suffix', 'secrets[vars2.X]'),
+    ('hyphen property', 'secrets[vars.-X]'),
+    ('non-ASCII property', 'secrets[vars.Xé]'),
+    ('non-ASCII context', 'secrets[varſ.X]'),
+    ('earlier dynamic index', 'secrets[inputs.name] || ' + VARIABLE_SECRET),
+    ('missing property', 'secrets[vars.]'),
+    ('numeric property', 'secrets[vars.1X]'),
+    ('variable wildcard', 'secrets[vars.*]'),
+    ('wildcard', 'secrets.*'),
+    ('whole context', 'toJSON(secrets)'),
+]
+for label, expression in REJECTED_SECRET_INDICES + [
+        ('Apple dot', 'secrets.APPLE_KEY'),
+        ('Apple bracket', "secrets['APPLE_KEY']"),
+        ('mixed Apple dot', 'SeCrEtS.aPpLe_Key'),
+        ('mixed Apple bracket', "SeCrEtS['aPpLe_Key']"),
+        ('variable plus Apple', VARIABLE_SECRET + ' || secrets.APPLE_KEY')]:
+    CASES.append(('environment secret rejects ' + label, 'signing-env', 'take.yml:take: signing-env:', [
+        SECRET_ENVIRONMENT, variable_secret_edit(expression)]))
+CASES.append(('variable secret release-signing environment', 'signing-env', 'references release-signing', [
+    (SECRET_JOB, '  take:\n', '  take:\n    environment: release-signing\n', 1),
+    variable_secret_edit(VARIABLE_SECRET)]))
+
+MUTATIONS.update({
+    'secret-dot-name': ('name = NAMED_PROPERTY.match(tail)', 'name = None', ['non-signing secret dot']),
+    'secret-bracket-name': ('bracket[1].replace("\'\'", "\'").upper() if bracket else None',
+                            'None', ['non-signing secret bracket']),
+    'secret-credential': ('if Checker.secret_accesses(job):', 'if False:',
+                          ['secret credential bracket', 'secret credential variable']),
+    'secret-signing': ('if any(name is None or name.startswith("APPLE_") for name in\n'
+                       '                   self.secret_accesses(job, allow_variable_names=trusted_environment)):',
+                       'if False:', ['secret signing bracket', 'environment secret rejects Apple dot',
+                                     'environment secret rejects Apple bracket',
+                                     'environment secret rejects mixed Apple dot',
+                                     'environment secret rejects mixed Apple bracket',
+                                     'environment secret rejects variable plus Apple']),
+    'secret-dynamic': ('name is None or name.startswith("APPLE_")',
+                       'name is not None and name.startswith("APPLE_")',
+                       ['secret signing dynamic', 'secret signing variable'] +
+                       ['environment secret rejects ' + label for label, _ in REJECTED_SECRET_INDICES]),
+    'secret-variable-environment': ('allow_variable_names=trusted_environment',
+                                    'allow_variable_names=True', ['variable secret without environment']),
+    'secret-variable-disabled': ('variable = allow_variable_names and re.match(',
+                                 'variable = False and re.match(',
+                                 ['variable secret literal environment', 'variable secret expression environment',
+                                  'variable secret mapping environment']),
+    'secret-variable-value': ('accesses.append("" if variable else', 'accesses.append(None if variable else',
+                              ['variable secret literal environment']),
+    'secret-variable-case': ('tail, re.IGNORECASE | re.ASCII)', 'tail, re.ASCII)', ['variable secret mixed contexts']),
+    'secret-variable-spacing': (r'\[\s*vars\s*\.\s*', r'\[\s*vars\.', ['variable secret spaced property']),
+    'secret-variable-prefix': (r'\s*\[\s*vars', r'\s*\[\s*\w*vars',
+                               ['environment secret rejects context suffix']),
+    'secret-variable-end': (r'[A-Za-z0-9_-]*\s*\]', r'[A-Za-z0-9_-]*', ['environment secret rejects nested property']),
+    'secret-variable-start': (r'\[\s*vars\s*\.\s*[A-Za-z_]', r'\[\s*vars\s*\.\s*[A-Za-z_0-9]',
+                              ['environment secret rejects numeric property']),
+    'secret-variable-release-environment': ('if "release-signing" in dumped.lower():', 'if False:',
+                                            ['variable secret release-signing environment']),
+    'secret-case': ('for context in SECRETS_CONTEXT.finditer(masked):',
+                    r'for context in re.finditer(r"\bsecrets\b", masked):', ['secret signing mixed']),
+    'secret-quotes': ("masked = EXPRESSION_STRING.sub(lambda match: ' ' * len(match[0]), expression)",
+                      'masked = expression', ['secret literal quoted']),
+})
+
+INVALID_SECRET_ENVIRONMENTS = (
+    ('null', 'null'), ('empty', "''"), ('missing name', '{}'),
+    ('null name', '{name: null}'), ('empty name', "{name: ''}"),
+    ('numeric', '42'), ('numeric name', '{name: 42}'),
+    ('blank', '"   "'), ('blank name', '{name: "   "}'),
+)
+for label, environment in INVALID_SECRET_ENVIRONMENTS:
+    CASES.append(('variable secret environment ' + label, 'signing-env', 'take.yml:take: signing-env:', [
+        (SECRET_JOB, '  take:\n', '  take:\n    environment: ' + environment + '\n', 1),
+        variable_secret_edit(VARIABLE_SECRET)]))
+CASES.append(('variable secret mixed release environment', 'signing-env', 'references release-signing', [
+    (SECRET_JOB, '  take:\n', '  take:\n    environment: Release-Signing\n', 1),
+    variable_secret_edit(VARIABLE_SECRET)]))
+
+for label, fields in (
+        ('with', '    with: {if: "don\'t"}\n'),
+        ('env', '    env: {if: "don\'t"}\n'),
+        ('nested', '    with: {nested: {if: "don\'t"}}\n')):
+    PASSING.append(('plain if ' + label, [(SECRET_JOB, '  take:\n', '  take:\n' + fields, 1)]))
+CASES.append(('malformed expression with plain if', 'signing-env', 'take.yml:take: signing-env:', [
+    (SECRET_JOB, '  take:\n', '  take:\n    with: {if: "don\'t", value: "${{"}\n', 1)]))
+
+SECRET_JOB_CONDITION = live_text(SECRET_JOB, re.compile(r'^    if: >-\n.*?(?=^    runs-on:)', re.M | re.S),
+                                 'take job condition')
+for label, edits in (
+        ('job', [(SECRET_JOB, SECRET_JOB_CONDITION, '    if: secrets.APPLE_KEY\n', 1)]),
+        ('step', [(SECRET_JOB, '        shell: bash\n', '        if: secrets.APPLE_KEY\n        shell: bash\n', 1)])):
+    CASES.append(('implicit secret if ' + label, 'signing-env', 'take.yml:take: signing-env:', edits))
+for label, workflow, job, rule, needle, replacement in (
+        ('rehearsal', REHEARSAL, 'build', 'rehearsal-credentials',
+         '{"jobs": {job_id: job}}', '{job_id: job}'),
+        ('verification', RELEASE, 'verify-packaged', 'verification-credentials',
+         '{"jobs": {name: job}}', '{name: job}'),
+        ('publish evidence', PUBLISH, 'release-evidence', 'publish-release-evidence',
+         '{"jobs": {"release-evidence": scanned}, **inherited}', '{"release-evidence": scanned, **inherited}'),
+        ('release evidence', RELEASE, 'preflight', 'release-ci-evidence',
+         '{"jobs": {"preflight": scanned}, **inherited}', '{"preflight": scanned, **inherited}')):
+    block = live_text(workflow, re.compile(r'^  ' + job + r':\n.*?(?=^  [a-z]|\Z)', re.M | re.S), label)
+    changed = block.rstrip() + '\n      - if: github.token\n        run: "true"\n\n'
+    case = 'implicit if caller ' + label
+    CASES.append((case, rule, 'an expression reads the workflow token: github.token', [
+        (workflow, block, changed, 1)]))
+    MUTATIONS['expression-caller-' + label] = (needle, replacement, [case])
+    if label == 'rehearsal':
+        CASES.append(('wrapped secret if', rule, 'an expression reads the workflow token: github.token', [
+            (workflow, block, changed.replace('if: github.token', 'if: ${{ github.token }}'), 1)]))
+
+CASES.append(('implicit if composite', 'release-vars', 'an expression reads the vars context: vars.X', [
+    ('.github/actions/macos-sign-notarize/action.yml', '    - name: Sign and notarize\n',
+     '    - name: Sign and notarize\n      if: vars.X\n', 1)]))
+
+MUTATIONS.update({
+    'secret-environment-nonempty': (
+        'allow_variable_names=trusted_environment',
+        'allow_variable_names="environment" in job',
+        ['variable secret environment ' + label for label, _ in INVALID_SECRET_ENVIRONMENTS]),
+    'secret-environment-type': ('isinstance(environment, str) and bool(environment.strip())', 'bool(environment)',
+                                ['variable secret environment numeric', 'variable secret environment numeric name']),
+    'secret-environment-value': ('isinstance(environment, str) and bool(environment.strip())', 'isinstance(environment, str)',
+                                 ['variable secret environment empty', 'variable secret environment empty name']),
+    'secret-variable-ascii-context': ('tail, re.IGNORECASE | re.ASCII', 'tail, re.IGNORECASE',
+                                      ['environment secret rejects non-ASCII context']),
+    'secret-variable-ascii-property': (r'[A-Za-z0-9_-]*\s*\]', r'[^\s\]]*\s*\]',
+                                       ['environment secret rejects non-ASCII property']),
+    'secret-variable-anchored': ('variable = allow_variable_names and re.match(',
+                                 'variable = allow_variable_names and re.search(',
+                                 ['environment secret rejects earlier dynamic index']),
+    'secret-variable-context-end': (r'\[\s*vars\s*\.', r'\[\s*vars\w*\s*\.',
+                                    ['environment secret rejects context digit suffix']),
+    'secret-variable-hyphen': (r'\[\s*vars\s*\.\s*[A-Za-z_]', r'\[\s*vars\s*\.\s*[A-Za-z_-]',
+                               ['environment secret rejects hyphen property']),
+    'secret-release-case': ('if "release-signing" in dumped.lower():', 'if "release-signing" in dumped:',
+                             ['variable secret mixed release environment']),
+    'secret-parser-refusal': ('return [None]', 'return []', ['malformed expression with plain if']),
+    'secret-env-mapping-values': ('for key, value in env.items():', 'for key, value in ():',
+                                  ['credentialed step reads a job output without a pattern test']),
+    'secret-if-path': ('Checker.expression_values(node, ("jobs", "<job>"))', 'Checker.expression_values(node)',
+                        ['implicit secret if job', 'implicit secret if step']),
+    'expression-if-job': ('("jobs", _, "if") | ', '', ['implicit secret if job']),
+    'expression-if-step': ('("jobs", _, "steps", _, "if") | ', '', ['implicit secret if step']),
+    'expression-if-composite': (' | ("runs", "steps", _, "if")', '', ['implicit if composite']),
+    'expression-path-mapping': ('path + (child_key,)', 'path', ['implicit secret if job']),
+    'expression-path-list': ('path + (index,)', 'path', ['implicit secret if step']),
+    'expression-if-plain': ('match path:', 'match ("jobs", "<job>", "if") if path[-1:] == ("if",) else path:',
+                             ['plain if with', 'plain if env', 'plain if nested']),
+    'expression-if-wrapped': ('if "${{" not in node:', 'if True:', ['wrapped secret if']),
+})
+MUTATIONS['secret-parser-refusal'][2].extend([
+    'rehearsal step env key with an unterminated expression', 'rehearsal step env with a set node',
+    'rehearsal run token after double-quoted closing braces',
+    'rehearsal double-quoted apostrophes around the workflow token',
+    'rehearsal run with an unterminated double-quoted string', 'evidence credential-malformed-expression',
+])
+
+for owner in ('job', 'step'):
+    for label, expression in (
+            ('dynamic', "'${{ secrets[inputs.name] }}'"),
+            ('Apple', "'${{ secrets.APPLE_KEY }}'"),
+            ('multiple', "'${{ secrets.READ_TOKEN }}' '${{ secrets.APPLE_KEY }}'")):
+        edit = ((SECRET_JOB, SECRET_JOB_CONDITION, '    if: >-\n      ' + expression + '\n', 1)
+                if owner == 'job' else
+                (SECRET_JOB, '        shell: bash\n',
+                 '        if: >-\n          ' + expression + '\n        shell: bash\n', 1))
+        CASES.append((f'template if {owner} {label}', 'signing-env', 'take.yml:take: signing-env:', [edit]))
+PASSING.append(('template if quoted text', [
+    (SECRET_JOB, SECRET_JOB_CONDITION, '    if: >-\n      "${{ github.event_name }}"\n', 1)]))
+
+ENVIRONMENT_SOURCES = (
+    ("inputs", "${{ inputs.env }}"),
+    ("github", "${{ github.event.inputs.env }}"),
+    ("matrix", "${{ matrix.env }}"),
+    ("empty", "${{ '' }}"),
+    ("spaces", "${{ '   ' }}"),
+    ("quoted context", "${{ 'inputs.env' }}"),
+    ("function", "${{ format('{0}', vars.ENV) }}"),
+    ("bracket", "${{ vars['ENV'] }}"),
+    ("prefix", "prod-${{ vars.ENV }}"),
+    ("multiple", "${{ vars.ENV }}${{ needs.a.outputs.b }}"),
+    ("nonascii context", "${{ varſ.ENV }}"),
+    ("nonascii name", "${{ vars.ENVé }}"),
+)
+ALLOWED_ENVIRONMENT_SOURCES = (
+    ("literal", "production"),
+    ("literal context text", "github.env"),
+    ("vars", "${{ vars.ENVIRONMENT }}"),
+    ("needs", "${{ needs.config.outputs.environment }}"),
+    ("property context", "${{ needs.github.outputs.environment }}"),
+    ("spaced needs", "${{ needs . config . outputs . environment }}"),
+    ("mixed vars", "  ${{ VaRs . ENVIRONMENT }}  "),
+    ("hyphen needs", "${{ NeEdS . my-job . OuTpUtS . my-output }}"),
+)
+for allowed, sources in ((False, ENVIRONMENT_SOURCES), (True, ALLOWED_ENVIRONMENT_SOURCES)):
+    for label, environment in sources:
+        for form in ('string', 'mapping'):
+            value = json.dumps(environment)
+            if form == 'mapping':
+                value = '{name: ' + value + '}'
+            edits = [(SECRET_JOB, '  take:\n', '  take:\n    environment: ' + value + '\n', 1),
+                     variable_secret_edit(VARIABLE_SECRET)]
+            case = f'variable secret environment source {label} {form}'
+            if allowed:
+                PASSING.append((case, edits))
+            else:
+                CASES.append((case, 'signing-env', 'take.yml:take: signing-env:', edits))
+
+SECRET_STEP_ENV = live_text(SECRET_JOB, re.compile(r'^        env:\n.*?(?=^        run:)', re.M | re.S),
+                            'take step environment')
+for kind, value in (('string', 'bad'), ('list', '[]')):
+    CASES.append(('malformed workflow env ' + kind, 'workflow-mapping',
+                  'take.yml: workflow-mapping: env must be a mapping', [
+        SECRET_ENVIRONMENT, (SECRET_JOB, 'jobs:\n', 'env: ' + value + '\njobs:\n', 1)], 1))
+CASES.append(('malformed reusable with', 'workflow-mapping',
+              'take.yml:fixture: workflow-mapping: with must be a mapping', [
+    (SECRET_JOB, 'jobs:\n', 'jobs:\n  fixture:\n    uses: ./.github/workflows/testnet.yml\n    secrets: inherit\n    with: bad\n', 1)], 1))
+for field in ('with', 'env'):
+    edit = ((SECRET_JOB, '        shell: bash\n', '        with: {if: "don\'t"}\n        shell: bash\n', 1)
+            if field == 'with' else
+            (SECRET_JOB, '        env:\n', '        env:\n          if: "don\'t"\n', 1))
+    PASSING.append(('plain if step ' + field, [edit]))
+    MUTATIONS['expression-if-plain'][2].append('plain if step ' + field)
+    for owner in ('job', 'step'):
+        for kind, value in (('string', 'bad'), ('list', '[]'), ('null', 'null'), ('boolean', 'false')):
+            location = 'take.yml:take' + (' step 1' if owner == 'step' else '')
+            if owner == 'job':
+                edit = (SECRET_JOB, '  take:\n', f'  take:\n    {field}: {value}\n', 1)
+            elif field == 'env':
+                edit = (SECRET_JOB, SECRET_STEP_ENV, f'        env: {value}\n', 1)
+            else:
+                edit = (SECRET_JOB, '        shell: bash\n', f'        with: {value}\n        shell: bash\n', 1)
+            CASES.append((f'malformed {owner} {field} {kind}', 'workflow-mapping',
+                          f'{location}: workflow-mapping: {field} must be a mapping',
+                          [SECRET_ENVIRONMENT, edit], 1))
+CASES.append(('malformed composite with', 'workflow-mapping',
+              '.github/actions/macos-sign-notarize/action.yml step 1: workflow-mapping: with must be a mapping', [
+    ('.github/actions/macos-sign-notarize/action.yml', '    - name: Sign and notarize\n',
+     '    - name: Sign and notarize\n      with: []\n', 1)]))
+
+MUTATIONS.update({
+    'mapping-workflow-env': ('if not isinstance(doc.get("env", {}), dict):', 'if False:',
+        ['malformed workflow env string', 'malformed workflow env list']),
+    'mapping-workflow-restore': ('            doc["env"] = {}', '            pass',
+        ['malformed workflow env string']),
+    'mapping-workflow-valid': ('if not isinstance(doc.get("env", {}), dict):', 'if True:',
+        ['plain if step env']),
+    'expression-if-template-prefix': ('if "${{" not in node:', 'if not node.lstrip().startswith("${{"):',
+        [f'template if {owner} {label}' for owner in ('job', 'step') for label in ('dynamic', 'Apple', 'multiple')]
+        + ['template if quoted text']),
+    'secret-environment-strip': ('bool(environment.strip())', 'bool(environment)',
+        ['variable secret environment blank', 'variable secret environment blank name']),
+    "secret-environment-literal-wide": ("\"${{\" not in environment", "True",
+        ["variable secret environment source matrix string"]),
+    "secret-environment-literal-narrow": ("\"${{\" not in environment", "False",
+        ["variable secret environment source literal string","variable secret environment source literal context text mapping"]),
+    "secret-environment-vars-wide": ("(?:vars\\s*\\.", "(?:(?:vars|matrix)\\s*\\.",
+        ["variable secret environment source matrix string"]),
+    "secret-environment-vars-narrow": ("(?:vars\\s*", "(?:nevervars\\s*",
+        ["variable secret environment source vars string"]),
+    "secret-environment-needs-wide": (r'needs\s*\.\s*[A-Za-z_][A-Za-z0-9_-]*\s*\.\s*outputs',
+        r'(?:needs|github)\s*\.\s*[A-Za-z_][A-Za-z0-9_-]*\s*\.\s*(?:outputs|inputs)',
+        ["variable secret environment source github string"]),
+    "secret-environment-needs-narrow": ("needs\\s*\\.", "neverneeds\\s*\\.",
+        ["variable secret environment source needs mapping"]),
+    "secret-environment-fullmatch": ("environment or re.fullmatch(", "environment or re.search(",
+        ["variable secret environment source prefix string","variable secret environment source multiple mapping"]),
+    "secret-environment-ascii": ("environment.strip(), re.IGNORECASE | re.ASCII", "environment.strip(), re.IGNORECASE",
+        ["variable secret environment source nonascii context string"]),
+    "secret-environment-case": ("environment.strip(), re.IGNORECASE | re.ASCII", "environment.strip(), re.ASCII",
+        ["variable secret environment source mixed vars string","variable secret environment source hyphen needs mapping"]),
+    "secret-environment-whitespace": ("environment.strip(), re.IGNORECASE", "environment, re.IGNORECASE",
+        ["variable secret environment source mixed vars mapping"]),
+    'secret-environment-vars-spacing': (r'(?:vars\s*\.\s*', r'(?:vars\.',
+        ['variable secret environment source mixed vars string']),
+    'secret-environment-needs-spacing': (r'needs\s*\.\s*', r'needs\.',
+        ['variable secret environment source spaced needs string']),
+    'secret-environment-job-hyphen': (r'[A-Za-z0-9_-]*\s*\.\s*outputs', r'[A-Za-z0-9_]*\s*\.\s*outputs',
+        ['variable secret environment source hyphen needs string']),
+    'secret-environment-output-hyphen': (r'[A-Za-z0-9_-]*)\s*\}\}', r'[A-Za-z0-9_]*)\s*\}\}',
+        ['variable secret environment source hyphen needs mapping']),
+    'mapping-fields-job': ('            self.normalize_mapping_fields(where, job)\n', '',
+        ['malformed job with string', 'malformed job env string']),
+    'mapping-fields-step': ('                self.normalize_mapping_fields(f"{where} step {index + 1}", step)\n', '',
+        ['malformed step with string', 'malformed step env string']),
+    'mapping-fields-action': ('                self.normalize_mapping_fields(f"{relative} step {index + 1}", step)\n', '',
+        ['malformed composite with']),
+    'mapping-fields-types': ('if not isinstance(node.get(field, {}), dict):', 'if False:',
+        [f'malformed {owner} {field} {kind}' for owner in ('job', 'step') for field in ('with', 'env')
+         for kind in ('string', 'list', 'null', 'boolean')]),
+    'mapping-fields-empty': ('node.get(field, {})', 'node.get(field) or {}',
+        ['malformed job env list', 'malformed step with null', 'malformed job with boolean']),
+    'mapping-fields-restore': ('                node[field] = {}', '                pass',
+        ['malformed job env string', 'malformed step with string', 'malformed reusable with']),
+    'mapping-fields-valid': ('if not isinstance(node.get(field, {}), dict):', 'if True:',
+        ['plain if step with', 'plain if step env']),
+    'mapping-fields-location': ('self.report(where, "workflow-mapping",', 'self.report("wrong", "workflow-mapping",',
+        ['malformed job with string', 'malformed step env string']),
+    'mapping-fields-message': ('f"{field} must be a mapping"', '"env must be a mapping"',
+        ['malformed step with string']),
+    'mapping-fields-step-index': ('self.normalize_mapping_fields(f"{where} step {index + 1}", step)',
+        'self.normalize_mapping_fields(f"{where} step {index + 2}", step)', ['malformed step env string']),
+    'mapping-fields-action-index': ('self.normalize_mapping_fields(f"{relative} step {index + 1}", step)',
+        'self.normalize_mapping_fields(f"{relative} step {index + 2}", step)', ['malformed composite with']),
+})
+
+CASES.append(('serial-order source missing', 'ci-feature-jobs',
+              'feature-discipline does not run unconditionally: python3 .github/scripts/check-serial-order.py', [
+    (CI, '        run: python3 .github/scripts/check-serial-order.py\n', '', 1)]))
+MUTATIONS['serial-order-source-required'] = (
+    '        "python3 .github/scripts/check-serial-order.py",\n', '', ['serial-order source missing'])
+
+MAINTENANCE_COMMANDS = (
+    ('python3 .github/scripts/test-maintenance-docs.py', 'docs', 'Self-test maintenance documentation'),
+    ('python3 .github/scripts/test-shell-exit-sentinels.py', 'scripts', 'Self-test shell exit sentinels'),
+    ('"$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/test-take-workflow.py',
+     'scripts', 'Self-test the workflow structure and the label sync'),
+    ('"$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/test-take-workflow.py --mutations',
+     'scripts', 'Self-test the workflow structure and the label sync'),
+    ('python3 .github/scripts/test-check-serial-order.py', 'rust', 'Self-test feature discipline and assertions'),
+    ('python3 .github/scripts/test-check-serial-order.py --mutations', 'rust', 'Self-test feature discipline and assertions'),
+)
+for command, group, step in MAINTENANCE_COMMANDS:
+    label = 'maintenance missing ' + command
+    CASES.append((label, 'selftest-selection', 'inventory differs', [(CI, command + '\n', 'true\n', 1)]))
+    MUTATIONS['S-inventory'][2].append(label)
+for group, step in sorted({(group, step) for _, group, step in MAINTENANCE_COMMANDS}):
+    marker = f'      - name: {step}\n'
+    condition = f"        if: needs.changes.outputs.selftest_{group} != 'false'\n"
+    for kind, replacement in (('omitted', ''), ('wrong', condition.replace(group, 'unknown'))):
+        label = f'maintenance group {step} {kind}'
+        CASES.append((label, 'selftest-selection', 'self-test condition', [
+            (CI, marker + condition, marker + replacement, 1)]))
+        MUTATIONS['S-conditions'][2].append(label)
+for label, inserted in (('serial-order source condition', 'if: false'),
+                         ('serial-order source continue-on-error', 'continue-on-error: true')):
+    marker = '      - name: Check serial key order\n'
+    CASES.append((label, 'selftest-checks', 'check steps must be unconditional', [
+        (CI, marker, marker + '        ' + inserted + '\n', 1)]))
+    MUTATIONS['S-checks'][2].append(label)
+    assert sum(case[0] == label for case in CASES) == 1, label
 
 
 if __name__ == "__main__":

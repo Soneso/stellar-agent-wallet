@@ -5576,7 +5576,21 @@ pub(in crate::policy_state) mod tests {
         fx.open();
         fx.consent();
         let at = fx.witness.consent_at_ms();
-        fx.clock.set(at + RETENTION_MS + 1);
+        let now = at + 1;
+        fx.clock.set(now);
+        let before_wire = fx.wire();
+        let before_record = &before_wire.approvals.as_ref().unwrap().records[0];
+        let execution_end = before_record
+            .consent
+            .as_ref()
+            .unwrap()
+            .execution_expires_at_ms;
+        assert!(
+            now < execution_end && now < before_record.waiting_expires_at_ms,
+            "capacity eviction must run inside a live execution and waiting window"
+        );
+        assert!(before_record.consent.as_ref().unwrap().payload.is_some());
+        assert_eq!(before_record.closed_at_ms, None);
         fx.edit(|wire| {
             let section = wire.operations.as_mut().unwrap();
             let op = section.records.remove(0);
@@ -5608,7 +5622,8 @@ pub(in crate::policy_state) mod tests {
                 .unwrap()
                 .tombstones
                 .iter()
-                .any(|op| op.id == fx.operation)
+                .any(|op| op.id == fx.operation),
+            "the older closed tombstone is evicted by capacity"
         );
         let record = &wire.approvals.as_ref().unwrap().records[0];
         assert_eq!(
@@ -5616,7 +5631,14 @@ pub(in crate::policy_state) mod tests {
             Some(at),
             "closure is copied before final tombstone eviction"
         );
-        assert!(record.consent.as_ref().unwrap().payload.is_none());
+        assert!(
+            now < record.consent.as_ref().unwrap().execution_expires_at_ms,
+            "the execution window is still live after eviction"
+        );
+        assert!(
+            record.consent.as_ref().unwrap().payload.is_none(),
+            "payload is released from the closed operation before capacity eviction"
+        );
         assert!(record.provenance.is_some());
         assert_eq!(wire.version, 21);
         assert_eq!(fx.view().record, *record);

@@ -2048,7 +2048,8 @@ async fn shared_presend_persistence_failure_prevents_send() {
         let audit = anchored_audit(&mut fx, &store);
         let envelope = SignedTestEnvelope::for_source([0x6b; 32]);
         let server = MockServer::start().await;
-        mount_confirmed_send(&server, &envelope).await;
+        mount_pre_send(&server, &envelope).await;
+        mount_no_send(&server, &envelope).await;
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorder = if entries {
             fx.capped_recorder(&calls, audit.clone(), 500, 1_000_000)
@@ -2071,6 +2072,7 @@ async fn shared_presend_persistence_failure_prevents_send() {
                 .is_none()
         );
         assert!(!fx.reservation_is_open(&envelope_hash(&envelope)));
+        server.verify().await;
         server.reset().await;
     }
     for linked in [false, true] {

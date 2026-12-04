@@ -619,8 +619,8 @@ def run_control(name: str, pristine: pathlib.Path, scratch: str):
         return False, [f"FAIL  control {name}: {error}"]
     tree = pathlib.Path(scratch) / f"control-{name}-mutant"
     shutil.copytree(pristine, tree)
-    broke, lines, result = execute_case(mutant_path, tree, case, scratch)
-    if broke or not mutant_detected(name, result):
+    passed, lines, result = execute_case(mutant_path, tree, case, scratch)
+    if passed or not mutant_detected(name, result):
         return False, [f"FAIL  control {name}: mutant did not fail as predicted"] + lines
     return True, [f"ok    control {name}: exit {result.returncode}; {pins[name]} broke"]
 
