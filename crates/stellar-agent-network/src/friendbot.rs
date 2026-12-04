@@ -405,6 +405,29 @@ fn refused_friendbot_url_error(err: &FriendbotUrlError) -> WalletError {
     })
 }
 
+/// Builds the funding request URL from the endpoint URL.
+///
+/// The request keeps the endpoint's path and its query pairs other than
+/// `addr`, drops its fragment, and ends with one `addr` pair holding
+/// `account_id`.
+fn friendbot_request_url(
+    friendbot_url: &str,
+    account_id: &str,
+) -> Result<url::Url, FriendbotUrlError> {
+    let mut url = url::Url::parse(friendbot_url).map_err(|_| FriendbotUrlError::InvalidUrl)?;
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| key != "addr")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.set_fragment(None);
+    url.query_pairs_mut()
+        .clear()
+        .extend_pairs(&kept)
+        .append_pair("addr", account_id);
+    Ok(url)
+}
+
 /// Issues the Friendbot HTTP GET, classifies the response, and waits for the
 /// funded account to appear on `rpc_url`.
 ///
@@ -415,7 +438,8 @@ async fn send_friendbot_request(
     account_id: &str,
     rpc_url: &str,
 ) -> Result<FriendbotResult, WalletError> {
-    let url = format!("{friendbot_url}?addr={account_id}");
+    let url = friendbot_request_url(friendbot_url, account_id)
+        .map_err(|err| refused_friendbot_url_error(&err))?;
 
     tracing::debug!(
         account_id = %crate::account::redact_account_id(account_id),
@@ -431,7 +455,7 @@ async fn send_friendbot_request(
             reason: redact_rpc_error(&e.to_string()),
         })
     };
-    let response = friendbot_request(&url, FRIENDBOT_REQUEST_TIMEOUT)
+    let response = friendbot_request(url.as_str(), FRIENDBOT_REQUEST_TIMEOUT)
         .await
         .map_err(transport_error)?;
 
@@ -544,8 +568,9 @@ async fn fund_with_friendbot_inner(
 /// [`validate_friendbot_url`] in every build configuration, refusing unlisted
 /// URLs with zero requests. Next, `account_id` is parsed as a G-strkey.
 ///
-/// Makes a single async HTTP GET to `{friendbot_url}?addr={account_id}`
-/// via `reqwest`, then polls `rpc_url` via `fetch_account` until the funded
+/// Makes a single async HTTP GET to `friendbot_url` via `reqwest`. The request
+/// keeps the URL's path and its query pairs other than `addr`, drops its
+/// fragment, and ends with one `addr={account_id}` pair. Then it polls `rpc_url` via `fetch_account` until the funded
 /// account is queryable (see `verify_funding_landed`). This verification is a
 /// read-side wait only: it never resubmits or rebuilds anything. For an
 /// existing account the first poll succeeds, so the check confirms only that
@@ -557,7 +582,8 @@ async fn fund_with_friendbot_inner(
 ///   if `network_passphrase` matches the Stellar mainnet passphrase.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] with
 ///   `url: "the friendbot endpoint"` if `friendbot_url` fails
-///   [`validate_friendbot_url`].
+///   [`validate_friendbot_url`] or, for the unchecked entry, does not parse as
+///   a URL.
 /// - [`WalletError::Validation`] wrapping [`ValidationError::AddressInvalid`]
 ///   if `account_id` is not a valid G-strkey.
 /// - [`WalletError::Network`] wrapping
@@ -1238,6 +1264,66 @@ mod tests {
         };
         assert_eq!(account_id, FUNDED_ACCOUNT);
         assert!(error.message().contains(FUNDED_ACCOUNT), "{error}");
+    }
+
+    /// The funding request keeps the endpoint's path and other query pairs,
+    /// drops its fragment, and carries exactly one `addr` holding the account.
+    #[tokio::test]
+    async fn friendbot_preserves_query_and_fragment() {
+        use wiremock::{Mock, ResponseTemplate, matchers::any};
+
+        let cases: [(&str, &[(&str, &str)]); 5] = [
+            ("/friendbot", &[]),
+            ("/friendbot?lang=en", &[("lang", "en")]),
+            ("/friendbot#details", &[]),
+            ("/friendbot?lang=en#details", &[("lang", "en")]),
+            ("/friendbot?addr=GOTHER&lang=en", &[("lang", "en")]),
+        ];
+        for (suffix, kept) in cases {
+            let server = wiremock::MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "type": "https://stellar.org/horizon-errors/bad_request",
+                    "title": "Bad Request",
+                    "status": 400,
+                    "detail": "createAccountAlreadyExist (AAAAAAAAAGT/////AAAAAQAAAAAAAAAA/////AAAAAA=)",
+                })))
+                .mount(&server)
+                .await;
+
+            let error = fund_with_friendbot_allowing_loopback(
+                &format!("{}{suffix}", server.uri()),
+                FUNDED_ACCOUNT,
+                "Test SDF Network ; September 2015",
+                "http://127.0.0.1:1",
+            )
+            .await
+            .expect_err("the existing-account answer must fail");
+            assert_eq!(
+                error.code(),
+                "network.friendbot_account_already_funded",
+                "{suffix}"
+            );
+
+            let requests = server.received_requests().await.expect("recorded requests");
+            assert_eq!(requests.len(), 1, "{suffix}");
+            let url = &requests[0].url;
+            assert_eq!(url.path(), "/friendbot", "{suffix}");
+            let (addrs, others): (Vec<_>, Vec<_>) = url
+                .query_pairs()
+                .into_owned()
+                .partition(|(key, _)| key == "addr");
+            assert_eq!(
+                addrs,
+                [("addr".to_owned(), FUNDED_ACCOUNT.to_owned())],
+                "{suffix}"
+            );
+            let expected: Vec<(String, String)> = kept
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            assert_eq!(others, expected, "{suffix}");
+        }
     }
 
     /// An account created by an earlier attempt carries the same funding code.

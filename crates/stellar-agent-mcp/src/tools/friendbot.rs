@@ -381,6 +381,99 @@ mod tests {
         mock.verify().await;
     }
 
+    /// The funding request keeps the endpoint's path and other query pairs,
+    /// drops its fragment, and carries exactly one `addr` holding the account.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn friendbot_preserves_query_and_fragment() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let account = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+        let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+            .with_noop_engine()
+            .build();
+        let server = WalletServer::new(profile).expect("server");
+        let cases: [(&str, &[(&str, &str)]); 5] = [
+            ("https://friendbot.stellar.org/friendbot", &[]),
+            (
+                "https://friendbot.stellar.org/friendbot?lang=en",
+                &[("lang", "en")],
+            ),
+            ("https://friendbot.stellar.org/friendbot#details", &[]),
+            (
+                "https://friendbot.stellar.org/friendbot?lang=en#details",
+                &[("lang", "en")],
+            ),
+            (
+                "https://friendbot.stellar.org/friendbot?addr=GOTHER&lang=en",
+                &[("lang", "en")],
+            ),
+        ];
+        for (endpoint, kept) in cases {
+            let mock = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                    "type": "https://stellar.org/horizon-errors/bad_request",
+                    "title": "Bad Request",
+                    "status": 400,
+                    "detail": "createAccountAlreadyExist (AAAAAAAAAGT/////AAAAAQAAAAAAAAAA/////AAAAAA=)",
+                })))
+                .mount(&mock)
+                .await;
+            let port = mock.address().port();
+            let result = server
+                .friendbot_with(
+                    StellarFriendbotArgs {
+                        chain_id: "stellar:testnet".to_owned(),
+                        account_id: account.to_owned(),
+                        friendbot_url: Some(endpoint.to_owned()),
+                    },
+                    async |url, account_id, passphrase, rpc_url| {
+                        let mut local = url::Url::parse(url).expect("endpoint URL");
+                        local.set_scheme("http").expect("scheme");
+                        local.set_host(Some("127.0.0.1")).expect("host");
+                        local.set_port(Some(port)).expect("port");
+                        fund_with_friendbot_allowing_loopback(
+                            local.as_str(),
+                            account_id,
+                            passphrase,
+                            rpc_url,
+                        )
+                        .await
+                    },
+                )
+                .await
+                .expect("tool result");
+            assert_eq!(result.is_error, Some(true), "{endpoint}");
+            let text = &result.content[0].as_text().expect("text envelope").text;
+            let envelope: serde_json::Value = serde_json::from_str(text).expect("JSON envelope");
+            assert_eq!(
+                envelope["error"]["code"], "network.friendbot_account_already_funded",
+                "{endpoint}"
+            );
+
+            let requests = mock.received_requests().await.expect("received requests");
+            assert_eq!(requests.len(), 1, "{endpoint}");
+            let url = &requests[0].url;
+            assert_eq!(url.path(), "/friendbot", "{endpoint}");
+            let (addrs, others): (Vec<_>, Vec<_>) = url
+                .query_pairs()
+                .into_owned()
+                .partition(|(key, _)| key == "addr");
+            assert_eq!(
+                addrs,
+                [("addr".to_owned(), account.to_owned())],
+                "{endpoint}"
+            );
+            let expected: Vec<(String, String)> = kept
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            assert_eq!(others, expected, "{endpoint}");
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
