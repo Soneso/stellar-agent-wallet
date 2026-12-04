@@ -430,7 +430,7 @@ pub fn audit_readiness(
         refuse_unless_covered(profile_name, &facts)?;
         facts
     };
-    let verified_at_ms = super::clock::now_ms()?;
+    let verified_at_ms = crate::clock::now_ms()?;
     Ok(AuditReadiness {
         profile: profile_name.to_owned(),
         facts,

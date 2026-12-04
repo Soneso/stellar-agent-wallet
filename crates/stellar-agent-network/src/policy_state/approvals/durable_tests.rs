@@ -1091,7 +1091,7 @@ pub(crate) struct IntentFx {
         not(feature = "mainnet-write"),
         allow(dead_code, reason = "only the mainnet resolver tests move this clock")
     )]
-    pub(crate) clock: crate::mainnet::clock::TestClockGuard,
+    pub(crate) clock: crate::clock::TestClockGuard,
     /// Keeps the legacy-consented payment unenforced.
     _unpublished: ConsentEvidenceDisableGuard,
 }
@@ -1212,7 +1212,7 @@ impl IntentFx {
         };
         let witness = verify();
         let spare = [verify(), verify()];
-        let clock = crate::mainnet::clock::set_now_ms_for_test(at);
+        let clock = crate::clock::set_now_ms_for_test(at);
         let store = PersistedWindowStore::at_path(
             stellar_agent_core::profile::schema::default_policy_window_state_path_for(
                 fixture.name(),

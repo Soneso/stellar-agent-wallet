@@ -1555,7 +1555,7 @@ mod tests {
         use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
         use stellar_xdr::{Limits, Preconditions, ReadXdr as _, TransactionEnvelope};
         let now = 1_800_000_000_123;
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(now);
+        let _clock = crate::clock::set_now_ms_for_test(now);
         for passphrase in [MAINNET_PASSPHRASE, TESTNET_PASSPHRASE, "custom network"] {
             let mut builder = ClassicOpBuilder::new(TEST_SOURCE, 101, passphrase, 100);
             builder

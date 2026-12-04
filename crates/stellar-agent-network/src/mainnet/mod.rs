@@ -1,6 +1,6 @@
 //! Mainnet write authorization: the proofs network produces, the shared
-//! digests, the one clock, and the authorization types that compose the
-//! proofs into signing authority.
+//! digests, the shared clock used by mainnet authorization, and the
+//! authorization types that compose the proofs into signing authority.
 //!
 //! - [`audit_readiness`]: the audit readiness proof and its producer.
 //! - [`authority`]: the authority an action proceeds under, an operator
@@ -11,8 +11,9 @@
 //!   Mainnet authority remains unconstructible without mainnet write support.
 //! - [`canonical`]: the match of a rebuilt classic envelope against its
 //!   stored canonical intent.
-//! - [`clock`]: [`crate::clock`], the clock the ledger, the signing points, and
-//!   the submit gate share.
+//! - [`crate::clock`]: the shared clock; its canonical path is
+//!   `stellar_agent_network::clock`, and `stellar_agent_network::mainnet::clock`
+//!   re-exports it for compatibility.
 //! - [`consumed`]: the proof a mainnet send depends on, that the submission
 //!   consumed its authorization.
 //! - [`digest`]: the content, entries, and bindings digests, and the shared
@@ -63,22 +64,6 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "test-only")]
 
     use serial_test::serial;
-
-    /// An override installed through either path is read through the other.
-    #[test]
-    #[serial(mainnet_clock)]
-    #[serial]
-    fn the_mainnet_path_reads_the_crate_clock() {
-        let guard = crate::clock::set_now_ms_for_test(5);
-        assert_eq!(super::clock::now_ms().unwrap(), 5);
-        guard.set(9);
-        assert_eq!(crate::mainnet::clock::now_ms().unwrap(), 9);
-        drop(guard);
-
-        let guard = super::clock::set_now_ms_for_test(11);
-        assert_eq!(crate::clock::now_ms().unwrap(), 11);
-        drop(guard);
-    }
 
     /// A clock failure installed through either path refuses through the other.
     #[test]

@@ -4466,9 +4466,8 @@ pub(crate) mod tests {
         async fn mainnet_time_bounds_sponsored_accounts_create() {
             let fixture = Spec::new("mainnet-create-accept").build().await;
 
-            let built_at_ms =
-                stellar_agent_network::mainnet::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(built_at_ms);
+            let built_at_ms = stellar_agent_network::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(built_at_ms);
             let run = run(&fixture, &mainnet_args(&fixture)).await;
 
             assert_eq!(run.code, 0, "{}", run.envelope);
@@ -4501,7 +4500,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn mainnet_time_bounds_sponsored_accounts_create_elapsed_rebuilds_after_consent() {
             let mut fixture = Spec::new("mainnet-create-elapsed").build().await;
-            let clock = Rc::new(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(
                 now() + CLOCK_LEAD_MS,
             ));
             fixture.present_past_the_deadline(Rc::clone(&clock));
@@ -4513,7 +4512,7 @@ pub(crate) mod tests {
 
             let run = run(&fixture, &args).await;
 
-            let confirmed_at_ms = stellar_agent_network::mainnet::clock::now_ms().unwrap();
+            let confirmed_at_ms = stellar_agent_network::clock::now_ms().unwrap();
             drop(clock);
             assert_eq!(run.code, 0, "{}", run.envelope);
             assert!(refusal_warnings(&capture, "resolve_canonical_tx_sign").is_empty());

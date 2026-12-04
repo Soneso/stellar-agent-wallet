@@ -1224,7 +1224,7 @@ impl PreparedSigningLedgerRead<'_> {
             self.identity.clone(),
             latest.sequence,
             Instant::now(),
-            crate::mainnet::clock::now_ms()?,
+            crate::clock::now_ms()?,
         ))
     }
 }

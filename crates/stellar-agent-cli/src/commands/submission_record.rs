@@ -287,7 +287,7 @@ pub(crate) fn prepare_mainnet_recorder<'a>(
 ) -> Result<PreparedMainnetRecorder<'a>, WalletError> {
     let profile_name = context.profile_name().to_owned();
     let receipts = open_receipts(&profile_name)?;
-    let now_ms = stellar_agent_network::mainnet::clock::now_ms()
+    let now_ms = stellar_agent_network::clock::now_ms()
         .map_err(|e| record_unavailable(format!("the clock could not be read: {e}")))?;
     let legs = audit_legs(tool, effects)?;
     Ok(PreparedMainnetRecorder {
@@ -2426,14 +2426,14 @@ pub(crate) mod intent_gate_fixture {
         name: String,
         store: PersistedWindowStore,
         endpoint: MockServer,
-        clock: stellar_agent_network::mainnet::clock::TestClockGuard,
+        clock: stellar_agent_network::clock::TestClockGuard,
         query_clock: stellar_agent_core::policy::v1::criteria::state_store::QueryTimeGuard,
         key: StateKey,
     }
 
     impl IntentGateState {
         pub(crate) async fn seed(name: &str, profile: &mut Profile) -> Self {
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
             let query_clock =
                 stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
                     1000,

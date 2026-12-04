@@ -979,12 +979,12 @@ impl MainnetFixture {
     /// [`MAINNET_CLASSIC_DEADLINE_SECONDS`]: stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
     pub(crate) fn present_past_the_deadline(
         &mut self,
-        clock: Rc<stellar_agent_network::mainnet::clock::TestClockGuard>,
+        clock: Rc<stellar_agent_network::clock::TestClockGuard>,
     ) {
         use stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS;
         let mut answer = driver::fixture_credential();
         self.present_with(move |ceremony| {
-            let prompted_at = stellar_agent_network::mainnet::clock::now_ms().unwrap();
+            let prompted_at = stellar_agent_network::clock::now_ms().unwrap();
             clock.set(prompted_at + (MAINNET_CLASSIC_DEADLINE_SECONDS + 1) * 1000);
             answer(ceremony)
         });
@@ -1229,7 +1229,7 @@ impl MainnetFixture {
     /// endpoint reports closed now.
     pub(crate) fn cover_native_history(&self) {
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now - 310_000);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now - 310_000);
         PersistedWindowStore::for_profile(self.name)
             .record_and_persist(&self.profile(), &[])
             .unwrap();

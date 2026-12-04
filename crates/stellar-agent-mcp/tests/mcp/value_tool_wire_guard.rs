@@ -866,7 +866,7 @@ async fn check_pay_refusal(refusal: PayRefusal) {
     std::fs::write(policy_dir.join(format!("{account}.toml")), signed).unwrap();
     if refusal.covers_native_history() {
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(
             now - NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS,
         );
         PersistedWindowStore::for_profile(account)
@@ -881,7 +881,7 @@ async fn check_pay_refusal(refusal: PayRefusal) {
     let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
     let _obs_clock = refusal
         .stale_observation()
-        .then(|| stellar_agent_network::mainnet::clock::set_now_ms_for_test(now));
+        .then(|| stellar_agent_network::clock::set_now_ms_for_test(now));
     let _policy_clock = refusal.stale_observation().then(|| {
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
             now + STALE_OBSERVATION_AGE_MS,
@@ -1061,7 +1061,7 @@ async fn signed_v2_commit_server(
     std::fs::write(policy_dir.join(format!("{account}.toml")), signed).unwrap();
     if cover_native_history {
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(
             now - NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS,
         );
         PersistedWindowStore::for_profile(account)

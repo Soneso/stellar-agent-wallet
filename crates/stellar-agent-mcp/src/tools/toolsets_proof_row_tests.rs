@@ -364,8 +364,8 @@ async fn a_refused_toolset_preparation_preserves_the_prior_settlement() {
     ] {
         let run = Run::new("allow", "allow", &["propose-transaction", "sign-payment"]).await;
         let f = &run.f;
-        let now = stellar_agent_network::mainnet::clock::now_ms().unwrap();
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+        let now = stellar_agent_network::clock::now_ms().unwrap();
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         let old_id = BusinessId::parse("toolset-settlement-before-refusal").unwrap();
         f.server
             .operation_step(|recorder| {
@@ -386,7 +386,7 @@ async fn a_refused_toolset_preparation_preserves_the_prior_settlement() {
                     .map_err(stellar_agent_network::operation_entry::operation_refusal)
             })
             .unwrap();
-        let _later = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now + 2);
+        let _later = stellar_agent_network::clock::set_now_ms_for_test(now + 2);
         let args = Tool::Pay.prepare_args(f);
         *run.control.refused_key.lock().unwrap() = Some((
             stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(

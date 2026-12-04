@@ -2885,7 +2885,7 @@ pub fn bound_read_deadline(
 ) -> Instant {
     #[cfg(feature = "mainnet-write")]
     {
-        let remaining_ms = crate::mainnet::clock::now_ms().map_or(0, |now_ms| {
+        let remaining_ms = crate::clock::now_ms().map_or(0, |now_ms| {
             authorization.header.expires_at_ms.saturating_sub(now_ms)
         });
         let share = Duration::from_millis(remaining_ms / 2);
@@ -3003,7 +3003,7 @@ pub fn canonical_retry_fixture(
     let signed = [0x6d; 32];
     let tx_hash = [0x6e; 32];
     let sequence = 7_i64;
-    let now = crate::mainnet::clock::now_ms().map_err(|error| invalid(error.to_string()))?;
+    let now = crate::clock::now_ms().map_err(|error| invalid(error.to_string()))?;
     let mut audit = Discard;
     let mut recorder = OperationRecorder::new(store, profile, &mut audit, "retry-fixture");
     let OpenOutcome::New(handle) = recorder.open(&OpenRequest {

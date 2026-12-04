@@ -5417,7 +5417,7 @@ fn compute_tag(key: &[u8], body: &[u8]) -> Result<[u8; HMAC_TAG_LEN], WindowStor
 pub(super) fn now_ms() -> Result<u64, WindowStoreError> {
     #[cfg(test)]
     tests::CLOCK_READS.set(tests::CLOCK_READS.get().saturating_add(1));
-    crate::mainnet::clock::now_ms().map_err(|e| WindowStoreError::Invalid {
+    crate::clock::now_ms().map_err(|e| WindowStoreError::Invalid {
         detail: format!("the store clock cannot be read: {e}"),
     })
 }
@@ -9043,7 +9043,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for kind in 0..3 {
             let (_dir, profile, store, _) = progress_fixture();
-            let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = crate::clock::set_now_ms_for_test(1000);
             let mut plan = intent_fixture_kind(kind).0;
             if kind == 2 {
                 plan.facts
@@ -9074,7 +9074,7 @@ mod tests {
                 COMMIT_FAULT_AFTER_COUNTER,
                 COMMIT_FAULT_COMPACTION,
             ] {
-                let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+                let clock = crate::clock::set_now_ms_for_test(1000);
                 let fx = expiring_hold("intent", "c9", 1000);
                 fx.store
                     .expire_accounting(&fx.profile, None, &fx.hold, fx.expire_at)
@@ -9208,7 +9208,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for admission in [false, true] {
             let (_dir, profile, store, plan) = progress_fixture();
-            let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = crate::clock::set_now_ms_for_test(1000);
             let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
             clock.set(2000);
             let before = file_sha256(store.path());
@@ -9296,7 +9296,7 @@ mod tests {
             Ok(())
         }
         let (_dir, profile, store, plan) = progress_fixture();
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let _clock = crate::clock::set_now_ms_for_test(1000);
         let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
         let successor = store.read_for_inspection(&profile).unwrap().unwrap();
         assert_eq!(successor.version, WIRE_VERSION_NATIVE_COVERAGE);
@@ -9329,7 +9329,7 @@ mod tests {
 
     fn assert_final_intent_snapshot_predicates_are_distinct() {
         let (_dir, profile, store, plan) = progress_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
         clock.set(2000);
         store
@@ -9667,7 +9667,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for schedule in [false, true] {
             let (dir, profile, store, mut plan) = progress_fixture();
-            let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = crate::clock::set_now_ms_for_test(1000);
             if schedule {
                 plan.facts.purpose = Some(IntentPurpose::TimelockSchedule {
                     timelock: stellar_strkey::Contract([1; 32]).to_string().to_string(),
@@ -9843,7 +9843,7 @@ mod tests {
             #[cfg(feature = "test-hooks")]
             assert_eq!(crate::client::constructions_on_this_thread(), clients);
         }
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let fx = expiring_hold("intent", "de", 1000);
         fx.store
             .expire_accounting(&fx.profile, None, &fx.hold, fx.expire_at)
@@ -9900,7 +9900,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for terminal in [None, Some(0), Some(1)] {
             let (_dir, profile, store, mut plan) = progress_fixture();
-            let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = crate::clock::set_now_ms_for_test(1000);
             if terminal.is_some() {
                 plan.facts.purpose = Some(IntentPurpose::TimelockSchedule {
                     timelock: stellar_strkey::Contract([1; 32]).to_string().to_string(),
@@ -9983,7 +9983,7 @@ mod tests {
             ([300, 300], [101, 102], 101, false),
         ] {
             let (_dir, profile, store, mut plan) = progress_fixture();
-            let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = crate::clock::set_now_ms_for_test(1000);
             let timelock = stellar_strkey::Contract([1; 32]).to_string().to_string();
             plan.facts.purpose = Some(IntentPurpose::TimelockSchedule {
                 timelock: timelock.clone(),
@@ -10042,7 +10042,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
         for missing_primary in [false, true] {
             let (dir, profile, store, mut plan) = progress_fixture();
-            let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = crate::clock::set_now_ms_for_test(1000);
             let timelock = stellar_strkey::Contract([1; 32]).to_string().to_string();
             plan.facts.purpose = Some(IntentPurpose::TimelockSchedule {
                 timelock: timelock.clone(),
@@ -10107,7 +10107,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (_dir, profile, store, mut plan) = progress_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let timelock = stellar_strkey::Contract([1; 32]).to_string().to_string();
         plan.facts.purpose = Some(IntentPurpose::TimelockSchedule {
             timelock: timelock.clone(),
@@ -10170,7 +10170,7 @@ mod tests {
 
         for change in 0..5 {
             let (dir, profile, store, mut plan) = progress_fixture();
-            let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = crate::clock::set_now_ms_for_test(1000);
             let timelock = stellar_strkey::Contract([1; 32]).to_string().to_string();
             plan.facts.purpose = Some(IntentPurpose::TimelockSchedule {
                 timelock: timelock.clone(),
@@ -10317,7 +10317,7 @@ mod tests {
             }),
         ] {
             let (dir, profile, store, mut plan) = progress_fixture();
-            let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = crate::clock::set_now_ms_for_test(1000);
             let (_, mut envelope) = intent_fixture_plan(1, 60);
             let stellar_xdr::TransactionEnvelope::Tx(tx) = &mut envelope else {
                 panic!("V1")
@@ -10454,7 +10454,7 @@ mod tests {
 
     fn assert_readmission_cannot_reclassify_an_intent() {
         let (_dir, profile, store, mut plan) = progress_fixture();
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let _clock = crate::clock::set_now_ms_for_test(1000);
         plan.facts.purpose = None;
         let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
         let before = file_sha256(store.path());
@@ -10505,7 +10505,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (dir, profile, store, plan) = progress_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         fs::write(dir.path().join("intent.toml"), "version = 2\nchain_id = \"stellar:testnet\"\nsecondary_rpc_url = \"https://secondary.example/rpc\"\n").unwrap();
         let endpoints =
             stellar_agent_core::profile::loader::read_rpc_endpoints_on_disk("intent", dir.path())
@@ -10546,7 +10546,7 @@ mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         for intent in [false, true] {
             let (_dir, profile, store, plan) = progress_fixture();
-            let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+            let _clock = crate::clock::set_now_ms_for_test(1000);
             if intent {
                 let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
             } else {
@@ -10654,7 +10654,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let profile = test_profile(dir.path(), "batch-lifetime");
         let store = PersistedWindowStore::at_path(dir.path().join("batch.window"));
-        let clock = crate::mainnet::clock::set_now_ms_for_test(5000);
+        let clock = crate::clock::set_now_ms_for_test(5000);
         let key = key("batch-lifetime", "native", 60);
         let batch = |time| {
             [4, 6].map(|amount| {
@@ -10729,7 +10729,7 @@ mod tests {
         for closed in [false, true] {
             for unreadable in [false, true] {
                 let (dir, profile, store, plan) = progress_fixture();
-                let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+                let clock = crate::clock::set_now_ms_for_test(1000);
                 let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
                 clock.set(2000);
                 if closed {
@@ -10778,7 +10778,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (_dir, profile, store, plan) = progress_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
         clock.set(2000);
         store
@@ -10839,7 +10839,7 @@ mod tests {
         let _runtime = runtime.enter();
         let advancing = runtime.clone();
         let (_dir, profile, store, plan) = progress_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
         clock.set(2000);
         store
@@ -10897,7 +10897,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (_dir, profile, store, plan) = progress_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
         let before = file_sha256(store.path());
         clock.set(2000);
@@ -11069,7 +11069,7 @@ mod tests {
 
     fn assert_intent_horizons_survive_window_lengthening() {
         let (_dir, profile, store, plan) = progress_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
         clock.set(2000);
         let witness = progress_witness([101, 101], 2000);
@@ -11105,7 +11105,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (_dir, profile, store, plan) = progress_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
         clock.set(2000);
         let candidate = intent_fixture_plan(2, 1)
@@ -11169,7 +11169,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (_dir, profile, store, plan) = progress_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
         let before = file_sha256(store.path());
         let generation = get_raw(&generation_entry_ref(&profile));
@@ -11425,7 +11425,7 @@ mod tests {
     fn assert_bound_intent_links_prune_to_zero() {
         use stellar_xdr::{LedgerBounds, Preconditions, PreconditionsV2, TransactionEnvelope};
         let (dir, profile, store, _) = progress_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let (fixture, mut envelope) = intent_fixture_kind(2);
         let TransactionEnvelope::Tx(tx) = &mut envelope else {
             unreachable!()
@@ -15244,7 +15244,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let clock = crate::mainnet::clock::set_now_ms_for_test(100_000);
+        let clock = crate::clock::set_now_ms_for_test(100_000);
         for mainnet in [false, true] {
             let f = if mainnet {
                 ResetFixture::mainnet()
@@ -15478,7 +15478,7 @@ mod tests {
         }
         {
             let (_dir, profile, store, plan) = progress_fixture();
-            let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = crate::clock::set_now_ms_for_test(1000);
             let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
             assert!(matches!(
                 refuse(&store, &profile),
@@ -15495,7 +15495,7 @@ mod tests {
             ));
         }
         {
-            let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = crate::clock::set_now_ms_for_test(1000);
             let fx = expiring_hold("signed-reset-expiry", "c9", 1000);
             fx.store
                 .expire_accounting(&fx.profile, None, &fx.hold, fx.expire_at)
@@ -15540,7 +15540,7 @@ mod tests {
         for claimed in [false, true] {
             let f = ResetFixture::mainnet();
             let now = 100_000;
-            let _clock = crate::mainnet::clock::set_now_ms_for_test(now);
+            let _clock = crate::clock::set_now_ms_for_test(now);
             let mut open = settled_authorization(1);
             open.profile = owner_name(&f.profile).to_owned();
             open.state = if claimed {
@@ -17814,7 +17814,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let start = now_ms().unwrap();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(start);
+        let clock = crate::clock::set_now_ms_for_test(start);
         let fx = expiring_hold("replay", "a1", start);
 
         // A stop before the generation commit changes nothing durable.
@@ -18933,7 +18933,7 @@ mod tests {
         let profile = test_profile(dir.path(), "caller-horizon");
         let store = PersistedWindowStore::at_path(dir.path().join("caller-horizon.window"));
         let now = now_ms().unwrap();
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(now);
+        let _clock = crate::clock::set_now_ms_for_test(now);
         let k = key("caller-horizon", "native", 86_400);
         let mut past = reservation(&"b1".repeat(32), "GSOURCE", 7, now);
         past.max_time = now / 1_000 + 3_600;
@@ -20070,7 +20070,7 @@ mod tests {
 
         for committed in [false, true] {
             let (_dir, profile, store, plan) = progress_fixture();
-            let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+            let _clock = crate::clock::set_now_ms_for_test(1000);
             let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
             let key =
                 crate::keyring::load_hmac_key_32(&profile.policy_window_state_key_id).unwrap();
@@ -20124,10 +20124,10 @@ mod tests {
         TempDir,
         Profile,
         PersistedWindowStore,
-        crate::mainnet::clock::TestClockGuard,
+        crate::clock::TestClockGuard,
     ) {
         let (dir, profile, store, plan) = progress_fixture();
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let _exposure = store.admit_signed_intent(&profile, &plan).unwrap().expose();
         let mut expiring = reservation(&"e1".repeat(32), "GSOURCE", 9, 1000);
         expiring.max_time = 61;
@@ -20543,13 +20543,13 @@ mod tests {
         TempDir,
         Profile,
         PersistedWindowStore,
-        crate::mainnet::clock::TestClockGuard,
+        crate::clock::TestClockGuard,
     ) {
         keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
         let profile = mainnet_test_profile(dir.path(), "ops-store");
         let store = PersistedWindowStore::at_path(dir.path().join("ops-store.window"));
-        let clock = crate::mainnet::clock::set_now_ms_for_test(OPERATION_T0);
+        let clock = crate::clock::set_now_ms_for_test(OPERATION_T0);
         let lock =
             WindowStoreLock::acquire_for(&store.path, &profile.policy_window_state_key_id).unwrap();
         pin::write_for_test(
@@ -21053,7 +21053,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (_dir, profile, store, _plan) = progress_fixture();
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let _clock = crate::clock::set_now_ms_for_test(1000);
         let (key, _) = store.load_or_mint_key(&profile).unwrap();
         let body = V10_BODY.as_bytes();
         let golden: WireFile = serde_json::from_slice(body).unwrap();
@@ -22164,7 +22164,7 @@ mod tests {
             let bytes = fs::read(&store.path).unwrap();
             let counter = get_raw(&gen_entry);
 
-            let _clock = crate::mainnet::clock::set_now_ms_for_test(now);
+            let _clock = crate::clock::set_now_ms_for_test(now);
             let result = reset_unsigned(&store, &profile, now, |_| Ok::<_, ()>(()));
             assert!(matches!(
                 result,
@@ -22616,7 +22616,7 @@ mod tests {
             name: String,
             profile: Profile,
             store: PersistedWindowStore,
-            clock: crate::mainnet::clock::TestClockGuard,
+            clock: crate::clock::TestClockGuard,
         }
 
         fn fx(name: &str) -> Fx {
@@ -22629,7 +22629,7 @@ mod tests {
                 name: name.to_owned(),
                 profile,
                 store,
-                clock: crate::mainnet::clock::set_now_ms_for_test(T),
+                clock: crate::clock::set_now_ms_for_test(T),
             }
         }
 
@@ -23015,7 +23015,7 @@ mod tests {
             let name = "two-process";
             let profile = test_profile(dir, name);
             let store = PersistedWindowStore::at_path(dir.join("two-process.window"));
-            let clock = crate::mainnet::clock::set_now_ms_for_test(T);
+            let clock = crate::clock::set_now_ms_for_test(T);
             let key = StateKey::new(name, 1, "total:native", 0);
             let total = |amount: i128| {
                 WindowEntry::new(
@@ -23715,7 +23715,7 @@ mod tests {
                 "{}",
                 store.path().display()
             );
-            let _clock = crate::mainnet::clock::set_now_ms_for_test(T);
+            let _clock = crate::clock::set_now_ms_for_test(T);
             let windowed = entry(key(name, "native", 86_400), T, 4);
             let total = WindowEntry::new(
                 StateKey::new(name, 1, "total:native", 0),
@@ -24070,7 +24070,7 @@ mod tests {
                 total_intent_test_helpers::append_closed_intent(&mut sealed, [3; 32], 2, 100_000);
                 f.seal(&sealed);
                 f.profile = with_test_protections(&f.profile, "reset-snapshot", reset_setting);
-                let _clock = crate::mainnet::clock::set_now_ms_for_test(100_001 + RETENTION_MS);
+                let _clock = crate::clock::set_now_ms_for_test(100_001 + RETENTION_MS);
                 enrolled_reset_owner(&f, 0xa1);
                 let mut recorded = 0usize;
                 authorized_reset(&f, "preserve-total", |_, _| {
@@ -24149,7 +24149,7 @@ mod tests {
                 wire.total_sums.push(settled("total:native", D1, 6));
                 f.seal(&wire);
                 f.profile = with_test_protections(&f.profile, "reset-snapshot", reset_setting);
-                let _clock = crate::mainnet::clock::set_now_ms_for_test(100_000);
+                let _clock = crate::clock::set_now_ms_for_test(100_000);
                 enrolled_reset_owner(&f, 0xa1);
                 authorized_reset(&f, "keep-sums", |_, _| Ok(())).unwrap();
                 let committed = f.store.read_for_inspection(&f.profile).unwrap().unwrap();
@@ -24213,7 +24213,7 @@ mod tests {
                     sealed.total_sums.push(sum.clone());
                     let generation = sealed.generation;
                     f.seal(&sealed);
-                    let _clock = crate::mainnet::clock::set_now_ms_for_test(100_000);
+                    let _clock = crate::clock::set_now_ms_for_test(100_000);
                     enrolled_reset_owner(&f, 0xa1);
                     let mut recorded = 0usize;
                     let fault = arm_accounting_fault(seam);
@@ -24500,7 +24500,7 @@ mod tests {
             r.seal(&sealed);
             let sealed = r.store.read_for_inspection(&r.profile).unwrap().unwrap();
             let digest = body_digest(&sealed).unwrap();
-            let _clock = crate::mainnet::clock::set_now_ms_for_test(100_000);
+            let _clock = crate::clock::set_now_ms_for_test(100_000);
             enrolled_reset_owner(&r, 0xa1);
             let fault = arm_accounting_fault(COMMIT_FAULT_AFTER_PREPARED);
             assert!(authorized_reset(&r, "original-total", |_, _| Ok(())).is_err());
@@ -26831,7 +26831,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
 
         let t0: u64 = 1_800_000_000_000;
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(t0);
+        let _clock = crate::clock::set_now_ms_for_test(t0);
 
         type ProfileBuilder = fn(&Path, &str) -> Profile;
         let profiles: [(&str, ProfileBuilder); 2] = [
@@ -27354,7 +27354,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let t0: u64 = 1_800_000_000_000;
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(t0);
+        let _clock = crate::clock::set_now_ms_for_test(t0);
 
         let build_fixture = |with_protected_history: bool| {
             keyring_mock::install().unwrap();
@@ -27681,7 +27681,7 @@ mod tests {
 
         let minted: u64 = 1_800_000_000_000;
         let expires: u64 = minted + 60_000;
-        let clock = crate::mainnet::clock::set_now_ms_for_test(minted);
+        let clock = crate::clock::set_now_ms_for_test(minted);
 
         let seed_mixed_store = |mode: &str| {
             keyring_mock::install().unwrap();
@@ -27980,7 +27980,7 @@ mod tests {
             let d2 = [0x22; 32];
             let d3 = [0x33; 32];
             let t0: u64 = 1_800_000_000_000;
-            let clock = crate::mainnet::clock::set_now_ms_for_test(t0);
+            let clock = crate::clock::set_now_ms_for_test(t0);
 
             keyring_mock::install().unwrap();
             let dir = TempDir::new().unwrap();

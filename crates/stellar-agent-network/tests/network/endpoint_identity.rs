@@ -687,7 +687,7 @@ async fn an_observation_binds_the_height_to_the_checked_identity() {
         "http://user:SECRET@127.0.0.1:{port}/rpc?token=SECRET"
     ))
     .unwrap();
-    let before_ms = stellar_agent_network::mainnet::clock::now_ms().unwrap();
+    let before_ms = stellar_agent_network::clock::now_ms().unwrap();
     let before = tokio::time::Instant::now();
 
     let found = observation(&client, GENEROUS_DEADLINE).await.unwrap();
@@ -700,7 +700,7 @@ async fn an_observation_binds_the_height_to_the_checked_identity() {
         format!("http://127.0.0.1:{port}")
     );
     assert!(found.arrived_at_ms() >= before_ms);
-    assert!(found.arrived_at_ms() <= stellar_agent_network::mainnet::clock::now_ms().unwrap());
+    assert!(found.arrived_at_ms() <= stellar_agent_network::clock::now_ms().unwrap());
     assert!(found.observed_at() >= before);
     assert!(found.observed_at() <= tokio::time::Instant::now());
     assert_eq!(rpc_request_count(&server, "getNetwork").await, 1);
@@ -835,11 +835,11 @@ async fn prepared_observation_keeps_client_deadline_and_arrival_time() {
         .unwrap();
 
     let first = {
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
         prepared.read().await.unwrap()
     };
     let second = {
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(2000);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(2000);
         prepared.read().await.unwrap()
     };
     assert_eq!(first.arrived_at_ms(), 1000);

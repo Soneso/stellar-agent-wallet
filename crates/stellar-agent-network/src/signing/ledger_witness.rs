@@ -802,8 +802,8 @@ async fn read_state(
             .map_err(|_| unavailable("the operation state deadline elapses"))?
             .map_err(|_| unavailable("the operation state answer is unavailable"))?;
     let observed_at = Instant::now();
-    let arrived_at_ms = crate::mainnet::clock::now_ms()
-        .map_err(|_| unavailable("the local clock is unavailable"))?;
+    let arrived_at_ms =
+        crate::clock::now_ms().map_err(|_| unavailable("the local clock is unavailable"))?;
     if response.error.is_some() {
         return Err(unavailable("the operation state simulation refuses"));
     }
@@ -1997,7 +1997,7 @@ mod tests {
         ]))
         .await;
 
-        let before_ms = crate::mainnet::clock::now_ms().unwrap();
+        let before_ms = crate::clock::now_ms().unwrap();
         let before = Instant::now();
         let bound = witness(&primary, &secondary).await.unwrap();
         for (observation, endpoint) in [(&bound.primary, &primary), (&bound.secondary, &secondary)]
@@ -2007,24 +2007,20 @@ mod tests {
             let elapsed_ms =
                 u64::try_from(last_request.duration_since(before).as_millis()).unwrap();
             assert!(observation.arrived_at_ms() >= before_ms + elapsed_ms);
-            assert!(observation.arrived_at_ms() <= crate::mainnet::clock::now_ms().unwrap());
+            assert!(observation.arrived_at_ms() <= crate::clock::now_ms().unwrap());
         }
         let endpoints = OnDiskRpcEndpoints {
             chain_id: Caip2::Testnet,
             rpc_url: primary.server.uri(),
             secondary_rpc_url: Some(second_loopback_host(&secondary.server.uri())),
         };
-        assert!(bound.authorizes(
-            &endpoints,
-            bound.scope(),
-            crate::mainnet::clock::now_ms().unwrap()
-        ));
+        assert!(bound.authorizes(&endpoints, bound.scope(), crate::clock::now_ms().unwrap()));
         let mut other_endpoints = endpoints.clone();
         other_endpoints.rpc_url.push_str("/other");
         assert!(!bound.authorizes(
             &other_endpoints,
             bound.scope(),
-            crate::mainnet::clock::now_ms().unwrap()
+            crate::clock::now_ms().unwrap()
         ));
 
         assert_eq!((bound.lower(), bound.upper()), (1000, 1002));
@@ -2369,12 +2365,12 @@ mod tests {
                 assert!(bound.authorizes(
                     &endpoints,
                     ChainScope::for_chain(Caip2::Mainnet),
-                    crate::mainnet::clock::now_ms().unwrap(),
+                    crate::clock::now_ms().unwrap(),
                 ));
                 assert!(!bound.authorizes(
                     &endpoints,
                     ChainScope::for_chain(Caip2::Testnet),
-                    crate::mainnet::clock::now_ms().unwrap(),
+                    crate::clock::now_ms().unwrap(),
                 ));
 
                 // Wrong chain direction: Mainnet profile receiving Testnet refuses.
@@ -2586,7 +2582,7 @@ mod tests {
         assert!(bound.authorizes(
             &on_disk,
             ChainScope::for_chain(Caip2::Testnet),
-            crate::mainnet::clock::now_ms().unwrap()
+            crate::clock::now_ms().unwrap()
         ));
 
         // Standard testnet control permits HTTP endpoints and warning-only protocol 28.

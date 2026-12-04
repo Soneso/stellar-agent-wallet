@@ -25,7 +25,7 @@ use super::super::store::commit_faults::{
 };
 use super::tests::{Fx, Rows};
 use super::*;
-use crate::mainnet::clock::set_now_ms_for_test;
+use crate::clock::set_now_ms_for_test;
 use crate::operation_entry::{
     ConsentAdmission, commit_consent, consent_completion, operation_refusal, publication_completion,
 };

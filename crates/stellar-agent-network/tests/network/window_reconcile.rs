@@ -2757,7 +2757,7 @@ async fn authentic_decision_overrides_forged_release_code() {
     use stellar_agent_core::audit_log::{AuditWriter, EventKind};
 
     let now = now_ms();
-    let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
     let mut fx = fixture("reconcile-authentic-expiry");
     let audit_path = fx._dir.path().join("audit").join("log.jsonl");
     fx.profile.audit_log_path = audit_path.clone();
@@ -3873,7 +3873,7 @@ async fn reported_success_keeps_short_window(delayed: bool) {
     mount(&server, "getTransaction", answer, &counts).await;
     let client = StellarRpcClient::new(&server.uri()).unwrap();
     let observed = if delayed { bound + 30_000 } else { now };
-    let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(observed);
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(observed);
     let report = fx
         .window
         .reconcile_one(

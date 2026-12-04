@@ -3217,7 +3217,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         let seed = [0xBE; 32];
         let entry_ref = KeyringEntryRef::new("stellar-agent-keyring-interval", "default");
-        let clock = Arc::new(crate::mainnet::clock::set_now_ms_for_test(1_500));
+        let clock = Arc::new(crate::clock::set_now_ms_for_test(1_500));
         let read_at_ms = Arc::new(AtomicU64::new(1_500));
         // The installed store outlives the test; a weak reference lets the
         // clock override end when the test drops `clock`.

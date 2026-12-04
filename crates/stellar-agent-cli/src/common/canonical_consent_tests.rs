@@ -1462,7 +1462,7 @@ fn assert_outbox_refuses_before_reacquisition(expired: bool) {
             .unwrap();
     }
     let _clock = expired.then(|| {
-        stellar_agent_network::mainnet::clock::set_now_ms_for_test(entry.expires_at_unix_ms)
+        stellar_agent_network::clock::set_now_ms_for_test(entry.expires_at_unix_ms)
     });
     let before = std::fs::read(fixture.store_path()).unwrap();
     let Err(error) = start_integrated(

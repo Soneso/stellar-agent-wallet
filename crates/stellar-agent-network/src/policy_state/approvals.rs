@@ -1566,7 +1566,7 @@ pub fn require_consent_evidence_time(
     witness: &ApprovalWitness,
     floor_ms: u64,
 ) -> Result<(), WalletError> {
-    let now = crate::mainnet::clock::now_ms()?.max(floor_ms);
+    let now = crate::clock::now_ms()?.max(floor_ms);
     if now < witness.consent_at_ms() || now >= witness.execution_expires_at_ms() {
         return Err(crate::mainnet::MainnetAuthorizationError::Refused(
             MainnetPrecondition::ApprovalExpired,
@@ -2277,11 +2277,8 @@ pub(in crate::policy_state) mod tests {
         OperationState, OperationTool,
     };
     use super::*;
-    use crate::mainnet::{
-        MainnetConsumer,
-        clock::{TestClockGuard, set_now_ms_for_test},
-        digest::BindingFacts,
-    };
+    use crate::clock::{TestClockGuard, set_now_ms_for_test};
+    use crate::mainnet::{MainnetConsumer, digest::BindingFacts};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use serial_test::serial;
     use stellar_agent_core::approval::{
@@ -4238,7 +4235,7 @@ pub(in crate::policy_state) mod tests {
                 assert_ne!(fx.bytes(), before);
                 assert_eq!(
                     view.record.revoked_at_ms,
-                    Some(crate::mainnet::clock::now_ms().unwrap())
+                    Some(crate::clock::now_ms().unwrap())
                 );
             }
             let bytes = fx.bytes();

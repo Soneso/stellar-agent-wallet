@@ -395,7 +395,7 @@ impl TxSigningPayload {
         check_validity(
             binding.issued_at_ms,
             binding.expires_at_ms,
-            crate::mainnet::clock::now_ms()?,
+            crate::clock::now_ms()?,
         )
         .map_err(|error| error.report("sign_tx_payload"))
     }
@@ -515,7 +515,7 @@ impl SorobanAuthPayload {
     /// 2. `expected_signer` must be the authorization's signer
     ///    ([`MainnetPrecondition::SignerKeyMismatch`]).
     /// 3. The preimage must be the one the authorization covers, for
-    ///    `consumer`, on the mainnet clock [`crate::mainnet::clock::now_ms`]:
+    ///    `consumer`, on the mainnet clock [`crate::clock::now_ms`]:
     ///    its type, chain, consuming verb, expiry, the intent digest of its
     ///    invocation, and the entry's nonce and signature expiration ledger,
     ///    through [`check_preimage_against_authorization`].
@@ -547,7 +547,7 @@ impl SorobanAuthPayload {
             require(*address == account_address(&bound_key), P::PreimageAddress)?;
         }
         require(*expected_signer == bound_key, P::SignerKeyMismatch)?;
-        let now_ms = crate::mainnet::clock::now_ms()?;
+        let now_ms = crate::clock::now_ms()?;
         check_preimage_against_authorization(
             &authorization,
             consumer,
@@ -649,13 +649,13 @@ impl MainnetSorobanAuthPayload {
         self.authorization
             .check_signer(&public_key.0, SignerRole::AgentSigner)?;
         self.authorization
-            .check_not_expired(crate::mainnet::clock::now_ms()?)?;
+            .check_not_expired(crate::clock::now_ms()?)?;
         self.authorization.claim()?;
         let signature = signer
             .sign_soroban_address_auth_payload(&self.payload)
             .await?;
         self.authorization
-            .check_not_expired(crate::mainnet::clock::now_ms()?)?;
+            .check_not_expired(crate::clock::now_ms()?)?;
         require(
             signature_verifies(&public_key.0, self.payload.as_bytes(), &signature),
             P::SignatureInvalid,

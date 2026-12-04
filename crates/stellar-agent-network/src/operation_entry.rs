@@ -670,8 +670,7 @@ pub async fn rebuild_canonical(
         }));
     }
     require_sequence_successor(account.sequence_number)?;
-    let max_time_s =
-        canonical_max_time_s(crate::mainnet::clock::now_ms()?, request.authority_end_ms);
+    let max_time_s = canonical_max_time_s(crate::clock::now_ms()?, request.authority_end_ms);
     let envelope = intent_envelope(
         intent,
         request.network.network_passphrase(),
@@ -3533,7 +3532,7 @@ pub(crate) mod tests {
             payload,
         )
         .unwrap();
-        let now = crate::mainnet::clock::now_ms().unwrap();
+        let now = crate::clock::now_ms().unwrap();
         let envelope =
             intent_envelope(&intent, MAINNET_PASSPHRASE, 41, 100, now / 1000 + 120).unwrap();
         let OpenOutcome::New(envelope_handle) = fx
@@ -3743,7 +3742,7 @@ pub(crate) mod tests {
             )),
         )
         .unwrap();
-        let now = crate::mainnet::clock::now_ms().unwrap();
+        let now = crate::clock::now_ms().unwrap();
         let unsigned = SignedTestEnvelope::builder([3; 32])
             .network_passphrase(MAINNET_PASSPHRASE)
             .time_bounds(0, now / 1000 + 120)
@@ -4287,7 +4286,7 @@ pub(crate) mod tests {
         assert_eq!(absent_json["status"], json!("replayed"));
         assert_eq!(absent_json["operation"]["state"], json!("expired"));
 
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(1_800_000_000_000);
+        let _clock = crate::clock::set_now_ms_for_test(1_800_000_000_000);
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -4814,7 +4813,7 @@ pub(crate) mod tests {
             )
             .unwrap()
         };
-        let now_ms = crate::mainnet::clock::now_ms().unwrap();
+        let now_ms = crate::clock::now_ms().unwrap();
         let check = CanonicalCheck {
             intent: &intent,
             fee_cap_stroops: 500,
@@ -4961,7 +4960,7 @@ pub(crate) mod tests {
         assert_eq!(exhausted.code(), "protocol.xdr_codec_failed");
         assert!(methods(&oracle).await.is_empty());
 
-        let clock = crate::mainnet::clock::set_clock_error_for_test();
+        let clock = crate::clock::set_clock_error_for_test();
         serve_chain(&f, &primary, &oracle, 5, "healthy").await;
         let unread = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap_err();
         assert_eq!(unread.code(), "wallet.clock_error");
@@ -5010,7 +5009,7 @@ pub(crate) mod tests {
             .unwrap();
             let unsigned = SignedTestEnvelope::builder([3; 32])
                 .network_passphrase(MAINNET_PASSPHRASE)
-                .time_bounds(0, crate::mainnet::clock::now_ms().unwrap() / 1000 + 120)
+                .time_bounds(0, crate::clock::now_ms().unwrap() / 1000 + 120)
                 .sequence(101)
                 .unsigned()
                 .build()

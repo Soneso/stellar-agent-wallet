@@ -515,7 +515,7 @@ mod producers {
                         Ok(stellar_agent_network::clock::now_ms().unwrap())
                     }),
                 ));
-                let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+                let clock = stellar_agent_network::clock::set_now_ms_for_test(
                     status(&run)
                         .find_by_nonce(&run.entry.approval_nonce)
                         .unwrap()
@@ -541,9 +541,8 @@ mod producers {
                     "reuse writes no inbox entry"
                 );
             }
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
-                run.entry.created_at_unix_ms - 1,
-            );
+            let clock =
+                stellar_agent_network::clock::set_now_ms_for_test(run.entry.created_at_unix_ms - 1);
             let early = run.entry.created_at_unix_ms - 1;
             let core_clock = install_wall_clock(std::sync::Arc::new(
                 stellar_agent_core::timefmt::MockClock::new(move || Ok(early)),
@@ -569,7 +568,7 @@ mod producers {
                     .contains("prepare the operation again under a new business_id"),
                 "the refusal names its remedy: {response}"
             );
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(
                 run.entry.expires_at_unix_ms + 86_400_000,
             );
             let expired = wire(&tool.prepare(&run.f.server, &run.args).await);
@@ -2280,7 +2279,7 @@ mod producers {
                 end < u64::try_from(retained).unwrap(),
                 "the observation stays inside retained history"
             );
-            let window_time = stellar_agent_network::mainnet::clock::set_now_ms_for_test(end);
+            let window_time = stellar_agent_network::clock::set_now_ms_for_test(end);
             set_clocks(&mut run, end);
             // The commit runs before any other call settles the operation at
             // this time. It decides on the mainnet authorization clock: the
@@ -4474,9 +4473,7 @@ mod durable_gate {
             revoke(&run);
             let outcome = pay_decision(&run).await;
             let clock = (case == "revoked and expired").then(|| {
-                stellar_agent_network::mainnet::clock::set_now_ms_for_test(
-                    run.entry.expires_at_unix_ms + 1,
-                )
+                stellar_agent_network::clock::set_now_ms_for_test(run.entry.expires_at_unix_ms + 1)
             });
             let gate =
                 pay_gate_under(&run, &outcome, own_proof(&run), Some(run.operation_id())).await;

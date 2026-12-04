@@ -242,7 +242,7 @@ async fn a_bound_intent_past_send_by_keeps_its_record() {
     // it is bound.
     let intent_profile = testnet_profile("intent");
     let intent_window = PersistedWindowStore::at_path(dir.path().join("intent.window"));
-    let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
     let (plan, invocation) =
         stellar_agent_network::signed_intent::test_helpers::intent_fixture_plan(1, 60);
     let stellar_xdr::TransactionEnvelope::Tx(tx) = &invocation else {

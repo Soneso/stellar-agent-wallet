@@ -3744,9 +3744,8 @@ pub(crate) mod tests {
         async fn mainnet_time_bounds_trustline() {
             let fixture = spec("mainnet-trustline-accept").build().await;
 
-            let built_at_ms =
-                stellar_agent_network::mainnet::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(built_at_ms);
+            let built_at_ms = stellar_agent_network::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(built_at_ms);
             let run = run(&fixture, &mainnet_args(&fixture)).await;
 
             assert_eq!(run.code, 0, "{}", run.envelope);
@@ -3775,7 +3774,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn mainnet_time_bounds_trustline_elapsed_rebuilds_after_consent() {
             let mut fixture = spec("mainnet-trustline-elapsed").build().await;
-            let clock = Rc::new(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(
                 now() + CLOCK_LEAD_MS,
             ));
             fixture.present_past_the_deadline(Rc::clone(&clock));
@@ -3785,7 +3784,7 @@ pub(crate) mod tests {
 
             let run = run(&fixture, &args).await;
 
-            let confirmed_at_ms = stellar_agent_network::mainnet::clock::now_ms().unwrap();
+            let confirmed_at_ms = stellar_agent_network::clock::now_ms().unwrap();
             drop(clock);
             assert_eq!(run.code, 0, "{}", run.envelope);
             assert!(refusal_warnings(&capture, "resolve_canonical_tx_sign").is_empty());
@@ -4059,21 +4058,20 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn a_submit_refusal_renders_the_after_signing_text() {
             let started_at = now();
-            let clock = Arc::new(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
                 started_at,
             ));
             let _wall_clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
                 stellar_agent_core::timefmt::MockClock::new(|| {
-                    Ok(stellar_agent_network::mainnet::clock::now_ms().unwrap())
+                    Ok(stellar_agent_network::clock::now_ms().unwrap())
                 }),
             ));
             // The script lives on in the pooled mock server after the test,
             // so it holds the clock weakly: the override ends with `clock`.
             let advance = Arc::downgrade(&clock);
             let endpoint = || {
-                ledger(true, 0).with_close_clock(|| {
-                    stellar_agent_network::mainnet::clock::now_ms().unwrap() / 1000
-                })
+                ledger(true, 0)
+                    .with_close_clock(|| stellar_agent_network::clock::now_ms().unwrap() / 1000)
             };
             let fixture = Spec::new("mainnet-trustline-submit")
                 .primary(endpoint().with_script(move |method, index, _| {

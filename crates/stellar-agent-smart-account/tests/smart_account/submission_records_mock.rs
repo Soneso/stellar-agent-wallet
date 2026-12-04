@@ -1581,7 +1581,7 @@ async fn the_entry_guard_is_free_at_every_signer_rpc_and_writer_call() {
             count.fetch_add(1, Ordering::SeqCst);
         }) as Arc<dyn Fn() + Send + Sync>
     };
-    let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
     let observation_calls = Arc::new(AtomicUsize::new(0));
     let observation = seed_observable_intent(
         &fixture,
@@ -1899,7 +1899,7 @@ async fn seed_observable_intent(
 async fn early_observation_precedes_window_gate() {
     use stellar_agent_core::policy::v1::criteria::rate_limit::RateLimitCriterion;
     let fixture = Fixture::new();
-    let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
     let query_clock =
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(1000);
     let observation = seed_observable_intent(&fixture, false, None).await;

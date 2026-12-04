@@ -377,10 +377,9 @@ pub(super) mod tests {
         subject::{SubjectKind, approval_subject_classic},
         witness::{ApprovalExpectation, ApprovedKind, verify_approval},
     };
+    use stellar_agent_network::clock::{TestClockGuard, set_now_ms_for_test};
     use stellar_agent_network::mainnet::{
-        MainnetConsumer, MainnetPrecondition,
-        clock::{TestClockGuard, set_now_ms_for_test},
-        digest::BindingFacts,
+        MainnetConsumer, MainnetPrecondition, digest::BindingFacts,
     };
     use stellar_agent_network::policy_state::{
         approvals::{ConsentPayload, PendingApprovalFacts},
@@ -1967,7 +1966,7 @@ pub(super) mod tests {
             assert_eq!(view.state, "revoked");
             assert_eq!(
                 view.revoked_at_ms,
-                Some(stellar_agent_network::mainnet::clock::now_ms().unwrap())
+                Some(stellar_agent_network::clock::now_ms().unwrap())
             );
             assert_eq!(calls.calls, ["lookup", "revoke", "append", "release"]);
             let stored = f.view();

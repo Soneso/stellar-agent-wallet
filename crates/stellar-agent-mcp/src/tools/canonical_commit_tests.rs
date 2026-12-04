@@ -599,8 +599,7 @@ async fn a_late_canonical_commit_takes_a_fresh_sequence_and_deadline() {
 
             let system_secs = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
             let now_secs = system_secs + 200;
-            let _clock =
-                stellar_agent_network::mainnet::clock::set_now_ms_for_test(now_secs * 1_000);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now_secs * 1_000);
             for control in [&run.control, &run.oracle_control] {
                 control.health_lead_secs.store(200, Ordering::SeqCst);
             }
@@ -690,8 +689,7 @@ async fn the_status_call_writes_the_owed_tombstone() {
 
         let expired_secs = view(&run).execution_expires_at_ms.unwrap() / 1_000 + 200;
         let system_secs = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
-        let _clock =
-            stellar_agent_network::mainnet::clock::set_now_ms_for_test(expired_secs * 1_000);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(expired_secs * 1_000);
         for control in [&run.control, &run.oracle_control] {
             control
                 .health_lead_secs
@@ -760,8 +758,7 @@ async fn a_same_nonce_successor_admits_after_a_checked_non_inclusion() {
 
             let due_secs = max_time + 7;
             let system_secs = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
-            let _clock =
-                stellar_agent_network::mainnet::clock::set_now_ms_for_test(due_secs * 1_000);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(due_secs * 1_000);
             for control in [&run.control, &run.oracle_control] {
                 control
                     .health_lead_secs
@@ -877,7 +874,7 @@ fn sent_deadline(xdr: &str) -> u64 {
 fn move_mainnet_clock(
     run: &ClassicRun,
     now_ms: u64,
-) -> stellar_agent_network::mainnet::clock::TestClockGuard {
+) -> stellar_agent_network::clock::TestClockGuard {
     let system_secs = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
     for control in [&run.control, &run.oracle_control] {
         control.health_lead_secs.store(
@@ -885,7 +882,7 @@ fn move_mainnet_clock(
             std::sync::atomic::Ordering::SeqCst,
         );
     }
-    stellar_agent_network::mainnet::clock::set_now_ms_for_test(now_ms)
+    stellar_agent_network::clock::set_now_ms_for_test(now_ms)
 }
 
 /// The last whole second strictly before `end_ms`, in Unix seconds: the

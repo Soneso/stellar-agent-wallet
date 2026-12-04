@@ -92,8 +92,8 @@ fn check_toolset_candidate(
     use stellar_agent_network::mainnet::canonical::{
         CanonicalCheck, CanonicalRefusal, match_envelope,
     };
-    let now_ms = stellar_agent_network::mainnet::clock::now_ms()
-        .map_err(|error| ledger_err_result(&error))?;
+    let now_ms =
+        stellar_agent_network::clock::now_ms().map_err(|error| ledger_err_result(&error))?;
     match_envelope(
         envelope,
         &CanonicalCheck {
@@ -617,7 +617,7 @@ mod tests {
     #[test]
     #[serial_test::serial(mainnet_clock)]
     fn toolset_candidate_accepts_the_clipped_margin_plus_one_ms() {
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(NOW);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
         let maximum = stellar_agent_network::operation_entry::canonical_max_time_s(NOW, 1_031_001);
         let (intent, envelope) = candidate(maximum);
         assert_eq!(maximum * 1000 - NOW, 30_001);
@@ -628,7 +628,7 @@ mod tests {
     #[serial_test::serial(mainnet_clock)]
     fn toolset_candidate_clock_failure_is_a_business_refusal() {
         let (intent, envelope) = candidate(1_120);
-        let _clock = stellar_agent_network::mainnet::clock::set_clock_error_for_test();
+        let _clock = stellar_agent_network::clock::set_clock_error_for_test();
         let result = check_toolset_candidate(&envelope, &intent, 500).unwrap_err();
         assert_eq!(
             crate::tools::common::assert_business_envelope(&result).0,
@@ -639,7 +639,7 @@ mod tests {
     #[test]
     #[serial_test::serial(mainnet_clock)]
     fn toolset_candidate_deadline_refusal_logs_the_precondition() {
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(NOW + 1);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW + 1);
         let capture = stellar_agent_test_support::CaptureWriter::new();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
@@ -666,7 +666,7 @@ mod tests {
             Limits, Memo, MuxedAccount, OperationBody, ReadXdr, TransactionEnvelope, Uint256,
             WriteXdr,
         };
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(NOW);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
         let (intent, envelope) = candidate(1_120);
         assert!(check_toolset_candidate(&envelope, &intent, 500).is_ok());
         for field in ["fee", "source", "amount", "destination", "memo"] {

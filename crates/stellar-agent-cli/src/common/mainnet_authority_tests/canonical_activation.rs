@@ -947,9 +947,7 @@ async fn an_elapsed_envelope_record_refuses_before_signing() {
         .build()
         .await;
     let start_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-    let clock = std::rc::Rc::new(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
-        start_ms,
-    ));
+    let clock = std::rc::Rc::new(stellar_agent_network::clock::set_now_ms_for_test(start_ms));
     fixture.present_past_the_deadline(std::rc::Rc::clone(&clock));
     let id = crate::common::business_entry::fresh_business_id();
     open_envelope_record(&fixture, &id, start_ms / 1000 + 60);

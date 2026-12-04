@@ -3355,8 +3355,8 @@ mod tests {
         use tempfile::TempDir;
 
         use super::super::*;
+        use crate::clock::set_now_ms_for_test;
         use crate::mainnet::MainnetPrecondition as P;
-        use crate::mainnet::clock::set_now_ms_for_test;
         use crate::mainnet::digest::entries_digest;
         use crate::policy_state::{ConsumptionBinding, MintRequest, PersistedWindowStore};
 

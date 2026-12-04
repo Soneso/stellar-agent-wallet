@@ -480,7 +480,7 @@ pub async fn complete_ephemeral_auth_authorized(
     const PATH: &str = "complete_ephemeral_auth_authorized";
     let refuse = |error: MainnetAuthorizationError| authorization_error(&error.report(PATH));
 
-    let now_ms = stellar_agent_network::mainnet::clock::now_ms().map_err(|_| {
+    let now_ms = stellar_agent_network::clock::now_ms().map_err(|_| {
         refuse(MainnetAuthorizationError::Refused(
             MainnetPrecondition::ClockUnavailable,
         ))

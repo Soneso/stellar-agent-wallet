@@ -98,7 +98,7 @@ pub async fn attach_signature(
 /// A fee-bump envelope is refused first, after decoding and before reading the
 /// clock. Before any signer call, checks start with the chain: both the passphrase
 /// and bound chain must name mainnet. The consumer must then match the bound verb.
-/// Next comes expiry on [`crate::mainnet::clock::now_ms`], followed by the digest of
+/// Next comes expiry on [`crate::clock::now_ms`], followed by the digest of
 /// the unsigned envelope text. Finally, checks compare the transaction hash under
 /// the passphrase, the source account, and the sequence. Only a `Tx` is signed.
 /// The signer's reported public key must be the bound agent signer's; that is the
@@ -167,7 +167,7 @@ pub(crate) async fn authorized_signature(
     ))?;
     authorization.check_chain(chain)?;
     authorization.check_consumer(consumer)?;
-    authorization.check_not_expired(crate::mainnet::clock::now_ms()?)?;
+    authorization.check_not_expired(crate::clock::now_ms()?)?;
 
     authorization.check_unsigned_envelope(&approval_subject_classic(unsigned_envelope_xdr))?;
     let payload = TxSigningPayload::authorized(&envelope, authorization)?;
@@ -180,7 +180,7 @@ pub(crate) async fn authorized_signature(
     #[cfg(feature = "test-hooks")]
     record_sign_request_for_test();
     let sig_bytes = signer.sign_tx_payload(&payload).await?;
-    authorization.check_not_expired(crate::mainnet::clock::now_ms()?)?;
+    authorization.check_not_expired(crate::clock::now_ms()?)?;
     require(
         signature_verifies(&public_key.0, payload.as_bytes(), &sig_bytes),
         MainnetPrecondition::SignatureInvalid,
@@ -1047,8 +1047,8 @@ mod tests {
         use tempfile::TempDir;
 
         use super::*;
+        use crate::clock::set_now_ms_for_test;
         use crate::mainnet::authorization::Header;
-        use crate::mainnet::clock::set_now_ms_for_test;
         use crate::mainnet::fixtures::{self, SEQUENCE, SIGNER_SEED, TTL_MS};
         use crate::mainnet::{MainnetConsumer, MainnetPrecondition as P};
         use crate::policy_state::DomainBinding;
