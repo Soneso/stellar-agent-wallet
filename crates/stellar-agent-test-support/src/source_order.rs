@@ -3,9 +3,10 @@
 //!
 //! A test reads a source file with `include_str!` and asserts that one call
 //! follows another inside a named function. The scan is textual.
-//! [`assert_called_between`] covers the production half of the file, the text
-//! before its first `#[cfg(test)]`. The function-scoped helpers cover the
-//! named function's own text, from its signature to its closing brace.
+//! Every assertion helper scans only the named function's own text, from its
+//! signature to its closing brace. A call in a later function does not count.
+//! [`production_half`] returns the text before the first `#[cfg(test)]`, for
+//! callers that need it.
 
 #![allow(clippy::panic, reason = "assertion helpers panic to fail the test")]
 
@@ -19,13 +20,14 @@ pub fn production_half(source: &str) -> &str {
 /// Asserts that, inside the function starting at `function`, a call to
 /// `middle` follows the first `first` and precedes the first `last`.
 ///
-/// `file` names the source in failure messages. Only the production half of
-/// `source` is scanned.
+/// `file` names the source in failure messages. Only the function's own text
+/// is scanned (see [`function_body`]). A call in a later function does not
+/// count.
 ///
 /// # Panics
 ///
-/// When `function`, `first`, or `last` is missing, when no `middle` follows
-/// `first`, or when that `middle` does not precede `last`.
+/// When `function`, `first`, or `last` is missing from the function, when no
+/// `middle` follows `first`, or when that `middle` does not precede `last`.
 pub fn assert_called_between(
     file: &str,
     source: &str,
@@ -34,17 +36,13 @@ pub fn assert_called_between(
     middle: &str,
     last: &str,
 ) {
-    let source = production_half(source);
-    let start = source
-        .find(function)
-        .unwrap_or_else(|| panic!("{file}: `{function}` not found"));
-    let body = &source[start..];
+    let body = function_body(file, source, function);
     let first_at = body
         .find(first)
-        .unwrap_or_else(|| panic!("{file}: `{first}` not found after `{function}`"));
+        .unwrap_or_else(|| panic!("{file}: `{first}` not found in `{function}`"));
     let last_at = body
         .find(last)
-        .unwrap_or_else(|| panic!("{file}: `{last}` not found after `{function}`"));
+        .unwrap_or_else(|| panic!("{file}: `{last}` not found in `{function}`"));
     let middle_at = body[first_at..]
         .find(middle)
         .map(|offset| first_at + offset)
@@ -155,6 +153,30 @@ mod tests {
     #[test]
     fn a_call_between_the_two_others_passes() {
         assert_called_between("s.rs", SOURCE, "fn run(", "read(", "drain(", "sign(");
+    }
+
+    #[test]
+    fn between_calls_cannot_come_from_later_functions() {
+        let source = "impl S {\n    fn run() {\n        read();\n        drain();\n        sign();\n    }\n\n    \
+                      fn later() {\n        read();\n        drain();\n        sign();\n    }\n}\n";
+        let passes = std::panic::catch_unwind(|| {
+            assert_called_between("s.rs", source, "fn run(", "read(", "drain(", "sign(");
+        });
+        assert!(passes.is_ok(), "every call is in the named function");
+        for (first, middle, last) in [
+            ("read(", "drain(", "later_only("),
+            ("read(", "later_only(", "sign("),
+            ("later_only(", "drain(", "sign("),
+        ] {
+            let source = source.replace("fn later() {\n", "fn later() {\n        later_only();\n");
+            let result = std::panic::catch_unwind(|| {
+                assert_called_between("s.rs", &source, "fn run(", first, middle, last);
+            });
+            assert!(
+                result.is_err(),
+                "`{first}`, `{middle}`, `{last}` come from a later function"
+            );
+        }
     }
 
     #[test]

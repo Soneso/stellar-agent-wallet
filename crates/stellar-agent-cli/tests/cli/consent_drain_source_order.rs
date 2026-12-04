@@ -231,7 +231,7 @@ fn trustline_acquires_the_writer_between_the_opt_in_read_and_the_signer() {
     assert_called_between(
         "commands/trustline.rs",
         TRUSTLINE,
-        "async fn run_with_dependencies<",
+        "async fn run_non_mainnet<",
         "require_value_audit_writer(",
         "clawback_gate(",
         "sign_and_submit(",
