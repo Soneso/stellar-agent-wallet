@@ -28,7 +28,8 @@
 #                   STELLAR_AGENT_HEADLESS_KEYRING_KEY and skips the headless
 #                   default. Declared native routes use the session keyring;
 #                   fixture routes retain their own stores. Any other value, the empty one included,
-#                   fails the run before the first suite.
+#                   fails the run before the first suite. Unfiltered local headless
+#                   execution refuses the protected provisioning target.
 #   MAINNET_WRITE   on or off (default off). With on, every suite of a crate
 #                   that declares a mainnet-write feature builds with that
 #                   feature beside the suite's own, which is the build the
@@ -37,7 +38,7 @@
 #                   the first suite.
 #   PACE            seconds to sleep between suites (default 30)
 #   RETRY_COOLDOWN  seconds to sleep before the single retry (default 60)
-#   TESTNET_ATTEMPT_DIR  retained attempt logs and statuses (default target/tmp/testnet-attempts)
+#   TESTNET_ATTEMPT_DIR  retained attempt logs and statuses (default $REPO_ROOT/target/tmp/testnet-attempts)
 #
 # Each result line, the summary, and the step summary carry the wall seconds
 # of the last attempt, and for a retried suite the
@@ -85,17 +86,20 @@ SHARE="${SHARE:-}"
 # value that is not on or off.
 MAINNET_WRITE="${MAINNET_WRITE-off}"
 
-# Every suite uses a fresh marked wallet root.
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
 storage_root="$REPO_ROOT/target/tmp/test-sandboxes"
-mkdir -p "$storage_root"
-STELLAR_AGENT_HOME=$(mktemp -d "$storage_root/acceptance.XXXXXX")
-touch "$STELLAR_AGENT_HOME/.stellar-agent-test-sandbox"
-export STELLAR_AGENT_HOME
 # Each attempt of a trusted browser suite gets a fresh directory below it.
 trust_root=${storage_root%/*}/browser-trust
+# Legacy suites use this marked wallet home. Protected attempts own their home in Rust.
+prepare_legacy_home() {
+  mkdir -p "$storage_root"
+  STELLAR_AGENT_HOME=$(mktemp -d "$storage_root/acceptance.XXXXXX")
+  touch "$STELLAR_AGENT_HOME/.stellar-agent-test-sandbox"
+  export STELLAR_AGENT_HOME
+}
 
-# Native-capable routes use the selected headless or platform store.
+# Legacy native-capable routes use the selected headless or platform store.
+# Selected protected provisioning requires platform and owns a fresh session.
 # Other suites retain their explicit fixture storage.
 if [ "${STELLAR_AGENT_TEST_KEYRING-}" = platform ]; then
   unset STELLAR_AGENT_KEYRING_BACKEND STELLAR_AGENT_HEADLESS_KEYRING_KEY
@@ -275,6 +279,7 @@ check_test_keyring() {
 suite_storage() {
   case "$1/$2" in
     stellar-agent-cli/provider_preflight_testnet_acceptance) echo no-keyring ;;
+    stellar-agent-cli/platform_provisioning_testnet_acceptance) echo native-capable ;;
     stellar-agent-sep10/sep10_round_trip_testnet_acceptance) echo no-keyring ;;
     stellar-agent-sep10/sep10_replay_adversarial) echo no-keyring ;;
     stellar-agent-sep43/sep43_sdk_v17_interop_testnet_acceptance) echo no-keyring ;;
@@ -349,7 +354,7 @@ suite_features() {
       echo "error: native suite $crate/$target lacks live-platform-keyring" >&2
       return 1
     fi
-    if [ "${STELLAR_AGENT_TEST_KEYRING-headless}" = platform ]; then
+    if [ "${STELLAR_AGENT_TEST_KEYRING-headless}" = platform ] && [[ ",$feature," != *,live-platform-keyring,* ]]; then
       feature="$feature,live-platform-keyring"
     fi
   fi
@@ -428,6 +433,7 @@ SUITES=(
   "stellar-agent-approval-remote testnet-acceptance remote_approval_browser_testnet_acceptance"
   "stellar-agent-approval-remote testnet-acceptance rule_proposal_remote_browser_testnet_acceptance"
   "stellar-agent-cli testnet-acceptance provider_preflight_testnet_acceptance"
+  "stellar-agent-cli testnet-acceptance,live-platform-keyring platform_provisioning_testnet_acceptance"
 )
 
 # Validate decimal shares before any build. Length comparisons avoid overflow.
@@ -494,6 +500,20 @@ run_suite() {
   local crate="$1" feature="$2" target="$3" features log status tmp_root start
   local -a trust_env=()
   features=$(suite_features "$crate" "$feature" "$target") || return 3
+  if [ "$target" = platform_provisioning_testnet_acceptance ]; then
+    [ "${SHARE+x}" = x ] && [ "${FILTER+x}" = x ] || { platform_prerequisite_failure once; return 1; }
+    local platform_start=$SECONDS platform_status
+    (
+      bundle=$(mktemp -d "${TMPDIR:-/tmp}/platform-bundle.XXXXXX") || exit 3
+      trap 'rm -rf -- "$bundle"' EXIT
+      trap 'exit 1' HUP INT TERM
+      STELLAR_AGENT_ACCEPTANCE_BUNDLE="$bundle" build_platform_provisioning || exit 3
+      STELLAR_AGENT_ACCEPTANCE_BUNDLE="$bundle" TESTNET_ATTEMPT_DIR="${TESTNET_ATTEMPT_DIR:-$REPO_ROOT/target/tmp/testnet-attempts}" EXPECTED_REVISION="$EXPECTED_REVISION" MAINNET_WRITE="$MAINNET_WRITE" SHARE="$SHARE" FILTER="$FILTER" bash "$REPO_ROOT/.github/scripts/run-testnet-attempt.sh" --platform-once
+    )
+    platform_status=$?
+    LAST_SECONDS=$((SECONDS - platform_start))
+    return "$platform_status"
+  fi
   tmp_root=${TMPDIR:-/tmp}
   start=$SECONDS
   LAST_SKIPS=0
@@ -568,13 +588,80 @@ shutil.copy2(binaries[0], root / "provider-preflight")
 PYBUILD
 }
 
+# One integration-only no-run build yields the matching CLI and harness.
+build_platform_provisioning() {
+  check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
+  local index crate feature target selected=no bundle="$STELLAR_AGENT_ACCEPTANCE_BUNDLE"
+  [[ "${EXPECTED_REVISION-}" =~ ^[0-9a-f]{40}$ ]] || return 2
+  [ "$(git -C "$REPO_ROOT" rev-parse HEAD)" = "$EXPECTED_REVISION" ] || return 2
+  for index in "${!SUITES[@]}"; do
+    read -r crate feature target <<< "${SUITES[$index]}"
+    [ "$target" = platform_provisioning_testnet_acceptance ] || continue
+    if in_share "$index" && [[ "$crate/$target" == *"$FILTER"* ]]; then selected=yes; fi
+    break
+  done
+  [ "$target" = platform_provisioning_testnet_acceptance ] || return 3
+  mkdir -p "$bundle" || return 3
+  if [ "$selected" = yes ]; then
+    # The compiler subprocess removes every operator credential/configuration slot.
+    (
+      while IFS= read -r name; do unset "$name"; done < <(compgen -v STELLAR_AGENT_ACCEPTANCE_)
+      if [ "$MAINNET_WRITE" = on ]; then
+        cargo test -p stellar-agent-cli --no-default-features --features mainnet-write,testnet-acceptance,live-platform-keyring --test platform_provisioning_testnet_acceptance --no-run --message-format=json > "$bundle/build.jsonl"
+      else
+        cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance,live-platform-keyring --test platform_provisioning_testnet_acceptance --no-run --message-format=json > "$bundle/build.jsonl"
+      fi
+    ) || return 3
+  fi
+  python3 - "$bundle" "$EXPECTED_REVISION" "$MAINNET_WRITE" "$SHARE" "$FILTER" "$selected" <<'PYPLATFORM'
+import hashlib, json, pathlib, platform, shutil, sys
+root = pathlib.Path(sys.argv[1])
+revision, state, share, selection_filter, selected = sys.argv[2:]
+test_features = ['live-platform-keyring', 'test-helpers', 'testnet-acceptance']
+manifest = dict(schema=1, revision=revision, mainnet_write=state == 'on', target=platform.machine() + '-unknown-linux-gnu', test_features=test_features, share=share, filter=selection_filter, selected=selected == 'yes')
+if selected == 'yes':
+    rows = [json.loads(line) for line in (root / 'build.jsonl').read_text().splitlines()]
+    features = sorted(test_features + (['mainnet-write'] if state == 'on' else []))
+    for role, name, kind, is_test, filename in [('cli', 'stellar-agent', 'bin', False, 'stellar-agent'), ('harness', 'platform_provisioning_testnet_acceptance', 'test', True, 'platform-provisioning')]:
+        matches = [row for row in rows if row.get('reason') == 'compiler-artifact' and row.get('target', {}).get('name') == name and row['target']['kind'] == [kind] and row.get('profile', {}).get('test') == is_test and row.get('executable')]
+        if len(matches) != 1 or sorted(matches[0]['features']) != features:
+            raise SystemExit('platform artifact missing, ambiguous or feature-mismatched')
+        destination = root / filename
+        shutil.copy2(matches[0]['executable'], destination)
+        manifest[role] = dict(path=filename, sha256=hashlib.sha256(destination.read_bytes()).hexdigest())
+(root / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True) + '\n')
+PYPLATFORM
+}
+
 main() {
   local line crate feature target suite rc first_rc attempts suite_seconds outcome notes result leg_start leg_seconds i
   local delegated=0
+  if [ -n "${PROVIDER_ARTIFACT-}" ]; then
+    PROVIDER_ARTIFACT=$(absolutize_path "$PROVIDER_ARTIFACT")
+  fi
+  if [ -n "${STELLAR_AGENT_ACCEPTANCE_BUNDLE-}" ]; then
+    STELLAR_AGENT_ACCEPTANCE_BUNDLE=$(absolutize_path "$STELLAR_AGENT_ACCEPTANCE_BUNDLE")
+  fi
+  if [ -n "${STELLAR_AGENT_ACCEPTANCE_CLI-}" ]; then
+    STELLAR_AGENT_ACCEPTANCE_CLI=$(absolutize_path "$STELLAR_AGENT_ACCEPTANCE_CLI")
+    export STELLAR_AGENT_ACCEPTANCE_CLI
+  fi
+  if [ -n "${TESTNET_ATTEMPT_DIR-}" ]; then
+    TESTNET_ATTEMPT_DIR=$(absolutize_path "$TESTNET_ATTEMPT_DIR")
+  fi
+  if [ -n "${GITHUB_STEP_SUMMARY-}" ]; then
+    GITHUB_STEP_SUMMARY=$(absolutize_path "$GITHUB_STEP_SUMMARY")
+  fi
+  if [ -n "${STELLAR_AGENT_PAYMENT_EVIDENCE_DIR-}" ]; then
+    STELLAR_AGENT_PAYMENT_EVIDENCE_DIR=$(absolutize_path "$STELLAR_AGENT_PAYMENT_EVIDENCE_DIR")
+    export STELLAR_AGENT_PAYMENT_EVIDENCE_DIR
+  fi
+  cd "$REPO_ROOT" || return 1
   case "${1-}" in
     '') ;;
     --delegate-provider-preflight) delegated=1 ;;
     --build-provider-preflight) build_provider_preflight; return $? ;;
+    --build-platform-provisioning) build_platform_provisioning; return $? ;;
     *) echo 'error: unknown acceptance execution mode' >&2; return 2 ;;
   esac
   check_mainnet_write || exit 2
@@ -593,7 +680,22 @@ main() {
     exit 2
   fi
 
+  local legacy=0
+  for index in "${!SUITES[@]}"; do
+    in_share "$index" || continue
+    read -r crate feature target <<< "${SUITES[$index]}"
+    [[ "$crate/$target" == *"$FILTER"* ]] || continue
+    if [ "$target" != platform_provisioning_testnet_acceptance ] && { [ "$target" != provider_preflight_testnet_acceptance ] || [ "$delegated" -eq 0 ]; }; then legacy=1; fi
+    if [ "$target" = platform_provisioning_testnet_acceptance ] && [ "$delegated" -eq 0 ] && [ "${STELLAR_AGENT_TEST_KEYRING-headless}" != platform ]; then
+      echo 'error: selected protected provisioning requires platform storage' >&2
+      return 2
+    fi
+  done
+
+  if [ "$legacy" -eq 1 ]; then
+    prepare_legacy_home || exit 3
   build_acceptance_binary || exit 3
+  fi
 
   report_status=()
   report_suite=()
@@ -611,7 +713,7 @@ main() {
     if [ -n "$FILTER" ] && [[ "$suite" != *"$FILTER"* ]]; then
       continue
     fi
-    if [ "$delegated" -eq 1 ] && [ "$target" = provider_preflight_testnet_acceptance ]; then
+    if [ "$delegated" -eq 1 ] && [[ "$target" = provider_preflight_testnet_acceptance || "$target" = platform_provisioning_testnet_acceptance ]]; then
       echo "delegated: $suite (credentialed prebuilt execution required)"
       continue
     fi

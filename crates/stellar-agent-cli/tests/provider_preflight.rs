@@ -5,9 +5,10 @@
     clippy::panic,
     reason = "test assertions"
 )]
-mod acceptance;
+#[path = "acceptance/providers.rs"]
+mod providers;
 
-use acceptance::providers::{self, ClientFactory, Environment, Refusal};
+use providers::{ClientFactory, Environment, Refusal};
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},

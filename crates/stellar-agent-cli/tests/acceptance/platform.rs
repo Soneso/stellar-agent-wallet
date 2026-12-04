@@ -1,0 +1,1783 @@
+//! Protected installation composition. Adapters supply storage initialization and children.
+
+use super::providers::{self, Authentication, ClientFactory, Environment, Manifest, Refusal};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+use stellar_agent_core::{
+    approval::presence::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCredential},
+    audit_log::{log_path_sha256, tip_anchor::AuditKeyringEntries},
+    policy::v1::{presets, verified::OwnerKeySource},
+    profile::{
+        caip2::Caip2,
+        loader,
+        name::{ProfileNameSource, validate_path_component_ascii_safe},
+        schema::{
+            KeyringEntryRef, Profile, ProviderRole, RpcCredentialPlacement, generation_account,
+            mainnet_enablement_entry_ref, policy_pin_entry_ref, signer_identity_entry_ref,
+        },
+    },
+};
+use stellar_agent_network::{
+    StellarRpcClient,
+    policy_engine::{ProfileSelection, build_policy_engine},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+pub(crate) const PLATFORM: &str = "STELLAR_AGENT_ACCEPTANCE_PLATFORM";
+pub(crate) const SETUP: &str = "linux-secret-service-session-v1";
+pub(crate) const OWNER: (&str, &str) = (
+    "STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF",
+    "STELLAR_AGENT_ACCEPTANCE_OWNER_SEED",
+);
+pub(crate) const SIGNER: (&str, &str) = (
+    "STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF",
+    "STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED",
+);
+const ROLES: [ProviderRole; 3] = [
+    ProviderRole::Primary,
+    ProviderRole::Secondary,
+    ProviderRole::Oracle,
+];
+
+pub(crate) fn refused(field: &'static str, category: &'static str) -> Refusal {
+    Refusal {
+        role: "platform",
+        field,
+        category,
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct AttemptFailure {
+    #[serde(flatten)]
+    refusal: Refusal,
+    pub(crate) cleanup_failed: bool,
+}
+impl From<Refusal> for AttemptFailure {
+    fn from(refusal: Refusal) -> Self {
+        Self {
+            refusal,
+            cleanup_failed: false,
+        }
+    }
+}
+impl std::ops::Deref for AttemptFailure {
+    type Target = Refusal;
+    fn deref(&self) -> &Refusal {
+        &self.refusal
+    }
+}
+fn required(
+    env: &impl Environment,
+    slot: &str,
+    field: &'static str,
+) -> Result<Zeroizing<String>, Refusal> {
+    let value = Zeroizing::new(
+        env.get(slot)
+            .map_err(|_| refused(field, "missing_or_non_unicode"))?,
+    );
+    if value.trim().is_empty() {
+        return Err(refused(field, "empty"));
+    }
+    Ok(value)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Configuration {
+    schema: u32,
+    environment: String,
+    configuration: String,
+    setup: String,
+    no_unlock_secret: bool,
+    prefix: String,
+    owner_secret_ref: String,
+    signer_secret_ref: String,
+    approval_export: String,
+    rp_id: String,
+    origin_mode: String,
+    approval_origin: Option<String>,
+    approval_cert_spki_sha256: Option<String>,
+    preset: String,
+    asset: String,
+    tolerated_loss: Option<String>,
+    typical_payment: Option<String>,
+    unlisted_budget: bool,
+    total_budget: bool,
+    classic_max_fee_per_op_stroops: u32,
+    contract_transfer_max_fee_stroops: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Export {
+    credential_id_b64url: String,
+    public_key_sec1_b64url: String,
+    #[serde(rename = "profile")]
+    _profile: Option<String>,
+    #[serde(rename = "rp_id")]
+    _rp_id: Option<String>,
+    #[serde(rename = "credential_fingerprint")]
+    _fingerprint: Option<String>,
+    #[serde(rename = "policy_entry_toml")]
+    _entry: Option<String>,
+}
+
+pub(crate) struct Inputs {
+    pub(crate) providers: Manifest,
+    config: Configuration,
+    credential: MainnetApprovalCredential,
+    pub(crate) binary: PathBuf,
+}
+
+impl Inputs {
+    pub(crate) fn read(
+        env: &impl Environment,
+        binary: PathBuf,
+        live_feature: bool,
+    ) -> Result<Self, Refusal> {
+        let (providers, mut profile) = providers::configuration(env)?;
+        profile.oracle_provider_url = Some(
+            providers
+                .oracle
+                .url
+                .parse()
+                .map_err(|_| refused("providers", "oracle_url_invalid"))?,
+        );
+        let config: Configuration = toml::from_str(&required(env, PLATFORM, "configuration")?)
+            .map_err(|_| refused("configuration", "invalid_schema"))?;
+        if config.schema != 1 {
+            return Err(refused("schema", "unsupported"));
+        }
+        if config.environment != providers.environment
+            || config.configuration != providers.configuration
+        {
+            return Err(refused("configuration", "identity_mismatch"));
+        }
+        if config.setup != SETUP
+            || providers.platform.reference != config.setup
+            || !config.no_unlock_secret
+            || !providers.platform.no_secret
+            || !providers.platform.secret_refs.is_empty()
+        {
+            return Err(refused("setup", "incomplete_or_conflicting"));
+        }
+        if !config.prefix.starts_with("acceptance-")
+            || config.prefix.len() > 48
+            || validate_path_component_ascii_safe(&config.prefix).is_err()
+        {
+            return Err(refused("prefix", "dedicated_namespace_required"));
+        }
+        for (reference, slot, field) in [
+            (&config.owner_secret_ref, OWNER.0, "owner_reference"),
+            (&config.signer_secret_ref, SIGNER.0, "signer_reference"),
+        ] {
+            if reference.trim().is_empty() || *required(env, slot, field)? != *reference {
+                return Err(refused(field, "mismatch"));
+            }
+        }
+        if config.owner_secret_ref == config.signer_secret_ref {
+            return Err(refused("references", "distinct_required"));
+        }
+        let value: serde_json::Value = serde_json::from_str(&config.approval_export)
+            .map_err(|_| refused("approval_credential", "invalid"))?;
+        let data = if let Some(data) = value.get("data") {
+            if value.get("ok") != Some(&serde_json::Value::Bool(true))
+                || value.as_object().is_none_or(|v| {
+                    v.keys()
+                        .any(|k| !["ok", "data", "request_id"].contains(&k.as_str()))
+                })
+            {
+                return Err(refused("approval_credential", "invalid"));
+            }
+            data.clone()
+        } else {
+            value
+        };
+        let export: Export =
+            serde_json::from_value(data).map_err(|_| refused("approval_credential", "invalid"))?;
+        let credential = MainnetApprovalCredential::from_encoded(
+            &export.credential_id_b64url,
+            &export.public_key_sec1_b64url,
+        )
+        .map_err(|_| refused("approval_credential", "invalid"))?;
+        let mut origin = toml_edit::Table::new();
+        if let Some(value) = &config.approval_origin {
+            origin["approval_origin"] = toml_edit::value(value);
+        }
+        if let Some(value) = &config.approval_cert_spki_sha256 {
+            origin["approval_cert_spki_sha256"] = toml_edit::value(value);
+        }
+        let (parsed, _) =
+            stellar_agent_core::policy::v1::approval_origin::validate_bootstrap(&origin)
+                .map_err(|_| refused("approval_origin", "invalid"))?;
+        match (config.origin_mode.as_str(), parsed) {
+            ("local", None) if config.rp_id == MAINNET_APPROVAL_RP_ID => {}
+            ("signed", Some(origin)) if config.rp_id == origin.rp_id() => {}
+            _ => return Err(refused("rp_id", "mode_mismatch")),
+        }
+        config.spending()?;
+        if config.classic_max_fee_per_op_stroops == 0
+            || config.contract_transfer_max_fee_stroops == 0
+        {
+            return Err(refused("policy", "fee_cap_required"));
+        }
+        validate_selection(env, live_feature)?;
+        validate_binary(&binary)?;
+        let inputs = Self {
+            providers,
+            config,
+            credential,
+            binary,
+        };
+        let body = inputs.policy_body("acceptance")?;
+        stellar_agent_core::policy::v1::validate_unsigned_policy(
+            &body.to_string(),
+            "acceptance",
+            &profile.network_passphrase,
+        )
+        .map_err(|_| refused("policy", "body_invalid"))?;
+        stellar_agent_core::policy::v1::verified::validate_provisioning_body(&body, &profile)
+            .map_err(|_| refused("policy", "provisioning_invalid"))?;
+        stellar_agent_core::policy::v1::mainnet_minimum::validate(&body, &profile, "acceptance")
+            .map_err(|_| refused("policy", "minimum_unmet"))?;
+        Ok(inputs)
+    }
+
+    fn roles(&self) -> [&providers::Role; 3] {
+        [
+            &self.providers.primary,
+            &self.providers.secondary,
+            &self.providers.oracle,
+        ]
+    }
+
+    pub(crate) fn matches(&self, profile: &Profile, enrolled: bool) -> Result<(), Refusal> {
+        if profile.chain_id != Caip2::Testnet || !profile.protection_requirements().is_protected() {
+            return Err(refused("profile", "protected_testnet_required"));
+        }
+        for (index, role) in ROLES.iter().enumerate() {
+            let expected = self.roles()[index];
+            let records = profile
+                .providers
+                .as_ref()
+                .ok_or_else(|| refused("providers", "incomplete"))?;
+            let actual = records
+                .record_for(*role)
+                .ok_or_else(|| refused("providers", "incomplete"))?;
+            let same_record = match role {
+                ProviderRole::Primary => records
+                    .primary
+                    .as_ref()
+                    .is_some_and(|r| r.host == expected.host && r.operator == expected.operator),
+                ProviderRole::Secondary => records.secondary.as_ref().is_some_and(|r| {
+                    r.host == expected.host
+                        && r.operator == expected.operator
+                        && r.independent_of_primary
+                }),
+                ProviderRole::Oracle => records.oracle.as_ref().is_some_and(|r| {
+                    r.host == expected.host
+                        && r.operator == expected.operator
+                        && r.independent_of_primary
+                }),
+                _ => false,
+            };
+            if profile.role_url(*role) != Some(expected.url.as_str()) || !same_record {
+                return Err(refused("providers", "configuration_mismatch"));
+            }
+            if enrolled {
+                match &expected.authentication {
+                    Authentication::Public {}
+                        if actual.credential.is_none() && actual.placement.is_none() => {}
+                    Authentication::Credential { placement, .. }
+                        if actual.placement == Some(placement)
+                            && actual.credential
+                                == Some(&KeyringEntryRef::default_rpc_credential(
+                                    &profile_name(profile)?,
+                                    *role,
+                                )) => {}
+                    _ => return Err(refused("providers", "credential_binding_mismatch")),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn policy_body(&self, name: &str) -> Result<toml_edit::DocumentMut, Refusal> {
+        let mut body: toml_edit::DocumentMut =
+            presets::policy_body(name, Caip2::Testnet, &self.config.spending()?)
+                .parse()
+                .map_err(|_| refused("policy", "preset_invalid"))?;
+        self.configure_policy(&mut body)?;
+        Ok(body)
+    }
+
+    pub(crate) fn configure_policy(
+        &self,
+        body: &mut toml_edit::DocumentMut,
+    ) -> Result<(), Refusal> {
+        body["protections"]["chain"] = toml_edit::value(Caip2::Testnet.caip2_str());
+        let mut entries = toml_edit::Array::new();
+        let mut entry = toml_edit::InlineTable::new();
+        entry.insert(
+            "credential_id_b64url",
+            self.credential.credential_id_b64url().into(),
+        );
+        entry.insert(
+            "public_key_sec1_b64url",
+            self.credential.public_key_sec1_b64url().into(),
+        );
+        entries.push(entry);
+        body["protections"]["approval_credentials"] = toml_edit::value(entries);
+        body["protections"]["classic_max_fee_per_op_stroops"] =
+            toml_edit::value(i64::from(self.config.classic_max_fee_per_op_stroops));
+        body["contract_transfer_max_fee_stroops"] =
+            toml_edit::value(i64::from(self.config.contract_transfer_max_fee_stroops));
+        if let Some(origin) = &self.config.approval_origin {
+            body["protections"]["approval_origin"] = toml_edit::value(origin);
+        }
+        if let Some(pin) = &self.config.approval_cert_spki_sha256 {
+            body["protections"]["approval_cert_spki_sha256"] = toml_edit::value(pin);
+        }
+        stellar_agent_core::policy::v1::approval_credentials::parse_approval_credentials(
+            body.get("protections")
+                .and_then(|p| p.get("approval_credentials")),
+        )
+        .map_err(|_| refused("policy", "credential_invalid"))?;
+        Ok(())
+    }
+}
+
+fn profile_name(profile: &Profile) -> Result<String, Refusal> {
+    stellar_agent_core::profile::name::derive_profile_name_from_owner_key(profile)
+        .map(str::to_owned)
+        .ok_or_else(|| refused("profile", "identity_invalid"))
+}
+
+impl Configuration {
+    fn spending(&self) -> Result<presets::DerivedSpending, Refusal> {
+        let invalid = |_| refused("policy", "preset_invalid");
+        let asset = match self.asset.as_str() {
+            "XLM" => presets::PresetAsset::Native,
+            "USDC" => presets::PresetAsset::Usdc {
+                issuer: stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER.into(),
+            },
+            _ => return Err(refused("policy", "asset_invalid")),
+        };
+        presets::derive(&presets::PresetInput {
+            preset: presets::find_preset(&self.preset).map_err(invalid)?,
+            asset,
+            tolerated_loss_stroops: self
+                .tolerated_loss
+                .as_deref()
+                .map(presets::parse_amount)
+                .transpose()
+                .map_err(invalid)?,
+            typical_payment_stroops: self
+                .typical_payment
+                .as_deref()
+                .map(presets::parse_amount)
+                .transpose()
+                .map_err(invalid)?,
+            unlisted_budget: self.unlisted_budget,
+            total_budget: self.total_budget,
+        })
+        .map_err(invalid)
+    }
+}
+
+pub(crate) fn validate_selection(
+    env: &impl Environment,
+    live_feature: bool,
+) -> Result<(), Refusal> {
+    if !live_feature
+        || required(env, "STELLAR_AGENT_TEST_KEYRING", "selection")?.as_str() != "platform"
+        || required(env, "STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING", "permit")?.as_str()
+            != "real-platform-keyring"
+    {
+        return Err(refused("storage", "explicit_platform_required"));
+    }
+    if env.present("STELLAR_AGENT_KEYRING_BACKEND")
+        || env.present("STELLAR_AGENT_HEADLESS_KEYRING_KEY")
+    {
+        return Err(refused("storage", "conflicting_selection"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_binary(path: &Path) -> Result<(), Refusal> {
+    if !path.is_absolute() || !path.is_file() {
+        return Err(refused("binary", "missing"));
+    }
+    stellar_agent_test_support::sandbox::require_isolated_executable(path)
+        .map_err(|_| refused("binary", "isolation_required"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArtifactFile {
+    path: String,
+    sha256: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Bundle {
+    schema: u32,
+    revision: String,
+    mainnet_write: bool,
+    target: String,
+    test_features: Vec<String>,
+    share: String,
+    filter: String,
+    selected: bool,
+    cli: ArtifactFile,
+    harness: ArtifactFile,
+}
+
+/// A prebuilt invocation resolves only the verified sibling artifact.
+pub(crate) fn selected_binary(
+    env: &impl Environment,
+    cargo_binary: &Path,
+) -> Result<PathBuf, Refusal> {
+    if !env.present("STELLAR_AGENT_ACCEPTANCE_BUNDLE") {
+        if env.present("STELLAR_AGENT_ACCEPTANCE_CLI") {
+            return Err(refused("artifact", "bundle_required"));
+        }
+        validate_binary(cargo_binary)?;
+        let revision = required(env, "EXPECTED_REVISION", "revision")?;
+        let output = Command::new("git")
+            .env_clear()
+            .args(["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"])
+            .output()
+            .map_err(|_| refused("revision", "checkout_unavailable"))?;
+        if !output.status.success()
+            || String::from_utf8_lossy(&output.stdout).trim() != revision.as_str()
+        {
+            return Err(refused("revision", "checkout_mismatch"));
+        }
+        return Ok(cargo_binary.to_path_buf());
+    }
+    let root =
+        PathBuf::from(required(env, "STELLAR_AGENT_ACCEPTANCE_BUNDLE", "artifact")?.as_str());
+    let bytes = std::fs::read(root.join("manifest.json"))
+        .map_err(|_| refused("artifact", "manifest_missing"))?;
+    let bundle: Bundle =
+        serde_json::from_slice(&bytes).map_err(|_| refused("artifact", "manifest_invalid"))?;
+    let revision = required(env, "EXPECTED_REVISION", "revision")?;
+    let share = env
+        .get("SHARE")
+        .map_err(|_| refused("artifact", "selection_missing"))?;
+    let filter = env
+        .get("FILTER")
+        .map_err(|_| refused("artifact", "selection_missing"))?;
+    let (binary, harness) = verify_bundle(&root, &bundle, &revision, &share, &filter)?;
+    if PathBuf::from(required(env, "STELLAR_AGENT_ACCEPTANCE_CLI", "binary")?.as_str())
+        .canonicalize()
+        .ok()
+        .as_ref()
+        != Some(&binary)
+        || std::env::current_exe()
+            .ok()
+            .and_then(|p| p.canonicalize().ok())
+            .as_ref()
+            != Some(&harness)
+    {
+        return Err(refused("artifact", "executable_mismatch"));
+    }
+    Ok(binary)
+}
+
+pub(crate) fn verify_bundle(
+    root: &Path,
+    bundle: &Bundle,
+    revision: &str,
+    share: &str,
+    filter: &str,
+) -> Result<(PathBuf, PathBuf), Refusal> {
+    if bundle.schema != 1
+        || bundle.revision != revision
+        || bundle.mainnet_write != stellar_agent_core::build_info::MAINNET_WRITE
+        || bundle.target != format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
+        || bundle.share != share
+        || bundle.filter != filter
+        || !bundle.selected
+        || bundle.test_features
+            != [
+                "live-platform-keyring",
+                "test-helpers",
+                "testnet-acceptance",
+            ]
+    {
+        return Err(refused("artifact", "metadata_mismatch"));
+    }
+    let root = root
+        .canonicalize()
+        .map_err(|_| refused("artifact", "directory_missing"))?;
+    let file = |entry: &ArtifactFile, expected: &str| {
+        if entry.path != expected {
+            return Err(refused("artifact", "path_invalid"));
+        }
+        let path = root
+            .join(&entry.path)
+            .canonicalize()
+            .map_err(|_| refused("artifact", "executable_missing"))?;
+        if path.parent() != Some(root.as_path()) {
+            return Err(refused("artifact", "path_invalid"));
+        }
+        let bytes = std::fs::read(&path).map_err(|_| refused("artifact", "read_failed"))?;
+        if stellar_agent_core::hex::encode(&Sha256::digest(&bytes)) != entry.sha256 {
+            return Err(refused("artifact", "digest_mismatch"));
+        }
+        validate_binary(&path)?;
+        Ok(path)
+    };
+    Ok((
+        file(&bundle.cli, "stellar-agent")?,
+        file(&bundle.harness, "platform-provisioning")?,
+    ))
+}
+
+pub(crate) struct Secrets {
+    owner: Zeroizing<String>,
+    signer: Zeroizing<String>,
+    signer_public: String,
+    providers: Vec<Option<Zeroizing<String>>>,
+}
+impl Secrets {
+    pub(crate) fn read(inputs: &Inputs, env: &impl Environment) -> Result<Self, Refusal> {
+        let owner = required(env, OWNER.1, "owner_seed")?;
+        let signer = required(env, SIGNER.1, "signer_seed")?;
+        let public = |value: &str| {
+            let mut secret = stellar_strkey::ed25519::PrivateKey::from_string(value)
+                .map_err(|_| refused("seed", "invalid"))?;
+            let key = ed25519_dalek::SigningKey::from_bytes(&secret.0)
+                .verifying_key()
+                .to_bytes();
+            secret.0.zeroize();
+            Ok::<_, Refusal>(
+                stellar_strkey::ed25519::PublicKey(key)
+                    .to_string()
+                    .to_string(),
+            )
+        };
+        let signer_public = public(&signer)?;
+        if public(&owner)? == signer_public {
+            return Err(refused("seed", "distinct_identities_required"));
+        }
+        let mut providers = Vec::new();
+        for (index, role) in inputs.roles().iter().enumerate() {
+            providers.push(match role.authentication {
+                Authentication::Public {} => None,
+                Authentication::Credential { .. } => {
+                    let value = required(env, providers::SLOTS[index].1, "provider_credential")?;
+                    stellar_agent_core::profile::schema::check_rpc_credential_value(&value)
+                        .map_err(|_| refused("provider_credential", "invalid"))?;
+                    Some(value)
+                }
+            });
+        }
+        Ok(Self {
+            owner,
+            signer,
+            signer_public,
+            providers,
+        })
+    }
+}
+
+/// Replaces only scalar value spans or inserts fields/tables into the original bytes.
+pub(crate) fn merge_providers(raw: &str, inputs: &Inputs) -> Result<String, Refusal> {
+    let parsed = toml_edit::Document::parse(raw).map_err(|_| refused("merge", "invalid_toml"))?;
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let root_end = raw
+        .lines()
+        .scan(0, |offset, line| {
+            let current = *offset;
+            *offset += line.len()
+                + if raw.as_bytes().get(current + line.len()) == Some(&b'\r') {
+                    2
+                } else {
+                    1
+                };
+            Some((current, line))
+        })
+        .find(|(_, line)| line.trim_start().starts_with('['))
+        .map_or(raw.len(), |(offset, _)| offset);
+    let encode = |value: &str| toml_edit::Value::from(value).to_string();
+    let root = parsed.as_table();
+    if let Some(item) = root.get("secondary_rpc_url") {
+        if item.as_str() != Some(&inputs.providers.secondary.url) {
+            edits.push((
+                item.span().ok_or_else(|| refused("merge", "ambiguous"))?,
+                encode(&inputs.providers.secondary.url),
+            ));
+        }
+    } else {
+        let prefix = if root_end > 0 && !raw[..root_end].ends_with('\n') {
+            newline
+        } else {
+            ""
+        };
+        edits.push((
+            root_end..root_end,
+            format!(
+                "{prefix}secondary_rpc_url = {}{newline}",
+                encode(&inputs.providers.secondary.url)
+            ),
+        ));
+    }
+    let mut append = String::new();
+    for (index, role) in inputs.roles().into_iter().enumerate() {
+        let name = ROLES[index].as_str();
+        let fields = [
+            ("operator", toml_edit::Value::from(role.operator.as_str())),
+            ("host", toml_edit::Value::from(role.host.as_str())),
+        ];
+        let table = root.get("providers").and_then(|v| v.get(name));
+        if let Some(table) = table {
+            let table = table
+                .as_table()
+                .ok_or_else(|| refused("merge", "ambiguous"))?;
+            let mut insert = String::new();
+            for (key, value) in fields.into_iter().chain(
+                (index != 0).then_some(("independent_of_primary", toml_edit::Value::from(true))),
+            ) {
+                if let Some(item) = table.get(key) {
+                    let span = item.span().ok_or_else(|| refused("merge", "ambiguous"))?;
+                    if item.as_str() != value.as_str() || item.as_bool() != value.as_bool() {
+                        edits.push((span, value.to_string()));
+                    }
+                } else {
+                    insert.push_str(&format!("{key} = {value}{newline}"));
+                }
+            }
+            if !insert.is_empty() {
+                let end = table
+                    .span()
+                    .ok_or_else(|| refused("merge", "ambiguous"))?
+                    .end;
+                let offset = raw[end..].find('\n').map_or(raw.len(), |n| end + n + 1);
+                if offset > 0 && !raw[..offset].ends_with('\n') {
+                    insert.insert_str(0, newline);
+                }
+                edits.push((offset..offset, insert));
+            }
+        } else {
+            append.push_str(&format!("{newline}[providers.{name}]{newline}"));
+            for (key, value) in fields {
+                append.push_str(&format!("{key} = {value}{newline}"));
+            }
+            if index != 0 {
+                append.push_str(&format!("independent_of_primary = true{newline}"));
+            }
+        }
+    }
+    if !append.is_empty() {
+        edits.push((raw.len()..raw.len(), append));
+    }
+    edits.sort_by_key(|(span, _)| (span.start, span.end));
+    let mut result = String::new();
+    let mut preserved = Vec::new();
+    let mut offset = 0;
+    for (span, value) in edits {
+        if span.start < offset || span.end > raw.len() {
+            return Err(refused("merge", "ambiguous"));
+        }
+        preserved.push((result.len(), offset..span.start));
+        result.push_str(&raw[offset..span.start]);
+        result.push_str(&value);
+        offset = span.end;
+    }
+    preserved.push((result.len(), offset..raw.len()));
+    result.push_str(&raw[offset..]);
+    if preserved.iter().any(|(output, original)| {
+        result.as_bytes().get(*output..*output + original.len())
+            != Some(&raw.as_bytes()[original.clone()])
+    }) {
+        return Err(refused("merge", "preservation_failed"));
+    }
+    toml_edit::Document::parse(&result).map_err(|_| refused("merge", "invalid_result"))?;
+    Ok(result)
+}
+
+pub(crate) fn merge_and_load(path: &Path, name: &str, inputs: &Inputs) -> Result<Profile, Refusal> {
+    let original = std::fs::read_to_string(path).map_err(|_| refused("merge", "read_failed"))?;
+    let result = merge_providers(&original, inputs)?;
+    if std::fs::read_to_string(path).map_err(|_| refused("merge", "read_failed"))? != original {
+        return Err(refused("merge", "file_changed"));
+    }
+    std::fs::write(path, result).map_err(|_| refused("merge", "write_failed"))?;
+    load_configured(name, inputs, false)
+}
+
+pub(crate) fn load_configured(
+    name: &str,
+    inputs: &Inputs,
+    enrolled: bool,
+) -> Result<Profile, Refusal> {
+    let profile = loader::load(name, None).map_err(|_| refused("profile", "loader_refused"))?;
+    inputs.matches(&profile, enrolled)?;
+    Ok(profile)
+}
+
+pub(crate) struct OwnedEntries {
+    entries: Vec<KeyringEntryRef>,
+    clean: bool,
+}
+impl OwnedEntries {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            clean: false,
+        }
+    }
+    pub(crate) fn register(&mut self, coordinate: KeyringEntryRef) -> Result<(), Refusal> {
+        if self.entries.contains(&coordinate) {
+            return Ok(());
+        }
+        let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+            .map_err(|_| refused("ownership", "entry_failed"))?;
+        match entry.get_secret() {
+            Err(keyring_core::Error::NoEntry) => {}
+            Ok(mut value) => {
+                value.zeroize();
+                return Err(refused("ownership", "preexisting"));
+            }
+            Err(_) => return Err(refused("ownership", "read_failed")),
+        }
+        self.entries.push(coordinate);
+        Ok(())
+    }
+    pub(crate) fn cleanup(&mut self) -> Result<(), Refusal> {
+        let mut failed = false;
+        for coordinate in &self.entries {
+            let result = (|| {
+                let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+                    .map_err(|_| ())?;
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring_core::Error::NoEntry) => {}
+                    Err(_) => return Err(()),
+                }
+                match entry.get_secret() {
+                    Err(keyring_core::Error::NoEntry) => Ok(()),
+                    Ok(mut value) => {
+                        value.zeroize();
+                        Err(())
+                    }
+                    Err(_) => Err(()),
+                }
+            })();
+            failed |= result.is_err();
+        }
+        self.clean = !failed;
+        if failed {
+            Err(refused("cleanup", "entries_remain_or_unverified"))
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Drop for OwnedEntries {
+    fn drop(&mut self) {
+        if !self.clean {
+            let _ = self.cleanup();
+        }
+    }
+}
+
+pub(crate) fn coordinates(
+    profile: &Profile,
+    name: &str,
+    signer_public: &str,
+) -> Vec<KeyringEntryRef> {
+    let mut signer = KeyringEntryRef::default_signer(name);
+    signer.account = signer_public.into();
+    let window = &profile.policy_window_state_key_id;
+    let AuditKeyringEntries {
+        tip_anchor,
+        reanchor_counter,
+        outbox_state,
+        carrier_record,
+    } = AuditKeyringEntries::for_path_digest(
+        &profile.audit_log_hash_chain_key_id,
+        &log_path_sha256(&profile.audit_log_path),
+    );
+    let mut entries = vec![
+        signer.clone(),
+        signer_identity_entry_ref(&signer),
+        KeyringEntryRef::default_owner_key(name),
+        profile.audit_log_hash_chain_key_id.clone(),
+        KeyringEntryRef::default_audit_binding(name),
+        tip_anchor,
+        reanchor_counter,
+        outbox_state,
+        carrier_record,
+        profile.mcp_nonce_key_alias.clone(),
+        profile.attestation_key_id.clone(),
+        window.clone(),
+        KeyringEntryRef::new(&window.service, generation_account(&window.account)),
+        policy_pin_entry_ref(window),
+        mainnet_enablement_entry_ref(window),
+    ];
+    entries.extend(ROLES.map(|role| KeyringEntryRef::default_rpc_credential(name, role)));
+    entries
+}
+
+pub(crate) fn roundtrip(owned: &mut OwnedEntries, name: &str) -> Result<(), Refusal> {
+    let store =
+        keyring_core::get_default_store().ok_or_else(|| refused("native", "store_missing"))?;
+    if !store.vendor().starts_with("Secret Service store")
+        || stellar_agent_network::keyring::active_keyring_backend()
+            != stellar_agent_network::keyring::KeyringBackend::Platform
+    {
+        return Err(refused("native", "wrong_backend"));
+    }
+    let coordinate = KeyringEntryRef::default_nonce(&format!("{name}-roundtrip"));
+    owned.register(coordinate.clone())?;
+    let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+        .map_err(|_| refused("native", "entry_failed"))?;
+    let value = Zeroizing::new(uuid::Uuid::new_v4().to_string());
+    entry
+        .set_password(&value)
+        .map_err(|_| refused("native", "write_failed"))?;
+    let read = Zeroizing::new(
+        entry
+            .get_password()
+            .map_err(|_| refused("native", "read_failed"))?,
+    );
+    if *read != *value {
+        return Err(refused("native", "read_mismatch"));
+    }
+    entry
+        .delete_credential()
+        .map_err(|_| refused("native", "delete_failed"))?;
+    match entry.get_password() {
+        Err(keyring_core::Error::NoEntry) => Ok(()),
+        Ok(value) => {
+            drop(Zeroizing::new(value));
+            Err(refused("native", "absence_unproven"))
+        }
+        Err(_) => Err(refused("native", "absence_unproven")),
+    }
+}
+
+/// The live implementation supplies only production client and child construction.
+pub(crate) trait Adapter {
+    fn initialize(&self) -> Result<(), Refusal>;
+    fn command(&self, binary: &Path, home: &Path) -> Result<Command, Refusal>;
+    fn primary(&self, profile: &Profile) -> Result<StellarRpcClient, Refusal>;
+    fn grant(&self) -> &str;
+    fn cancelled(&self) -> bool {
+        false
+    }
+    fn invoke(
+        &self,
+        context: &ChildContext<'_>,
+        stage: &'static str,
+        args: &[String],
+        seed: Option<(&str, &str)>,
+        input: Option<&str>,
+    ) -> Result<serde_json::Value, Refusal> {
+        let output = child_output(self, context, stage, args, seed, input)?;
+        if stage == "child_build" {
+            if !String::from_utf8_lossy(&output)
+                .lines()
+                .any(|line| line == stellar_agent_core::build_info::MAINNET_WRITE_MARKER)
+            {
+                return Err(refused(stage, "build_mismatch"));
+            }
+            return Ok(serde_json::Value::Null);
+        }
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&output).map_err(|_| refused(stage, "invalid_response"))?;
+        if envelope["ok"] != true {
+            return Err(refused(stage, "ceremony_refused"));
+        }
+        envelope
+            .get("data")
+            .cloned()
+            .ok_or_else(|| refused(stage, "invalid_response"))
+    }
+}
+
+pub(crate) struct ChildContext<'a> {
+    pub(crate) binary: &'a Path,
+    pub(crate) home: &'a Path,
+    pub(crate) session: &'a str,
+}
+
+/// Checks the constructed command before adding the selected ceremony's secrets.
+pub(crate) fn validate_child(
+    command: &Command,
+    context: &ChildContext<'_>,
+    grant: &str,
+) -> Result<(), Refusal> {
+    let value = |name| {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, value)| value)
+    };
+    if command.get_program() != context.binary.as_os_str()
+        || command.get_args().next() != Some(std::ffi::OsStr::new(grant))
+        || command.get_args().count() != 1
+        || value("STELLAR_AGENT_HOME") != Some(context.home.as_os_str())
+        || value("DBUS_SESSION_BUS_ADDRESS") != Some(std::ffi::OsStr::new(context.session))
+        || value("STELLAR_AGENT_TEST_KEYRING") != Some(std::ffi::OsStr::new("platform"))
+        || value("STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING")
+            != Some(std::ffi::OsStr::new("real-platform-keyring"))
+        || command.get_envs().any(|(key, value)| {
+            value.is_some()
+                && key.to_string_lossy().starts_with("STELLAR_AGENT_")
+                && ![
+                    "STELLAR_AGENT_HOME",
+                    "STELLAR_AGENT_TEST_KEYRING",
+                    "STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING",
+                ]
+                .iter()
+                .any(|allowed| key == *allowed)
+        })
+    {
+        return Err(refused("child", "grant_or_isolation_missing"));
+    }
+    Ok(())
+}
+
+fn child_output(
+    adapter: &(impl Adapter + ?Sized),
+    context: &ChildContext<'_>,
+    stage: &'static str,
+    args: &[String],
+    seed: Option<(&str, &str)>,
+    input: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, Refusal> {
+    if adapter.cancelled() {
+        return Err(refused(stage, "cancelled"));
+    }
+    let mut command = adapter.command(context.binary, context.home)?;
+    validate_child(&command, context, adapter.grant())?;
+    command.args(args);
+    if let Some((slot, value)) = seed {
+        command.env(slot, value);
+    }
+    execute_owned(
+        &mut command,
+        stage,
+        || adapter.cancelled(),
+        std::time::Duration::from_secs(90),
+        input,
+    )
+}
+
+struct ChildOwner(std::process::Child);
+impl Drop for ChildOwner {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Captures untrusted child output without publishing it, and always stops the child.
+pub(crate) fn execute_owned(
+    command: &mut Command,
+    stage: &'static str,
+    cancelled: impl Fn() -> bool,
+    timeout: std::time::Duration,
+    input: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, Refusal> {
+    execute_owned_with_cancellation(command, stage, |_| cancelled(), timeout, input)
+}
+
+fn execute_owned_with_cancellation(
+    command: &mut Command,
+    stage: &'static str,
+    mut cancelled: impl FnMut(&mut std::process::Child) -> bool,
+    timeout: std::time::Duration,
+    input: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, Refusal> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let data = Zeroizing::new(input.unwrap_or_default().as_bytes().to_vec());
+    std::thread::scope(|scope| {
+        let mut owner = ChildOwner(
+            command
+                .spawn()
+                .map_err(|_| refused(stage, "spawn_failed"))?,
+        );
+        let child = &mut owner.0;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let write = scope.spawn(move || {
+            stdin
+                .ok_or(())
+                .and_then(|mut pipe| pipe.write_all(&data).map_err(|_| ()))
+        });
+        let read = |pipe: Option<std::process::ChildStdout>| {
+            let mut bytes = Zeroizing::new(Vec::new());
+            pipe.ok_or(())?
+                .take(4 * 1024 * 1024)
+                .read_to_end(&mut bytes)
+                .map_err(|_| ())?;
+            Ok::<_, ()>(bytes)
+        };
+        let out = scope.spawn(move || read(stdout));
+        let err = scope.spawn(move || {
+            let mut bytes = Zeroizing::new(Vec::new());
+            stderr
+                .ok_or(())?
+                .take(4 * 1024 * 1024)
+                .read_to_end(&mut bytes)
+                .map_err(|_| ())?;
+            Ok::<_, ()>(())
+        });
+        let deadline = std::time::Instant::now() + timeout;
+        let status = loop {
+            if cancelled(child) || std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(refused(stage, "cancelled_or_timed_out"));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    break if status.success() {
+                        Ok(())
+                    } else {
+                        Err(refused(stage, "ceremony_failed"))
+                    };
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(refused(stage, "wait_failed"));
+                }
+            }
+        };
+        status?;
+        write
+            .join()
+            .map_err(|_| refused(stage, "input_failed"))?
+            .map_err(|_| refused(stage, "input_failed"))?;
+        err.join()
+            .map_err(|_| refused(stage, "output_failed"))?
+            .map_err(|_| refused(stage, "output_failed"))?;
+        out.join()
+            .map_err(|_| refused(stage, "output_failed"))?
+            .map_err(|_| refused(stage, "output_failed"))
+    })
+}
+
+async fn prepare(
+    env: &impl Environment,
+    factory: &impl ClientFactory,
+    binary: PathBuf,
+    live_feature: bool,
+) -> Result<(Inputs, Secrets, Zeroizing<String>), Refusal> {
+    let inputs = Inputs::read(env, binary, live_feature)?;
+    let revision = required(env, "EXPECTED_REVISION", "revision")?;
+    if revision.len() != 40
+        || !revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(refused("revision", "invalid"));
+    }
+    let secrets = Secrets::read(&inputs, env)?;
+    let preflight = providers::preflight(env, factory).await?;
+    if preflight["configuration"] != inputs.providers.configuration {
+        return Err(refused("preflight", "configuration_changed"));
+    }
+    Ok((inputs, secrets, revision))
+}
+
+/// A direct parent validates and probes before allocating its child's wallet home.
+pub(crate) async fn prerequisites(
+    env: &impl Environment,
+    factory: &impl ClientFactory,
+    binary: PathBuf,
+    live_feature: bool,
+) -> Result<(), Refusal> {
+    prepare(env, factory, binary, live_feature)
+        .await
+        .map(|_| ())
+}
+
+/// Each call revalidates configuration and preflight before native initialization.
+/// The caller owns a fresh marked home and supplies it to a process with no overlays.
+pub(crate) async fn run(
+    env: &impl Environment,
+    factory: &impl ClientFactory,
+    adapter: &impl Adapter,
+    binary: PathBuf,
+    live_feature: bool,
+    home: &Path,
+) -> Result<serde_json::Value, AttemptFailure> {
+    let (inputs, secrets, revision) = prepare(env, factory, binary, live_feature).await?;
+    let session = required(env, "DBUS_SESSION_BUS_ADDRESS", "session")?;
+    if std::env::var_os("STELLAR_AGENT_HOME").as_deref() != Some(home.as_os_str())
+        || std::env::vars_os().any(|(key, _)| {
+            let key = key.to_string_lossy().trim().to_ascii_uppercase();
+            key.starts_with("STELLAR_AGENT_")
+                && !key.starts_with("STELLAR_AGENT_ACCEPTANCE_")
+                && ![
+                    "STELLAR_AGENT_HOME",
+                    "STELLAR_AGENT_TEST_KEYRING",
+                    "STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING",
+                ]
+                .contains(&key.as_str())
+        })
+    {
+        return Err(refused("home", "isolated_environment_required").into());
+    }
+    let fresh = std::fs::read_dir(home)
+        .map_err(|_| refused("home", "unavailable"))?
+        .try_fold(true, |fresh, item| {
+            item.map(|item| {
+                fresh && item.file_name() == stellar_agent_test_support::sandbox::MARKER
+            })
+        })
+        .map_err(|_| refused("home", "unavailable"))?;
+    if !fresh
+        || !home
+            .join(stellar_agent_test_support::sandbox::MARKER)
+            .is_file()
+    {
+        return Err(refused("home", "fresh_required").into());
+    }
+    if adapter.cancelled() {
+        return Err(refused("attempt", "cancelled").into());
+    }
+    adapter.initialize()?;
+    let name = format!("{}-{}", inputs.config.prefix, uuid::Uuid::new_v4().simple());
+    let mut owned = OwnedEntries::new();
+    let work = async {
+        roundtrip(&mut owned, &name)?;
+        let context = ChildContext {
+            binary: &inputs.binary,
+            home,
+            session: &session,
+        };
+        let call = |stage, args: Vec<String>, seed, input| {
+            adapter.invoke(&context, stage, &args, seed, input)
+        };
+        call("child_build", vec!["--version".into()], None, None)?;
+        let mut init: Vec<String> = [
+            "profile",
+            "init",
+            "--profile",
+            &name,
+            "--network",
+            "testnet",
+            "--protections",
+            "mainnet-equivalent",
+            "--engine",
+            "v1",
+            "--rpc-url",
+            &inputs.providers.primary.url,
+            "--preset",
+            &inputs.config.preset,
+            "--asset",
+            &inputs.config.asset,
+            "--unlisted-budget",
+            if inputs.config.unlisted_budget {
+                "yes"
+            } else {
+                "no"
+            },
+            "--total-budget",
+            if inputs.config.total_budget {
+                "yes"
+            } else {
+                "no"
+            },
+        ]
+        .map(str::to_owned)
+        .into();
+        for (flag, value) in [
+            ("--tolerated-loss", &inputs.config.tolerated_loss),
+            ("--typical-payment", &inputs.config.typical_payment),
+        ] {
+            if let Some(value) = value {
+                init.extend([flag.into(), value.clone()]);
+            }
+        }
+        call("init", init, None, None)?;
+        let mut fragment = toml_edit::DocumentMut::new();
+        fragment["oracle_provider_url"] = toml_edit::value(&inputs.providers.oracle.url);
+        let mut providers = toml_edit::Table::new();
+        providers.set_implicit(true);
+        for (role, record) in [
+            ("primary", &inputs.providers.primary),
+            ("oracle", &inputs.providers.oracle),
+        ] {
+            let mut table = toml_edit::Table::new();
+            table["host"] = toml_edit::value(&record.host);
+            table["operator"] = toml_edit::value(&record.operator);
+            if role == "oracle" {
+                table["independent_of_primary"] = toml_edit::value(true);
+            }
+            providers.insert(role, toml_edit::Item::Table(table));
+        }
+        fragment.insert("providers", toml_edit::Item::Table(providers));
+        let fragment = fragment.to_string();
+        call(
+            "oracle_configuration",
+            ["profile", "apply-fragment", "--profile", &name]
+                .map(str::to_owned)
+                .into(),
+            None,
+            Some(&fragment),
+        )?;
+        let dir = loader::default_profile_dir().map_err(|_| refused("profile", "directory"))?;
+        let path = dir.join(format!("{name}.toml"));
+        let profile = merge_and_load(&path, &name, &inputs)?;
+        for coordinate in coordinates(&profile, &name, &secrets.signer_public) {
+            owned.register(coordinate)?;
+        }
+        let policy_path = loader::default_policy_dir()
+            .map_err(|_| refused("policy", "directory"))?
+            .join(format!("{name}.toml"));
+        let mut body: toml_edit::DocumentMut = std::fs::read_to_string(&policy_path)
+            .map_err(|_| refused("policy", "read_failed"))?
+            .parse()
+            .map_err(|_| refused("policy", "parse_failed"))?;
+        inputs.configure_policy(&mut body)?;
+        stellar_agent_core::policy::v1::verified::validate_provisioning_body(&body, &profile)
+            .map_err(|_| refused("policy", "provisioning_invalid"))?;
+        std::fs::write(&policy_path, body.to_string())
+            .map_err(|_| refused("policy", "write_failed"))?;
+        provision(&inputs, &secrets, &name, &context, adapter)?;
+        let profile = load_configured(&name, &inputs, true)?;
+        if adapter.cancelled() {
+            return Err(refused("attempt", "cancelled"));
+        }
+        let mut report = readiness(&profile, &name, &adapter.primary(&profile)?).await?;
+        if adapter.cancelled() {
+            return Err(refused("attempt", "cancelled"));
+        }
+        report["evidence"] = "platform-provisioning-offline".into();
+        report["revision"] = revision.as_str().into();
+        report["mainnet_write"] = stellar_agent_core::build_info::MAINNET_WRITE.into();
+        report["configuration"] = inputs.providers.configuration.clone().into();
+        report["environment"] = inputs.providers.environment.clone().into();
+        report["setup"] = SETUP.into();
+        report["chain"] = "stellar:testnet".into();
+        report["backend"] = "platform".into();
+        report["signed_installation"] = "passed".into();
+        Ok(report)
+    };
+    let mut work = Box::pin(work);
+    let result = std::future::poll_fn(|context| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::future::Future::poll(work.as_mut(), context)
+        })) {
+            Ok(result) => result,
+            Err(_) => std::task::Poll::Ready(Err(refused("attempt", "unwind"))),
+        }
+    })
+    .await;
+    drop(work);
+    let cleanup = owned.cleanup();
+    match (result, cleanup) {
+        (Ok(mut report), Ok(())) => {
+            report["cleanup"] = "passed".into();
+            Ok(report)
+        }
+        (Err(error), Ok(())) => Err(error.into()),
+        (Ok(_), Err(error)) | (Err(error), Err(_)) => Err(AttemptFailure {
+            refusal: error,
+            cleanup_failed: true,
+        }),
+    }
+}
+
+/// Executes the public key/signing ceremonies, verified load, and two compare-only checks.
+pub(crate) fn provision(
+    inputs: &Inputs,
+    secrets: &Secrets,
+    name: &str,
+    context: &ChildContext<'_>,
+    adapter: &impl Adapter,
+) -> Result<(), Refusal> {
+    let call =
+        |stage, args: Vec<String>, seed, input| adapter.invoke(context, stage, &args, seed, input);
+    call(
+        "audit_key",
+        ["profile", "rotate-audit-key", name]
+            .map(str::to_owned)
+            .into(),
+        None,
+        None,
+    )?;
+    for (stage, command, slot, value) in [
+        ("owner", "enroll-owner-key", OWNER.1, secrets.owner.as_str()),
+        ("signer", "enroll-signer", SIGNER.1, secrets.signer.as_str()),
+    ] {
+        call(
+            stage,
+            ["profile", command, "--profile", name, "--secret-env", slot]
+                .map(str::to_owned)
+                .into(),
+            Some((slot, value)),
+            None,
+        )?;
+    }
+    call(
+        "binding",
+        [
+            "profile",
+            "bind-signer",
+            "--profile",
+            name,
+            "--owner-secret-env",
+            OWNER.1,
+        ]
+        .map(str::to_owned)
+        .into(),
+        Some((OWNER.1, &secrets.owner)),
+        None,
+    )?;
+    for (stage, command) in [
+        ("nonce_key", "rotate-nonce-key"),
+        ("attestation_key", "rotate-attestation-key"),
+        ("window_key", "rotate-policy-state-key"),
+    ] {
+        call(
+            stage,
+            ["profile", command, name].map(str::to_owned).into(),
+            None,
+            None,
+        )?;
+    }
+    for (index, record) in inputs.roles().into_iter().enumerate() {
+        if let Authentication::Credential { placement, .. } = &record.authentication {
+            let mut args: Vec<String> = [
+                "profile",
+                "enroll-rpc-credential",
+                "--profile",
+                name,
+                "--role",
+                ROLES[index].as_str(),
+                "--stdin",
+            ]
+            .map(str::to_owned)
+            .into();
+            match placement {
+                RpcCredentialPlacement::Header { name } => {
+                    args.extend(["--header".into(), name.clone()])
+                }
+                RpcCredentialPlacement::Query { name } => {
+                    args.extend(["--query".into(), name.clone()])
+                }
+                RpcCredentialPlacement::Path {} => args.push("--path".into()),
+                _ => return Err(refused("credential", "placement_unsupported")),
+            }
+            call(
+                "provider_enrollment",
+                args,
+                None,
+                secrets.providers[index].as_deref().map(String::as_str),
+            )?;
+        }
+    }
+    for (stage, command) in [
+        ("initial_sign", "sign-policy"),
+        ("enable", "enable-protections"),
+        ("bound_sign", "sign-policy"),
+    ] {
+        let mut args: Vec<String> = ["profile", command, "--profile", name]
+            .map(str::to_owned)
+            .into();
+        let seed = if command == "sign-policy" {
+            args.extend(["--secret-env".into(), OWNER.1.into()]);
+            Some((OWNER.1, secrets.owner.as_str()))
+        } else {
+            None
+        };
+        call(stage, args, seed, None)?;
+    }
+    let profile = load_configured(name, inputs, true)?;
+    verified_installation(&profile, name)?;
+    for _ in 0..2 {
+        let before = installation_state(context.home, &profile, name, &secrets.signer_public)?;
+        let report = call(
+            "check",
+            [
+                "profile",
+                "enable-protections",
+                "--profile",
+                name,
+                "--check",
+            ]
+            .map(str::to_owned)
+            .into(),
+            None,
+            None,
+        );
+        if installation_state(context.home, &profile, name, &secrets.signer_public)? != before {
+            return Err(refused("check", "state_changed"));
+        }
+        check_report(&report?)?;
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct InstallationState {
+    files: std::collections::BTreeMap<PathBuf, [u8; 32]>,
+    entries: Vec<Option<[u8; 32]>>,
+}
+
+/// Compares owned file contents and every provisioned coordinate without retaining secrets.
+pub(crate) fn installation_state(
+    home: &Path,
+    profile: &Profile,
+    name: &str,
+    signer: &str,
+) -> Result<InstallationState, Refusal> {
+    let failed = || refused("check", "state_unavailable");
+    let mut files = std::collections::BTreeMap::new();
+    let mut directories = vec![home.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for item in std::fs::read_dir(directory).map_err(|_| failed())? {
+            let item = item.map_err(|_| failed())?;
+            let kind = item.file_type().map_err(|_| failed())?;
+            if kind.is_dir() {
+                directories.push(item.path());
+            } else if kind.is_file() {
+                let bytes = Zeroizing::new(std::fs::read(item.path()).map_err(|_| failed())?);
+                files.insert(item.path(), Sha256::digest(&*bytes).into());
+            } else {
+                return Err(failed());
+            }
+        }
+    }
+    let entries = coordinates(profile, name, signer)
+        .into_iter()
+        .map(|coordinate| {
+            let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+                .map_err(|_| failed())?;
+            match entry.get_secret() {
+                Ok(bytes) => Ok(Some(Sha256::digest(&*Zeroizing::new(bytes)).into())),
+                Err(keyring_core::Error::NoEntry) => Ok(None),
+                Err(_) => Err(failed()),
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(InstallationState { files, entries })
+}
+
+pub(crate) const WORKER: &str = "ACCEPTANCE_PLATFORM_WORKER";
+
+/// Requests graceful worker teardown once, retaining ownership until it exits.
+pub(crate) fn execute_worker(
+    command: &mut Command,
+    home: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<Zeroizing<Vec<u8>>, Refusal> {
+    let mut signalled = false;
+    let result = execute_owned_with_cancellation(
+        command,
+        "worker",
+        |child| {
+            if cancelled() && !signalled {
+                signalled = true;
+                std::fs::write(home.join("cancel-request"), b"").ok();
+                let delivered = Command::new("kill")
+                    .args(["-TERM", &child.id().to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                return !delivered.is_ok_and(|status| status.success());
+            }
+            false
+        },
+        std::time::Duration::from_secs(2400),
+        None,
+    );
+    if signalled || cancelled() {
+        return Err(refused("attempt", "cancelled"));
+    }
+    result
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EntryFailure {
+    pub(crate) role: String,
+    pub(crate) field: String,
+    pub(crate) category: String,
+    pub(crate) cleanup_failed: bool,
+}
+impl From<Refusal> for EntryFailure {
+    fn from(error: Refusal) -> Self {
+        Self {
+            role: error.role.into(),
+            field: error.field.into(),
+            category: error.category.into(),
+            cleanup_failed: false,
+        }
+    }
+}
+impl From<AttemptFailure> for EntryFailure {
+    fn from(error: AttemptFailure) -> Self {
+        Self {
+            role: error.role.into(),
+            field: error.field.into(),
+            category: error.category.into(),
+            cleanup_failed: error.cleanup_failed,
+        }
+    }
+}
+impl EntryFailure {
+    fn valid(&self) -> bool {
+        [&self.role, &self.field, &self.category]
+            .into_iter()
+            .all(|value| {
+                !value.is_empty()
+                    && value.len() <= 96
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            })
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "offline component tests do not start a native worker"
+)]
+pub(crate) async fn entry(
+    env: &impl Environment,
+    factory: &impl ClientFactory,
+    adapter: &impl Adapter,
+    cargo_binary: &Path,
+    live_feature: bool,
+) -> Result<serde_json::Value, EntryFailure> {
+    let binary = selected_binary(env, cargo_binary)?;
+    if std::env::var_os(WORKER).is_some() {
+        if std::env::var(WORKER).as_deref() == Ok("validate-only") {
+            prerequisites(env, factory, binary, live_feature).await?;
+            return Ok(serde_json::json!({"evidence":"platform-prerequisites-validated"}));
+        }
+        if std::env::var(WORKER).as_deref() != Ok("fresh-owned-home") {
+            return Err(refused("worker", "invalid").into());
+        }
+        let home = std::env::var_os("STELLAR_AGENT_HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| refused("home", "missing"))?;
+        return run(env, factory, adapter, binary, live_feature, &home)
+            .await
+            .map_err(Into::into);
+    }
+    prerequisites(env, factory, binary, live_feature).await?;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::temporary()
+        .map_err(|_| refused("home", "unavailable"))?;
+    let executable =
+        std::env::current_exe().map_err(|_| refused("worker", "executable_missing"))?;
+    let current_dir = std::env::current_dir().ok();
+    let script = attempt_runner(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        current_dir.as_deref(),
+    )?;
+    let mut command = Command::new("bash");
+    command
+        .arg(script)
+        .arg("--platform-session")
+        .arg(executable);
+    stellar_agent_test_support::cli_child::filter_wallet_environment(&mut command);
+    command
+        .envs(std::env::vars_os().filter(|(key, _)| {
+            key.to_string_lossy()
+                .starts_with("STELLAR_AGENT_ACCEPTANCE_")
+        }))
+        .env("STELLAR_AGENT_HOME", home.path())
+        .env("STELLAR_AGENT_TEST_KEYRING", "platform")
+        .env(
+            "STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING",
+            "real-platform-keyring",
+        )
+        .env(WORKER, "fresh-owned-home")
+        .env("RUST_LOG", "off")
+        .env("RUST_BACKTRACE", "0");
+    let captured = execute_worker(&mut command, home.path(), || adapter.cancelled());
+    let result: Result<serde_json::Value, EntryFailure> = (|| {
+        let output = captured.map_err(|error| {
+            std::fs::read(home.path().join("failure.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<EntryFailure>(&bytes).ok())
+                .filter(EntryFailure::valid)
+                .unwrap_or_else(|| error.into())
+        })?;
+        let mut observations = String::from_utf8_lossy(&output)
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("PLATFORM_OBSERVATION ")
+                    .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+            })
+            .collect::<Vec<_>>();
+        if observations.len() != 1 {
+            return Err(refused("worker", "observation_missing").into());
+        }
+        let mut result = observations
+            .pop()
+            .ok_or_else(|| refused("worker", "observation_missing"))?;
+        if result["cleanup"] != "passed"
+            || result["readiness"] != "passed"
+            || result["signed_installation"] != "passed"
+        {
+            return Err(refused("worker", "incomplete").into());
+        }
+        result["evidence"] = "platform-provisioning-offline".into();
+        Ok(result)
+    })();
+    // The parent retains the home through worker shutdown and verified key removal.
+    let path = home.path().to_path_buf();
+    drop(home);
+    if path.exists() {
+        let mut failure = result
+            .err()
+            .unwrap_or_else(|| refused("cleanup", "home_remains").into());
+        failure.cleanup_failed = true;
+        return Err(failure);
+    }
+    check_worker_result(result, adapter.cancelled())
+}
+
+pub(crate) fn attempt_runner(
+    manifest_dir: &Path,
+    current_dir: Option<&Path>,
+) -> Result<PathBuf, Refusal> {
+    let from = |base: &Path| {
+        base.ancestors()
+            .map(|root| root.join(".github/scripts/run-testnet-attempt.sh"))
+            .find(|path| path.is_file())
+    };
+    from(manifest_dir)
+        .or_else(|| current_dir.and_then(from))
+        .ok_or_else(|| refused("setup", "runner_missing"))
+}
+
+pub(crate) fn check_worker_result(
+    result: Result<serde_json::Value, EntryFailure>,
+    cancelled: bool,
+) -> Result<serde_json::Value, EntryFailure> {
+    if result.is_ok() && cancelled {
+        return Err(refused("attempt", "cancelled").into());
+    }
+    result
+}
+
+pub(crate) fn verified_installation(profile: &Profile, name: &str) -> Result<(), Refusal> {
+    let dir = loader::default_profile_dir().map_err(|_| refused("verification", "directory"))?;
+    let owner = stellar_agent_core::profile::owner_key::read_enrolled_owner(profile)
+        .map_err(|_| refused("verification", "owner_unreadable"))?
+        .ok_or_else(|| refused("verification", "owner_missing"))?;
+    let built = build_policy_engine(
+        profile,
+        Some(ProfileSelection {
+            name,
+            source: ProfileNameSource::Flag,
+            profile_dir: &dir,
+        }),
+        name,
+        None,
+        owner,
+        OwnerKeySource::Keyring,
+    )
+    .map_err(|_| refused("verification", "policy_or_enablement_invalid"))?;
+    if built.verified.is_none() || built.enablement.is_none() {
+        return Err(refused("verification", "incomplete"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_report(value: &serde_json::Value) -> Result<(), Refusal> {
+    if value["valid"] != true {
+        return Err(refused("check", "invalid"));
+    }
+    let checks = value["checks"]
+        .as_array()
+        .ok_or_else(|| refused("check", "incomplete"))?;
+    for required in [
+        "chain_id",
+        "rpc_url",
+        "engine",
+        "owner_key",
+        "enrolled_signer",
+        "key_scope",
+        "verified_policy",
+        "pin",
+        "enablement",
+        "approval_credentials",
+        "oracle_provider_url",
+        "total_budget_usage",
+    ] {
+        if checks
+            .iter()
+            .filter(|row| row["item"] == required && row["status"] == "passed")
+            .count()
+            != 1
+        {
+            return Err(refused("check", "incomplete"));
+        }
+    }
+    if checks.iter().any(|row| {
+        row["status"] != "passed"
+            && !(row["item"] == "runtime_writes"
+                && row["status"] == "not_evaluated"
+                && row["code"] == "profile.protected_writes_unavailable")
+            && !(row["status"] == "not_evaluated"
+                && row["detail"] == "no rule this requirement applies to"
+                && stellar_agent_core::policy::v1::mainnet_minimum::REQUIREMENTS
+                    .iter()
+                    .any(|name| row["item"] == *name))
+    }) {
+        return Err(refused("check", "incomplete"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn readiness(
+    profile: &Profile,
+    name: &str,
+    client: &StellarRpcClient,
+) -> Result<serde_json::Value, Refusal> {
+    let deadline = stellar_agent_network::operational::readiness_deadline();
+    if client.url() != profile.rpc_url {
+        return Err(refused("readiness", "endpoint_mismatch"));
+    }
+    let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(profile, name)
+        .map_err(|_| refused("readiness", "audit_unavailable"))?;
+    let facts = audit
+        .fresh_facts()
+        .map_err(|_| refused("readiness", "audit_not_current"))?;
+    let identity = client
+        .probe_endpoint(profile.protection_requirements(), deadline)
+        .await
+        .map_err(|_| refused("readiness", "identity_failed"))?;
+    if identity.chain_id() != Some(Caip2::Testnet) {
+        return Err(refused("readiness", "wrong_chain"));
+    }
+    let operational = stellar_agent_network::operational::operational_check(client, deadline)
+        .await
+        .map_err(|_| refused("readiness", "operational_failed"))?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(refused("readiness", "deadline"));
+    }
+    Ok(
+        serde_json::json!({"audit_anchored_count": facts.anchored_count, "audit_path_digest": stellar_agent_core::hex::encode(&facts.log_path_digest),
+        "audit_verified_at_ms": audit.verified_at_ms(), "ledger_close_time": operational.close_time_unix,
+        "readiness": "passed", "observed_at_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| refused("readiness", "clock"))?.as_millis()}),
+    )
+}

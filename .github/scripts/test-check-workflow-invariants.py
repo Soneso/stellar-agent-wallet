@@ -2349,7 +2349,7 @@ for workflow in (TESTNET, ".github/workflows/install-surface.yml", ".github/work
     CASES.append((f"{workflow} named permissions", "workflow-permissions", "no top-level permissions", [
         (workflow, "\npermissions:\n", "\nremoved-permissions:\n", 1)]))
 CASES.append(("testnet checkout credentials", "checkout-credentials", "persist-credentials", [
-    (TESTNET, "          persist-credentials: false\n", "          persist-credentials: true\n", 4)]))
+    (TESTNET, "          persist-credentials: false\n", "          persist-credentials: true\n", 6)]))
 CASES.append(("testnet config run input", "run-inputs", "run: reads", [
     (TESTNET, '          elif [ "$MAINNET_WRITE" = true ]; then',
      '          elif [ "${{ inputs.mainnet_write }}" = true ]; then', 1)]))
@@ -2378,7 +2378,7 @@ WALLET_TOOLCHAIN_CASES = [
     ("ci toolchain on stable", "with.toolchain", [
         (CI, CI_FMT_TOOLCHAIN, CI_FMT_TOOLCHAIN.replace('"1.100.0"', "stable"), 1)]),
     ("testnet toolchain differs", "with.toolchain", [
-        (TESTNET, TOOLCHAIN_LINE, TOOLCHAIN_LINE.replace("1.100.0", "1.99.0"), 3)]),
+        (TESTNET, TOOLCHAIN_LINE, TOOLCHAIN_LINE.replace("1.100.0", "1.99.0"), 4)]),
     ("toolchain input absent", "with.toolchain", [
         (CI, CI_FMT_TOOLCHAIN, CI_FMT_TOOLCHAIN.replace(TOOLCHAIN_LINE, ""), 1)]),
     ("mixed-case toolchain action differs", "with.toolchain", [
@@ -4647,6 +4647,17 @@ CASES.extend([
     ("checked workflow null job", "apt-bounds", "job must be a mapping", [
         (CI, "jobs:\n", "jobs:\n  fixture: null\n", 1)], 1),
 ])
+
+# Each protected-platform job has its own exact package and timeout contract.
+for job, packages in (("platform-build", "libudev-dev pkg-config"),
+                      ("platform-execution", "gnome-keyring dbus")):
+    block = live_text(TESTNET, re.compile(r"^  " + job + r":\n.*?(?=^  [a-z]|\Z)", re.M | re.S), job)
+    for defect, changed in (
+            ("arguments", block.replace("install-packages.sh " + packages, "install-packages.sh pkg-config")),
+            ("timeout", block.replace("timeout-minutes: 5", "timeout-minutes: 6")),
+            ("guard", block.replace("        timeout-minutes: 5", "        if: false\n        timeout-minutes: 5"))):
+        CASES.append((f"package {job} {defect}", "apt-bounds", "required arguments" if defect == "arguments" else "five-minute limit", [(TESTNET, block, changed, 1)]))
+    CASES.append((f"package {job} missing", "apt-bounds", "install jobs are missing", [(TESTNET, "  " + job + ":\n", "  renamed-" + job + ":\n", 1)]))
 
 LOADER_CASES = ["release local files stay plain", "workflow cache uses POSIX keys",
                 "toolchain workflow paths use POSIX"]

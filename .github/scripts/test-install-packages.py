@@ -95,7 +95,7 @@ if name == "timeout":
 
     def test_workflow_bounds(self):
         expected = {"ci.yml": 11, "coverage.yml": 2, "release.yml": 1,
-                    "release-rehearsal.yml": 2, "publish.yml": 2, "testnet.yml": 3}
+                    "release-rehearsal.yml": 2, "publish.yml": 2, "testnet.yml": 5}
         for filename, count in expected.items():
             with self.subTest(workflow=filename):
                 source = (ROOT / ".github/workflows" / filename).read_text()
@@ -108,7 +108,8 @@ if name == "timeout":
                     self.assertIn("        timeout-minutes: 5", lines[start:index])
                     helper = ('"$GITHUB_WORKSPACE/wf/.github/scripts/install-packages.sh"'
                               if filename == "publish.yml" else ".github/scripts/install-packages.sh")
-                    self.assertTrue(line.startswith(f"        run: bash {helper} libudev-dev pkg-config"), line)
+                    if filename != "testnet.yml":
+                        self.assertTrue(line.startswith(f"        run: bash {helper} libudev-dev pkg-config"), line)
                 if filename == "testnet.yml":
                     calls_by_job = {}
                     for index, line in calls:
@@ -121,6 +122,8 @@ if name == "timeout":
                         "acceptance-1": [acceptance_call],
                         "acceptance-2": [acceptance_call],
                         "provider-build": [build_call],
+                        "platform-build": [build_call],
+                        "platform-execution": ["        run: bash .github/scripts/install-packages.sh gnome-keyring dbus"],
                     })
                 if filename == "ci.yml":
                     self.assertEqual(sum(line.endswith("libudev-dev pkg-config gnome-keyring dbus") for _, line in calls), 1)

@@ -1,0 +1,2 @@
+- Add protected Testnet acceptance with a real platform keyring, verified signed installation and live audit and endpoint readiness. Missing prerequisites fail the run.
+- Preserve equivalent provider values during profile setup and reject installation state changes during acceptance checks. Cancelled attempts refuse success and retain ownership until their worker exits.

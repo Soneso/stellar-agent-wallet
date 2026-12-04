@@ -914,7 +914,8 @@ def testnet_driver(m, function=None, assignment=None, extra=''):
             'run_suite() {\n  local crate="$1" feature="$2" target="$3" features\n'
             f'  {assignment}\n{extra}'
             '  cargo test -p "$crate" --no-default-features --features "$features" --test "$target"\n}\n'
-            'build_provider_preflight() {\n' + f'  {assignment}\n' + m.TESTNET_PROVIDER_BUILD + '\n}\n')
+            'build_provider_preflight() {\n' + f'  {assignment}\n' + m.TESTNET_PROVIDER_BUILD + '\n}\n'
+            'build_platform_provisioning() {\n' + '\n'.join(m.TESTNET_PLATFORM_BUILDS) + '\n}\n')
 
 
 def testnet_inventory(m, tmp, driver, manifests=('a', 'b')):
@@ -942,12 +943,12 @@ def case_testnet_driver_features(m, tmp, checker):
 def case_testnet_driver_partitions(m, tmp, checker):
     source = (ROOT / m.TESTNET_DRIVER).read_text()
     full = list(m.testnet_suite_entries(source))
-    assert len(full) == 62
+    assert len(full) == 63
     assert list(m.testnet_suite_entries(source, '')) == full
     for denominator in (2, 3):
         shares = [list(m.testnet_suite_entries(source, f'{k}/{denominator}'))
                   for k in range(1, denominator + 1)]
-        assert sum(map(len, shares)) == 62
+        assert sum(map(len, shares)) == 63
         for index, share in enumerate(shares):
             assert share == full[index::denominator], 'partition omits, duplicates or reorders a suite'
     for share in ('0/2', '3/2', '1/0', 'a/b', '1/2/3'):
@@ -959,11 +960,14 @@ def case_testnet_driver_partitions(m, tmp, checker):
             raise AssertionError(f'invalid share accepted: {share}')
     workflows = {'testnet.yml': {'jobs': {f'acceptance-{k}': {
         'runs-on': 'ubuntu-24.04', 'env': {'SHARE': f'{k}/2'},
-        'steps': [{'name': 'Run testnet acceptance suites', 'run': 'bash ' + m.TESTNET_DRIVER + (' --delegate-provider-preflight' if k == 2 else '')}]}
+        'steps': [{'name': 'Run testnet acceptance suites', 'run': 'bash ' + m.TESTNET_DRIVER + ' --delegate-provider-preflight'}]}
         for k in (1, 2)}}}
     workflows['testnet.yml']['jobs']['provider-build'] = {
         'runs-on': 'ubuntu-24.04', 'steps': [{'name': 'Build provider preflight',
         'env': {'SHARE': '2/2'}, 'run': m.TESTNET_PROVIDER_ENTRY}]}
+    workflows['testnet.yml']['jobs']['platform-build'] = {
+        'runs-on': 'ubuntu-24.04', 'steps': [{'name': 'Build protected provisioning bundle',
+        'env': {'SHARE': '1/2'}, 'run': m.TESTNET_PLATFORM_ENTRY}]}
     helper = '.github/scripts/run-testnet-attempt.sh'
     try:
         rows = m.inventory(ROOT, workflows, {
@@ -976,10 +980,13 @@ def case_testnet_driver_partitions(m, tmp, checker):
         targets = {re.search(r'--test "([^" ]+)"', row['command'])[1]
                    for row in rows if row['job'] == f'acceptance-{index}' and '--test' in row['command']}
         assert targets == {entry['target'] for entry in full[index - 1::2]
-                           if entry['target'] != m.TESTNET_PROVIDER_TARGET}
+                           if entry['target'] not in (m.TESTNET_PROVIDER_TARGET, m.TESTNET_PLATFORM_TARGET)}
     builds = [row for row in rows if row['job'] == 'provider-build']
     assert len(builds) == 2 and {row['relied_on'] for row in builds} == {'off', 'on'}
     assert all('--no-run' in row['command'] and m.TESTNET_PROVIDER_TARGET in row['command'] for row in builds)
+    platform = [row for row in rows if row['job'] == 'platform-build']
+    assert len(platform) == 2 and {row['relied_on'] for row in platform} == {'off', 'on'}
+    assert all('--no-run' in row['command'] and '--bin' not in row['command'] and m.TESTNET_PLATFORM_TARGET in row['command'] for row in platform)
 
 
 @unit('testnet-driver-binary')
@@ -1097,6 +1104,35 @@ def case_provider_build_activation(m, tmp, checker):
     rejects(bare_checker(m, ROOT, duplicate, scripts), 'D9', 'provider build entry differs')
 
 
+@unit('platform-build-activation')
+def case_platform_build_activation(m, tmp, checker):
+    import copy
+    workflows, scripts = m.workflow_inputs(ROOT)
+    accepts(bare_checker(m, ROOT, workflows, scripts), 'D9', 'platform-build-activation')
+    for label, source in [
+        ('changed-command', scripts[m.TESTNET_DRIVER].replace(m.TESTNET_PLATFORM_BUILDS[0],
+            m.TESTNET_PLATFORM_BUILDS[0].replace(' --no-run', ''))),
+        ('extra-command', scripts[m.TESTNET_DRIVER] + '\ncargo test -p stellar-agent-cli --features mainnet-write\n'),
+    ]:
+        c = bare_checker(m, ROOT, workflows, {**scripts, m.TESTNET_DRIVER: source})
+        c.D9()
+        assert c.errors, f'platform-build-activation: {label} accepted'
+    wrong = copy.deepcopy(workflows)
+    wrong['testnet.yml']['jobs']['platform-other'] = wrong['testnet.yml']['jobs'].pop('platform-build')
+    c = bare_checker(m, ROOT, wrong, scripts)
+    c.D9()
+    assert any('platform-other:' in error and m.TESTNET_PLATFORM_BUILDS[0] in error for error in c.errors), \
+        'platform-build-activation: platform command allowed in another job'
+    foreign = {**scripts, '.github/scripts/foreign-platform.sh': m.TESTNET_PLATFORM_BUILDS[0]}
+    rejects(bare_checker(m, ROOT, workflows, foreign), 'D9', 'foreign-platform.sh: feature activation:')
+    for entry in ('bash ' + m.TESTNET_DRIVER, m.TESTNET_PLATFORM_ENTRY + '\n' + m.TESTNET_PLATFORM_ENTRY):
+        changed = copy.deepcopy(workflows)
+        for step in changed['testnet.yml']['jobs']['platform-build']['steps']:
+            if m.TESTNET_PLATFORM_ENTRY in step.get('run', ''):
+                step['run'] = step['run'].replace(m.TESTNET_PLATFORM_ENTRY, entry)
+        rejects(bare_checker(m, ROOT, changed, scripts), 'D9', 'platform build entry differs')
+
+
 def prebuild_driver(m, children='"m_child" "m_child_two"', prebuild=None):
     """A testnet acceptance driver with three MCP suites, two of them
     child-driver suites in share 1/2, and one suite of crate b."""
@@ -1111,7 +1147,8 @@ def prebuild_driver(m, children='"m_child" "m_child_two"', prebuild=None):
             f'  {m.TESTNET_FEATURES_ASSIGNMENT}\n'
             f'  if needs_server_child "$crate" "$target"; then\n    {prebuild} 2>&1 | tee "$log"\n  fi\n'
             '  cargo test -p "$crate" --no-default-features --features "$features" --test "$target"\n}\n'
-            'build_provider_preflight() {\n' + f'  {m.TESTNET_FEATURES_ASSIGNMENT}\n' + m.TESTNET_PROVIDER_BUILD + '\n}\n')
+            'build_provider_preflight() {\n' + f'  {m.TESTNET_FEATURES_ASSIGNMENT}\n' + m.TESTNET_PROVIDER_BUILD + '\n}\n'
+            'build_platform_provisioning() {\n' + '\n'.join(m.TESTNET_PLATFORM_BUILDS) + '\n}\n')
 
 
 def prebuild_inventory(m, tmp, driver):
@@ -2413,7 +2450,7 @@ MUTATIONS = {
         'if not manifest.is_file():', 'if False:',
         'testnet-driver-reviewed-text: missing manifest: FileNotFoundError'),
     'D9-testnet-allowance': ('testnet-driver-activation',
-        "TESTNET_ACTIVATION_ALLOWANCE = tuple(\n    ('testnet.yml', job, TESTNET_DRIVER) for job in ('acceptance-1', 'acceptance-2', 'provider-build'))",
+        "TESTNET_ACTIVATION_ALLOWANCE = tuple(\n    ('testnet.yml', job, TESTNET_DRIVER) for job in ('acceptance-1', 'acceptance-2', 'provider-build', 'platform-build'))",
         'TESTNET_ACTIVATION_ALLOWANCE = ()',
         'testnet-driver-activation: accepted form rejected: [\'D9: testnet.yml:acceptance-1:'),
     'D9-coverage-allowance': ('d9-coverage-allowance',
@@ -2427,21 +2464,27 @@ MUTATIONS = {
         'if functions != [TESTNET_BINARY_FUNCTION] or source.splitlines().count(TESTNET_BINARY_CALL) != 1:',
         'if False:', 'changed or missing isolated binary build accepted'),
     'D3-testnet-build-expansion': ('testnet-driver-binary',
-        "if source.endswith('run-testnet-acceptance.sh') and family != 'build':",
+        "if source.endswith('run-testnet-acceptance.sh') and family != 'build' and not platform_build:",
         "if source.endswith('run-testnet-acceptance.sh'):",
         'one isolated build per share and feature state'),
     'D9-testnet-build-job': ('testnet-driver-activation',
         'and (workflow, job_name, TESTNET_DRIVER) in TESTNET_ACTIVATION_ALLOWANCE',
         'and True', 'testnet-driver-activation: isolated build allowed in another job'),
     'D9-testnet-build-command': ('testnet-driver-activation',
-        'and command == TESTNET_BINARY_ON\n',
+        'and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0])\n',
         'and True\n', 'testnet-driver-activation: another command allowed in the job'),
     'D9-testnet-build-script': ('testnet-driver-activation',
-        'if path == TESTNET_DRIVER and command == TESTNET_BINARY_ON:',
-        'if command == TESTNET_BINARY_ON:', 'testnet-driver-activation: another script allowed'),
+        'if path == TESTNET_DRIVER and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0]):',
+        'if command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0]):', 'testnet-driver-activation: another script allowed'),
     'D9-testnet-script-command': ('testnet-driver-activation',
-        'if path == TESTNET_DRIVER and command == TESTNET_BINARY_ON:',
+        'if path == TESTNET_DRIVER and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0]):',
         'if path == TESTNET_DRIVER:', 'testnet-driver-activation: another command allowed in the script'),
+    'D9-platform-job-command': ('platform-build-activation',
+        'and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0])\n',
+        'and command == TESTNET_BINARY_ON\n', 'platform-build-activation: accepted form rejected'),
+    'D9-platform-script-command': ('platform-build-activation',
+        'if path == TESTNET_DRIVER and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0]):',
+        'if path == TESTNET_DRIVER and command == TESTNET_BINARY_ON:', 'platform-build-activation: accepted form rejected'),
     'D8-mapping-flags': ('workflow-flag-guards',
         'yield name, json.dumps(document)',
         "yield name, '\\n'.join(run_text(step) for job in document.get('jobs', {}).values() for step in job.get('steps', []))",
@@ -2777,6 +2820,27 @@ fn test() { tempfile::tempdir(); TempDir::new(); tempfile::Builder::new(); std::
                    'pub use live::init_platform_keyring_store_live as grant;',
                    'use live::*; fn test() { init_platform_keyring_store_live(permit); }'):
         assert d15_fixture(m, tmp, source).errors, f'D15 accepts storage escape: {source}'
+
+
+@unit('d15_platform_target_keeps_shared_and_offline_boundaries')
+def case_d15_platform(m, tmp, checker):
+    paths = ['crates/stellar-agent-cli/tests/acceptance/platform.rs',
+             'crates/stellar-agent-cli/tests/platform_provisioning.rs',
+             'crates/stellar-agent-cli/tests/platform_provisioning_testnet_acceptance.rs']
+    sources = ['use live::LivePlatformKeyring; fn entry() { init_platform_keyring_store_live(permit); }',
+               'use crate::acceptance_storage; fn entry() { acceptance_storage::child_argument(); }',
+               '#[path = "../src/acceptance_storage.rs"] mod selected;',
+               'fn entry() { child.arg("--test-live-platform-keyring"); }']
+    for relative in paths:
+        path = tmp / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for source in sources:
+            path.write_text(source)
+            c = bare_checker(m)
+            c.root = tmp
+            c.D15()
+            assert bool(c.errors) == (relative != paths[-1]), (relative, source, c.errors)
+        path.write_text('// injected operations only\n')
 
 
 def main():

@@ -70,6 +70,13 @@ pub const WALLET_DIRECTORY_COMPONENT: &str = include_str!("../docs/wallet-direct
 /// directory or workspace target directory, or an I/O error during setup.
 /// A temporary root at the filesystem root or containing HOME is not permitted.
 pub fn mark_sandbox(path: &Path) -> Result<(), SandboxError> {
+    mark_sandbox_with_target(
+        path,
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+    )
+}
+
+fn mark_sandbox_with_target(path: &Path, target: &Path) -> Result<(), SandboxError> {
     if !path.is_absolute() {
         return Err(SandboxError::OutsideAllowedRoot);
     }
@@ -80,11 +87,13 @@ pub fn mark_sandbox(path: &Path) -> Result<(), SandboxError> {
         .transpose()?;
     let temporary_allowed =
         temporary.parent().is_some() && home.is_none_or(|home| !home.starts_with(&temporary));
-    let target = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target")
-        .canonicalize()?;
+    let target = match target.canonicalize() {
+        Ok(target) => Some(target),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     if !(temporary_allowed && destination.starts_with(temporary))
-        && !destination.starts_with(target)
+        && !target.is_some_and(|target| destination.starts_with(target))
     {
         return Err(SandboxError::OutsideAllowedRoot);
     }
@@ -124,6 +133,16 @@ pub struct StateSandbox(tempfile::TempDir);
 
 #[cfg(feature = "test-helpers")]
 impl StateSandbox {
+    /// Creates a marked canonical temporary directory independently of the compile host.
+    ///
+    /// # Errors
+    /// Returns an I/O error when the directory or marker cannot be created.
+    pub fn temporary() -> std::io::Result<Self> {
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+        mark_sandbox(dir.path())?;
+        Ok(Self(dir))
+    }
+
     /// Creates a marked directory below the workspace target directory.
     ///
     /// # Errors
@@ -154,6 +173,65 @@ mod tests {
     use crate::env_guard::StellarAgentHomeGuard;
 
     #[test]
+    #[serial_test::serial]
+    fn mark_sandbox_allows_temporary_without_compile_host_target() {
+        use crate::env_guard::ScopedEnvVar;
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let fixture = tempfile::tempdir_in(&workspace).unwrap();
+        let missing = fixture.path().join("absent-target");
+        let destination = temporary.path().join("wallet");
+        assert!(
+            mark_sandbox_with_target(&destination, &missing).is_ok(),
+            "an absent compile-host target must not prevent a temporary sandbox"
+        );
+        assert!(destination.join(MARKER).is_file());
+        assert!(
+            !missing.exists(),
+            "root resolution must not create the target"
+        );
+        let outside = fixture.path().join("outside");
+        assert!(matches!(
+            mark_sandbox_with_target(&outside, &missing),
+            Err(SandboxError::OutsideAllowedRoot)
+        ));
+        assert!(!outside.exists());
+        let target = fixture.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let target_destination = target.join("wallet");
+        mark_sandbox_with_target(&target_destination, &target).unwrap();
+        assert!(target_destination.join(MARKER).is_file());
+        {
+            let _tmp = ScopedEnvVar::new("TMPDIR", Some(temporary.path().as_os_str()));
+            let _home = ScopedEnvVar::new("HOME", Some(temporary.path().as_os_str()));
+            assert!(matches!(
+                mark_sandbox_with_target(&temporary.path().join("home"), &missing),
+                Err(SandboxError::OutsideAllowedRoot)
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let escape = temporary.path().join("escape");
+            std::os::unix::fs::symlink(fixture.path(), &escape).unwrap();
+            assert!(matches!(
+                mark_sandbox_with_target(&escape.join("wallet"), &missing),
+                Err(SandboxError::OutsideAllowedRoot)
+            ));
+            let marked = temporary.path().join("marked");
+            std::fs::create_dir(&marked).unwrap();
+            std::os::unix::fs::symlink(&outside, marked.join(MARKER)).unwrap();
+            assert!(matches!(
+                mark_sandbox_with_target(&marked, &missing),
+                Err(SandboxError::OutsideAllowedRoot)
+            ));
+            assert!(!outside.exists());
+        }
+    }
+
+    #[test]
     fn child_executable_requires_the_isolation_literal() {
         assert!(isolated_executable(
             b"prefix STELLAR_AGENT_TEST_STORAGE_ISOLATED suffix"
@@ -182,6 +260,34 @@ mod tests {
         assert!(path.is_dir(), "restoration precedes directory deletion");
         drop(sandbox);
         assert!(!path.exists(), "the owner removes its directory on drop");
+        let temporary = StateSandbox::temporary().unwrap();
+        let path = temporary.path().to_path_buf();
+        assert!(path.join(MARKER).is_file());
+        assert_eq!(path, path.canonicalize().unwrap());
+        assert_eq!(std::env::var_os("STELLAR_AGENT_HOME"), previous);
+        {
+            let _home = StellarAgentHomeGuard::new(&path);
+            assert_eq!(std::env::var_os("STELLAR_AGENT_HOME").unwrap(), path);
+            assert!(path.join(MARKER).is_file());
+        }
+        assert_eq!(std::env::var_os("STELLAR_AGENT_HOME"), previous);
+        drop(temporary);
+        assert!(!path.exists());
+        #[cfg(unix)]
+        {
+            use crate::env_guard::ScopedEnvVar;
+            let holder = tempfile::tempdir().unwrap();
+            let real_tmp = holder.path().join("real-tmp");
+            let link_tmp = holder.path().join("link-tmp");
+            std::fs::create_dir(&real_tmp).unwrap();
+            std::os::unix::fs::symlink(&real_tmp, &link_tmp).unwrap();
+            let _tmp = ScopedEnvVar::new("TMPDIR", Some(link_tmp.as_os_str()));
+            let symlinked = StateSandbox::temporary().unwrap();
+            let resolved = symlinked.path().to_path_buf();
+            assert_eq!(resolved, resolved.canonicalize().unwrap());
+            let _home = StellarAgentHomeGuard::new(&resolved);
+            assert_eq!(std::env::var_os("STELLAR_AGENT_HOME").unwrap(), resolved);
+        }
     }
 
     fn refuse_temporary_root_in_child(temporary: &Path, test: &str) {

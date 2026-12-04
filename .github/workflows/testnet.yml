@@ -3,7 +3,8 @@ name: Testnet acceptance
 # The live acceptance leg: serialized transaction suites use public Stellar
 # Testnet RPC and Friendbot-funded ephemeral keypairs. Provider preflight uses
 # three configured endpoints. Provider authentication runs in a separate
-# credentialed job using a prebuilt executable. This does NOT run per
+# credentialed job using a prebuilt executable. Protected provisioning has a
+# separate prebuilt platform session and proves current installation readiness. This does NOT run per
 # push: a full leg takes hours of live round-trips and hammering Friendbot on
 # every commit would rate-limit itself into flakiness. It runs on manual
 # dispatch (pre-release validation, or after changing any *_testnet_acceptance
@@ -20,7 +21,7 @@ on:
         required: false
         default: ''
       keyring:
-        description: Storage route for native-capable suites
+        description: Storage for legacy native-capable suites; protected provisioning uses platform
         type: choice
         required: false
         default: headless
@@ -160,7 +161,7 @@ jobs:
         run: |
           dbus-run-session -- bash -c '
             gnome-keyring-daemon --components=secrets --daemonize --unlock <<< "ci-headless-keyring-password"
-            exec .github/scripts/run-testnet-acceptance.sh
+            exec .github/scripts/run-testnet-acceptance.sh --delegate-provider-preflight
           '
 
       - name: Validate payment evidence
@@ -357,8 +358,95 @@ jobs:
           path: ${{ runner.temp }}/provider-attempts/
           if-no-files-found: warn
 
+  platform-build:
+    needs: config
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.100.0"
+      - name: Install libudev (Linux hidapi)
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
+      - name: Build protected provisioning bundle
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
+          SHARE: 1/2
+          FILTER: ${{ inputs.filter }}
+          STELLAR_AGENT_TEST_KEYRING: platform
+          STELLAR_AGENT_ACCEPTANCE_BUNDLE: ${{ runner.temp }}/platform-provisioning
+        run: |
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ && "$SHARE" =~ ^1/2$ ]] || exit 1
+          [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^platform$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          bash .github/scripts/run-testnet-acceptance.sh --build-platform-provisioning
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform-share-1-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-provisioning/
+          if-no-files-found: error
+
+  platform-execution:
+    needs: [config, acceptance-2, provider-execution, platform-build]
+    if: ${{ !cancelled() && needs.platform-build.result == 'success' && (needs.acceptance-2.result == 'success' || (inputs.full_run && needs.acceptance-2.result == 'failure')) && (needs.provider-execution.result == 'success' || (inputs.full_run && needs.provider-execution.result == 'failure')) }}
+    runs-on: ubuntu-24.04
+    environment: ${{ needs.config.outputs.environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Install platform session services
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh gnome-keyring dbus
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform-share-1-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-provisioning
+      - name: Execute protected provisioning
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
+          SHARE: 1/2
+          FILTER: ${{ inputs.filter }}
+          # Protected provisioning always uses its own ephemeral platform session.
+          STELLAR_AGENT_TEST_KEYRING: platform
+          STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT: ${{ needs.config.outputs.environment }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}
+          STELLAR_AGENT_ACCEPTANCE_PLATFORM: ${{ vars.TESTNET_ACCEPTANCE_PLATFORM }}
+          STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_OWNER_SECRET_REF }}
+          STELLAR_AGENT_ACCEPTANCE_OWNER_SEED: ${{ secrets[vars.TESTNET_ACCEPTANCE_OWNER_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_SIGNER_SECRET_REF }}
+          STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED: ${{ secrets[vars.TESTNET_ACCEPTANCE_SIGNER_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF }}
+          STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF }}
+          STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF }}
+          STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_BUNDLE: ${{ runner.temp }}/platform-provisioning
+          TESTNET_ATTEMPT_DIR: ${{ runner.temp }}/platform-attempts
+        run: |
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ && "$SHARE" =~ ^1/2$ ]] || exit 1
+          [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^platform$ ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT" =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          bash .github/scripts/run-testnet-attempt.sh --platform-prebuilt
+      - name: Retain platform attempts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform-attempts-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-attempts/
+          if-no-files-found: warn
+
   acceptance-complete:
-    needs: [config, acceptance-1, acceptance-2, provider-build, provider-execution]
+    needs: [config, acceptance-1, acceptance-2, provider-build, provider-execution, platform-build, platform-execution]
     if: always() && (github.event_name != 'schedule' || (vars.TESTNET_SCHEDULE != 'off' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     steps:
@@ -366,4 +454,4 @@ jobs:
         env:
           RESULTS: ${{ join(needs.*.result, ',') }}
         run: |
-          [[ "$RESULTS" =~ ^success,success,success,success,success$ ]]
+          [[ "$RESULTS" =~ ^success,success,success,success,success,success,success$ ]]

@@ -32,8 +32,8 @@ set -uo pipefail
 
 if (($# != 0)); then
   if (($# != 2)) || [[ "$1" != --case ]] ||
-    [[ ! "$2" =~ ^(payment|workflow|binary|records|inventory|attempts|parser)$ ]]; then
-    echo 'usage: test-run-testnet-acceptance.sh [--case payment|workflow|binary|records|inventory|attempts|parser]' >&2
+    [[ ! "$2" =~ ^(payment|workflow|binary|records|inventory|roots|platform-selection|session-normal|session-term|session-int|session-hup|session-worker-failure|session-validation-refusal|session-validation-marker|session-unlock-failure|session-daemon-failure|session-teardown-failure|session-bus-failure|session-bus-timeout|attempts|parser)$ ]]; then
+    echo 'usage: test-run-testnet-acceptance.sh [--case payment|workflow|binary|records|inventory|roots|platform-selection|session-normal|session-term|session-int|session-hup|session-worker-failure|session-validation-refusal|session-validation-marker|session-unlock-failure|session-daemon-failure|session-teardown-failure|session-bus-failure|session-bus-timeout|attempts|parser]' >&2
     exit 2
   fi
 fi
@@ -53,12 +53,220 @@ import json
 import os
 import re
 import select
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 root = Path.cwd()
-selected = sys.argv[1:] or ["payment", "workflow", "binary", "records", "inventory"]
+selected = sys.argv[1:] or ["payment", "workflow", "binary", "records", "inventory", "roots", "platform-selection", "session-normal", "session-term", "session-int", "session-hup", "session-worker-failure", "session-validation-refusal", "session-validation-marker", "session-unlock-failure", "session-daemon-failure", "session-teardown-failure", "session-bus-failure", "session-bus-timeout"]
+# Linux uses a real private bus; missing prerequisites fail rather than skip.
+session_cases = [name for name in selected if name.startswith('session-')]
+if session_cases:
+    import ctypes
+    import shutil
+    assert sys.platform == 'linux', 'platform session self-tests require Linux'
+    for prerequisite in ('dbus-daemon', 'dbus-send'):
+        assert shutil.which(prerequisite), f'missing prerequisite: {prerequisite}'
+    real_bus = shutil.which('dbus-daemon')
+    # Reap descendants even when a deliberately broken session exits too early.
+    assert ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0
+    script = root / '.github/scripts/run-testnet-attempt.sh'
+    sessions = set()
+    for name in session_cases + (['session-normal'] if 'session-normal' in session_cases else []):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            tools = base / 'tools'
+            tools.mkdir()
+            events = base / 'events'
+            events.touch()
+            ready = base / 'ready'
+            common = """import json, os, pathlib, signal, subprocess, sys, time
+def record(**row):
+    with open(os.environ['OFFLINE_EVENTS'], 'a') as output:
+        output.write(json.dumps(dict(row, pid=os.getpid(), parent=os.getppid())) + '\\n')
+def live_bus():
+    subprocess.run(['dbus-send', '--session', '--dest=org.freedesktop.DBus', '--print-reply', '/', 'org.freedesktop.DBus.ListNames'], check=True, stdout=subprocess.DEVNULL, timeout=5)
+"""
+            bus = tools / 'dbus-daemon'
+            bus.write_text('#!/usr/bin/env python3\n' + common + """
+record(role='bus')
+assert '--session' in sys.argv and '--nofork' in sys.argv
+assert '--print-address=1' in sys.argv
+address = next(arg for arg in sys.argv if arg.startswith('--address='))
+directory = pathlib.Path(address.split('unix:path=', 1)[1]).parent
+assert directory.stat().st_mode & 0o777 == 0o700
+assert directory.parent == pathlib.Path(os.environ['TMPDIR'])
+if os.environ['OFFLINE_CASE'] == 'session-bus-failure': sys.exit(1)
+if os.environ['OFFLINE_CASE'] == 'session-bus-timeout': time.sleep(30)
+os.execv(os.environ['OFFLINE_REAL_BUS'], [os.environ['OFFLINE_REAL_BUS'], *sys.argv[1:]])
+""")
+            daemon = tools / 'gnome-keyring-daemon'
+            daemon.write_text('#!/usr/bin/env python3\n' + common + """
+control = pathlib.Path(os.environ['GNOME_KEYRING_CONTROL'])
+if '--unlock' in sys.argv:
+    record(role='unlock')
+    live_bus()
+    value = sys.stdin.buffer.read()
+    assert len(value) >= 48
+    assert value.decode() not in str(sys.argv) and value.decode() not in str(dict(os.environ))
+    record(unlock_stdin=True)
+    if os.environ['OFFLINE_CASE'] == 'session-unlock-failure': sys.exit(1)
+else:
+    record(role='keyring', control=str(control))
+    live_bus()
+    assert '--foreground' in sys.argv and '--components=secrets' in sys.argv
+    if os.environ['OFFLINE_CASE'] == 'session-daemon-failure': sys.exit(1)
+    def stopped(signum, frame):
+        live_bus()
+        rows = [json.loads(line) for line in pathlib.Path(os.environ['OFFLINE_EVENTS']).read_text().splitlines()]
+        for row in rows:
+            if row.get('role') == 'worker':
+                try: os.kill(row['pid'], 0)
+                except ProcessLookupError: pass
+                else: raise AssertionError('keyring stopped before worker was reaped')
+        record(keyring_stopped_with_live_bus=True)
+        if os.environ['OFFLINE_CASE'] == 'session-teardown-failure': sys.exit(9)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stopped)
+    (control / 'control').touch()
+    time.sleep(30)
+""")
+            worker = base / 'session-harness'
+            worker.write_text('#!/usr/bin/env python3\n' + common + """
+if os.environ['ACCEPTANCE_PLATFORM_WORKER'] == 'validate-only':
+    record(role='validation')
+    if os.environ['OFFLINE_CASE'] != 'session-validation-marker':
+        print('platform-prerequisites-validated')
+    if os.environ['OFFLINE_CASE'] == 'session-validation-refusal': sys.exit(1)
+else:
+    def cleaned():
+        live_bus()
+        rows = [json.loads(line) for line in pathlib.Path(os.environ['OFFLINE_EVENTS']).read_text().splitlines()]
+        keyring = next(row for row in rows if row.get('role') == 'keyring')
+        os.kill(keyring['pid'], 0)
+        record(worker_cleaned_with_live_bus=True)
+    def stopped(signum, frame):
+        time.sleep(1)
+        cleaned()
+        record(worker_term=True)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stopped)
+    record(role='worker', bus=os.environ['DBUS_SESSION_BUS_ADDRESS'], control=os.environ['GNOME_KEYRING_CONTROL'])
+    pathlib.Path(os.environ['OFFLINE_READY']).touch()
+    if os.environ['OFFLINE_CASE'] in ('session-term', 'session-int', 'session-hup'):
+        time.sleep(30)
+    cleaned()
+    print('offline-session-only')
+    if os.environ['OFFLINE_CASE'] == 'session-worker-failure': sys.exit(7)
+""")
+            for path in (bus, daemon, worker):
+                path.chmod(0o700)
+            env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
+                       TMPDIR=tempfile.gettempdir(), DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent-ambient-bus',
+                       OFFLINE_REAL_BUS=real_bus, OFFLINE_EVENTS=str(events),
+                       OFFLINE_READY=str(ready), OFFLINE_CASE=name)
+            started = time.monotonic()
+            process = subprocess.Popen(['bash', 'run-testnet-attempt.sh', '--platform-session', str(worker)],
+                                       cwd=root / '.github/scripts', env=env, text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            try:
+                if name in ('session-term', 'session-int', 'session-hup'):
+                    deadline = time.monotonic() + 15
+                    while not ready.exists():
+                        assert process.poll() is None and time.monotonic() < deadline, ('worker did not become ready', process.communicate(timeout=5))
+                        time.sleep(0.05)
+                    event = {'session-term': signal.SIGTERM, 'session-int': signal.SIGINT,
+                             'session-hup': signal.SIGHUP}[name]
+                    process.send_signal(event)
+                stdout, stderr = process.communicate(timeout=25)
+                if name == 'session-bus-timeout':
+                    assert time.monotonic() - started >= 14, 'bus startup must allow its 15-second readiness interval'
+                expected = 0 if name == 'session-normal' else 7 if name == 'session-worker-failure' else 1
+                assert process.returncode == expected, (name, process.returncode, stdout, stderr, events.read_text())
+                rows = [json.loads(line) for line in events.read_text().splitlines()]
+                roles = [row['role'] for row in rows if 'role' in row]
+                assert roles[0] == 'validation'
+                assert all(row['parent'] == process.pid for row in rows), 'session must replace the attempt PID'
+                if name.startswith('session-validation-'):
+                    assert roles == ['validation'], 'validation must precede bus and keyring allocation'
+                elif name.startswith('session-bus-'):
+                    assert roles == ['validation', 'bus'], 'bus failure must precede keyring startup'
+                elif name == 'session-daemon-failure':
+                    assert roles == ['validation', 'bus', 'keyring'], 'daemon failure must precede unlock'
+                else:
+                    assert sum(row.get('unlock_stdin', False) for row in rows) == 1
+                    assert any(row.get('keyring_stopped_with_live_bus') for row in rows), 'bus must outlive keyring teardown'
+                    if name == 'session-unlock-failure':
+                        assert 'worker' not in roles, 'unlock failure must precede worker'
+                    else:
+                        assert roles == ['validation', 'bus', 'keyring', 'unlock', 'worker']
+                        session = next(row for row in rows if row.get('role') == 'worker')
+                        identity = (session['bus'], session['control'])
+                        assert identity not in sessions, 'each attempt needs a distinct bus and keyring directory'
+                        sessions.add(identity)
+                        assert any(row.get('worker_cleaned_with_live_bus') for row in rows), 'worker cleanup needs live services'
+                        if name in ('session-term', 'session-int', 'session-hup'):
+                            assert any(row.get('worker_term') for row in rows), 'signal must reach worker'
+                        else:
+                            assert 'offline-session-only' in stdout
+                        assert 'protected-testnet-platform-ready' not in stdout
+                for pid in {process.pid, *(row['pid'] for row in rows)}:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        pass
+                    else:
+                        raise AssertionError(f'{name}: process {pid} survived session exit')
+                for row in rows:
+                    if 'control' in row:
+                        assert not Path(row['control']).parent.exists(), 'teardown removes owned session state'
+            finally:
+                # A red mutation must also leave no running or unreaped fixture.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+                while True:
+                    try:
+                        os.waitpid(-process.pid, 0)
+                    except ChildProcessError:
+                        break
+            print('ok ' + name)
+if "roots" in selected:
+    driver = root / '.github/scripts/run-testnet-acceptance.sh'
+    script = '''. "$1"
+printf '%s\\n' "$REPO_ROOT" "$storage_root" "$trust_root"
+prepare_legacy_home
+test -f "$STELLAR_AGENT_HOME/.stellar-agent-test-sandbox"
+'''
+    for state in ('off', 'on'):
+        result = subprocess.run(['bash', '-uc', script, 'roots', str(driver)], text=True, capture_output=True,
+                                env={**os.environ, 'MAINNET_WRITE': state, 'STELLAR_AGENT_TEST_KEYRING': 'platform'})
+        assert result.returncode == 0 and not result.stderr, result
+        assert result.stdout.splitlines() == [str(root), str(root / 'target/tmp/test-sandboxes'), str(root / 'target/tmp/browser-trust')]
+    print('ok legacy storage and browser trust roots are available before preparation')
+if "platform-selection" in selected:
+    script = root / '.github/scripts/run-testnet-attempt.sh'
+    for state in ('off', 'on'):
+        for missing in ('SHARE', 'FILTER'):
+            env = dict(os.environ, EXPECTED_REVISION='a' * 40, MAINNET_WRITE=state, SHARE='', FILTER='',
+                       STELLAR_AGENT_ACCEPTANCE_BUNDLE=str(root / 'target/tmp/unset-selection-no-bundle'),
+                       TESTNET_ATTEMPT_DIR=str(root / 'target/tmp/unset-selection-no-attempts'))
+            env.pop(missing, None)
+            result = subprocess.run(['bash', '-u', str(script), '--platform-once'], env=env, text=True, capture_output=True)
+            assert result.returncode == 1 and result.stderr.strip() == 'platform prebuilt prerequisite failed', (missing, result)
+            driver = root / '.github/scripts/run-testnet-acceptance.sh'
+            source = '''. "$1"
+unset "$2"
+mktemp() { printf '%s\\n' 'unexpected bundle allocation' >&2; return 1; }
+run_suite stellar-agent-cli testnet-acceptance,live-platform-keyring platform_provisioning_testnet_acceptance
+'''
+            result = subprocess.run(['bash', '-uc', source, 'selection', str(driver), missing], env={**env, 'STELLAR_AGENT_TEST_KEYRING': 'platform'}, text=True, capture_output=True)
+            assert result.returncode == 1 and result.stderr.strip() == 'platform prebuilt prerequisite failed', (missing, result)
+    print('ok unset platform selection refuses through the prerequisite path')
 if "inventory" in selected:
     with tempfile.TemporaryDirectory() as temporary:
         base = Path(temporary)
@@ -138,8 +346,10 @@ exit "$status"
 if "records" in selected:
     with tempfile.TemporaryDirectory() as temp:
         base = Path(temp)
+        caller = base / "caller"
+        caller.mkdir()
         driver = root / ".github/scripts/run-testnet-acceptance.sh"
-        script = f'. "{driver}"\n' + """
+        script = f'. "{driver}"\nREPO_ROOT="{base}"\n' + """
 run_suite() { echo fixture-log; LAST_SECONDS=7; LAST_SKIPS=2; return 0; }
 LAST_SECONDS=99
 LAST_SKIPS=99
@@ -150,14 +360,15 @@ printf 'seconds:%s skips:%s\\n' "$LAST_SECONDS" "$LAST_SKIPS"
 exit "$status"
 """
         def run(extra):
-            return subprocess.run(["bash"], input=script, cwd=base,
+            return subprocess.run(["bash"], input=script, cwd=caller,
                                   env={**os.environ, **extra}, capture_output=True, text=True)
         environment = dict(os.environ)
         environment.pop("TESTNET_ATTEMPT_DIR", None)
-        result = subprocess.run(["bash"], input=script, cwd=base, env=environment,
+        result = subprocess.run(["bash"], input=script, cwd=caller, env=environment,
                                 capture_output=True, text=True)
         default = base / "target/tmp/testnet-attempts"
         assert (default / "fixture.attempt-1.status").is_file(), "default attempt directory"
+        assert not (caller / "target/tmp/testnet-attempts").exists(), "default attempt directory follows REPO_ROOT"
         assert result.returncode == 0 and (default / "fixture.attempt-1.status").read_text() == "0\n", result
         result = run({"TESTNET_ATTEMPT_DIR": ""})
         assert result.returncode == 0 and (default / "fixture.attempt-2.status").is_file(), "empty override uses the default"
@@ -283,7 +494,7 @@ if "binary" in selected:
             ), f"{test}: binary check must immediately follow keyring installation"
     print("ok binary preconditions precede network access")
     source = (root / ".github/scripts/test-run-testnet-acceptance.sh").read_text()
-    build_check = source.split('  if [ "$want_rc" -eq 0 ]; then\n', 1)[1].split('\n  fi\n}', 1)[0]
+    build_check = source.split('  if [ "$want_rc" -eq 0 ] && [ "$count" -gt 0 ]; then\n', 1)[1].split('\n  fi\n}', 1)[0]
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
         for state, features in (("off", "test-helpers"), ("on", "mainnet-write,test-helpers")):
@@ -445,7 +656,10 @@ if "workflow" in selected:
     installation = ("        timeout-minutes: 5\n"
                     "        run: bash .github/scripts/install-packages.sh "
                     "libudev-dev pkg-config libnss3-tools gnome-keyring dbus\n")
-    assert text.count(installation) == 2, "each job needs the bounded merged package set"
+    assert text.count(installation) == 2, "legacy jobs retain their bounded merged package set"
+    assert text.count("run: bash .github/scripts/install-packages.sh ") == 5
+    assert text.count("run: bash .github/scripts/install-packages.sh libudev-dev pkg-config\n") == 2
+    assert text.count("run: bash .github/scripts/install-packages.sh gnome-keyring dbus\n") == 1
     assert not any("apt-get" in line for line in text.splitlines() if not line.lstrip().startswith("#"))
     assert re.search(r"mainnet_write:\n(?:(?!      \w).*\n)*?        default: true\n", text)
     assert re.search(r"full_run:\n(?:(?!      \w).*\n)*?        default: false\n", text)
@@ -472,8 +686,11 @@ if "workflow" in selected:
             assert output.read_text() == f"environment=offline-maintained\nfeature_state={expected}\n", (epoch, output.read_text())
     guard = "github.event_name != 'schedule' || (vars.TESTNET_SCHEDULE != 'off' && github.ref == 'refs/heads/main')"
     assert f"    if: {guard}\n" in config
+    assert re.findall(r"^  ([a-z0-9-]+):$", text.split('\njobs:\n', 1)[1], re.M) == [
+        "config", "acceptance-1", "acceptance-2", "provider-build", "provider-execution",
+        "platform-build", "platform-execution", "acceptance-complete"]
     jobs = re.findall(r"^  (acceptance-[12]):\n(.*?)(?=^  [a-z].*:\n|\Z)", text, re.M | re.S)
-    assert len(jobs) == 2
+    assert [name for name, _ in jobs] == ["acceptance-1", "acceptance-2"]
     second = "${{ !cancelled() && needs.config.result == 'success' && (" + guard + ") && (needs.acceptance-1.result == 'success' || (inputs.full_run && needs.acceptance-1.result == 'failure')) }}"
     for index, (_, body) in enumerate(jobs, 1):
         assert f"          SHARE: {index}/2\n" in body
@@ -547,8 +764,22 @@ if "workflow" in selected:
         download = next(step for step in execute['steps'] if 'download-artifact@' in step.get('uses', ''))
         assert download['with'] == {'name': 'provider-share-2-${{ github.sha }}-${{ github.run_attempt }}', 'path': '${{ runner.temp }}/provider-preflight'}
         assert '--delegate-provider-preflight' in str(jobs['acceptance-2'])
+        assert '--delegate-provider-preflight' in str(jobs['acceptance-1'])
+        platform_build = jobs['platform-build']
+        platform_run = jobs['platform-execution']
+        assert 'environment' not in platform_build and 'secrets' not in str(platform_build)
+        assert platform_run['environment'] == '${{ needs.config.outputs.environment }}'
+        assert set(platform_run['needs']) == {'config', 'acceptance-2', 'provider-execution', 'platform-build'}
+        assert 'run-testnet-attempt.sh --platform-prebuilt' in str(platform_run)
+        assert not any(word in str(platform_run) for word in ('rust-toolchain', 'rust-cache', 'cargo ', 'run-testnet-acceptance.sh'))
+        assert 'testnet-acceptance,live-platform-keyring platform_provisioning_testnet_acceptance' in (root / '.github/scripts/run-testnet-acceptance.sh').read_text()
+        for job, packages in [('platform-build', 'libudev-dev pkg-config'), ('platform-execution', 'gnome-keyring dbus')]:
+            calls = [step for step in jobs[job]['steps'] if 'install-packages.sh' in step.get('run', '')]
+            assert len(calls) == 1 and calls[0]['timeout-minutes'] == 5
+            assert calls[0]['run'] == 'bash .github/scripts/install-packages.sh ' + packages
+
         complete = jobs['acceptance-complete']
-        assert set(complete['needs']) == {'config', 'acceptance-1', 'acceptance-2', 'provider-build', 'provider-execution'}
+        assert set(complete['needs']) == {'config', 'acceptance-1', 'acceptance-2', 'provider-build', 'provider-execution', 'platform-build', 'platform-execution'}
         assert complete['if'] == f"always() && ({jobs['config']['if']})"
         for event, switch, ref in itertools.product(
                 ['schedule', 'workflow_dispatch'], ['on', 'off'], ['refs/heads/main', 'refs/heads/next']):
@@ -564,17 +795,19 @@ if "workflow" in selected:
                      for name, job in jobs.items()
                      if any(keyring in step.get('env', {}) for step in job.get('steps', []))}
         assert forwarded == {name: ["${{ inputs.keyring || 'headless' }}"] for name in (
-            'acceptance-1', 'acceptance-2', 'provider-build', 'provider-execution')}, forwarded
+            'acceptance-1', 'acceptance-2', 'provider-build', 'provider-execution')} | {name: ['platform'] for name in ('platform-build', 'platform-execution')}, forwarded
         assert 'default: headless' in text
         completion = complete['steps'][0]['run']
-        for results, expected in [('success,' * 4 + 'success', 0), ('success,' * 3 + 'success', 1), ('success,' * 4 + 'failure', 1), ('success,' * 4 + 'skipped', 1)]:
+        for results, expected in [('success,' * 6 + 'success', 0), ('success,' * 5 + 'success', 1), ('success,' * 6 + 'failure', 1), ('success,' * 6 + 'skipped', 1), ('success,' * 6 + 'cancelled', 1)]:
             result = subprocess.run(['bash'], input=completion, env={**os.environ, 'RESULTS': results}, text=True, capture_output=True)
             assert result.returncode == expected, results
         runner = root / '.github/scripts/run-provider-preflight.sh'
         for path in (runner, root / '.github/scripts/run-testnet-acceptance.sh'):
             assert '\n. "$REPO_ROOT/.github/scripts/run-testnet-attempt.sh"\n' in path.read_text(), 'attempt helper must have a literal repository path'
         closure = runner.read_text() + (root / '.github/scripts/run-testnet-attempt.sh').read_text()
-        assert not re.search(r'\bcargo\s+(test|build|check)|run-testnet-acceptance.sh|rust-toolchain|install-packages', closure)
+        assert not re.search(r'\bcargo\s+(test|build|check)|rust-toolchain|install-packages', closure)
+        registry_read = '  python3 - "$ATTEMPT_SCRIPT_DIR/run-testnet-acceptance.sh" <<' + chr(39) + 'PYBUNDLE' + chr(39)
+        assert [line for line in closure.splitlines() if 'run-testnet-acceptance.sh' in line] == [registry_read]
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             artifact = base / 'artifact'
@@ -705,10 +938,189 @@ printf '%s\\n' """ + shlex.quote(json.dumps({'executable': str(binary), 'target'
                 assert 'legacy suites passed; delegated result required' in delegated.stdout
                 assert 'all suites passed' not in delegated.stdout
                 assert 'result: stellar-agent-cli/' + target not in delegated.stdout
-                assert args.read_text().splitlines() == [
-                    'build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features '
-                    + ('mainnet-write,' if state == 'on' else '')
-                    + 'test-helpers --features stellar-agent-network/test-helpers']
+                assert args.read_text() == '', 'delegation alone does not compile a local wallet'
+        # Integration-only artifact selection uses both compiler records and clears operator inputs.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            tools = base / 'tools'
+            tools.mkdir()
+            source_binary = base / 'compiled'
+            source_binary.write_bytes(b'offline compiler artifact')
+            stub = tools / 'cargo'
+            stub.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+assert not any(key.startswith('STELLAR_AGENT_ACCEPTANCE_') for key in os.environ)
+assert pathlib.Path.cwd().resolve() == pathlib.Path(os.environ['FAKE_ROOT']).resolve()
+pathlib.Path(os.environ['FAKE_ARGS']).write_text(' '.join(sys.argv[1:]))
+features = sorted(sys.argv[sys.argv.index('--features') + 1].split(',') + ['test-helpers'])
+rows = [dict(reason='compiler-artifact', executable=os.environ['FAKE_BINARY'], features=features, target=dict(name=name, kind=[kind]), profile=dict(test=test)) for name, kind, test in [('stellar-agent','bin',False),('platform_provisioning_testnet_acceptance','test',True)]]
+mode = os.environ.get('FAKE_MODE','')
+if mode == 'missing-cli': rows.pop(0)
+if mode == 'missing-harness': rows.pop()
+if mode == 'duplicate-cli': rows.append(rows[0])
+if mode == 'duplicate-harness': rows.append(rows[1])
+if mode == 'unit-cli': rows[0]['profile']['test'] = True
+if mode == 'features': rows[0]['features'] = []
+for row in rows: print(json.dumps(row))
+''')
+            stub.chmod(0o700)
+            revision = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+            for state in ('off', 'on'):
+                for mode in ('', 'missing-cli', 'missing-harness', 'duplicate-cli', 'duplicate-harness', 'unit-cli', 'features', 'revision'):
+                    bundle = base / (state + '-' + (mode or 'success'))
+                    args = base / 'args'
+                    args.write_text('')
+                    env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
+                               STELLAR_AGENT_ACCEPTANCE_BUNDLE=str(bundle),
+                               STELLAR_AGENT_ACCEPTANCE_OWNER_SEED='offline-environment-sentinel',
+                               EXPECTED_REVISION='0' * 40 if mode == 'revision' else revision,
+                               MAINNET_WRITE=state, SHARE='1/2', FILTER='platform_provisioning_testnet_acceptance',
+                               STELLAR_AGENT_TEST_KEYRING='platform', FAKE_ARGS=str(args),
+                               FAKE_BINARY=str(source_binary), FAKE_MODE=mode, FAKE_ROOT=str(root))
+                    result = subprocess.run(['bash', str(root / '.github/scripts/run-testnet-acceptance.sh'), '--build-platform-provisioning'], env=env, text=True, capture_output=True)
+                    assert (result.returncode == 0) == (mode == ''), (state, mode, result)
+                    if mode == 'revision':
+                        assert args.read_text() == '', 'wrong checkout refuses before compiling'
+                        continue
+                    features = ('mainnet-write,' if state == 'on' else '') + 'testnet-acceptance,live-platform-keyring'
+                    assert args.read_text() == f'test -p stellar-agent-cli --no-default-features --features {features} --test platform_provisioning_testnet_acceptance --no-run --message-format=json'
+                    assert 'offline-environment-sentinel' not in result.stdout + result.stderr
+                    if mode == '':
+                        manifest = json.loads((bundle / 'manifest.json').read_text())
+                        assert manifest['revision'] == revision and manifest['mainnet_write'] == (state == 'on')
+                        for role in ('cli', 'harness'):
+                            artifact = bundle / manifest[role]['path']
+                            assert artifact.read_bytes() == source_binary.read_bytes()
+                            assert manifest[role]['sha256'] == hashlib.sha256(artifact.read_bytes()).hexdigest()
+                outside_bundle = base / ('outside-' + state)
+                outside_env = dict(env, STELLAR_AGENT_ACCEPTANCE_BUNDLE=outside_bundle.name,
+                                   EXPECTED_REVISION=revision, FAKE_MODE='')
+                outside = subprocess.run(['bash', str(root / '.github/scripts/run-testnet-acceptance.sh'), '--build-platform-provisioning'],
+                                         cwd=base, env=outside_env, text=True, capture_output=True)
+                assert outside.returncode == 0 and (outside_bundle / 'manifest.json').is_file(), outside
+                slashless_bundle = base / ('slashless-' + state)
+                slashless_env = dict(outside_env, STELLAR_AGENT_ACCEPTANCE_BUNDLE=str(slashless_bundle))
+                slashless = subprocess.run(['bash', 'run-testnet-acceptance.sh', '--build-platform-provisioning'],
+                                           cwd=root / '.github/scripts', env=slashless_env, text=True, capture_output=True)
+                assert slashless.returncode == 0 and (slashless_bundle / 'manifest.json').is_file(), slashless
+        # Cargo-free platform artifact execution: the fake harness is offline evidence only.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            artifact = base / 'bundle'
+            artifact.mkdir()
+            count = base / 'calls'
+            harness = artifact / 'platform-provisioning'
+            harness.write_text("""#!/usr/bin/env python3
+import os, pathlib, sys
+assert pathlib.Path(os.environ['STELLAR_AGENT_ACCEPTANCE_BUNDLE']).is_absolute()
+assert pathlib.Path(os.environ['STELLAR_AGENT_ACCEPTANCE_CLI']).is_absolute()
+if os.environ.get('FAKE_ROOT'):
+    assert pathlib.Path.cwd().resolve() == pathlib.Path(os.environ['FAKE_ROOT']).resolve()
+count = pathlib.Path(os.environ['FAKE_CALLS'])
+with count.open('a') as output: output.write('call\\n')
+mode = os.environ['FAKE_MODE']
+if mode == 'retry' and len(count.read_text().splitlines()) > 1: mode = 'pass'
+if mode == 'pass': print('{"evidence":"protected-testnet-platform-ready"}')
+if mode == 'skip': print('SKIP unavailable')
+passed = 0 if mode in ('zero', 'retry', 'fail') else 1
+failed = 1 if mode in ('retry', 'fail') else 0
+print(f'test result: ok. {passed} passed; {failed} failed; 0 ignored; 0 measured;')
+sys.exit(failed)
+""")
+            harness.chmod(0o700)
+            child = artifact / 'stellar-agent'
+            child.write_bytes(harness.read_bytes())
+            script = root / '.github/scripts/run-testnet-attempt.sh'
+            for state in ('off', 'on'):
+                manifest = dict(schema=1, revision='a' * 40, mainnet_write=state == 'on',
+                                target='x86_64-unknown-linux-gnu', test_features=['live-platform-keyring', 'test-helpers', 'testnet-acceptance'],
+                                share='1/2', filter='', selected=True,
+                                cli=dict(path=child.name, sha256=hashlib.sha256(child.read_bytes()).hexdigest()),
+                                harness=dict(path=harness.name, sha256=hashlib.sha256(harness.read_bytes()).hexdigest()))
+                for mode, status, attempts in [('pass', 0, 1), ('zero', 2, 1), ('skip', 1, 2), ('fail', 1, 2), ('retry', 1, 2)]:
+                    count.write_text('')
+                    records = base / (state + mode)
+                    (artifact / 'manifest.json').write_text(json.dumps(manifest))
+                    env = dict(os.environ, EXPECTED_REVISION='a' * 40, MAINNET_WRITE=state,
+                               SHARE='1/2', FILTER='', STELLAR_AGENT_ACCEPTANCE_BUNDLE=str(artifact),
+                               TESTNET_ATTEMPT_DIR=str(records), RETRY_COOLDOWN='0', FAKE_MODE=mode,
+                               FAKE_CALLS=str(count), FAKE_ROOT=str(root))
+                    result = subprocess.run(['bash', str(script), '--platform-prebuilt'], env=env, text=True, capture_output=True)
+                    assert result.returncode == status, (mode, result)
+                    assert len(list(records.glob('*.status'))) == attempts
+                    assert len(count.read_text().splitlines()) == attempts
+                    assert not list(records.glob('platform-output.*')), 'raw output logs must be removed after every outcome'
+                    if mode == 'retry':
+                        assert sorted(path.read_text() for path in records.glob('*.status')) == ['0\n', '1\n']
+                # Relative paths from outside the checkout and slashless runs from .github/scripts both work.
+                (artifact / 'manifest.json').write_text(json.dumps(manifest))
+                outside_records = base / f'outside-{state}'
+                outside_env = dict(env, STELLAR_AGENT_ACCEPTANCE_BUNDLE=artifact.name,
+                                   TESTNET_ATTEMPT_DIR=outside_records.name, FAKE_MODE='pass')
+                count.write_text('')
+                outside = subprocess.run(['bash', str(script), '--platform-prebuilt'],
+                                         cwd=base, env=outside_env, text=True, capture_output=True)
+                assert outside.returncode == 0, outside
+                assert len(list(outside_records.glob('*.status'))) == 1
+                assert not list(outside_records.glob('platform-output.*'))
+                slashless_records = base / f'slashless-{state}'
+                slashless_env = dict(env, STELLAR_AGENT_ACCEPTANCE_BUNDLE=str(artifact),
+                                     TESTNET_ATTEMPT_DIR=str(slashless_records), FAKE_MODE='pass')
+                count.write_text('')
+                slashless = subprocess.run(['bash', 'run-testnet-attempt.sh', '--platform-prebuilt'],
+                                           cwd=root / '.github/scripts', env=slashless_env, text=True, capture_output=True)
+                assert slashless.returncode == 0, slashless
+                assert len(list(slashless_records.glob('*.status'))) == 1
+                assert not list(slashless_records.glob('platform-output.*'))
+                # The local bundle belongs to one attempt, including a failed build.
+                local_script = '''. "$1"
+build_platform_provisioning() {
+  printf '%s\\n' "$STELLAR_AGENT_ACCEPTANCE_BUNDLE" > "$FAKE_BUNDLE_LOG"
+  cp -a "$FAKE_BUNDLE_SOURCE/." "$STELLAR_AGENT_ACCEPTANCE_BUNDLE/"
+  [ "$FAKE_MODE" != build-fail ]
+}
+run_suite stellar-agent-cli testnet-acceptance,live-platform-keyring platform_provisioning_testnet_acceptance
+'''
+                for mode, status in [('pass', 0), ('fail', 1), ('build-fail', 3)]:
+                    (artifact / 'manifest.json').write_text(json.dumps(manifest))
+                    bundle_log = base / f'owned-bundle-{state}-{mode}'
+                    local_records = base / f'local-{state}-{mode}'
+                    local_env = dict(env, TESTNET_ATTEMPT_DIR=str(local_records), FAKE_MODE=mode,
+                                     FAKE_BUNDLE_SOURCE=str(artifact), FAKE_BUNDLE_LOG=str(bundle_log),
+                                     STELLAR_AGENT_TEST_KEYRING='platform', TMPDIR=str(base))
+                    result = subprocess.run(['bash', '-uc', local_script, 'local', str(root / '.github/scripts/run-testnet-acceptance.sh')], env=local_env, text=True, capture_output=True)
+                    assert result.returncode == status, (mode, result)
+                    assert not Path(bundle_log.read_text().strip()).exists(), 'attempt bundle must be removed'
+                    assert not list(local_records.glob('platform-output.*')), 'single-attempt logs must be removed'
+                    if mode != 'build-fail':
+                        assert local_records.is_dir(), 'platform-once must create a missing attempt directory'
+                # Empty selection means all suites; missing selection never means empty.
+                manifest['share'] = ''
+                (artifact / 'manifest.json').write_text(json.dumps(manifest))
+                once_records = base / f'once-{state}'
+                empty_env = dict(env, SHARE='', FILTER='', TESTNET_ATTEMPT_DIR=str(once_records), FAKE_MODE='pass')
+                result = subprocess.run(['bash', str(script), '--platform-once'], env=empty_env, text=True, capture_output=True)
+                assert result.returncode == 0, result
+                assert once_records.is_dir() and not list(once_records.glob('platform-output.*'))
+                for missing in ('SHARE', 'FILTER'):
+                    absent = dict(empty_env)
+                    absent.pop(missing)
+                    count.write_text('')
+                    result = subprocess.run(['bash', str(script), '--platform-once'], env=absent, text=True, capture_output=True)
+                    assert result.returncode == 1 and not count.read_text(), (missing, result)
+                manifest['share'] = '1/2'
+                for field in ('revision', 'mainnet_write', 'share', 'filter', 'selected'):
+                    invalid = dict(manifest)
+                    invalid[field] = not manifest[field] if isinstance(manifest[field], bool) else 'wrong'
+                    (artifact / 'manifest.json').write_text(json.dumps(invalid))
+                    count.write_text('')
+                    result = subprocess.run(['bash', str(script), '--platform-prebuilt'], env=env, text=True, capture_output=True)
+                    assert result.returncode != 0 and not count.read_text(), field
+                manifest['cli']['sha256'] = '0' * 64
+                (artifact / 'manifest.json').write_text(json.dumps(manifest))
+                result = subprocess.run(['bash', str(script), '--platform-prebuilt'], env=env, text=True, capture_output=True)
+                assert result.returncode != 0 and not count.read_text()
+        print('ok platform prebuilt mandatory attempts, feature states and artifact refusal')
         print('ok acceptance_driver_registers_provider_preflight')
     acceptance_driver_registers_provider_preflight()
     print("ok run form, Monday parity, share conditions and config consumers")
@@ -733,11 +1145,11 @@ with tempfile.TemporaryDirectory() as temporary:
     for args in (["--case"], ["--case", "unknown"], ["--case", "payment", "extra"], ["payment"], ["--other", "payment"]):
         result = subprocess.run(["bash", str(script), *args], capture_output=True, text=True)
         assert result.returncode == 2 and "usage:" in result.stderr and not result.stdout, (args, result)
-    for name in ("payment", "workflow", "binary", "records", "inventory", "attempts", "parser", None):
+    for name in ("payment", "workflow", "binary", "records", "inventory", "roots", "platform-selection", "session-normal", "session-term", "session-int", "session-hup", "session-worker-failure", "session-validation-refusal", "session-validation-marker", "session-unlock-failure", "session-daemon-failure", "session-teardown-failure", "session-bus-failure", "session-bus-timeout", "attempts", "parser", None):
         args = [] if name is None else ["--case", name]
         result = subprocess.run(["bash", str(script), *args], capture_output=True, text=True)
         expected = ("parser\n" if name == "parser" else
-                    f"contracts:{name}\n" if name in ("payment", "workflow", "binary", "records", "inventory") else
+                    f"contracts:{name}\n" if name in ("payment", "workflow", "binary", "records", "inventory", "roots", "platform-selection", "session-normal", "session-term", "session-int", "session-hup", "session-worker-failure", "session-validation-refusal", "session-validation-marker", "session-unlock-failure", "session-daemon-failure", "session-teardown-failure", "session-bus-failure", "session-bus-timeout") else
                     "contracts:\nparser\nattempts\n")
         assert result.returncode == 0 and result.stdout == expected, (args, result.stdout, result.stderr)
 print("ok strict argument parser and routing")
@@ -1137,17 +1549,20 @@ if [ "${1:-}" = --case ] && [ "$2" = attempts ]; then
 fi
 # (g) Run the real registry through every share and compare ordered targets.
 selection_case() {
-  local share="$1" filter="$2" want_rc="$3" state="${4:-off}" index crate target expected='' actual out rc count=0
+  local share="$1" filter="$2" want_rc="$3" state="${4:-off}" delegation="${5:-}" needs_platform=0 index crate target expected='' actual out rc count=0
   : > "$STUB/args"; : > "$STUB/sleeps"; : > "$STUB/summary"
   for index in "${!SUITES[@]}"; do
     read -r crate _ target <<< "${SUITES[$index]}"
     if [ -n "$share" ] && [ "$((index % ${share#*/}))" -ne "$((${share%/*} - 1))" ]; then continue; fi
     [[ "$crate/$target" == *"$filter"* ]] || continue
+    if [ -n "$delegation" ] && [[ "$target" = provider_preflight_testnet_acceptance || "$target" = platform_provisioning_testnet_acceptance ]]; then continue; fi
+    if [ "$target" = platform_provisioning_testnet_acceptance ]; then needs_platform=1; fi
     expected="${expected}${target} "
     count=$((count + 1))
   done
+  if [ "$needs_platform" -eq 1 ]; then want_rc=2; expected=''; count=0; fi
   out=$(SHARE="$share" FILTER="$filter" MAINNET_WRITE="$state" STUB_MODE=pass \
-    PATH="$STUB:$PATH" GITHUB_STEP_SUMMARY="$STUB/summary" bash "$DRIVER" 2>&1)
+    PATH="$STUB:$PATH" GITHUB_STEP_SUMMARY="$STUB/summary" bash "$DRIVER" ${delegation:+"$delegation"} 2>&1)
   rc=$?
   actual=$(awk '{ for (i=1; i<=NF; i++) if ($i == "--test") printf "%s ", $(i+1) }' "$STUB/args")
   if [ "$rc" -eq "$want_rc" ] && [ "$actual" = "$expected" ] \
@@ -1158,7 +1573,7 @@ selection_case() {
   else
     fail "(g) share $share filter '$filter': exit $rc, targets '$actual', expected '$expected'; $out"
   fi
-  if [ "$want_rc" -eq 0 ]; then
+  if [ "$want_rc" -eq 0 ] && [ "$count" -gt 0 ]; then
     local features=test-helpers
     [ "$state" != on ] || features=mainnet-write,test-helpers
     local expected_build="build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features $features --features stellar-agent-network/test-helpers"
@@ -1173,7 +1588,12 @@ for denominator in 2 3; do
     selection_case "$numerator/$denominator" "$NO_MATCH" 2
   done
 done
-selection_case '' '' 0
+selection_case '' '' 2
+for state in off on; do
+  selection_case '' '' 0 "$state" --delegate-provider-preflight
+  selection_case 1/2 platform_provisioning_testnet_acceptance 0 "$state" --delegate-provider-preflight
+  selection_case 1/2 platform_provisioning_testnet_acceptance 2 "$state"
+done
 # acceptance_driver_registers_provider_preflight: appended target follows normal selection.
 for state in off on; do
   selection_case '' provider_preflight_testnet_acceptance 0 "$state"
@@ -1335,6 +1755,7 @@ stellar-agent-approval-remote mainnet_presence_browser_acceptance fixture
 stellar-agent-approval-remote remote_approval_browser_testnet_acceptance fixture
 stellar-agent-approval-remote rule_proposal_remote_browser_testnet_acceptance fixture
 stellar-agent-cli provider_preflight_testnet_acceptance no-keyring
+stellar-agent-cli platform_provisioning_testnet_acceptance native-capable
 MATRIX
 )
 while read -r crate target expected; do
@@ -1371,7 +1792,7 @@ if [ "${STELLAR_AGENT_TEST_KEYRING-}" = platform ]; then
     next=''
     case "$arg" in -p) next=crate ;; --test) next=target ;; esac
   done
-  # Independent expected matrix: only these seven CLI targets are native.
+  # Independent expected matrix: these eight CLI targets are native-capable; protected execution is delegated below.
   want_native=0
   case "$suite_crate/$target" in
     stellar-agent-cli/claim_testnet_acceptance) want_native=1 ;;
@@ -1381,6 +1802,7 @@ if [ "${STELLAR_AGENT_TEST_KEYRING-}" = platform ]; then
     stellar-agent-cli/profile_init_enroll_signer_testnet_acceptance) want_native=1 ;;
     stellar-agent-cli/smart_account_execute_testnet_acceptance) want_native=1 ;;
     stellar-agent-cli/cap85_external_ref_cli_testnet_acceptance) want_native=1 ;;
+    stellar-agent-cli/platform_provisioning_testnet_acceptance) want_native=1 ;;
   esac
   got_native=0
   case "$*" in *live-platform-keyring*) got_native=1 ;; esac
@@ -1396,15 +1818,15 @@ for mainnet_write in off on; do
     if [ "$keyring" = platform ]; then
       out=$(env -u STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING PATH="$STUB:$PATH" \
         STELLAR_AGENT_TEST_KEYRING=platform MAINNET_WRITE="$mainnet_write" FILTER='' SHARE="$share" \
-        PACE=0 RETRY_COOLDOWN=0 BROWSER_RETRY_COOLDOWN=0 bash "$DRIVER" 2>&1)
+        PACE=0 RETRY_COOLDOWN=0 BROWSER_RETRY_COOLDOWN=0 bash "$DRIVER" --delegate-provider-preflight 2>&1)
     else
       out=$(env -u STELLAR_AGENT_TEST_KEYRING -u STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING \
         PATH="$STUB:$PATH" STELLAR_AGENT_TEST_KEYRING=headless MAINNET_WRITE="$mainnet_write" FILTER='' SHARE="$share" \
-        PACE=0 RETRY_COOLDOWN=0 BROWSER_RETRY_COOLDOWN=0 bash "$DRIVER" 2>&1)
+        PACE=0 RETRY_COOLDOWN=0 BROWSER_RETRY_COOLDOWN=0 bash "$DRIVER" --delegate-provider-preflight 2>&1)
     fi
     rc=$?
-    expected=62
-    case "$share" in 1/2) expected=31 ;; 2/2) expected=31 ;; esac
+    expected=61
+    case "$share" in 1/2) expected=31 ;; 2/2) expected=30 ;; esac
     labels=$(printf '%s\n' "$out" | grep -c '^::group::.* \[storage=')
     if [ "$rc" -eq 0 ] && [ "$labels" -eq "$expected" ]; then
       pass "(j) every suite receives labelled storage and the selected permit/features: $mainnet_write $keyring ${share:-all}"
