@@ -760,7 +760,11 @@ omits the binding triple.
 | --- | --- | --- | --- |
 | `chain_id` | string | yes | |
 | `account_id` | string | yes | G-strkey, or M-strkey whose G base account is read; the response echoes the address as given. |
-| `assets` | array | no | Each entry `{ "code": "USDC", "issuer": "GA5Z..." }`. Empty/absent returns native XLM only. |
+| `assets` | array | no | Each entry `{ "code": "USDC", "issuer": "GA5Z..." }`. Empty/absent returns native XLM only. At most 100 entries, including repeats; excess entries return protocol `invalid_params`. |
+
+Admission precedes account, count, and asset validation. Policy Deny can refuse a read;
+RequireApproval proceeds without publishing an approval. Fetch failures use tool-error envelopes.
+Account reads accept each requested ledger key at most once. Native trustline entries, substituted accounts or assets, and unrequested, duplicate, or conflicting entries return `network.rpc_response_malformed`.
 
 In each returned `balances` entry, `asset.asset_type` is `native`,
 `credit_alphanum4`, or `credit_alphanum12`. Credit assets carry `asset.code`
@@ -878,11 +882,14 @@ byte-match the presented `envelope_xdr` returns `simulation.divergence`.
 | `stellar_fee_stats` | Fetch classic and Soroban inclusion-fee distributions for fee estimation. | Read-only. |
 
 Arguments: `chain_id`, and an optional `rpc_url` override.
-The tool accepts `rpc_url` only when its scheme, host, and port equal those of an endpoint the active profile configures: `rpc_url`, `secondary_rpc_url`, or `oracle_provider_url`.
+The tool accepts `rpc_url` only when its scheme, host, and effective port equal those of an endpoint the active security profile configures: `rpc_url`, `secondary_rpc_url`, or `oracle_provider_url`.
 The path may differ.
 Any other value, or one with embedded credentials, refuses with `invalid_params`, naming the rule and never the URL.
-The primary credential goes only to a value equal to the profile's `rpc_url`.
-Without `rpc_url`, the tool reads the profile's own endpoint.
+The primary credential goes only to a URL byte-identical to the stored primary `rpc_url`.
+Same-origin path, query, port-spelling, or case changes receive no credential and open no provider keyring entry.
+Secondary and oracle URLs do not acquire those roles' credentials.
+Without `rpc_url`, the tool reads the context's selected endpoint with its existing primary binding.
+An HTTP 401 or 403 answer returns `network.rpc_credential_refused`.
 
 ## Smart-account rules
 

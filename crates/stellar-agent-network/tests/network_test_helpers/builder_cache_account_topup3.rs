@@ -336,15 +336,11 @@ async fn fetch_account_ed25519_signed_payload_signer_produces_correct_type() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the RPC returns a trustline entry with `TrustLineAsset::Native`,
-/// `project_trustline_entry` must produce a `BalanceView` with
-/// `asset.asset_type` `AssetType::Native`, `asset.code` `None`, and
-/// `asset.issuer` `None`.
-///
-/// The Stellar protocol does not create native trustlines in normal operation,
-/// but the XDR schema permits it.  The `TrustLineAsset::Native` arm in
-/// `project_trustline_entry` handles it defensively.
+/// `fetch_account` must refuse the response with `network.rpc_response_malformed`
+/// because native XLM balances come only from the account entry and never from
+/// a trustline.
 #[tokio::test]
-async fn fetch_account_native_trustline_asset_produces_native_balance_view() {
+async fn fetch_account_native_trustline_asset_returns_rpc_response_malformed() {
     use stellar_agent_network::builder::Asset;
 
     let mock_server = MockServer::start().await;
@@ -405,41 +401,17 @@ async fn fetch_account_native_trustline_asset_produces_native_balance_view() {
         .await;
 
     let client = StellarRpcClient::new(&mock_server.uri()).expect("mock server URL must be valid");
-    // Pass Asset::Native as a trustline key to trigger the native trustline lookup.
-    let view = fetch_account(&client, FUNDED_ADDRESS, &[Asset::Native])
+    let err = fetch_account(&client, FUNDED_ADDRESS, &[Asset::Native])
         .await
-        .expect("fetch_account must succeed with native trustline asset");
+        .expect_err("fetch_account must refuse a native trustline entry as malformed");
 
-    // balances[0] is the native XLM balance from the account entry.
-    // balances[1] should be the native trustline entry produced by project_trustline_entry.
-    assert_eq!(
-        view.balances.len(),
-        2,
-        "native account balance + native trustline must both be present"
-    );
-    let tl_balance_view = &view.balances[1];
-    assert_eq!(
-        tl_balance_view.asset.asset_type,
-        stellar_agent_network::AssetType::Native,
-        "TrustLineAsset::Native must project to AssetType::Native"
-    );
-    assert!(
-        tl_balance_view.asset.code.is_none(),
-        "TrustLineAsset::Native must have no code"
-    );
-    assert!(
-        tl_balance_view.asset.issuer.is_none(),
-        "TrustLineAsset::Native must have no issuer"
-    );
-    assert_eq!(
-        tl_balance_view.balance, "1.0000000",
-        "native trustline balance must be 1.0000000 XLM (10_000_000 stroops)"
-    );
-    // limit = i64::MAX stroops
-    assert!(
-        tl_balance_view.limit.is_some(),
-        "native trustline must have a limit"
-    );
+    assert_eq!(err.code(), "network.rpc_response_malformed");
+    assert!(matches!(
+        err,
+        stellar_agent_core::error::WalletError::Network(
+            stellar_agent_core::error::NetworkError::RpcResponseMalformed { ref method, .. }
+        ) if method == "getLedgerEntries"
+    ));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

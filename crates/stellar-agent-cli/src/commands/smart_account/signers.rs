@@ -3795,13 +3795,13 @@ mod tests {
                     let key = &body["params"]["keys"][0];
                     match LedgerKey::from_xdr_base64(key.as_str().unwrap(), Limits::none()).unwrap()
                     {
-                        LedgerKey::Account(_) => {
-                            let source = stellar_strkey::ed25519::PublicKey(
-                                ed25519_dalek::SigningKey::from_bytes(&OVERRIDE_SIGNER_SEED)
-                                    .verifying_key()
-                                    .to_bytes(),
-                            )
-                            .to_string();
+                        LedgerKey::Account(key_account) => {
+                            let stellar_xdr::AccountId(
+                                stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(
+                                    bytes,
+                                )),
+                            ) = key_account.account_id;
+                            let source = stellar_strkey::ed25519::PublicKey(bytes).to_string();
                             serde_json::json!({"entries": [{"key": key, "xdr": account_entry_xdr_with_seq(&source, 100_000_000, 0, 100), "lastModifiedLedgerSeq": 100}], "latestLedger": 1000})
                         }
                         LedgerKey::ContractData(_) => {

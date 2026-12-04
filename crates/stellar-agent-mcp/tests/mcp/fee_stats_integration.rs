@@ -59,9 +59,9 @@ fn testnet_profile_with_rpc(rpc_url: &str) -> Profile {
 /// Builds a mainnet profile with `engine = Noop` and the given RPC URL.
 ///
 /// Explicitly sets `Noop` so `WalletServer::new` succeeds without a signed
-/// policy file on disk.  `stellar_fee_stats` is a read-only tool; the policy
-/// gate allows read-only tools unconditionally, but `build_policy_engine` must
-/// still be able to construct the engine from the profile.
+/// policy file on disk. The Noop policy engine admits this read; configured
+/// policy engines can deny read-only tools. `build_policy_engine` must still
+/// be able to construct the engine from the profile.
 fn mainnet_profile_with_rpc(rpc_url: &str) -> Profile {
     Profile::builder_mainnet(rpc_url, "svc", "acct", "n-svc", "n-acct")
         .with_noop_engine()
@@ -75,6 +75,248 @@ fn call_result_text(result: &rmcp::model::CallToolResult) -> &str {
         .and_then(|content| content.as_text())
         .map(|text| text.text.as_str())
         .unwrap_or("")
+}
+
+#[tokio::test]
+#[serial]
+async fn stellar_fee_stats_uses_context_transport_routes() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    for (rpc, ledger) in [(&primary, 111), (&secondary, 222)] {
+        let mut result = fee_stats_result();
+        result["latestLedger"] = serde_json::json!(ledger);
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(result))
+            .mount(rpc)
+            .await;
+    }
+    let mut profile = testnet_profile_with_rpc("https://read.example.invalid/default");
+    profile.secondary_rpc_url = Some("https://second.example.invalid/configured".into());
+    let server = WalletServer::new_with_selection_and_routes_for_test(
+        profile,
+        stellar_agent_core::profile::name::ProfileNameSource::Flag,
+        home.path(),
+        &[
+            ("read.example.invalid", &primary.uri()),
+            ("second.example.invalid", &secondary.uri()),
+        ],
+    )
+    .unwrap();
+    for (input, ledger) in [
+        (None, 111),
+        (Some("https://second.example.invalid/override?q=1"), 222),
+    ] {
+        let result = server
+            .call_stellar_fee_stats(StellarFeeStatsArgs {
+                chain_id: "stellar:testnet".into(),
+                rpc_url: input.map(str::to_owned),
+            })
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", call_result_text(&result));
+        let payload: serde_json::Value = serde_json::from_str(call_result_text(&result)).unwrap();
+        assert_eq!(payload["data"]["latest_ledger"], ledger);
+    }
+    for rpc in [&primary, &secondary] {
+        let requests = rpc.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["method"], "getFeeStats");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn stellar_fee_stats_errors_use_shared_envelope() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    for malformed in [false, true] {
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let response = if malformed {
+                let mut result = fee_stats_result();
+                result["inclusionFee"]["p95"] = serde_json::json!("DO-NOT-ECHO");
+                serde_json::json!({"jsonrpc":"2.0", "id":body["id"], "result":result})
+            } else {
+                serde_json::json!({"jsonrpc":"2.0", "id":body["id"], "error":{"code":-32603,
+                    "message":"failed https://user:DO-NOT-ECHO@read.example/private?token=DO-NOT-ECHO"}})
+            };
+            wiremock::ResponseTemplate::new(200).set_body_json(response)
+        }).mount(&rpc).await;
+        let server = WalletServer::new(testnet_profile_with_rpc(&rpc.uri())).unwrap();
+        let result = server
+            .call_stellar_fee_stats(StellarFeeStatsArgs {
+                chain_id: "stellar:testnet".into(),
+                rpc_url: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let text = call_result_text(&result);
+        assert!(!text.contains("DO-NOT-ECHO"), "{text}");
+        let payload: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            payload["error"]["code"],
+            if malformed {
+                "network.rpc_response_malformed"
+            } else {
+                "network.rpc_unreachable"
+            }
+        );
+        assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn balance_fee_read_admission_precedes_inputs() {
+    use crate::common::policy_mock::MockPolicyEngine;
+    use std::sync::Arc;
+    use stellar_agent_core::profile::ProtectionSetting;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    for protected in [false, true] {
+        let mut builder =
+            Profile::builder_testnet("svc", "acct", "n-svc", "n-acct").with_noop_engine();
+        if protected {
+            builder = builder.protections(ProtectionSetting::MainnetEquivalent);
+        }
+        let mut server = WalletServer::new(builder.build()).unwrap();
+        server.set_policy_engine_for_test(Arc::new(MockPolicyEngine::deny_no_matching_rule()));
+        for chain in ["stellar:mainnet", "stellar:testnet"] {
+            let before = stellar_agent_network::client::constructions_on_this_thread();
+            let result = server
+                .call_stellar_fee_stats(StellarFeeStatsArgs {
+                    chain_id: chain.into(),
+                    rpc_url: Some("DO-NOT-ECHO %%".into()),
+                })
+                .await;
+            if chain == "stellar:mainnet" {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+                assert!(error.message.contains("chain_id"));
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.is_error, Some(true));
+                let payload: serde_json::Value =
+                    serde_json::from_str(call_result_text(&result)).unwrap();
+                assert_eq!(payload["error"]["code"], "policy.deny.no_matching_rule");
+            }
+            assert_eq!(
+                stellar_agent_network::client::constructions_on_this_thread(),
+                before
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[serial(keyring)]
+#[serial]
+async fn balance_fee_endpoint_binding_matrix() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use stellar_agent_core::profile::schema::{
+        KeyringEntryRef, PrimaryProviderRecord, RpcCredentialPlacement,
+    };
+    use stellar_agent_test_support::keyring_mock;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    const VALUE: &str = "synthetic-read-credential";
+    for placement in [
+        RpcCredentialPlacement::Header {
+            name: "X-API-Key".into(),
+        },
+        RpcCredentialPlacement::Query {
+            name: "apikey".into(),
+        },
+        RpcCredentialPlacement::Path {},
+    ] {
+        let primary = MockServer::start().await;
+        let secondary = MockServer::start().await;
+        for (rpc, ledger) in [(&primary, 111), (&secondary, 222)] {
+            let mut result = fee_stats_result();
+            result["latestLedger"] = serde_json::json!(ledger);
+            Mock::given(method("POST"))
+                .respond_with(EchoIdResponder::new(result))
+                .mount(rpc)
+                .await;
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let entry = KeyringEntryRef::new("read-binding", "primary");
+        keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+            &entry.service,
+            &entry.account,
+            Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            }),
+        )])
+        .unwrap();
+        keyring_core::Entry::new(&entry.service, &entry.account)
+            .unwrap()
+            .set_password(VALUE)
+            .unwrap();
+        let mut profile = testnet_profile_with_rpc(&primary.uri());
+        profile.secondary_rpc_url = Some(secondary.uri());
+        let mut providers = stellar_agent_core::profile::schema::Providers::default();
+        providers.primary = Some(
+            PrimaryProviderRecord::new("Primary", "127.0.0.1")
+                .with_credential(entry, placement.clone()),
+        );
+        profile.providers = Some(providers);
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_policy_engine_for_test(Arc::new(
+            crate::common::policy_mock::MockPolicyEngine::require_approval(),
+        ));
+        for (input, ledger, credential) in [
+            (None, 111, true),
+            (Some(primary.uri()), 111, true),
+            (Some(format!("{}/changed?q=1", primary.uri())), 111, false),
+            (Some(secondary.uri()), 222, false),
+        ] {
+            let before = reads.load(Ordering::SeqCst);
+            let result = server
+                .call_stellar_fee_stats(StellarFeeStatsArgs {
+                    chain_id: "stellar:testnet".into(),
+                    rpc_url: input,
+                })
+                .await
+                .unwrap();
+            assert_ne!(result.is_error, Some(true));
+            let payload: serde_json::Value =
+                serde_json::from_str(call_result_text(&result)).unwrap();
+            assert_eq!(payload["data"]["latest_ledger"], ledger);
+            assert_eq!(
+                reads.load(Ordering::SeqCst) - before,
+                usize::from(credential)
+            );
+            let requests = if ledger == 111 {
+                primary.received_requests().await.unwrap()
+            } else {
+                secondary.received_requests().await.unwrap()
+            };
+            let request = requests.last().unwrap();
+            let sent = match &placement {
+                RpcCredentialPlacement::Header { name } => request
+                    .headers
+                    .get(name.as_str())
+                    .is_some_and(|v| v == VALUE),
+                RpcCredentialPlacement::Query { name } => request
+                    .url
+                    .query_pairs()
+                    .any(|(key, value)| key == *name && value == VALUE),
+                RpcCredentialPlacement::Path {} => request.url.path().contains(VALUE),
+                _ => panic!("unsupported fixture placement"),
+            };
+            assert_eq!(sent, credential);
+        }
+    }
 }
 
 #[tokio::test]
@@ -128,17 +370,30 @@ async fn stellar_fee_stats_mainnet_read_only_succeeds() {
         .mount(&mock_server)
         .await;
 
-    let server =
-        WalletServer::new(mainnet_profile_with_rpc(&mock_server.uri())).expect("WalletServer::new");
-    let result = server
-        .call_stellar_fee_stats(StellarFeeStatsArgs {
-            chain_id: "stellar:mainnet".to_owned(),
-            rpc_url: None,
-        })
-        .await
-        .expect("mainnet read-only fee stats call should succeed");
+    for protected in [false, true] {
+        let profile = if protected {
+            Profile::builder_mainnet(mock_server.uri(), "svc", "acct", "n-svc", "n-acct")
+                .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+                .with_noop_engine()
+                .build()
+        } else {
+            mainnet_profile_with_rpc(&mock_server.uri())
+        };
+        let server = WalletServer::new(profile).expect("WalletServer::new");
+        let result = server
+            .call_stellar_fee_stats(StellarFeeStatsArgs {
+                chain_id: "stellar:mainnet".to_owned(),
+                rpc_url: None,
+            })
+            .await
+            .expect("mainnet read-only fee stats call should succeed");
 
-    assert_ne!(result.is_error, Some(true));
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(call_result_text(&result)).unwrap()["data"]["latest_ledger"],
+            12345
+        );
+    }
 }
 
 #[tokio::test]

@@ -48,7 +48,7 @@ impl Respond for FeeStatsRpc {
     }
 }
 
-async fn start_fee_stats_rpc(latest_ledger: u64) -> MockServer {
+pub(super) async fn start_fee_stats_rpc(latest_ledger: u64) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(FeeStatsRpc { latest_ledger })

@@ -2068,9 +2068,11 @@ A provider record can name a keyring entry and a placement for its role's endpoi
 - The credential is read only when the URL the caller sends to equals the profile's URL for the role byte for byte. Any other URL, such as a CLI flag or an agent's tool input, gets a client without a credential, and no keyring entry is opened. An agent therefore cannot move a provider key to a host of its choice.
 - `NetworkContext::from_profile` binds the primary credential. `NetworkContext::primary_client`
   builds the clients of the CLI classic verbs, their MCP prepare and commit tools, the x402
-  tools, and the classic read sites, CLI `fees stats` only with `--profile`. MCP
-  `stellar_fee_stats` builds its client with `profile_rpc_client` instead, so a differing
-  `rpc_url` input gets none. The cross-check witness builds the oracle client with
+  tools, and the classic read sites, CLI `fees stats` only with `--profile`.
+  Balance and fee utilities share `build_read_client`. MCP fee overrides validate against
+  the active security profile's configured origins, then change only the context's selected URL.
+  Both fee defaults and overrides use `primary_client`, preserving transport routes and the stored primary binding.
+  Origin admission does not authorize credential forwarding. The cross-check witness builds the oracle client with
   `profile_rpc_client` through `OracleEndpoint::from_profile`; for ordinary `create_payment`
   the MCP handler prepares it, and the x402 crate receives it and builds no client. The
   authorized x402 path obtains its primary client from the bound context. It obtains the

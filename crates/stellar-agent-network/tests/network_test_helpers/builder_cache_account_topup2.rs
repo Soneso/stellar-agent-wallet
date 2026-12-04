@@ -409,15 +409,11 @@ async fn fetch_account_trustline_v0_ext_has_zero_liabilities() {
     );
 }
 
-/// `project_trustline_entry` with `TrustLineAsset::PoolShare` returns
-/// `WalletError::Protocol(XdrCodecFailed)`.  This exercises the pool-share
-/// guard in `project_trustline_entry`.
-///
-/// The mock returns a `LedgerKey::Trustline` that successfully classifies as a
-/// trustline key (so it is added to `key_to_entry_idx`), and then the
-/// corresponding `LedgerEntryData::Trustline` contains a `PoolShare` asset.
+/// An unrequested `TrustLineAsset::PoolShare` trustline entry in the RPC
+/// response must be refused with `network.rpc_response_malformed` because
+/// `fetch_account` accepts only ledger entries the request asked for.
 #[tokio::test]
-async fn fetch_account_pool_share_trustline_returns_xdr_codec_failed() {
+async fn fetch_account_unrequested_pool_share_trustline_returns_rpc_response_malformed() {
     use stellar_xdr::{
         AccountId, Hash, LedgerEntryData, LedgerKey, LedgerKeyTrustLine, Limits, PoolId, PublicKey,
         TrustLineAsset, TrustLineEntry, TrustLineEntryExt, Uint256, WriteXdr,
@@ -440,7 +436,7 @@ async fn fetch_account_pool_share_trustline_returns_xdr_codec_failed() {
     });
     let tl_key_b64 = tl_key.to_xdr_base64(Limits::none()).expect("valid XDR");
 
-    // The entry data contains a PoolShare trustline.
+    // The entry data contains a PoolShare trustline that was not requested.
     let tl_entry = TrustLineEntry {
         account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
         asset: TrustLineAsset::PoolShare(pool_id),
@@ -467,57 +463,20 @@ async fn fetch_account_pool_share_trustline_returns_xdr_codec_failed() {
 
     let client = StellarRpcClient::new(&mock_server.uri()).expect("mock server URL must be valid");
 
-    // Request a pool-share asset — `to_xdr_trust_line_asset` on a validated
-    // `Asset::Credit` never produces a PoolShare, so we use a Credit asset
-    // whose key matches the pool-share key via the mapping path.  The lookup
-    // relies on base64-encoded key matching, which will not match the
-    // PoolShare key that the server returned.  Since the server returns the
-    // PoolShare entry at `tl_key_b64` position and the account returns native
-    // only, fetch_account produces a native-only view (no trustline match).
-    //
-    // To actually exercise the PoolShare guard in `project_trustline_entry`,
-    // we need the `LedgerKey::Trustline` variant to decode AND the data to
-    // be a PoolShare.  The guard fires inside the loop over `trustline_assets`
-    // only if the key lookup succeeds.  Since the PoolShare key is stored in
-    // `key_to_entry_idx` under the PoolShare key base64, a Credit asset's
-    // reconstructed key will NOT match it.
-    //
-    // The realistic way to exercise this guard is via a response where the
-    // key decodes as `LedgerKey::Trustline(PoolShare)` AND is in the
-    // key_to_entry_idx, which the loop over `trustline_assets` can find by
-    // constructing the same PoolShare key.  However, `Asset::to_xdr_trust_line_asset`
-    // (called in the loop) cannot produce a PoolShare from a validated `Asset`.
-    //
-    // This means the PoolShare guard in `project_trustline_entry` is only
-    // reachable if the RPC response contains a PoolShare trustline entry that
-    // is also matched by the key-lookup step.  Since `Asset` validated at the
-    // API boundary cannot produce a PoolShare key, the guard is defensive
-    // dead code against malformed RPC responses where the mapping happens to
-    // match.  Mark this as a suspected issue in the StructuredOutput notes.
-    //
-    // For coverage: we verify that a PoolShare response entry that does NOT
-    // match any requested asset causes the trustline to be silently omitted
-    // (the PoolShare guard is NOT the path taken — the key simply doesn't match).
     let usdc_asset =
         stellar_agent_network::builder::Asset::from_code_and_issuer("USDC", ISSUER_ADDRESS)
             .expect("valid asset");
 
-    let view = fetch_account(&client, FUNDED_ADDRESS, &[usdc_asset])
+    let err = fetch_account(&client, FUNDED_ADDRESS, &[usdc_asset])
         .await
-        .expect("fetch_account must succeed when PoolShare key doesn't match requested assets");
-
-    // The PoolShare trustline is not in the result because its key doesn't
-    // match the USDC trustline key we requested.
-    assert_eq!(
-        view.balances.len(),
-        1,
-        "PoolShare key mismatch must not add a balance entry; expected 1 (native only)"
-    );
-    assert_eq!(
-        view.balances[0].asset.asset_type,
-        stellar_agent_network::AssetType::Native,
-        "only native must be present"
-    );
+        .expect_err("unrequested PoolShare trustline entry must be refused as malformed");
+    assert_eq!(err.code(), "network.rpc_response_malformed");
+    assert!(matches!(
+        err,
+        stellar_agent_core::error::WalletError::Network(
+            stellar_agent_core::error::NetworkError::RpcResponseMalformed { ref method, .. }
+        ) if method == "getLedgerEntries"
+    ));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

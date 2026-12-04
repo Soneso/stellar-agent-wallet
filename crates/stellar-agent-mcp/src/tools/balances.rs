@@ -13,24 +13,17 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 
 use crate::server::WalletServer;
 use crate::tools::common::redacted_wallet_error_envelope;
-use stellar_agent_network::{Asset, fetch_account};
+use stellar_agent_network::{
+    Asset, BalanceReadError, ReadEndpoint, build_read_client, fetch_account,
+    prepare_balance_assets, validate_balance_read,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Argument types
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Maximum number of trustline assets that can be queried in a single
-/// `stellar_balances` call.
-///
-/// Conservative cap chosen as half the typical `getLedgerEntries` per-call key
-/// budget.  Stellar RPC servers vary: `protocols.stellar.org/api/methods/getLedgerEntries`
-/// describes the limit, and large nodes typically allow ≥200 keys per call, but
-/// the exact limit is server-policy.  This cap reserves headroom for the
-/// account key, future per-call additions, and an operator safety margin.
-///
-/// Requests exceeding this limit are rejected with `invalid_params` before
-/// any network call is made.
-pub const MAX_TRUSTLINE_ASSETS_PER_CALL: usize = 100;
+/// Maximum raw asset entries in one balance read, including duplicates.
+pub use stellar_agent_network::MAX_TRUSTLINE_ASSETS_PER_CALL;
 
 /// A non-native asset to query a trustline for.
 ///
@@ -99,7 +92,7 @@ pub struct StellarBalancesArgs {
     ///
     /// Each entry is `{ code: "USDC", issuer: "GA5Z..." }`.  Empty or absent
     /// returns native XLM only.  Invalid entries return `invalid_params`
-    /// before any network call. At most 100 assets per call. A longer list
+    /// before any network call. At most 100 raw entries per call, including duplicates. A longer list
     /// returns `invalid_params` before any network call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<TrustlineAssetArg>,
@@ -118,7 +111,7 @@ pub struct StellarBalancesArgs {
 impl WalletServer {
     /// Fetches the native XLM balance and trustlines for a Stellar account.
     ///
-    /// Returns the same JSON envelope as `stellar-agent balances --account <G>`.
+    /// Returns the same JSON envelope as `stellar-agent balances --account <G_OR_M>`.
     ///
     /// # Tool annotations
     ///
@@ -145,13 +138,10 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// Returns a tool-level error (not a JSON-RPC error) when:
-    /// - `account_id` is not a valid G-strkey or M-strkey.
-    /// - An entry in `assets` has an invalid code or issuer.
-    /// - The RPC call fails (network error, account not found).
-    /// - The policy engine denies the call (not currently possible for a
-    ///   read-only tool, but the call site is maintained for parity with the
-    ///   signing tools).
+    /// Invalid accounts, asset counts above 100, and malformed assets return
+    /// protocol `invalid_params`. Fetch failures return tool-error envelopes.
+    /// Policy Deny can refuse a read through the dispatch gate's error outcome.
+    /// RequireApproval proceeds without publishing an approval.
     ///
     /// # Examples
     ///
@@ -185,7 +175,7 @@ impl WalletServer {
         name = "stellar_balances",
         description = "Fetch the native XLM balance and trustlines for a Stellar account. \
                        Optional `assets` array specifies non-native trustlines to include. \
-                       Returns the same JSON envelope as `stellar-agent balances --account <G>`. \
+                       Returns the same JSON envelope as `stellar-agent balances --account <G_OR_M>`. \
                        read_only_hint=true; destructive_hint=false.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
@@ -212,25 +202,20 @@ impl WalletServer {
             return e.into_result();
         }
 
-        // ── Validate G-strkey or M-strkey ────────────────────────────────────
-        // An M account reads its G base account; the response echoes the
-        // address as given. S, C, W and malformed input refuse unechoed.
         let account =
-            crate::tools::common::validate_payment_destination(&args.account_id, "account_id")?;
-
-        // ── DoS guard: asset count cap ───────────────────────────────────────
-        // Stellar RPC getLedgerEntries max is 200 entries; we reserve headroom
-        // for the account key + safety buffer.  Reject before any allocation.
-        if args.assets.len() > MAX_TRUSTLINE_ASSETS_PER_CALL {
-            return Err(rmcp::ErrorData::invalid_params(
-                format!(
-                    "too many trustline assets requested: {}; maximum is {}",
-                    args.assets.len(),
-                    MAX_TRUSTLINE_ASSETS_PER_CALL
-                ),
-                None,
-            ));
-        }
+            validate_balance_read(&args.account_id, args.assets.len()).map_err(|error| {
+                let message = match error {
+                    BalanceReadError::InvalidAccount => {
+                        let detail =
+                            crate::tools::common::validate_g_strkey(&args.account_id, "account_id")
+                                .err()
+                                .map_or_else(String::new, |error| error.message.into_owned());
+                        format!("{detail}; an M-strkey is also accepted")
+                    }
+                    BalanceReadError::AssetLimit { .. } => error.to_string(),
+                };
+                rmcp::ErrorData::invalid_params(message, None)
+            })?;
 
         // ── Validate and convert trustline assets ────────────────────────────
         // Trust boundary: code + issuer validated via Asset::from_code_and_issuer
@@ -250,13 +235,17 @@ impl WalletServer {
             }
         }
 
+        let trustline_assets = prepare_balance_assets(trustline_assets);
+
         // ── Fetch account state ──────────────────────────────────────────────
         // The client reads the profile's rpc_url, which takes precedence over
         // the chain_id argument's default RPC; the chain_id was validated
         // above. It carries the profile's primary credential, if any.
-        let client = match self.context.primary_client() {
+        let client = match build_read_client(ReadEndpoint::Context(self.context.clone())) {
             Ok(c) => c,
-            Err(err) => return crate::tools::common::rpc_client_failure(&err),
+            Err(err) => {
+                return crate::tools::common::rpc_client_failure(&err.into_wallet_error("rpc_url"));
+            }
         };
 
         match fetch_account(&client, account.base_account(), &trustline_assets).await {
@@ -320,8 +309,8 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// Returns the same `rmcp::ErrorData` as `WalletServer::stellar_balances`
-    /// for invalid arguments, RPC failures, or handler-level tool errors.
+    /// Returns protocol refusals as `rmcp::ErrorData`, like `WalletServer::stellar_balances`.
+    /// Fetch failures and other tool failures remain error envelopes.
     ///
     /// # Feature gate
     ///

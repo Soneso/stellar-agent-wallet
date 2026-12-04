@@ -98,9 +98,10 @@ pub use redact::{
 };
 
 pub use account::{
-    AccountView, AssetType, AssetView, BASE_RESERVE_STROOPS, BalanceView, LedgerReadError,
-    SignerView, ThresholdsView, fetch_account, fetch_account_observed,
-    fetch_claimable_balance_entry, fetch_data_entry, fetch_trustline_entry,
+    AccountView, AssetType, AssetView, BASE_RESERVE_STROOPS, BalanceReadError, BalanceView,
+    LedgerReadError, MAX_TRUSTLINE_ASSETS_PER_CALL, SignerView, ThresholdsView, fetch_account,
+    fetch_account_observed, fetch_claimable_balance_entry, fetch_data_entry, fetch_trustline_entry,
+    prepare_balance_assets, validate_balance_read,
 };
 pub use builder::{Asset, ClassicOpBuilder};
 pub use client::{
@@ -138,7 +139,9 @@ pub use keyring::{
     write_rpc_credential,
 };
 pub use retry::RetryPolicy;
-pub use rpc_endpoint::{is_credential_error, profile_rpc_client};
+pub use rpc_endpoint::{
+    ReadClientError, ReadEndpoint, build_read_client, is_credential_error, profile_rpc_client,
+};
 pub use sequence_floor::{
     CATCHUP_MAX_POLLS, CATCHUP_POLL_INTERVAL, SequenceFloorHook,
     fetch_account_with_sequence_catchup,

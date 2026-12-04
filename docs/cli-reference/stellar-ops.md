@@ -553,15 +553,26 @@ Reads the native XLM balance and trustlines for an account via the Stellar RPC `
 - Signing: Read-only; no signing or key access.
 - Network: No mainnet gate; the command queries whatever `--rpc-url` points at.
 - Account: `--account` is required. When omitted, the command exits `1` with `validation.usage_error`.
+- G and M addresses read the G base account; JSON `account_id` retains the full canonical input, including a muxed ID of zero.
+- After argument parsing, validation checks the account, raw asset count, and asset grammar before client construction or fetching.
+- An invalid account returns `validation.address_invalid` naming `--account`, without echoing the rejected input.
+- At most 100 raw `--asset` entries are accepted. Duplicates and case-insensitive `native`/`XLM` aliases count before filtering.
+- A longer list returns `validation.config_invalid` naming `--asset`, the supplied count, and the limit.
+- Native aliases use the account entry's balance and never request native trustlines. The result contains one native balance. Account reads accept each requested ledger key at most once. Native trustline entries, substituted accounts or assets, and unrequested, duplicate, or conflicting entries return `network.rpc_response_malformed`.
 - Trustlines: Pass `--asset CODE:ISSUER` to query specific trustlines; repeat the flag for multiple assets. Assets the account does not trust are silently omitted from the output.
 - Output: `balances` lists native XLM first, then each trusted asset in the order of the `--asset` flags. Each entry's `asset.asset_type` is `native`, `credit_alphanum4`, or `credit_alphanum12`. Credit assets carry `asset.code` and `asset.issuer`; native XLM omits both. Codes of 1 to 4 characters use `credit_alphanum4`; codes of 5 to 12 characters use `credit_alphanum12`. `balance`, `buying_liabilities` and `selling_liabilities` are 7-decimal strings, and `limit` is the trustline limit, or `null` for XLM. The table output shows `native` or `CODE:GABC...WXYZ`.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
-| `--account <G_STRKEY>` | Account to query | yes | none |
-| `--asset <CODE:ISSUER>` | Trustline asset to query; repeatable | optional | none |
+| `--account <G_OR_M_STRKEY>` | Account to query | yes | none |
+| `--asset <CODE:ISSUER>` | Credit asset or native/XLM alias; at most 100 raw entries | optional | none |
 | `--rpc-url <URL>` | Stellar RPC endpoint | optional | `https://soroban-testnet.stellar.org` |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
+
+Balance table output flushes after writing, sanitizes error messages, and retains the existing error code.
+JSON escapes format characters without changing parsed values; failed JSON or table writes and flushes exit `1`.
+The balance command accepts HTTP and rejects embedded URL credentials.
+It loads no profile; the separate CLI startup advisory can consult the environment or default profile.
 
 Example: read XLM plus a USDC trustline:
 
@@ -653,7 +664,7 @@ Fee-statistics group. Subcommand: `stats`.
 Fetches Stellar RPC fee statistics, the helper behind classic fee selection.
 
 - Signing: Read-only; no signing key access. With `--profile`, the client loads the profile's RPC provider credential from the keyring when one is configured and the URL it reads equals the profile's `rpc_url`.
-- Network: With `--profile`, load the profile and apply the [shared endpoint rules](index.md#rpc-endpoints). On standard testnet `--rpc-url` replaces the profile's endpoint; on protected profiles it refuses with `profile.non_overlayable_field`. Without `--profile`, use `--rpc-url`, else the testnet endpoint. Without a profile, `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`.
+- Network: With `--profile`, load the profile and apply the [shared endpoint rules](index.md#rpc-endpoints). On standard testnet `--rpc-url` replaces the profile's endpoint; on protected profiles it refuses with `profile.non_overlayable_field`. Without `--profile`, use `--rpc-url`, else the testnet endpoint. Without a profile, `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`. An HTTP 401 or 403 answer reports `network.rpc_credential_refused`.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|

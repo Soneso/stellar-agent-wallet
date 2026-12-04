@@ -56,6 +56,100 @@ use stellar_agent_test_support::source_order::{
     assert_called_between, assert_calls_in_order, assert_not_called, production_half,
 };
 
+/// Pins integration order within each adapter; donor checks establish single ownership.
+#[test]
+fn balance_fee_clients_follow_validation() {
+    assert_calls_in_order(
+        "CLI balances",
+        include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
+        "pub async fn run(",
+        &[
+            "validate_balance_read(",
+            "Vec::with_capacity(",
+            "Asset::parse(",
+            "prepare_balance_assets(",
+            "build_read_client(",
+            "fetch_account(",
+        ],
+    );
+    assert_calls_in_order(
+        "MCP balances",
+        include_str!("../../src/tools/balances.rs"),
+        "async fn stellar_balances(",
+        &[
+            "validate_balance_read(",
+            "Vec::with_capacity(",
+            "Asset::from_code_and_issuer(",
+            "prepare_balance_assets(",
+            "build_read_client(",
+            "fetch_account(",
+        ],
+    );
+    assert_calls_in_order(
+        "CLI fees",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "pub async fn run(",
+        &["resolve_rpc_url(", "build_read_client(", "fetch_fee_stats("],
+    );
+    assert_calls_in_order(
+        "network read client",
+        include_str!("../../../stellar-agent-network/src/rpc_endpoint.rs"),
+        "pub fn build_read_client(",
+        &[
+            "validate_profile_rpc_url(",
+            "selected.rpc_url =",
+            "selected.primary_client(",
+        ],
+    );
+}
+
+#[test]
+fn balance_fee_shared_reads_follow_dispatch() {
+    assert_calls_in_order(
+        "MCP balances",
+        include_str!("../../src/tools/balances.rs"),
+        "async fn stellar_balances(",
+        &[
+            "dispatch_gate(",
+            "validate_balance_read(",
+            "build_read_client(",
+            "fetch_account(",
+        ],
+    );
+    assert_calls_in_order(
+        "MCP fees",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "async fn stellar_fee_stats(",
+        &["dispatch_gate(", "fee_stats_client(", "fetch_fee_stats("],
+    );
+    assert_calls_in_order(
+        "MCP fee constructor",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "fn fee_stats_client(",
+        &["build_read_client(", "self.security_profile()"],
+    );
+    assert_calls_in_order(
+        "balance delegate",
+        include_str!("../../src/tools/balances.rs"),
+        "pub(crate) async fn invoke_stellar_balances(",
+        &["self.stellar_balances("],
+    );
+    assert_calls_in_order(
+        "toolset route",
+        include_str!("../../src/tools/toolsets.rs"),
+        "pub(crate) async fn route_to_matrix_tool(",
+        &["StellarBalancesArgs", "invoke_stellar_balances("],
+    );
+    for name in ["stellar_balances", "stellar_fee_stats"] {
+        let registration = find_registration(name).unwrap();
+        assert!(registration.read_only_hint);
+        assert_eq!(
+            registration.value_kind,
+            stellar_agent_core::policy::ToolValueKind::ReadOnly
+        );
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Helper: iterate all registered McpToolRegistration records
 // ─────────────────────────────────────────────────────────────────────────────

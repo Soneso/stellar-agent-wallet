@@ -2403,6 +2403,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// Returns only the account entries from `accounts` whose ledger keys the
+    /// `getLedgerEntries` request `body` asked for.
+    fn requested_ledger_entries_for(
+        body: &serde_json::Value,
+        accounts: &[&str],
+    ) -> serde_json::Value {
+        let requested: Vec<&str> = body["params"]["keys"]
+            .as_array()
+            .map(|keys| keys.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        let mut result =
+            stellar_agent_test_support::signed_envelope::ledger_entries_result_for(accounts);
+        if let Some(entries) = result["entries"].as_array_mut() {
+            entries.retain(|entry| {
+                entry["key"]
+                    .as_str()
+                    .is_some_and(|key| requested.contains(&key))
+            });
+        }
+        result
+    }
+
     /// Runs a `USDC` trustline of profile `name` with `--fee fee` against a
     /// mocked endpoint, under a profile fee cap of 1000 stroops, and returns
     /// the one envelope it printed and the methods the endpoint received.
@@ -2420,12 +2442,10 @@ pub(crate) mod tests {
             .respond_with(|request: &wiremock::Request| {
                 let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                 let result = match body["method"].as_str().unwrap_or("") {
-                    "getLedgerEntries" => {
-                        stellar_agent_test_support::signed_envelope::ledger_entries_result_for(&[
-                            ONE_ENVELOPE_FROM,
-                            ONE_ENVELOPE_ISSUER,
-                        ])
-                    }
+                    "getLedgerEntries" => requested_ledger_entries_for(
+                        &body,
+                        &[ONE_ENVELOPE_FROM, ONE_ENVELOPE_ISSUER],
+                    ),
                     "getNetwork" => {
                         stellar_agent_test_support::signed_envelope::get_network_result(
                             stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
@@ -3014,11 +3034,7 @@ pub(crate) mod tests {
                 .respond_with(|request: &wiremock::Request| {
                     let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                     let result = match body["method"].as_str().unwrap_or("") {
-                        "getLedgerEntries" => {
-                            stellar_agent_test_support::signed_envelope::ledger_entries_result_for(
-                                &[FROM, ISSUER],
-                            )
-                        }
+                        "getLedgerEntries" => requested_ledger_entries_for(&body, &[FROM, ISSUER]),
                         "getNetwork" => {
                             stellar_agent_test_support::signed_envelope::get_network_result(
                                 stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,

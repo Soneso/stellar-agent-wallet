@@ -505,9 +505,9 @@ The server exposes three MCP resources. None contains a secret.
   `halted` and `halted_at` from the [halt marker](#emergency-stop), and the
   cross-check threshold in stroops).
   `stellar_fee_stats` accepts this resource's `rpc_url`, because its scheme,
-  host, and port match the profile's endpoint. The call reads that
+  host, and effective port match the profile's endpoint. The call reads that
   authority-only URL. It gets the primary credential only when that URL equals
-  the profile's `rpc_url`. Omit `rpc_url` to read the profile's own endpoint.
+  the profile's `rpc_url` byte for byte. Omit `rpc_url` to read the context's selected endpoint.
 - `mcp-resource://accounts/<G>`: public account directory for the enrolled
   accounts across all configured profiles.
 
@@ -1192,6 +1192,12 @@ envelope.
 | `stellar_friendbot` | Fund a testnet account via Friendbot. HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, returns `network.friendbot_account_already_funded`. Check the balance of an account created by an earlier attempt. | Mutating, testnet-only; gated. |
 | `stellar_transaction_status` | Reconcile one submitted transaction against the chain and update the wallet's record of it, by its receipt or, when the receipt is missing, by its reservation. The way out of `submission.tx_timeout`. A reported failure or missing transaction alone does not release possible spending. Reports `record.release_code` for an accounting disposition such as `submission.accounting_expired`, `record.settlement_evidence: "unavailable"` with an optional `record.settlement_decision_id`, and `reservation` for a hold that remains. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet the call reconciles only with the startup mainnet write context, verified policy, enablement record, profiles directory, and a successful build, halt, and freshness check; without those startup prerequisites it answers from the stored state and the primary's lookup. | Reads the chain and writes the wallet's record; moves no value and never sends. Not annotated read-only. |
 
+`stellar_balances` accepts canonical G/M addresses, reads the G base, and echoes the full address.
+At most 100 raw asset entries are accepted, including duplicates.
+After admission, invalid accounts, excess entries, and invalid assets return protocol `invalid_params` in that order; fetch failures return tool-error envelopes. Account reads accept each requested ledger key at most once. Native trustline entries, substituted accounts or assets, and unrequested, duplicate, or conflicting entries return `network.rpc_response_malformed`.
+Policy Deny can refuse a read. RequireApproval proceeds without publishing an approval.
+Toolset balances uses the same handler on admitted testnet routes; mainnet toolset balances retains its read-route refusal.
+
 `stellar_claim_commit` witnesses the source account and complete fresh
 claimable-balance record and the current issued-asset trustline.
 Both canonical and legacy commits check trustline existence, authorization and
@@ -1365,11 +1371,14 @@ A verified opt-in permits the commit to continue to its witness.
 | `stellar_fee_stats` | Fetch network fee statistics (classic and Soroban inclusion-fee distributions) for fee estimation. | Read-only. |
 
 Arguments: `chain_id`, and an optional `rpc_url` override.
-The tool accepts `rpc_url` only when its scheme, host, and port equal those of an endpoint the active profile configures: `rpc_url`, `secondary_rpc_url`, or `oracle_provider_url`.
+The tool accepts `rpc_url` only when its scheme, host, and effective port equal those of an endpoint the active security profile configures: `rpc_url`, `secondary_rpc_url`, or `oracle_provider_url`.
 The path may differ.
 Any other value, or one with embedded credentials, refuses with `invalid_params`, naming the rule and never the URL.
-The primary credential goes only to a value equal to the profile's `rpc_url`.
-Without `rpc_url`, the tool reads the profile's own endpoint.
+The primary credential goes only to a URL byte-identical to the stored primary `rpc_url`.
+Same-origin path, query, port-spelling, or case changes receive no credential and open no provider keyring entry.
+Secondary and oracle URLs do not acquire those roles' credentials.
+Without `rpc_url`, the tool reads the context's selected endpoint with its existing primary binding.
+An HTTP 401 or 403 answer returns `network.rpc_credential_refused`.
 
 ### Smart-account rules
 

@@ -301,13 +301,9 @@ async fn fetch_account_invalid_xdr_in_response_returns_xdr_codec_failed() {
 
 /// When the RPC response contains a valid `LedgerKey::Account` XDR but the
 /// matched `LedgerEntryData` decodes to a different variant (e.g. Trustline),
-/// `fetch_account` must return `AccountNotFound` because no `Account` variant
-/// was decoded.
-///
-/// This exercises the `if let LedgerEntryData::Account(ae) = led` non-matching
-/// arm followed by the `account_entry_opt.ok_or_else(AccountNotFound)` path.
+/// `fetch_account` must refuse the response with `RpcResponseMalformed`.
 #[tokio::test]
-async fn fetch_account_non_account_entry_data_returns_account_not_found() {
+async fn fetch_account_non_account_entry_data_returns_rpc_response_malformed() {
     use stellar_xdr::{
         AccountId, LedgerEntryData, Limits, PublicKey, TrustLineAsset, TrustLineEntry,
         TrustLineEntryExt, Uint256, WriteXdr,
@@ -317,7 +313,7 @@ async fn fetch_account_non_account_entry_data_returns_account_not_found() {
     let key_xdr = account_ledger_key_xdr(FUNDED_ADDRESS);
 
     // Build a LedgerEntryData::Trustline XDR to serve as the account entry's xdr.
-    // The key decodes as Account, but xdr decodes as Trustline → no Account entry found.
+    // The key decodes as Account, but xdr decodes as Trustline -> malformed response.
     let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(FUNDED_ADDRESS)
         .expect("valid address")
         .0;
@@ -355,17 +351,17 @@ async fn fetch_account_non_account_entry_data_returns_account_not_found() {
     let err = result.unwrap_err();
     assert_eq!(
         err.code(),
-        "network.account_not_found",
-        "wrong entry type must produce AccountNotFound, got: {}",
+        "network.rpc_response_malformed",
+        "wrong entry type must produce RpcResponseMalformed, got: {}",
         err.code()
     );
     assert!(
         matches!(
             &err,
-            WalletError::Network(NetworkError::AccountNotFound { account_id })
-                if account_id == FUNDED_ADDRESS
+            WalletError::Network(NetworkError::RpcResponseMalformed { method, .. })
+                if method == "getLedgerEntries"
         ),
-        "AccountNotFound must carry the correct account_id"
+        "RpcResponseMalformed must name getLedgerEntries"
     );
 }
 

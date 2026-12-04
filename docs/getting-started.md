@@ -797,11 +797,12 @@ stellar-agent balances --account GABC...WXYZ
 
 Flags:
 
-- `--account <G_STRKEY>`: the account to query (required).
+- `--account <G_OR_M_STRKEY>`: the account to query (required). M addresses read their G base; JSON echoes the full canonical address.
 - `--rpc-url <URL>`: Stellar RPC endpoint; defaults to
   `https://soroban-testnet.stellar.org`.
 - `--asset <CODE:ISSUER>`: a trustline asset to query alongside XLM;
-  repeat to query several. The output omits assets the account does not trust.
+  repeat up to 100 raw entries, including duplicates and case-insensitive `native`/`XLM` aliases.
+  Native aliases use the account entry's balance. The output omits credit assets the account does not trust.
 - `--output <FORMAT>`: `json` (default) or `table`.
 
 ```bash
