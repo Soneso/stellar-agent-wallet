@@ -2787,3 +2787,152 @@ tests = [
   { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::checked_consumption_uncovered_tip_closes_row", builds = "both" },
   { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::authorized::empty_recorder_failed_mark_releases_only_its_grant_holds", builds = "feature-on" },
 ]
+
+# Cells: endpoint readiness before effects and safe submission deadlines (#637).
+
+[[claim]]
+id = "status.public_endpoint_readiness_before_effects"
+family = "status"
+statement = "every admitted public value route runs shared operational readiness before operating account reads, admission, SEP-10, resolver mint, and signing on both networks (enforcing exact pre/post-await deadline equality on health and ledger reads, and bounded post-mint oracle observation on classic commits and CLI verbs), refuses stale or unhealthy endpoints without side effects, keeps feature-off mainnet refusal and protected-testnet runtime latch intact, and preserves replay of recorded operations without readiness"
+applies = ["prepare", "commit", "single", "verb"]
+builds = "both"
+
+[[cell]]
+claim = "status.public_endpoint_readiness_before_effects"
+rows = ["mcp.pay", "mcp.create_account", "mcp.claim", "mcp.trustline"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_answer_at_deadline_refuses", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_health_answer_at_deadline_refuses", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::feature_off_mainnet_readiness_deadline_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::protected_testnet_public_write_latch_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::mcp_classic_entry_readiness_matrix", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::public_readiness_clock_failure_matrix", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.public_endpoint_readiness_before_effects"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_answer_at_deadline_refuses", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_health_answer_at_deadline_refuses", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "policy_state::recovery::tests::submission_observation_oracle_at_deadline_omits_bound", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::feature_off_mainnet_readiness_deadline_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::protected_testnet_public_write_latch_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::mcp_classic_entry_readiness_matrix", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mcp_classic_late_readiness_failure_blocks_signing", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::operation_replay_tests::mcp_unready_recorded_operation_replays_without_readiness", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::public_readiness_clock_failure_matrix", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.public_endpoint_readiness_before_effects"
+rows = ["mcp.toolset_pay", "mcp.toolset_pay_commit"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_answer_at_deadline_refuses", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_health_answer_at_deadline_refuses", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets::tests::toolset_pay_commit_readiness_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::feature_off_mainnet_readiness_deadline_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::protected_testnet_public_write_latch_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
+]
+
+[[cell]]
+claim = "status.public_endpoint_readiness_before_effects"
+rows = ["mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_answer_at_deadline_refuses", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_health_answer_at_deadline_refuses", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::feature_off_mainnet_readiness_deadline_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::protected_testnet_public_write_latch_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_public_stale_primary_refuses_before_effects", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_later_readiness_failure_blocks_signing", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_one_primary_client_per_payment", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_readiness_deadline_margin_codes_survive_authenticated_route", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::public_readiness_clock_failure_matrix", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.public_endpoint_readiness_before_effects"
+rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_answer_at_deadline_refuses", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "operational::tests::readiness_health_answer_at_deadline_refuses", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "policy_state::recovery::tests::submission_observation_oracle_at_deadline_omits_bound", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_readiness_deadline_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::protected_testnet_public_write_latch_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::cli_value_readiness_before_account_matrix", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::cli_value_later_readiness_failure_blocks_signing", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::public_readiness_clock_failure_matrix", builds = "feature-on" },
+]
+
+[[claim]]
+id = "status.safe_submission_deadlines_and_send_by"
+family = "status"
+statement = "bounded preparation and readiness reads use the fixed 30-second budget independent of submit_timeout_seconds (excluding deferred ancillary and resolver-internal reads), protected classic commits and CLI verbs enforce minimum send margin and per-attempt send-by bounds without extending them across delays or exposure, and x402 threads one lazy early deadline across W-payee, payer, and entry reads, caps preparation at 30 seconds and legacy post-sign timeouts at 60 seconds, rechecks deadlines after persistence and pre-sign callbacks, enforces send-by before every signed simulation attempt including busy retries, and enforces pre-mint and post-sign ledger headroom plus wall-clock release withholding"
+applies = ["commit", "single", "verb"]
+builds = "both"
+
+[[cell]]
+claim = "status.safe_submission_deadlines_and_send_by"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_lets_a_read_slower_than_the_timeout_reach_the_send", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_keeps_the_callers_timeout_for_the_poll", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_refuses_each_read_with_one_code", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_ends_at_an_earlier_send_by", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::mcp_classic_budget_is_independent_of_submit_timeout", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::classic_public_send_margin_matrix", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::tests::mainnet::classic_public_attempt_send_by_matrix", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.safe_submission_deadlines_and_send_by"
+rows = ["mcp.toolset_pay_commit"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_lets_a_read_slower_than_the_timeout_reach_the_send", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_ends_at_an_earlier_send_by", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets::tests::toolset_pay_commit_readiness_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
+]
+
+[[cell]]
+claim = "status.safe_submission_deadlines_and_send_by"
+rows = ["mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "client::tests::latest_ledger_within_refuses_at_deadline", builds = "both" },
+  { package = "stellar-agent-x402", target = "test:exact_simulation_checks", name = "x402_additive_payment_api_preserves_callers", builds = "both" },
+  { package = "stellar-agent-x402", target = "test:exact_simulation_checks", name = "x402_preparation_budget_cap_and_default_post_sign_timeout", builds = "both" },
+  { package = "stellar-agent-x402", target = "test:exact_simulation_checks", name = "x402_signed_simulation_busy_retry_cuts_off_at_send_by", builds = "both" },
+  { package = "stellar-agent-x402", target = "test:exact_simulation_checks", name = "x402_slow_pre_sign_callback_refuses_without_signing", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::x402_early_deadline_accumulates_across_w_and_entry", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_public_pre_send_budget_and_rpc_deadlines", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_w_payee_uses_readiness_budget", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_mainnet_early_deadline_accumulates_across_w_payer_and_entry", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_public_signature_margin_matrix", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_public_attempt_send_by_matrix", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_resolver_budget_expiry_invalidates_returned_authorization", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_slow_persistence_callback_refuses_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_post_sign_headroom_refusal_is_unexposed", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_signed_simulation_busy_retry_cutoff_retains_exposed_obligations", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_authenticated_mainnet_tests::x402_release_send_by_withholds_payload", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.safe_submission_deadlines_and_send_by"
+rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
+tests = [
+  { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_lets_a_read_slower_than_the_timeout_reach_the_send", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_keeps_the_callers_timeout_for_the_poll", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_refuses_each_read_with_one_code", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submit::tests::pre_send_budget_ends_at_an_earlier_send_by", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::public_entries_share_readiness_and_deadline_contract", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::cli_value_budget_is_independent_of_submit_timeout", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::classic_public_send_margin_matrix", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::classic_public_attempt_send_by_matrix", builds = "feature-on" },
+]

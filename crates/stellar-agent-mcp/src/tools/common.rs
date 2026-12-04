@@ -428,30 +428,120 @@ pub(crate) async fn probe_endpoint_network(
     Ok(())
 }
 
+/// Holds one lazily built primary RPC client for a single x402 payment call so
+/// W-payee eligibility, payer preparation, entry readiness, and the payment
+/// library share one `StellarRpcClient`, while local refusals and no-read
+/// approval preparations construct none.
+pub(crate) struct LazyPrimaryClient<F> {
+    build: Option<F>,
+    client: Option<stellar_agent_network::StellarRpcClient>,
+}
+
+impl<F> LazyPrimaryClient<F>
+where
+    F: FnOnce() -> Result<stellar_agent_network::StellarRpcClient, WalletError>,
+{
+    pub(crate) fn new(build: F) -> Self {
+        Self {
+            build: Some(build),
+            client: None,
+        }
+    }
+
+    pub(crate) fn get(&mut self) -> Result<&stellar_agent_network::StellarRpcClient, WalletError> {
+        if self.client.is_none() {
+            let build = self.build.take().ok_or_else(|| {
+                WalletError::Network(stellar_agent_core::error::NetworkError::RpcUnreachable {
+                    url: String::new(),
+                    reason: "primary client builder already consumed".to_owned(),
+                })
+            })?;
+            self.client = Some(build()?);
+        }
+        self.client.as_ref().ok_or_else(|| {
+            WalletError::Network(stellar_agent_core::error::NetworkError::RpcUnreachable {
+                url: String::new(),
+                reason: "primary client unavailable".to_owned(),
+            })
+        })
+    }
+}
+
+/// A lazily started readiness deadline shared across early x402 RPCs
+/// (W-payee eligibility, payer preparation, and execution entry).
+///
+/// The 30-second budget starts on the first required RPC and never restarts
+/// for subsequent early-phase calls; local no-read approval preparation never
+/// starts it.
+#[derive(Default)]
+pub(crate) struct LazyReadinessDeadline(Option<tokio::time::Instant>);
+
+impl LazyReadinessDeadline {
+    pub(crate) fn new() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn get(&mut self) -> tokio::time::Instant {
+        *self
+            .0
+            .get_or_insert_with(stellar_agent_network::operational::readiness_deadline)
+    }
+}
+
 /// Checks W eligibility before a payment enters policy or persistent state.
 /// Other payee forms need no additional endpoint request.
-pub(crate) async fn check_x402_payee_protocol(
+///
+/// Shares the payment's lazily started early readiness budget (30 seconds)
+/// rather than the profile submit timeout, and reuses the payment's lazy
+/// primary client.
+pub(crate) async fn check_x402_payee_protocol<F>(
     pay_to: &str,
     profile: &Profile,
-    primary_client: impl FnOnce() -> Result<
-        stellar_agent_network::StellarRpcClient,
-        stellar_agent_core::error::WalletError,
-    >,
-) -> Result<(), rmcp::model::CallToolResult> {
+    primary: &mut LazyPrimaryClient<F>,
+    early_deadline: &mut LazyReadinessDeadline,
+) -> Result<(), rmcp::model::CallToolResult>
+where
+    F: FnOnce() -> Result<stellar_agent_network::StellarRpcClient, WalletError>,
+{
     if !matches!(
         stellar_strkey::Strkey::from_string(pay_to),
         Ok(stellar_strkey::Strkey::MuxedContract(_))
     ) {
         return Ok(());
     }
-    let client = primary_client().map_err(|error| endpoint_refusal_result(&error))?;
-    let deadline = tokio::time::Instant::now() + submit_timeout(profile);
+    let client = primary
+        .get()
+        .map_err(|error| endpoint_refusal_result(&error))?;
+    let deadline = early_deadline.get();
     let identity = client
         .probe_endpoint(profile.protection_requirements(), deadline)
         .await
         .map_err(|error| endpoint_refusal_result(&error))?;
     stellar_agent_x402::exact::check_payee_protocol(pay_to, &identity)
         .map_err(|error| x402_error_to_tool_result(&error))
+}
+
+/// Enforces the shared x402 entry gate on `client`: endpoint identity probe,
+/// W-payee protocol check, and shared operational readiness under `deadline`.
+pub(crate) async fn check_x402_entry_ready(
+    server: &WalletServer,
+    client: &stellar_agent_network::StellarRpcClient,
+    pay_to: &str,
+    deadline: tokio::time::Instant,
+) -> Result<stellar_agent_network::operational::OperationalReport, rmcp::model::CallToolResult> {
+    let identity = client
+        .probe_endpoint(
+            server.security_profile().protection_requirements(),
+            deadline,
+        )
+        .await
+        .map_err(|error| endpoint_refusal_result(&error))?;
+    stellar_agent_x402::exact::check_payee_protocol(pay_to, &identity)
+        .map_err(|error| x402_error_to_tool_result(&error))?;
+    server
+        .check_write_endpoint_ready(client, deadline)
+        .await
+        .map_err(|error| endpoint_refusal_result(&error))
 }
 
 /// Renders an endpoint identity refusal of a prepare or commit tool as an
@@ -3559,12 +3649,16 @@ impl WalletServer {
     /// The client, readiness, account read, and native exposure refusals,
     /// as business results.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) async fn x402_payer_view(
+    pub(crate) async fn x402_payer_view<F>(
         &self,
-        client: impl FnOnce() -> Result<stellar_agent_network::StellarRpcClient, WalletError>,
+        primary: &mut LazyPrimaryClient<F>,
+        early_deadline: &mut LazyReadinessDeadline,
         payer: &str,
         tool: &'static str,
-    ) -> Result<Option<stellar_agent_network::policy_state::PayerView>, ToolError> {
+    ) -> Result<Option<stellar_agent_network::policy_state::PayerView>, ToolError>
+    where
+        F: FnOnce() -> Result<stellar_agent_network::StellarRpcClient, WalletError>,
+    {
         use stellar_agent_network::policy_state::{
             FloorSource, PayerView, floor_rule_matches, reserve_rule_matches,
         };
@@ -3580,11 +3674,11 @@ impl WalletServer {
         if !floor && !reserve_rule_matches(&engine, &descriptor) {
             return Ok(None);
         }
-        let client = client().map_err(|error| refusal(&error))?;
-        let deadline = stellar_agent_network::operational::readiness_deadline();
+        let client = primary.get().map_err(|error| refusal(&error))?;
+        let deadline = early_deadline.get();
         if floor {
             return FloorSource::read(
-                &client,
+                client,
                 payer,
                 &self.window_store,
                 self.security_profile(),
@@ -3594,9 +3688,18 @@ impl WalletServer {
             .map(|floor| Some(PayerView::Floor(floor)))
             .map_err(|error| refusal(&WalletError::from(error)));
         }
+        // Reserve-only payer preparation enforces endpoint identity and
+        // operational readiness under the shared deadline before reading the
+        // account.
+        self.probe_write_endpoint(client, deadline)
+            .await
+            .map_err(|error| ToolError::Business(endpoint_refusal_result(&error)))?;
+        self.check_write_endpoint_ready(client, deadline)
+            .await
+            .map_err(|error| ToolError::Business(endpoint_refusal_result(&error)))?;
         stellar_agent_network::operational::read_within_readiness_deadline(
             deadline,
-            stellar_agent_network::fetch_account(&client, payer, &[]),
+            stellar_agent_network::fetch_account(client, payer, &[]),
         )
         .await
         .map(|view| Some(PayerView::Plain(view)))
@@ -5792,8 +5895,10 @@ pub(crate) mod tests {
                 .mount(&rpc).await;
             let context = stellar_agent_network::NetworkContext::from_profile(&protected)
                 .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let mut primary = LazyPrimaryClient::new(|| context.primary_client());
+            let mut deadline = LazyReadinessDeadline::new();
             let result =
-                check_x402_payee_protocol(&payee, &protected, || context.primary_client()).await;
+                check_x402_payee_protocol(&payee, &protected, &mut primary, &mut deadline).await;
             match version {
                 29 => {
                     assert_eq!(
@@ -5829,8 +5934,10 @@ pub(crate) mod tests {
                 .await;
             let context = stellar_agent_network::NetworkContext::from_profile(&standard)
                 .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let mut primary = LazyPrimaryClient::new(|| context.primary_client());
+            let mut deadline = LazyReadinessDeadline::new();
             let result =
-                check_x402_payee_protocol(&payee, &standard, || context.primary_client()).await;
+                check_x402_payee_protocol(&payee, &standard, &mut primary, &mut deadline).await;
             if version == 29 {
                 assert_eq!(
                     assert_business_envelope(&result.unwrap_err()).0,
@@ -5859,8 +5966,10 @@ pub(crate) mod tests {
                 .await;
             let context = stellar_agent_network::NetworkContext::from_profile(&mainnet)
                 .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let mut primary = LazyPrimaryClient::new(|| context.primary_client());
+            let mut deadline = LazyReadinessDeadline::new();
             let result =
-                check_x402_payee_protocol(&payee, &mainnet, || context.primary_client()).await;
+                check_x402_payee_protocol(&payee, &mainnet, &mut primary, &mut deadline).await;
             if !stellar_agent_core::build_info::MAINNET_WRITE {
                 assert_eq!(
                     assert_business_envelope(&result.unwrap_err()).0,
@@ -5904,11 +6013,13 @@ pub(crate) mod tests {
             .to_string()
             .to_string(),
         ] {
-            let result = check_x402_payee_protocol(&payee, &profile, || {
+            let mut primary = LazyPrimaryClient::new(|| {
                 attempts.set(attempts.get() + 1);
                 Err(stellar_agent_core::error::NetworkError::MainnetWriteForbidden.into())
-            })
-            .await;
+            });
+            let mut deadline = LazyReadinessDeadline::new();
+            let result =
+                check_x402_payee_protocol(&payee, &profile, &mut primary, &mut deadline).await;
             assert_eq!(attempts.get(), 0);
             result.unwrap();
         }
@@ -12514,16 +12625,53 @@ pub(crate) mod tests {
             pub resimulation_mux_id: AtomicBool,
             /// The signed `simulateTransaction` answers an error.
             pub resimulation_error: AtomicBool,
+            /// Number of signed `simulateTransaction` calls that answer JSON-RPC busy (-32004).
+            pub resimulation_busy_remaining: std::sync::atomic::AtomicUsize,
             /// The signed `simulateTransaction` answers another authorization.
             pub resimulation_other_auth: AtomicBool,
             /// How many ledgers the `getLatestLedger` answer trails ledger
             /// 100, the ledger of the double's other answers.
             pub latest_ledger_behind: AtomicU32,
-            /// Seconds added to the active wall clock in `getHealth` close
-            /// times, and in `getLedgers` entry and `getTransaction` `NOT_FOUND`
-            /// close times when `ledger_history` is set. `getLedgers` keeps the
-            /// active wall clock for `latestLedgerCloseTime`.
+            /// Fixed Unix timestamp in seconds used as the base wall clock for
+            /// readiness and transaction answers when nonzero; zero falls back
+            /// to `wall_clock` when installed, or the responder thread's wall
+            /// clock otherwise.
+            pub clock_secs: std::sync::atomic::AtomicU64,
+            /// Seconds added to the configured base clock (`clock_secs` when
+            /// nonzero, otherwise `wall_clock` when installed, otherwise the
+            /// responder thread's wall clock) in `getHealth` close times, and
+            /// in `getLedgers` entry and `getTransaction` `NOT_FOUND` close
+            /// times when `ledger_history` is set. `getLedgers` keeps the
+            /// configured base clock for `latestLedgerCloseTime`.
             pub health_lead_secs: std::sync::atomic::AtomicU64,
+            /// `getHealth` reports `"unhealthy"` instead of `"healthy"`.
+            pub unhealthy: AtomicBool,
+            /// Delay in milliseconds added to `getHealth` answers.
+            pub health_delay_ms: std::sync::atomic::AtomicU64,
+            /// How many seconds before the request `getLedgers` reports the latest
+            /// ledger closed (0 means now).
+            pub stale_close_age_secs: std::sync::atomic::AtomicU64,
+            /// How many seconds after the request `getLedgers` reports the latest
+            /// ledger closed (0 means now).
+            pub future_close_secs: std::sync::atomic::AtomicU64,
+            /// `getLedgers` reports an unparseable `latestLedgerCloseTime`.
+            pub invalid_close_time: AtomicBool,
+            /// `sendTransaction` answers `TRY_AGAIN_LATER`.
+            pub send_try_again_later: AtomicBool,
+            /// Delay in milliseconds added to `getNetwork` answers.
+            pub network_delay_ms: std::sync::atomic::AtomicU64,
+            /// Delay in milliseconds added to `getLedgers` answers.
+            pub ledger_delay_ms: std::sync::atomic::AtomicU64,
+            /// Delay in milliseconds added to `getLedgerEntries` answers.
+            pub ledger_entries_delay_ms: std::sync::atomic::AtomicU64,
+            /// Override for latest ledger sequence when nonzero.
+            pub latest_ledger_override: AtomicU32,
+            /// `getLatestLedger` answers a JSON-RPC error.
+            pub latest_ledger_error: AtomicBool,
+            /// Delay in milliseconds added to `getLatestLedger` answers.
+            pub latest_ledger_delay_ms: std::sync::atomic::AtomicU64,
+            /// Delay in milliseconds added to `simulateTransaction` answers.
+            pub simulate_delay_ms: std::sync::atomic::AtomicU64,
             /// Ledger entries that replace the fixture's.
             pub entries: std::sync::Mutex<Option<Vec<serde_json::Value>>>,
             /// Keyed balance answers consumed only by matching ledger reads.
@@ -12541,6 +12689,8 @@ pub(crate) mod tests {
             pub wall_clock: WallClockSlot,
             /// Runs before each answer with the request method.
             pub on_request: std::sync::Mutex<Option<RequestHook>>,
+            /// Runs before each answer with the request method and full JSON body.
+            pub on_request_body: std::sync::Mutex<Option<RequestBodyHook>>,
         }
 
         /// Shared wall-clock cell read by [`MainnetRpc`] responders mounted on
@@ -12586,6 +12736,8 @@ pub(crate) mod tests {
 
         /// A callback the RPC double runs before it answers a request.
         pub(crate) type RequestHook = Arc<dyn Fn(&str) + Send + Sync>;
+        /// A callback the RPC double runs with the request method and JSON body.
+        pub(crate) type RequestBodyHook = Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>;
 
         impl RpcControl {
             pub(crate) fn methods(&self) -> Vec<String> {
@@ -12665,13 +12817,24 @@ pub(crate) mod tests {
 
         impl MainnetRpc {
             fn host_secs(&self) -> u64 {
+                let fixed = self.control.clock_secs.load(Ordering::SeqCst);
+                if fixed != 0 {
+                    return fixed;
+                }
                 let clock = self.control.wall_clock.lock().unwrap().clone();
                 let now_ms = match clock {
                     Some(clock) => clock.now_unix_ms(),
                     None => stellar_agent_core::timefmt::now_unix_ms(),
-                }
-                .unwrap();
-                now_ms / 1_000
+                };
+                now_ms.map_or_else(
+                    |_| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs()
+                    },
+                    |ms| ms / 1_000,
+                )
             }
 
             fn state(&self) -> serde_json::Value {
@@ -12733,6 +12896,14 @@ pub(crate) mod tests {
                         .lock()
                         .unwrap()
                         .push(row);
+                    if self
+                        .control
+                        .resimulation_busy_remaining
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |rem| rem.checked_sub(1))
+                        .is_ok()
+                    {
+                        return serde_json::json!({"__rpc_busy": true});
+                    }
                 }
                 if refused {
                     return serde_json::json!({"error":"simulation refused", "latestLedger":100});
@@ -12826,6 +12997,9 @@ pub(crate) mod tests {
                         stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
                     )
                 };
+                if self.control.send_try_again_later.load(Ordering::SeqCst) {
+                    return serde_json::json!({"hash":hash, "status":"TRY_AGAIN_LATER", "latestLedger":100, "latestLedgerCloseTime":"1234567890"});
+                }
                 if self.control.send_rejected.load(Ordering::SeqCst) {
                     let result = TransactionResult {
                         fee_charged: 100,
@@ -12858,6 +13032,14 @@ pub(crate) mod tests {
                 if let Some(hook) = hook {
                     hook(method);
                 }
+                let body_hook = self.control.on_request_body.lock().unwrap().clone();
+                if let Some(body_hook) = body_hook {
+                    body_hook(method, &body);
+                }
+                let latest_ledger = {
+                    let overridden = self.control.latest_ledger_override.load(Ordering::SeqCst);
+                    if overridden != 0 { overridden } else { 100 }
+                };
                 let answer = |result: serde_json::Value| {
                     wiremock::ResponseTemplate::new(200).set_body_json(
                         serde_json::json!({"jsonrpc":"2.0", "id":body["id"], "result":result}),
@@ -12880,7 +13062,13 @@ pub(crate) mod tests {
                         if protocol != 0 {
                             result["protocolVersion"] = protocol.into();
                         }
-                        answer(result)
+                        let mut response = answer(result);
+                        let delay_ms = self.control.network_delay_ms.load(Ordering::SeqCst);
+                        if delay_ms > 0 {
+                            response =
+                                response.set_delay(std::time::Duration::from_millis(delay_ms));
+                        }
+                        response
                     }
                     "getLedgerEntries" => {
                         if let Some((key, status)) =
@@ -12904,45 +13092,91 @@ pub(crate) mod tests {
                         let replaced = self.control.entries.lock().unwrap().clone();
                         let entries = replaced.as_ref().unwrap_or(&self.entries);
                         let keys = body["params"]["keys"].as_array().unwrap();
-                        let mut scripted = self.control.claim_answers.lock().unwrap();
-                        if scripted
-                            .front()
-                            .is_some_and(|entry| keys.contains(&entry["key"]))
-                        {
-                            let entry = scripted.pop_front().unwrap();
-                            self.control.claim_trace.lock().unwrap().push(entry.clone());
-                            return answer(
-                                serde_json::json!({"entries": [entry], "latestLedger":100}),
-                            );
+                        let scripted_entry = {
+                            let mut scripted = self.control.claim_answers.lock().unwrap();
+                            if scripted
+                                .front()
+                                .is_some_and(|entry| keys.contains(&entry["key"]))
+                            {
+                                let entry = scripted.pop_front().unwrap();
+                                self.control.claim_trace.lock().unwrap().push(entry.clone());
+                                Some(entry)
+                            } else {
+                                None
+                            }
+                        };
+                        let mut response = if let Some(entry) = scripted_entry {
+                            answer(serde_json::json!({
+                                "entries": [entry],
+                                "latestLedger": latest_ledger
+                            }))
+                        } else {
+                            answer(
+                                serde_json::json!({"entries": entries.iter().filter(|entry| keys.contains(&entry["key"])).collect::<Vec<_>>(), "latestLedger":latest_ledger}),
+                            )
+                        };
+                        let delay_ms = self.control.ledger_entries_delay_ms.load(Ordering::SeqCst);
+                        if delay_ms > 0 {
+                            response =
+                                response.set_delay(std::time::Duration::from_millis(delay_ms));
                         }
-                        answer(
-                            serde_json::json!({"entries": entries.iter().filter(|entry| keys.contains(&entry["key"])).collect::<Vec<_>>(), "latestLedger":100}),
-                        )
+                        response
                     }
-                    "getHealth" => answer(
-                        serde_json::json!({"status":"healthy", "latestLedger":100, "oldestLedger":1,
-                            "ledgerRetentionWindow":100, "oldestLedgerCloseTime":1,
-                            "latestLedgerCloseTime":self.host_secs()
-                                + self.control.health_lead_secs.load(Ordering::SeqCst)}),
-                    ),
+                    "getHealth" => {
+                        let host_secs = self.host_secs();
+                        let mut response = answer(serde_json::json!({
+                            "status": if self.control.unhealthy.load(Ordering::SeqCst) { "unhealthy" } else { "healthy" },
+                            "latestLedger": latest_ledger,
+                            "oldestLedger": 1,
+                            "ledgerRetentionWindow": 100,
+                            "oldestLedgerCloseTime": 1,
+                            "latestLedgerCloseTime": host_secs
+                                + self.control.health_lead_secs.load(Ordering::SeqCst)
+                        }));
+                        let delay_ms = self.control.health_delay_ms.load(Ordering::SeqCst);
+                        if delay_ms > 0 {
+                            response =
+                                response.set_delay(std::time::Duration::from_millis(delay_ms));
+                        }
+                        response
+                    }
                     "getLedgers" => {
                         let host_secs = self.host_secs();
+                        let stale_age = self.control.stale_close_age_secs.load(Ordering::SeqCst);
+                        let future_lead = self.control.future_close_secs.load(Ordering::SeqCst);
+                        let close_secs = host_secs
+                            .saturating_sub(stale_age)
+                            .saturating_add(future_lead);
+                        let close_str = if self.control.invalid_close_time.load(Ordering::SeqCst) {
+                            "not-a-unix-timestamp".to_owned()
+                        } else {
+                            close_secs.to_string()
+                        };
                         // With `ledger_history`, the page holds the requested
                         // ledger, closed at the moved clock.
                         let ledgers = if self.control.ledger_history.load(Ordering::SeqCst) {
                             let start = body["params"]["startLedger"].as_u64().unwrap();
                             let close =
-                                host_secs + self.control.health_lead_secs.load(Ordering::SeqCst);
+                                close_secs + self.control.health_lead_secs.load(Ordering::SeqCst);
                             serde_json::json!([{"sequence":start, "ledgerCloseTime":close.to_string(),
                                 "hash":"00".repeat(32), "headerXdr":"", "metadataXdr":""}])
                         } else {
                             serde_json::json!([])
                         };
-                        answer(serde_json::json!({
-                            "latestLedger":100, "oldestLedger":1,
-                            "latestLedgerCloseTime":host_secs.to_string(),
-                            "oldestLedgerCloseTime":1, "cursor":"100", "ledgers":ledgers
-                        }))
+                        let mut response = answer(serde_json::json!({
+                            "latestLedger": latest_ledger,
+                            "oldestLedger": 1,
+                            "latestLedgerCloseTime": close_str,
+                            "oldestLedgerCloseTime": 1,
+                            "cursor": latest_ledger.to_string(),
+                            "ledgers": ledgers
+                        }));
+                        let delay_ms = self.control.ledger_delay_ms.load(Ordering::SeqCst);
+                        if delay_ms > 0 {
+                            response =
+                                response.set_delay(std::time::Duration::from_millis(delay_ms));
+                        }
+                        response
                     }
                     "sendTransaction" => {
                         answer(self.send(&body)).set_delay(std::time::Duration::from_millis(
@@ -12959,12 +13193,12 @@ pub(crate) mod tests {
                         .to_xdr_base64(Limits::none())
                         .unwrap();
                         answer(serde_json::json!({
-                            "status":"FAILED", "latestLedger":100, "oldestLedger":1,
+                            "status":"FAILED", "latestLedger":latest_ledger, "oldestLedger":1,
                             "txHash":body["params"]["hash"], "resultXdr":result
                         }))
                     }
                     "getTransaction" if self.control.transaction_unknown.load(Ordering::SeqCst) => {
-                        let mut absent = serde_json::json!({"status":"NOT_FOUND", "latestLedger":100, "oldestLedger":1});
+                        let mut absent = serde_json::json!({"status":"NOT_FOUND", "latestLedger":latest_ledger, "oldestLedger":1});
                         if self.control.ledger_history.load(Ordering::SeqCst) {
                             absent["oldestLedgerCloseTime"] = serde_json::json!("1");
                             absent["latestLedgerCloseTime"] = serde_json::json!(
@@ -12976,16 +13210,53 @@ pub(crate) mod tests {
                         answer(absent)
                     }
                     "getTransaction" => answer(serde_json::json!({
-                        "status":"SUCCESS", "ledger":101, "txHash":body["params"]["hash"],
-                        "createdAt":self.host_secs().to_string()
+                        "status":"SUCCESS", "ledger":latest_ledger + 1, "txHash":body["params"]["hash"],
+                        "createdAt": self.host_secs().to_string()
                     })),
-                    "simulateTransaction" => answer(self.simulate(&body)),
-                    "getLatestLedger" => answer(serde_json::json!({
-                        "id": "0".repeat(64),
-                        "protocolVersion": 23,
-                        "sequence": 100_u32
-                            .saturating_sub(self.control.latest_ledger_behind.load(Ordering::SeqCst)),
-                    })),
+                    "simulateTransaction" => {
+                        let simulated = self.simulate(&body);
+                        let mut response = if simulated.get("__rpc_busy").is_some() {
+                            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": body["id"],
+                                "error": { "code": -32004, "message": "server busy" }
+                            }))
+                        } else {
+                            answer(simulated)
+                        };
+                        let delay_ms = self.control.simulate_delay_ms.load(Ordering::SeqCst);
+                        if delay_ms > 0 {
+                            response =
+                                response.set_delay(std::time::Duration::from_millis(delay_ms));
+                        }
+                        response
+                    }
+                    "getLatestLedger" => {
+                        let delay_ms = self.control.latest_ledger_delay_ms.load(Ordering::SeqCst);
+                        let mut response = if self
+                            .control
+                            .latest_ledger_error
+                            .load(Ordering::SeqCst)
+                        {
+                            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": body["id"],
+                                "error": { "code": -32603, "message": "latest ledger unavailable" }
+                            }))
+                        } else {
+                            answer(serde_json::json!({
+                                "id": "0".repeat(64),
+                                "protocolVersion": 23,
+                                "sequence": latest_ledger
+                                    .saturating_sub(self.control.latest_ledger_behind.load(Ordering::SeqCst)),
+                            }))
+                        };
+                        if delay_ms > 0 {
+                            response =
+                                response.set_delay(std::time::Duration::from_millis(delay_ms));
+                        }
+                        response
+                    }
                     other => panic!("unexpected method {other}"),
                 }
             }
@@ -13669,6 +13940,28 @@ pub(crate) mod tests {
                 Self::build(tool, None, |raw| raw, |_| {}, |_| {}).await
             }
 
+            /// [`Self::with`] whose primary and oracle RPC responders answer
+            /// readiness and transaction timestamps from the fixed `clock_secs`
+            /// instead of the responder thread's wall clock.
+            pub(crate) async fn with_readiness_clock(
+                tool: Tool,
+                clock_secs: u64,
+                policy: impl FnOnce(String) -> String,
+                profile: impl FnOnce(&mut Profile),
+                prepare: impl FnOnce(&mut serde_json::Value),
+            ) -> Self {
+                Self::build_scoped(
+                    tool,
+                    Some(true),
+                    policy,
+                    profile,
+                    prepare,
+                    true,
+                    Some(clock_secs),
+                )
+                .await
+            }
+
             /// `consent` is `None` under `Allow`; otherwise it says whether
             /// the attestation completes the durable record. The run opts
             /// out of consent delivery for every kind.
@@ -13679,14 +13972,15 @@ pub(crate) mod tests {
                 profile: impl FnOnce(&mut Profile),
                 prepare: impl FnOnce(&mut serde_json::Value),
             ) -> Self {
-                Self::build_scoped(tool, consent, policy, profile, prepare, true).await
+                Self::build_scoped(tool, consent, policy, profile, prepare, true, None).await
             }
 
             /// A run under the compiled kind capabilities, which installs no
             /// opt-out. `complete` says whether the legacy attestation
             /// completes the durable record.
             pub(crate) async fn production(tool: Tool, complete: bool) -> Self {
-                Self::build_scoped(tool, Some(complete), |raw| raw, |_| {}, |_| {}, false).await
+                Self::build_scoped(tool, Some(complete), |raw| raw, |_| {}, |_| {}, false, None)
+                    .await
             }
 
             async fn build_scoped(
@@ -13696,6 +13990,7 @@ pub(crate) mod tests {
                 profile: impl FnOnce(&mut Profile),
                 prepare: impl FnOnce(&mut serde_json::Value),
                 unenforced: bool,
+                readiness_clock_secs: Option<u64>,
             ) -> Self {
                 use stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard;
                 let require_approval = consent.is_some();
@@ -13720,6 +14015,10 @@ pub(crate) mod tests {
                 );
                 let control = mount_rpc(&f, &primary).await;
                 let oracle_control = mount_rpc(&f, &oracle).await;
+                if let Some(secs) = readiness_clock_secs {
+                    control.clock_secs.store(secs, Ordering::SeqCst);
+                    oracle_control.clock_secs.store(secs, Ordering::SeqCst);
+                }
                 let unenforced = if unenforced {
                     ConsentEvidenceDisableGuard::every_kind(&f.server.profile_name_for_approval())
                 } else {
@@ -16607,20 +16906,808 @@ pub(crate) mod tests {
                 assert_eq!(result["ok"], false, "{tool:?}: {result}");
                 assert!(authorizations(&run.f).is_empty(), "{tool:?}");
                 assert_eq!(run.seed_reads(), 0, "{tool:?}");
-                // A canonical commit's rebuild checks the endpoint's
-                // readiness between the probe and its account read.
+                // Every commit checks endpoint identity and operational
+                // readiness (`getHealth` + `getLedgers`) before its first
+                // account read.
                 let methods = run.control.methods();
                 let first_read = methods
                     .iter()
                     .position(|method| method == "getLedgerEntries")
                     .expect("the commit reads the ledger");
                 assert_eq!(methods[0], "getNetwork", "{tool:?}: {methods:?}");
+                let pre_read = &methods[1..first_read];
                 assert!(
-                    methods[1..first_read].iter().all(|method| tool != Tool::Pay
-                        && ["getHealth", "getLedgers"].contains(&method.as_str())),
-                    "{tool:?}: the probe precedes the first read: {methods:?}"
+                    !pre_read.is_empty()
+                        && pre_read.iter().any(|method| method == "getHealth")
+                        && pre_read.iter().any(|method| method == "getLedgers")
+                        && pre_read
+                            .iter()
+                            .all(|method| ["getHealth", "getLedgers"].contains(&method.as_str())),
+                    "{tool:?}: nonempty readiness evidence must precede the first read: {methods:?}"
                 );
                 assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
+            }
+        }
+
+        /// Counterexample E1-E5: every classic MCP envelope commit under a
+        /// no-floor rule must refuse an unhealthy or stale primary before any
+        /// account read, attempt, reservation, receipt, signature or send.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        async fn mcp_envelope_unready_primary_counterexample() {
+            use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
+            for tool in Tool::ALL {
+                for mode in ["unhealthy", "stale", "ready_control"] {
+                    let run = ClassicRun::new(tool).await.envelope_route();
+                    let bid = BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap();
+                    let before_ledger = ledger(&run.f);
+                    let before_receipts = receipts().len();
+                    let before_audit =
+                        std::fs::read(&run.f.server.security_profile().audit_log_path)
+                            .unwrap_or_default();
+                    run.control.clear();
+                    run.oracle_control.clear();
+                    match mode {
+                        "unhealthy" => run.control.unhealthy.store(true, Ordering::SeqCst),
+                        "stale" => run
+                            .control
+                            .stale_close_age_secs
+                            .store(120, Ordering::SeqCst),
+                        _ => {}
+                    }
+                    let result = run.commit().await;
+                    if mode == "ready_control" {
+                        assert_eq!(result["ok"], true, "{tool:?} ready control: {result}");
+                        assert_eq!(run.control.count("sendTransaction"), 1, "{tool:?}");
+                        continue;
+                    }
+                    assert_eq!(result["ok"], false, "{tool:?} {mode}: {result}");
+                    assert_eq!(
+                        result["error"]["code"], "network.endpoint_not_ready",
+                        "{tool:?} {mode}: {result}"
+                    );
+                    let methods = run.control.methods();
+                    assert!(
+                        methods.iter().any(|m| m == "getHealth"),
+                        "{tool:?} {mode}: readiness check must run: {methods:?}"
+                    );
+                    if mode == "stale" {
+                        assert!(
+                            methods.iter().any(|m| m == "getLedgers"),
+                            "{tool:?} {mode}: ledger freshness check must run: {methods:?}"
+                        );
+                    }
+                    assert_eq!(
+                        run.control.count("getLedgerEntries"),
+                        0,
+                        "{tool:?} {mode}: no account read after unready refusal: {methods:?}"
+                    );
+                    assert_eq!(run.seed_reads(), 0, "{tool:?} {mode}: zero signer calls");
+                    assert_eq!(
+                        run.control.count("sendTransaction"),
+                        0,
+                        "{tool:?} {mode}: zero sends"
+                    );
+                    assert!(
+                        authorizations(&run.f).is_empty(),
+                        "{tool:?} {mode}: no authorization minted"
+                    );
+                    assert!(
+                        window_records(&run.f).is_empty(),
+                        "{tool:?} {mode}: no reservation added"
+                    );
+                    assert_eq!(
+                        receipts().len(),
+                        before_receipts,
+                        "{tool:?} {mode}: no receipt"
+                    );
+                    let view = OperationStatus::new(
+                        &run.f.server.window_store,
+                        run.f.server.security_profile(),
+                    )
+                    .view(&bid)
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(view.attempts, 0, "{tool:?} {mode}: no attempt opened");
+                    assert_eq!(
+                        ledger(&run.f),
+                        before_ledger,
+                        "{tool:?} {mode}: persisted state unchanged"
+                    );
+                    assert_eq!(
+                        std::fs::read(&run.f.server.security_profile().audit_log_path)
+                            .unwrap_or_default(),
+                        before_audit,
+                        "{tool:?} {mode}: audit log unchanged"
+                    );
+                }
+            }
+        }
+
+        async fn routed_prepare_fixture(
+            edit: impl FnOnce(String) -> String,
+        ) -> (Fixture, Arc<RpcControl>, wiremock::MockServer) {
+            let rpc = wiremock::MockServer::start().await;
+            let f = routed_fixture(|raw| edit(classic_policy(&raw)), &rpc);
+            let control = mount_rpc(&f, &rpc).await;
+            (f, control, rpc)
+        }
+
+        /// Rule 1 MCP classic matrix: all four prepares and all eight commit
+        /// route cells (4 envelope + 4 canonical) enforce shared operational
+        /// readiness (unhealthy, stale, future close, invalid close) before any
+        /// account read, signing, or send, and succeed against ready controls.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn mcp_classic_entry_readiness_matrix() {
+            let apply_mode = |control: &RpcControl, mode: &str| {
+                control
+                    .unhealthy
+                    .store(mode == "unhealthy", Ordering::SeqCst);
+                control
+                    .stale_close_age_secs
+                    .store(if mode == "stale" { 120 } else { 0 }, Ordering::SeqCst);
+                control
+                    .future_close_secs
+                    .store(if mode == "future" { 120 } else { 0 }, Ordering::SeqCst);
+                control
+                    .invalid_close_time
+                    .store(mode == "invalid", Ordering::SeqCst);
+            };
+            let modes = ["unhealthy", "stale", "future", "invalid", "ready"];
+
+            // 1. All four classic prepares.
+            for tool in Tool::ALL {
+                for mode in modes {
+                    let (f, control, _primary) = routed_prepare_fixture(|raw| raw).await;
+                    apply_mode(&control, mode);
+                    let args = tool.prepare_args(&f);
+                    let res = wire(&tool.prepare(&f.server, &args).await);
+                    if mode == "ready" {
+                        assert_eq!(res["ok"], true, "prepare {tool:?} ready: {res}");
+                        continue;
+                    }
+                    assert_eq!(res["ok"], false, "prepare {tool:?} {mode}: {res}");
+                    assert_eq!(
+                        res["error"]["code"], "network.endpoint_not_ready",
+                        "prepare {tool:?} {mode}: {res}"
+                    );
+                    let methods = control.methods();
+                    assert!(
+                        methods.iter().any(|m| m == "getHealth"),
+                        "prepare {tool:?} {mode}: {methods:?}"
+                    );
+                    if mode != "unhealthy" {
+                        assert!(
+                            methods.iter().any(|m| m == "getLedgers"),
+                            "prepare {tool:?} {mode}: {methods:?}"
+                        );
+                    }
+                    assert_eq!(
+                        control.count("getLedgerEntries"),
+                        0,
+                        "prepare {tool:?} {mode} must make zero account reads: {methods:?}"
+                    );
+                    assert_eq!(f.seed_reads.load(Ordering::SeqCst), 0);
+                    assert!(authorizations(&f).is_empty());
+                }
+            }
+
+            // 2. All eight commit route cells (4 envelope + 4 canonical).
+            for tool in Tool::ALL {
+                for route in ["envelope", "canonical"] {
+                    for mode in modes {
+                        let run = if route == "envelope" {
+                            ClassicRun::new(tool).await.envelope_route()
+                        } else {
+                            ClassicRun::new(tool).await
+                        };
+                        let before_ledger = ledger(&run.f);
+                        run.control.clear();
+                        run.oracle_control.clear();
+                        apply_mode(&run.control, mode);
+                        let res = if route == "envelope" {
+                            run.commit().await
+                        } else {
+                            let mut args = run.args.clone();
+                            for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                                args.as_object_mut().unwrap().remove(field);
+                            }
+                            run.commit_with(args).await
+                        };
+                        if mode == "ready" {
+                            assert_eq!(res["ok"], true, "commit {tool:?} {route} ready: {res}");
+                            assert_eq!(run.control.count("sendTransaction"), 1);
+                            continue;
+                        }
+                        assert_eq!(res["ok"], false, "commit {tool:?} {route} {mode}: {res}");
+                        assert_eq!(
+                            res["error"]["code"], "network.endpoint_not_ready",
+                            "commit {tool:?} {route} {mode}: {res}"
+                        );
+                        let methods = run.control.methods();
+                        assert!(
+                            methods.iter().any(|m| m == "getHealth"),
+                            "commit {tool:?} {route} {mode}: {methods:?}"
+                        );
+                        // Canonical initial-unhealthy must also pin zero early account reads.
+                        assert_eq!(
+                            run.control.count("getLedgerEntries"),
+                            0,
+                            "commit {tool:?} {route} {mode} must make zero account reads: {methods:?}"
+                        );
+                        assert_eq!(run.seed_reads(), 0);
+                        assert_eq!(run.control.count("sendTransaction"), 0);
+                        assert!(authorizations(&run.f).is_empty());
+                        assert_eq!(ledger(&run.f), before_ledger);
+                    }
+                }
+            }
+        }
+
+        /// Rule 3 MCP classic matrix: all four prepares and both commit routes
+        /// run readiness under the fixed 30-second budget independent of a
+        /// 1-second `submit_timeout_seconds`.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn mcp_classic_budget_is_independent_of_submit_timeout() {
+            // 1. All four prepares with 1s submit timeout and 1.2s health probe succeed.
+            for tool in Tool::ALL {
+                let (mut f, control, _primary) = routed_prepare_fixture(|raw| raw).await;
+                let mut profile = f.server.security_profile().clone();
+                profile.submit_timeout_seconds = Some(1);
+                f.server.profile = Arc::new(profile);
+                control.health_delay_ms.store(1_200, Ordering::SeqCst);
+                let args = tool.prepare_args(&f);
+                let res = wire(&tool.prepare(&f.server, &args).await);
+                assert_eq!(
+                    res["ok"], true,
+                    "prepare {tool:?} slow health with 1s submit timeout must pass: {res}"
+                );
+            }
+            // 2. Both commit routes (envelope & canonical) with 1s submit timeout and 1.2s health probe succeed.
+            for route in ["envelope", "canonical"] {
+                let run = ClassicRun::with(
+                    Tool::Pay,
+                    |raw| raw,
+                    |profile| {
+                        profile.submit_timeout_seconds = Some(1);
+                    },
+                    |_| {},
+                )
+                .await;
+                let run = if route == "envelope" {
+                    run.envelope_route()
+                } else {
+                    run
+                };
+                run.control.clear();
+                run.control.health_delay_ms.store(1_200, Ordering::SeqCst);
+                let res = if route == "envelope" {
+                    run.commit().await
+                } else {
+                    let mut args = run.args.clone();
+                    for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                        args.as_object_mut().unwrap().remove(field);
+                    }
+                    run.commit_with(args).await
+                };
+                assert_eq!(
+                    res["ok"], true,
+                    "commit {route} slow health with 1s submit timeout must pass: {res}"
+                );
+                assert_eq!(run.control.count("sendTransaction"), 1);
+            }
+        }
+
+        /// Rule 4 MCP classic matrix: inspects each prepare's presented bounds,
+        /// probes outside/at/inside the 30-second classic send margin across all
+        /// four envelope commits, and verifies canonical authority shortening on
+        /// all four canonical commits.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn classic_public_send_margin_matrix() {
+            use stellar_agent_test_support::timing::ClockHold;
+            use stellar_xdr::{Limits, Preconditions, ReadXdr as _, TransactionEnvelope};
+
+            let _hold = ClockHold::new();
+            let pin_wall_clock = |now_ms: u64| {
+                stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                    stellar_agent_core::timefmt::MockClock::new(move || Ok(now_ms)),
+                ))
+            };
+
+            // 1. All four prepares present bounded `max_time` within 120s of now.
+            for tool in Tool::ALL {
+                let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                let _wall = pin_wall_clock(wall_now_ms);
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(wall_now_ms);
+                let (f, control, _primary) = routed_prepare_fixture(|raw| raw).await;
+                control
+                    .clock_secs
+                    .store(wall_now_ms / 1_000, Ordering::SeqCst);
+                let args = tool.prepare_args(&f);
+                let res = wire(&tool.prepare(&f.server, &args).await);
+                assert_eq!(res["ok"], true, "prepare {tool:?}: {res}");
+                let xdr = res["data"]["envelope_xdr"].as_str().unwrap();
+                let TransactionEnvelope::Tx(env) =
+                    TransactionEnvelope::from_xdr_base64(xdr, Limits::none()).unwrap()
+                else {
+                    panic!("v1 envelope");
+                };
+                let Preconditions::Time(bounds) = env.tx.cond else {
+                    panic!("bounded mainnet prepare");
+                };
+                assert_eq!(
+                    bounds.max_time.0,
+                    wall_now_ms / 1_000 + 120,
+                    "prepare {tool:?} presented max_time"
+                );
+            }
+
+            // 2. Envelope commits: outside (89s), exactly at (90s), and inside (91s) the 30s margin.
+            for tool in Tool::ALL {
+                for (delay_ms, should_pass) in
+                    [(89_000_u64, true), (90_000_u64, false), (91_000_u64, false)]
+                {
+                    let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                    let _wall = pin_wall_clock(wall_now_ms);
+                    let base_ms = wall_now_ms + 5_000;
+                    let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                    let run = ClassicRun::with_readiness_clock(
+                        tool,
+                        wall_now_ms / 1_000,
+                        |raw| raw,
+                        |_| {},
+                        |_| {},
+                    )
+                    .await
+                    .envelope_route();
+                    run.control.clear();
+                    // Read the exact envelope max_time to test outside/at/inside the 30s margin.
+                    let TransactionEnvelope::Tx(env) = TransactionEnvelope::from_xdr_base64(
+                        run.args["envelope_xdr"].as_str().unwrap(),
+                        Limits::none(),
+                    )
+                    .unwrap() else {
+                        panic!("v1 envelope");
+                    };
+                    let Preconditions::Time(bounds) = env.tx.cond else {
+                        panic!("bounded");
+                    };
+                    let send_by_ms = bounds.max_time.0 * 1_000 - 30_000;
+                    let target_ms = match delay_ms {
+                        89_000 => send_by_ms - 1_000,
+                        90_000 => send_by_ms,
+                        _ => send_by_ms + 1_000,
+                    };
+                    clock.set(target_ms);
+                    let res = run.commit().await;
+                    if should_pass {
+                        assert_eq!(res["ok"], true, "{tool:?} delay={delay_ms}ms: {res}");
+                        assert_eq!(run.control.count("sendTransaction"), 1);
+                    } else {
+                        assert_eq!(res["ok"], false, "{tool:?} delay={delay_ms}ms: {res}");
+                        assert_eq!(
+                            res["error"]["code"], "simulation.deadline_invalid",
+                            "{tool:?} delay={delay_ms}ms: {res}"
+                        );
+                        assert_eq!(run.seed_reads(), 0);
+                        assert_eq!(run.control.count("sendTransaction"), 0);
+                        assert!(authorizations(&run.f).is_empty());
+                    }
+                }
+            }
+
+            // 3. Canonical commits: authority shortening caps persisted attempt send_by_ms
+            // strictly below `max_time - 30s`.
+            for tool in Tool::ALL {
+                let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                let _wall = pin_wall_clock(wall_now_ms);
+                let base_ms = wall_now_ms + 5_000;
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                let run = ClassicRun::with_readiness_clock(
+                    tool,
+                    wall_now_ms / 1_000,
+                    |raw| {
+                        raw.replace(
+                            "authorization_ttl_seconds = 60",
+                            "authorization_ttl_seconds = 45",
+                        )
+                    },
+                    |_| {},
+                    |_| {},
+                )
+                .await;
+                let bid = run.args["business_id"].as_str().unwrap().to_owned();
+                let mut args = run.args.clone();
+                for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                    args.as_object_mut().unwrap().remove(field);
+                }
+                let res = run.commit_with(args).await;
+                assert_eq!(res["ok"], true, "canonical shorten {tool:?}: {res}");
+                let state = ledger(&run.f).unwrap();
+                let rec = state["operations"]["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["business_id"] == bid)
+                    .unwrap();
+                let send_by_ms = rec["attempts"][0]["send_by_ms"].as_u64().unwrap();
+                let max_time_s = rec["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
+                    .as_u64()
+                    .unwrap();
+                assert_eq!(
+                    send_by_ms,
+                    base_ms + 45_000,
+                    "canonical {tool:?} authority TTL must shorten send_by_ms"
+                );
+                assert!(
+                    send_by_ms < max_time_s * 1_000 - 30_000,
+                    "canonical {tool:?} send_by_ms={send_by_ms} < max_time-30s={}",
+                    max_time_s * 1_000 - 30_000
+                );
+            }
+        }
+
+        /// Rule 5 MCP classic matrix: across all four tool pairs and both routes,
+        /// verifies persisted attempt `send_by_ms`, restart persistence, delayed
+        /// recording refusal before first send, and `TRY_AGAIN_LATER` retry cutoff
+        /// without extending `send_by_ms`.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn classic_public_attempt_send_by_matrix() {
+            use std::sync::{Mutex, mpsc};
+            use std::time::Duration;
+            use stellar_agent_network::policy_state::{
+                BusinessId, OperationStatus, PersistedWindowStore,
+            };
+            use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
+
+            let _hold = ClockHold::new();
+            let pin_wall_clock = |now_ms: u64| {
+                stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                    stellar_agent_core::timefmt::MockClock::new(move || Ok(now_ms)),
+                ))
+            };
+
+            for tool in Tool::ALL {
+                let find_rec = |f: &Fixture, id: &str| {
+                    ledger(f).unwrap()["operations"]["records"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r["business_id"] == id)
+                        .unwrap()
+                        .clone()
+                };
+
+                // 1. Successful canonical commit: inspect persisted send_by_ms + restart invariance.
+                {
+                    let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                    let _wall = pin_wall_clock(wall_now_ms);
+                    let base_ms = wall_now_ms + 5_000;
+                    let _clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                    let run = ClassicRun::with_readiness_clock(
+                        tool,
+                        wall_now_ms / 1_000,
+                        |raw| raw,
+                        |_| {},
+                        |_| {},
+                    )
+                    .await;
+                    let bid = run.args["business_id"].as_str().unwrap().to_owned();
+                    let mut args = run.args.clone();
+                    for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                        args.as_object_mut().unwrap().remove(field);
+                    }
+                    let res = run.commit_with(args).await;
+                    assert_eq!(res["ok"], true, "{tool:?} ok: {res}");
+                    let rec = find_rec(&run.f, &bid);
+                    let send_by_ms = rec["attempts"][0]["send_by_ms"].as_u64().unwrap();
+                    let max_time_s =
+                        rec["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
+                            .as_u64()
+                            .unwrap();
+                    assert!(
+                        send_by_ms > base_ms && send_by_ms <= max_time_s * 1_000 - 30_000,
+                        "{tool:?}: send_by_ms={send_by_ms} max_time_s={max_time_s}"
+                    );
+                    let reopened = PersistedWindowStore::for_profile("operator");
+                    let view = OperationStatus::new(&reopened, run.f.server.security_profile())
+                        .view(&BusinessId::parse(&bid).unwrap())
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(view.attempts, 1);
+                    assert_eq!(
+                        find_rec(&run.f, &bid)["attempts"][0]["send_by_ms"].as_u64(),
+                        Some(send_by_ms)
+                    );
+                }
+
+                // 2. Delayed recording crossing send_by_ms before first send (envelope route).
+                {
+                    let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                    let _wall = pin_wall_clock(wall_now_ms);
+                    let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
+                        wall_now_ms,
+                    ));
+                    let run = ClassicRun::with_readiness_clock(
+                        tool,
+                        wall_now_ms / 1_000,
+                        |raw| {
+                            raw.replace(
+                                "authorization_ttl_seconds = 60",
+                                "authorization_ttl_seconds = 120",
+                            )
+                        },
+                        |_| {},
+                        |_| {},
+                    )
+                    .await
+                    .envelope_route();
+                    let base_ms = wall_now_ms + 5_000;
+                    clock.set(base_ms);
+                    let bid = run.args["business_id"].as_str().unwrap().to_owned();
+                    // Keep only a weak handle inside the wiremock responder so
+                    // the guard drops synchronously when this block exits.
+                    let clock_hook = Arc::downgrade(&clock);
+                    run.oracle_control.on_request(move |method| {
+                        if method == "getLatestLedger"
+                            && let Some(clock) = clock_hook.upgrade()
+                        {
+                            clock.set(base_ms + 95_000);
+                        }
+                    });
+                    let res = run.commit().await;
+                    assert_eq!(res["ok"], false, "{tool:?} delayed first send: {res}");
+                    assert_eq!(
+                        res["error"]["code"], "network.mainnet_authorization_refused",
+                        "{tool:?} delayed first send: {res}"
+                    );
+                    assert_eq!(
+                        run.control.count("sendTransaction"),
+                        0,
+                        "{tool:?}: crossing send_by_ms before first send must send zero transactions"
+                    );
+                    let rec_delay = find_rec(&run.f, &bid);
+                    assert_eq!(rec_delay["state"], "not_sent", "{tool:?}: {rec_delay}");
+                    assert!(rec_delay["attempts"][0]["exposure"].is_null());
+                }
+
+                // 3. TRY_AGAIN_LATER retry cutoff when send_by_ms expires during first send.
+                {
+                    let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                    let _wall = pin_wall_clock(wall_now_ms);
+                    let base_ms = wall_now_ms + 5_000;
+                    let clock =
+                        Arc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+                    let run = ClassicRun::with_readiness_clock(
+                        tool,
+                        wall_now_ms / 1_000,
+                        |raw| {
+                            raw.replace(
+                                "authorization_ttl_seconds = 60",
+                                "authorization_ttl_seconds = 120",
+                            )
+                        },
+                        |profile| {
+                            profile.submit_timeout_seconds = Some(60);
+                        },
+                        |_| {},
+                    )
+                    .await
+                    .envelope_route();
+                    let env_max_time_s = {
+                        use stellar_xdr::{
+                            Limits, Preconditions, ReadXdr as _, TransactionEnvelope,
+                        };
+                        let TransactionEnvelope::Tx(env) = TransactionEnvelope::from_xdr_base64(
+                            run.args["envelope_xdr"].as_str().unwrap(),
+                            Limits::none(),
+                        )
+                        .unwrap() else {
+                            panic!("v1");
+                        };
+                        let Preconditions::Time(bounds) = env.tx.cond else {
+                            panic!("bounded");
+                        };
+                        bounds.max_time.0
+                    };
+                    let bid = run.args["business_id"].as_str().unwrap().to_owned();
+                    run.control.clear();
+                    run.control
+                        .send_try_again_later
+                        .store(true, Ordering::SeqCst);
+                    let send_started = Arc::new(AtomicBool::new(false));
+                    let send_started_hook = Arc::clone(&send_started);
+                    let (release_tx, release_rx) = mpsc::channel::<()>();
+                    let release_rx = Arc::new(Mutex::new(release_rx));
+                    run.control.on_request(move |method| {
+                        if method == "sendTransaction" {
+                            send_started_hook.store(true, Ordering::SeqCst);
+                            let _ = release_rx.lock().unwrap().recv();
+                        }
+                    });
+                    let clock_hook = Arc::downgrade(&clock);
+                    run.oracle_control.on_request(move |method| {
+                        if method == "getLatestLedger"
+                            && let Some(clock) = clock_hook.upgrade()
+                        {
+                            clock.set(env_max_time_s * 1_000 - 30_000 - 1_200);
+                        }
+                    });
+                    let res = drive_call(run.commit(), |probe| async move {
+                        wait_until("first sendTransaction arrives", || {
+                            send_started.load(Ordering::SeqCst) || probe.finished()
+                        })
+                        .await;
+                        if send_started.load(Ordering::SeqCst) {
+                            tokio::time::advance(Duration::from_millis(1_500)).await;
+                            let _ = release_tx.send(());
+                        }
+                    })
+                    .await;
+                    assert_eq!(res["ok"], false, "{tool:?} retry cutoff: {res}");
+                    assert_eq!(
+                        res["error"]["code"], "submission.tx_timeout",
+                        "{tool:?} retry cutoff: {res}"
+                    );
+                    assert_eq!(
+                        run.control.count("sendTransaction"),
+                        1,
+                        "{tool:?}: crossing send_by_ms after TRY_AGAIN_LATER must not resend"
+                    );
+                    let rec_retry = find_rec(&run.f, &bid);
+                    assert_eq!(rec_retry["state"], "sent_outcome_unknown");
+                    let retry_send_by = rec_retry["attempts"][0]["send_by_ms"].as_u64().unwrap();
+                    let retry_max =
+                        rec_retry["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
+                            .as_u64()
+                            .unwrap();
+                    assert_eq!(retry_send_by, retry_max * 1_000 - 30_000);
+                }
+            }
+        }
+
+        /// Rule 7 MCP matrix: a wall-clock failure during operational readiness
+        /// surfaces `wallet.clock_error` across all four MCP classic prepares,
+        /// all four MCP classic commits (both routes), and both MCP x402 tools,
+        /// without collapsing to `endpoint_not_ready` or `payment_build_failed`.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn public_readiness_clock_failure_matrix() {
+            let install_armed_clock = |flag: Arc<AtomicBool>| {
+                let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                    stellar_agent_core::timefmt::MockClock::new(move || {
+                        if flag.load(Ordering::SeqCst) {
+                            Err(
+                                stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                                    detail: "clock unavailable".into(),
+                                    source: None,
+                                },
+                            )
+                        } else {
+                            Ok(base_ms)
+                        }
+                    }),
+                ))
+            };
+
+            // 1. All four classic prepares.
+            for tool in Tool::ALL {
+                let (f, control, _primary) = routed_prepare_fixture(|raw| raw).await;
+                let flag = Arc::new(AtomicBool::new(false));
+                let arm = Arc::clone(&flag);
+                control.on_request(move |method| {
+                    if method == "getLedgers" {
+                        arm.store(true, Ordering::SeqCst);
+                    }
+                });
+                let _clock = install_armed_clock(Arc::clone(&flag));
+                let args = tool.prepare_args(&f);
+                let res = wire(&tool.prepare(&f.server, &args).await);
+                assert_eq!(res["ok"], false, "prepare {tool:?} clock: {res}");
+                assert_eq!(
+                    res["error"]["code"], "wallet.clock_error",
+                    "prepare {tool:?} clock: {res}"
+                );
+                assert_eq!(control.count("getLedgerEntries"), 0);
+            }
+
+            // 2. All four classic commits (envelope & canonical).
+            for tool in Tool::ALL {
+                for route in ["envelope", "canonical"] {
+                    let run = if route == "envelope" {
+                        ClassicRun::new(tool).await.envelope_route()
+                    } else {
+                        ClassicRun::new(tool).await
+                    };
+                    run.control.clear();
+                    let flag = Arc::new(AtomicBool::new(false));
+                    let arm = Arc::clone(&flag);
+                    run.control.on_request(move |method| {
+                        if method == "getLedgers" {
+                            arm.store(true, Ordering::SeqCst);
+                        }
+                    });
+                    let _clock = install_armed_clock(Arc::clone(&flag));
+                    let res = if route == "envelope" {
+                        run.commit().await
+                    } else {
+                        let mut args = run.args.clone();
+                        for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                            args.as_object_mut().unwrap().remove(field);
+                        }
+                        run.commit_with(args).await
+                    };
+                    assert_eq!(res["ok"], false, "commit {tool:?} {route} clock: {res}");
+                    assert_eq!(
+                        res["error"]["code"], "wallet.clock_error",
+                        "commit {tool:?} {route} clock: {res}"
+                    );
+                    assert_eq!(run.seed_reads(), 0);
+                    assert_eq!(run.control.count("sendTransaction"), 0);
+                }
+            }
+
+            // 3. Both x402 tools (`stellar_x402_create_payment` and `stellar_x402_authenticated_payment`).
+            {
+                let run = X402Run::new().await;
+                let flag = Arc::new(AtomicBool::new(false));
+                let arm = Arc::clone(&flag);
+                run.control.on_request(move |method| {
+                    if method == "getLedgers" {
+                        arm.store(true, Ordering::SeqCst);
+                    }
+                });
+                let _clock = install_armed_clock(Arc::clone(&flag));
+                let res = run.pay().await;
+                assert_eq!(res["ok"], false, "x402 create clock: {res}");
+                assert_eq!(
+                    res["error"]["code"], "wallet.clock_error",
+                    "x402 create clock: {res}"
+                );
+                assert_eq!(run.control.count("simulateTransaction"), 0);
+                assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+            }
+            {
+                let run = crate::tools::x402_authenticated_mainnet_tests::Run::new().await;
+                let approval = run.prepare().await;
+                run.control.clear();
+                let flag = Arc::new(AtomicBool::new(false));
+                let arm = Arc::clone(&flag);
+                run.control.on_request(move |method| {
+                    if method == "getLedgers" {
+                        arm.store(true, Ordering::SeqCst);
+                    }
+                });
+                let _clock = install_armed_clock(Arc::clone(&flag));
+                let res = run
+                    .pay(
+                        crate::tools::x402_authenticated_mainnet_tests::HOME,
+                        &approval,
+                    )
+                    .await;
+                assert_eq!(res["ok"], false, "x402 auth clock: {res}");
+                assert_eq!(
+                    res["error"]["code"], "wallet.clock_error",
+                    "x402 auth clock: {res}"
+                );
+                assert_eq!(run.control.count("simulateTransaction"), 0);
+                assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
             }
         }
 
@@ -17312,8 +18399,8 @@ pub(crate) mod tests {
             assert_eq!(result["error"]["code"], "account.unread", "{result}");
             assert_eq!(
                 run.control.count("getHealth"),
-                2,
-                "mainnet commit still reads the prepare rule's floor source"
+                3,
+                "mainnet commit runs entry readiness, canonical rebuild readiness, and the prepare rule's floor source read"
             );
             assert_eq!(run.control.count("sendTransaction"), 0);
         }
@@ -19407,7 +20494,9 @@ pub(crate) mod tests {
                 result["data"]["cross_check"]["status"], "not_required",
                 "{result}"
             );
-            assert_eq!(run.control.count("getLatestLedger"), 1);
+            // One oracle getLatestLedger below threshold plus two primary
+            // headroom checks (pre-mint and post-sign) on the shared mock.
+            assert_eq!(run.control.count("getLatestLedger"), 3);
             let transmitted = run.control.signed_expiration_ledgers();
             let [ledger] = transmitted.as_slice() else {
                 panic!("one signed simulation: {transmitted:?}")
@@ -21418,5 +22507,1447 @@ mod restricted_nonce_tests {
                 .unwrap(),
             1
         );
+    }
+
+    /// Calls all eight classic MCP tools (four prepares plus four commits in
+    /// both envelope and canonical argument forms) and both x402 tools against
+    /// `server`, asserting every call refuses with `expected_code` before any
+    /// RPC request, signing, or audit/state mutation.
+    async fn assert_all_mcp_value_tools_refuse_before_effects(
+        server: &WalletServer,
+        rpc: &wiremock::MockServer,
+        chain_id: &str,
+        expected_code: &str,
+    ) {
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x71; 32]);
+        let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x72; 32]);
+        let balance_id = "ab".repeat(32);
+        let xdr = stellar_agent_test_support::SignedTestEnvelope::builder([0x71; 32])
+            .unsigned()
+            .build()
+            .envelope_xdr()
+            .to_owned();
+        let x402_req = serde_json::json!({
+            "scheme": "exact",
+            "network": chain_id,
+            "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+            "amount": "10000000",
+            "payTo": dest,
+            "maxTimeoutSeconds": 60,
+            "extra": { "areFeesSponsored": true }
+        })
+        .to_string();
+
+        let results: Vec<(&str, rmcp::model::CallToolResult)> = vec![
+            (
+                "stellar_pay",
+                server
+                    .call_stellar_pay(crate::server::StellarPayArgs {
+                        chain_id: chain_id.to_owned(),
+                        source: source.clone(),
+                        destination: dest.clone(),
+                        amount: Some(serde_json::from_str(r#""1 XLM""#).unwrap()),
+                        amount_in_stroops: None,
+                        asset: "native".to_owned(),
+                        memo_text: None,
+                        memo_id: None,
+                        memo_hash_hex: None,
+                        memo_return_hex: None,
+                        classic_base: None,
+                        business_id: Some("refusal-pay".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_claim",
+                server
+                    .call_stellar_claim(crate::server::StellarClaimArgs {
+                        chain_id: chain_id.to_owned(),
+                        balance_id: balance_id.clone(),
+                        source_account: Some(source.clone()),
+                        business_id: Some("refusal-claim".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_trustline",
+                server
+                    .call_stellar_trustline(crate::server::StellarTrustlineArgs {
+                        chain_id: chain_id.to_owned(),
+                        from: source.clone(),
+                        asset: "USDC".to_owned(),
+                        limit_stroops: Some("1000000".to_owned()),
+                        classic_base: None,
+                        business_id: Some("refusal-trustline".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_create_account",
+                server
+                    .call_stellar_create_account(crate::server::StellarCreateAccountArgs {
+                        chain_id: chain_id.to_owned(),
+                        source: source.clone(),
+                        destination: dest.clone(),
+                        starting_balance: serde_json::from_str(r#""2 XLM""#).unwrap(),
+                        classic_base: None,
+                        business_id: Some("refusal-create".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_pay_commit_envelope",
+                server
+                    .call_stellar_pay_commit(crate::server::StellarPayCommitArgs {
+                        chain_id: chain_id.to_owned(),
+                        source: source.clone(),
+                        destination: dest.clone(),
+                        amount: Some("1 XLM".to_owned()),
+                        amount_in_stroops: None,
+                        asset: "native".to_owned(),
+                        memo_text: None,
+                        memo_id: None,
+                        memo_hash_hex: None,
+                        memo_return_hex: None,
+                        nonce: Some("nonce".to_owned()),
+                        expires_at_unix_ms: Some(u64::MAX),
+                        envelope_xdr: Some(xdr.clone()),
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: Some("refusal-pay-env".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_pay_commit_canonical",
+                server
+                    .call_stellar_pay_commit(crate::server::StellarPayCommitArgs {
+                        chain_id: chain_id.to_owned(),
+                        source: source.clone(),
+                        destination: dest.clone(),
+                        amount: Some("1 XLM".to_owned()),
+                        amount_in_stroops: None,
+                        asset: "native".to_owned(),
+                        memo_text: None,
+                        memo_id: None,
+                        memo_hash_hex: None,
+                        memo_return_hex: None,
+                        nonce: None,
+                        expires_at_unix_ms: None,
+                        envelope_xdr: None,
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: Some("refusal-pay-can".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_claim_commit_envelope",
+                server
+                    .call_stellar_claim_commit(crate::server::StellarClaimCommitArgs {
+                        chain_id: chain_id.to_owned(),
+                        balance_id: balance_id.clone(),
+                        source_account: Some(source.clone()),
+                        nonce: Some("nonce".to_owned()),
+                        expires_at_unix_ms: Some(u64::MAX),
+                        envelope_xdr: Some(xdr.clone()),
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: Some("refusal-claim-env".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_claim_commit_canonical",
+                server
+                    .call_stellar_claim_commit(crate::server::StellarClaimCommitArgs {
+                        chain_id: chain_id.to_owned(),
+                        balance_id: balance_id.clone(),
+                        source_account: Some(source.clone()),
+                        nonce: None,
+                        expires_at_unix_ms: None,
+                        envelope_xdr: None,
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: Some("refusal-claim-can".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_trustline_commit_envelope",
+                server
+                    .call_stellar_trustline_commit(crate::server::StellarTrustlineCommitArgs {
+                        chain_id: chain_id.to_owned(),
+                        from: source.clone(),
+                        nonce: Some("nonce".to_owned()),
+                        expires_at_unix_ms: Some(u64::MAX),
+                        envelope_xdr: Some(xdr.clone()),
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: Some("refusal-trust-env".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_trustline_commit_canonical",
+                server
+                    .call_stellar_trustline_commit(crate::server::StellarTrustlineCommitArgs {
+                        chain_id: chain_id.to_owned(),
+                        from: source.clone(),
+                        nonce: None,
+                        expires_at_unix_ms: None,
+                        envelope_xdr: None,
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: Some("refusal-trust-can".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_create_account_commit_envelope",
+                server
+                    .call_stellar_create_account_commit(
+                        crate::server::StellarCreateAccountCommitArgs {
+                            chain_id: chain_id.to_owned(),
+                            source: source.clone(),
+                            destination: dest.clone(),
+                            starting_balance: serde_json::from_str(r#""2 XLM""#).unwrap(),
+                            nonce: Some("nonce".to_owned()),
+                            expires_at_unix_ms: Some(u64::MAX),
+                            envelope_xdr: Some(xdr),
+                            approval_nonce: None,
+                            approval_attestation: None,
+                            business_id: Some("refusal-create-env".to_owned()),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_create_account_commit_canonical",
+                server
+                    .call_stellar_create_account_commit(
+                        crate::server::StellarCreateAccountCommitArgs {
+                            chain_id: chain_id.to_owned(),
+                            source: source.clone(),
+                            destination: dest.clone(),
+                            starting_balance: serde_json::from_str(r#""2 XLM""#).unwrap(),
+                            nonce: None,
+                            expires_at_unix_ms: None,
+                            envelope_xdr: None,
+                            approval_nonce: None,
+                            approval_attestation: None,
+                            business_id: Some("refusal-create-can".to_owned()),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_x402_create_payment",
+                server
+                    .call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        chain_id: chain_id.to_owned(),
+                        address: None,
+                        payment_required: x402_req.clone(),
+                        business_id: Some("refusal-x402-create".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_x402_authenticated_payment",
+                server
+                    .call_stellar_x402_authenticated_payment(
+                        crate::server::X402AuthenticatedPaymentArgs {
+                            approval_nonce: None,
+                            approval_attestation: None,
+                            chain_id: chain_id.to_owned(),
+                            address: None,
+                            home_domain: "merchant.example.com".to_owned(),
+                            payment_required: x402_req,
+                            business_id: Some("refusal-x402-auth".to_owned()),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            ),
+        ];
+
+        for (label, res) in results {
+            let (code, _, text) = assert_business_envelope(&res);
+            assert_eq!(code, expected_code, "{label}: {text}");
+        }
+        assert!(
+            rpc.received_requests().await.unwrap().is_empty(),
+            "refusal ({expected_code}) must make zero RPC requests"
+        );
+        assert!(
+            !server.security_profile().audit_log_path.exists(),
+            "refusal ({expected_code}) must write no audit log"
+        );
+    }
+
+    /// Rules 6 & 8 MCP matrix (both builds): in a feature-off build, all eight
+    /// classic MCP tools (both envelope and canonical commit argument forms) and
+    /// both x402 tools refuse a mainnet profile with
+    /// `network.mainnet_write_forbidden` before any RPC, signing, or state effect.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn feature_off_mainnet_readiness_deadline_refusal_matrix() {
+        if stellar_agent_core::build_info::MAINNET_WRITE {
+            return;
+        }
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let rpc = wiremock::MockServer::start().await;
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x71; 32]);
+        let mut profile = stellar_agent_core::profile::schema::Profile::builder_mainnet_named(
+            "mcp-feat-off-mainnet",
+            "https://mainnet.example.invalid",
+            "svc-mcp-feat-off",
+            &source,
+            "nonce-svc",
+            "mcp-feat-off-mainnet",
+        )
+        .with_noop_engine()
+        .build();
+        profile.audit_log_path = sandbox.path().join("feat-off.audit.jsonl");
+        let server = WalletServer::new(profile).unwrap();
+        assert_all_mcp_value_tools_refuse_before_effects(
+            &server,
+            &rpc,
+            "stellar:mainnet",
+            "network.mainnet_write_forbidden",
+        )
+        .await;
+    }
+
+    /// Rules 6 & 8 MCP matrix (both builds): all eight classic MCP tools (both
+    /// commit argument forms) and both x402 tools refuse a
+    /// `ProtectionSetting::MainnetEquivalent` testnet profile with
+    /// `profile.protected_writes_unavailable` before any RPC, signing, or state effect.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_testnet_public_write_latch_matrix() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let rpc = wiremock::MockServer::start().await;
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x71; 32]);
+        let mut profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            "mcp-prot-testnet-latch",
+            "svc-mcp-prot-latch",
+            &source,
+            "nonce-svc",
+            "mcp-prot-testnet-latch",
+        )
+        .rpc_url("https://protected.example.invalid")
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .with_noop_engine()
+        .build();
+        profile.audit_log_path = sandbox.path().join("prot-latch.audit.jsonl");
+        let server = WalletServer::new(profile).unwrap();
+        assert_all_mcp_value_tools_refuse_before_effects(
+            &server,
+            &rpc,
+            "stellar:testnet",
+            "profile.protected_writes_unavailable",
+        )
+        .await;
+    }
+
+    /// Rules 1, 3, 6, 7, 8 MCP matrix (both builds): standard-testnet classic
+    /// prepares and commits plus both x402 tools share the operational readiness
+    /// gate and fixed 30s readiness budget — refusing unhealthy, stale, and
+    /// clock-error primaries before account reads/simulations/signing/sending,
+    /// and succeeding when a health probe is slower than a 1s submit timeout.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn public_entries_share_readiness_and_deadline_contract() {
+        use base64::Engine as _;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use stellar_agent_test_support::xdr_fixtures::{
+            account_entry_xdr_with_seq, account_ledger_key_xdr,
+        };
+        use stellar_xdr::{
+            AccountId, Asset, ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt,
+            ClaimableBalanceId, Claimant, ClaimantV0, Hash, HostFunction, LedgerEntryData,
+            LedgerFootprint, LedgerKey, LedgerKeyClaimableBalance, Limits, OperationBody,
+            PublicKey, ReadXdr as _, ScAddress, ScVal, SorobanAddressCredentials,
+            SorobanAuthorizationEntry, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
+            SorobanCredentials, SorobanResources, SorobanTransactionData,
+            SorobanTransactionDataExt, TransactionEnvelope, Uint256, VecM, WriteXdr as _,
+        };
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct StdRpc {
+            entries: Vec<(String, String)>,
+            payer: ScAddress,
+            unhealthy: Arc<AtomicBool>,
+            stale_age: Arc<AtomicU64>,
+            health_delay_ms: Arc<AtomicU64>,
+            arm_clock_fail_on_ledgers: Arc<AtomicBool>,
+            clock_failed: Arc<AtomicBool>,
+        }
+
+        impl Respond for StdRpc {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let id = body["id"].clone();
+                let m = body["method"].as_str().unwrap_or("");
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let answer = |result: serde_json::Value| {
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": result,
+                        }))
+                        .insert_header("content-type", "application/json")
+                };
+                match m {
+                    "getNetwork" => answer(serde_json::json!({
+                        "friendbotUrl": "https://friendbot.stellar.org",
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": 29,
+                    })),
+                    "getHealth" => {
+                        let delay = self.health_delay_ms.load(Ordering::SeqCst);
+                        let mut resp = answer(serde_json::json!({
+                            "status": if self.unhealthy.load(Ordering::SeqCst) { "unhealthy" } else { "healthy" },
+                            "latestLedger": 2000,
+                            "oldestLedger": 1,
+                            "ledgerRetentionWindow": 17_280,
+                        }));
+                        if delay > 0 {
+                            resp = resp.set_delay(std::time::Duration::from_millis(delay));
+                        }
+                        resp
+                    }
+                    "getLedgers" => {
+                        if self.arm_clock_fail_on_ledgers.load(Ordering::SeqCst) {
+                            self.clock_failed.store(true, Ordering::SeqCst);
+                        }
+                        let close = now_s.saturating_sub(self.stale_age.load(Ordering::SeqCst));
+                        answer(serde_json::json!({
+                            "latestLedger": 2000,
+                            "oldestLedger": 1,
+                            "latestLedgerCloseTime": close.to_string(),
+                            "oldestLedgerCloseTime": 1,
+                            "cursor": "2000",
+                            "ledgers": [],
+                        }))
+                    }
+                    "getFeeStats" => answer(serde_json::json!({
+                        "sorobanInclusionFee": { "max":"100","min":"100","mode":"100","p10":"100","p20":"100","p30":"100","p40":"100","p50":"100","p60":"100","p70":"100","p80":"100","p90":"100","p95":"100","p99":"100","transactionCount":"1","ledgerCount":1 },
+                        "inclusionFee": { "max":"100","min":"100","mode":"100","p10":"100","p20":"100","p30":"100","p40":"100","p50":"100","p60":"100","p70":"100","p80":"100","p90":"100","p95":"100","p99":"100","transactionCount":"1","ledgerCount":1 },
+                        "latestLedger": 2000,
+                    })),
+                    "getLedgerEntries" => {
+                        let keys = body["params"]["keys"].as_array().unwrap();
+                        let matched: Vec<_> = self
+                            .entries
+                            .iter()
+                            .filter(|(k, _)| {
+                                keys.iter().any(|req| req.as_str() == Some(k.as_str()))
+                            })
+                            .map(|(k, xdr)| {
+                                serde_json::json!({
+                                    "key": k,
+                                    "xdr": xdr,
+                                    "lastModifiedLedgerSeq": 2000,
+                                })
+                            })
+                            .collect();
+                        answer(serde_json::json!({ "entries": matched, "latestLedger": 2000 }))
+                    }
+                    "simulateTransaction" => {
+                        let env = TransactionEnvelope::from_xdr_base64(
+                            body["params"]["transaction"].as_str().unwrap(),
+                            Limits::none(),
+                        )
+                        .unwrap();
+                        let TransactionEnvelope::Tx(tx) = env else {
+                            panic!("tx");
+                        };
+                        let OperationBody::InvokeHostFunction(op) = &tx.tx.operations[0].body
+                        else {
+                            panic!("host fn");
+                        };
+                        let HostFunction::InvokeContract(invoke) = op.host_function.clone() else {
+                            panic!("contract");
+                        };
+                        let auth = if op.auth.is_empty() {
+                            vec![
+                                SorobanAuthorizationEntry {
+                                    credentials: SorobanCredentials::Address(
+                                        SorobanAddressCredentials {
+                                            address: self.payer.clone(),
+                                            nonce: 7,
+                                            signature_expiration_ledger: 0,
+                                            signature: ScVal::Void,
+                                        },
+                                    ),
+                                    root_invocation: SorobanAuthorizedInvocation {
+                                        function: SorobanAuthorizedFunction::ContractFn(invoke),
+                                        sub_invocations: VecM::default(),
+                                    },
+                                }
+                                .to_xdr_base64(Limits::none())
+                                .unwrap(),
+                            ]
+                        } else {
+                            Vec::new()
+                        };
+                        let data = SorobanTransactionData {
+                            ext: SorobanTransactionDataExt::V0,
+                            resources: SorobanResources {
+                                footprint: LedgerFootprint {
+                                    read_only: VecM::default(),
+                                    read_write: VecM::default(),
+                                },
+                                instructions: 1000,
+                                disk_read_bytes: 0,
+                                write_bytes: 0,
+                            },
+                            resource_fee: 1000,
+                        };
+                        answer(serde_json::json!({
+                            "transactionData": data.to_xdr_base64(Limits::none()).unwrap(),
+                            "minResourceFee": "1000",
+                            "results": [{
+                                "auth": auth,
+                                "xdr": ScVal::Void.to_xdr_base64(Limits::none()).unwrap(),
+                            }],
+                            "latestLedger": 2000,
+                        }))
+                    }
+                    "sendTransaction" => {
+                        let hash = stellar_agent_test_support::send_transaction_hash_hex(
+                            &body,
+                            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        );
+                        answer(serde_json::json!({
+                            "status": "PENDING",
+                            "hash": hash,
+                            "latestLedger": 2000,
+                            "latestLedgerCloseTime": now_s.to_string(),
+                        }))
+                    }
+                    "getTransaction" => answer(serde_json::json!({
+                        "status": "SUCCESS",
+                        "ledger": 2001,
+                        "txHash": body["params"]["hash"],
+                        "createdAt": now_s.to_string(),
+                    })),
+                    other => panic!("unexpected RPC method: {other}"),
+                }
+            }
+        }
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let seed = [0x81; 32];
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+        let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x82; 32]);
+        let fresh_dest =
+            stellar_agent_test_support::signed_envelope::account_id_for_seed([0x83; 32]);
+        let usdc_issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+        let balance_bytes = [0xef; 32];
+        let balance_id = stellar_agent_core::hex::encode(&balance_bytes);
+        let cb_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash(balance_bytes));
+        let cb_key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
+            balance_id: cb_id.clone(),
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let pk = stellar_strkey::ed25519::PublicKey::from_string(&source).unwrap();
+        let cb_entry = LedgerEntryData::ClaimableBalance(ClaimableBalanceEntry {
+            balance_id: cb_id,
+            claimants: vec![Claimant::ClaimantTypeV0(ClaimantV0 {
+                destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0))),
+                predicate: ClaimPredicate::Unconditional,
+            })]
+            .try_into()
+            .unwrap(),
+            asset: Asset::Native,
+            amount: 50_000_000,
+            ext: ClaimableBalanceEntryExt::V0,
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+
+        let unhealthy = Arc::new(AtomicBool::new(false));
+        let stale_age = Arc::new(AtomicU64::new(0));
+        let health_delay_ms = Arc::new(AtomicU64::new(0));
+        let arm_clock = Arc::new(AtomicBool::new(false));
+        let clock_failed = Arc::new(AtomicBool::new(false));
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(StdRpc {
+                entries: vec![
+                    (
+                        account_ledger_key_xdr(&source),
+                        account_entry_xdr_with_seq(&source, 100_000_000_000, 0, 100),
+                    ),
+                    (
+                        account_ledger_key_xdr(&dest),
+                        account_entry_xdr_with_seq(&dest, 100_000_000_000, 0, 50),
+                    ),
+                    (
+                        account_ledger_key_xdr(usdc_issuer),
+                        account_entry_xdr_with_seq(usdc_issuer, 100_000_000_000, 0, 10),
+                    ),
+                    (cb_key, cb_entry),
+                ],
+                payer: ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    pk.0,
+                )))),
+                unhealthy: Arc::clone(&unhealthy),
+                stale_age: Arc::clone(&stale_age),
+                health_delay_ms: Arc::clone(&health_delay_ms),
+                arm_clock_fail_on_ledgers: Arc::clone(&arm_clock),
+                clock_failed: Arc::clone(&clock_failed),
+            })
+            .mount(&rpc)
+            .await;
+
+        let name = "mcp-std-shared-contract";
+        let mut profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            name,
+            "svc-std-contract",
+            &source,
+            "nonce-std-contract",
+            name,
+        )
+        .with_noop_engine()
+        .build();
+        profile.rpc_url = rpc.uri();
+        profile.submit_timeout_seconds = Some(1);
+        profile.audit_log_path = sandbox.path().join("std-contract.audit.jsonl");
+
+        let secret = stellar_strkey::ed25519::PrivateKey(seed)
+            .as_unredacted()
+            .to_string()
+            .to_string();
+        keyring_core::Entry::new(
+            &profile.mcp_signer_default.service,
+            &profile.mcp_signer_default.account,
+        )
+        .unwrap()
+        .set_password(&secret)
+        .unwrap();
+        let identity = stellar_agent_core::profile::signer_identity::SignerIdentityRecord::agent(
+            ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .to_bytes(),
+            name,
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        stellar_agent_network::keyring::write_keyring_string(
+            &stellar_agent_core::profile::schema::signer_identity_entry_ref(
+                &profile.mcp_signer_default,
+            ),
+            &identity.render().unwrap(),
+        )
+        .unwrap();
+        keyring_core::Entry::new("nonce-std-contract", name)
+            .unwrap()
+            .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x51; 32]))
+            .unwrap();
+        keyring_core::Entry::new(
+            &profile.audit_log_hash_chain_key_id.service,
+            &profile.audit_log_hash_chain_key_id.account,
+        )
+        .unwrap()
+        .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x52; 32]))
+        .unwrap();
+
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_x402_identity_session_for_test(
+            "header.payload.signature".to_owned(),
+            dest.clone(),
+            Vec::new(),
+        );
+        let x402_req = serde_json::json!({
+            "scheme": "exact",
+            "network": "stellar:testnet",
+            "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+            "amount": "10000000",
+            "payTo": dest,
+            "maxTimeoutSeconds": 60,
+            "extra": { "areFeesSponsored": true }
+        })
+        .to_string();
+
+        // Prepare valid classic envelopes while ready so commits can be exercised under unready/clock-error/slow-health.
+        let prep_pay = server
+            .call_stellar_pay(crate::server::StellarPayArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                source: source.clone(),
+                destination: dest.clone(),
+                amount: Some(serde_json::from_str(r#""1 XLM""#).unwrap()),
+                amount_in_stroops: None,
+                asset: "native".to_owned(),
+                memo_text: None,
+                memo_id: None,
+                memo_hash_hex: None,
+                memo_return_hex: None,
+                classic_base: None,
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        let prep_pay_json: serde_json::Value =
+            serde_json::from_str(&prep_pay.content[0].as_text().unwrap().text).unwrap();
+        let prep_claim = server
+            .call_stellar_claim(crate::server::StellarClaimArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                balance_id: balance_id.clone(),
+                source_account: Some(source.clone()),
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        let prep_claim_json: serde_json::Value =
+            serde_json::from_str(&prep_claim.content[0].as_text().unwrap().text).unwrap();
+        let prep_trust = server
+            .call_stellar_trustline(crate::server::StellarTrustlineArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                from: source.clone(),
+                asset: "USDC".to_owned(),
+                limit_stroops: Some("1000000".to_owned()),
+                classic_base: None,
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        let prep_trust_json: serde_json::Value =
+            serde_json::from_str(&prep_trust.content[0].as_text().unwrap().text).unwrap();
+        let prep_create = server
+            .call_stellar_create_account(crate::server::StellarCreateAccountArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                source: source.clone(),
+                destination: fresh_dest.clone(),
+                starting_balance: serde_json::from_str(r#""2 XLM""#).unwrap(),
+                classic_base: None,
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        let prep_create_json: serde_json::Value =
+            serde_json::from_str(&prep_create.content[0].as_text().unwrap().text).unwrap();
+
+        let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let read_fail = Arc::clone(&clock_failed);
+        let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || {
+                if read_fail.load(Ordering::SeqCst) {
+                    Err(
+                        stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                            detail: "clock unavailable".into(),
+                            source: None,
+                        },
+                    )
+                } else {
+                    Ok(base_ms)
+                }
+            }),
+        ));
+
+        for (mode, expected) in [
+            ("unhealthy", "network.endpoint_not_ready"),
+            ("stale", "network.endpoint_not_ready"),
+            ("clock", "wallet.clock_error"),
+        ] {
+            unhealthy.store(mode == "unhealthy", Ordering::SeqCst);
+            stale_age.store(if mode == "stale" { 120 } else { 0 }, Ordering::SeqCst);
+            arm_clock.store(mode == "clock", Ordering::SeqCst);
+            clock_failed.store(false, Ordering::SeqCst);
+
+            let check_refusal = |label: &str, res: rmcp::model::CallToolResult| {
+                let (code, _, text) = assert_business_envelope(&res);
+                assert_eq!(code, expected, "{mode} {label}: {text}");
+                clock_failed.store(false, Ordering::SeqCst);
+            };
+            check_refusal(
+                "pay_prepare",
+                server
+                    .call_stellar_pay(crate::server::StellarPayArgs {
+                        chain_id: "stellar:testnet".to_owned(),
+                        source: source.clone(),
+                        destination: dest.clone(),
+                        amount: Some(serde_json::from_str(r#""1 XLM""#).unwrap()),
+                        amount_in_stroops: None,
+                        asset: "native".to_owned(),
+                        memo_text: None,
+                        memo_id: None,
+                        memo_hash_hex: None,
+                        memo_return_hex: None,
+                        classic_base: None,
+                        business_id: None,
+                    })
+                    .await
+                    .unwrap(),
+            );
+            check_refusal(
+                "pay_commit",
+                server
+                    .call_stellar_pay_commit(crate::server::StellarPayCommitArgs {
+                        chain_id: "stellar:testnet".to_owned(),
+                        source: source.clone(),
+                        destination: dest.clone(),
+                        amount: Some("1 XLM".to_owned()),
+                        amount_in_stroops: None,
+                        asset: "native".to_owned(),
+                        memo_text: None,
+                        memo_id: None,
+                        memo_hash_hex: None,
+                        memo_return_hex: None,
+                        nonce: Some(prep_pay_json["data"]["nonce"].as_str().unwrap().to_owned()),
+                        expires_at_unix_ms: Some(
+                            prep_pay_json["data"]["expires_at_unix_ms"]
+                                .as_u64()
+                                .unwrap(),
+                        ),
+                        envelope_xdr: Some(
+                            prep_pay_json["data"]["envelope_xdr"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        ),
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: None,
+                    })
+                    .await
+                    .unwrap(),
+            );
+            check_refusal(
+                "claim_commit",
+                server
+                    .call_stellar_claim_commit(crate::server::StellarClaimCommitArgs {
+                        chain_id: "stellar:testnet".to_owned(),
+                        balance_id: balance_id.clone(),
+                        source_account: Some(source.clone()),
+                        nonce: Some(
+                            prep_claim_json["data"]["nonce"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        ),
+                        expires_at_unix_ms: Some(
+                            prep_claim_json["data"]["expires_at_unix_ms"]
+                                .as_u64()
+                                .unwrap(),
+                        ),
+                        envelope_xdr: Some(
+                            prep_claim_json["data"]["envelope_xdr"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        ),
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: None,
+                    })
+                    .await
+                    .unwrap(),
+            );
+            check_refusal(
+                "trustline_commit",
+                server
+                    .call_stellar_trustline_commit(crate::server::StellarTrustlineCommitArgs {
+                        chain_id: "stellar:testnet".to_owned(),
+                        from: source.clone(),
+                        nonce: Some(
+                            prep_trust_json["data"]["nonce"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        ),
+                        expires_at_unix_ms: Some(
+                            prep_trust_json["data"]["expires_at_unix_ms"]
+                                .as_u64()
+                                .unwrap(),
+                        ),
+                        envelope_xdr: Some(
+                            prep_trust_json["data"]["envelope_xdr"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        ),
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: None,
+                    })
+                    .await
+                    .unwrap(),
+            );
+            check_refusal(
+                "create_account_commit",
+                server
+                    .call_stellar_create_account_commit(
+                        crate::server::StellarCreateAccountCommitArgs {
+                            chain_id: "stellar:testnet".to_owned(),
+                            source: source.clone(),
+                            destination: fresh_dest.clone(),
+                            starting_balance: serde_json::from_str(r#""2 XLM""#).unwrap(),
+                            nonce: Some(
+                                prep_create_json["data"]["nonce"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned(),
+                            ),
+                            expires_at_unix_ms: Some(
+                                prep_create_json["data"]["expires_at_unix_ms"]
+                                    .as_u64()
+                                    .unwrap(),
+                            ),
+                            envelope_xdr: Some(
+                                prep_create_json["data"]["envelope_xdr"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned(),
+                            ),
+                            approval_nonce: None,
+                            approval_attestation: None,
+                            business_id: None,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            );
+            check_refusal(
+                "x402_create_payment",
+                server
+                    .call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        chain_id: "stellar:testnet".to_owned(),
+                        address: None,
+                        payment_required: x402_req.clone(),
+                        business_id: None,
+                    })
+                    .await
+                    .unwrap(),
+            );
+            check_refusal(
+                "x402_authenticated_payment",
+                server
+                    .call_stellar_x402_authenticated_payment(
+                        crate::server::X402AuthenticatedPaymentArgs {
+                            approval_nonce: None,
+                            approval_attestation: None,
+                            chain_id: "stellar:testnet".to_owned(),
+                            address: None,
+                            home_domain: "merchant.example.com".to_owned(),
+                            payment_required: x402_req.clone(),
+                            business_id: None,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        // Ready control with 1s submit timeout and 1.2s health probe succeeds across both classic commit and x402.
+        unhealthy.store(false, Ordering::SeqCst);
+        stale_age.store(0, Ordering::SeqCst);
+        arm_clock.store(false, Ordering::SeqCst);
+        clock_failed.store(false, Ordering::SeqCst);
+        health_delay_ms.store(1_200, Ordering::SeqCst);
+        let ok_pay = server
+            .call_stellar_pay_commit(crate::server::StellarPayCommitArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                source: source.clone(),
+                destination: dest.clone(),
+                amount: Some("1 XLM".to_owned()),
+                amount_in_stroops: None,
+                asset: "native".to_owned(),
+                memo_text: None,
+                memo_id: None,
+                memo_hash_hex: None,
+                memo_return_hex: None,
+                nonce: Some(prep_pay_json["data"]["nonce"].as_str().unwrap().to_owned()),
+                expires_at_unix_ms: Some(
+                    prep_pay_json["data"]["expires_at_unix_ms"]
+                        .as_u64()
+                        .unwrap(),
+                ),
+                envelope_xdr: Some(
+                    prep_pay_json["data"]["envelope_xdr"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                ),
+                approval_nonce: None,
+                approval_attestation: None,
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        assert_ne!(ok_pay.is_error, Some(true), "{ok_pay:?}");
+        let ok_x402 = server
+            .call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
+                approval_nonce: None,
+                approval_attestation: None,
+                chain_id: "stellar:testnet".to_owned(),
+                address: None,
+                payment_required: x402_req,
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        assert_ne!(ok_x402.is_error, Some(true), "{ok_x402:?}");
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+    }
+
+    /// Standard-testnet x402 create and authenticated payment share one lazily
+    /// started early deadline across W-payee eligibility and execution entry:
+    /// delays that each fit under the budget individually refuse with
+    /// `network.endpoint_not_ready` when their sum exceeds the shared budget,
+    /// while a faster control succeeds on both tools.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn x402_early_deadline_accumulates_across_w_and_entry() {
+        use base64::Engine as _;
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
+        use stellar_xdr::{
+            AccountId, HostFunction, LedgerFootprint, Limits, OperationBody, PublicKey,
+            ReadXdr as _, ScAddress, ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry,
+            SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
+            SorobanResources, SorobanTransactionData, SorobanTransactionDataExt,
+            TransactionEnvelope, Uint256, VecM, WriteXdr as _,
+        };
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        const FIXED_NOW_SECS: u64 = 1_750_000_000;
+
+        struct RpcGate {
+            expected_method: &'static str,
+            arrived: Arc<AtomicBool>,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        struct EarlyDelayRpc {
+            payer: ScAddress,
+            now_s: u64,
+            gates: Arc<Mutex<VecDeque<RpcGate>>>,
+            sim_count: Arc<AtomicUsize>,
+        }
+
+        impl Respond for EarlyDelayRpc {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let rpc_method = body["method"].as_str().unwrap();
+                let gate = {
+                    let mut queue = self.gates.lock().unwrap();
+                    if queue
+                        .front()
+                        .is_some_and(|next| next.expected_method == rpc_method)
+                    {
+                        queue.pop_front()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(gate) = gate {
+                    gate.arrived.store(true, Ordering::SeqCst);
+                    let rx = gate.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.recv();
+                    }
+                }
+                let now_s = self.now_s;
+                let answer = |result: serde_json::Value| {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": result,
+                    }))
+                };
+                match rpc_method {
+                    "getNetwork" => {
+                        let mut res =
+                            stellar_agent_test_support::signed_envelope::get_network_result(
+                                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                            );
+                        res["protocolVersion"] = serde_json::json!(30);
+                        answer(res)
+                    }
+                    "getHealth" => answer(serde_json::json!({
+                        "status": "healthy",
+                        "latestLedger": 2000,
+                        "oldestLedger": 1,
+                        "ledgerRetentionWindow": 100,
+                        "oldestLedgerCloseTime": 1,
+                        "latestLedgerCloseTime": now_s,
+                    })),
+                    "getLedgers" => answer(serde_json::json!({
+                        "latestLedger": 2000,
+                        "oldestLedger": 1,
+                        "latestLedgerCloseTime": now_s.to_string(),
+                        "oldestLedgerCloseTime": 1,
+                        "cursor": "2000",
+                        "ledgers": [],
+                    })),
+                    "simulateTransaction" => {
+                        self.sim_count.fetch_add(1, Ordering::SeqCst);
+                        let env = TransactionEnvelope::from_xdr_base64(
+                            body["params"]["transaction"].as_str().unwrap(),
+                            Limits::none(),
+                        )
+                        .unwrap();
+                        let TransactionEnvelope::Tx(tx) = env else {
+                            panic!("tx");
+                        };
+                        let OperationBody::InvokeHostFunction(op) = &tx.tx.operations[0].body
+                        else {
+                            panic!("host fn");
+                        };
+                        let HostFunction::InvokeContract(invoke) = op.host_function.clone() else {
+                            panic!("contract");
+                        };
+                        let auth = if op.auth.is_empty() {
+                            vec![
+                                SorobanAuthorizationEntry {
+                                    credentials: SorobanCredentials::Address(
+                                        SorobanAddressCredentials {
+                                            address: self.payer.clone(),
+                                            nonce: 7,
+                                            signature_expiration_ledger: 0,
+                                            signature: ScVal::Void,
+                                        },
+                                    ),
+                                    root_invocation: SorobanAuthorizedInvocation {
+                                        function: SorobanAuthorizedFunction::ContractFn(invoke),
+                                        sub_invocations: VecM::default(),
+                                    },
+                                }
+                                .to_xdr_base64(Limits::none())
+                                .unwrap(),
+                            ]
+                        } else {
+                            Vec::new()
+                        };
+                        let data = SorobanTransactionData {
+                            ext: SorobanTransactionDataExt::V0,
+                            resources: SorobanResources {
+                                footprint: LedgerFootprint {
+                                    read_only: VecM::default(),
+                                    read_write: VecM::default(),
+                                },
+                                instructions: 1000,
+                                disk_read_bytes: 0,
+                                write_bytes: 0,
+                            },
+                            resource_fee: 1000,
+                        };
+                        answer(serde_json::json!({
+                            "transactionData": data.to_xdr_base64(Limits::none()).unwrap(),
+                            "minResourceFee": "1000",
+                            "results": [{
+                                "auth": auth,
+                                "xdr": ScVal::Void.to_xdr_base64(Limits::none()).unwrap(),
+                            }],
+                            "latestLedger": 2000,
+                        }))
+                    }
+                    other => panic!("unexpected RPC method: {other}"),
+                }
+            }
+        }
+
+        async fn drive_early_steps<F>(
+            label: &str,
+            gates: &Mutex<VecDeque<RpcGate>>,
+            steps: &[(&'static str, Duration)],
+            call: F,
+        ) -> rmcp::model::CallToolResult
+        where
+            F: std::future::Future<Output = Result<rmcp::model::CallToolResult, rmcp::ErrorData>>,
+        {
+            let mut planned = Vec::with_capacity(steps.len());
+            {
+                let mut queue = gates.lock().unwrap();
+                queue.clear();
+                for &(rpc_method, advance) in steps {
+                    let arrived = Arc::new(AtomicBool::new(false));
+                    let (tx, rx) = mpsc::channel();
+                    queue.push_back(RpcGate {
+                        expected_method: rpc_method,
+                        arrived: Arc::clone(&arrived),
+                        release: Mutex::new(Some(rx)),
+                    });
+                    planned.push((rpc_method, advance, arrived, tx));
+                }
+            }
+            let start = tokio::time::Instant::now();
+            let mut expected_elapsed = Duration::ZERO;
+            let result = drive_call(call, |probe| async move {
+                for (idx, (rpc_method, advance, arrived, release)) in
+                    planned.into_iter().enumerate()
+                {
+                    let step_name = format!("{label} step {} ({rpc_method})", idx + 1);
+                    wait_until(&step_name, || {
+                        arrived.load(Ordering::SeqCst) || probe.finished()
+                    })
+                    .await;
+                    assert!(
+                        !probe.finished(),
+                        "{label}: finished before step {} ({rpc_method}) arrived",
+                        idx + 1
+                    );
+                    assert_eq!(
+                        tokio::time::Instant::now(),
+                        start + expected_elapsed,
+                        "{label}: clock drifted before step {} ({rpc_method})",
+                        idx + 1
+                    );
+                    tokio::time::advance(advance).await;
+                    expected_elapsed += advance;
+                    let _ = release.send(());
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                gates.lock().unwrap().is_empty(),
+                "{label}: all gated early-phase RPCs must have been reached"
+            );
+            result
+        }
+
+        let _hold = ClockHold::new();
+        let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(|| Ok(FIXED_NOW_SECS * 1_000)),
+        ));
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let seed = [0x87; 32];
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+        let pk = stellar_strkey::ed25519::PublicKey::from_string(&source).unwrap();
+        let w_payee = stellar_strkey::MuxedContract {
+            contract_id: [6; 32],
+            id: 42,
+        }
+        .to_string()
+        .to_string();
+
+        let gates = Arc::new(Mutex::new(VecDeque::new()));
+        let sim_count = Arc::new(AtomicUsize::new(0));
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(EarlyDelayRpc {
+                payer: ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    pk.0,
+                )))),
+                now_s: FIXED_NOW_SECS,
+                gates: Arc::clone(&gates),
+                sim_count: Arc::clone(&sim_count),
+            })
+            .mount(&rpc)
+            .await;
+
+        let name = "mcp-std-x402-early-deadline";
+        let mut profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            name,
+            "svc-std-early",
+            &source,
+            "nonce-std-early",
+            name,
+        )
+        .with_noop_engine()
+        .build();
+        profile.rpc_url = rpc.uri();
+        profile.audit_log_path = sandbox.path().join("std-early.audit.jsonl");
+
+        let secret = stellar_strkey::ed25519::PrivateKey(seed)
+            .as_unredacted()
+            .to_string()
+            .to_string();
+        keyring_core::Entry::new(
+            &profile.mcp_signer_default.service,
+            &profile.mcp_signer_default.account,
+        )
+        .unwrap()
+        .set_password(&secret)
+        .unwrap();
+        let identity = stellar_agent_core::profile::signer_identity::SignerIdentityRecord::agent(
+            ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .to_bytes(),
+            name,
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        stellar_agent_network::keyring::write_keyring_string(
+            &stellar_agent_core::profile::schema::signer_identity_entry_ref(
+                &profile.mcp_signer_default,
+            ),
+            &identity.render().unwrap(),
+        )
+        .unwrap();
+        keyring_core::Entry::new("nonce-std-early", name)
+            .unwrap()
+            .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x61; 32]))
+            .unwrap();
+        keyring_core::Entry::new(
+            &profile.audit_log_hash_chain_key_id.service,
+            &profile.audit_log_hash_chain_key_id.account,
+        )
+        .unwrap()
+        .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x62; 32]))
+        .unwrap();
+
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_x402_identity_session_for_test(
+            "header.payload.signature".to_owned(),
+            source.clone(),
+            Vec::new(),
+        );
+        let x402_req = serde_json::json!({
+            "scheme": "exact",
+            "network": "stellar:testnet",
+            "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+            "amount": "10000000",
+            "payTo": w_payee,
+            "maxTimeoutSeconds": 60,
+            "extra": { "areFeesSponsored": true }
+        })
+        .to_string();
+
+        // Shared 700 ms budget: W probe (250 ms) + entry getNetwork (250 ms) +
+        // entry getHealth (250 ms) = 750 ms > 700 ms, while W alone (250 ms) and
+        // entry alone (500 ms) each fit under 700 ms.
+        let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+            Duration::from_millis(700),
+        );
+        let over_steps = [
+            ("getNetwork", Duration::from_millis(250)),
+            ("getNetwork", Duration::from_millis(250)),
+            ("getHealth", Duration::from_millis(250)),
+        ];
+
+        let create_over = drive_early_steps(
+            "create_over",
+            &gates,
+            &over_steps,
+            server.call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
+                approval_nonce: None,
+                approval_attestation: None,
+                chain_id: "stellar:testnet".to_owned(),
+                address: None,
+                payment_required: x402_req.clone(),
+                business_id: None,
+            }),
+        )
+        .await;
+        let (code, _, text) = assert_business_envelope(&create_over);
+        assert_eq!(
+            code, "network.endpoint_not_ready",
+            "create_payment cumulative W+entry overrun must refuse: {text}"
+        );
+        assert_eq!(sim_count.load(Ordering::SeqCst), 0);
+
+        let auth_over = drive_early_steps(
+            "auth_over",
+            &gates,
+            &over_steps,
+            server.call_stellar_x402_authenticated_payment(
+                crate::server::X402AuthenticatedPaymentArgs {
+                    approval_nonce: None,
+                    approval_attestation: None,
+                    chain_id: "stellar:testnet".to_owned(),
+                    address: None,
+                    home_domain: "merchant.example.com".to_owned(),
+                    payment_required: x402_req.clone(),
+                    business_id: None,
+                },
+            ),
+        )
+        .await;
+        let (code, _, text) = assert_business_envelope(&auth_over);
+        assert_eq!(
+            code, "network.endpoint_not_ready",
+            "authenticated_payment cumulative W+entry overrun must refuse: {text}"
+        );
+        assert_eq!(sim_count.load(Ordering::SeqCst), 0);
+
+        // Control: fast delays (50 ms each, 150 ms total < 700 ms) succeed on both tools.
+        let control_steps = [
+            ("getNetwork", Duration::from_millis(50)),
+            ("getNetwork", Duration::from_millis(50)),
+            ("getHealth", Duration::from_millis(50)),
+        ];
+        let create_ok = drive_early_steps(
+            "create_ok",
+            &gates,
+            &control_steps,
+            server.call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
+                approval_nonce: None,
+                approval_attestation: None,
+                chain_id: "stellar:testnet".to_owned(),
+                address: None,
+                payment_required: x402_req.clone(),
+                business_id: None,
+            }),
+        )
+        .await;
+        assert_ne!(create_ok.is_error, Some(true), "{create_ok:?}");
+
+        let auth_ok = drive_early_steps(
+            "auth_ok",
+            &gates,
+            &control_steps,
+            server.call_stellar_x402_authenticated_payment(
+                crate::server::X402AuthenticatedPaymentArgs {
+                    approval_nonce: None,
+                    approval_attestation: None,
+                    chain_id: "stellar:testnet".to_owned(),
+                    address: None,
+                    home_domain: "merchant.example.com".to_owned(),
+                    payment_required: x402_req,
+                    business_id: None,
+                },
+            ),
+        )
+        .await;
+        assert_ne!(auth_ok.is_error, Some(true), "{auth_ok:?}");
+
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
     }
 }

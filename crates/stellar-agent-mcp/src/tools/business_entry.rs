@@ -1514,16 +1514,12 @@ impl<'s> X402Steps<'s> {
         stellar_agent_x402::X402Error::TransmitGateRefused { detail }
     }
 
-    /// The operation hooks of the payment.
-    pub(crate) fn hooks(&self) -> stellar_agent_x402::exact::OperationHooks<'_> {
-        stellar_agent_x402::exact::OperationHooks {
-            before_sign: Box::new(move |_authorization| self.before_sign()),
-            expose: Box::new(move |transmit| self.expose(transmit)),
-        }
-    }
-
-    fn before_sign(
+    /// Records the `Sending` attempt with the final authorization-capped
+    /// `send_by_ms` before the payment entry is signed.
+    pub(crate) fn before_sign_with_bound(
         &self,
+        _authorization: stellar_agent_network::mainnet::AuthorizationId,
+        send_by_ms: u64,
     ) -> Result<Option<stellar_agent_network::OperationAttempt>, stellar_agent_x402::X402Error>
     {
         use stellar_agent_network::policy_state::{AttemptAuthorization, AttemptRequest};
@@ -1539,7 +1535,7 @@ impl<'s> X402Steps<'s> {
                         &AttemptRequest {
                             envelope: None,
                             authorization: AttemptAuthorization::Linked,
-                            send_by_ms: u64::MAX,
+                            send_by_ms,
                         },
                     )
                     .map_err(operation_entry::operation_refusal)
@@ -1554,6 +1550,11 @@ impl<'s> X402Steps<'s> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(attempt);
         Ok(Some(attempt))
+    }
+
+    /// Returns the exposure callback for `X402MainnetProofs::create_payment_with_timeout`.
+    pub(crate) fn expose_hook(&self) -> stellar_agent_x402::exact::BeforeExposure<'_> {
+        Box::new(move |transmit| self.expose(transmit))
     }
 
     fn expose(

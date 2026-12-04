@@ -40,7 +40,7 @@ crate = [
   {name = "stellar-agent-toolsets-runtime", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-webauthn-bridge", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-windows-identity", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-x402", positive = 44, negative = 7, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
+  {name = "stellar-agent-x402", positive = 42, negative = 7, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
   {name = "stellar-agent-x402-identity", positive = 23, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 4, unassigned = 0},
   {name = "stellar-agent-xdr-limits", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
 ]
@@ -97,6 +97,7 @@ retained = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::impl MainnetWriteContext::fn build", change = "checked-write-context", reason = "The mainnet marker mint requires mainnet write support."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::impl MainnetWriteContext::fn absurd", change = "checked-write-context", reason = "The empty mainnet marker proves existing feature-off consumers unreachable."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::enum Mainnet", change = "typed-authorization-header", reason = "The empty off marker supports authorization_header_mainnet_not_constructible_off and authorization_mainnet_not_constructible_off without granting construction."},
+  {crate = "stellar-agent-x402", identity = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks", reason = "The timeout-aware entry retains the two mainnet-write call-site authorization arguments."},
 ]
 
 # Append-only.
@@ -211,5 +212,8 @@ ungated = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::macro gated_method::fn ", change = "authorization-claim-consume-checks"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authorization::use super::types::AuditFacts", change = "authorization-claim-consume-checks"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/ledger::impl ConsumeExpect::fn new", change = "authorization-claim-consume-checks"},
+  {crate = "stellar-agent-x402", identity = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign", change = "x402-authority-hooks"},
 ]
-moved = []
+moved = [
+  {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign", to = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},
+]

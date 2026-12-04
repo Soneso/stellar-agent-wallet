@@ -190,6 +190,26 @@ pub(crate) struct ReadinessRead {
     pub(crate) report: OperationalReport,
 }
 
+/// Runs `fut` strictly before `deadline`.
+///
+/// Refuses before polling when `Instant::now() >= deadline`, bounds the poll
+/// with [`tokio::time::timeout_at`], and refuses after the await when
+/// `Instant::now() >= deadline` even when `fut` returned an answer on the
+/// deadline tick.
+pub async fn await_before_deadline<T>(
+    deadline: Instant,
+    fut: impl Future<Output = T>,
+) -> Option<T> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let answer = tokio::time::timeout_at(deadline, fut).await.ok()?;
+    if Instant::now() >= deadline {
+        return None;
+    }
+    Some(answer)
+}
+
 /// Reads readiness with one health request and one ledger request.
 /// A supplied `health` answer replaces the health request.
 /// `charge` runs before each request; `false` refuses that request.
@@ -209,9 +229,9 @@ pub(crate) async fn single_readiness(
             if !charge() {
                 return Err(not_ready(REQUEST_ALLOWANCE_SPENT.to_owned()));
             }
-            tokio::time::timeout_at(deadline, client.get_health())
+            await_before_deadline(deadline, client.get_health())
                 .await
-                .map_err(|_| not_ready("health read exceeded the readiness deadline".to_owned()))?
+                .ok_or_else(|| not_ready("health read exceeded the readiness deadline".to_owned()))?
                 .map_err(|error| not_ready(network_failure_reason(error)))?
         }
     };
@@ -236,9 +256,9 @@ async fn operational_check_at(
     deadline: Instant,
     now_unix: impl FnOnce() -> Result<u64, WalletError>,
 ) -> Result<OperationalReport, WalletError> {
-    let health = client
-        .get_health_within(deadline)
+    let health = await_before_deadline(deadline, client.get_health_within(deadline))
         .await
+        .ok_or_else(|| not_ready("health read exceeded the readiness deadline".to_owned()))?
         .map_err(|error| not_ready(network_failure_reason(error)))?;
     readiness_after_health(
         client,
@@ -299,7 +319,7 @@ async fn readiness_after_health(
             return Err(not_ready(REQUEST_ALLOWANCE_SPENT.to_owned()));
         }
         let own = Instant::now() + LEDGER_READ_TIMEOUT;
-        let answer = tokio::time::timeout_at(
+        let answer = await_before_deadline(
             deadline.min(own),
             client.inner.get_ledgers(
                 stellar_rpc_client::LedgerStart::Ledger(health.latest_ledger),
@@ -309,8 +329,8 @@ async fn readiness_after_health(
         )
         .await;
         let (retryable, refusal) = match answer {
-            Ok(Ok(answer)) => break answer,
-            Ok(Err(error)) => (
+            Some(Ok(answer)) => break answer,
+            Some(Err(error)) => (
                 is_retryable_ledger_read_error(&error),
                 format!(
                     "getLedgers failed ({}): {}",
@@ -318,14 +338,14 @@ async fn readiness_after_health(
                     client.url.scrub_display(&error)
                 ),
             ),
-            Err(_) if deadline < own => (
+            None if deadline < own => (
                 false,
                 format!(
                     "getLedgers did not answer before the caller's deadline ({})",
                     attempts_label(attempt)
                 ),
             ),
-            Err(_) => (
+            None => (
                 true,
                 format!(
                     "getLedgers did not answer within {}s ({})",
@@ -424,9 +444,9 @@ pub async fn read_within_readiness_deadline<T, E>(
 where
     E: From<WalletError>,
 {
-    tokio::time::timeout_at(deadline, read)
+    await_before_deadline(deadline, read)
         .await
-        .unwrap_or_else(|_| Err(not_ready(ACCOUNT_READ_PAST_DEADLINE.to_owned()).into()))
+        .unwrap_or_else(|| Err(not_ready(ACCOUNT_READ_PAST_DEADLINE.to_owned()).into()))
 }
 
 fn not_ready(reason: String) -> WalletError {
@@ -1108,5 +1128,280 @@ mod tests {
         assert_eq!(readiness_deadline(), now + Duration::from_secs(2));
         drop(guard);
         assert_eq!(readiness_deadline(), now + crate::PRE_SEND_BUDGET);
+    }
+
+    struct GatedReadinessResponder {
+        result: serde_json::Value,
+        arrived: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        release: std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    }
+
+    impl wiremock::Respond for GatedReadinessResponder {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            self.arrived
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let rx = self.release.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.recv();
+            }
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": self.result,
+            }))
+        }
+    }
+
+    /// Under paused Tokio time, readiness and account reads whose answers arrive
+    /// exactly at the caller deadline or at the clipped ledger-attempt deadline
+    /// refuse with `network.endpoint_not_ready`; already-ended deadlines poll
+    /// nothing; answers just before the deadline succeed.
+    #[tokio::test(start_paused = true)]
+    async fn readiness_answer_at_deadline_refuses() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use stellar_agent_test_support::timing::{ClockHold, let_io_run, wait_until};
+
+        // 1. Account read wrapper: exact deadline refuses, just-before succeeds,
+        //    and already-expired never polls the inner future.
+        let now = Instant::now();
+        let polled = AtomicBool::new(false);
+        let expired_read = read_within_readiness_deadline::<u32, WalletError>(now, async {
+            polled.store(true, Ordering::SeqCst);
+            Ok(7)
+        })
+        .await;
+        assert_eq!(reason(expired_read), ACCOUNT_READ_PAST_DEADLINE);
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "already-expired read_within_readiness_deadline must not poll the read"
+        );
+
+        let exact_deadline = Instant::now() + Duration::from_secs(1);
+        let at_exact = read_within_readiness_deadline::<u32, WalletError>(exact_deadline, async {
+            tokio::time::sleep_until(exact_deadline).await;
+            Ok(7)
+        })
+        .await;
+        assert_eq!(reason(at_exact), ACCOUNT_READ_PAST_DEADLINE);
+
+        let before_deadline = Instant::now() + Duration::from_secs(1);
+        let just_before =
+            read_within_readiness_deadline::<u32, WalletError>(before_deadline, async {
+                tokio::time::sleep_until(before_deadline - Duration::from_millis(1)).await;
+                Ok(7)
+            })
+            .await;
+        assert_eq!(just_before.unwrap(), 7);
+
+        // 2. Ledger readiness helper: answer arriving at caller deadline (< 2s)
+        //    and at clipped attempt deadline (2s inside a 10s caller deadline)
+        //    must refuse with `network.endpoint_not_ready`; just-before succeeds.
+        for (label, caller_span, expected_bound, at_deadline) in [
+            (
+                "caller deadline",
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+                true,
+            ),
+            (
+                "caller deadline control",
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+                false,
+            ),
+            (
+                "clipped ledger attempt deadline",
+                Duration::from_secs(10),
+                LEDGER_READ_TIMEOUT,
+                true,
+            ),
+            (
+                "clipped ledger attempt control",
+                Duration::from_secs(10),
+                LEDGER_READ_TIMEOUT,
+                false,
+            ),
+        ] {
+            let _hold = ClockHold::new();
+            let arrived = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let srv = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLedgers"})))
+                .respond_with(GatedReadinessResponder {
+                    result: ledgers(100, NOW - 4),
+                    arrived: Arc::clone(&arrived),
+                    release: Arc::new(Mutex::new(Some(rx))),
+                })
+                .mount(&srv)
+                .await;
+            let client = StellarRpcClient::new(&srv.uri()).unwrap();
+            let health_resp: stellar_rpc_client::GetHealthResponse =
+                serde_json::from_value(health("healthy", 100)).unwrap();
+            let start = Instant::now();
+            let deadline = start + caller_span;
+            let mut charge = || true;
+            let mut read = std::pin::pin!(readiness_after_health(
+                &client,
+                deadline,
+                health_resp,
+                || Ok(NOW),
+                &mut charge,
+                1,
+            ));
+
+            tokio::select! {
+                biased;
+                res = &mut read => panic!("{label}: completed before release: {:?}", res.map(|r| r.report)),
+                () = wait_until(label, || arrived.load(Ordering::SeqCst)) => {}
+            }
+            assert_eq!(Instant::now(), start, "{label}");
+
+            tx.send(()).unwrap();
+            let_io_run(Duration::from_millis(50)).await;
+            assert_eq!(Instant::now(), start, "{label}");
+
+            let step = if at_deadline {
+                expected_bound
+            } else {
+                expected_bound - Duration::from_millis(1)
+            };
+            tokio::time::advance(step).await;
+            let result = read.await.map(|r| r.report);
+            if at_deadline {
+                let err = result.unwrap_err();
+                assert_eq!(err.code(), "network.endpoint_not_ready", "{label}: {err:?}");
+            } else {
+                assert_eq!(result.unwrap().latest_ledger, 100, "{label}");
+            }
+        }
+
+        // 3. Already-expired readiness check sends no health or ledger request.
+        let _hold = ClockHold::new();
+        let srv = server(
+            health("healthy", 100),
+            Some((ledgers(100, NOW - 4), Duration::ZERO)),
+        )
+        .await;
+        let client = StellarRpcClient::new(&srv.uri()).unwrap();
+        let err = operational_check_at(&client, Instant::now(), || Ok(NOW))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "network.endpoint_not_ready", "{err:?}");
+        assert!(
+            srv.received_requests().await.unwrap().is_empty(),
+            "expired readiness check must send no request"
+        );
+    }
+
+    /// Under paused Tokio time, a `getHealth` answer arriving on the exact
+    /// deadline tick refuses with `network.endpoint_not_ready` ("health read
+    /// exceeded the readiness deadline") in both `operational_check_at` and
+    /// `single_readiness`, sends no `getLedgers` request, and never charges a
+    /// second request; an answer 1 ms before the deadline succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn readiness_health_answer_at_deadline_refuses() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use stellar_agent_test_support::timing::{ClockHold, let_io_run, wait_until};
+
+        let span = Duration::from_millis(500);
+        for (label, use_single, at_deadline) in [
+            ("operational_check_at exact deadline", false, true),
+            ("operational_check_at control", false, false),
+            ("single_readiness exact deadline", true, true),
+            ("single_readiness control", true, false),
+        ] {
+            let _hold = ClockHold::new();
+            let arrived = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let srv = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getHealth"})))
+                .respond_with(GatedReadinessResponder {
+                    result: health("healthy", 100),
+                    arrived: Arc::clone(&arrived),
+                    release: Arc::new(Mutex::new(Some(rx))),
+                })
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLedgers"})))
+                .respond_with(EchoIdResponder::new(ledgers(100, NOW - 4)))
+                .mount(&srv)
+                .await;
+            let client = StellarRpcClient::new(&srv.uri()).unwrap();
+            let start = Instant::now();
+            let deadline = start + span;
+            let mut charges = 0_usize;
+
+            let result = if use_single {
+                let mut charge = || {
+                    charges += 1;
+                    true
+                };
+                let mut read = std::pin::pin!(single_readiness(
+                    &client,
+                    deadline,
+                    None,
+                    || Ok(NOW),
+                    &mut charge,
+                ));
+                tokio::select! {
+                    biased;
+                    res = &mut read => panic!("{label}: completed before release: {:?}", res.map(|r| r.report)),
+                    () = wait_until(label, || arrived.load(Ordering::SeqCst)) => {}
+                }
+                assert_eq!(Instant::now(), start, "{label}");
+                tx.send(()).unwrap();
+                let_io_run(Duration::from_millis(50)).await;
+                assert_eq!(Instant::now(), start, "{label}");
+                let step = if at_deadline {
+                    span
+                } else {
+                    span - Duration::from_millis(1)
+                };
+                tokio::time::advance(step).await;
+                read.await.map(|r| r.report)
+            } else {
+                let mut read = std::pin::pin!(operational_check_at(&client, deadline, || Ok(NOW)));
+                tokio::select! {
+                    biased;
+                    res = &mut read => panic!("{label}: completed before release: {res:?}"),
+                    () = wait_until(label, || arrived.load(Ordering::SeqCst)) => {}
+                }
+                assert_eq!(Instant::now(), start, "{label}");
+                tx.send(()).unwrap();
+                let_io_run(Duration::from_millis(50)).await;
+                assert_eq!(Instant::now(), start, "{label}");
+                let step = if at_deadline {
+                    span
+                } else {
+                    span - Duration::from_millis(1)
+                };
+                tokio::time::advance(step).await;
+                read.await
+            };
+
+            if at_deadline {
+                assert_eq!(
+                    reason(result),
+                    "health read exceeded the readiness deadline",
+                    "{label}"
+                );
+                assert_eq!(rpc_request_count(&srv, "getLedgers").await, 0, "{label}");
+                if use_single {
+                    assert_eq!(charges, 1, "{label}: must not charge for getLedgers");
+                }
+            } else {
+                assert_eq!(result.unwrap().latest_ledger, 100, "{label}");
+                assert_eq!(rpc_request_count(&srv, "getLedgers").await, 1, "{label}");
+                if use_single {
+                    assert_eq!(charges, 2, "{label}: control charges health and ledgers");
+                }
+            }
+        }
     }
 }

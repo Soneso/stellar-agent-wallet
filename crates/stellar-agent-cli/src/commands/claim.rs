@@ -7850,4 +7850,16 @@ pub(crate) mod tests {
             }
         }
     }
+
+    pub(crate) async fn run_capturing(args: &ClaimArgs) -> (i32, serde_json::Value) {
+        let mut out = Vec::new();
+        let rc = run_with_dependencies(
+            args,
+            injected_profile_load,
+            init_platform_keyring_store,
+            &mut out,
+        )
+        .await;
+        (rc, crate::common::render::single_json_document(&out))
+    }
 }

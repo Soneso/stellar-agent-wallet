@@ -109,8 +109,11 @@ Resolver fee failures use `network.mainnet_authorization_refused`.
 Endpoint probes preserve `network.endpoint_network_mismatch`,
 `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`,
 and `network.rpc_credential_refused`. `pay`, `claim`, sponsored `accounts create`,
-and `trustline` refuse an endpoint that is not healthy or whose latest ledger closed
-more than 60 seconds from the host clock with `network.endpoint_not_ready`.
+and `trustline` enforce the shared operational readiness check before operating-account
+reads (and again on mainnet after operator consent, immediately before authorization
+minting), refusing an endpoint that is not healthy or whose latest ledger closed more
+than 60 seconds from the host clock with `network.endpoint_not_ready` (or
+`wallet.clock_error` if the host clock cannot be read).
 
 ## Shared flags
 
@@ -135,7 +138,7 @@ Several flags recur across the commands on this page with the same meaning. Thei
 - `--business-id <ID>`: names one value operation on `pay`, `claim`, `trustline` and `accounts create`. Required on mainnet; see [Mainnet actions](#mainnet-actions).
 - `--timeout-seconds <SECONDS>`: bounds submission. On sponsored `accounts create`, `pay`, `claim`, and `trustline`, it bounds the send and the confirmation poll. Default: the profile's `submit_timeout_seconds` on those four commands, then `60`.
 
-  On those four classic value commands, each CLI endpoint identity check and each readiness check gets its own 30-second budget. The submit layer starts a separate 30-second budget shared by its endpoint identity probe and signer-set read. Source-account reads that use the readiness deadline share that check's budget. These budgets do not cover every read before signing. On mainnet, an earlier signed send-by deadline ends the submit layer's budget first and returns `network.mainnet_authorization_refused`.
+  On those four classic value commands, each CLI endpoint identity check and each readiness check gets its own fixed 30-second pre-send budget, independent of `--timeout-seconds` and `submit_timeout_seconds`. The submit layer starts a separate 30-second budget shared by its endpoint identity probe and signer-set read. Source-account reads that use the readiness deadline share that check's budget. These budgets do not cover every ancillary read before signing. On mainnet, an earlier signed send-by deadline ends the submit layer's budget first and returns `network.mainnet_authorization_refused`.
 
   For those four classic value verbs, `network.pre_send_timeout` means no transaction is sent.
   A send timeout can leave a transaction that succeeds later.
@@ -573,7 +576,7 @@ stellar-agent balances \
 Creates or removes a classic trustline (`ChangeTrust`) behind an ordered trust gate. The steps run in this order: denomination resolution (USDT hard-refusal, a known-lookalike denylist, and pinned-issuer checks), the endpoint checks, a live issuer-flag fetch that fail-closes on error, and the source-account read. Fee resolution and the unsigned envelope build follow, then operator policy evaluation, the audit pre-flight, and the clawback gate with its typed preview. The witness, signing, and submission come last.
 
 - Signing: Signs via the profile's keyring signer; builds, signs, submits, and waits atomically. There is no staged pipeline.
-- Timeout: `--timeout-seconds`, else the profile's `submit_timeout_seconds`, else 60 seconds, bounds the send and the confirmation poll. Each CLI endpoint identity check and readiness check gets its own 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends that submission budget with `network.mainnet_authorization_refused`.
+- Timeout: `--timeout-seconds`, else the profile's `submit_timeout_seconds`, else 60 seconds, bounds the send and the confirmation poll. Each CLI endpoint identity check and readiness check (including mainnet's post-consent pre-mint readiness check) gets its own fixed 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On mainnet, an earlier signed send-by deadline ends that submission budget with `network.mainnet_authorization_refused`.
 - Network: Derived from the loaded profile (`rpc_url`, `network_passphrase`, `chain_id`). The profile file supplies the chain identity. There is no `--network` flag: the network comes from the profile configuration. The command goes through the same submit layer as every other verb, so it gets the same binding. The endpoint is asked which network it serves and that answer is authoritative. The envelope's signatures are verified against it. Default builds enable the `mainnet-write` feature, and builds with `--no-default-features` omit it. These builds admit configured mainnet trustline actions through authorized signing and submission. With the feature off, a mainnet profile refuses with `network.mainnet_write_forbidden` before the keyring store, the signer, and any RPC request. See [Submit-layer network binding](index.md#submit-layer-network-binding) for the wire codes.
 - USDT is hard-refused: The denomination resolver rejects USDT outright; the command cannot create a USDT trustline.
 - Limit: `--limit-stroops 0` removes the trustline. When absent the Stellar default (`i64::MAX`, unlimited) applies.
@@ -914,13 +917,15 @@ signature. Run the command again under the same `--business-id` once the fee
 is under the cap, and the consent is reused. The new deadline lies before the
 end of the approval's execution window or of the policy decision's authority.
 Deadline expiry ends future execution; accounting continues through each
-affected spending window. Testnet envelopes can carry no bound. A transaction
-whose deadline passed before signing refuses with
+affected spending window. Testnet envelopes can carry no bound. A transaction whose deadline passed before signing refuses with
 `network.mainnet_authorization_refused` (`deadline_elapsed`); run the command
-again for a fresh envelope. A send that starts within 30 seconds of the
-deadline refuses with `network.mainnet_authorization_refused`
-(`deadline_within_margin`). A retry in the last 30 seconds of an approval's
-execution window gets no usable fresh envelope, so it refuses
+again for a fresh envelope. Each mainnet attempt persists its fixed `send_by_ms`
+(`maxTime - 30s`, capped by authority expiry and unchanged across restart). A
+send that starts within 30 seconds of the deadline (or at or after `send_by_ms`)
+refuses with `network.mainnet_authorization_refused` (`deadline_within_margin`);
+crossing `send_by_ms` before a `TRY_AGAIN_LATER` resend ends the attempt as
+`submission.tx_timeout` without another send. A retry in the last 30 seconds of
+an approval's execution window gets no usable fresh envelope, so it refuses
 `deadline_within_margin` too; once the window ends the business id replays as
 `expired`, and the operator requests a new approval by running the command
 under a new `--business-id`. A rebuilt transaction that no longer matches the

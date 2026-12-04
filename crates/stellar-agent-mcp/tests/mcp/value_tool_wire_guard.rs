@@ -536,6 +536,22 @@ impl Respond for X402Rpc {
                     }),
                 );
             }
+            "getLedgers" => {
+                let close = stellar_agent_core::timefmt::now_unix_ms()
+                    .map(|ms| ms / 1_000)
+                    .unwrap_or(1_700_000_000);
+                return rpc_result(
+                    &id,
+                    &json!({
+                        "latestLedger": X402_LEDGER,
+                        "oldestLedger": 1,
+                        "latestLedgerCloseTime": close.to_string(),
+                        "oldestLedgerCloseTime": 1,
+                        "cursor": X402_LEDGER.to_string(),
+                        "ledgers": [],
+                    }),
+                );
+            }
             "simulateTransaction" => {}
             other => panic!("the x402 flow sends no {other:?} request"),
         }
@@ -1075,10 +1091,29 @@ async fn signed_v2_commit_server(
 
 fn assert_no_floor_read(methods: &[String], expected_ledger_entry_reads: usize) {
     assert!(
-        !methods.iter().any(|method| method == "getHealth"
-            || method == "getLedgers"
-            || method == "getLatestLedger"),
-        "expected no floor readiness read on commit: {methods:?}"
+        methods.starts_with(&[
+            "getNetwork".to_owned(),
+            "getHealth".to_owned(),
+            "getLedgers".to_owned(),
+        ]),
+        "expected entry readiness prefix before commit reads: {methods:?}"
+    );
+    assert_eq!(
+        methods.iter().filter(|m| m.as_str() == "getHealth").count(),
+        1,
+        "expected only the single entry readiness health check (no extra floor readiness): {methods:?}"
+    );
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|m| m.as_str() == "getLedgers")
+            .count(),
+        1,
+        "expected only the single entry readiness ledger check (no extra floor readiness): {methods:?}"
+    );
+    assert!(
+        !methods.iter().any(|method| method == "getLatestLedger"),
+        "expected no floor latest-ledger read on commit: {methods:?}"
     );
     let ledger_entry_reads = methods
         .iter()

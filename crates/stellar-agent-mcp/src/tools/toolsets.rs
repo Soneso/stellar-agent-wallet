@@ -2361,6 +2361,382 @@ mod tests {
             "no network request may be sent for W destination"
         );
     }
+
+    /// Rules 1, 6, 8 toolset matrix (both builds): both toolset pay preparation
+    /// and routed pay commit (`stellar_toolset_invoke`) enforce the shared
+    /// operational readiness gate against unhealthy and healthy-but-stale
+    /// primaries before account reads, signing, or sending, and succeed against
+    /// a ready control.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn toolset_pay_commit_readiness_matrix() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use stellar_agent_core::approval::user_id::process_uid_for_attestation;
+        use stellar_agent_core::approval::{
+            AttestationBinding, TOOLSET_GRANT_DEFAULT_TTL_MS, ToolsetGrantStore,
+            build_attested_grant,
+        };
+        use stellar_agent_core::profile::schema::Profile;
+        use stellar_agent_test_support::xdr_fixtures::{
+            account_entry_xdr_with_seq, account_ledger_key_xdr,
+        };
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct ToolsetRpc {
+            source_key: String,
+            source_xdr: String,
+            dest_key: String,
+            dest_xdr: String,
+            unhealthy: Arc<AtomicBool>,
+            stale_age_secs: Arc<AtomicU64>,
+        }
+
+        impl Respond for ToolsetRpc {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let id = body["id"].clone();
+                let m = body["method"].as_str().unwrap_or("");
+                let now_s = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+                let result = match m {
+                    "getNetwork" => serde_json::json!({
+                        "friendbotUrl": "https://friendbot.stellar.org",
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": 23,
+                    }),
+                    "getHealth" => serde_json::json!({
+                        "status": if self.unhealthy.load(Ordering::SeqCst) { "unhealthy" } else { "healthy" },
+                        "latestLedger": 2000,
+                        "oldestLedger": 1,
+                        "ledgerRetentionWindow": 17_280,
+                    }),
+                    "getLedgers" => {
+                        let close =
+                            now_s.saturating_sub(self.stale_age_secs.load(Ordering::SeqCst));
+                        serde_json::json!({
+                            "latestLedger": 2000,
+                            "oldestLedger": 1,
+                            "latestLedgerCloseTime": close.to_string(),
+                            "oldestLedgerCloseTime": 1,
+                            "cursor": "2000",
+                            "ledgers": [],
+                        })
+                    }
+                    "getFeeStats" => serde_json::json!({
+                        "sorobanInclusionFee": { "max":"100","min":"100","mode":"100","p10":"100","p20":"100","p30":"100","p40":"100","p50":"100","p60":"100","p70":"100","p80":"100","p90":"100","p95":"100","p99":"100","transactionCount":"1","ledgerCount":1 },
+                        "inclusionFee": { "max":"100","min":"100","mode":"100","p10":"100","p20":"100","p30":"100","p40":"100","p50":"100","p60":"100","p70":"100","p80":"100","p90":"100","p95":"100","p99":"100","transactionCount":"1","ledgerCount":1 },
+                        "latestLedger": 2000,
+                    }),
+                    "getLedgerEntries" => {
+                        let keys = body["params"]["keys"].as_array().unwrap();
+                        let mut entries = Vec::new();
+                        if keys.iter().any(|k| k.as_str() == Some(&self.source_key)) {
+                            entries.push(serde_json::json!({
+                                "key": self.source_key,
+                                "xdr": self.source_xdr,
+                                "lastModifiedLedgerSeq": 2000,
+                            }));
+                        }
+                        if keys.iter().any(|k| k.as_str() == Some(&self.dest_key)) {
+                            entries.push(serde_json::json!({
+                                "key": self.dest_key,
+                                "xdr": self.dest_xdr,
+                                "lastModifiedLedgerSeq": 2000,
+                            }));
+                        }
+                        serde_json::json!({ "entries": entries, "latestLedger": 2000 })
+                    }
+                    "sendTransaction" => {
+                        let hash = stellar_agent_test_support::send_transaction_hash_hex(
+                            &body,
+                            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        );
+                        serde_json::json!({
+                            "status": "PENDING",
+                            "hash": hash,
+                            "latestLedger": 2000,
+                            "latestLedgerCloseTime": now_s.to_string(),
+                        })
+                    }
+                    "getTransaction" => serde_json::json!({
+                        "status": "SUCCESS",
+                        "ledger": 2001,
+                        "txHash": body["params"]["hash"],
+                        "createdAt": now_s.to_string(),
+                    }),
+                    #[allow(clippy::panic, reason = "test mock refuses unexpected RPC methods")]
+                    other => panic!("unexpected RPC method in toolset matrix: {other}"),
+                };
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result,
+                    }))
+                    .insert_header("content-type", "application/json")
+            }
+        }
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home_guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+
+        let seed = [0x61; 32];
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+        let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x62; 32]);
+        let unhealthy = Arc::new(AtomicBool::new(false));
+        let stale_age_secs = Arc::new(AtomicU64::new(0));
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ToolsetRpc {
+                source_key: account_ledger_key_xdr(&source),
+                source_xdr: account_entry_xdr_with_seq(&source, 100_000_000_000, 0, 100),
+                dest_key: account_ledger_key_xdr(&dest),
+                dest_xdr: account_entry_xdr_with_seq(&dest, 100_000_000_000, 0, 50),
+                unhealthy: Arc::clone(&unhealthy),
+                stale_age_secs: Arc::clone(&stale_age_secs),
+            })
+            .mount(&rpc)
+            .await;
+
+        let profile_name = "ts-readiness-matrix";
+        let mut profile = Profile::builder_testnet_named(
+            profile_name,
+            "ts-readiness-svc",
+            &source,
+            "ts-readiness-nonce",
+            profile_name,
+        )
+        .with_noop_engine()
+        .build();
+        profile.rpc_url = rpc.uri();
+        profile.audit_log_path = home.path().join("ts-readiness.audit.jsonl");
+
+        // Seed signer secret, signer identity, nonce key, audit key, and attestation key.
+        use base64::Engine as _;
+        let secret = stellar_strkey::ed25519::PrivateKey(seed)
+            .as_unredacted()
+            .to_string()
+            .to_string();
+        keyring_core::Entry::new(
+            &profile.mcp_signer_default.service,
+            &profile.mcp_signer_default.account,
+        )
+        .unwrap()
+        .set_password(&secret)
+        .unwrap();
+        let record = stellar_agent_core::profile::signer_identity::SignerIdentityRecord::agent(
+            ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .to_bytes(),
+            profile_name,
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        stellar_agent_network::keyring::write_keyring_string(
+            &stellar_agent_core::profile::schema::signer_identity_entry_ref(
+                &profile.mcp_signer_default,
+            ),
+            &record.render().unwrap(),
+        )
+        .unwrap();
+        keyring_core::Entry::new("ts-readiness-nonce", profile_name)
+            .unwrap()
+            .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x41; 32]))
+            .unwrap();
+        keyring_core::Entry::new(
+            &profile.audit_log_hash_chain_key_id.service,
+            &profile.audit_log_hash_chain_key_id.account,
+        )
+        .unwrap()
+        .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42; 32]))
+        .unwrap();
+        let att_key = [0x43; 32];
+        keyring_core::Entry::new(
+            &profile.attestation_key_id.service,
+            &profile.attestation_key_id.account,
+        )
+        .unwrap()
+        .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(att_key))
+        .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let grant_path = root.path().join("grants.toml");
+        let approval_dir = root.path().join("approvals");
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_toolsets_root_for_test(root.path().to_path_buf());
+        server.set_toolset_pin_key_for_test(pin_key(0x5b));
+        server.set_approval_dir_for_test(approval_dir);
+        server.set_grant_store_path_for_test(grant_path.clone());
+        stellar_agent_toolsets_install::write_toolset_for_test(
+            root.path(),
+            "pay-tools",
+            &["propose-transaction", "sign-payment"],
+            &[],
+            "2026-06-02T00:00:00Z",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            &pin_key(0x5b),
+        )
+        .unwrap();
+
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let grant = build_attested_grant(
+            "pay-tools".to_owned(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            "1.0.0".to_owned(),
+            "0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
+            "sign-payment".to_owned(),
+            dest.clone(),
+            "XLM".to_owned(),
+            0,
+            10_000_000,
+            process_uid_for_attestation().unwrap(),
+            now,
+            TOOLSET_GRANT_DEFAULT_TTL_MS,
+            &att_key,
+            &AttestationBinding::new(profile_name, "stellar:testnet"),
+        )
+        .unwrap();
+        ToolsetGrantStore::open(grant_path, now)
+            .unwrap()
+            .insert(grant)
+            .unwrap();
+
+        async fn received_since(server_rpc: &MockServer, start: usize) -> Vec<String> {
+            server_rpc.received_requests().await.unwrap()[start..]
+                .iter()
+                .map(|r| {
+                    serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["method"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        }
+
+        // 1. Toolset pay prepare refuses unhealthy and stale primary before account reads.
+        for mode in ["unhealthy", "stale"] {
+            unhealthy.store(mode == "unhealthy", Ordering::SeqCst);
+            stale_age_secs.store(if mode == "stale" { 120 } else { 0 }, Ordering::SeqCst);
+            let before = rpc.received_requests().await.unwrap().len();
+            let res = server
+                .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                    toolset: "pay-tools".to_owned(),
+                    action: "stellar_pay".to_owned(),
+                    chain_id: Some("stellar:testnet".to_owned()),
+                    args: serde_json::json!({
+                        "source": source,
+                        "destination": dest,
+                        "amount": "1 XLM",
+                        "asset": "native",
+                    }),
+                })
+                .await
+                .unwrap();
+            let (code, _, text) = crate::tools::common::assert_business_envelope(&res);
+            assert_eq!(code, "network.endpoint_not_ready", "prepare {mode}: {text}");
+            let methods = received_since(&rpc, before).await;
+            assert!(methods.iter().any(|m| m == "getHealth"), "{methods:?}");
+            assert!(
+                !methods.iter().any(|m| m == "getLedgerEntries"),
+                "prepare {mode} must stop before account reads: {methods:?}"
+            );
+        }
+
+        // 2. Ready toolset pay prepare succeeds and gives envelope + nonce.
+        unhealthy.store(false, Ordering::SeqCst);
+        stale_age_secs.store(0, Ordering::SeqCst);
+        let prepared = server
+            .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                toolset: "pay-tools".to_owned(),
+                action: "stellar_pay".to_owned(),
+                chain_id: Some("stellar:testnet".to_owned()),
+                args: serde_json::json!({
+                    "source": source,
+                    "destination": dest,
+                    "amount": "1 XLM",
+                    "asset": "native",
+                }),
+            })
+            .await
+            .unwrap();
+        assert_ne!(prepared.is_error, Some(true), "{prepared:?}");
+        let prep_json: serde_json::Value =
+            serde_json::from_str(&prepared.content[0].as_text().unwrap().text).unwrap();
+        let envelope_xdr = prep_json["data"]["envelope_xdr"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let nonce = prep_json["data"]["nonce"].as_str().unwrap().to_owned();
+        let expires_at = prep_json["data"]["expires_at_unix_ms"].as_u64().unwrap();
+
+        // 3. Routed pay commit refuses unhealthy and stale primary before account reads/signing/send.
+        for mode in ["unhealthy", "stale"] {
+            unhealthy.store(mode == "unhealthy", Ordering::SeqCst);
+            stale_age_secs.store(if mode == "stale" { 120 } else { 0 }, Ordering::SeqCst);
+            let before = rpc.received_requests().await.unwrap().len();
+            let res = server
+                .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                    toolset: "pay-tools".to_owned(),
+                    action: "stellar_pay_commit".to_owned(),
+                    chain_id: Some("stellar:testnet".to_owned()),
+                    args: serde_json::json!({
+                        "source": source,
+                        "destination": dest,
+                        "amount": "1 XLM",
+                        "asset": "native",
+                        "envelope_xdr": envelope_xdr,
+                        "nonce": nonce,
+                        "expires_at_unix_ms": expires_at,
+                    }),
+                })
+                .await
+                .unwrap();
+            let (code, _, text) = crate::tools::common::assert_business_envelope(&res);
+            assert_eq!(code, "network.endpoint_not_ready", "commit {mode}: {text}");
+            let methods = received_since(&rpc, before).await;
+            assert!(methods.iter().any(|m| m == "getHealth"), "{methods:?}");
+            assert!(
+                !methods
+                    .iter()
+                    .any(|m| m == "getLedgerEntries" || m == "sendTransaction"),
+                "commit {mode} must stop before account reads and sends: {methods:?}"
+            );
+        }
+
+        // 4. Ready routed pay commit succeeds and submits.
+        unhealthy.store(false, Ordering::SeqCst);
+        stale_age_secs.store(0, Ordering::SeqCst);
+        let before = rpc.received_requests().await.unwrap().len();
+        let committed = server
+            .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                toolset: "pay-tools".to_owned(),
+                action: "stellar_pay_commit".to_owned(),
+                chain_id: Some("stellar:testnet".to_owned()),
+                args: serde_json::json!({
+                    "source": source,
+                    "destination": dest,
+                    "amount": "1 XLM",
+                    "asset": "native",
+                    "envelope_xdr": envelope_xdr,
+                    "nonce": nonce,
+                    "expires_at_unix_ms": expires_at,
+                }),
+            })
+            .await
+            .unwrap();
+        assert_ne!(committed.is_error, Some(true), "{committed:?}");
+        let methods = received_since(&rpc, before).await;
+        assert!(
+            methods.iter().any(|m| m == "getHealth")
+                && methods.iter().any(|m| m == "getLedgers")
+                && methods.iter().any(|m| m == "sendTransaction"),
+            "ready commit must check readiness and submit: {methods:?}"
+        );
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(profile_name);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

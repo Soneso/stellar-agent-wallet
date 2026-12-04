@@ -165,9 +165,9 @@ pub use submission_record::{
     SubmissionOutcome, SubmissionRecorder, WalletSubmissionRecorder, end_operation_attempt,
 };
 pub use submit::{
-    MainnetSubmitGrant, PRE_SEND_BUDGET, PreSendStage, SentByError, SubmissionResult,
-    SubmissionSignerKind, envelope_hash_hex, redact_tx_hash, refuse_mainnet_write,
-    submit_authorized_transaction_and_wait, submit_transaction_and_wait,
+    MainnetSubmitGrant, PRE_SEND_BUDGET, PreSendBudget, PreSendStage, SentByError,
+    SubmissionResult, SubmissionSignerKind, envelope_hash_hex, redact_tx_hash,
+    refuse_mainnet_write, submit_authorized_transaction_and_wait, submit_transaction_and_wait,
     submit_transaction_and_wait_sent_by,
 };
 pub use transaction_record::TransactionRecord;

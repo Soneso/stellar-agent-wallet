@@ -828,6 +828,14 @@ pub struct WalletServer {
     #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) x402_identity_session_override: Option<(String, String, Vec<String>)>,
 
+    /// Test-only hook called right at the SEP-10 counterparty-identity gate of
+    /// `stellar_x402_authenticated_payment` so integration tests can record
+    /// exact ordering relative to primary RPCs or inject an offline failure.
+    ///
+    /// Gated on `test-helpers` feature or `#[cfg(test)]`.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub(crate) x402_identity_probe: Option<X402IdentityProbe>,
+
     /// Test-only transport of the authorized SEP-10 counterparty gate of
     /// `stellar_x402_authenticated_payment` on mainnet: the stellar.toml
     /// base URL, the HTTP client, and the web auth endpoint the gate uses
@@ -842,6 +850,11 @@ pub struct WalletServer {
     #[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
     pub(crate) x402_identity_transport_override: Option<X402IdentityTransport>,
 }
+
+/// Test-only hook invoked at the SEP-10 counterparty-identity gate.
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub type X402IdentityProbe = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// The transport the authorized counterparty gate uses in a test build.
 ///
@@ -1084,6 +1097,8 @@ impl WalletServer {
             toolset_lease_release_probe: None,
             #[cfg(any(test, feature = "test-helpers"))]
             x402_identity_session_override: None,
+            #[cfg(any(test, feature = "test-helpers"))]
+            x402_identity_probe: None,
             #[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
             x402_identity_transport_override: None,
         })
@@ -1502,6 +1517,16 @@ impl WalletServer {
         accounts: Vec<String>,
     ) {
         self.x402_identity_session_override = Some((jwt, sub, accounts));
+    }
+
+    /// Installs a hook invoked when `stellar_x402_authenticated_payment`
+    /// reaches its SEP-10 counterparty-identity gate. Returning `Err(authority)`
+    /// simulates `IdentityError::HomeDomainUnresolvable` without network I/O.
+    ///
+    /// Gated on `test-helpers` feature or `#[cfg(test)]`.
+    #[doc(hidden)]
+    pub fn set_x402_identity_probe_for_test(&mut self, probe: X402IdentityProbe) {
+        self.x402_identity_probe = Some(probe);
     }
 
     /// Points the authorized SEP-10 counterparty gate of
@@ -2117,6 +2142,23 @@ impl WalletServer {
             )
             .await
         }
+    }
+
+    /// Checks operational readiness of `client` under `deadline` through the
+    /// shared network operational check.
+    ///
+    /// Commits run this after operation-replay lookup and before any new
+    /// execution account read, sharing the same `deadline` with
+    /// [`Self::probe_write_endpoint`] and bounded source-account reads.
+    pub(crate) async fn check_write_endpoint_ready(
+        &self,
+        client: &stellar_agent_network::StellarRpcClient,
+        deadline: tokio::time::Instant,
+    ) -> Result<
+        stellar_agent_network::operational::OperationalReport,
+        stellar_agent_core::WalletError,
+    > {
+        stellar_agent_network::operational::operational_check(client, deadline).await
     }
 }
 

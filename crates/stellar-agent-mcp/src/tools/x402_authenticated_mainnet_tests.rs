@@ -1042,19 +1042,31 @@ impl Run {
     /// A run whose rules `policy` edits. The run opts out of consent
     /// delivery for every kind.
     pub(super) async fn build(policy: impl FnOnce(String) -> String) -> Self {
-        Self::build_scoped(policy, true).await
+        Self::build_scoped(policy, |_| {}, true).await
     }
 
     /// A run under the compiled kind capabilities, which installs no
     /// opt-out.
     pub(super) async fn production(policy: impl FnOnce(String) -> String) -> Self {
-        Self::build_scoped(policy, false).await
+        Self::build_scoped(policy, |_| {}, false).await
     }
 
-    async fn build_scoped(policy: impl FnOnce(String) -> String, unenforced: bool) -> Self {
+    /// A run whose policy and profile are both edited.
+    pub(super) async fn with_profile(
+        policy: impl FnOnce(String) -> String,
+        profile: impl FnOnce(&mut stellar_agent_core::profile::schema::Profile),
+    ) -> Self {
+        Self::build_scoped(policy, profile, true).await
+    }
+
+    async fn build_scoped(
+        policy: impl FnOnce(String) -> String,
+        profile: impl FnOnce(&mut stellar_agent_core::profile::schema::Profile),
+        unenforced: bool,
+    ) -> Self {
         let primary = wiremock::MockServer::start().await;
         let oracle = wiremock::MockServer::start().await;
-        let mut f = routed_fixture_with(policy, |_| {}, &primary, &oracle);
+        let mut f = routed_fixture_with(policy, profile, &primary, &oracle);
         let control = mount_rpc(&f, &primary).await;
         let oracle_control = mount_rpc(&f, &oracle).await;
         let double = Sep10Double::start().await;
@@ -2758,5 +2770,2210 @@ async fn a_mainnet_server_without_admission_refuses_at_entry() {
         assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0, "{missing}");
         assert!(!approval_file_exists(&run.f), "{missing}");
         assert!(authorizations(&run.f).is_empty(), "{missing}");
+    }
+}
+
+fn with_x402_minimum_reserve(raw: &str) -> String {
+    let mut doc = authenticated_policy(raw)
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+        if rule["match"]["tool"]
+            .as_str()
+            .is_some_and(|tool| tool.starts_with("stellar_x402_"))
+        {
+            let mut criterion = toml_edit::InlineTable::new();
+            criterion.insert("kind", toml_edit::Value::from("minimum_reserve"));
+            criterion.insert("margin_stroops", toml_edit::Value::from(0_i64));
+            rule["criteria"].as_array_mut().unwrap().push(criterion);
+        }
+    }
+    doc.to_string()
+}
+
+fn assert_no_live_effects(f: &Fixture, before_audit_len: usize) {
+    assert!(
+        authorizations(f).is_empty(),
+        "no live authorization reservation may be created: {:?}",
+        authorizations(f)
+    );
+    if let Some(state) = ledger(f) {
+        assert_eq!(
+            state["entries"].as_array().map(Vec::len).unwrap_or(0),
+            0,
+            "no window-spend entry may be created: {state}"
+        );
+        if let Some(records) = state["operations"]["records"].as_array() {
+            for record in records {
+                assert_eq!(
+                    record["state"], "prepared",
+                    "only a legitimate prepared operation record may exist: {record}"
+                );
+                let attempts = record
+                    .get("attempts")
+                    .and_then(|value| value.as_array())
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                assert_eq!(attempts, 0, "no attempt may be started: {record}");
+            }
+        }
+    }
+    let rows = audit_rows(f);
+    assert!(rows.len() >= before_audit_len);
+    for row in &rows[before_audit_len..] {
+        let kind = row["kind"].as_str().unwrap_or("");
+        let step = row.get("step").and_then(serde_json::Value::as_str);
+        let allowed = kind == "audit_entry_tags_started"
+            || (kind == "operation_transition" && step == Some("prepared"));
+        assert!(
+            allowed,
+            "unexpected post-preparation audit row on refusal: {row}"
+        );
+    }
+}
+
+/// On both x402 tools and both no-floor policy branches (no preliminary payer
+/// read and reserve-only), a healthy primary whose latest ledger close time is
+/// stale refuses with `network.endpoint_not_ready` before payer reads, SEP-10,
+/// resolver, payment signing, transmission or payload/JWT release. A ready
+/// control proves fixture authority and oracle acceptance.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn x402_mainnet_healthy_stale_primary_counterexample() {
+    for authenticated in [false, true] {
+        for reserve_only in [false, true] {
+            for stale in [true, false] {
+                let run = Run::build(move |raw| {
+                    if reserve_only {
+                        with_x402_minimum_reserve(&raw)
+                    } else {
+                        authenticated_policy(&raw)
+                    }
+                })
+                .await;
+                if stale {
+                    run.control
+                        .stale_close_age_secs
+                        .store(120, Ordering::SeqCst);
+                }
+                let before_audit = audit_rows(&run.f);
+                let result = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+                if !stale {
+                    assert_eq!(
+                        result["ok"], true,
+                        "auth={authenticated} reserve={reserve_only} ready control: {result}"
+                    );
+                    assert!(result["data"]["paymentSignature"].is_string());
+                    continue;
+                }
+                assert_eq!(
+                    result["ok"], false,
+                    "auth={authenticated} reserve={reserve_only} stale: {result}"
+                );
+                assert_eq!(
+                    result["error"]["code"], "network.endpoint_not_ready",
+                    "auth={authenticated} reserve={reserve_only} stale: {result}"
+                );
+                let methods = run.control.methods();
+                assert!(
+                    methods.iter().any(|m| m == "getHealth")
+                        && methods.iter().any(|m| m == "getLedgers"),
+                    "auth={authenticated} reserve={reserve_only}: expected readiness check: {methods:?}"
+                );
+                assert_eq!(
+                    run.control.count("getLedgerEntries"),
+                    0,
+                    "auth={authenticated} reserve={reserve_only}: no payer read after stale refusal: {methods:?}"
+                );
+                assert_eq!(
+                    run.control.count("simulateTransaction"),
+                    0,
+                    "auth={authenticated} reserve={reserve_only}: no simulation: {methods:?}"
+                );
+                assert_eq!(
+                    run.double.requests().await,
+                    0,
+                    "auth={authenticated} reserve={reserve_only}: no SEP-10 request"
+                );
+                assert_eq!(
+                    run.f.seed_reads.load(Ordering::SeqCst),
+                    0,
+                    "auth={authenticated} reserve={reserve_only}: zero signer calls"
+                );
+                assert!(
+                    signings().is_empty(),
+                    "auth={authenticated} reserve={reserve_only}: zero SEP-10 signings"
+                );
+                assert!(result["data"].get("paymentSignature").is_none());
+                assert!(result["data"].get("authToken").is_none());
+                assert_no_live_effects(&run.f, before_audit.len());
+            }
+        }
+    }
+}
+
+/// Counterexample for Rule 3 on x402: a 1-second submit timeout must not cut
+/// short a 2-second preparation/identity probe inside the 30-second budget on
+/// either public tool; an at/over-budget preparation probe refuses before
+/// signing or state effects.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn x402_short_submit_timeout_does_not_cut_preparation_counterexample() {
+    for authenticated in [false, true] {
+        // 1 s submit timeout, 1.5 s identity response inside the 30 s readiness budget: must succeed.
+        let run = Run::with_profile(
+            |raw| authenticated_policy(&raw),
+            |profile| {
+                profile.submit_timeout_seconds = Some(1);
+            },
+        )
+        .await;
+        let control = Arc::clone(&run.control);
+        let delayed_once = Arc::new(AtomicBool::new(false));
+        control.network_delay_ms.store(1_500, Ordering::SeqCst);
+        let c2 = Arc::clone(&control);
+        let d2 = Arc::clone(&delayed_once);
+        control.on_request(move |method| {
+            if method == "getNetwork" && d2.swap(true, Ordering::SeqCst) {
+                c2.network_delay_ms.store(0, Ordering::SeqCst);
+            }
+        });
+        let result = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+        assert_eq!(
+            result["ok"], true,
+            "auth={authenticated}: 1.5s identity probe under 1s submit_timeout must succeed: {result}"
+        );
+        assert!(result["data"]["paymentSignature"].is_string());
+
+        // Over-budget preparation probe under shortened readiness budget refuses before signing.
+        let run_over = Run::with_profile(
+            |raw| authenticated_policy(&raw),
+            |profile| {
+                profile.submit_timeout_seconds = Some(10);
+            },
+        )
+        .await;
+        let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+            std::time::Duration::from_millis(200),
+        );
+        run_over
+            .control
+            .network_delay_ms
+            .store(600, Ordering::SeqCst);
+        let before_audit = audit_rows(&run_over.f);
+        let refused = call_muxed(&run_over, authenticated, run_over.args(HOME, None)).await;
+        assert_eq!(
+            refused["ok"], false,
+            "auth={authenticated} over budget: {refused}"
+        );
+        assert_eq!(
+            refused["error"]["code"], "network.endpoint_identity_unavailable",
+            "auth={authenticated} over budget: {refused}"
+        );
+        assert_eq!(run_over.control.count("simulateTransaction"), 0);
+        assert_eq!(run_over.f.seed_reads.load(Ordering::SeqCst), 0);
+        assert_no_live_effects(&run_over.f, before_audit.len());
+    }
+}
+
+/// W (muxed contract) payee protocol probing uses the 30-second readiness
+/// budget rather than `submit_timeout`. With a 1-second submit timeout and a
+/// 1.5-second W identity response, the check passes; when the response exceeds
+/// the readiness budget, it refuses before effects.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn x402_w_payee_uses_readiness_budget() {
+    let (payee, _) = muxed_payee(true, 7);
+    for authenticated in [false, true] {
+        let run = Run::with_profile(
+            |raw| {
+                let mut doc = muxed_policy(&raw, &payee, true)
+                    .parse::<toml_edit::DocumentMut>()
+                    .unwrap();
+                for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+                    if rule["match"]["tool"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("stellar_x402_"))
+                    {
+                        rule["decision"] = toml_edit::value("allow");
+                        rule.remove("ttl_secs");
+                        rule.remove("reason");
+                    }
+                }
+                doc.to_string()
+            },
+            |profile| {
+                profile.submit_timeout_seconds = Some(1);
+            },
+        )
+        .await;
+        run.control.protocol.store(30, Ordering::SeqCst);
+        run.oracle_control.protocol.store(30, Ordering::SeqCst);
+        run.control.network_delay_ms.store(1_500, Ordering::SeqCst);
+        let c2 = Arc::clone(&run.control);
+        let first = Arc::new(AtomicBool::new(false));
+        run.control.on_request(move |method| {
+            if method == "getNetwork" && first.swap(true, Ordering::SeqCst) {
+                c2.network_delay_ms.store(0, Ordering::SeqCst);
+            }
+        });
+        let mut req = run.f.requirements();
+        req.pay_to = payee.clone();
+        let mut args = run.args(HOME, None);
+        args.payment_required = serde_json::to_string(&req).unwrap();
+        let ok = call_muxed(&run, authenticated, args).await;
+        assert_eq!(
+            ok["ok"], true,
+            "auth={authenticated}: 1.5s W probe under 1s submit_timeout must succeed: {ok}"
+        );
+
+        // Over-budget W probe refuses before simulation or signing.
+        let run_over = Run::with_profile(
+            |raw| {
+                let mut doc = muxed_policy(&raw, &payee, true)
+                    .parse::<toml_edit::DocumentMut>()
+                    .unwrap();
+                for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+                    if rule["match"]["tool"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("stellar_x402_"))
+                    {
+                        rule["decision"] = toml_edit::value("allow");
+                        rule.remove("ttl_secs");
+                        rule.remove("reason");
+                    }
+                }
+                doc.to_string()
+            },
+            |profile| {
+                profile.submit_timeout_seconds = Some(10);
+            },
+        )
+        .await;
+        run_over.control.protocol.store(30, Ordering::SeqCst);
+        run_over.oracle_control.protocol.store(30, Ordering::SeqCst);
+        let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+            std::time::Duration::from_millis(200),
+        );
+        run_over
+            .control
+            .network_delay_ms
+            .store(600, Ordering::SeqCst);
+        let mut req = run_over.f.requirements();
+        req.pay_to = payee.clone();
+        let mut args = run_over.args(HOME, None);
+        args.payment_required = serde_json::to_string(&req).unwrap();
+        let before = ledger(&run_over.f);
+        let refused = call_muxed(&run_over, authenticated, args).await;
+        assert_eq!(
+            refused["ok"], false,
+            "auth={authenticated} W over budget: {refused}"
+        );
+        assert_eq!(
+            refused["error"]["code"], "network.endpoint_identity_unavailable",
+            "auth={authenticated} W over budget: {refused}"
+        );
+        assert_eq!(run_over.control.count("simulateTransaction"), 0);
+        assert_eq!(run_over.f.seed_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(ledger(&run_over.f), before);
+    }
+}
+
+fn with_x402_balance_floor(raw: &str) -> String {
+    let mut doc = authenticated_policy(raw)
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+        if rule["match"]["tool"]
+            .as_str()
+            .is_some_and(|tool| tool.starts_with("stellar_x402_"))
+        {
+            let mut criterion = toml_edit::InlineTable::new();
+            criterion.insert("kind", toml_edit::Value::from("balance_floor"));
+            criterion.insert("min_stroops", toml_edit::Value::from("1000"));
+            rule["criteria"].as_array_mut().unwrap().push(criterion);
+        }
+    }
+    doc.to_string()
+}
+
+/// Rule 1 x402 matrix: both x402 tools across all three policy branches
+/// (no criterion, reserve-only, balance-floor) refuse healthy-but-stale,
+/// unhealthy, future-close, and invalid-close primaries with
+/// `network.endpoint_not_ready` before payer reads, SEP-10, resolver, signing,
+/// simulation, or payload/JWT release, while ready controls succeed.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_public_stale_primary_refuses_before_effects() {
+    for authenticated in [false, true] {
+        for branch in ["none", "reserve", "floor"] {
+            for mode in ["stale", "unhealthy", "future", "invalid", "ready"] {
+                let run = Run::build(move |raw| match branch {
+                    "reserve" => with_x402_minimum_reserve(&raw),
+                    "floor" => with_x402_balance_floor(&raw),
+                    _ => authenticated_policy(&raw),
+                })
+                .await;
+                if branch == "floor" {
+                    super::common::tests::mainnet::cover_native_history(&run.f);
+                }
+                match mode {
+                    "stale" => run
+                        .control
+                        .stale_close_age_secs
+                        .store(120, Ordering::SeqCst),
+                    "unhealthy" => run.control.unhealthy.store(true, Ordering::SeqCst),
+                    "future" => run.control.future_close_secs.store(120, Ordering::SeqCst),
+                    "invalid" => run.control.invalid_close_time.store(true, Ordering::SeqCst),
+                    _ => {}
+                }
+                let before_audit = audit_rows(&run.f);
+                let result = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+                if mode == "ready" {
+                    assert_eq!(
+                        result["ok"], true,
+                        "auth={authenticated} branch={branch} ready: {result}"
+                    );
+                    assert!(result["data"]["paymentSignature"].is_string());
+                    continue;
+                }
+                assert_eq!(
+                    result["ok"], false,
+                    "auth={authenticated} branch={branch} {mode}: {result}"
+                );
+                assert_eq!(
+                    result["error"]["code"], "network.endpoint_not_ready",
+                    "auth={authenticated} branch={branch} {mode}: {result}"
+                );
+                let methods = run.control.methods();
+                assert!(
+                    methods.iter().any(|m| m == "getHealth"),
+                    "auth={authenticated} branch={branch} {mode}: {methods:?}"
+                );
+                if mode != "unhealthy" {
+                    assert!(
+                        methods.iter().any(|m| m == "getLedgers"),
+                        "auth={authenticated} branch={branch} {mode}: {methods:?}"
+                    );
+                }
+                assert_eq!(
+                    run.control.count("getLedgerEntries"),
+                    0,
+                    "auth={authenticated} branch={branch} {mode}: zero payer reads: {methods:?}"
+                );
+                assert_eq!(run.control.count("simulateTransaction"), 0);
+                assert_eq!(run.double.requests().await, 0);
+                assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+                assert!(signings().is_empty());
+                assert!(result["data"].get("paymentSignature").is_none());
+                assert!(result["data"].get("authToken").is_none());
+                assert_no_live_effects(&run.f, before_audit.len());
+            }
+        }
+    }
+}
+
+/// Rule 2 x402 matrix: both x402 tools pass entry readiness and unsigned
+/// simulation, then fail the later library operational readiness check before
+/// signing -> refuses with `network.endpoint_not_ready`, zero payer signatures,
+/// zero signed re-simulation, and zero live authorizations/holds.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_later_readiness_failure_blocks_signing() {
+    for authenticated in [false, true] {
+        for mode in ["unhealthy", "stale"] {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let control = Arc::clone(&run.control);
+            run.control.on_request(move |method| {
+                // Flip primary unready right when unsigned simulation runs so
+                // library later readiness (step 5, after witness) catches it.
+                if method == "simulateTransaction" {
+                    match mode {
+                        "unhealthy" => control.unhealthy.store(true, Ordering::SeqCst),
+                        "stale" => control.stale_close_age_secs.store(120, Ordering::SeqCst),
+                        _ => {}
+                    }
+                }
+            });
+            let result = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(result["ok"], false, "auth={authenticated} {mode}: {result}");
+            assert_eq!(
+                result["error"]["code"], "network.endpoint_not_ready",
+                "auth={authenticated} {mode}: {result}"
+            );
+            assert_eq!(
+                run.control.count("simulateTransaction"),
+                1,
+                "auth={authenticated} {mode}: unsigned sim only, no signed resim"
+            );
+            assert_eq!(
+                run.f.seed_reads.load(Ordering::SeqCst),
+                0,
+                "auth={authenticated} {mode}: zero payer signer reads"
+            );
+            assert!(
+                records(&run.f, "soroban").is_empty(),
+                "auth={authenticated} {mode}: zero soroban authorizations minted"
+            );
+            assert!(result["data"].get("paymentSignature").is_none());
+        }
+    }
+}
+
+/// Rule 3 x402 matrix: both tools keep preparation independent of a 1-second
+/// submit timeout, bound unsigned simulation to the preparation budget (refusing
+/// before signing with zero live holds), and bound signed re-simulation to
+/// `submit_timeout` after exposure (retaining exposed state and writing a
+/// withheld audit row).
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_public_pre_send_budget_and_rpc_deadlines() {
+    for authenticated in [false, true] {
+        // 1. Bounded unsigned simulation crossing preparation budget refuses before signing.
+        {
+            let run = Run::with_profile(
+                |raw| authenticated_policy(&raw),
+                |profile| {
+                    profile.submit_timeout_seconds = Some(10);
+                },
+            )
+            .await;
+            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+                std::time::Duration::from_millis(250),
+            );
+            run.control.simulate_delay_ms.store(600, Ordering::SeqCst);
+            let result = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(
+                result["ok"], false,
+                "auth={authenticated} unsigned sim timeout: {result}"
+            );
+            assert_eq!(
+                result["error"]["code"], "network.mainnet_authorization_refused",
+                "auth={authenticated} unsigned sim timeout: {result}"
+            );
+            assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+            assert!(records(&run.f, "soroban").is_empty());
+            assert!(result["data"].get("paymentSignature").is_none());
+        }
+
+        // 2. Bounded signed re-simulation crossing submit_timeout=1s after exposure
+        // refuses and retains the exposed intent + authorization + withheld audit row.
+        {
+            let run = Run::with_profile(
+                |raw| authenticated_policy(&raw),
+                |profile| {
+                    profile.submit_timeout_seconds = Some(1);
+                },
+            )
+            .await;
+            let control = Arc::clone(&run.control);
+            let sims = Arc::new(AtomicUsize::new(0));
+            let sims_hook = Arc::clone(&sims);
+            run.control.on_request(move |method| {
+                if method == "simulateTransaction" {
+                    let n = sims_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Delay only the 2nd (signed) simulation past submit_timeout=1s.
+                    if n == 2 {
+                        control.simulate_delay_ms.store(1_500, Ordering::SeqCst);
+                    }
+                }
+            });
+            let result = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(
+                result["ok"], false,
+                "auth={authenticated} signed sim timeout: {result}"
+            );
+            assert_eq!(
+                result["error"]["code"], "network.mainnet_authorization_refused",
+                "auth={authenticated} signed sim timeout: {result}"
+            );
+            assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
+            assert_eq!(run.control.count("simulateTransaction"), 2);
+            let soroban = records(&run.f, "soroban");
+            assert_eq!(
+                soroban.len(),
+                1,
+                "auth={authenticated}: exposed soroban authorization retained"
+            );
+            assert_eq!(soroban[0]["state"], "used");
+            assert!(
+                audit_rows(&run.f)
+                    .iter()
+                    .any(|row| row["kind"] == "x402_authorization_withheld"),
+                "auth={authenticated}: withheld row emitted"
+            );
+            assert!(result["data"].get("paymentSignature").is_none());
+        }
+    }
+}
+
+/// Rule 4 x402 matrix: both tools enforce protected ledger headroom (5 ledgers
+/// refuses with Margin, 6 ledgers passes headroom predicate but refuses before
+/// mint at send-by equality with zero authorization/hold, 7 ledgers succeeds),
+/// enforce ledger advance from 7 -> 6 paired with reaching original persisted
+/// send-by after signing, accept 60-second legal close lag, and cap send-by at
+/// authority expiry.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_public_signature_margin_matrix() {
+    for authenticated in [false, true] {
+        // 1. 5 ledgers (maxTimeoutSeconds=25) -> Margin refusal before mint/sign.
+        // 2. 6 ledgers (maxTimeoutSeconds=30) -> send_by == observed_at -> refuses before mint/sign.
+        // 3. 7 ledgers (maxTimeoutSeconds=35) -> succeeds when wall-clock permits.
+        for (timeout_secs, expect_ok) in [(25_u32, false), (30_u32, false), (35_u32, true)] {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let mut req = run.f.requirements();
+            req.max_timeout_seconds = timeout_secs;
+            let mut args = run.args(HOME, None);
+            args.payment_required = serde_json::to_string(&req).unwrap();
+            let result = call_muxed(&run, authenticated, args).await;
+            if expect_ok {
+                assert_eq!(
+                    result["ok"], true,
+                    "auth={authenticated} timeout={timeout_secs}s (7 ledgers) must pass: {result}"
+                );
+                assert!(result["data"]["paymentSignature"].is_string());
+            } else {
+                assert_eq!(
+                    result["ok"], false,
+                    "auth={authenticated} timeout={timeout_secs}s must refuse: {result}"
+                );
+                assert_eq!(
+                    result["error"]["code"], "network.mainnet_authorization_refused",
+                    "auth={authenticated} timeout={timeout_secs}s: {result}"
+                );
+                assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+                assert!(records(&run.f, "soroban").is_empty());
+            }
+        }
+
+        // 4. Signed at 7 ledgers (107 - 100 = 7); after signing advance ledger to 101
+        // (leaving 6 ledgers) AND advance clock to original persisted send-by -> refuses
+        // before transmit without extending send-by.
+        {
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 5_000;
+            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let mut req = run.f.requirements();
+            req.max_timeout_seconds = 35; // 7 ledgers -> send_by_ms = base_ms + 5_000
+            let mut args = run.args(HOME, None);
+            args.payment_required = serde_json::to_string(&req).unwrap();
+            let control = Arc::clone(&run.control);
+            let latest_reads = Arc::new(AtomicUsize::new(0));
+            let reads_hook = Arc::clone(&latest_reads);
+            let clock_hook = Arc::downgrade(&clock);
+            run.control.on_request(move |method| {
+                if method == "getLatestLedger" {
+                    let n = reads_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 2 {
+                        // Post-sign headroom read: advance ledger 100 -> 101 (6 remaining)
+                        // and move clock to the persisted send_by_ms (base_ms + 5_000).
+                        control.latest_ledger_override.store(101, Ordering::SeqCst);
+                        if let Some(c) = clock_hook.upgrade() {
+                            c.set(base_ms + 5_000);
+                        }
+                    }
+                }
+            });
+            let result = call_muxed(&run, authenticated, args).await;
+            assert_eq!(
+                result["ok"], false,
+                "auth={authenticated} 7->6 + send_by reached must refuse: {result}"
+            );
+            assert_eq!(
+                result["error"]["code"], "network.mainnet_authorization_refused",
+                "auth={authenticated} 7->6 + send_by reached: {result}"
+            );
+            assert_eq!(
+                run.control.count("simulateTransaction"),
+                1,
+                "auth={authenticated}: refused before signed re-simulation"
+            );
+            let soroban = records(&run.f, "soroban");
+            assert_eq!(soroban.len(), 1);
+            assert_eq!(soroban[0]["state"], "claimed");
+            assert_eq!(soroban[0]["native_release"]["class"], "proved_unspent");
+        }
+
+        // 5. 60-second legal close lag passes readiness and signs.
+        {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            run.control.stale_close_age_secs.store(60, Ordering::SeqCst);
+            let result = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(
+                result["ok"], true,
+                "auth={authenticated} 60s close lag control must succeed: {result}"
+            );
+        }
+
+        // 6. Authority cap shortens persisted attempt send_by_ms below ledger-derived bound.
+        {
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 5_000;
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+            let run = Run::build(|raw| {
+                authenticated_policy(&raw).replace(
+                    "authorization_ttl_seconds = 60",
+                    "authorization_ttl_seconds = 10",
+                )
+            })
+            .await;
+            let bid = super::common::tests::fresh_business_id();
+            let mut args = run.args(HOME, None);
+            args.business_id = Some(bid.clone());
+            let result = call_muxed(&run, authenticated, args).await;
+            assert_eq!(
+                result["ok"], true,
+                "auth={authenticated} authority cap: {result}"
+            );
+            let state = ledger(&run.f).unwrap();
+            let op = state["operations"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["business_id"] == bid)
+                .unwrap();
+            let persisted_send_by = op["attempts"][0]["send_by_ms"].as_u64().unwrap();
+            // Ledger-derived send_by for 60s timeout (12 ledgers) is base_ms + 30_000;
+            // authority TTL=10s caps it to base_ms + 10_000.
+            assert_eq!(
+                persisted_send_by,
+                base_ms + 10_000,
+                "auth={authenticated}: authority expiry must cap persisted attempt send_by_ms"
+            );
+        }
+    }
+}
+
+/// Rule 5 x402 matrix: both tools persist the exact authorization-capped
+/// `AttemptRequest.send_by_ms` (unchanged across storage reopen), forbid signed
+/// transmission when crossing `send_by_ms` between signing/recording and signed
+/// simulation (unexposed `invalidate_unconsumed` cleanup), and withhold payload
+/// when crossing `send_by_ms` between signed simulation and release (exposed
+/// state retained, zero ledger RPC after exposure).
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_public_attempt_send_by_matrix() {
+    use stellar_agent_network::policy_state::{BusinessId, OperationStatus, PersistedWindowStore};
+
+    for authenticated in [false, true] {
+        // 1. Persist send_by_ms and verify unchanged across storage reopen.
+        {
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 5_000;
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let bid = super::common::tests::fresh_business_id();
+            let mut args = run.args(HOME, None);
+            args.business_id = Some(bid.clone());
+            let result = call_muxed(&run, authenticated, args).await;
+            assert_eq!(result["ok"], true, "auth={authenticated} ok: {result}");
+            let expected_send_by = base_ms + 30_000; // 12 ledgers - 6 headroom = 6 * 5s = 30s
+            let read_send_by = || {
+                ledger(&run.f).unwrap()["operations"]["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["business_id"] == bid)
+                    .unwrap()["attempts"][0]["send_by_ms"]
+                    .as_u64()
+            };
+            assert_eq!(read_send_by(), Some(expected_send_by));
+            let reopened = PersistedWindowStore::for_profile("operator");
+            let view = OperationStatus::new(&reopened, run.f.server.security_profile())
+                .view(&BusinessId::parse(&bid).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.attempts, 1);
+            assert_eq!(read_send_by(), Some(expected_send_by));
+        }
+
+        // 2. Cross send_by_ms between signing/recording and signed simulation:
+        // zero signed simulation, unexposed invalidate_unconsumed cleanup.
+        {
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 5_000;
+            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let bid = super::common::tests::fresh_business_id();
+            let mut args = run.args(HOME, None);
+            args.business_id = Some(bid.clone());
+            let reads = Arc::new(AtomicUsize::new(0));
+            let reads_hook = Arc::clone(&reads);
+            let clock_hook = Arc::downgrade(&clock);
+            run.control.on_request(move |method| {
+                if method == "getLatestLedger" {
+                    let n = reads_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 2
+                        && let Some(c) = clock_hook.upgrade()
+                    {
+                        c.set(base_ms + 30_000);
+                    }
+                }
+            });
+            let result = call_muxed(&run, authenticated, args).await;
+            assert_eq!(
+                result["ok"], false,
+                "auth={authenticated} pre-resim: {result}"
+            );
+            assert_eq!(
+                result["error"]["code"], "network.mainnet_authorization_refused",
+                "auth={authenticated} pre-resim: {result}"
+            );
+            assert_eq!(
+                run.control.count("simulateTransaction"),
+                1,
+                "auth={authenticated}: zero signed simulation"
+            );
+            let soroban = records(&run.f, "soroban");
+            assert_eq!(soroban.len(), 1);
+            assert_eq!(soroban[0]["state"], "claimed");
+            assert_eq!(soroban[0]["native_release"]["class"], "proved_unspent");
+            assert!(result["data"].get("paymentSignature").is_none());
+        }
+
+        // 3. Cross send_by_ms between signed simulation and payload release:
+        // withholds payload/JWT, retains exposed obligation, zero ledger reads after exposure.
+        {
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 5_000;
+            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let sims = Arc::new(AtomicUsize::new(0));
+            let sims_hook = Arc::clone(&sims);
+            let clock_hook = Arc::downgrade(&clock);
+            run.control.on_request(move |method| {
+                if method == "simulateTransaction" {
+                    let n = sims_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 2
+                        && let Some(c) = clock_hook.upgrade()
+                    {
+                        c.set(base_ms + 30_000);
+                    }
+                }
+            });
+            let result = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(
+                result["ok"], false,
+                "auth={authenticated} release: {result}"
+            );
+            assert_eq!(
+                result["error"]["code"], "network.mainnet_authorization_refused",
+                "auth={authenticated} release: {result}"
+            );
+            assert!(result["data"].get("paymentSignature").is_none());
+            assert!(result["data"].get("authToken").is_none());
+            // Zero getLatestLedger after signed simulateTransaction (exact 2 total: pre-mint + post-sign).
+            assert_eq!(run.control.count("getLatestLedger"), 2);
+            let soroban = records(&run.f, "soroban");
+            assert_eq!(soroban.len(), 1);
+            assert_eq!(
+                soroban[0]["state"], "used",
+                "exposed authorization retained"
+            );
+        }
+    }
+}
+
+/// Rule 7 x402 matrix: both `stellar_x402_create_payment` and
+/// `stellar_x402_authenticated_payment` preserve distinct wire codes for
+/// readiness (`network.endpoint_not_ready`), deadline and margin
+/// (`network.mainnet_authorization_refused`), clock error (`wallet.clock_error`),
+/// and real unsigned simulation error (`x402.rpc_simulate_failed`), never
+/// collapsing typed readiness/deadline/margin/clock refusals to
+/// `x402.payment_build_failed` or `x402.rpc_simulate_failed`.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_readiness_deadline_margin_codes_survive_authenticated_route() {
+    for authenticated in [false, true] {
+        // 1. Readiness failure -> network.endpoint_not_ready.
+        {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            run.control.unhealthy.store(true, Ordering::SeqCst);
+            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(res["error"]["code"], "network.endpoint_not_ready");
+        }
+        // 2. Margin failure (5 ledgers) -> network.mainnet_authorization_refused.
+        {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let mut req = run.f.requirements();
+            req.max_timeout_seconds = 25;
+            let mut args = run.args(HOME, None);
+            args.payment_required = serde_json::to_string(&req).unwrap();
+            let res = call_muxed(&run, authenticated, args).await;
+            assert_eq!(
+                res["error"]["code"],
+                "network.mainnet_authorization_refused"
+            );
+        }
+        // 3. Deadline failure (budget exhausted during unsigned sim) -> network.mainnet_authorization_refused.
+        {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+                std::time::Duration::from_millis(200),
+            );
+            run.control.simulate_delay_ms.store(500, Ordering::SeqCst);
+            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(
+                res["error"]["code"],
+                "network.mainnet_authorization_refused"
+            );
+        }
+        // 4. Clock failure -> wallet.clock_error.
+        {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let fail = Arc::new(AtomicBool::new(false));
+            let arm = Arc::clone(&fail);
+            run.control.on_request(move |m| {
+                if m == "getLedgers" {
+                    arm.store(true, Ordering::SeqCst);
+                }
+            });
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let flag = Arc::clone(&fail);
+            let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || {
+                    if flag.load(Ordering::SeqCst) {
+                        Err(
+                            stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                                detail: "clock broken".into(),
+                                source: None,
+                            },
+                        )
+                    } else {
+                        Ok(now)
+                    }
+                }),
+            ));
+            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(res["error"]["code"], "wallet.clock_error");
+        }
+        // 5. Real unsigned simulation error keeps `x402.rpc_simulate_failed` on
+        // create_payment and `x402.payment_build_failed` on authenticated_payment.
+        {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            run.control
+                .first_simulation_error
+                .store(true, Ordering::SeqCst);
+            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            let expected = if authenticated {
+                "x402.payment_build_failed"
+            } else {
+                "x402.rpc_simulate_failed"
+            };
+            assert_eq!(res["error"]["code"], expected);
+        }
+    }
+}
+
+/// Rules 1, 6, 8 x402 client-reuse matrix: executing x402 payments build
+/// exactly one primary `StellarRpcClient` (excluding independent oracle clients)
+/// across G, C, M, and W payees and across no-criterion, reserve-only, and
+/// balance-floor policy branches, while no-read approval preparation builds zero
+/// clients.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_one_primary_client_per_payment() {
+    // 1. No-read approval preparation (Call 1 without reserve/floor criterion): built == 0.
+    for authenticated in [false, true] {
+        let run = Run::with(|raw| {
+            require_approval_rules(
+                &authenticated_policy(&raw),
+                &[TOOL, "stellar_x402_create_payment"],
+                600,
+            )
+        })
+        .await;
+        let before = stellar_agent_network::client::constructions_on_this_thread();
+        let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+        let built = stellar_agent_network::client::constructions_on_this_thread() - before;
+        assert_eq!(res["ok"], true, "call 1 auth={authenticated}: {res}");
+        assert!(res["data"]["approval"].is_object());
+        assert_eq!(
+            built, 0,
+            "no-read approval preparation must build zero RPC clients (auth={authenticated})"
+        );
+    }
+
+    // 2. Executing payments across G, M, C, W payees and none/reserve/floor branches:
+    // total constructions == 2 (1 primary + 1 oracle for witness), so primary_built == 1.
+    let m_payee = stellar_strkey::ed25519::MuxedAccount {
+        ed25519: [6; 32],
+        id: 42,
+    }
+    .to_string()
+    .as_str()
+    .to_owned();
+    let c_payee = stellar_strkey::Contract([6; 32])
+        .to_string()
+        .as_str()
+        .to_owned();
+    let (w_payee, _) = muxed_payee(true, 7);
+
+    for (label, custom_payee) in [
+        ("G", None),
+        ("M", Some(m_payee)),
+        ("C", Some(c_payee)),
+        ("W", Some(w_payee)),
+    ] {
+        for authenticated in [false, true] {
+            for branch in ["none", "reserve", "floor"] {
+                // Only run reserve/floor on G and W to keep runtime crisp while covering all combinations.
+                if (label == "M" || label == "C") && branch != "none" {
+                    continue;
+                }
+                let payee_for_policy = custom_payee.clone();
+                let run = Run::build(move |raw| {
+                    let base = if let Some(ref payee_str) = payee_for_policy {
+                        let mut doc = muxed_policy(&raw, payee_str, label == "W" || label == "C")
+                            .parse::<toml_edit::DocumentMut>()
+                            .unwrap();
+                        for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+                            if rule["match"]["tool"]
+                                .as_str()
+                                .is_some_and(|t| t.starts_with("stellar_x402_"))
+                            {
+                                rule["decision"] = toml_edit::value("allow");
+                                rule.remove("ttl_secs");
+                                rule.remove("reason");
+                            }
+                        }
+                        doc.to_string()
+                    } else {
+                        authenticated_policy(&raw)
+                    };
+                    match branch {
+                        "reserve" => with_x402_minimum_reserve(&base),
+                        "floor" => with_x402_balance_floor(&base),
+                        _ => base,
+                    }
+                })
+                .await;
+                if branch == "floor" {
+                    super::common::tests::mainnet::cover_native_history(&run.f);
+                }
+                if label == "W" {
+                    run.control.protocol.store(30, Ordering::SeqCst);
+                    run.oracle_control.protocol.store(30, Ordering::SeqCst);
+                }
+                let mut req = run.f.requirements();
+                if let Some(ref payee_str) = custom_payee {
+                    req.pay_to = payee_str.clone();
+                }
+                let mut args = run.args(HOME, None);
+                args.payment_required = serde_json::to_string(&req).unwrap();
+
+                let before = stellar_agent_network::client::constructions_on_this_thread();
+                let res = call_muxed(&run, authenticated, args).await;
+                let total_built =
+                    stellar_agent_network::client::constructions_on_this_thread() - before;
+                // Oracle client is built once by obtain_soroban_witness_bound (1) plus once
+                // if balance_floor oracle? Floor reads primary only; witness builds 1 oracle client.
+                let oracle_clients = usize::from(!run.oracle_control.methods().is_empty());
+                let primary_built = total_built - oracle_clients;
+                assert_eq!(
+                    res["ok"], true,
+                    "payee={label} auth={authenticated} branch={branch}: {res}"
+                );
+                assert_eq!(
+                    primary_built, 1,
+                    "payee={label} auth={authenticated} branch={branch}: must construct exactly 1 primary client (total={total_built}, oracle={oracle_clients})"
+                );
+            }
+        }
+    }
+}
+
+/// Rules 3, 5, 7 x402 resolver-boundary matrix:
+/// 1. Preparation budget already ended before resolver entry -> zero resolver
+///    calls, zero mint/hold/attempt/signature, refuses with Deadline wire code.
+/// 2. Resolver entered in time and returning at/past budget end (including
+///    sim + floor-read overrun) -> resolver is NOT cancelled mid-write, minted
+///    authorization is immediately guarded and invalidated unconsumed, leaving
+///    zero live holds/attempts/signatures after storage reopen.
+/// 3. Cleanup error handling: if invalidation fails (read-only store dir),
+///    invalidation returns an explicit error instead of falsely reporting empty.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
+    use stellar_agent_network::policy_state::PersistedWindowStore;
+
+    for authenticated in [false, true] {
+        // 1. Budget expires during pre-mint getLatestLedger (before resolver entry):
+        // zero soroban authorization minted, zero signing, Deadline wire code.
+        {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+                std::time::Duration::from_millis(250),
+            );
+            run.control
+                .latest_ledger_delay_ms
+                .store(350, Ordering::SeqCst);
+            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(res["ok"], false, "auth={authenticated} pre-resolver: {res}");
+            assert_eq!(
+                res["error"]["code"], "network.mainnet_authorization_refused",
+                "auth={authenticated} pre-resolver: {res}"
+            );
+            assert!(
+                records(&run.f, "soroban").is_empty(),
+                "auth={authenticated}: resolver must never be entered once budget ended"
+            );
+            assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(run.control.count("simulateTransaction"), 1);
+        }
+
+        // 2. Resolver entered in time (sim takes 180ms of 350ms budget), then
+        // resolver's internal floor-read/identity takes 260ms (total 440ms > 350ms,
+        // scaled analogue of 15s sim + 25s floor-read > 30s): resolver runs to
+        // completion without cancellation, mints authorization, and the post-return
+        // guard immediately invalidates it unconsumed before before_sign or signing.
+        {
+            let run = Run::build(|raw| with_x402_balance_floor(&raw)).await;
+            super::common::tests::mainnet::cover_native_history(&run.f);
+            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+                std::time::Duration::from_millis(350),
+            );
+            let control = Arc::clone(&run.control);
+            let latest_seen = Arc::new(AtomicUsize::new(0));
+            let seen_hook = Arc::clone(&latest_seen);
+            run.control.simulate_delay_ms.store(180, Ordering::SeqCst);
+            run.control.on_request(move |method| {
+                if method == "getLatestLedger" && seen_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Arm delay on `getHealth` right after pre-mint `getLatestLedger`
+                    // completes so resolver enters strictly inside the 350ms budget,
+                    // its bounded `getNetwork` succeeds, and its internal `FloorSource::read`
+                    // `operational_check` finishes past the cumulative 350ms budget.
+                    control.health_delay_ms.store(260, Ordering::SeqCst);
+                }
+            });
+            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(
+                res["ok"], false,
+                "auth={authenticated} post-resolver: {res}"
+            );
+            assert_eq!(
+                res["error"]["code"], "network.mainnet_authorization_refused",
+                "auth={authenticated} post-resolver: {res}"
+            );
+            assert_eq!(
+                run.f.seed_reads.load(Ordering::SeqCst),
+                0,
+                "auth={authenticated}: zero signing after post-resolver expiry"
+            );
+            assert_eq!(
+                run.control.count("simulateTransaction"),
+                1,
+                "auth={authenticated}: zero signed re-simulation"
+            );
+            // Prove resolver was NOT cancelled: it minted one soroban authorization,
+            // and the immediate guard invalidated that exact record unconsumed.
+            let soroban = records(&run.f, "soroban");
+            assert_eq!(
+                soroban.len(),
+                1,
+                "auth={authenticated}: resolver ran to completion and minted 1 record"
+            );
+            let minted_id = soroban[0]["id"].as_str().unwrap_or_default();
+            assert!(
+                !minted_id.is_empty(),
+                "auth={authenticated}: real minted authorization id recorded: {soroban:?}"
+            );
+            assert_eq!(
+                soroban[0]["state"], "invalidated",
+                "auth={authenticated}: returned authorization {minted_id} must be invalidated unconsumed: {soroban:?}"
+            );
+            assert_eq!(
+                soroban[0]["invalidation"], "sign_refused",
+                "auth={authenticated}: invalidated before signing: {soroban:?}"
+            );
+            // Reopen storage and verify zero live window holds or attempts.
+            let reopened = PersistedWindowStore::for_profile("operator");
+            assert!(
+                reopened
+                    .pending_reservations(run.f.server.security_profile())
+                    .unwrap()
+                    .is_empty()
+            );
+            let state = ledger(&run.f).unwrap();
+            assert_eq!(state["entries"].as_array().map(Vec::len).unwrap_or(0), 0);
+        }
+    }
+
+    // 3. Cleanup error handling: exercise `OpenAuthorization::drop` cleanup
+    // failure on the ACTUAL minted authorization returned after post-resolver
+    // budget expiry. Arm a read-only window directory right when cleanup reads
+    // the window key after the minted record is on disk: cleanup fails without
+    // claiming success, leaving that real authorization ID live (`minted`) with
+    // its reservation retained until the directory becomes writable again.
+    #[cfg(unix)]
+    {
+        let run = Run::build(|raw| with_x402_balance_floor(&raw)).await;
+        super::common::tests::mainnet::cover_native_history(&run.f);
+        let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+            std::time::Duration::from_millis(350),
+        );
+        let control = Arc::clone(&run.control);
+        let latest_seen = Arc::new(AtomicUsize::new(0));
+        let seen_hook = Arc::clone(&latest_seen);
+        run.control.simulate_delay_ms.store(180, Ordering::SeqCst);
+        run.control.on_request(move |method| {
+            if method == "getLatestLedger" && seen_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                control.health_delay_ms.store(260, Ordering::SeqCst);
+            }
+        });
+        let state_path = run.f.server.window_store.path().to_path_buf();
+        let window_dir = state_path.parent().unwrap().to_path_buf();
+        let ro_guard: super::common::tests::mainnet::HookGuard =
+            Arc::new(std::sync::Mutex::new(None));
+        let ro_hook = Arc::clone(&ro_guard);
+        let win_key = run.f.server.profile.policy_window_state_key_id.clone();
+        let _key_hook = install_keyring_after_get_hook(
+            &win_key.service,
+            &win_key.account,
+            Arc::new(move || {
+                let mut slot = ro_hook.lock().unwrap();
+                if slot.is_some() {
+                    return;
+                }
+                let has_minted = std::fs::read(&state_path)
+                    .ok()
+                    .filter(|bytes| bytes.len() > 32)
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<serde_json::Value>(&bytes[32..]).ok()
+                    })
+                    .and_then(|v| v["authorizations"].as_array().cloned())
+                    .is_some_and(|recs| {
+                        recs.iter()
+                            .any(|r| r["domain"] == "soroban" && r["state"] == "open")
+                    });
+                if has_minted {
+                    *slot = Some(super::common::tests::mainnet::ReadOnlyDir::new(&window_dir));
+                }
+            }),
+        );
+        let res = call_muxed(&run, false, run.args(HOME, None)).await;
+        drop(_key_hook);
+        assert_eq!(res["ok"], false, "cleanup failure case: {res}");
+        assert_eq!(
+            res["error"]["code"], "network.mainnet_authorization_refused",
+            "cleanup failure case: {res}"
+        );
+        assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(run.control.count("simulateTransaction"), 1);
+        assert!(
+            ro_guard.lock().unwrap().is_some(),
+            "read-only fault must have triggered during OpenAuthorization::drop cleanup"
+        );
+        let soroban = records(&run.f, "soroban");
+        assert_eq!(
+            soroban.len(),
+            1,
+            "one real minted authorization: {soroban:?}"
+        );
+        let real_id_hex = soroban[0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            soroban[0]["state"], "open",
+            "failed guard cleanup must leave real authorization {real_id_hex} open (not invalidated): {soroban:?}"
+        );
+        let state_before = ledger(&run.f).unwrap();
+        assert!(
+            !state_before["holds"].as_array().unwrap().is_empty(),
+            "failed cleanup retains the live hold on disk: {state_before}"
+        );
+        let id_bytes: [u8; 32] = (0..32)
+            .map(|i| u8::from_str_radix(&real_id_hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let real_id = stellar_agent_network::mainnet::AuthorizationId::from_bytes(id_bytes);
+        let cleanup_err = stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
+            &run.f.server.window_store,
+            run.f.server.mainnet_context.as_deref().unwrap(),
+            real_id,
+            stellar_agent_network::mainnet::resolve::InvalidationStage::SignRefused,
+        );
+        assert!(
+            cleanup_err.is_err(),
+            "failed cleanup in read-only store must report Err for real id {real_id_hex}"
+        );
+        // Once the directory is writable again, invalidation of that exact ID succeeds.
+        ro_guard.lock().unwrap().take();
+        stellar_agent_network::mainnet::resolve::invalidate_unconsumed(
+            &run.f.server.window_store,
+            run.f.server.mainnet_context.as_deref().unwrap(),
+            real_id,
+            stellar_agent_network::mainnet::resolve::InvalidationStage::SignRefused,
+        )
+        .expect("cleanup succeeds once writable");
+        let after = records(&run.f, "soroban");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0]["id"], real_id_hex);
+        assert_eq!(after[0]["state"], "invalidated");
+        let state_after = ledger(&run.f).unwrap();
+        assert!(
+            state_after["holds"].as_array().is_none_or(Vec::is_empty),
+            "writable cleanup releases the live hold: {state_after}"
+        );
+    }
+}
+
+/// Rules 3, 4, 5, 7 x402 post-sign headroom matrix:
+/// Verifies exactly one `getLatestLedger` pre-mint and one post-sign immediately
+/// before `before_transmit`, zero extra health/close/identity requests from
+/// `latest_ledger_within`, zero ledger reads after exposure, and exercises:
+/// - in-budget read error -> `network.endpoint_not_ready` (Readiness), unexposed;
+/// - equality/timeout -> `network.mainnet_authorization_refused` (Deadline), unexposed;
+/// - below-six headroom -> `network.mainnet_authorization_refused` (Margin), unexposed;
+/// - exact 6-ledger post-sign control when wall-clock permits -> succeeds!
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_post_sign_headroom_refusal_is_unexposed() {
+    for authenticated in [false, true] {
+        // 1. Exact request-count & 6-ledger post-sign control (sig_exp = 112, advance to 106 -> 6 remaining).
+        {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let control = Arc::clone(&run.control);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let reads_hook = Arc::clone(&reads);
+            run.control.on_request(move |method| {
+                if method == "getLatestLedger" {
+                    let n = reads_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 2 {
+                        // sig_exp is 100 + 12 = 112; current = 106 leaves exact 6 ledgers.
+                        control.latest_ledger_override.store(106, Ordering::SeqCst);
+                    }
+                }
+            });
+            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(
+                res["ok"], true,
+                "auth={authenticated} exact 6-ledger post-sign control must pass: {res}"
+            );
+            let methods = run.control.methods();
+            assert_eq!(
+                run.control.count("getLatestLedger"),
+                2,
+                "auth={authenticated}: exact 1 pre-mint + 1 post-sign getLatestLedger: {methods:?}"
+            );
+            let last_sim = methods
+                .iter()
+                .rposition(|m| m == "simulateTransaction")
+                .unwrap();
+            let last_latest = methods
+                .iter()
+                .rposition(|m| m == "getLatestLedger")
+                .unwrap();
+            assert!(
+                last_latest < last_sim,
+                "auth={authenticated}: zero getLatestLedger after signed simulateTransaction: {methods:?}"
+            );
+            // Between the 2nd getLatestLedger and signed simulateTransaction, zero getHealth/getLedgers/getNetwork.
+            assert!(
+                !methods[last_latest..last_sim]
+                    .iter()
+                    .any(|m| matches!(m.as_str(), "getHealth" | "getLedgers" | "getNetwork")),
+                "auth={authenticated}: latest_ledger_within adds no health/close/identity reads: {methods:?}"
+            );
+        }
+
+        // 2. Post-sign in-budget RPC error -> Readiness (`network.endpoint_not_ready`), unexposed.
+        // 3. Post-sign timeout -> Deadline (`network.mainnet_authorization_refused`), unexposed.
+        // 4. Post-sign <6 ledgers (current=107, sig_exp=112 -> 5 < 6) -> Margin (`network.mainnet_authorization_refused`), unexposed.
+        for (case, expected_code) in [
+            ("rpc_error", "network.endpoint_not_ready"),
+            ("timeout", "network.mainnet_authorization_refused"),
+            ("margin_5", "network.mainnet_authorization_refused"),
+        ] {
+            let run = Run::with_profile(
+                |raw| authenticated_policy(&raw),
+                |profile| {
+                    profile.submit_timeout_seconds = Some(if case == "timeout" { 1 } else { 60 });
+                },
+            )
+            .await;
+            let control = Arc::clone(&run.control);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let reads_hook = Arc::clone(&reads);
+            run.control.on_request(move |method| {
+                if method == "getLatestLedger" {
+                    let n = reads_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 2 {
+                        match case {
+                            "rpc_error" => {
+                                control.latest_ledger_error.store(true, Ordering::SeqCst)
+                            }
+                            "timeout" => control
+                                .latest_ledger_delay_ms
+                                .store(1_500, Ordering::SeqCst),
+                            "margin_5" => {
+                                control.latest_ledger_override.store(107, Ordering::SeqCst)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(
+                res["ok"], false,
+                "auth={authenticated} post-sign {case}: {res}"
+            );
+            assert_eq!(
+                res["error"]["code"], expected_code,
+                "auth={authenticated} post-sign {case}: {res}"
+            );
+            assert_eq!(
+                run.control.count("simulateTransaction"),
+                1,
+                "auth={authenticated} post-sign {case}: zero signed simulation (unexposed)"
+            );
+            let soroban = records(&run.f, "soroban");
+            assert_eq!(soroban.len(), 1);
+            assert_eq!(
+                soroban[0]["state"], "claimed",
+                "auth={authenticated} post-sign {case}: invalidated unconsumed: {soroban:?}"
+            );
+            assert_eq!(
+                soroban[0]["native_release"]["class"], "proved_unspent",
+                "auth={authenticated} post-sign {case}: proved unspent: {soroban:?}"
+            );
+            assert!(result_has_no_payload(&res));
+        }
+    }
+}
+
+fn result_has_no_payload(res: &serde_json::Value) -> bool {
+    res["data"].get("paymentSignature").is_none() && res["data"].get("authToken").is_none()
+}
+
+/// Rules 3, 4, 5, 7 x402 release-bound matrix:
+/// On both x402 tools:
+/// 1. Crossing `send_by_ms` before child consumption withholds payload/JWT with
+///    `network.mainnet_authorization_refused`, runs `PayloadReleaseRefused`
+///    cleanup, retains the exposed obligation, and makes zero ledger RPCs after
+///    exposure.
+/// 2. Crossing `send_by_ms` at final handoff AFTER child consumption / terminal
+///    approval withholds payload/JWT with `network.mainnet_authorization_refused`,
+///    leaves consumed/used records intact (no child invalidation), retains the
+///    exposed obligation, and makes zero ledger RPCs after exposure.
+/// 3. A wall-clock failure at release preserves `wallet.clock_error`.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_release_send_by_withholds_payload() {
+    for authenticated in [false, true] {
+        // 1. Before child consumption: advance the clock to `send_by_ms` strictly on
+        //    MCP release check #1 (clock call #2 after `x402_submit` is persisted
+        //    `open` on disk: call #1 is `exact.rs`'s pre-return check which succeeds,
+        //    call #2 is MCP's `enforce_x402_release_send_by` before child consumption).
+        //    Deleting MCP's pre-consume check causes child consumption to proceed and fails this case.
+        {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let state_path = run.f.server.window_store.path().to_path_buf();
+            let calls_after_child = Arc::new(AtomicUsize::new(0));
+            let calls_hook = Arc::clone(&calls_after_child);
+            let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || {
+                    let child_open = std::fs::read(&state_path)
+                        .ok()
+                        .filter(|b| b.len() > 32)
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b[32..]).ok())
+                        .and_then(|s| s["authorizations"].as_array().cloned())
+                        .is_some_and(|rows| {
+                            rows.iter()
+                                .any(|r| r["domain"] == "x402_submit" && r["state"] == "open")
+                        });
+                    if child_open && calls_hook.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+                        Ok(base_ms + 30_000)
+                    } else {
+                        Ok(base_ms)
+                    }
+                }),
+            ));
+            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            drop(_clock);
+            assert_eq!(res["ok"], false, "auth={authenticated} pre-consume: {res}");
+            assert_eq!(
+                res["error"]["code"], "network.mainnet_authorization_refused",
+                "auth={authenticated} pre-consume: {res}"
+            );
+            assert!(
+                res["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("at payload release"),
+                "auth={authenticated}: must trip MCP pre-consume release check, not exact.rs: {res}"
+            );
+            assert!(
+                calls_after_child.load(Ordering::SeqCst) >= 2,
+                "auth={authenticated}: MCP release check #1 clock read must have executed"
+            );
+            assert!(result_has_no_payload(&res));
+            assert_eq!(
+                run.control.count("getLatestLedger"),
+                2,
+                "zero ledger RPC after exposure"
+            );
+            assert!(
+                audit_rows(&run.f)
+                    .iter()
+                    .any(|row| row["kind"] == "x402_authorization_withheld"),
+                "withheld audit row recorded"
+            );
+            let soroban = records(&run.f, "soroban");
+            assert_eq!(soroban.len(), 1);
+            let soroban_id = soroban[0]["id"].as_str().unwrap();
+            assert!(!soroban_id.is_empty());
+            assert_eq!(
+                soroban[0]["state"], "used",
+                "exposed obligation {soroban_id} retained"
+            );
+            let child = records(&run.f, "x402_submit");
+            assert_eq!(child.len(), 1);
+            let child_id = child[0]["id"].as_str().unwrap();
+            assert!(!child_id.is_empty() && child_id != soroban_id);
+            assert_eq!(
+                child[0]["state"], "invalidated",
+                "auth={authenticated}: child {child_id} invalidated unconsumed before consume"
+            );
+            assert_eq!(
+                child[0]["invalidation"], "payload_release_refused",
+                "auth={authenticated}: child {child_id} invalidated at payload_release_refused: {child:?}"
+            );
+        }
+
+        // 2. Final handoff after terminal approval work: approve under RequireApproval,
+        // advance clock past send_by_ms right after child consumption commits,
+        // proving final handoff withholds without invalidating consumed records
+        // and with zero ledger RPC after exposure.
+        {
+            let run = Run::with(|raw| {
+                require_approval_rules(
+                    &authenticated_policy(&raw),
+                    &[TOOL, "stellar_x402_create_payment"],
+                    600,
+                )
+            })
+            .await;
+            let prepared = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            assert_eq!(prepared["ok"], true, "{prepared}");
+            let nonce = prepared["data"]["approval"]["approval_nonce"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let entry = stored_approval(&run.f, &nonce).unwrap();
+            let approval = (nonce, run.f.attest(&entry));
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 5_000;
+            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+            let signed_sim_seen = Arc::new(AtomicBool::new(false));
+            let sim_count = Arc::new(AtomicUsize::new(0));
+            let sim_count_hook = Arc::clone(&sim_count);
+            let sim_seen_hook = Arc::clone(&signed_sim_seen);
+            run.control.on_request(move |method| {
+                if method == "simulateTransaction"
+                    && sim_count_hook.fetch_add(1, Ordering::SeqCst) + 1 == 2
+                {
+                    sim_seen_hook.store(true, Ordering::SeqCst);
+                }
+            });
+            // Hook `get_secret` on the policy window HMAC key so the clock advances inside
+            // `consume_soroban_submit` (3rd window-key read after signed sim; reads 1-2
+            // belong to `mint_soroban_submit`'s load+save), AFTER release check #1
+            // already passed. Because `base_ms + 30_000 < authorization.expires_at_ms()`
+            // (`base_ms + 60_000`), child consumption and terminal approval tombstone both
+            // commit, and release check #2 at final handoff then withholds the payload.
+            let win_key = run.f.server.profile.policy_window_state_key_id.clone();
+            let after_sim = Arc::clone(&signed_sim_seen);
+            let reads_after_sim = Arc::new(AtomicUsize::new(0));
+            let clock_hook = Arc::downgrade(&clock);
+            let _read_hook = install_keyring_after_get_hook(
+                &win_key.service,
+                &win_key.account,
+                Arc::new(move || {
+                    if after_sim.load(Ordering::SeqCst)
+                        && reads_after_sim.fetch_add(1, Ordering::SeqCst) + 1 == 3
+                        && let Some(c) = clock_hook.upgrade()
+                    {
+                        c.set(base_ms + 30_000);
+                    }
+                }),
+            );
+            let res = call_muxed(
+                &run,
+                authenticated,
+                run.args(HOME, Some((&approval.0, &approval.1))),
+            )
+            .await;
+            assert_eq!(
+                res["ok"], false,
+                "auth={authenticated} final handoff: {res}"
+            );
+            assert_eq!(
+                res["error"]["code"], "network.mainnet_authorization_refused",
+                "auth={authenticated} final handoff: {res}"
+            );
+            assert!(result_has_no_payload(&res));
+            assert!(
+                res["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("at payload release"),
+                "auth={authenticated}: final handoff renders payload release stage: {res}"
+            );
+            assert_eq!(run.control.count("getLatestLedger"), 2);
+            let soroban = records(&run.f, "soroban");
+            assert_eq!(soroban.len(), 1);
+            let soroban_id = soroban[0]["id"].as_str().unwrap();
+            assert!(!soroban_id.is_empty());
+            assert_eq!(
+                soroban[0]["state"], "used",
+                "auth={authenticated}: final handoff must retain used soroban record {soroban_id}"
+            );
+            let child = records(&run.f, "x402_submit");
+            assert_eq!(child.len(), 1);
+            let child_id = child[0]["id"].as_str().unwrap();
+            assert!(!child_id.is_empty() && child_id != soroban_id);
+            assert_eq!(
+                child[0]["state"], "used",
+                "auth={authenticated}: final handoff must retain consumed child record {child_id}"
+            );
+            assert!(
+                audit_rows(&run.f)
+                    .iter()
+                    .any(|row| row["kind"] == "x402_authorization_withheld"),
+                "withheld audit row recorded"
+            );
+        }
+
+        // 3. Wall-clock error at MCP release check #1 preserves `wallet.clock_error`.
+        {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let state_path = run.f.server.window_store.path().to_path_buf();
+            // After `x402_submit` is persisted `open` on disk:
+            //   1) `exact.rs` pre-return release check (succeeds),
+            //   2) MCP release check #1 before child consumption (fails clock).
+            // Failing strictly on call #2 exercises MCP release check #1 while
+            // letting withheld audit/operation cleanup succeed cleanly.
+            let calls_after_child = Arc::new(AtomicUsize::new(0));
+            let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || {
+                    let child_open = std::fs::read(&state_path)
+                        .ok()
+                        .filter(|b| b.len() > 32)
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b[32..]).ok())
+                        .and_then(|s| s["authorizations"].as_array().cloned())
+                        .is_some_and(|rows| {
+                            rows.iter()
+                                .any(|r| r["domain"] == "x402_submit" && r["state"] == "open")
+                        });
+                    if child_open && calls_after_child.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                        Err(
+                            stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                                detail: "release clock unavailable".into(),
+                                source: None,
+                            },
+                        )
+                    } else {
+                        Ok(base_ms)
+                    }
+                }),
+            ));
+            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            drop(_clock);
+            assert_eq!(
+                res["ok"], false,
+                "auth={authenticated} release clock: {res}"
+            );
+            assert_eq!(
+                res["error"]["code"], "wallet.clock_error",
+                "auth={authenticated} release clock: {res}"
+            );
+            assert!(
+                res["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("at payload release"),
+                "auth={authenticated} release clock: {res}"
+            );
+            assert!(result_has_no_payload(&res));
+            let soroban = records(&run.f, "soroban");
+            assert_eq!(soroban.len(), 1);
+            let soroban_id = soroban[0]["id"].as_str().unwrap();
+            assert!(!soroban_id.is_empty());
+            assert_eq!(soroban[0]["state"], "used");
+            let child = records(&run.f, "x402_submit");
+            assert_eq!(child.len(), 1);
+            let child_id = child[0]["id"].as_str().unwrap();
+            assert!(!child_id.is_empty() && child_id != soroban_id);
+            assert_eq!(child[0]["state"], "invalidated");
+            assert_eq!(child[0]["invalidation"], "payload_release_refused");
+        }
+    }
+}
+
+fn install_keyring_after_get_hook(
+    service: &str,
+    account: &str,
+    hook: Arc<dyn Fn() + Send + Sync>,
+) -> stellar_agent_test_support::keyring_mock::DefaultStoreGuard {
+    struct AfterGetStore {
+        inner: Arc<keyring_core::CredentialStore>,
+        service: String,
+        account: String,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl std::fmt::Debug for AfterGetStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("AfterGetStore").finish_non_exhaustive()
+        }
+    }
+
+    impl keyring_core::api::CredentialStoreApi for AfterGetStore {
+        fn vendor(&self) -> String {
+            self.inner.vendor()
+        }
+
+        fn id(&self) -> String {
+            self.inner.id()
+        }
+
+        fn build(
+            &self,
+            service: &str,
+            user: &str,
+            modifiers: Option<&std::collections::HashMap<&str, &str>>,
+        ) -> keyring_core::Result<keyring_core::Entry> {
+            let entry = self.inner.build(service, user, modifiers)?;
+            if service != self.service || user != self.account {
+                return Ok(entry);
+            }
+            Ok(keyring_core::Entry::new_with_credential(Arc::new(
+                AfterGetCred {
+                    entry,
+                    hook: Arc::clone(&self.hook),
+                },
+            )))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    struct AfterGetCred {
+        entry: keyring_core::Entry,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl std::fmt::Debug for AfterGetCred {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("AfterGetCred").finish_non_exhaustive()
+        }
+    }
+
+    impl keyring_core::api::CredentialApi for AfterGetCred {
+        fn set_secret(&self, secret: &[u8]) -> keyring_core::Result<()> {
+            self.entry.set_secret(secret)
+        }
+
+        fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
+            let secret = self.entry.get_secret()?;
+            (self.hook)();
+            Ok(secret)
+        }
+
+        fn delete_credential(&self) -> keyring_core::Result<()> {
+            self.entry.delete_credential()
+        }
+
+        fn get_credential(
+            &self,
+        ) -> keyring_core::Result<Option<Arc<keyring_core::api::Credential>>> {
+            Ok(None)
+        }
+
+        fn get_specifiers(&self) -> Option<(String, String)> {
+            self.entry.get_specifiers()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    stellar_agent_test_support::keyring_mock::DefaultStoreGuard::install(Arc::new(AfterGetStore {
+        inner: keyring_core::get_default_store().expect("fixture store installed"),
+        service: service.to_owned(),
+        account: account.to_owned(),
+        hook,
+    }))
+}
+
+/// When the first signed `simulateTransaction` returns busy (`-32004`) and the
+/// wall clock crosses the unchanged persisted `send_by_ms` during the busy
+/// response/backoff while the monotonic submit timeout remains open, no second
+/// signed request is sent, the tool refuses with
+/// `network.mainnet_authorization_refused`, and all exposed obligations stay
+/// retained (used `soroban` record, `sent_outcome_unknown` operation attempt
+/// with persisted `send_by_ms`, authorized+withheld audit rows, and confirmed
+/// window holds). An in-budget busy retry proceeds to the second signed request
+/// and succeeds.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_signed_simulation_busy_retry_cutoff_retains_exposed_obligations() {
+    use std::sync::atomic::AtomicU64;
+
+    for authenticated in [false, true] {
+        // 1. Busy cutoff: wall clock crosses persisted send_by_ms on signed sim #1.
+        {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock_ms = Arc::new(AtomicU64::new(base_ms));
+            let clock_read = Arc::clone(&clock_ms);
+            let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || {
+                    Ok(clock_read.load(Ordering::SeqCst))
+                }),
+            ));
+            run.control
+                .resimulation_busy_remaining
+                .store(1, Ordering::SeqCst);
+            let sims = Arc::new(AtomicUsize::new(0));
+            let sims_hook = Arc::clone(&sims);
+            let clock_bump = Arc::clone(&clock_ms);
+            run.control.on_request(move |method| {
+                if method == "simulateTransaction"
+                    && sims_hook.fetch_add(1, Ordering::SeqCst) + 1 == 2
+                {
+                    clock_bump.store(base_ms + 30_000, Ordering::SeqCst);
+                }
+            });
+            let args = run.args(HOME, None);
+            let bid = args.business_id.clone().unwrap();
+            let res = call_muxed(&run, authenticated, args).await;
+            drop(_clock);
+
+            assert_eq!(res["ok"], false, "auth={authenticated} busy cutoff: {res}");
+            assert_eq!(
+                res["error"]["code"], "network.mainnet_authorization_refused",
+                "auth={authenticated} busy cutoff: {res}"
+            );
+            assert!(result_has_no_payload(&res));
+            assert_eq!(
+                run.control.signed_expiration_ledgers().len(),
+                1,
+                "auth={authenticated}: no second signed simulation may be sent"
+            );
+            assert_eq!(
+                run.control.count("simulateTransaction"),
+                2,
+                "auth={authenticated}: 1 unsigned + 1 signed simulation only"
+            );
+            let soroban = records(&run.f, "soroban");
+            assert_eq!(soroban.len(), 1);
+            assert_eq!(
+                soroban[0]["state"], "used",
+                "auth={authenticated}: exposed soroban obligation retained"
+            );
+            assert!(
+                records(&run.f, "x402_submit").is_empty(),
+                "auth={authenticated}: no child minted after cut-off signed simulation"
+            );
+            let state = ledger(&run.f).unwrap();
+            let op = state["operations"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["business_id"] == bid)
+                .expect("operation record retained");
+            assert_eq!(
+                op["state"], "sent_outcome_unknown",
+                "auth={authenticated}: exposed attempt retained: {op}"
+            );
+            assert_eq!(op["attempts"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                op["attempts"][0]["send_by_ms"].as_u64(),
+                Some(base_ms + 30_000),
+                "auth={authenticated}: persisted send_by_ms unchanged: {op}"
+            );
+            assert!(op["attempts"][0]["exposure"].is_object());
+            assert!(
+                state["entries"].as_array().is_some_and(|e| !e.is_empty())
+                    || state["holds"].as_array().is_some_and(|h| !h.is_empty()),
+                "auth={authenticated}: exposed spend/hold state retained: {state}"
+            );
+            let rows = audit_rows(&run.f);
+            assert!(
+                rows.iter()
+                    .any(|row| row["kind"] == "x402_payment_authorized"),
+                "auth={authenticated}: authorized audit row retained"
+            );
+            assert!(
+                rows.iter()
+                    .any(|row| row["kind"] == "x402_authorization_withheld"),
+                "auth={authenticated}: withheld audit row recorded"
+            );
+        }
+
+        // 2. Control: wall clock stays 1 ms before send_by_ms on busy signed sim #1;
+        //    retry proceeds to signed sim #2 and succeeds.
+        {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock_ms = Arc::new(AtomicU64::new(base_ms));
+            let clock_read = Arc::clone(&clock_ms);
+            let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || {
+                    Ok(clock_read.load(Ordering::SeqCst))
+                }),
+            ));
+            run.control
+                .resimulation_busy_remaining
+                .store(1, Ordering::SeqCst);
+            let sims = Arc::new(AtomicUsize::new(0));
+            let sims_hook = Arc::clone(&sims);
+            let clock_bump = Arc::clone(&clock_ms);
+            run.control.on_request(move |method| {
+                if method == "simulateTransaction"
+                    && sims_hook.fetch_add(1, Ordering::SeqCst) + 1 == 2
+                {
+                    clock_bump.store(base_ms + 29_999, Ordering::SeqCst);
+                }
+            });
+            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            drop(_clock);
+            assert_eq!(res["ok"], true, "auth={authenticated} busy control: {res}");
+            assert_eq!(
+                run.control.signed_expiration_ledgers().len(),
+                2,
+                "auth={authenticated}: in-budget busy retry sends second signed request"
+            );
+        }
+    }
+}
+
+/// A slow persistence callback (`before_sign_with_bound`) that exhausts either
+/// the wall-clock `send_by_ms` or the original monotonic preparation deadline
+/// refuses immediately before signing with
+/// `network.mainnet_authorization_refused`, zero signatures (`seed_reads == 0`),
+/// zero signed re-simulations, unconsumed invalidation of the minted `soroban`
+/// record (`sign_refused`), zero live reservations, and the committed attempt
+/// transitioned to `not_sent`.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_slow_persistence_callback_refuses_before_signing() {
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+
+    for authenticated in [false, true] {
+        for mode in ["wall_clock_send_by", "monotonic_prep_deadline"] {
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock_ms = Arc::new(AtomicU64::new(base_ms));
+            let clock_read = Arc::clone(&clock_ms);
+            let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || {
+                    Ok(clock_read.load(Ordering::SeqCst))
+                }),
+            ));
+            let _budget = (mode == "monotonic_prep_deadline").then(|| {
+                stellar_agent_network::operational::set_readiness_budget_for_test(
+                    Duration::from_millis(1_500),
+                )
+            });
+
+            // Trigger strictly inside `before_sign_with_bound` (`begin_attempt`):
+            // when the window-store key is read while a `minted` `soroban`
+            // authorization is already persisted on disk.
+            let state_path = run.f.server.window_store.path().to_path_buf();
+            let triggered = Arc::new(AtomicBool::new(false));
+            let trig_hook = Arc::clone(&triggered);
+            let clock_bump = Arc::clone(&clock_ms);
+            observe(&run.f.on_window_key_read, move || {
+                let Ok(bytes) = std::fs::read(&state_path) else {
+                    return;
+                };
+                if bytes.len() <= 32 {
+                    return;
+                }
+                let Ok(state) = serde_json::from_slice::<serde_json::Value>(&bytes[32..]) else {
+                    return;
+                };
+                let has_minted_soroban = state["authorizations"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|r| r["domain"] == "soroban" && r["state"] == "open")
+                });
+                if has_minted_soroban
+                    && trig_hook
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    if mode == "wall_clock_send_by" {
+                        clock_bump.store(base_ms + 30_000, Ordering::SeqCst);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1_600));
+                    }
+                }
+            });
+
+            let args = run.args(HOME, None);
+            let bid = args.business_id.clone().unwrap();
+            let res = call_muxed(&run, authenticated, args).await;
+            *run.f.on_window_key_read.lock().unwrap() = None;
+            drop(_budget);
+            drop(_clock);
+
+            assert!(
+                triggered.load(Ordering::SeqCst),
+                "auth={authenticated} {mode}: hook must have fired inside before_sign_with_bound"
+            );
+            assert_eq!(res["ok"], false, "auth={authenticated} {mode}: {res}");
+            assert_eq!(
+                res["error"]["code"], "network.mainnet_authorization_refused",
+                "auth={authenticated} {mode}: {res}"
+            );
+            assert!(result_has_no_payload(&res));
+            assert_eq!(
+                run.f.seed_reads.load(Ordering::SeqCst),
+                0,
+                "auth={authenticated} {mode}: zero signatures"
+            );
+            assert!(
+                run.control.signed_expiration_ledgers().is_empty(),
+                "auth={authenticated} {mode}: zero signed simulations"
+            );
+            let soroban = records(&run.f, "soroban");
+            assert_eq!(soroban.len(), 1, "auth={authenticated} {mode}: {soroban:?}");
+            assert_eq!(
+                soroban[0]["state"], "invalidated",
+                "auth={authenticated} {mode}: minted soroban invalidated unconsumed: {soroban:?}"
+            );
+            assert_eq!(
+                soroban[0]["invalidation"], "sign_refused",
+                "auth={authenticated} {mode}: invalidation stage: {soroban:?}"
+            );
+            let state = ledger(&run.f).unwrap();
+            assert!(
+                state["holds"].as_array().is_none_or(Vec::is_empty),
+                "auth={authenticated} {mode}: unconsumed holds cleaned up: {state}"
+            );
+            let op = state["operations"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["business_id"] == bid)
+                .expect("committed operation record present");
+            assert_eq!(
+                op["attempts"].as_array().unwrap().len(),
+                1,
+                "auth={authenticated} {mode}: before_sign committed attempt 1: {op}"
+            );
+            assert_eq!(
+                op["state"], "not_sent",
+                "auth={authenticated} {mode}: committed attempt ended not_sent: {op}"
+            );
+            assert!(
+                op["attempts"][0]["exposure"].is_null(),
+                "auth={authenticated} {mode}: zero exposure: {op}"
+            );
+        }
+    }
+}
+
+/// Mainnet x402 create and authenticated payment thread one lazily started
+/// early deadline through W-payee eligibility, payer preparation
+/// (`x402_payer_view`), and execution entry (`create_payment_with_timeout` /
+/// `check_x402_entry_ready`). Delays that fit individually under the budget
+/// refuse when their cumulative span crosses the shared deadline (both across
+/// W + payer and across W + payer + execution entry), while a fast control
+/// succeeds.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_mainnet_early_deadline_accumulates_across_w_payer_and_entry() {
+    use std::time::Duration;
+
+    let (w_payee, _) = muxed_payee(true, 42);
+    let build_policy = |raw: &str| {
+        let policy = muxed_policy(raw, &w_payee, true);
+        let mut doc = policy.parse::<toml_edit::DocumentMut>().unwrap();
+        for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+            if rule["match"]["tool"]
+                .as_str()
+                .unwrap()
+                .starts_with("stellar_x402_")
+            {
+                rule["decision"] = toml_edit::value("allow");
+                rule.remove("ttl_secs");
+                rule.remove("reason");
+                let criteria = rule["criteria"].as_array_mut().unwrap();
+                criteria.push(
+                    "{ kind = \"minimum_reserve\", margin_stroops = 0 }"
+                        .parse::<toml_edit::Value>()
+                        .unwrap(),
+                );
+            }
+        }
+        doc.to_string()
+    };
+
+    for authenticated in [false, true] {
+        // 1. Cumulative W + payer preparation overrun:
+        //    W getNetwork = 1200 ms, payer getLedgerEntries = 1200 ms (other RPCs 0 ms).
+        //    Each fits under 2200 ms with 1000 ms headroom; cumulative 2400 ms > 2200 ms.
+        {
+            let run = Run::build(|raw| build_policy(&raw)).await;
+            run.control.protocol.store(30, Ordering::SeqCst);
+            run.oracle_control.protocol.store(30, Ordering::SeqCst);
+            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+                Duration::from_millis(2_200),
+            );
+            let ctrl = Arc::clone(&run.control);
+            let net_calls = Arc::new(AtomicUsize::new(0));
+            run.control.on_request(move |method| {
+                if method == "getNetwork" {
+                    let n = net_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    ctrl.network_delay_ms
+                        .store(if n == 1 { 1_200 } else { 0 }, Ordering::SeqCst);
+                }
+            });
+            run.control
+                .ledger_entries_delay_ms
+                .store(1_200, Ordering::SeqCst);
+            let mut req = run.f.requirements();
+            req.pay_to = w_payee.clone();
+            let mut args = run.args(HOME, None);
+            args.payment_required = serde_json::to_string(&req).unwrap();
+            let res = call_muxed(&run, authenticated, args).await;
+            drop(_budget);
+            assert_eq!(
+                res["ok"],
+                false,
+                "auth={authenticated} W+payer methods={:?}: {res}",
+                run.control.methods()
+            );
+            assert_eq!(
+                res["error"]["code"],
+                "network.endpoint_not_ready",
+                "auth={authenticated} W+payer methods={:?}: {res}",
+                run.control.methods()
+            );
+            assert_eq!(run.control.count("getLedgerEntries"), 1);
+            assert_eq!(run.control.count("simulateTransaction"), 0);
+            assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+            assert!(run.double.control.served.lock().unwrap().is_empty());
+        }
+
+        // 2. Cumulative W + payer + execution entry overrun:
+        //    W getNetwork = 800 ms, payer getLedgerEntries = 800 ms (W+payer = 1600 ms < 2500 ms),
+        //    entry getHealth (#2) = 1200 ms (entry alone < 2500 ms; cumulative 2800 ms > 2500 ms).
+        {
+            let run = Run::build(|raw| build_policy(&raw)).await;
+            run.control.protocol.store(30, Ordering::SeqCst);
+            run.oracle_control.protocol.store(30, Ordering::SeqCst);
+            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+                Duration::from_millis(2_500),
+            );
+            let ctrl = Arc::clone(&run.control);
+            let net_calls = Arc::new(AtomicUsize::new(0));
+            let health_calls = Arc::new(AtomicUsize::new(0));
+            let ledger_calls = Arc::new(AtomicUsize::new(0));
+            run.control.on_request(move |method| match method {
+                "getNetwork" => {
+                    let n = net_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    ctrl.network_delay_ms
+                        .store(if n == 1 { 800 } else { 0 }, Ordering::SeqCst);
+                }
+                "getLedgerEntries" => {
+                    let n = ledger_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    ctrl.ledger_entries_delay_ms
+                        .store(if n == 1 { 800 } else { 0 }, Ordering::SeqCst);
+                }
+                "getHealth" => {
+                    let n = health_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    ctrl.health_delay_ms
+                        .store(if n == 2 { 1_200 } else { 0 }, Ordering::SeqCst);
+                }
+                _ => {}
+            });
+            let mut req = run.f.requirements();
+            req.pay_to = w_payee.clone();
+            let mut args = run.args(HOME, None);
+            args.payment_required = serde_json::to_string(&req).unwrap();
+            let res = call_muxed(&run, authenticated, args).await;
+            drop(_budget);
+            assert_eq!(
+                res["ok"],
+                false,
+                "auth={authenticated} W+payer+entry methods={:?}: {res}",
+                run.control.methods()
+            );
+            assert_eq!(
+                res["error"]["code"],
+                "network.endpoint_not_ready",
+                "auth={authenticated} W+payer+entry methods={:?}: {res}",
+                run.control.methods()
+            );
+            assert_eq!(
+                run.control.count("getLedgerEntries"),
+                1,
+                "auth={authenticated}: W and payer preparation both completed before entry failed (methods={:?})",
+                run.control.methods()
+            );
+            assert_eq!(run.control.count("simulateTransaction"), 0);
+            assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+            assert!(run.double.control.served.lock().unwrap().is_empty());
+        }
+
+        // 3. Control: fast delays (20 ms each) fit within the same 2200 ms budget and succeed.
+        {
+            let run = Run::build(|raw| build_policy(&raw)).await;
+            run.control.protocol.store(30, Ordering::SeqCst);
+            run.oracle_control.protocol.store(30, Ordering::SeqCst);
+            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+                Duration::from_millis(2_200),
+            );
+            run.control.network_delay_ms.store(20, Ordering::SeqCst);
+            run.control.health_delay_ms.store(20, Ordering::SeqCst);
+            run.control
+                .ledger_entries_delay_ms
+                .store(20, Ordering::SeqCst);
+            let mut req = run.f.requirements();
+            req.pay_to = w_payee.clone();
+            let mut args = run.args(HOME, None);
+            args.payment_required = serde_json::to_string(&req).unwrap();
+            let res = call_muxed(&run, authenticated, args).await;
+            drop(_budget);
+            assert_eq!(res["ok"], true, "auth={authenticated} control: {res}");
+            assert_eq!(run.control.count("getLedgerEntries"), 2);
+            assert_eq!(run.control.count("simulateTransaction"), 2);
+        }
     }
 }

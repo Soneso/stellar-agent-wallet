@@ -2309,6 +2309,7 @@ async fn public_commit_is_unattended_or_queues_before_nonce_use() {
             )));
             let result = run.invoke("stellar_pay_commit", other).await;
             drop(clock);
+            run.control.future_close_secs.store(0, Ordering::SeqCst);
             assert_eq!(
                 result["error"]["code"], "nonce.expired",
                 "expired entry: {result}"

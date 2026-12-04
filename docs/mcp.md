@@ -779,18 +779,23 @@ the identity request with HTTP 401 or 403 is refused with
 `network.rpc_credential_refused`. The probe is retried with bounded exponential
 backoff inside the pre-send budget and never falls back to the declaration; an
 answer that does not parse, and a 401 or 403 answer, is not retried.
-In builds without `mainnet-write`, the four classic prepares refuse mainnet at
-entry with `network.mainnet_write_forbidden`, before any endpoint request.
-On testnet and in builds with `mainnet-write`, each classic prepare then checks,
-on the same client and before it reads the account
-it signs against, that the endpoint reports a healthy status and that its
-latest ledger closed within 60 seconds of the host clock; a failed check is
-refused with `network.endpoint_not_ready`.
+In builds without `mainnet-write`, the four classic prepares, their commits, and
+both x402 payment tools refuse mainnet at entry with
+`network.mainnet_write_forbidden`, before any endpoint request. Protected testnet
+writes remain latched with `profile.protected_writes_unavailable`.
+On standard testnet and in builds with `mainnet-write`, each classic prepare,
+each classic commit (both supplied-envelope and stored canonical-intent routes),
+and both x402 payment tools then enforce the shared operational readiness check
+on the same client before reading operating accounts, running SEP-10, admitting
+spending windows, or signing: the endpoint must report `healthy` and its latest
+ledger must have closed within 60 seconds of the host clock; a failed check
+refuses with `network.endpoint_not_ready` (or `wallet.clock_error` if the host
+clock cannot be read).
 
-Each classic prepare shares one 30-second deadline between its identity probe,
-readiness check, and source-account reads with sequence catch-up. Payment starts
-that deadline at call entry; create-account, claim, and trustline start it just
-before their probe. The following reads are outside that deadline:
+Each classic prepare shares one fixed 30-second deadline between its identity
+probe, readiness check, and source-account reads with sequence catch-up. Payment
+starts that deadline at call entry; create-account, claim, and trustline start
+it just before their probe. The following reads are outside that deadline:
 
 | Prepare | Reads outside the shared deadline |
 | --- | --- |
@@ -799,18 +804,29 @@ before their probe. The following reads are outside that deadline:
 | `stellar_claim` | Claimable-balance entry, fee selection, and separate source trustline check. |
 | `stellar_trustline` | Issuer account and fee selection. The source's requested trustline shares the source-account deadline. |
 
-Each classic commit's entry probe gets its own 30-second budget. The source
-sequence catch-up and other ledger reads do not share that probe's deadline.
-Each mainnet canonical rebuild gets a separate readiness deadline for its
-readiness check and source-account read. On testnet and mainnet, a matched
-balance-floor rule gets its own deadline for readiness and its observed
-operating-account read with retained reservations.
+Each classic commit runs its entry identity probe before operation lookup under
+a fixed 30-second pre-send budget, independent of `submit_timeout_seconds`.
+Operation lookup runs next (so retained replays answer after the identity probe
+without needing operational readiness). Entry operational readiness runs after
+operation lookup, and the source-account read with sequence catch-up (including
+the requested trustline on `stellar_trustline_commit`) shares that same
+30-second entry deadline on both supplied-envelope and canonical routes; only
+other ancillary reads are outside that entry budget. Immediately before signing,
+classic commits enforce a fresh operational readiness check and pass that
+checked report to post-mint submission observation, whose optional oracle read
+is bounded to the earlier of two seconds and half the remaining authority
+lifetime. On testnet and mainnet, a matched balance-floor rule gets its own
+deadline for readiness and its observed operating-account read with retained
+reservations.
 Off mainnet, pay, claim, trustline, and create-account commits select floors
 from their own rule. A floor only on the preparation rule adds no floor read.
 On mainnet, the commit considers both preparation and commit rules.
 The mainnet authorization resolver's probe gets another 30-second budget.
 Submission then shares a fresh pre-send budget between identity and signer-set
-reads. The profile's `submit_timeout_seconds` bounds only send and confirmation.
+reads, capped by any persisted per-attempt `send_by_ms` (`maxTime - 30s`, capped
+by authority expiry and unchanged across restart). The profile's
+`submit_timeout_seconds` bounds only classic send/confirmation and x402 signed
+re-simulation.
 
 A standalone prepare or commit probe timeout returns
 `network.endpoint_identity_unavailable`. Before authorization resolution, a readiness
@@ -1689,7 +1705,7 @@ The SEP-43 auth-entry and message tools, SEP-53 signing, and the DeFi tools refu
 | --- | --- | --- |
 | `stellar_x402_create_payment` | Construct and sign an x402 v2 Exact Stellar `PAYMENT-SIGNATURE` from a `PaymentRequirements` object; obtain the cross-check witness before signing; return the payment signature, its fields, and `cross_check`. The wallet does not submit. On an admitted mainnet server, an Allow rule releases the authorized payment payload in one call. Under RequireApproval, call 1 returns approval instructions, and call 2 verifies approval and releases the payload. | Signs the payment authorization entry; does not submit. |
 | `stellar_x402_parse_receipt` | Decode an x402 v2 `PAYMENT-RESPONSE` into a structured settlement receipt. Text fields are escaped and cut at 200 characters. | Read-only; no keyring, no network. No `chain_id`. |
-| `stellar_x402_authenticated_payment` | Run a SEP-10 identity gate against a `home_domain` (stellar.toml, SSRF bind, ephemeral challenge/response, JWT), then construct the `PAYMENT-SIGNATURE` with the cross-check witness. Any identity failure aborts before payment. On an admitted mainnet server, an Allow rule releases the authorized payment payload in one call. Under RequireApproval, call 1 returns approval instructions, and call 2 verifies approval and releases the payload. The signing call signs and submits the bound SEP-10 challenge before payment construction. | Signs the payment authorization entry; does not submit. |
+| `stellar_x402_authenticated_payment` | Verify primary endpoint identity, payee protocol, and shared operational readiness before running the SEP-10 identity gate against a `home_domain` (stellar.toml, SSRF bind, ephemeral challenge/response, JWT), then construct the `PAYMENT-SIGNATURE` with the cross-check witness and bounded signed re-simulation. Any readiness or identity failure aborts before payment admission or signing. On an admitted mainnet server, an Allow rule releases the authorized payment payload in one call. Under RequireApproval, call 1 returns approval instructions, and call 2 verifies approval, checks readiness, runs SEP-10, and releases the payload. | Signs the payment authorization entry; does not submit. |
 
 The `chain_id` argument of both payment tools takes the wallet's spelling,
 `stellar:testnet` or `stellar:mainnet`. The x402 requirement `network` spells
@@ -1707,47 +1723,62 @@ Both payment tools run in this order:
 2. The `payment_required` input is decoded and validated in full. An invalid
    field answers its own `x402.*` code, such as `x402.invalid_recipient_address`
    or `x402.invalid_payment_required` for a `maxTimeoutSeconds` of zero. This
-   step consumes no spending window. For W, the primary endpoint identity is
-   checked next, before policy, records, approval preparation and SEP-10.
-   Protocols below 30 return `x402.muxed_contract_protocol_unsupported` after
-   the endpoint's network and supported-range checks. G, C and M send no
-   extra identity request at this stage.
+   step consumes no spending window.
 3. The dispatch gate checks `chain_id` and the policy. A `chain_id` mismatch
    is a JSON-RPC invalid-params error, which invalid requirements never reach.
-4. The audit pre-flight runs, then the SEP-10 gate for the authenticated tool.
-   The cross-check rule then decides from the transfer amount, in the asset's
-   atomic units, and the profile's thresholds and oracle whether the payment
-   needs the witness. A required witness builds the oracle client from
-   `oracle_provider_url` without a request.
-   A credential failure keeps its own code. Other client construction failures
-   refuse with `network.witness_unavailable`. The signer load follows.
-5. The tool builds one RPC client from the profile's `rpc_url`, with the
-   primary credential the profile names. A URL the transport cannot parse
-   refuses with `network.rpc_unreachable`; a credential the keyring cannot
-   supply refuses with its keyring code or `network.rpc_credential_refused`.
-6. The payment is admitted against the spending window.
-7. The payment is built on that client. Its first request is the endpoint
-   identity check, under the profile's `submit_timeout_seconds` (default 60
-   seconds); `maxTimeoutSeconds` never sets this deadline. The first
-   simulation must hold exactly one result with the payer's unsigned
-   authorization entry for the built transfer. When the witness is required,
-   the oracle then simulates the same unsigned transfer. Its answer must hold
-   the same authorization entries apart from the nonce and the expiration.
-   Its `minResourceFee` lies between 1 and 10,000,000 stroops.
-   Its ledger trails the primary's by at most two and lies before the
-   signature expiration. The health read follows under the same deadline,
-   and only then does the payer sign.
+   Audit pre-flight runs, then the cross-check rule prepares the oracle client
+   (from `oracle_provider_url`, without a request) when a witness is required,
+   and the signer is loaded.
+4. One primary RPC client is built lazily from the profile's `rpc_url` (with
+   the primary credential the profile names) and reused across the entire
+   payment. Under the fixed 30-second pre-send budget (never
+   `submit_timeout_seconds` or `maxTimeoutSeconds`), the tool checks primary
+   endpoint identity (`getNetwork`), W-payee protocol eligibility (requiring
+   protocol 30 or later, returning `x402.muxed_contract_protocol_unsupported`
+   for supported protocols below 30), and shared operational readiness
+   (`getHealth` healthy and latest ledger closed within 60 seconds of the host
+   clock). For `stellar_x402_authenticated_payment`, the SEP-10 gate runs next.
+   A W protocol refusal before SEP-10, an unready primary, an initial primary
+   identity refusal, or failed SEP-10 consumes no spending window.
+5. The payment is admitted against the spending window
+   (`record_x402_authorization`). A failure after admission retains the admitted
+   spend, including any later post-admission primary identity, readiness,
+   witness, simulation, deadline, or margin refusal.
+6. The payment is built on that same primary client. Preparation work
+   (identity recheck, shared operational readiness, unsigned simulation,
+   cross-check witness, later shared operational readiness replacing the legacy
+   standalone health check, and pre-mint headroom/send-by check) shares one
+   cumulative 30-second preparation budget independent of
+   `submit_timeout_seconds`. The first simulation must hold exactly one result
+   with the payer's unsigned authorization entry for the built transfer. When
+   the witness is required, the oracle simulates the same unsigned transfer; its
+   answer must hold the same authorization entries apart from the nonce and the
+   expiration, its `minResourceFee` must lie between 1 and 10,000,000 stroops,
+   and its ledger must trail the primary's by at most two and lie before the
+   signature expiration (height agreement, not primary wall-clock freshness).
+   Only then does the payer sign.
+7. After signing, signed re-simulation (the first transmission of signed bytes)
+   is bounded by the earlier of `signed_phase_start + submit_timeout_seconds`
+   (default 60 seconds) and the fixed observation-time `send_by_ms`. Release
+   checks only the wall clock against `send_by_ms` and runs no ledger read after
+   exposure.
 
 An identity refusal answers `network.endpoint_network_mismatch`,
-`network.endpoint_identity_unavailable`, `network.rpc_credential_refused`, or
-`network.mainnet_write_forbidden` through both tools. A witness refusal answers
-`simulation.divergence`, `network.witness_unavailable`,
+`network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`,
+`network.rpc_credential_refused`, or `network.mainnet_write_forbidden` through
+both tools. A readiness refusal answers `network.endpoint_not_ready`, a clock
+error answers `wallet.clock_error`, and a deadline or margin refusal answers
+`network.mainnet_authorization_refused` through both tools. A witness refusal
+answers `simulation.divergence`, `network.witness_unavailable`,
 `network.rpc_credential_refused`, or the oracle credential read's keyring code
 (`auth.keyring_*`). Both tools refuse before the payer signs and without an
-x402 row. The authenticated tool answers every other build failure
-with `x402.payment_build_failed`. On testnet, admission comes before the
-identity check, so a refusal there, or any later failure, keeps the admitted
-spend.
+x402 row. The authenticated tool exempts those typed identity, readiness,
+deadline, margin, clock, witness, protocol, policy, and audit refusals and
+answers every other build failure with `x402.payment_build_failed`. Because
+initial primary identity, payee-protocol, readiness, and SEP-10 checks precede
+window admission on every network, failures there consume no window budget;
+failures after admission (including a later post-admission identity or readiness
+refusal) retain the admitted spend.
 
 Results include `cross_check`, and the `x402_payment_authorized` row carries a
 passed witness when the payment required one. The row also records
@@ -1810,17 +1841,20 @@ stores the pending approval:
    refuses with `x402.invalid_payment_required`.
 7. The payment root and its intent digest are computed.
 8. Local policy evaluation reads the enrolled payer first when the matching
-   rule carries `minimum_reserve` or `balance_floor`. A breach refuses with
-   `policy.deny.minimum_reserve_breached` or `account.floor_refused` before
-   approval is stored, and a floor without the native coverage marker refuses
-   with `account.unread`.
+   rule carries `minimum_reserve` or `balance_floor` (building the single
+   primary client lazily and running shared operational readiness first). A
+   breach refuses with `policy.deny.minimum_reserve_breached` or
+   `account.floor_refused` before approval is stored, and a floor without the
+   native coverage marker refuses with `account.unread`.
 9. An Allow verdict makes this call the signing call. It continues with
    the signing call's step 2 and skips the attestation step.
 10. Under RequireApproval, the pending approval is stored and returned.
 
-Under RequireApproval, call 1 reads enrollment and local policy state. It
-checks W eligibility with `getNetwork`, sends no simulation or SEP-10 request,
-and performs no signing. It returns
+Under RequireApproval, local no-read approval preparation (when the matching
+rule has no reserve/floor criterion and the payee is not W) builds zero RPC
+clients, reads enrollment and local policy state, sends no simulation or SEP-10
+request, and performs no signing. For W payees, it checks W eligibility with
+`getNetwork` under the fixed 30-second readiness budget. It returns
 `data.approval` without a payment payload. Its fields are `approval_nonce`, `profile`, `chain_id`,
 `expires_at_unix_ms`, `reason`, `endpoint_host`, `signer`, `summary`, and
 `instructions`. `summary` contains `payTo`, `amount`, and `asset`.
@@ -1848,30 +1882,55 @@ both approval arguments:
    this step under Allow. A missing, invalid, or mismatched approval returns
    `policy.approval_required`. A live rejection returns
    `policy.approval_rejected`.
-5. The authenticated tool checks audit readiness, then runs the identity
-   exchange. It fetches `stellar.toml`, prepares and validates the SEP-10
-   challenge, and consumes its message authorization. It then signs and submits
-   the challenge.
-6. Payment audit readiness is acquired, and the signing handle is constructed.
+5. One bound primary client and one lazily started early 30-second readiness
+   deadline are shared across W-payee eligibility, payer preparation, and
+   execution entry (one primary client per executing payment; local no-read
+   approval preparation builds zero clients and starts no budget). Shared
+   operational readiness runs on that primary client before SEP-10 and before
+   payment construction.
+6. The authenticated tool checks audit readiness, then runs the SEP-10 identity
+   exchange (after primary readiness succeeds). It fetches `stellar.toml`,
+   prepares and validates the SEP-10 challenge, consumes its message
+   authorization, and signs and submits the challenge.
+7. Payment audit readiness is acquired, and the signing handle is constructed.
    The seed is read only at signing.
-7. The bound primary client is built. Its first request checks that the
-   configured endpoint serves mainnet.
-8. The unsigned simulation, the oracle check, and the health read run before
-   the payer signs. At or above the threshold the oracle simulates the
-   payment; below it the oracle answers its latest ledger.
-9. The payment intent authorization is minted over the invocation, the
-   entry's nonce, and its signature expiration ledger, and the payer signs
-   that one authorization entry.
-10. The `x402_payment_authorized` audit row is written and anchored.
-11. The payment intent is consumed, and the signed re-simulation follows.
+8. On that same primary client, under one cumulative 30-second preparation
+   budget (independent of `submit_timeout_seconds`), the library verifies
+   mainnet endpoint identity, runs shared operational readiness, unsigned
+   simulation, the oracle height/witness check, later shared operational
+   readiness, and a pre-mint `getLatestLedger` headroom check. Protected/mainnet
+   payments require at least 6 ledgers of headroom (5 ledgers refuses with
+   `Margin` -> `network.mainnet_authorization_refused`; 6 ledgers yields
+   `send_by_ms == observed_at_ms` and refuses before mint with zero
+   authorization or hold; 7 ledgers proceeds when wall-clock permits).
+9. The preparation budget is checked before and after `resolve_soroban_intent`
+   without cancelling or time-limiting the resolver's interior; on post-return
+   budget expiry, the minted authorization is immediately guarded and
+   invalidated unconsumed before signing. Otherwise, the fixed `send_by_ms`
+   (capped by authorization expiry) is persisted on the operation attempt, the
+   original preparation deadline and `send_by_ms` are rechecked after the
+   persistence and pre-sign callbacks return (immediately before signing), and
+   the payer signs the one authorization entry.
+10. A post-sign `getLatestLedger` headroom check and wall-clock `send_by_ms`
+    check run before `before_transmit` (unexposed cleanup on refusal). The
+    `x402_payment_authorized` audit row is then written and anchored.
+11. The payment intent is consumed, exposure is committed, and the bounded
+    signed re-simulation (first transmission of signed bytes) runs under the
+    earlier of `signed_phase_start + submit_timeout_seconds` and `send_by_ms`,
+    rechecking the unchanged wall-clock `send_by_ms` immediately before the
+    first transmission and before each busy retry. No ledger read runs after
+    exposure.
 12. The release authorization is minted for the final envelope, and the payload
     is encoded.
-13. The release authorization is consumed, then any pending approval.
+13. Release checks only the wall clock against the `AuthorizedPayment.send_by_ms`
+    field before child consumption (cleaning up the unconsumed child on expiry
+    while retaining exposed obligations) and again at final handoff after child
+    and pending-approval consumption (retaining consumed records on expiry).
 14. The payload is released.
 
-The signing call verifies any approval before the identity exchange. The
-authenticated tool completes SEP-10 authentication before the payment endpoint
-check, witness, and payer signature.
+The signing call verifies any approval and checks primary endpoint readiness
+before the SEP-10 identity exchange. The authenticated tool completes SEP-10
+authentication before payment simulation, witness, and payer signature.
 
 The plain tool's signing call returns `data` with `paymentSignature`, `payer`,
 `asset`, `amount`, `payTo`, `network`, and `cross_check`. The authenticated

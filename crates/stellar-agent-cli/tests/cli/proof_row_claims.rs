@@ -377,6 +377,14 @@ impl Respond for X402Endpoint {
                 "status": "healthy", "latestLedger": X402_LEDGER, "oldestLedger": 1,
                 "ledgerRetentionWindow": 17_280
             }),
+            "getLedgers" => json!({
+                "latestLedger": X402_LEDGER,
+                "oldestLedger": 1,
+                "latestLedgerCloseTime": crate::classic_ledger::now_unix().to_string(),
+                "oldestLedgerCloseTime": 1,
+                "cursor": X402_LEDGER.to_string(),
+                "ledgers": []
+            }),
             "simulateTransaction" => {
                 let envelope = TransactionEnvelope::from_xdr_base64(
                     body["params"]["transaction"].as_str().unwrap(),

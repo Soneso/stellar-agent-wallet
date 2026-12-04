@@ -1038,3 +1038,1241 @@ async fn a_delayed_replay_runs_no_recovery_stage() {
         }
     }
 }
+
+/// Envelope delayed-consent cells for Rule 2: a waiting envelope record whose
+/// consent takes 65 seconds (leaving 55 s > 30 s margin inside the 120 s
+/// deadline) refuses when the primary becomes stale or unhealthy before mint,
+/// with zero authorization, attempt, signature or send; a ready 65 s control
+/// commits cleanly.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn cli_value_later_readiness_failure_blocks_signing() {
+    use std::rc::Rc;
+    use stellar_agent_core::approval::IntentPayload;
+    use stellar_agent_core::error::{ApprovalFailure, WalletError};
+    use stellar_agent_network::fees::ClassicFeeChoice;
+    use stellar_agent_network::operation_entry::{
+        self, IdentityFacts, IntentBaseFacts, Preparation,
+    };
+    use stellar_agent_network::policy_state::{
+        LookupOutcome, OperationRecorder, OperationStatus, PersistedWindowStore,
+    };
+
+    let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+    for (verb_idx, verb) in Verb::ALL.into_iter().enumerate() {
+        for (mode_idx, mode) in ["stale", "unhealthy", "ready_control"]
+            .into_iter()
+            .enumerate()
+        {
+            let names: [[&'static str; 3]; 4] = [
+                [
+                    "late-ready-env-pay-stale",
+                    "late-ready-env-pay-unhealthy",
+                    "late-ready-env-pay-ok",
+                ],
+                [
+                    "late-ready-env-claim-stale",
+                    "late-ready-env-claim-unhealthy",
+                    "late-ready-env-claim-ok",
+                ],
+                [
+                    "late-ready-env-create-stale",
+                    "late-ready-env-create-unhealthy",
+                    "late-ready-env-create-ok",
+                ],
+                [
+                    "late-ready-env-trust-stale",
+                    "late-ready-env-trust-unhealthy",
+                    "late-ready-env-trust-ok",
+                ],
+            ];
+            let name = names[verb_idx][mode_idx];
+            let primary_rpc = match verb {
+                Verb::Pay | Verb::CreateAccount => {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                }
+                Verb::Claim => claim::ledger(true, 100_000_000),
+                Verb::Trustline => trustline::ledger(true, 0),
+            };
+            let spec = match verb {
+                Verb::Pay | Verb::CreateAccount => Spec::new(name),
+                Verb::Claim => claim::spec(name),
+                Verb::Trustline => trustline::spec(name),
+            }
+            .primary(primary_rpc.clone())
+            .oracle(primary_rpc.clone());
+            let mut fixture = spec.build().await;
+
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap()
+                + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+
+            // 1. Seed a real unsigned envelope via one cancelled run under a canonical id.
+            let seed_id = fresh_business_id();
+            fixture.present_with(|_| Err(WalletError::Approval(ApprovalFailure::PresenceCanceled)));
+            let seeded = verb
+                .run(&fixture, Some(&seed_id), Intent::Default, false)
+                .await;
+            assert_eq!(seeded.code, 1, "{verb:?} {mode} seed: {}", seeded.envelope);
+
+            // 2. Open a SlotKind::Envelope record with the exact same operation identity and envelope.
+            let profile = fixture.profile();
+            let verified =
+                stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(name)
+                    .unwrap()
+                    .load_current()
+                    .unwrap()
+                    .into_policy();
+            let writer = crate::commands::submission_record::accounting_audit_writer(
+                &profile,
+                name,
+                crate::common::profile_access::ProfileOrigin::Persisted,
+            )
+            .unwrap();
+            let store = PersistedWindowStore::for_profile(name);
+            let env_id = fresh_business_id();
+            {
+                let mut guard = writer.lock().unwrap();
+                let mut recorder =
+                    OperationRecorder::new(&store, &profile, &mut *guard, "seed-env".to_owned());
+                let seed_bid = BusinessId::parse(&seed_id).unwrap();
+                let Some(LookupOutcome::Resumable(handle)) = recorder.lookup(&seed_bid).unwrap()
+                else {
+                    panic!("{verb:?}: seeded record must be resumable");
+                };
+                let xdr = handle.envelope_xdr().unwrap().to_owned();
+                let intent = operation_entry::preparation_intent(&handle, &profile, &verified)
+                    .unwrap()
+                    .expect("seeded record is canonical");
+                let facts = match intent.payload().clone() {
+                    IntentPayload::Claim {
+                        balance_id,
+                        claimant,
+                        ..
+                    } => IdentityFacts::Claim {
+                        balance_id,
+                        claimant,
+                    },
+                    payload => IdentityFacts::Intent(payload),
+                };
+                let identity = operation_entry::operation_identity(
+                    IntentBaseFacts::new(
+                        &profile,
+                        intent.base().source(),
+                        &verified,
+                        ClassicFeeChoice::ProfileDefault,
+                        intent.base().memo().clone(),
+                    ),
+                    facts,
+                )
+                .unwrap();
+                let env_bid = BusinessId::parse(&env_id).unwrap();
+                let (op_tool, op_kind) = match verb {
+                    Verb::Pay => (
+                        stellar_agent_network::policy_state::OperationTool::CliPay,
+                        stellar_agent_network::policy_state::OperationKind::Pay,
+                    ),
+                    Verb::Claim => (
+                        stellar_agent_network::policy_state::OperationTool::CliClaim,
+                        stellar_agent_network::policy_state::OperationKind::Claim,
+                    ),
+                    Verb::CreateAccount => (
+                        stellar_agent_network::policy_state::OperationTool::CliAccountsCreate,
+                        stellar_agent_network::policy_state::OperationKind::CreateAccount,
+                    ),
+                    Verb::Trustline => (
+                        stellar_agent_network::policy_state::OperationTool::CliTrustline,
+                        stellar_agent_network::policy_state::OperationKind::Trustline,
+                    ),
+                };
+                Preparation::Envelope(identity)
+                    .open(&mut recorder, env_bid, op_tool, op_kind, &xdr)
+                    .unwrap();
+            }
+
+            // 3. Resume the envelope record with a 65-second delayed consent ceremony.
+            //    55 s remains inside the 120 s envelope deadline (> 30 s margin).
+            let rpc_for_driver = primary_rpc.clone();
+            let clock_for_driver = Rc::clone(&clock);
+            let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+            fixture.present_with(move |ceremony| {
+                clock_for_driver.set(base_ms + 65_000);
+                match mode {
+                    "stale" => rpc_for_driver.close_ledgers_ago(120),
+                    "unhealthy" => rpc_for_driver.report_health("unhealthy"),
+                    _ => {}
+                }
+                answer(ceremony)
+            });
+
+            let before_sends = fixture.sent_envelopes().await.len();
+            let before_signers =
+                crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+            let run = verb
+                .run(&fixture, Some(&env_id), Intent::Default, false)
+                .await;
+
+            let view = OperationStatus::new(&store, &profile)
+                .view(&BusinessId::parse(&env_id).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.slot_kind, SlotKind::Envelope, "{verb:?} {mode}");
+
+            if mode == "ready_control" {
+                assert_eq!(
+                    run.code, 0,
+                    "{verb:?} ready control must commit after 65 s delay: {}",
+                    run.envelope
+                );
+                assert_eq!(
+                    fixture.sent_envelopes().await.len(),
+                    before_sends + 1,
+                    "{verb:?} ready control sends once"
+                );
+            } else {
+                assert_eq!(
+                    run.code, 1,
+                    "{verb:?} {mode} must refuse post-consent unready primary: {}",
+                    run.envelope
+                );
+                assert_eq!(
+                    run.error_code(),
+                    "network.endpoint_not_ready",
+                    "{verb:?} {mode}: {}",
+                    run.envelope
+                );
+                assert_eq!(
+                    view.attempts, 0,
+                    "{verb:?} {mode}: post-consent refusal must precede attempt begin"
+                );
+                assert!(
+                    fixture.open_authorizations(base_ms + 65_000).is_empty(),
+                    "{verb:?} {mode}: no authorization minted"
+                );
+                assert_eq!(
+                    crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+                    before_signers,
+                    "{verb:?} {mode}: no signer resolution"
+                );
+                assert_eq!(
+                    fixture.sent_envelopes().await.len(),
+                    before_sends,
+                    "{verb:?} {mode}: no sendTransaction"
+                );
+            }
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+        }
+
+        // Canonical 90-second delayed-consent cells: rebuilds fresh bounds when ready,
+        // and refuses before mint/attempt/sign/send when primary becomes stale or unhealthy
+        // during consent.
+        for (mode_idx, mode) in ["stale", "unhealthy", "ready_control"]
+            .into_iter()
+            .enumerate()
+        {
+            let canon_names: [[&'static str; 3]; 4] = [
+                [
+                    "late-ready-can-pay-stale",
+                    "late-ready-can-pay-unhealthy",
+                    "late-ready-can-pay-ok",
+                ],
+                [
+                    "late-ready-can-claim-stale",
+                    "late-ready-can-claim-unhealthy",
+                    "late-ready-can-claim-ok",
+                ],
+                [
+                    "late-ready-can-create-stale",
+                    "late-ready-can-create-unhealthy",
+                    "late-ready-can-create-ok",
+                ],
+                [
+                    "late-ready-can-trust-stale",
+                    "late-ready-can-trust-unhealthy",
+                    "late-ready-can-trust-ok",
+                ],
+            ];
+            let name = canon_names[verb_idx][mode_idx];
+            let primary_rpc = match verb {
+                Verb::Pay | Verb::CreateAccount => {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                }
+                Verb::Claim => claim::ledger(true, 100_000_000),
+                Verb::Trustline => trustline::ledger(true, 0),
+            };
+            let spec = match verb {
+                Verb::Pay | Verb::CreateAccount => Spec::new(name),
+                Verb::Claim => claim::spec(name),
+                Verb::Trustline => trustline::spec(name),
+            }
+            .primary(primary_rpc.clone())
+            .oracle(primary_rpc.clone());
+            let mut fixture = spec.build().await;
+
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap()
+                + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+
+            let rpc_for_driver = primary_rpc.clone();
+            let clock_for_driver = Rc::clone(&clock);
+            let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+            fixture.present_with(move |ceremony| {
+                clock_for_driver.set(base_ms + 90_000);
+                match mode {
+                    "stale" => rpc_for_driver.close_ledgers_ago(120),
+                    "unhealthy" => rpc_for_driver.report_health("unhealthy"),
+                    _ => {}
+                }
+                answer(ceremony)
+            });
+
+            let bid = fresh_business_id();
+            let before_sends = fixture.sent_envelopes().await.len();
+            let before_signers =
+                crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+            let run = verb.run(&fixture, Some(&bid), Intent::Default, false).await;
+
+            let store = PersistedWindowStore::for_profile(name);
+            let profile = fixture.profile();
+            let view = OperationStatus::new(&store, &profile)
+                .view(&BusinessId::parse(&bid).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.slot_kind, SlotKind::Canonical, "{verb:?} {mode}");
+
+            if mode == "ready_control" {
+                assert_eq!(
+                    run.code, 0,
+                    "{verb:?} canonical ready control must commit after 90 s delay: {}",
+                    run.envelope
+                );
+                let sent = fixture.sent_envelopes().await;
+                assert_eq!(sent.len(), before_sends + 1);
+                crate::common::mainnet_write_fixture::assert_deadline_bound(
+                    sent.last().unwrap(),
+                    base_ms + 90_000,
+                );
+            } else {
+                assert_eq!(
+                    run.code, 1,
+                    "{verb:?} canonical {mode} must refuse post-consent unready primary: {}",
+                    run.envelope
+                );
+                assert_eq!(
+                    run.error_code(),
+                    "network.endpoint_not_ready",
+                    "{verb:?} canonical {mode}: {}",
+                    run.envelope
+                );
+                assert_eq!(view.attempts, 0, "{verb:?} canonical {mode}: no attempt");
+                assert!(
+                    fixture.open_authorizations(base_ms + 90_000).is_empty(),
+                    "{verb:?} canonical {mode}: no authorization minted"
+                );
+                assert_eq!(
+                    crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+                    before_signers,
+                    "{verb:?} canonical {mode}: no signer resolution"
+                );
+                assert_eq!(
+                    fixture.sent_envelopes().await.len(),
+                    before_sends,
+                    "{verb:?} canonical {mode}: no sendTransaction"
+                );
+            }
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+        }
+    }
+}
+
+/// Rule 1 CLI matrix: all four classic value verbs enforce primary readiness
+/// (unhealthy, stale close time, future/invalid close time) before any account
+/// read, consent prompt, signer resolution, or send; a ready control commits.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn cli_value_readiness_before_account_matrix() {
+    use stellar_agent_network::policy_state::{OperationStatus, PersistedWindowStore};
+
+    let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+    let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+        std::time::Duration::from_millis(300),
+    );
+    const NAMES: [[&str; 4]; 4] = [
+        [
+            "cli-rm-pay-u",
+            "cli-rm-pay-s",
+            "cli-rm-pay-f",
+            "cli-rm-pay-ok",
+        ],
+        [
+            "cli-rm-clm-u",
+            "cli-rm-clm-s",
+            "cli-rm-clm-f",
+            "cli-rm-clm-ok",
+        ],
+        [
+            "cli-rm-crt-u",
+            "cli-rm-crt-s",
+            "cli-rm-crt-f",
+            "cli-rm-crt-ok",
+        ],
+        [
+            "cli-rm-trs-u",
+            "cli-rm-trs-s",
+            "cli-rm-trs-f",
+            "cli-rm-trs-ok",
+        ],
+    ];
+    for (verb_idx, verb) in Verb::ALL.into_iter().enumerate() {
+        for (mode_idx, mode) in ["unhealthy", "stale", "future_close", "ready_control"]
+            .into_iter()
+            .enumerate()
+        {
+            let name = NAMES[verb_idx][mode_idx];
+            let mut primary_rpc = match verb {
+                Verb::Pay | Verb::CreateAccount => {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                }
+                Verb::Claim => claim::ledger(true, 100_000_000),
+                Verb::Trustline => trustline::ledger(true, 0),
+            };
+            match mode {
+                "unhealthy" => primary_rpc.report_health("unhealthy"),
+                "stale" => primary_rpc.close_ledgers_ago(120),
+                "future_close" => {
+                    primary_rpc = primary_rpc.with_script(|method, _, _| {
+                        if method == "getLedgers" {
+                            let future = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_secs()
+                                + 180;
+                            Some(json!({
+                                "latestLedger": 2000,
+                                "latestLedgerCloseTime": future.to_string(),
+                                "oldestLedger": 1,
+                                "oldestLedgerCloseTime": 1,
+                                "cursor": "2000",
+                                "ledgers": [],
+                            }))
+                        } else {
+                            None
+                        }
+                    });
+                }
+                _ => {}
+            }
+            let spec = match verb {
+                Verb::Pay | Verb::CreateAccount => Spec::new(name),
+                Verb::Claim => claim::spec(name),
+                Verb::Trustline => trustline::spec(name),
+            }
+            .primary(primary_rpc.clone())
+            .oracle(primary_rpc.clone());
+            let mut fixture = spec.build().await;
+
+            let presence_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let p_count = Arc::clone(&presence_calls);
+            let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+            fixture.present_with(move |ceremony| {
+                p_count.fetch_add(1, Ordering::SeqCst);
+                answer(ceremony)
+            });
+
+            let bid = fresh_business_id();
+            let before_signers =
+                crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+            let run = verb.run(&fixture, Some(&bid), Intent::Default, false).await;
+
+            if mode == "ready_control" {
+                assert_eq!(run.code, 0, "{verb:?} ready control: {}", run.envelope);
+                assert_eq!(fixture.sent_envelopes().await.len(), 1, "{verb:?}");
+            } else {
+                assert_eq!(run.code, 1, "{verb:?} {mode}: {}", run.envelope);
+                assert_eq!(
+                    run.error_code(),
+                    "network.endpoint_not_ready",
+                    "{verb:?} {mode}: {}",
+                    run.envelope
+                );
+                let methods = fixture.primary_methods().await;
+                assert!(
+                    methods.iter().any(|m| m == "getHealth"),
+                    "{verb:?} {mode}: expected getHealth: {methods:?}"
+                );
+                if mode != "unhealthy" {
+                    assert!(
+                        methods.iter().any(|m| m == "getLedgers"),
+                        "{verb:?} {mode}: expected getLedgers: {methods:?}"
+                    );
+                }
+                assert!(
+                    !methods.iter().any(|m| m == "getLedgerEntries"),
+                    "{verb:?} {mode}: zero account reads allowed: {methods:?}"
+                );
+                assert_eq!(
+                    presence_calls.load(Ordering::SeqCst),
+                    0,
+                    "{verb:?} {mode}: zero consent prompts"
+                );
+                assert_eq!(
+                    crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+                    before_signers,
+                    "{verb:?} {mode}: zero signer resolutions"
+                );
+                assert!(fixture.sent_envelopes().await.is_empty());
+                let store = PersistedWindowStore::for_profile(name);
+                let profile = fixture.profile();
+                let view = OperationStatus::new(&store, &profile)
+                    .view(&BusinessId::parse(&bid).unwrap())
+                    .unwrap();
+                assert!(
+                    view.is_none_or(|v| v.attempts == 0),
+                    "{verb:?} {mode}: zero attempts"
+                );
+                let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                assert!(fixture.open_authorizations(now).is_empty());
+            }
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+        }
+    }
+}
+
+/// Rule 3 CLI matrix: all four verbs use the fixed 30-second readiness budget
+/// independently of `submit_timeout_seconds` (1 s submit timeout permits a 1.3 s
+/// readiness probe; an over-budget probe refuses before account reads/signing).
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn cli_value_budget_is_independent_of_submit_timeout() {
+    let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+    const OK_NAMES: [&str; 4] = [
+        "cli-budget-ok-pay",
+        "cli-budget-ok-clm",
+        "cli-budget-ok-crt",
+        "cli-budget-ok-trs",
+    ];
+    const FAIL_NAMES: [&str; 4] = [
+        "cli-budget-over-pay",
+        "cli-budget-over-clm",
+        "cli-budget-over-crt",
+        "cli-budget-over-trs",
+    ];
+    for (verb_idx, verb) in Verb::ALL.into_iter().enumerate() {
+        // 1 s submit timeout + 1.3 s first getHealth inside 30 s budget: succeeds.
+        let ok_name = OK_NAMES[verb_idx];
+        let primary_rpc = match verb {
+            Verb::Pay | Verb::CreateAccount => ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]),
+            Verb::Claim => claim::ledger(true, 100_000_000),
+            Verb::Trustline => trustline::ledger(true, 0),
+        };
+        primary_rpc.stall_after("getHealth", 0, std::time::Duration::from_millis(1_300));
+        let spec = match verb {
+            Verb::Pay | Verb::CreateAccount => Spec::new(ok_name),
+            Verb::Claim => claim::spec(ok_name),
+            Verb::Trustline => trustline::spec(ok_name),
+        }
+        .submit_timeout_seconds(1)
+        .primary(primary_rpc.clone())
+        .oracle(primary_rpc.clone());
+        let fixture = spec.build().await;
+        let bid = fresh_business_id();
+        let run = verb.run(&fixture, Some(&bid), Intent::Default, false).await;
+        assert_eq!(
+            run.code, 0,
+            "{verb:?}: 1.3 s readiness under 1 s submit_timeout must succeed: {}",
+            run.envelope
+        );
+        assert_eq!(fixture.sent_envelopes().await.len(), 1, "{verb:?}");
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(ok_name);
+
+        // Over-budget readiness refuses before account reads, signing, or send.
+        let fail_name = FAIL_NAMES[verb_idx];
+        let primary_over = match verb {
+            Verb::Pay | Verb::CreateAccount => ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]),
+            Verb::Claim => claim::ledger(true, 100_000_000),
+            Verb::Trustline => trustline::ledger(true, 0),
+        };
+        primary_over.stall_after("getHealth", 0, std::time::Duration::from_millis(500));
+        let spec_over = match verb {
+            Verb::Pay | Verb::CreateAccount => Spec::new(fail_name),
+            Verb::Claim => claim::spec(fail_name),
+            Verb::Trustline => trustline::spec(fail_name),
+        }
+        .submit_timeout_seconds(10)
+        .primary(primary_over.clone())
+        .oracle(primary_over.clone());
+        let fixture_over = spec_over.build().await;
+        let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+            std::time::Duration::from_millis(200),
+        );
+        let before_signers = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+        let run_over = verb
+            .run(
+                &fixture_over,
+                Some(&fresh_business_id()),
+                Intent::Default,
+                false,
+            )
+            .await;
+        assert_eq!(
+            run_over.code, 1,
+            "{verb:?} over budget: {}",
+            run_over.envelope
+        );
+        assert_eq!(
+            run_over.error_code(),
+            "network.endpoint_not_ready",
+            "{verb:?} over budget: {}",
+            run_over.envelope
+        );
+        assert!(
+            !fixture_over
+                .primary_methods()
+                .await
+                .iter()
+                .any(|m| m == "getLedgerEntries"),
+            "{verb:?} over budget: zero account reads"
+        );
+        assert_eq!(
+            crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+            before_signers
+        );
+        assert!(fixture_over.sent_envelopes().await.is_empty());
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fail_name);
+    }
+}
+
+/// Rule 4 CLI matrix: all four verbs enforce the 30-second send margin on
+/// waiting envelopes (outside 35s passes; at 30s and inside 25s refuse before
+/// signing/send), and canonical authority shortening refuses when remaining
+/// authority falls within the 30-second margin.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn classic_public_send_margin_matrix() {
+    use std::rc::Rc;
+    use stellar_agent_core::approval::IntentPayload;
+    use stellar_agent_core::error::{ApprovalFailure, WalletError};
+    use stellar_agent_network::fees::ClassicFeeChoice;
+    use stellar_agent_network::operation_entry::{
+        self, IdentityFacts, IntentBaseFacts, Preparation,
+    };
+    use stellar_agent_network::policy_state::{
+        LookupOutcome, OperationRecorder, PersistedWindowStore,
+    };
+
+    let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+    const MARGIN_NAMES: [[&str; 3]; 4] = [
+        ["cli-mg-pay-out", "cli-mg-pay-at", "cli-mg-pay-in"],
+        ["cli-mg-clm-out", "cli-mg-clm-at", "cli-mg-clm-in"],
+        ["cli-mg-crt-out", "cli-mg-crt-at", "cli-mg-crt-in"],
+        ["cli-mg-trs-out", "cli-mg-trs-at", "cli-mg-trs-in"],
+    ];
+    for (verb_idx, verb) in Verb::ALL.into_iter().enumerate() {
+        // Envelope margin boundary: 120s window => +85s (35s left) ok, +90s (30s left) & +95s (25s left) refuse.
+        for (case_idx, (delay_ms, should_pass)) in
+            [(85_000_u64, true), (90_000, false), (95_000, false)]
+                .into_iter()
+                .enumerate()
+        {
+            let name = MARGIN_NAMES[verb_idx][case_idx];
+            let primary_rpc = match verb {
+                Verb::Pay | Verb::CreateAccount => {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                }
+                Verb::Claim => claim::ledger(true, 100_000_000),
+                Verb::Trustline => trustline::ledger(true, 0),
+            };
+            let spec = match verb {
+                Verb::Pay | Verb::CreateAccount => Spec::new(name),
+                Verb::Claim => claim::spec(name),
+                Verb::Trustline => trustline::spec(name),
+            }
+            .primary(primary_rpc.clone())
+            .oracle(primary_rpc.clone());
+            let mut fixture = spec.build().await;
+
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap()
+                + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+
+            // Seed waiting envelope built at `base_ms` (max_time = base_s + 120).
+            let seed_id = fresh_business_id();
+            fixture.present_with(|_| Err(WalletError::Approval(ApprovalFailure::PresenceCanceled)));
+            let seeded = verb
+                .run(&fixture, Some(&seed_id), Intent::Default, false)
+                .await;
+            assert_eq!(seeded.code, 1);
+
+            let profile = fixture.profile();
+            let verified =
+                stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(name)
+                    .unwrap()
+                    .load_current()
+                    .unwrap()
+                    .into_policy();
+            let writer = crate::commands::submission_record::accounting_audit_writer(
+                &profile,
+                name,
+                crate::common::profile_access::ProfileOrigin::Persisted,
+            )
+            .unwrap();
+            let store = PersistedWindowStore::for_profile(name);
+            let env_id = fresh_business_id();
+            {
+                let mut guard = writer.lock().unwrap();
+                let mut recorder =
+                    OperationRecorder::new(&store, &profile, &mut *guard, "seed-margin".to_owned());
+                let Some(LookupOutcome::Resumable(handle)) = recorder
+                    .lookup(&BusinessId::parse(&seed_id).unwrap())
+                    .unwrap()
+                else {
+                    panic!("{verb:?}: seeded record must be resumable");
+                };
+                let xdr = handle.envelope_xdr().unwrap().to_owned();
+                let intent = operation_entry::preparation_intent(&handle, &profile, &verified)
+                    .unwrap()
+                    .expect("canonical");
+                let facts = match intent.payload().clone() {
+                    IntentPayload::Claim {
+                        balance_id,
+                        claimant,
+                        ..
+                    } => IdentityFacts::Claim {
+                        balance_id,
+                        claimant,
+                    },
+                    payload => IdentityFacts::Intent(payload),
+                };
+                let identity = operation_entry::operation_identity(
+                    IntentBaseFacts::new(
+                        &profile,
+                        intent.base().source(),
+                        &verified,
+                        ClassicFeeChoice::ProfileDefault,
+                        intent.base().memo().clone(),
+                    ),
+                    facts,
+                )
+                .unwrap();
+                let (op_tool, op_kind) = match verb {
+                    Verb::Pay => (
+                        stellar_agent_network::policy_state::OperationTool::CliPay,
+                        stellar_agent_network::policy_state::OperationKind::Pay,
+                    ),
+                    Verb::Claim => (
+                        stellar_agent_network::policy_state::OperationTool::CliClaim,
+                        stellar_agent_network::policy_state::OperationKind::Claim,
+                    ),
+                    Verb::CreateAccount => (
+                        stellar_agent_network::policy_state::OperationTool::CliAccountsCreate,
+                        stellar_agent_network::policy_state::OperationKind::CreateAccount,
+                    ),
+                    Verb::Trustline => (
+                        stellar_agent_network::policy_state::OperationTool::CliTrustline,
+                        stellar_agent_network::policy_state::OperationKind::Trustline,
+                    ),
+                };
+                Preparation::Envelope(identity)
+                    .open(
+                        &mut recorder,
+                        BusinessId::parse(&env_id).unwrap(),
+                        op_tool,
+                        op_kind,
+                        &xdr,
+                    )
+                    .unwrap();
+            }
+
+            let clock_for_driver = Rc::clone(&clock);
+            let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+            fixture.present_with(move |ceremony| {
+                clock_for_driver.set(base_ms + delay_ms);
+                answer(ceremony)
+            });
+            let before_signers =
+                crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+            let run = verb
+                .run(&fixture, Some(&env_id), Intent::Default, false)
+                .await;
+            if should_pass {
+                assert_eq!(run.code, 0, "{verb:?} delay={delay_ms}ms: {}", run.envelope);
+                assert_eq!(fixture.sent_envelopes().await.len(), 1);
+            } else {
+                assert_eq!(run.code, 1, "{verb:?} delay={delay_ms}ms: {}", run.envelope);
+                assert_eq!(
+                    run.error_code(),
+                    "network.mainnet_authorization_refused",
+                    "{verb:?} delay={delay_ms}ms: {}",
+                    run.envelope
+                );
+                assert_eq!(
+                    crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+                    before_signers,
+                    "{verb:?} delay={delay_ms}ms: zero signer resolutions"
+                );
+                assert!(fixture.sent_envelopes().await.is_empty());
+                assert!(fixture.open_authorizations(base_ms + delay_ms).is_empty());
+            }
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+        }
+
+        // Canonical authority shortening: a fresh canonical run builds max_time = now + 120s
+        // (max_time - 30s = now + 90s), while authorization_ttl_seconds(45) shortens the
+        // persisted attempt send_by_ms to auth.expires_at (<= now + 45s < max_time - 30s).
+        const SHORT_NAMES: [&str; 4] = [
+            "cli-mg-sh-pay",
+            "cli-mg-sh-clm",
+            "cli-mg-sh-crt",
+            "cli-mg-sh-trs",
+        ];
+        let short_name = SHORT_NAMES[verb_idx];
+        let short_rpc = match verb {
+            Verb::Pay | Verb::CreateAccount => ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]),
+            Verb::Claim => claim::ledger(true, 100_000_000),
+            Verb::Trustline => trustline::ledger(true, 0),
+        };
+        let short_spec = match verb {
+            Verb::Pay | Verb::CreateAccount => Spec::new(short_name),
+            Verb::Claim => claim::spec(short_name),
+            Verb::Trustline => trustline::spec(short_name),
+        }
+        .authorization_ttl(45)
+        .primary(short_rpc.clone())
+        .oracle(short_rpc.clone());
+        let short_fixture = short_spec.build().await;
+        let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap()
+            + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+        let _short_clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+        let short_bid = fresh_business_id();
+        let short_run = verb
+            .run(&short_fixture, Some(&short_bid), Intent::Default, false)
+            .await;
+        assert_eq!(
+            short_run.code, 0,
+            "{verb:?} canonical authority shortening: {}",
+            short_run.envelope
+        );
+        let stored = record(&short_fixture, &short_bid);
+        let send_by_ms = stored["attempts"][0]["send_by_ms"].as_u64().unwrap();
+        let max_time_s = stored["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            send_by_ms,
+            base_ms + 45_000,
+            "{verb:?}: canonical authority TTL must shorten attempt send_by_ms"
+        );
+        assert!(
+            send_by_ms < max_time_s * 1_000 - 30_000,
+            "{verb:?}: shortened send_by_ms={send_by_ms} must be strictly before max_time-30s={}",
+            max_time_s * 1_000 - 30_000
+        );
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(short_name);
+    }
+}
+
+/// Rule 5 CLI matrix: all four verbs persist the attempt `send_by_ms` matching
+/// `min(max_time - 30s, auth.expires_at)`, keep it unchanged across restart,
+/// forbid first send when recording crosses `send_by_ms`, and cut off
+/// `TRY_AGAIN_LATER` retries once the clock reaches `send_by_ms`.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn classic_public_attempt_send_by_matrix() {
+    use std::sync::{Mutex, Weak, mpsc};
+    use std::time::Duration;
+    use stellar_agent_network::clock::TestClockGuard;
+    use stellar_agent_network::policy_state::{OperationStatus, PersistedWindowStore};
+    use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
+
+    type ClockHookSlot = Arc<Mutex<Option<(Weak<TestClockGuard>, u64)>>>;
+
+    const OK_NAMES: [&str; 4] = [
+        "cli-sb-ok-pay",
+        "cli-sb-ok-clm",
+        "cli-sb-ok-crt",
+        "cli-sb-ok-trs",
+    ];
+    const DELAY_NAMES: [&str; 4] = [
+        "cli-sb-dl-pay",
+        "cli-sb-dl-clm",
+        "cli-sb-dl-crt",
+        "cli-sb-dl-trs",
+    ];
+    const RETRY_NAMES: [&str; 4] = [
+        "cli-sb-rt-pay",
+        "cli-sb-rt-clm",
+        "cli-sb-rt-crt",
+        "cli-sb-rt-trs",
+    ];
+    let _hold = ClockHold::new();
+    let pin_wall_clock = |now_ms: u64| {
+        stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || Ok(now_ms)),
+        ))
+    };
+    let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+    for (verb_idx, verb) in Verb::ALL.into_iter().enumerate() {
+        // 1. Successful run: inspect attempt send_by_ms vs submission max_time and restart persistence.
+        {
+            let ok_name = OK_NAMES[verb_idx];
+            let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _wall = pin_wall_clock(wall_now_ms);
+            let readiness_close_secs = wall_now_ms / 1_000;
+            let base_ms = wall_now_ms + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+            let primary_rpc = match verb {
+                Verb::Pay | Verb::CreateAccount => {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                }
+                Verb::Claim => claim::ledger(true, 100_000_000),
+                Verb::Trustline => trustline::ledger(true, 0),
+            }
+            .with_close_clock(move || readiness_close_secs);
+            let spec = match verb {
+                Verb::Pay | Verb::CreateAccount => Spec::new(ok_name),
+                Verb::Claim => claim::spec(ok_name),
+                Verb::Trustline => trustline::spec(ok_name),
+            }
+            .primary(primary_rpc.clone())
+            .oracle(primary_rpc.clone());
+            let fixture = spec.build().await;
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+            let bid = fresh_business_id();
+            let run = verb.run(&fixture, Some(&bid), Intent::Default, false).await;
+            assert_eq!(run.code, 0, "{verb:?}: {}", run.envelope);
+            let stored = record(&fixture, &bid);
+            let send_by_ms = stored["attempts"][0]["send_by_ms"].as_u64().unwrap();
+            let max_time_s = stored["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
+                .as_u64()
+                .unwrap();
+            assert!(
+                send_by_ms > base_ms && send_by_ms <= max_time_s * 1_000 - 30_000,
+                "{verb:?}: send_by_ms={send_by_ms} max_time_s={max_time_s} base_ms={base_ms}"
+            );
+            // Simulate restart: reopen PersistedWindowStore from disk and verify identical bound.
+            let reopened = PersistedWindowStore::for_profile(ok_name);
+            let view = OperationStatus::new(&reopened, &fixture.profile())
+                .view(&BusinessId::parse(&bid).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.attempts, 1);
+            assert_eq!(
+                record(&fixture, &bid)["attempts"][0]["send_by_ms"].as_u64(),
+                Some(send_by_ms),
+                "{verb:?}: persisted send_by_ms unchanged after restart"
+            );
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(ok_name);
+        }
+
+        // 2. Delayed recording crossing send_by_ms before first send: zero sendTransaction,
+        // unexposed NotSent cleanup and no open authorization.
+        {
+            let delay_name = DELAY_NAMES[verb_idx];
+            let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _wall = pin_wall_clock(wall_now_ms);
+            let readiness_close_secs = wall_now_ms / 1_000;
+            let base_ms = wall_now_ms + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+            let delay_sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let delay_sends_hook = Arc::clone(&delay_sends);
+            let primary_delay = match verb {
+                Verb::Pay | Verb::CreateAccount => {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                }
+                Verb::Claim => claim::ledger(true, 100_000_000),
+                Verb::Trustline => trustline::ledger(true, 0),
+            }
+            .with_close_clock(move || readiness_close_secs)
+            .with_script(move |method, _, _| {
+                if method == "sendTransaction" {
+                    delay_sends_hook.fetch_add(1, Ordering::SeqCst);
+                }
+                None
+            });
+            // Keep only a weak handle inside the wiremock responder so the
+            // guard always drops synchronously when this block ends.
+            let clock_slot: ClockHookSlot = Arc::new(Mutex::new(None));
+            let clock_slot_hook = Arc::clone(&clock_slot);
+            let oracle_delay = match verb {
+                Verb::Pay | Verb::CreateAccount => {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                }
+                Verb::Claim => claim::ledger(true, 100_000_000),
+                Verb::Trustline => trustline::ledger(true, 0),
+            }
+            .with_close_clock(move || readiness_close_secs)
+            .with_script(move |method, _, _| {
+                // Fires during submission_observation right after mint_authorization and before
+                // bind_authorized + attach_signature_authorized + submit_authorized_transaction_and_wait.
+                // `canonical_max_time_s` truncates `base_ms` to whole seconds and caps it at the
+                // last whole second before `authority_end_ms`:
+                // `(base_ms / 1_000 + 120).min(authority_end_ms.saturating_sub(1) / 1_000)`.
+                // Under the 300s approval rule that yields `max_time_s = base_ms / 1_000 + 120`, so
+                // with auth TTL=120s `send_by_ms = min(max_time_s * 1_000 - 30_000, base_ms + 120_000)
+                // = (base_ms / 1_000 + 90) * 1_000`. Advancing to `base_ms + 95_000` keeps auth valid
+                // for signing while crossing `send_by_ms` and forbidding the first `sendTransaction`.
+                if method == "getLatestLedger"
+                    && let Some((weak, target_ms)) = clock_slot_hook.lock().unwrap().as_ref()
+                    && let Some(clock) = weak.upgrade()
+                {
+                    clock.set(*target_ms);
+                }
+                None
+            });
+            let spec_delay = match verb {
+                Verb::Pay | Verb::CreateAccount => Spec::new(delay_name),
+                Verb::Claim => claim::spec(delay_name),
+                Verb::Trustline => trustline::spec(delay_name),
+            }
+            .authorization_ttl(120)
+            .primary(primary_delay)
+            .oracle(oracle_delay);
+            let fixture_delay = spec_delay.build().await;
+            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+            *clock_slot.lock().unwrap() = Some((Arc::downgrade(&clock), base_ms + 95_000));
+            let delay_bid = fresh_business_id();
+            let delay_run = verb
+                .run(&fixture_delay, Some(&delay_bid), Intent::Default, false)
+                .await;
+            assert_eq!(
+                delay_run.code, 1,
+                "{verb:?} delayed first send: {}",
+                delay_run.envelope
+            );
+            assert_eq!(
+                delay_run.error_code(),
+                "network.mainnet_authorization_refused",
+                "{verb:?} delayed first send: {}",
+                delay_run.envelope
+            );
+            assert_eq!(
+                delay_sends.load(Ordering::SeqCst),
+                0,
+                "{verb:?}: crossing send_by_ms before first send must send zero transactions"
+            );
+            assert!(
+                fixture_delay.sent_envelopes().await.is_empty(),
+                "{verb:?}: zero envelopes transmitted"
+            );
+            let stored_delay = record(&fixture_delay, &delay_bid);
+            assert_eq!(
+                stored_delay["state"], "not_sent",
+                "{verb:?}: unexposed pre-send refusal records not_sent: {stored_delay}"
+            );
+            assert!(
+                stored_delay["attempts"][0]["exposure"].is_null(),
+                "{verb:?}: unexposed pre-send refusal records no exposure: {stored_delay}"
+            );
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(delay_name);
+        }
+
+        // 3. TRY_AGAIN_LATER retry cutoff when send_by_ms expires during the first send.
+        // Build with submit_timeout_seconds(60) so only send_by_ms can stop the retry;
+        // on oracle getLatestLedger (after mint, before submit) move wall clock to 1,200 ms
+        // before send_by_ms so the first sendTransaction fires under the held paused clock,
+        // advance virtual time by 1,500 ms while it is in flight, then answer TRY_AGAIN_LATER
+        // -> zero second send, submission.tx_timeout, exposed attempt retained with unchanged
+        // send_by_ms.
+        {
+            let retry_name = RETRY_NAMES[verb_idx];
+            let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _wall = pin_wall_clock(wall_now_ms);
+            let readiness_close_secs = wall_now_ms / 1_000;
+            let base_ms = wall_now_ms + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+            let sends_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sends_hook = Arc::clone(&sends_seen);
+            let send_started = Arc::new(AtomicBool::new(false));
+            let send_started_hook = Arc::clone(&send_started);
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let primary_retry = match verb {
+                Verb::Pay | Verb::CreateAccount => {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                }
+                Verb::Claim => claim::ledger(true, 100_000_000),
+                Verb::Trustline => trustline::ledger(true, 0),
+            }
+            .with_close_clock(move || readiness_close_secs)
+            .with_script(move |method, _, _| {
+                if method == "sendTransaction" {
+                    sends_hook.fetch_add(1, Ordering::SeqCst);
+                    send_started_hook.store(true, Ordering::SeqCst);
+                    let _ = release_rx.lock().unwrap().recv();
+                    Some(json!({
+                        "status": "TRY_AGAIN_LATER",
+                        "hash": "0".repeat(64),
+                        "latestLedger": 2000,
+                        "latestLedgerCloseTime": "1",
+                    }))
+                } else {
+                    None
+                }
+            });
+            let clock_slot: ClockHookSlot = Arc::new(Mutex::new(None));
+            let clock_slot_hook = Arc::clone(&clock_slot);
+            let oracle_retry = match verb {
+                Verb::Pay | Verb::CreateAccount => {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                }
+                Verb::Claim => claim::ledger(true, 100_000_000),
+                Verb::Trustline => trustline::ledger(true, 0),
+            }
+            .with_close_clock(move || readiness_close_secs)
+            .with_script(move |method, _, _| {
+                if method == "getLatestLedger"
+                    && let Some((weak, target_ms)) = clock_slot_hook.lock().unwrap().as_ref()
+                    && let Some(clock) = weak.upgrade()
+                {
+                    clock.set(*target_ms);
+                }
+                None
+            });
+            let spec_retry = match verb {
+                Verb::Pay | Verb::CreateAccount => Spec::new(retry_name),
+                Verb::Claim => claim::spec(retry_name),
+                Verb::Trustline => trustline::spec(retry_name),
+            }
+            .authorization_ttl(120)
+            .submit_timeout_seconds(60)
+            .primary(primary_retry)
+            .oracle(oracle_retry);
+            let fixture_retry = spec_retry.build().await;
+            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+            *clock_slot.lock().unwrap() = Some((
+                Arc::downgrade(&clock),
+                (base_ms / 1_000 + 90) * 1_000 - 1_200,
+            ));
+            let retry_bid = fresh_business_id();
+            let retry_run = drive_call(
+                verb.run(&fixture_retry, Some(&retry_bid), Intent::Default, false),
+                |probe| async move {
+                    wait_until("first sendTransaction arrives", || {
+                        send_started.load(Ordering::SeqCst) || probe.finished()
+                    })
+                    .await;
+                    if send_started.load(Ordering::SeqCst) {
+                        tokio::time::advance(Duration::from_millis(1_500)).await;
+                        let _ = release_tx.send(());
+                    }
+                },
+            )
+            .await;
+            assert_eq!(retry_run.code, 1, "{verb:?} retry: {}", retry_run.envelope);
+            assert_eq!(
+                retry_run.error_code(),
+                "submission.tx_timeout",
+                "{verb:?} exposed TRY_AGAIN_LATER retry past send_by_ms: {}",
+                retry_run.envelope
+            );
+            assert_eq!(
+                sends_seen.load(Ordering::SeqCst),
+                1,
+                "{verb:?}: crossing send_by_ms after TRY_AGAIN_LATER must not resend"
+            );
+            let stored_retry = record(&fixture_retry, &retry_bid);
+            assert_eq!(
+                stored_retry["state"], "sent_outcome_unknown",
+                "{verb:?}: exposed attempt stays retained: {stored_retry}"
+            );
+            let retry_send_by = stored_retry["attempts"][0]["send_by_ms"].as_u64().unwrap();
+            let retry_max_time =
+                stored_retry["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
+                    .as_u64()
+                    .unwrap();
+            assert_eq!(
+                retry_send_by,
+                retry_max_time * 1_000 - 30_000,
+                "{verb:?}: retries must not extend attempt send_by_ms: {retry_send_by}"
+            );
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(retry_name);
+        }
+    }
+}
+
+/// Rule 7 CLI matrix: a failing wall clock during readiness surfaces
+/// `wallet.clock_error` across all four CLI value verbs before account reads,
+/// signing, or sending.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn public_readiness_clock_failure_matrix() {
+    use std::sync::atomic::AtomicBool;
+
+    const CLOCK_NAMES: [&str; 4] = [
+        "cli-clk-fail-pay",
+        "cli-clk-fail-clm",
+        "cli-clk-fail-crt",
+        "cli-clk-fail-trs",
+    ];
+    let agent = stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+    for (verb_idx, verb) in Verb::ALL.into_iter().enumerate() {
+        let name = CLOCK_NAMES[verb_idx];
+        let fail_clock = Arc::new(AtomicBool::new(false));
+        let arm_on_ledgers = Arc::clone(&fail_clock);
+        let primary_rpc = match verb {
+            Verb::Pay | Verb::CreateAccount => ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]),
+            Verb::Claim => claim::ledger(true, 100_000_000),
+            Verb::Trustline => trustline::ledger(true, 0),
+        }
+        .with_script(move |method, _, _| {
+            if method == "getLedgers" {
+                arm_on_ledgers.store(true, Ordering::SeqCst);
+            }
+            None
+        });
+        let spec = match verb {
+            Verb::Pay | Verb::CreateAccount => Spec::new(name),
+            Verb::Claim => claim::spec(name),
+            Verb::Trustline => trustline::spec(name),
+        }
+        .primary(primary_rpc.clone())
+        .oracle(primary_rpc.clone());
+        let fixture = spec.build().await;
+
+        let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let read_fail = Arc::clone(&fail_clock);
+        let _clock_err = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || {
+                if read_fail.load(Ordering::SeqCst) {
+                    Err(
+                        stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                            detail: "clock unavailable".into(),
+                            source: None,
+                        },
+                    )
+                } else {
+                    Ok(base_ms)
+                }
+            }),
+        ));
+        let before_signers = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+        let run = verb
+            .run(&fixture, Some(&fresh_business_id()), Intent::Default, false)
+            .await;
+        assert_eq!(run.code, 1, "{verb:?} clock failure: {}", run.envelope);
+        assert_eq!(
+            run.error_code(),
+            "wallet.clock_error",
+            "{verb:?} clock failure: {}",
+            run.envelope
+        );
+        let methods = fixture.primary_methods().await;
+        assert!(
+            methods.iter().any(|m| m == "getHealth") && methods.iter().any(|m| m == "getLedgers"),
+            "{verb:?} clock failure must occur inside readiness: {methods:?}"
+        );
+        assert!(
+            !methods.iter().any(|m| m == "getLedgerEntries"),
+            "{verb:?} clock failure: zero account reads: {methods:?}"
+        );
+        assert_eq!(
+            crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+            before_signers
+        );
+        assert!(fixture.sent_envelopes().await.is_empty());
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+    }
+}

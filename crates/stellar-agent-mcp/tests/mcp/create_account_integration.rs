@@ -1131,11 +1131,18 @@ async fn commit_handles_rpc_error_during_rebuild() {
         .respond_with(|request: &Request| {
             let body: serde_json::Value =
                 serde_json::from_slice(&request.body).unwrap_or(serde_json::json!({}));
-            let reply = if body["method"] == "getNetwork" {
+            let method_name = body["method"].as_str().unwrap_or("");
+            let reply = if method_name == "getNetwork" {
                 serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": body["id"],
                     "result": crate::common::EndpointNetwork::testnet().result(),
+                })
+            } else if let Some(operational) = crate::common::operational_result(method_name) {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": operational,
                 })
             } else {
                 serde_json::json!({
@@ -1179,8 +1186,8 @@ async fn commit_handles_rpc_error_during_rebuild() {
     );
     assert_eq!(
         crate::common::received_methods(&mock_server).await,
-        ["getNetwork", "getLedgerEntries"],
-        "the account fetch follows the endpoint check and ends the commit"
+        ["getNetwork", "getHealth", "getLedgers", "getLedgerEntries"],
+        "the account fetch follows the endpoint identity and readiness checks and ends the commit"
     );
 }
 

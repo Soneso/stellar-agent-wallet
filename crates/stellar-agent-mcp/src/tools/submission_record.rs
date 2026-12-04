@@ -420,13 +420,15 @@ pub(crate) async fn sign_and_submit_classic(
             .context
             .oracle_client(guard.enablement)
             .map_err(render)?;
-        let observation = stellar_agent_network::policy_state::submission_observation(
-            client,
-            oracle.as_ref(),
-            None,
-            stellar_agent_network::operational::readiness_deadline(),
-        )
-        .await;
+        // Mandatory late primary readiness check before resolver/mint: any
+        // failure stops execution before authorization mint or signing.
+        let report = server
+            .check_write_endpoint_ready(
+                client,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .map_err(render)?;
         let signer = server.mainnet_enrolled_signer(guard).map_err(render)?;
         let handle = stellar_agent_network::keyring::lazy_signer_from_keyring(
             signer.seed_entry(),
@@ -518,6 +520,15 @@ pub(crate) async fn sign_and_submit_classic(
                 end_unsent_attempt(&store, profile, &writer, &request_id, attempt, code);
             }
         };
+        // Optional oracle provenance observation runs immediately before
+        // signing, reusing the checked primary report under the authorization-
+        // bounded deadline (at most 2s and half remaining authority).
+        let observation = stellar_agent_network::policy_state::submission_observation(
+            oracle.as_ref(),
+            &report,
+            stellar_agent_network::policy_state::recovery::bound_read_deadline(&authorization),
+        )
+        .await;
         let signed = match attach_signature_authorized(
             envelope,
             &handle,

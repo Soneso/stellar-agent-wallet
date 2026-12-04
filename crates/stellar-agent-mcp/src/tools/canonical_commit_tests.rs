@@ -1849,3 +1849,373 @@ async fn pay_prepare_recovers_its_nonce_after_a_fault_before_the_record_opens() 
     assert_eq!(record.subject, operation.intent_digest);
     assert_eq!(nonces(&run), after, "the retry adds no entry");
 }
+
+/// Counterexample C1-C5: for every classic tool, stage a valid canonical record,
+/// let entry and rebuild readiness pass with changing valid source account views,
+/// then make the primary unhealthy or stale before the last pre-sign readiness
+/// observation. Assert the commit refuses with `network.endpoint_not_ready`,
+/// runs no final-resolver/signer/send reads, and leaves persisted state without
+/// any new attempt, authorization or live hold.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn mcp_canonical_rebuild_ready_last_observation_unready_counterexample() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _, SequenceNumber, WriteXdr as _};
+
+    for tool in Tool::ALL {
+        for mode in ["unhealthy", "stale", "ready_control"] {
+            let run = ClassicRun::new(tool).await;
+            let bid = BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap();
+            let source_key = stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(
+                run.f.envelope.source(),
+            );
+            let before_state = super::common::tests::mainnet::ledger(&run.f);
+            let before_audit =
+                std::fs::read(&run.f.server.security_profile().audit_log_path).unwrap_or_default();
+            run.control.clear();
+            run.oracle_control.clear();
+
+            // Mutate source sequence on every source account read while keeping it valid,
+            // and trip readiness right after rebuild's source read (the 2nd source read),
+            // before the final pre-sign readiness check in submission_record.
+            let source_reads = Arc::new(AtomicUsize::new(0));
+            let base_entries = fixture_entries(&run.f);
+            let control = Arc::clone(&run.control);
+            let oracle_control = Arc::clone(&run.oracle_control);
+            let source_key_for_hook = source_key.clone();
+            let reads_for_hook = Arc::clone(&source_reads);
+            *run.control.on_request_body.lock().unwrap() = Some(Arc::new(move |method, body| {
+                if method == "getLedgerEntries"
+                    && body["params"]["keys"].as_array().is_some_and(|keys| {
+                        keys.iter()
+                            .any(|k| k.as_str() == Some(&source_key_for_hook))
+                    })
+                {
+                    let n = reads_for_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut updated = base_entries.clone();
+                    for entry in &mut updated {
+                        if entry["key"].as_str() == Some(&source_key_for_hook) {
+                            let mut data = LedgerEntryData::from_xdr_base64(
+                                entry["xdr"].as_str().unwrap(),
+                                Limits::none(),
+                            )
+                            .unwrap();
+                            if let LedgerEntryData::Account(ref mut account) = data {
+                                account.seq_num = SequenceNumber(10 + i64::try_from(n).unwrap());
+                                entry["xdr"] = data.to_xdr_base64(Limits::none()).unwrap().into();
+                            }
+                        }
+                    }
+                    *oracle_control.entries.lock().unwrap() = Some(updated.clone());
+                    *control.entries.lock().unwrap() = Some(updated);
+                    if n == 2 {
+                        match mode {
+                            "unhealthy" => control.unhealthy.store(true, Ordering::SeqCst),
+                            "stale" => control.stale_close_age_secs.store(120, Ordering::SeqCst),
+                            _ => {}
+                        }
+                    }
+                }
+            }));
+
+            let result = run.commit_with(nonce_free(&run)).await;
+            if mode == "ready_control" {
+                assert_eq!(result["ok"], true, "{tool:?} ready control: {result}");
+                assert_eq!(run.control.count("sendTransaction"), 1, "{tool:?}");
+                assert!(
+                    source_reads.load(Ordering::SeqCst) >= 3,
+                    "{tool:?}: outer + rebuild + resolver reads"
+                );
+                continue;
+            }
+            assert_eq!(result["ok"], false, "{tool:?} {mode}: {result}");
+            assert_eq!(
+                result["error"]["code"], "network.endpoint_not_ready",
+                "{tool:?} {mode}: {result}"
+            );
+            // Outer source_view (1) + rebuild_canonical (2) happened; final resolver (3) did NOT.
+            assert_eq!(
+                source_reads.load(Ordering::SeqCst),
+                2,
+                "{tool:?} {mode}: no final-resolver account read after late readiness refusal (methods: {:?})",
+                run.control.methods()
+            );
+            assert_eq!(run.seed_reads(), 0, "{tool:?} {mode}: zero signer reads");
+            assert_eq!(
+                run.control.count("sendTransaction"),
+                0,
+                "{tool:?} {mode}: zero sends"
+            );
+            assert!(
+                authorizations(&run.f).is_empty(),
+                "{tool:?} {mode}: no authorization minted"
+            );
+            let op =
+                OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
+                    .view(&bid)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(op.attempts, 0, "{tool:?} {mode}: no attempt opened");
+            assert_eq!(
+                super::common::tests::mainnet::ledger(&run.f),
+                before_state,
+                "{tool:?} {mode}: persisted window/operation state unchanged"
+            );
+            assert_eq!(
+                std::fs::read(&run.f.server.security_profile().audit_log_path).unwrap_or_default(),
+                before_audit,
+                "{tool:?} {mode}: audit log unchanged"
+            );
+        }
+    }
+}
+
+/// Rule 2 MCP classic matrix: for all four tools on both envelope and canonical
+/// commit routes, failing the final pre-sign readiness check refuses with
+/// `network.endpoint_not_ready` before the final resolver, signing, or sending,
+/// leaving persisted state unchanged without live holds. Separately, a stalled
+/// MCP oracle during `submission_observation` is bounded to at most 2 seconds
+/// and half the remaining authority lifetime, follows minting and precedes
+/// signature attachment, and retains absent optional provenance without
+/// turning into a readiness failure.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn mcp_classic_late_readiness_failure_blocks_signing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // 1. Both envelope and canonical commit routes fail final pre-sign readiness.
+    for tool in Tool::ALL {
+        for route in ["envelope", "canonical"] {
+            for mode in ["unhealthy", "stale"] {
+                let run = if route == "envelope" {
+                    ClassicRun::new(tool).await.envelope_route()
+                } else {
+                    ClassicRun::new(tool).await
+                };
+                let bid = BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap();
+                let before_state = super::common::tests::mainnet::ledger(&run.f);
+                let before_audit = std::fs::read(&run.f.server.security_profile().audit_log_path)
+                    .unwrap_or_default();
+                run.control.clear();
+                run.oracle_control.clear();
+
+                // Let entry readiness (and canonical rebuild readiness, if any) pass,
+                // then trigger the fault on the exact `getHealth` request of the late
+                // pre-sign gate in `submission_record.rs` (2nd getHealth on envelope,
+                // 3rd on canonical). Because `on_request` runs before the answer is
+                // constructed, flipping `unhealthy` fails that `getHealth` immediately
+                // while flipping `stale_close_age_secs` fails its paired `getLedgers`.
+                let health_seen = Arc::new(AtomicUsize::new(0));
+                let target_health = if route == "envelope" { 2 } else { 3 };
+                let control = Arc::clone(&run.control);
+                let seen_hook = Arc::clone(&health_seen);
+                run.control.on_request(move |method| {
+                    if method == "getHealth" {
+                        let n = seen_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == target_health {
+                            match mode {
+                                "unhealthy" => control.unhealthy.store(true, Ordering::SeqCst),
+                                "stale" => {
+                                    control.stale_close_age_secs.store(120, Ordering::SeqCst)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+
+                let result = if route == "envelope" {
+                    run.commit().await
+                } else {
+                    run.commit_with(nonce_free(&run)).await
+                };
+                assert_eq!(result["ok"], false, "{tool:?} {route} {mode}: {result}");
+                assert_eq!(
+                    result["error"]["code"], "network.endpoint_not_ready",
+                    "{tool:?} {route} {mode}: {result}"
+                );
+                let methods = run.control.methods();
+                assert_eq!(
+                    run.control.count("getHealth"),
+                    target_health,
+                    "{tool:?} {route} {mode}: must reach the late pre-sign gate: {methods:?}"
+                );
+                let expected_ledgers = if mode == "stale" {
+                    target_health
+                } else {
+                    target_health - 1
+                };
+                assert_eq!(
+                    run.control.count("getLedgers"),
+                    expected_ledgers,
+                    "{tool:?} {route} {mode}: entry/rebuild ledgers passed and late gate refused: {methods:?}"
+                );
+                let late_health_pos = methods
+                    .iter()
+                    .rposition(|m| m == "getHealth")
+                    .expect("late getHealth recorded");
+                assert!(
+                    methods[..late_health_pos]
+                        .iter()
+                        .any(|m| m == "getLedgerEntries"),
+                    "{tool:?} {route} {mode}: commit reads preceded the late gate: {methods:?}"
+                );
+                assert!(
+                    !methods[late_health_pos..]
+                        .iter()
+                        .any(|m| m == "getLedgerEntries" || m == "sendTransaction"),
+                    "{tool:?} {route} {mode}: zero resolver reads or sends after late gate: {methods:?}"
+                );
+                assert_eq!(
+                    run.seed_reads(),
+                    0,
+                    "{tool:?} {route} {mode}: zero signer reads"
+                );
+                assert_eq!(
+                    run.control.count("sendTransaction"),
+                    0,
+                    "{tool:?} {route} {mode}: zero sends"
+                );
+                assert!(
+                    authorizations(&run.f).is_empty(),
+                    "{tool:?} {route} {mode}: no authorization minted"
+                );
+                let op = OperationStatus::new(
+                    &run.f.server.window_store,
+                    run.f.server.security_profile(),
+                )
+                .view(&bid)
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    op.operation_id,
+                    run.operation_id(),
+                    "{tool:?} {route} {mode}: original operation id retained"
+                );
+                assert_eq!(op.attempts, 0, "{tool:?} {route} {mode}: no attempt opened");
+                let retained_approval = super::common::tests::mainnet::stored_approval(
+                    &run.f,
+                    &run.entry.approval_nonce,
+                )
+                .expect("prepared approval retained");
+                assert!(
+                    !super::common::tests::mainnet::is_consumed(&retained_approval),
+                    "{tool:?} {route} {mode}: approval {} stays unconsumed",
+                    run.entry.approval_nonce
+                );
+                assert_eq!(
+                    super::common::tests::mainnet::ledger(&run.f),
+                    before_state,
+                    "{tool:?} {route} {mode}: persisted state unchanged"
+                );
+                assert_eq!(
+                    std::fs::read(&run.f.server.security_profile().audit_log_path)
+                        .unwrap_or_default(),
+                    before_audit,
+                    "{tool:?} {route} {mode}: audit log unchanged"
+                );
+            }
+        }
+    }
+
+    // 2. Stalled MCP oracle during submission_observation is bounded to <= 2s
+    // (and half remaining authority lifetime), follows mint and precedes signing,
+    // and keeps absent optional provenance without failing the commit.
+    // Measure the observation span directly (from oracle `getLatestLedger` arrival
+    // to signing seed read, which immediately follows `submission_observation`),
+    // isolating the oracle bound from unrelated debug-build commit overhead.
+    for (ttl_secs, max_oracle_ms) in [(60_u64, 3_500_u128), (2_u64, 1_800_u128)] {
+        let run = ClassicRun::with(
+            Tool::Pay,
+            move |raw| {
+                raw.replace(
+                    "authorization_ttl_seconds = 60",
+                    &format!("authorization_ttl_seconds = {ttl_secs}"),
+                )
+            },
+            |_| {},
+            |_| {},
+        )
+        .await;
+        run.control.clear();
+        run.oracle_control.clear();
+        let saw_auth_at_oracle = Arc::new(AtomicBool::new(false));
+        let seed_zero_at_oracle = Arc::new(AtomicBool::new(false));
+        let oracle_started = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+        let oracle_finished = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+        let saw_auth_hook = Arc::clone(&saw_auth_at_oracle);
+        let seed_hook = Arc::clone(&seed_zero_at_oracle);
+        let started_hook = Arc::clone(&oracle_started);
+        let finished_hook = Arc::clone(&oracle_finished);
+        let state_path = run.f.server.window_store.path().to_path_buf();
+        let seed_reads = Arc::clone(&run.f.seed_reads);
+        run.oracle_control
+            .latest_ledger_delay_ms
+            .store(5_000, Ordering::SeqCst);
+        run.oracle_control.on_request(move |method| {
+            if method == "getLatestLedger" {
+                *started_hook.lock().unwrap() = Some(std::time::Instant::now());
+                // Observation runs AFTER mint_authorization and BEFORE signature attachment.
+                let ledger_json = std::fs::read(&state_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes[32..]).ok());
+                let has_auth = ledger_json
+                    .as_ref()
+                    .and_then(|v| v["authorizations"].as_array())
+                    .is_some_and(|recs| !recs.is_empty());
+                saw_auth_hook.store(has_auth, Ordering::SeqCst);
+                seed_hook.store(seed_reads.load(Ordering::SeqCst) == 0, Ordering::SeqCst);
+            }
+        });
+        super::common::tests::mainnet::observe(&run.f.on_seed_read, move || {
+            *finished_hook.lock().unwrap() = Some(std::time::Instant::now());
+        });
+
+        let result = run.commit_with(nonce_free(&run)).await;
+        assert_eq!(
+            result["ok"], true,
+            "stalled oracle ttl={ttl_secs}s must keep commit succeeding: {result}"
+        );
+        let started = oracle_started
+            .lock()
+            .unwrap()
+            .expect("oracle getLatestLedger ran");
+        let finished = oracle_finished
+            .lock()
+            .unwrap()
+            .expect("signing seed read ran after observation");
+        let oracle_elapsed = finished.duration_since(started);
+        assert!(
+            oracle_elapsed.as_millis() <= max_oracle_ms,
+            "stalled oracle observation ttl={ttl_secs}s took {oracle_elapsed:?} > {max_oracle_ms}ms"
+        );
+        assert!(
+            saw_auth_at_oracle.load(Ordering::SeqCst),
+            "oracle observation must follow authorization mint (ttl={ttl_secs}s)"
+        );
+        assert!(
+            seed_zero_at_oracle.load(Ordering::SeqCst),
+            "oracle observation must precede signature attachment (ttl={ttl_secs}s)"
+        );
+        let state = super::common::tests::mainnet::ledger(&run.f).unwrap();
+        assert!(
+            state["operations"]["records"][0]["attempts"][0]["pre_exposure_ledger"].is_null(),
+            "stalled oracle retains absent optional provenance (ttl={ttl_secs}s): {state}"
+        );
+        assert_eq!(
+            state["last_observation"]["ledger"], 100,
+            "primary readiness observation still persisted (ttl={ttl_secs}s)"
+        );
+        assert_eq!(run.seed_reads(), 1, "ttl={ttl_secs}s signed once");
+        assert_eq!(
+            run.control.count("sendTransaction"),
+            1,
+            "ttl={ttl_secs}s sent once"
+        );
+    }
+}

@@ -344,10 +344,18 @@ in one call. Under RequireApproval it takes two calls. [x402](#x402) describes
 both.
 
 Paired preparation refuses an undecodable envelope with `simulation.divergence`.
-On testnet and mainnet, a matched `balance_floor` adds an endpoint readiness
-check and an observed operating account read with retained reservations to
-the preparation and commit of `stellar_pay`, `stellar_claim`,
-`stellar_trustline`, and `stellar_create_account`.
+On standard testnet and in builds with `mainnet-write`, every classic prepare
+and commit (both supplied-envelope and canonical routes) enforces the shared
+operational readiness check (`getHealth` healthy and latest ledger closed within
+60 seconds of the host clock; `network.endpoint_not_ready` on endpoint failure,
+`wallet.clock_error` on clock failure). Commits probe primary identity before
+operation lookup, run entry readiness and source sequence catch-up on one shared
+30-second entry deadline after lookup (so retained replays need no readiness),
+and run a late readiness check before signing, with post-mint oracle observation
+bounded to the earlier of two seconds and half remaining authority. A matched `balance_floor` also adds an observed
+operating account read with retained reservations to the preparation and commit
+of `stellar_pay`, `stellar_claim`, `stellar_trustline`, and
+`stellar_create_account`.
 Off mainnet, each commit selects floors from its own rule. A floor only on
 the preparation rule adds no floor readiness, account, or history read to the commit.
 On mainnet, commits consider both rules and refuse `account.unread` when the
@@ -370,8 +378,11 @@ Classic envelope rebuilds select deadline checks from effective protection in
 both builds. Protected checks preserve the presented zero-minimum Time bounds
 and require more than 30 seconds remaining and at most 120 seconds ahead.
 They decode shape before reading the clock; clock failures retain
-`wallet.clock_error`. Standard rebuilds retain absent preconditions, so supplied
-Time or V2 preconditions diverge without a bounds-clock read.
+`wallet.clock_error`. Mainnet commits persist each attempt's fixed `send_by_ms`
+(`maxTime - 30s`, capped by authority expiry and unchanged across restart) and
+refuse sends at or past `send_by_ms`. Standard rebuilds retain absent
+preconditions, so supplied Time or V2 preconditions diverge without a
+bounds-clock read.
 The protocol nonce still binds the original bytes, expiry, tool, and actual chain.
 Protected-testnet public writes remain latched; these library checks grant no authority.
 
@@ -686,10 +697,12 @@ or different memo refuses `policy.deny.memo_binding_mismatch`.
 
 Returns `{ envelope_xdr, nonce, expires_at_unix_ms, simulation, operational }`.
 `operational` is `{ latest_ledger, close_time_unix, close_lag_seconds }`, the
-endpoint ledger the readiness check observed before the account read. When the
-policy requires approval for `stellar_pay` or `stellar_pay_commit`, the response
-includes an `approval` block carrying `approval_nonce`, `profile`, `chain_id`,
-`expires_at_unix_ms`, `reason`, and `summary`.
+endpoint ledger the shared readiness check observed before the account read.
+Commits also enforce the same readiness check after entry/lookup and immediately
+before signing. When the policy requires approval for `stellar_pay` or
+`stellar_pay_commit`, the response includes an `approval` block carrying
+`approval_nonce`, `profile`, `chain_id`, `expires_at_unix_ms`, `reason`, and
+`summary`.
 
 ### stellar_pay_commit arguments
 
@@ -1269,16 +1282,21 @@ Arguments:
   above.
 
 Both payment tools validate the requirements in full before the dispatch gate
-and consume no spending window on a refusal. They build one RPC client from
-the profile, and its first request is the endpoint identity check under the
-profile's `submit_timeout_seconds`. When the amount reaches the asset's
-cross-check threshold and the profile names an oracle, a second client simulates
-the same unsigned transfer before the payer signs. The oracle client is prepared
-before the signer load.
-An identity refusal answers its `network.*` code through both tools.
+and consume no spending window on a refusal. They lazily build one primary RPC
+client from the profile (zero clients for local no-read approval preparation)
+and share one lazily started 30-second early readiness deadline across W-payee
+eligibility, payer preparation, and execution entry (primary identity, W-payee
+protocol, and shared operational readiness before SEP-10 and spending-window
+admission). The profile's `submit_timeout_seconds` bounds signed re-simulation.
+When the amount reaches the asset's cross-check threshold and the profile names
+an oracle, a second client simulates the same unsigned transfer before the payer
+signs. The oracle client is prepared before the signer load.
+Identity, readiness (`network.endpoint_not_ready`), deadline/margin
+(`network.mainnet_authorization_refused`), and clock (`wallet.clock_error`)
+refusals keep their typed wire codes through both tools.
 A witness refusal answers `simulation.divergence`, `network.witness_unavailable`,
 `network.rpc_credential_refused`, or the oracle credential read's keyring code
-(`auth.keyring_*`). The authenticated tool answers every other build failure
+(`auth.keyring_*`). The authenticated tool answers other genuine build failures
 with `x402.payment_build_failed`. Results carry `cross_check`. On testnet, a
 failure after admission keeps the admitted spend.
 
@@ -1327,24 +1345,33 @@ Changing the home domain requires a matching approval.
 
 The signing call is call 1 under Allow, and under RequireApproval it is call 2,
 which repeats the request with both approval arguments. It rechecks startup
-freshness, then verifies any presented attestation and its bound subject. The
-authenticated tool then runs the identity exchange: it prepares and validates
-the SEP-10 challenge, consumes its message authorization, and signs and submits
-the challenge. The payment build follows: endpoint check, unsigned simulation,
-witness, health, intent mint, payer signature, audit row, intent consumption,
-and signed re-simulation. The tool encodes the payload, consumes the release
-authorization, and consumes any pending approval before it returns the payload.
+freshness, then verifies any presented attestation and its bound subject. On the
+authenticated tool, entry primary identity, W-payee protocol, and shared
+operational readiness run on the shared early deadline before the SEP-10
+exchange; the authenticated tool then prepares and validates the SEP-10
+challenge, consumes its message authorization, and signs and submits the
+challenge. The payment build follows: endpoint check, unsigned simulation,
+witness, shared operational readiness, pre-mint headroom, intent mint and
+pre-sign persistence, post-callback preparation-deadline and `send_by_ms`
+recheck, payer signature, post-sign headroom, `before_transmit` audit row,
+intent consumption, exposure, and bounded signed re-simulation (rechecking the
+unchanged wall-clock `send_by_ms` immediately before the first request and each
+busy retry). The tool encodes the payload, rechecks `send_by_ms` before and
+after consuming the release authorization and any pending approval (with no
+ledger read after exposure), and then returns the payload.
 
 The plain tool's signing call returns `data` with `paymentSignature`, `payer`,
 `asset`, `amount`, `payTo`, `network`, and `cross_check`. The authenticated tool
 returns the plain fields plus `authorization`, `home_domain`, and
 `payto_anchored`. `authorization` contains the Bearer JWT companion.
 
-For the plain tool, authorization refusals use
+For the plain tool, authorization, deadline, and margin refusals use
 `network.mainnet_authorization_refused`. Policy denials keep `policy.deny.*` or the balance floor's `account.*` code.
 Other payment errors keep their own codes. For the authenticated tool,
-authorization refusals identify the withheld payment payload. Policy, endpoint,
-and witness errors keep their codes. Other payment-build failures use
+authorization, deadline, and margin refusals identify the withheld payment
+payload (`network.mainnet_authorization_refused`). Policy, endpoint identity,
+readiness (`network.endpoint_not_ready`), clock (`wallet.clock_error`), and
+witness errors keep their codes. Other genuine payment-build failures use
 `x402.payment_build_failed`. The tool maps `identity.mainnet_signing_forbidden`
 and `identity.mainnet_authorization_refused` to
 `network.mainnet_write_forbidden` and `network.mainnet_authorization_refused`,

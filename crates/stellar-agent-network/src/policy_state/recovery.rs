@@ -2837,30 +2837,24 @@ pub struct SubmissionObservation {
     pub observation: Option<WindowObservation>,
 }
 
-/// Reuses primary readiness when supplied and reads one oracle ledger.
-/// The oracle ledger read starts at the oracle's own latest ledger, so an
-/// oracle behind the primary still yields its bound.
-/// An unavailable read leaves its optional provenance absent.
+/// Records optional recovery provenance from a mandatory primary readiness
+/// `report` and one bounded oracle ledger read under `deadline`.
+///
+/// The caller must establish primary readiness before calling this helper; no
+/// primary RPC request is issued here. The oracle ledger read starts at the
+/// oracle's own latest ledger, so an oracle behind the primary still yields
+/// its bound. An unavailable oracle read leaves `pre_exposure_ledger` absent
+/// without weakening the primary readiness gate.
 pub async fn submission_observation(
-    primary: &StellarRpcClient,
     oracle: Option<&StellarRpcClient>,
-    report: Option<&OperationalReport>,
+    report: &OperationalReport,
     deadline: Instant,
 ) -> SubmissionObservation {
-    let primary = match report {
-        Some(report) => Some(report.clone()),
-        None => crate::operational::operational_check(primary, deadline)
-            .await
-            .ok(),
-    };
-    let Some(primary) = primary else {
-        return SubmissionObservation::default();
-    };
     let observation = super::store::now_ms()
         .ok()
         .map(|observed_at_ms| WindowObservation {
-            ledger: primary.latest_ledger,
-            close_time_floor_ms: primary.close_time_unix.saturating_mul(1_000),
+            ledger: report.latest_ledger,
+            close_time_floor_ms: report.close_time_unix.saturating_mul(1_000),
             observed_at_ms,
         });
     let oracle = match oracle {
@@ -2868,7 +2862,7 @@ pub async fn submission_observation(
         None => None,
     };
     SubmissionObservation {
-        pre_exposure_ledger: oracle.map(|ledger| primary.latest_ledger.min(ledger)),
+        pre_exposure_ledger: oracle.map(|ledger| report.latest_ledger.min(ledger)),
         observation,
     }
 }
@@ -2900,18 +2894,17 @@ pub fn bound_read_deadline(
 
 /// Reads the oracle's latest ledger, then one ledger from it.
 async fn oracle_latest_ledger(client: &StellarRpcClient, deadline: Instant) -> Option<u32> {
-    let latest = tokio::time::timeout_at(deadline, client.inner.get_latest_ledger())
-        .await
-        .ok()?
-        .ok()?;
-    let answer = tokio::time::timeout_at(
+    let latest =
+        crate::operational::await_before_deadline(deadline, client.inner.get_latest_ledger())
+            .await?
+            .ok()?;
+    let answer = crate::operational::await_before_deadline(
         deadline,
         client
             .inner
             .get_ledgers(LedgerStart::Ledger(latest.sequence), Some(1), None),
     )
-    .await
-    .ok()?
+    .await?
     .ok()?;
     (answer.latest_ledger > 0 && answer.oldest_ledger <= answer.latest_ledger)
         .then_some(answer.latest_ledger)
@@ -8413,9 +8406,8 @@ mod tests {
             close_lag_seconds: 0,
         };
         let observation = submission_observation(
-            &primary_client,
             Some(&oracle_client),
-            Some(&report),
+            &report,
             Instant::now() + Duration::from_secs(2),
         )
         .await;
@@ -8751,5 +8743,157 @@ mod tests {
                 if detail.contains("recorded no new receipt")),
             "{error:?}"
         );
+    }
+
+    struct GatedOracleResponder {
+        result: serde_json::Value,
+        arrived: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        release: std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    }
+
+    impl wiremock::Respond for GatedOracleResponder {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            self.arrived
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let rx = self.release.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.recv();
+            }
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": self.result,
+            }))
+        }
+    }
+
+    /// Under paused Tokio time, `oracle_latest_ledger` and
+    /// `submission_observation` omit the oracle bound when either
+    /// `getLatestLedger` or `getLedgers` arrives on the exact deadline tick or
+    /// when the deadline has already elapsed, and return the bound when both
+    /// finish 1 ms before the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn submission_observation_oracle_at_deadline_omits_bound() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use stellar_agent_test_support::timing::{ClockHold, let_io_run, wait_until};
+
+        let latest_json = json!({
+            "id": "hash-150",
+            "protocolVersion": 21,
+            "sequence": 150,
+        });
+        let ledgers_json = json!({
+            "latestLedger": 150,
+            "latestLedgerCloseTime": "1800000000",
+            "oldestLedger": 1,
+            "oldestLedgerCloseTime": 1,
+            "cursor": "150",
+            "ledgers": [],
+        });
+
+        // 1. Already-expired deadline sends zero requests to the oracle.
+        {
+            let _hold = ClockHold::new();
+            let srv = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLatestLedger"})))
+                .respond_with(EchoIdResponder::new(latest_json.clone()))
+                .mount(&srv)
+                .await;
+            let client = StellarRpcClient::new(&srv.uri()).unwrap();
+            assert_eq!(oracle_latest_ledger(&client, Instant::now()).await, None);
+            assert_eq!(rpc_request_count(&srv, "getLatestLedger").await, 0);
+        }
+
+        // 2. Gate either `getLatestLedger` or `getLedgers` and release at
+        //    exact deadline vs 1 ms before deadline.
+        let span = Duration::from_millis(500);
+        for (label, gate_latest, at_deadline) in [
+            ("getLatestLedger exact deadline", true, true),
+            ("getLatestLedger control", true, false),
+            ("getLedgers exact deadline", false, true),
+            ("getLedgers control", false, false),
+        ] {
+            let _hold = ClockHold::new();
+            let arrived = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let srv = MockServer::start().await;
+            if gate_latest {
+                Mock::given(method("POST"))
+                    .and(body_partial_json(json!({"method": "getLatestLedger"})))
+                    .respond_with(GatedOracleResponder {
+                        result: latest_json.clone(),
+                        arrived: Arc::clone(&arrived),
+                        release: Arc::new(Mutex::new(Some(rx))),
+                    })
+                    .mount(&srv)
+                    .await;
+                Mock::given(method("POST"))
+                    .and(body_partial_json(json!({"method": "getLedgers"})))
+                    .respond_with(EchoIdResponder::new(ledgers_json.clone()))
+                    .mount(&srv)
+                    .await;
+            } else {
+                Mock::given(method("POST"))
+                    .and(body_partial_json(json!({"method": "getLatestLedger"})))
+                    .respond_with(EchoIdResponder::new(latest_json.clone()))
+                    .mount(&srv)
+                    .await;
+                Mock::given(method("POST"))
+                    .and(body_partial_json(json!({"method": "getLedgers"})))
+                    .respond_with(GatedOracleResponder {
+                        result: ledgers_json.clone(),
+                        arrived: Arc::clone(&arrived),
+                        release: Arc::new(Mutex::new(Some(rx))),
+                    })
+                    .mount(&srv)
+                    .await;
+            }
+            let client = StellarRpcClient::new(&srv.uri()).unwrap();
+            let report = crate::operational::OperationalReport {
+                latest_ledger: 200,
+                close_time_unix: 1_800_000_000,
+                close_lag_seconds: 1,
+            };
+            let start = Instant::now();
+            let deadline = start + span;
+            let mut obs = std::pin::pin!(submission_observation(Some(&client), &report, deadline));
+
+            tokio::select! {
+                biased;
+                res = &mut obs => panic!("{label}: completed before release: {res:?}"),
+                () = wait_until(label, || arrived.load(Ordering::SeqCst)) => {}
+            }
+            assert_eq!(Instant::now(), start, "{label}");
+            tx.send(()).unwrap();
+            let_io_run(Duration::from_millis(50)).await;
+            assert_eq!(Instant::now(), start, "{label}");
+
+            let step = if at_deadline {
+                span
+            } else {
+                span - Duration::from_millis(1)
+            };
+            tokio::time::advance(step).await;
+            let observed = obs.await;
+            assert_eq!(
+                observed.observation.as_ref().map(|o| o.ledger),
+                Some(200),
+                "{label}"
+            );
+            if at_deadline {
+                assert_eq!(observed.pre_exposure_ledger, None, "{label}");
+                if gate_latest {
+                    assert_eq!(rpc_request_count(&srv, "getLedgers").await, 0, "{label}");
+                } else {
+                    assert_eq!(rpc_request_count(&srv, "getLedgers").await, 1, "{label}");
+                }
+            } else {
+                assert_eq!(observed.pre_exposure_ledger, Some(150), "{label}");
+                assert_eq!(rpc_request_count(&srv, "getLedgers").await, 1, "{label}");
+            }
+        }
     }
 }
