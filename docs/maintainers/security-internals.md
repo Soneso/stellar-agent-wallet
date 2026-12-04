@@ -2806,8 +2806,10 @@ fixed argument refusal for an envelope record, and for a missing, malformed
 or unknown id or an unreadable window the id's own refusal. A present value,
 empty or zero included, keeps its own refusal. A payment through a toolset selects the same record kind and requires its
 original invocation proof. On a canonical record, endpoint probing precedes
-target lookup and retained-state answers. A resumable record must bind the
-presented envelope; otherwise the call refuses with
+target lookup and retained-state answers.
+A matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.
+An unreadable clock for a matching consumed preparation returns `wallet.clock_error` without queueing or consuming the nonce.
+Every other resumable record must bind the presented envelope, or the call refuses with
 `operation.business_id_conflict` and sends nothing. Consent binds stored intent,
 and one open attempt holds across both routes. After the argument checks and the endpoint
 probe, the canonical route looks the id up under the recorder. The commit's

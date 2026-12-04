@@ -651,7 +651,9 @@ If its linked approval is gone, it returns
 `approval.not_found` and asks to prepare again under a new `business_id`.
 Another intent under the same id returns
 `operation.business_id_conflict`, and so does a commit of an envelope the id's
-record does not bind. A commit under another id than its preparation's
+record does not bind.
+For resumed canonical toolset payments, a matching live consumed preparation first refuses with `nonce.replayed`.
+A commit under another id than its preparation's
 returns `operation.business_id_mismatch`. A sent attempt reads
 `sent_outcome_unknown` until checked recovery settles it. An eligible operator
 receipt clear can instead cancel a classic unknown operation; see

@@ -627,12 +627,12 @@ pub(crate) enum PaymentQueue {
     Toolset(Option<([u8; 16], u64)>),
 }
 
-/// Process-local preparation facts used before approval queueing. The full
-/// issued nonce keys this lookup; normal commit verification still runs.
+/// Process-local preparation facts used on resumed canonical commits and before
+/// approval queueing. The full issued nonce keys this lookup; normal commit verification still runs.
 pub(crate) struct PreparedPaymentNonce {
-    handle: stellar_agent_network::policy_state::OperationHandle,
-    subject: [u8; 32],
-    expires: u64,
+    pub(super) handle: stellar_agent_network::policy_state::OperationHandle,
+    pub(super) subject: [u8; 32],
+    pub(super) expires: u64,
     pub(super) consumed: bool,
 }
 
@@ -938,7 +938,13 @@ impl WalletServer {
             Err(answer) => return answer,
         };
         if let Some(toolset) = &toolset
-            && let Err(result) = self.canonical_envelope(&target.business_id, toolset.envelope)
+            && let Err(result) = self
+                .canonical_payment_envelope(
+                    &target.business_id,
+                    target.handle.id(),
+                    (toolset.envelope, toolset.nonce, toolset.expires_at_ms),
+                )
+                .await
         {
             return Ok(result);
         }
@@ -984,6 +990,47 @@ impl WalletServer {
             },
         )
         .await
+    }
+
+    /// Checks the original invocation proof on every resumed canonical
+    /// toolset payment commit, before ledger reads and approval queueing.
+    /// A matching live preparation already consumed refuses as a replay
+    /// before the durable envelope binding, which a canonical begin refreshes.
+    /// An unreadable clock for a matching consumed preparation returns `wallet.clock_error`.
+    pub(super) async fn canonical_payment_envelope(
+        &self,
+        business_id: &stellar_agent_network::policy_state::BusinessId,
+        target: stellar_agent_network::policy_state::OperationId,
+        (envelope, nonce, expires): (&str, &str, u64),
+    ) -> Result<(), CallToolResult> {
+        let consumed = {
+            let prepared = self.prepared_payments.lock().await;
+            stellar_agent_nonce::Nonce::from_base64(nonce)
+                .ok()
+                .and_then(|nonce| prepared.get(&nonce.to_base64()))
+                .is_some_and(|entry| {
+                    entry.consumed
+                        && entry.handle.id() == target
+                        && entry.subject
+                            == stellar_agent_core::approval::subject::approval_subject_classic(
+                                envelope,
+                            )
+                        && entry.expires == expires
+                })
+        };
+        if consumed {
+            let now = now_unix_ms().map_err(|error| {
+                super::common::ledger_err_result(
+                    &stellar_agent_core::error::WalletError::WalletState(
+                        stellar_agent_core::error::WalletStateError::clock_error(&error),
+                    ),
+                )
+            })?;
+            if now < expires {
+                return Err(super::common::nonce_replayed_error_result());
+            }
+        }
+        self.canonical_envelope(business_id, envelope)
     }
 }
 

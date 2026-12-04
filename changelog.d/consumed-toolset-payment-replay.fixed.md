@@ -1,0 +1,1 @@
+- Return `nonce.replayed` for a matching live consumed toolset payment preparation when its canonical operation resumes, before the envelope binding check and queueing, instead of an intermittent `operation.business_id_conflict`. An unreadable clock in that check returns `wallet.clock_error` without queueing or consuming the nonce.

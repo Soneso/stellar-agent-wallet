@@ -120,7 +120,7 @@ Every mainnet value call names its operation with a business id: the MCP
 |---|---|---|
 | `validation.business_id_required` | A mainnet value call has no business id. | Resend with an id that names this operation, such as an invoice number. Keep it for every retry of the same operation. |
 | `validation.business_id_invalid` | The id is longer than 64 bytes or holds a character outside printable ASCII, a space included. | Resend with 1 to 64 printable ASCII characters and no space. |
-| `operation.business_id_conflict` | The id already names an operation with another intent, or a commit names an envelope that operation does not bind. Nothing signs or sends. | Use a new id for a new operation. Retry the earlier operation only with its original arguments. |
+| `operation.business_id_conflict` | The id names another intent, or the operation does not bind the envelope. A resumed canonical toolset payment first refuses a matching live consumed preparation with `nonce.replayed`. Nothing signs or sends. | Use a new id for a new operation. Retry the earlier operation only with its original arguments. |
 | `operation.business_id_mismatch` | A commit names an id other than its preparation's. Nothing signs or sends. | Commit with the id the preparation used. |
 | `operation.capacity` | The profile's operation store holds no room for a new record. | Finish or reconcile waiting operations, then retry. |
 

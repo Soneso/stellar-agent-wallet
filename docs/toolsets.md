@@ -344,7 +344,8 @@ destination and contain its redaction rather than its raw value.
 Both direct and toolset mainnet payment preparations store canonical intent.
 Either route resumes the same record and retains its approval interval.
 A toolset commit probes the endpoint before resolving its business ID.
-Its original envelope must belong to that record.
+A matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.
+Otherwise its original envelope must belong to that record.
 The original envelope, nonce and expiry remain required invocation proof,
 with the original 120-second nonce lifetime and replay checks.
 The commit rebuilds from stored intent with the current sequence and prepared
