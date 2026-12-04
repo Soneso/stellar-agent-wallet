@@ -2102,8 +2102,9 @@ A provider record can name a keyring entry and a placement for its role's endpoi
 - `NetworkContext::from_profile` binds the primary credential. `NetworkContext::primary_client`
   builds the clients of the CLI classic verbs, their MCP prepare and commit tools, the x402
   tools, and the classic read sites, CLI `fees stats` only with `--profile`.
-  Balance and fee utilities share `build_read_client`. MCP fee overrides validate against
-  the active security profile's configured origins, then change only the context's selected URL.
+  Balance and fee utilities compose through `read_balances` and `read_fee_statistics` over
+  shared `build_read_client`. MCP fee overrides validate against the active security profile's
+  configured origins, then change only the context's selected URL.
   Both fee defaults and overrides use `primary_client`, preserving transport routes and the stored primary binding.
   Origin admission does not authorize credential forwarding. The cross-check witness builds the oracle client with
   `profile_rpc_client` through `OracleEndpoint::from_profile`; for ordinary `create_payment`

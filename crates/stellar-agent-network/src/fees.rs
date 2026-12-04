@@ -18,6 +18,7 @@ use stellar_agent_core::{
 use stellar_rpc_client::{FeeStat, GetFeeStatsResponse};
 
 use crate::client::StellarRpcClient;
+use crate::rpc_endpoint::{ReadClientError, ReadEndpoint, build_read_client};
 
 /// Operation count of the single-operation classic envelopes built by the
 /// CLI and MCP handlers and accepted by the staged decoder.
@@ -530,6 +531,50 @@ pub fn check_classic_fee_cap_signed(
 /// or [`NetworkError::RpcResponseMalformed`] on parse failures.
 pub async fn fetch_fee_stats(client: &StellarRpcClient) -> Result<FeeStatsView, NetworkError> {
     client.get_fee_stats().await
+}
+
+/// Phase-distinguishing failures returned by [`read_fee_statistics`].
+///
+/// Separates endpoint input/client construction failures from `getFeeStats`
+/// fetch failures so CLI and MCP adapters preserve their existing error
+/// channels and redaction contracts.
+#[derive(Debug, thiserror::Error)]
+pub enum FeeReadCompositionError {
+    /// Endpoint override validation or client construction failed in [`build_read_client`].
+    #[error("{0}")]
+    Client(ReadClientError),
+    /// The `getFeeStats` RPC call or response parse failed in [`fetch_fee_stats`].
+    #[error("{0}")]
+    Fetch(NetworkError),
+}
+
+/// Constructs a client from `endpoint` and fetches Stellar RPC fee statistics once.
+///
+/// Endpoint provenance is supplied explicitly via [`ReadEndpoint`]. This helper
+/// performs no profile resolution, policy evaluation, fee selection, percentile
+/// choice, retry, or signing-key access.
+///
+/// # Order and side effects
+///
+/// 1. Calls [`build_read_client`] once to admit any profile override origin and
+///    construct one client with exact primary credential binding.
+/// 2. Calls [`fetch_fee_stats`] once and returns the resulting [`FeeStatsView`]
+///    unchanged.
+///
+/// # Errors
+///
+/// - [`FeeReadCompositionError::Client`] when [`build_read_client`] rejects an
+///   override input, credential, or transport URL before sending any request.
+/// - [`FeeReadCompositionError::Fetch`] when [`fetch_fee_stats`] fails with
+///   HTTP 401/403 credential rejection, transport/RPC failure, or malformed
+///   response fields.
+pub async fn read_fee_statistics(
+    endpoint: ReadEndpoint<'_>,
+) -> Result<FeeStatsView, FeeReadCompositionError> {
+    let client = build_read_client(endpoint).map_err(FeeReadCompositionError::Client)?;
+    fetch_fee_stats(&client)
+        .await
+        .map_err(FeeReadCompositionError::Fetch)
 }
 
 /// Validates an explicit RPC URL override as an HTTPS URL without credentials.
@@ -1235,5 +1280,174 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fee_read_composition_preserves_result_and_failure_phase() {
+        use stellar_agent_test_support::xdr_fixtures::EchoIdResponder;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let server = MockServer::start().await;
+        let classic = serde_json::json!({
+            "max": "900", "min": "100", "mode": "105",
+            "p10": "110", "p20": "120", "p30": "130", "p40": "140",
+            "p50": "150", "p60": "160", "p70": "170", "p80": "180",
+            "p90": "190", "p95": "205", "p99": "400",
+            "transactionCount": "14", "ledgerCount": "6"
+        });
+        let soroban = serde_json::json!({
+            "max": "9000", "min": "1000", "mode": "1050",
+            "p10": "1100", "p20": "1200", "p30": "1300", "p40": "1400",
+            "p50": "1500", "p60": "1600", "p70": "1700", "p80": "1800",
+            "p90": "1900", "p95": "2050", "p99": "4000",
+            "transactionCount": "28", "ledgerCount": "7"
+        });
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "inclusionFee": classic,
+                "sorobanInclusionFee": soroban,
+                "latestLedger": 987_654
+            })))
+            .mount(&server)
+            .await;
+
+        let view = read_fee_statistics(ReadEndpoint::Standalone(server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(view.latest_ledger, 987_654);
+        assert_eq!(view.inclusion_fee.min, 100);
+        assert_eq!(view.inclusion_fee.max, 900);
+        assert_eq!(view.inclusion_fee.mode, 105);
+        assert_eq!(view.inclusion_fee.p10, 110);
+        assert_eq!(view.inclusion_fee.p20, 120);
+        assert_eq!(view.inclusion_fee.p30, 130);
+        assert_eq!(view.inclusion_fee.p40, 140);
+        assert_eq!(view.inclusion_fee.p50, 150);
+        assert_eq!(view.inclusion_fee.p60, 160);
+        assert_eq!(view.inclusion_fee.p70, 170);
+        assert_eq!(view.inclusion_fee.p80, 180);
+        assert_eq!(view.inclusion_fee.p90, 190);
+        assert_eq!(view.inclusion_fee.p95, 205);
+        assert_eq!(view.inclusion_fee.p99, 400);
+        assert_eq!(view.inclusion_fee.transaction_count, 14);
+        assert_eq!(view.inclusion_fee.ledger_count, 6);
+        assert_eq!(view.soroban_inclusion_fee.min, 1000);
+        assert_eq!(view.soroban_inclusion_fee.max, 9000);
+        assert_eq!(view.soroban_inclusion_fee.mode, 1050);
+        assert_eq!(view.soroban_inclusion_fee.p10, 1100);
+        assert_eq!(view.soroban_inclusion_fee.p20, 1200);
+        assert_eq!(view.soroban_inclusion_fee.p30, 1300);
+        assert_eq!(view.soroban_inclusion_fee.p40, 1400);
+        assert_eq!(view.soroban_inclusion_fee.p50, 1500);
+        assert_eq!(view.soroban_inclusion_fee.p60, 1600);
+        assert_eq!(view.soroban_inclusion_fee.p70, 1700);
+        assert_eq!(view.soroban_inclusion_fee.p80, 1800);
+        assert_eq!(view.soroban_inclusion_fee.p90, 1900);
+        assert_eq!(view.soroban_inclusion_fee.p95, 2050);
+        assert_eq!(view.soroban_inclusion_fee.p99, 4000);
+        assert_eq!(view.soroban_inclusion_fee.transaction_count, 28);
+        assert_eq!(view.soroban_inclusion_fee.ledger_count, 7);
+
+        let wire = serde_json::to_value(&view).unwrap();
+        assert_eq!(wire["inclusion_fee"]["p95"], serde_json::json!("205"));
+        assert_eq!(
+            wire["soroban_inclusion_fee"]["p95"],
+            serde_json::json!("2050")
+        );
+        assert_eq!(wire["inclusion_fee"]["transaction_count"], 14);
+        assert_eq!(wire["soroban_inclusion_fee"]["ledger_count"], 7);
+        assert_eq!(wire["latest_ledger"], 987_654);
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let req_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(req_body["method"], "getFeeStats");
+
+        // Input refusal: zero client constructions and zero HTTP requests.
+        let profile = Profile::builder_testnet("s", "a", "n", "a")
+            .rpc_url(server.uri())
+            .build();
+        let context = crate::NetworkContext::from_profile(&profile);
+        #[cfg(feature = "test-hooks")]
+        let before = crate::client::constructions_on_this_thread();
+        let err = read_fee_statistics(ReadEndpoint::ProfileFee {
+            context: &context,
+            profile: &profile,
+            rpc_url: Some("https://unconfigured.example/rpc"),
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            FeeReadCompositionError::Client(ReadClientError::InvalidInput(
+                RpcUrlError::NotConfiguredEndpoint
+            ))
+        ));
+        #[cfg(feature = "test-hooks")]
+        assert_eq!(crate::client::constructions_on_this_thread(), before);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // Transport construction failure stays Client(Construction), zero requests.
+        let err = read_fee_statistics(ReadEndpoint::Standalone("ftp://bad.invalid".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FeeReadCompositionError::Client(ReadClientError::Construction(ref e))
+                if e.code() == "network.rpc_unreachable"
+        ));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // Fetch failures: HTTP 401 and 403 stay Fetch(RpcCredentialRejected), 1 request each.
+        for status in [401_u16, 403_u16] {
+            let auth_server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&auth_server)
+                .await;
+            let err = read_fee_statistics(ReadEndpoint::Standalone(auth_server.uri()))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                FeeReadCompositionError::Fetch(NetworkError::RpcCredentialRejected {
+                    status: actual,
+                    ..
+                }) if actual == status
+            ));
+            auth_server.verify().await;
+        }
+
+        // Malformed fee string stays Fetch(RpcResponseMalformed) with fixed field detail.
+        let bad_server = MockServer::start().await;
+        let mut malformed_classic = classic.clone();
+        malformed_classic["p95"] = serde_json::json!("not-a-u64");
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "inclusionFee": malformed_classic,
+                "sorobanInclusionFee": soroban,
+                "latestLedger": 987_654
+            })))
+            .expect(1)
+            .mount(&bad_server)
+            .await;
+        let err = read_fee_statistics(ReadEndpoint::Standalone(bad_server.uri()))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FeeReadCompositionError::Fetch(NetworkError::RpcResponseMalformed {
+                ref method,
+                ref detail,
+            }) if method == "getFeeStats" && detail.contains("field p95")
+        ));
+        bad_server.verify().await;
     }
 }

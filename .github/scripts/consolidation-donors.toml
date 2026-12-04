@@ -13,6 +13,7 @@ landed = [
   "audit-acquisition-core",
   "audit-readiness-requirements",
   "authorization-claim-consume-checks",
+  "balance-fee-composition",
   "balance-fee-validation",
   "chain-aware-endpoint-probes",
   "checked-write-context",
@@ -209,7 +210,7 @@ scanner = [
   {suite = "crates/stellar-agent-mcp/tests/common/source_contracts.rs", reads = ["src/entry.rs", "tests/mcp/halt_integration.rs", "tests/mcp/integration.rs", "tests/mcp/profile_selection_integration.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-mcp/tests/mcp/approve_hint_source_scan.rs", reads = ["stellar-agent-mcp/src/tools/rule_create.rs", "stellar-agent-toolsets-runtime/src/error.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-mcp/tests/mcp/halt_integration.rs", reads = ["../../src/entry.rs", "../../src/transport.rs"], allowlists = {}},
-  {suite = "crates/stellar-agent-mcp/tests/mcp/registry_walk.rs", reads = ["../../../stellar-agent-cli/src/commands/balances.rs", "../../../stellar-agent-cli/src/commands/fees/stats.rs", "../../../stellar-agent-network/src/rpc_endpoint.rs", "../../src/tools/balances.rs", "../../src/tools/fee_stats.rs", "../../../stellar-agent-smart-account/src/managers/rule_creation.rs", "../../src/tools/canonical_commit.rs", "../../src/tools/claim.rs", "../../src/tools/common.rs", "../../src/tools/create_account.rs", "../../src/tools/dex_trade.rs", "../../src/tools/mpp.rs", "../../src/tools/pay.rs", "../../src/tools/rule_create.rs", "../../src/tools/submission_record.rs", "../../src/tools/toolsets.rs", "../../src/tools/trustline.rs", "../../src/tools/vault.rs", "../../src/tools/x402_authenticated_payment.rs", "../../src/tools/x402_create_payment.rs", "tools/rules.rs", "tools/value_audit.rs"], allowlists = {ALLOWED_NUMERIC_FIELD_NAMES = 0, MOVES_VALUE_SIMULATE_PHASE_EXEMPT = 5}},
+  {suite = "crates/stellar-agent-mcp/tests/mcp/registry_walk.rs", reads = ["../../../stellar-agent-cli/src/commands/balances.rs", "../../../stellar-agent-cli/src/commands/fees/stats.rs", "../../../stellar-agent-network/src/account.rs", "../../../stellar-agent-network/src/fees.rs", "../../../stellar-agent-network/src/rpc_endpoint.rs", "../../src/tools/balances.rs", "../../src/tools/fee_stats.rs", "../../../stellar-agent-smart-account/src/managers/rule_creation.rs", "../../src/tools/canonical_commit.rs", "../../src/tools/claim.rs", "../../src/tools/common.rs", "../../src/tools/create_account.rs", "../../src/tools/dex_trade.rs", "../../src/tools/mpp.rs", "../../src/tools/pay.rs", "../../src/tools/rule_create.rs", "../../src/tools/submission_record.rs", "../../src/tools/toolsets.rs", "../../src/tools/trustline.rs", "../../src/tools/vault.rs", "../../src/tools/x402_authenticated_payment.rs", "../../src/tools/x402_create_payment.rs", "tools/rules.rs", "tools/value_audit.rs"], allowlists = {ALLOWED_NUMERIC_FIELD_NAMES = 0, MOVES_VALUE_SIMULATE_PHASE_EXEMPT = 5}},
   {suite = "crates/stellar-agent-network/src/friendbot.rs", reads = ["friendbot.rs"], allowlists = {ALLOWED_FRIENDBOT_HOSTS = 2}},
   {suite = "crates/stellar-agent-network/src/policy_state/approvals.rs", reads = ["approvals/mint_tests.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-network/tests/network/audit_acquisition_discipline.rs", reads = ["crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-cli/src/commands/smart_account/common.rs", "crates/stellar-agent-cli/src/commands/submission_record.rs", "crates/stellar-agent-cli/src/commands/tx/receipt.rs", "crates/stellar-agent-cli/src/commands/value_audit.rs", "crates/stellar-agent-cli/src/main.rs", "crates/stellar-agent-mcp/src/tools/rule_create.rs", "crates/stellar-agent-mcp/src/tools/rules.rs", "crates/stellar-agent-mcp/src/tools/value_audit.rs", "crates/stellar-agent-mpp/src/store.rs", "crates/stellar-agent-network/src/policy_state/approvals.rs", "self-test/value_audit.rs"], allowlists = {}},
@@ -706,9 +707,9 @@ spans = ["crates/stellar-agent-cli/src/commands/balances.rs:1-201", "crates/stel
 symbols = []
 scope = ["crates/stellar-agent-cli/src/commands/balances.rs","crates/stellar-agent-mcp/src/tools/balances.rs","crates/stellar-agent-network/src/account.rs","crates/stellar-agent-network/src/rpc_endpoint.rs"]
 single = "validate_balance_read"
-retain = ["fn run","fn stellar_balances"]
+retain = ["fn read_balances"]
 delegates_to = "validate_balance_read"
-reason = "Account normalization and raw asset-count admission delegate to the shared utility owner. Native preparation retains credit order and duplicates. Account fetching, asset-list conversion and response projection remain for balance-fee-composition. CLI JSON delegates to the common renderer; table layout and remaining render sequencing stay in the adapters."
+reason = "Balance validation and read composition delegate through read_balances to validate_balance_read. CLI and MCP retain their surface-specific asset parsing, JSON/table output, and protocol rendering boundaries."
 sequences = [["validate_payment_destination"], ["assets.len()", ">", "MAX_TRUSTLINE_ASSETS_PER_CALL"]]
 
 [[donor]]
@@ -744,11 +745,11 @@ deletes = "balance-fee-composition"
 kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/fees/stats.rs:1-148", "crates/stellar-agent-mcp/src/tools/fee_stats.rs:1-166"]
 symbols = []
-scope = ["crates/stellar-agent-cli/src/commands/fees/stats.rs","crates/stellar-agent-mcp/src/tools/fee_stats.rs","crates/stellar-agent-network/src/account.rs","crates/stellar-agent-network/src/rpc_endpoint.rs"]
+scope = ["crates/stellar-agent-cli/src/commands/fees/stats.rs","crates/stellar-agent-mcp/src/tools/fee_stats.rs","crates/stellar-agent-network/src/account.rs","crates/stellar-agent-network/src/rpc_endpoint.rs","crates/stellar-agent-network/src/fees.rs"]
 single = "build_read_client"
-retain = ["fn run","fn fee_stats_client"]
+retain = ["fn read_fee_statistics"]
 delegates_to = "build_read_client"
-reason = "Read client construction delegates to the endpoint owner. CLI explicit profile selection, protected override refusal and standalone HTTPS validation remain at their existing boundaries. MCP override admission retains the active security profile and primary binding. Fee fetching and rendering remain for balance-fee-composition."
+reason = "Fee-statistics composition delegates client construction through read_fee_statistics to build_read_client. CLI retains explicit profile selection, protected override refusal, standalone HTTPS validation, and JSON/table rendering; MCP retains dispatch admission, active-profile provenance, and protocol/tool rendering."
 
 [[donor]]
 key = "balance-read-cap-owner"
@@ -764,7 +765,7 @@ reason = "One utility cap definition; raw lengths are checked before asset conve
 
 [[donor]]
 key = "balance-read-preparation-owner"
-summary = "Both balance surfaces prepare credit-only requests through the same owner."
+summary = "Shared balance composition prepares credit-only requests through one owner."
 owner = "balance-fee-validation"
 deletes = "balance-fee-composition"
 kind = "remove"
@@ -772,13 +773,13 @@ spans = []
 symbols = []
 scope = ["crates/stellar-agent-cli/src/commands/balances.rs","crates/stellar-agent-mcp/src/tools/balances.rs","crates/stellar-agent-network/src/account.rs","crates/stellar-agent-network/src/rpc_endpoint.rs"]
 single = "prepare_balance_assets"
-retain = ["fn run","fn stellar_balances"]
+retain = ["fn read_balances"]
 delegates_to = "prepare_balance_assets"
-reason = "Both balance surfaces prepare credit-only requests through the same owner. Generic native request filtering remains in the account reader."
+reason = "Both balance surfaces delegate through read_balances, which prepares credit-only requests via prepare_balance_assets. Generic native request filtering remains in the account reader."
 
 [[donor]]
 key = "balance-read-client-delegation"
-summary = "Balance clients delegate after validation."
+summary = "Both balance adapters delegate the complete balance read workflow to read_balances."
 owner = "balance-fee-validation"
 deletes = "balance-fee-composition"
 kind = "remove"
@@ -786,23 +787,66 @@ spans = []
 symbols = []
 scope = ["crates/stellar-agent-cli/src/commands/balances.rs","crates/stellar-agent-mcp/src/tools/balances.rs"]
 retain = ["fn run","fn stellar_balances"]
-delegates_to = "build_read_client"
+delegates_to = "read_balances"
+absent = ["fetch_account", "prepare_balance_assets", "validate_balance_read", "build_read_client"]
 sequences = [["StellarRpcClient::new"],["primary_client"]]
-reason = "Balance clients delegate after validation. The standalone balance URL retains HTTP acceptance."
+reason = "Both balance adapters delegate validation, preparation, client construction, and fetching to read_balances with no direct lower-helper or RPC constructor calls. The standalone balance URL retains HTTP acceptance."
 
 [[donor]]
 key = "fee-read-client-delegation"
-summary = "Both fee adapters delegate client construction."
+summary = "Both fee adapters delegate client construction and fetching to read_fee_statistics."
 owner = "balance-fee-validation"
 deletes = "balance-fee-composition"
 kind = "remove"
 spans = []
 symbols = []
 scope = ["crates/stellar-agent-cli/src/commands/fees/stats.rs","crates/stellar-agent-mcp/src/tools/fee_stats.rs"]
-retain = ["fn run","fn fee_stats_client"]
-delegates_to = "build_read_client"
+retain = ["fn run","fn stellar_fee_stats"]
+delegates_to = "read_fee_statistics"
+absent = ["fetch_fee_stats", "build_read_client", "fee_stats_client", "FeeStatsClientError"]
 sequences = [["StellarRpcClient::new"],["primary_client"],["profile_rpc_client"]]
-reason = "Both fee adapters delegate client construction. The standalone CLI HTTPS rule and explicit profile-selector boundary remain."
+reason = "Both fee adapters delegate client construction and fetching to read_fee_statistics with no direct lower-helper, constructor-wrapper, or RPC constructor calls. The standalone CLI HTTPS rule and explicit profile-selector boundary remain."
+
+[[donor]]
+key = "balance-read-composition-owner"
+summary = "One balance composition owner delegating account fetches to fetch_account."
+owner = "balance-fee-composition"
+deletes = "balance-fee-composition"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/balances.rs","crates/stellar-agent-mcp/src/tools/balances.rs","crates/stellar-agent-network/src/account.rs"]
+single = "read_balances"
+retain = ["fn read_balances"]
+delegates_to = "fetch_account"
+reason = "read_balances is the single balance read composition owner across both adapters and the account module, delegating the batched ledger fetch to fetch_account."
+
+[[donor]]
+key = "fee-read-composition-owner"
+summary = "One fee-statistics composition owner delegating RPC reads to fetch_fee_stats."
+owner = "balance-fee-composition"
+deletes = "balance-fee-composition"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/fees/stats.rs","crates/stellar-agent-mcp/src/tools/fee_stats.rs","crates/stellar-agent-network/src/fees.rs"]
+single = "read_fee_statistics"
+retain = ["fn read_fee_statistics"]
+delegates_to = "fetch_fee_stats"
+reason = "read_fee_statistics is the single fee-statistics composition owner across both adapters and the fees module, delegating the RPC read to fetch_fee_stats."
+
+[[donor]]
+key = "balance-read-owner-client-edge"
+summary = "Shared balance composition delegates client construction to build_read_client."
+owner = "balance-fee-composition"
+deletes = "balance-fee-composition"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/account.rs"]
+retain = ["fn read_balances"]
+delegates_to = "build_read_client"
+reason = "read_balances constructs its read client through build_read_client after validation and asset preparation."
 
 [[donor]]
 key = "sep43-transaction-signing"

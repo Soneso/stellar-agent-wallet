@@ -56,30 +56,17 @@ use stellar_agent_test_support::source_order::{
     assert_called_between, assert_calls_in_order, assert_not_called, production_half,
 };
 
-/// Pins integration order within each adapter; donor checks establish single ownership.
+/// Pins integration order within shared compositions and CLI fee selection;
+/// donor checks establish single ownership and adapter absence.
 #[test]
 fn balance_fee_clients_follow_validation() {
     assert_calls_in_order(
-        "CLI balances",
-        include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
-        "pub async fn run(",
+        "network account",
+        include_str!("../../../stellar-agent-network/src/account.rs"),
+        "pub async fn read_balances<",
         &[
             "validate_balance_read(",
             "Vec::with_capacity(",
-            "Asset::parse(",
-            "prepare_balance_assets(",
-            "build_read_client(",
-            "fetch_account(",
-        ],
-    );
-    assert_calls_in_order(
-        "MCP balances",
-        include_str!("../../src/tools/balances.rs"),
-        "async fn stellar_balances(",
-        &[
-            "validate_balance_read(",
-            "Vec::with_capacity(",
-            "Asset::from_code_and_issuer(",
             "prepare_balance_assets(",
             "build_read_client(",
             "fetch_account(",
@@ -89,7 +76,13 @@ fn balance_fee_clients_follow_validation() {
         "CLI fees",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
         "pub async fn run(",
-        &["resolve_rpc_url(", "build_read_client(", "fetch_fee_stats("],
+        &["resolve_rpc_url(", "read_fee_statistics("],
+    );
+    assert_calls_in_order(
+        "network fees",
+        include_str!("../../../stellar-agent-network/src/fees.rs"),
+        "pub async fn read_fee_statistics(",
+        &["build_read_client(", "fetch_fee_stats("],
     );
     assert_calls_in_order(
         "network read client",
@@ -109,24 +102,17 @@ fn balance_fee_shared_reads_follow_dispatch() {
         "MCP balances",
         include_str!("../../src/tools/balances.rs"),
         "async fn stellar_balances(",
-        &[
-            "dispatch_gate(",
-            "validate_balance_read(",
-            "build_read_client(",
-            "fetch_account(",
-        ],
+        &["dispatch_gate(", "read_balances("],
     );
     assert_calls_in_order(
         "MCP fees",
         include_str!("../../src/tools/fee_stats.rs"),
         "async fn stellar_fee_stats(",
-        &["dispatch_gate(", "fee_stats_client(", "fetch_fee_stats("],
-    );
-    assert_calls_in_order(
-        "MCP fee constructor",
-        include_str!("../../src/tools/fee_stats.rs"),
-        "fn fee_stats_client(",
-        &["build_read_client(", "self.security_profile()"],
+        &[
+            "dispatch_gate(",
+            "self.security_profile()",
+            "read_fee_statistics(",
+        ],
     );
     assert_calls_in_order(
         "balance delegate",
@@ -148,6 +134,268 @@ fn balance_fee_shared_reads_follow_dispatch() {
             stellar_agent_core::policy::ToolValueKind::ReadOnly
         );
     }
+}
+
+#[test]
+fn balances_use_one_read_composition() {
+    assert_calls_in_order(
+        "CLI balances",
+        include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
+        "pub async fn run(",
+        &[
+            "read_balances(",
+            "ReadEndpoint::Standalone(",
+            "Asset::parse(",
+        ],
+    );
+    assert_calls_in_order(
+        "MCP balances",
+        include_str!("../../src/tools/balances.rs"),
+        "async fn stellar_balances(",
+        &[
+            "read_balances(",
+            "ReadEndpoint::Context(",
+            "Asset::from_code_and_issuer(",
+        ],
+    );
+    assert_calls_in_order(
+        "balance delegate",
+        include_str!("../../src/tools/balances.rs"),
+        "pub(crate) async fn invoke_stellar_balances(",
+        &["self.stellar_balances("],
+    );
+    assert_calls_in_order(
+        "balance test helper",
+        include_str!("../../src/tools/balances.rs"),
+        "pub async fn call_stellar_balances(",
+        &["self.stellar_balances("],
+    );
+    assert_calls_in_order(
+        "toolset route",
+        include_str!("../../src/tools/toolsets.rs"),
+        "pub(crate) async fn route_to_matrix_tool(",
+        &["StellarBalancesArgs", "invoke_stellar_balances("],
+    );
+}
+
+#[test]
+fn fees_use_one_read_composition() {
+    assert_calls_in_order(
+        "CLI fees",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "pub async fn run(",
+        &["resolve_rpc_url(", "read_fee_statistics("],
+    );
+    assert_calls_in_order(
+        "MCP fees",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "async fn stellar_fee_stats(",
+        &["ReadEndpoint::ProfileFee", "read_fee_statistics("],
+    );
+    assert_calls_in_order(
+        "fee test helper",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "pub async fn call_stellar_fee_stats(",
+        &["self.stellar_fee_stats("],
+    );
+    assert_calls_in_order(
+        "network fees",
+        include_str!("../../../stellar-agent-network/src/fees.rs"),
+        "pub async fn read_fee_statistics(",
+        &["build_read_client(", "fetch_fee_stats("],
+    );
+}
+
+#[test]
+fn balance_fee_composition_keeps_output_boundaries() {
+    assert_calls_in_order(
+        "CLI balances",
+        include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
+        "pub async fn run(",
+        &[
+            "read_balances(",
+            "print_success(",
+            "BalanceReadCompositionError::Validation(",
+            "print_error(",
+            "BalanceReadCompositionError::Asset(",
+            "BalanceReadCompositionError::Client(",
+            "into_wallet_error(\"--rpc-url\")",
+            "BalanceReadCompositionError::Fetch(",
+        ],
+    );
+    assert_calls_in_order(
+        "CLI fees",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "pub async fn run(",
+        &[
+            "resolve_rpc_url(",
+            "print_error(",
+            "read_fee_statistics(",
+            "print_success(",
+            "FeeReadCompositionError::Client(",
+            "into_wallet_error(\"--rpc-url\")",
+            "FeeReadCompositionError::Fetch(",
+        ],
+    );
+    assert_calls_in_order(
+        "CLI fees print_success",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "fn print_success(",
+        &["print_success_table_to(", "render_json("],
+    );
+    assert_calls_in_order(
+        "CLI fees print_success_table_to",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "fn print_success_table_to(",
+        &[
+            "exit_code_after_output(",
+            "render_fee_stats_table(",
+            "out.flush()",
+        ],
+    );
+    assert_calls_in_order(
+        "CLI fees print_error",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "fn print_error(",
+        &["print_error_table_to(", "render_json("],
+    );
+    assert_calls_in_order(
+        "CLI fees print_error_table_to",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "fn print_error_table_to(",
+        &["exit_code_after_output(", "print_error_table("],
+    );
+    assert_calls_in_order(
+        "CLI fees print_error_table",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "fn print_error_table(",
+        &["sanitize_for_table(", "out.flush()"],
+    );
+    assert_calls_in_order(
+        "MCP balances",
+        include_str!("../../src/tools/balances.rs"),
+        "async fn stellar_balances(",
+        &[
+            "read_balances(",
+            "Envelope::ok(",
+            "BalanceReadCompositionError::Validation(",
+            "validate_g_strkey(",
+            "rmcp::ErrorData::invalid_params(",
+            "BalanceReadCompositionError::Asset(",
+            "asset_refusal_text(",
+            "BalanceReadCompositionError::Client(",
+            "rpc_client_failure(",
+            "BalanceReadCompositionError::Fetch(",
+            "redacted_wallet_error_envelope(",
+        ],
+    );
+    assert_calls_in_order(
+        "MCP fees",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "async fn stellar_fee_stats(",
+        &[
+            "read_fee_statistics(",
+            "Envelope::ok(",
+            "FeeReadCompositionError::Client(ReadClientError::InvalidInput(",
+            "rmcp::ErrorData::invalid_params(",
+            "FeeReadCompositionError::Client(ReadClientError::Construction(",
+            "rpc_client_failure(",
+            "FeeReadCompositionError::Fetch(",
+            "redacted_wallet_error_envelope(",
+        ],
+    );
+}
+
+#[test]
+fn balance_fee_composition_has_no_surface_donors() {
+    assert_not_called(
+        "CLI balances",
+        include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
+        "pub async fn run(",
+        &[
+            "validate_balance_read(",
+            "prepare_balance_assets(",
+            "build_read_client(",
+            "fetch_account(",
+        ],
+    );
+    assert_not_called(
+        "MCP balances",
+        include_str!("../../src/tools/balances.rs"),
+        "async fn stellar_balances(",
+        &[
+            "validate_balance_read(",
+            "prepare_balance_assets(",
+            "build_read_client(",
+            "fetch_account(",
+        ],
+    );
+    assert_not_called(
+        "CLI fees",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "pub async fn run(",
+        &["build_read_client(", "fetch_fee_stats("],
+    );
+    assert_not_called(
+        "MCP fees",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "async fn stellar_fee_stats(",
+        &[
+            "fee_stats_client(",
+            "build_read_client(",
+            "fetch_fee_stats(",
+        ],
+    );
+    let mcp_fee_prod = production_half(include_str!("../../src/tools/fee_stats.rs"));
+    assert!(
+        !mcp_fee_prod.contains("fn fee_stats_client"),
+        "MCP fees production code must remove fee_stats_client"
+    );
+    assert!(
+        !mcp_fee_prod.contains("FeeStatsClientError"),
+        "MCP fees production code must remove FeeStatsClientError"
+    );
+    assert_calls_in_order(
+        "CLI balances",
+        include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
+        "pub async fn run(",
+        &["read_balances("],
+    );
+    assert_calls_in_order(
+        "MCP balances",
+        include_str!("../../src/tools/balances.rs"),
+        "async fn stellar_balances(",
+        &["read_balances("],
+    );
+    assert_calls_in_order(
+        "CLI fees",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "pub async fn run(",
+        &["read_fee_statistics("],
+    );
+    assert_calls_in_order(
+        "MCP fees",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "async fn stellar_fee_stats(",
+        &["read_fee_statistics("],
+    );
+    assert_calls_in_order(
+        "network account",
+        include_str!("../../../stellar-agent-network/src/account.rs"),
+        "pub async fn read_balances<",
+        &[
+            "validate_balance_read(",
+            "prepare_balance_assets(",
+            "build_read_client(",
+            "fetch_account(",
+        ],
+    );
+    assert_calls_in_order(
+        "network fees",
+        include_str!("../../../stellar-agent-network/src/fees.rs"),
+        "pub async fn read_fee_statistics(",
+        &["build_read_client(", "fetch_fee_stats("],
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

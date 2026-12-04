@@ -117,7 +117,12 @@ async fn stellar_fee_stats_uses_context_transport_routes() {
             .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", call_result_text(&result));
         let payload: serde_json::Value = serde_json::from_str(call_result_text(&result)).unwrap();
+        assert_eq!(payload["ok"], true);
         assert_eq!(payload["data"]["latest_ledger"], ledger);
+        assert_eq!(payload["data"]["inclusion_fee"]["p95"], "200");
+        assert_eq!(payload["data"]["soroban_inclusion_fee"]["p95"], "300");
+        assert_eq!(payload["data"]["inclusion_fee"]["transaction_count"], 12);
+        assert_eq!(payload["data"]["soroban_inclusion_fee"]["ledger_count"], 5);
     }
     for rpc in [&primary, &secondary] {
         let requests = rpc.received_requests().await.unwrap();
@@ -167,6 +172,28 @@ async fn stellar_fee_stats_errors_use_shared_envelope() {
             }
         );
         assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+    }
+
+    for status in [401_u16, 403_u16] {
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&rpc)
+            .await;
+        let server = WalletServer::new(testnet_profile_with_rpc(&rpc.uri())).unwrap();
+        let result = server
+            .call_stellar_fee_stats(StellarFeeStatsArgs {
+                chain_id: "stellar:testnet".into(),
+                rpc_url: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let payload: serde_json::Value = serde_json::from_str(call_result_text(&result)).unwrap();
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["error"]["code"], "network.rpc_credential_refused");
+        rpc.verify().await;
     }
 }
 
@@ -239,7 +266,8 @@ async fn balance_fee_endpoint_binding_matrix() {
     ] {
         let primary = MockServer::start().await;
         let secondary = MockServer::start().await;
-        for (rpc, ledger) in [(&primary, 111), (&secondary, 222)] {
+        let oracle = MockServer::start().await;
+        for (rpc, ledger) in [(&primary, 111), (&secondary, 222), (&oracle, 333)] {
             let mut result = fee_stats_result();
             result["latestLedger"] = serde_json::json!(ledger);
             Mock::given(method("POST"))
@@ -248,26 +276,66 @@ async fn balance_fee_endpoint_binding_matrix() {
                 .await;
         }
         let reads = Arc::new(AtomicUsize::new(0));
+        let other_reads = Arc::new(AtomicUsize::new(0));
         let count = reads.clone();
+        let other_count = other_reads.clone();
+        let other_count_oracle = other_reads.clone();
         let entry = KeyringEntryRef::new("read-binding", "primary");
-        keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
-            &entry.service,
-            &entry.account,
-            Arc::new(move || {
-                count.fetch_add(1, Ordering::SeqCst);
-            }),
-        )])
+        let sec_entry = KeyringEntryRef::new("read-binding", "secondary");
+        let oracle_entry = KeyringEntryRef::new("read-binding", "oracle");
+        keyring_mock::install_with_read_hooks(vec![
+            keyring_mock::ReadHook::new(
+                &entry.service,
+                &entry.account,
+                Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }),
+            ),
+            keyring_mock::ReadHook::new(
+                &sec_entry.service,
+                &sec_entry.account,
+                Arc::new(move || {
+                    other_count.fetch_add(1, Ordering::SeqCst);
+                }),
+            ),
+            keyring_mock::ReadHook::new(
+                &oracle_entry.service,
+                &oracle_entry.account,
+                Arc::new(move || {
+                    other_count_oracle.fetch_add(1, Ordering::SeqCst);
+                }),
+            ),
+        ])
         .unwrap();
-        keyring_core::Entry::new(&entry.service, &entry.account)
-            .unwrap()
-            .set_password(VALUE)
-            .unwrap();
+        for (e, val) in [
+            (&entry, VALUE),
+            (&sec_entry, "secondary-secret"),
+            (&oracle_entry, "oracle-secret"),
+        ] {
+            keyring_core::Entry::new(&e.service, &e.account)
+                .unwrap()
+                .set_password(val)
+                .unwrap();
+        }
         let mut profile = testnet_profile_with_rpc(&primary.uri());
         profile.secondary_rpc_url = Some(secondary.uri());
+        profile.oracle_provider_url = Some(url::Url::parse(&oracle.uri()).unwrap());
         let mut providers = stellar_agent_core::profile::schema::Providers::default();
         providers.primary = Some(
             PrimaryProviderRecord::new("Primary", "127.0.0.1")
-                .with_credential(entry, placement.clone()),
+                .with_credential(entry.clone(), placement.clone()),
+        );
+        providers.secondary = Some(
+            stellar_agent_core::profile::schema::ProviderRecord::new(
+                "Secondary",
+                "127.0.0.1",
+                true,
+            )
+            .with_credential(sec_entry, placement.clone()),
+        );
+        providers.oracle = Some(
+            stellar_agent_core::profile::schema::ProviderRecord::new("Oracle", "127.0.0.1", true)
+                .with_credential(oracle_entry, placement.clone()),
         );
         profile.providers = Some(providers);
         let mut server = WalletServer::new(profile).unwrap();
@@ -279,6 +347,7 @@ async fn balance_fee_endpoint_binding_matrix() {
             (Some(primary.uri()), 111, true),
             (Some(format!("{}/changed?q=1", primary.uri())), 111, false),
             (Some(secondary.uri()), 222, false),
+            (Some(oracle.uri()), 333, false),
         ] {
             let before = reads.load(Ordering::SeqCst);
             let result = server
@@ -296,10 +365,15 @@ async fn balance_fee_endpoint_binding_matrix() {
                 reads.load(Ordering::SeqCst) - before,
                 usize::from(credential)
             );
-            let requests = if ledger == 111 {
-                primary.received_requests().await.unwrap()
-            } else {
-                secondary.received_requests().await.unwrap()
+            assert_eq!(
+                other_reads.load(Ordering::SeqCst),
+                0,
+                "secondary and oracle credentials must never be read for fee_stats"
+            );
+            let requests = match ledger {
+                111 => primary.received_requests().await.unwrap(),
+                222 => secondary.received_requests().await.unwrap(),
+                _ => oracle.received_requests().await.unwrap(),
             };
             let request = requests.last().unwrap();
             let sent = match &placement {
@@ -316,6 +390,39 @@ async fn balance_fee_endpoint_binding_matrix() {
             };
             assert_eq!(sent, credential);
         }
+
+        // Coincident role URLs: primary credential still governs on exact match only.
+        let mut coincident_profile = testnet_profile_with_rpc(&primary.uri());
+        coincident_profile.secondary_rpc_url = Some(primary.uri());
+        coincident_profile.oracle_provider_url = Some(url::Url::parse(&primary.uri()).unwrap());
+        let mut c_providers = stellar_agent_core::profile::schema::Providers::default();
+        c_providers.primary = Some(
+            PrimaryProviderRecord::new("Primary", "127.0.0.1")
+                .with_credential(entry, placement.clone()),
+        );
+        coincident_profile.providers = Some(c_providers);
+        let c_server = WalletServer::new(coincident_profile).unwrap();
+        let before = reads.load(Ordering::SeqCst);
+        let ok = c_server
+            .call_stellar_fee_stats(StellarFeeStatsArgs {
+                chain_id: "stellar:testnet".into(),
+                rpc_url: Some(primary.uri()),
+            })
+            .await
+            .unwrap();
+        assert_ne!(ok.is_error, Some(true));
+        assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+        assert_eq!(other_reads.load(Ordering::SeqCst), 0);
+        let ok_other = c_server
+            .call_stellar_fee_stats(StellarFeeStatsArgs {
+                chain_id: "stellar:testnet".into(),
+                rpc_url: Some(format!("{}/other", primary.uri())),
+            })
+            .await
+            .unwrap();
+        assert_ne!(ok_other.is_error, Some(true));
+        assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+        assert_eq!(other_reads.load(Ordering::SeqCst), 0);
     }
 }
 

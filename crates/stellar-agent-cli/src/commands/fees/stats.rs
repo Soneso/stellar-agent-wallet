@@ -5,12 +5,12 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_network::{
-    FeeStatsView, ReadEndpoint, build_read_client, fetch_fee_stats, validate_rpc_url,
+    FeeReadCompositionError, FeeStatsView, ReadEndpoint, read_fee_statistics, validate_rpc_url,
 };
 
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
 use crate::common::profile_access::load_profile_reconciled;
-use crate::common::render::{render_json, sanitize_for_table};
+use crate::common::render::{exit_code_after_output, render_json, sanitize_for_table};
 use crate::render::table::render_fee_stats_table;
 
 /// Arguments for `stellar-agent fees stats`.
@@ -33,33 +33,18 @@ pub struct FeesStatsArgs {
 pub async fn run(args: &FeesStatsArgs) -> i32 {
     let endpoint = match resolve_rpc_url(args) {
         Ok(endpoint) => endpoint,
-        Err(err) => {
-            let envelope = Envelope::<()>::err(&err);
-            print_error(&envelope, args.output);
-            return 1;
-        }
+        Err(err) => return print_error(&Envelope::<()>::err(&err), args.output),
     };
 
-    let client = match build_read_client(endpoint) {
-        Ok(client) => client,
-        Err(err) => {
-            let envelope = Envelope::<()>::err(&err.into_wallet_error("--rpc-url"));
-            print_error(&envelope, args.output);
-            return 1;
-        }
-    };
-
-    match fetch_fee_stats(&client).await {
-        Ok(view) => {
-            let envelope = Envelope::ok(view);
-            print_success(&envelope, args.output);
-            0
-        }
-        Err(err) => {
+    match read_fee_statistics(endpoint).await {
+        Ok(view) => print_success(&Envelope::ok(view), args.output),
+        Err(FeeReadCompositionError::Client(err)) => print_error(
+            &Envelope::<()>::err(&err.into_wallet_error("--rpc-url")),
+            args.output,
+        ),
+        Err(FeeReadCompositionError::Fetch(err)) => {
             let wallet_err = WalletError::Network(err);
-            let envelope = Envelope::<()>::err(&wallet_err);
-            print_error(&envelope, args.output);
-            1
+            print_error(&Envelope::<()>::err(&wallet_err), args.output)
         }
     }
 }
@@ -100,31 +85,46 @@ fn validate_rpc_url_for_cli(url: &str) -> Result<(), WalletError> {
     })
 }
 
-fn print_success(envelope: &Envelope<FeeStatsView>, format: OutputFormat) {
+fn print_success(envelope: &Envelope<FeeStatsView>, format: OutputFormat) -> i32 {
     match format {
-        OutputFormat::Table =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            if let Some(view) = &envelope.data {
-                println!("{}", render_fee_stats_table(view));
-            }
+        OutputFormat::Table => print_success_table_to(&mut std::io::stdout().lock(), envelope),
+        _ => {
+            render_json(envelope);
+            0
         }
-        _ => render_json(envelope),
     }
 }
 
-fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
-    match format {
-        OutputFormat::Table =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            if let Some(err) = &envelope.error {
-                let safe_msg = sanitize_for_table(&err.message);
-                println!("Error: {} - {}", err.code, safe_msg);
-            }
-        }
-        _ => render_json(envelope),
+fn print_success_table_to(out: &mut dyn std::io::Write, envelope: &Envelope<FeeStatsView>) -> i32 {
+    if let Some(view) = &envelope.data {
+        return exit_code_after_output(
+            writeln!(out, "{}", render_fee_stats_table(view)).and_then(|()| out.flush()),
+            0,
+        );
     }
+    0
+}
+
+fn print_error(envelope: &Envelope<()>, format: OutputFormat) -> i32 {
+    match format {
+        OutputFormat::Table => print_error_table_to(&mut std::io::stdout().lock(), envelope),
+        _ => {
+            render_json(envelope);
+            1
+        }
+    }
+}
+
+fn print_error_table_to(out: &mut dyn std::io::Write, envelope: &Envelope<()>) -> i32 {
+    exit_code_after_output(print_error_table(out, envelope), 1)
+}
+
+fn print_error_table(out: &mut dyn std::io::Write, envelope: &Envelope<()>) -> std::io::Result<()> {
+    if let Some(err) = &envelope.error {
+        let safe_msg = sanitize_for_table(&err.message);
+        writeln!(out, "Error: {} - {}", err.code, safe_msg).and_then(|()| out.flush())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -282,8 +282,13 @@ mod tests {
                 rpc_url: None,
                 output: OutputFormat::Json,
             };
-            let client = build_read_client(resolve_rpc_url(&args).unwrap()).unwrap();
-            assert_eq!(fetch_fee_stats(&client).await.unwrap().latest_ledger, 12345);
+            assert_eq!(
+                read_fee_statistics(resolve_rpc_url(&args).unwrap())
+                    .await
+                    .unwrap()
+                    .latest_ledger,
+                12345
+            );
             assert_eq!(run(&args).await, 0);
         }
         let requests = server.received_requests().await.unwrap();
@@ -292,5 +297,290 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             assert_eq!(body["method"], "getFeeStats");
         }
+    }
+
+    fn sample_fee_stats_view() -> FeeStatsView {
+        let make = |base: u64| stellar_agent_network::FeeDistribution {
+            max: base + 900,
+            min: base,
+            mode: base + 5,
+            p10: base + 10,
+            p20: base + 20,
+            p30: base + 30,
+            p40: base + 40,
+            p50: base + 50,
+            p60: base + 60,
+            p70: base + 70,
+            p80: base + 80,
+            p90: base + 90,
+            p95: base + 95,
+            p99: base + 99,
+            transaction_count: 12,
+            ledger_count: 5,
+        };
+        FeeStatsView {
+            inclusion_fee: make(100),
+            soroban_inclusion_fee: make(1000),
+            latest_ledger: 54321,
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fee_composition_maps_each_failure_phase() {
+        use stellar_agent_core::profile::{loader, schema::Profile};
+        use stellar_agent_test_support::xdr_fixtures::EchoIdResponder;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _ = crate::common::render::take_rendered_for_test();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+
+        // 1. Pre-composition endpoint resolution error.
+        let code = run(&FeesStatsArgs {
+            profile: None,
+            rpc_url: Some("http://plain.example/rpc".into()),
+            output: OutputFormat::Json,
+        })
+        .await;
+        assert_eq!(code, 1);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0]["ok"], false);
+        assert_eq!(rendered[0]["error"]["code"], "validation.config_invalid");
+
+        // 2. Client construction error phase (transport refusal on a profile override).
+        let bad_profile = Profile::builder_testnet_named("bad-transport", "s", "a", "n", "a")
+            .rpc_url("https://primary.example/rpc")
+            .with_noop_engine()
+            .build();
+        loader::save_to_dir("bad-transport", &bad_profile, &home.path().join("profiles")).unwrap();
+        let code = run(&FeesStatsArgs {
+            profile: Some("bad-transport".into()),
+            rpc_url: Some("ftp://transport.invalid/rpc".into()),
+            output: OutputFormat::Json,
+        })
+        .await;
+        assert_eq!(code, 1);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0]["ok"], false);
+        assert_eq!(rendered[0]["error"]["code"], "network.rpc_unreachable");
+
+        // 3. Fetch error phase: HTTP 401 -> network.rpc_credential_refused.
+        let unauth_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&unauth_server)
+            .await;
+        let auth_profile = Profile::builder_testnet_named("auth-fail", "s", "a", "n", "a")
+            .rpc_url(unauth_server.uri())
+            .with_noop_engine()
+            .build();
+        loader::save_to_dir("auth-fail", &auth_profile, &home.path().join("profiles")).unwrap();
+        let code = run(&FeesStatsArgs {
+            profile: Some("auth-fail".into()),
+            rpc_url: None,
+            output: OutputFormat::Json,
+        })
+        .await;
+        assert_eq!(code, 1);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(
+            rendered[0]["error"]["code"],
+            "network.rpc_credential_refused"
+        );
+        unauth_server.verify().await;
+
+        // 4. Fetch error phase: malformed fee field -> network.rpc_response_malformed.
+        let bad_rpc = MockServer::start().await;
+        let bad_fees = serde_json::json!({
+            "max": "not-a-number", "min": "100", "mode": "100", "p10": "100", "p20": "100",
+            "p30": "100", "p40": "100", "p50": "100", "p60": "100", "p70": "100",
+            "p80": "100", "p90": "100", "p95": "100", "p99": "100",
+            "transactionCount": "10", "ledgerCount": 5
+        });
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "sorobanInclusionFee": bad_fees,
+                "inclusionFee": bad_fees,
+                "latestLedger": 77
+            })))
+            .expect(1)
+            .mount(&bad_rpc)
+            .await;
+        let malformed_profile = Profile::builder_testnet_named("malformed", "s", "a", "n", "a")
+            .rpc_url(bad_rpc.uri())
+            .with_noop_engine()
+            .build();
+        loader::save_to_dir(
+            "malformed",
+            &malformed_profile,
+            &home.path().join("profiles"),
+        )
+        .unwrap();
+        let code = run(&FeesStatsArgs {
+            profile: Some("malformed".into()),
+            rpc_url: None,
+            output: OutputFormat::Json,
+        })
+        .await;
+        assert_eq!(code, 1);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(
+            rendered[0]["error"]["code"],
+            "network.rpc_response_malformed"
+        );
+        bad_rpc.verify().await;
+
+        // 5. Success phase: exit 0 and full differing classic/Soroban DTO.
+        let ok_rpc = MockServer::start().await;
+        let classic = serde_json::json!({
+            "max": "900", "min": "100", "mode": "100", "p10": "110", "p20": "120",
+            "p30": "130", "p40": "140", "p50": "150", "p60": "160", "p70": "170",
+            "p80": "180", "p90": "190", "p95": "205", "p99": "400",
+            "transactionCount": "11", "ledgerCount": 4
+        });
+        let soroban = serde_json::json!({
+            "max": "9000", "min": "1000", "mode": "1000", "p10": "1100", "p20": "1200",
+            "p30": "1300", "p40": "1400", "p50": "1500", "p60": "1600", "p70": "1700",
+            "p80": "1800", "p90": "1900", "p95": "2050", "p99": "4000",
+            "transactionCount": "22", "ledgerCount": 8
+        });
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "inclusionFee": classic,
+                "sorobanInclusionFee": soroban,
+                "latestLedger": 99999
+            })))
+            .expect(1)
+            .mount(&ok_rpc)
+            .await;
+        let ok_profile = Profile::builder_testnet_named("ok-fees", "s", "a", "n", "a")
+            .rpc_url(ok_rpc.uri())
+            .with_noop_engine()
+            .build();
+        loader::save_to_dir("ok-fees", &ok_profile, &home.path().join("profiles")).unwrap();
+        let code = run(&FeesStatsArgs {
+            profile: Some("ok-fees".into()),
+            rpc_url: None,
+            output: OutputFormat::Json,
+        })
+        .await;
+        assert_eq!(code, 0);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0]["ok"], true);
+        assert_eq!(rendered[0]["data"]["latest_ledger"], 99999);
+        assert_eq!(rendered[0]["data"]["inclusion_fee"]["p95"], "205");
+        assert_eq!(rendered[0]["data"]["soroban_inclusion_fee"]["p95"], "2050");
+        ok_rpc.verify().await;
+    }
+
+    #[test]
+    fn table_output_preserves_layout_and_exit_codes() {
+        let view = sample_fee_stats_view();
+        let expected = format!("{}\n", render_fee_stats_table(&view));
+        let success = Envelope::ok(view);
+        let mut bytes = Vec::new();
+        assert_eq!(print_success_table_to(&mut bytes, &success), 0);
+        assert_eq!(bytes, expected.as_bytes());
+
+        bytes.clear();
+        let mut no_data = success.clone();
+        no_data.data = None;
+        assert_eq!(print_success_table_to(&mut bytes, &no_data), 0);
+        assert!(bytes.is_empty());
+
+        let failure = Envelope::<()>::err_raw("test.code", "raw\u{1b}[31m\nmessage");
+        assert_eq!(print_error_table_to(&mut bytes, &failure), 1);
+        assert_eq!(
+            String::from_utf8(bytes.clone()).unwrap(),
+            "Error: test.code - raw[31mmessage\n"
+        );
+
+        bytes.clear();
+        assert_eq!(print_error_table_to(&mut bytes, &Envelope::ok(())), 1);
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn table_success_write_or_flush_failure_exits_one() {
+        let success = Envelope::ok(sample_fee_stats_view());
+        struct WriteFail;
+        impl std::io::Write for WriteFail {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct FlushFail {
+            written: usize,
+        }
+        impl std::io::Write for FlushFail {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.written += data.len();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        assert_eq!(print_success_table_to(&mut WriteFail, &success), 1);
+        let mut flush_fail = FlushFail { written: 0 };
+        assert_eq!(print_success_table_to(&mut flush_fail, &success), 1);
+        assert!(flush_fail.written > 0);
+    }
+
+    #[test]
+    fn table_error_write_or_flush_failure_exits_one() {
+        let failure = Envelope::<()>::err_raw("test.code", "message");
+        struct WriteFail;
+        impl std::io::Write for WriteFail {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct FlushFail {
+            written: usize,
+        }
+        impl std::io::Write for FlushFail {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.written += data.len();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        assert_eq!(
+            print_error_table(&mut WriteFail, &failure)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(print_error_table_to(&mut WriteFail, &failure), 1);
+
+        let mut flush_fail = FlushFail { written: 0 };
+        assert_eq!(
+            print_error_table(&mut flush_fail, &failure)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert!(flush_fail.written > 0);
+        let mut flush_fail_adapter = FlushFail { written: 0 };
+        assert_eq!(print_error_table_to(&mut flush_fail_adapter, &failure), 1);
+        assert!(flush_fail_adapter.written > 0);
     }
 }

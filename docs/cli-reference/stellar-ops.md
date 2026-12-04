@@ -672,6 +672,9 @@ Fetches Stellar RPC fee statistics, the helper behind classic fee selection.
 | `--rpc-url <URL>` | Endpoint override. Replaces a standard-testnet profile's endpoint and is refused with a protected profile; without `--profile`, an HTTPS URL without credentials | optional | profile endpoint, or testnet without `--profile` |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
 
+Fee table output flushes after writing and sanitizes error messages, preserving the ` - ` error separator.
+Failed JSON or table writes and flushes exit `1` without panicking.
+
 Example: print fee stats as a table:
 
 ```bash
