@@ -66,6 +66,8 @@ mod proof_row_status_tests;
 pub(crate) mod refusal_fixture;
 #[cfg(test)]
 pub(crate) mod refusal_log_fixture;
+#[cfg(test)]
+pub(crate) mod remote_consent_fixture;
 pub mod render;
 pub mod served_pages;
 pub mod signer_ceremony;

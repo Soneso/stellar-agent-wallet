@@ -484,7 +484,7 @@ pub async fn start_operator_enroll_server(
 }
 
 /// Start the enrollment server for an approval credential of the
-/// owner-signed mainnet policy, bound to `127.0.0.1` and `[::1]` on one
+/// owner-signed protected policy, bound to `127.0.0.1` and `[::1]` on one
 /// OS-assigned port.
 ///
 /// The ceremony is the one [`start_operator_enroll_server`] runs, under

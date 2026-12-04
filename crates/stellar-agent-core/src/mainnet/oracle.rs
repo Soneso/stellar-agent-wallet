@@ -1,5 +1,4 @@
-//! The oracle a mainnet profile needs before it is enabled and before every
-//! mainnet write.
+//! The oracle a protected profile needs before enablement and protected writes.
 //!
 //! An oracle is usable when the profile sets `oracle_provider_url` and holds
 //! the matching `providers.oracle` record. The profile loader checks that
@@ -7,13 +6,13 @@
 //! primary's, an operator other than the primary's, and the independence
 //! assertion.
 //! [`require_mainnet_oracle`](crate::mainnet::oracle::require_mainnet_oracle)
-//! decides presence on a loaded profile, so `profile enable-mainnet`, the CLI
+//! decides presence on a supplied profile, so `profile enable-protections`, the CLI
 //! write path, and the MCP write admission refuse with the same code.
 
 use crate::error::{MainnetOracleGap, ValidationError};
 use crate::profile::schema::Profile;
 
-/// Refuses a mainnet profile that names no usable oracle.
+/// Checks oracle URL and record presence without selecting scope or reading disk.
 ///
 /// The check reads presence only; whether the endpoint answers is the
 /// action's own concern when it reads the oracle.
@@ -36,6 +35,46 @@ pub fn require_mainnet_oracle(profile: &Profile) -> Result<(), ValidationError> 
         .is_none()
     {
         return refuse(MainnetOracleGap::RecordMissing);
+    }
+    Ok(())
+}
+
+/// Checks the consumed oracle and primary records against the stored profile.
+///
+/// This local check performs no network or keyring access.
+///
+/// # Errors
+/// Returns the oracle presence refusal, or `MainnetEnablementInvalid` naming
+/// `on_disk` for an invalid stored profile and `oracle_provider` for invalid
+/// supplied provider configuration or record drift.
+pub fn verify_enablement_oracle(
+    name: &str,
+    profile: &Profile,
+    dir: &std::path::Path,
+) -> Result<(), ValidationError> {
+    let invalid = |binding| ValidationError::MainnetEnablementInvalid { binding };
+    require_mainnet_oracle(profile)?;
+    let stored = crate::profile::loader::load_from_dir_without_overlays(name, dir, None)
+        .map_err(|_| invalid("on_disk"))?;
+    require_mainnet_oracle(&stored)?;
+    crate::profile::schema::check_profile_role_provider(
+        profile,
+        crate::profile::schema::ProviderRole::Oracle,
+        profile
+            .oracle_provider_url
+            .as_ref()
+            .map_or("", url::Url::as_str),
+    )
+    .map_err(|_| invalid("oracle_provider"))?;
+    let records = |p: &Profile| {
+        p.providers
+            .as_ref()
+            .map(|providers| (providers.primary.clone(), providers.oracle.clone()))
+    };
+    if stored.oracle_provider_url != profile.oracle_provider_url
+        || records(&stored) != records(profile)
+    {
+        return Err(invalid("oracle_provider"));
     }
     Ok(())
 }

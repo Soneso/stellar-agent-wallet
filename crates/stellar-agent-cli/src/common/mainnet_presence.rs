@@ -143,7 +143,6 @@ pub(crate) async fn acquire_mainnet_presence_with_mode(
 ) -> Result<VerifiedMainnetPresence, WalletError> {
     let current = authority.load_current()?;
     context.check_policy(&current)?;
-    refuse_testnet_remote(&current)?;
     let config = stellar_agent_approval_ui::MainnetPresenceConfig {
         entry: entry.clone(),
         intent: stored_intent(entry, &context.profile_name, &current)?,
@@ -203,23 +202,6 @@ pub(crate) async fn acquire_mainnet_presence_with_mode(
         tokio::signal::ctrl_c(),
     )
     .await
-}
-
-/// Protected testnet has local consent only until remote admission is available.
-pub(crate) fn refuse_testnet_remote(
-    current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
-) -> Result<(), WalletError> {
-    if !current.profile().chain_id.is_mainnet()
-        && current
-            .policy()
-            .mainnet()
-            .is_some_and(|body| body.approval_origin.is_some())
-    {
-        return Err(WalletError::Approval(
-            ApprovalFailure::MainnetRemoteUnsupported,
-        ));
-    }
-    Ok(())
 }
 
 async fn acquire_signed_presence(

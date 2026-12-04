@@ -360,13 +360,13 @@ commit actions. See `references/toolsets-feature.md`.
   run `stellar-agent profile resume` yourself, and do not retry under another
   profile; the halt is the operator's decision.
 - A protected testnet profile (`protections = "mainnet-equivalent"`, schema
-  `version = 3`) refuses every CLI verb that signs or submits, and every MCP
+  `version = 3`) refuses every runtime CLI verb that signs or submits, and every MCP
   tool that is not read-only, with `profile.protected_writes_unavailable`.
   Read-only tools and resources keep answering. Stop and report the message to
   the operator.
-- Protected testnet V1 initialization refuses because installation binding and
-  approval-credential enrollment are unavailable. Explicit `--engine noop`
-  authors a protected profile; its runtime write latch remains.
+- Protected testnet V1 initialization authors an actual-chain unsigned draft.
+  Enrollment, enablement and consent work in both builds; runtime writes remain latched.
+  Explicit `--engine noop` retains its no-policy behavior.
 - Builds with default features carry `mainnet-write`, and `--version` reports
   the compiled state. The four classic full-mode CLI operations sign `Allow` without
   a passkey ceremony; `RequireApproval` runs one. Setup and policy minimums remain required.

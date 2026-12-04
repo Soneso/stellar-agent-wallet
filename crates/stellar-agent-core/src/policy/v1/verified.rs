@@ -143,7 +143,13 @@ pub(crate) fn parse_thresholds(
     Ok(Some(result))
 }
 
-fn check_signed_chain(
+/// Checks a protection table's declared chain against the selected requirements.
+/// Mainnet permits an absent legacy chain; protected testnet requires its chain.
+/// This checks scope only and establishes no signature or runtime authority.
+///
+/// # Errors
+/// Refuses a non-string, absent required, or mismatched chain.
+pub fn check_signed_chain(
     table: &dyn TableLike,
     requirements: ProtectionRequirements,
 ) -> Result<(), PolicyError> {

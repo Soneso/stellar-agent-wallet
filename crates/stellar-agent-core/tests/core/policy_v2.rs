@@ -3242,8 +3242,8 @@ fn refused_binding(
     }
 }
 /// The merged oracle URL must name the signed oracle host: another host, an
-/// absent URL, and a hostless URL refuse as `merged_oracle_host`, while a
-/// host differing only in case, path, or credentials enables.
+/// absent URL, and a hostless URL refuse as `merged_oracle_host`.
+/// Userinfo, path, or query drift refuses as `oracle_provider`.
 #[test]
 #[serial]
 fn enablement_refuses_a_merged_oracle_host_other_than_the_signed_one() {
@@ -3269,7 +3269,10 @@ fn enablement_refuses_a_merged_oracle_host_other_than_the_signed_one() {
     let mut merged = profile.clone();
     merged.oracle_provider_url =
         Some(url::Url::parse("https://user:pw@ORACLE.example.invalid:443/rpc?q=1").unwrap());
-    assert_eq!(refused_binding(&verified, &merged, dir.path()), None);
+    assert_eq!(
+        refused_binding(&verified, &merged, dir.path()),
+        Some("oracle_provider")
+    );
 }
 /// The stored oracle URL must name the signed oracle host even when the
 /// merged one does: another stored host and a stored file without an oracle

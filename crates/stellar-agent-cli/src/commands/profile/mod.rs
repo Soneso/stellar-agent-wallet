@@ -78,17 +78,19 @@ pub enum ProfileSubcommand {
     ApplyFragment(apply_fragment::ApplyFragmentArgs),
     /// Bind the enrolled signer of a protected profile to its profile and established owner.
     BindSigner(bind_signer::BindSignerArgs),
-    /// Bind a named mainnet profile to this installation and signed policy.
-    EnableMainnet(enable_mainnet::EnableMainnetArgs),
+    /// Bind a named protected profile to this installation and signed policy.
+    #[command(visible_alias = "enable-mainnet")]
+    EnableProtections(enable_mainnet::EnableMainnetArgs),
     /// Create and persist a new profile TOML.
     ///
-    /// Mints a version-2 profile with per-profile-derived keyring entry
+    /// Mints a profile with per-profile-derived keyring entry
     /// references and writes it to `<profile_dir>/<name>.toml`. Mints no key
     /// material and emits no audit row; the key-writing commands
     /// (`enroll-signer`, `enroll-owner-key`, `enroll-rpc-credential`, the
     /// `rotate-*` subcommands) do that. Refuses if the named profile already
     /// exists, or if `--network mainnet` is selected without an explicit
-    /// `--rpc-url`. On `--network mainnet --engine v1` it also writes the
+    /// `--rpc-url`. Protected testnet uses schema 3; other profiles use schema 2.
+    /// For protected V1 profiles it also writes the
     /// policy body of a spending preset and previews its bounds on stderr
     /// first.
     Init(init::InitArgs),
@@ -247,7 +249,7 @@ pub async fn run(args: &ProfileArgs) -> i32 {
         },
         ProfileSubcommand::ApplyFragment(a) => apply_fragment::run(a),
         ProfileSubcommand::BindSigner(a) => bind_signer::run(a).await,
-        ProfileSubcommand::EnableMainnet(a) => enable_mainnet::run(a),
+        ProfileSubcommand::EnableProtections(a) => enable_mainnet::run(a),
         ProfileSubcommand::Init(a) => init::run(a).await,
         ProfileSubcommand::List(a) => list::run(a).await,
         ProfileSubcommand::Show(a) => show::run(a).await,
@@ -289,7 +291,7 @@ impl ProfileArgs {
             },
             ProfileSubcommand::ApplyFragment(a) => Some(&a.profile),
             ProfileSubcommand::BindSigner(a) => Some(&a.profile),
-            ProfileSubcommand::EnableMainnet(a) => a.profile.as_deref(),
+            ProfileSubcommand::EnableProtections(a) => a.profile.as_deref(),
             ProfileSubcommand::Init(a) => a.profile.as_deref(),
             ProfileSubcommand::EnrollSigner(a) => a.profile.as_deref(),
             ProfileSubcommand::EnrollOwnerKey(a) => a.profile.as_deref(),

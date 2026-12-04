@@ -4,10 +4,10 @@ Both builds enforce minimum policies for protected profiles with a version 2
 body and either protections table. Every rule must name the actual chain.
 Runtime verification refuses test owner-key files before pin changes.
 Selected installation verification grants evidence, not signing capability.
-It checks actual-chain equality but does not compare stored protection/version
-drift or secondary RPC configuration.
-Protected testnet V1 initialization refuses because installation binding and
-approval-credential enrollment are unavailable.
+It checks stored, supplied and verified protection requirements, actual chain,
+and consumed primary/oracle configuration. It does not probe endpoint health.
+Protected testnet V1 initialization authors an actual-chain unsigned draft.
+Enrollment and installation enablement work in both builds; runtime writes remain latched.
 
 See [Mainnet configurations and scope](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.

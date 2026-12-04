@@ -1435,10 +1435,12 @@ pub enum AuthorityStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeeCapStatus {
-    /// The body has no `[protections]` or `[mainnet]` table; enablement writes the preset cap.
+    /// The cap awaits owner verification; enablement supplies an absent preset cap.
     Planned,
-    /// The body's `[protections]` or legacy `[mainnet]` table holds the cap.
+    /// The verified body's protection table holds the cap.
     Signed,
+    /// No integer cap can be reported from the unavailable or malformed body.
+    Unavailable,
 }
 
 /// The authority or fallback governing a reported contract total fee bound.
@@ -3438,16 +3440,25 @@ fn summarize_with_protection(
         .ok()
         .flatten()
         .and_then(Item::as_table_like);
-    let (fee_cap_status, fee) = match mainnet {
-        None => (
+    let authored_fee = mainnet.and_then(|table| table.get("classic_max_fee_per_op_stroops"));
+    let (fee_cap_status, fee) = match authority {
+        AuthorityStatus::Unavailable => (FeeCapStatus::Unavailable, None),
+        AuthorityStatus::Verified => match authored_fee {
+            None => (
+                FeeCapStatus::Planned,
+                i64::try_from(PRESET_FEE_PER_OPERATION_STROOPS).ok(),
+            ),
+            Some(value) => match value.as_integer() {
+                Some(fee) => (FeeCapStatus::Signed, Some(fee)),
+                None => (FeeCapStatus::Unavailable, None),
+            },
+        },
+        AuthorityStatus::Draft | AuthorityStatus::RequiresSignature => (
             FeeCapStatus::Planned,
-            i64::try_from(PRESET_FEE_PER_OPERATION_STROOPS).ok(),
-        ),
-        Some(table) => (
-            FeeCapStatus::Signed,
-            table
-                .get("classic_max_fee_per_op_stroops")
-                .and_then(Item::as_integer),
+            authored_fee.map_or_else(
+                || i64::try_from(PRESET_FEE_PER_OPERATION_STROOPS).ok(),
+                Item::as_integer,
+            ),
         ),
     };
 
@@ -6148,6 +6159,91 @@ mod tests {
     }
 
     #[test]
+    fn protected_classic_draft_reports_planned_cap() {
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            for table in ["protections", "mainnet"] {
+                for authored in [None, Some(0), Some(500)] {
+                    let mut body = doc(&format!("[{table}]\nchain = \"{chain}\"\n"));
+                    if let Some(cap) = authored {
+                        body[table]["classic_max_fee_per_op_stroops"] = toml_edit::value(cap);
+                    }
+                    for authority in [AuthorityStatus::Draft, AuthorityStatus::RequiresSignature] {
+                        let summary = summarize_with_protection(
+                            &body,
+                            chain.network_passphrase(),
+                            authority,
+                            true,
+                        );
+                        assert_eq!(summary.fee_cap_status, FeeCapStatus::Planned);
+                        assert_eq!(
+                            summary.classic_max_fee_per_op_stroops,
+                            Some(authored.unwrap_or(10_000))
+                        );
+                        assert_eq!(summary.authority_status, authority);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn protected_classic_verified_cap_requires_integer() {
+        for value in [toml_edit::value(500), toml_edit::value("500")] {
+            let mut body = doc("[protections]\nchain = \"stellar:testnet\"\n");
+            let integer = value.as_integer();
+            body["protections"]["classic_max_fee_per_op_stroops"] = value;
+            let summary = summarize_with_protection(
+                &body,
+                Caip2::Testnet.network_passphrase(),
+                AuthorityStatus::Verified,
+                true,
+            );
+            assert_eq!(summary.classic_max_fee_per_op_stroops, integer);
+            assert_eq!(
+                summary.fee_cap_status,
+                if integer.is_some() {
+                    FeeCapStatus::Signed
+                } else {
+                    FeeCapStatus::Unavailable
+                }
+            );
+        }
+        for raw in ["", "[protections]\nchain = \"stellar:testnet\"\n"] {
+            let summary = summarize_with_protection(
+                &doc(raw),
+                Caip2::Testnet.network_passphrase(),
+                AuthorityStatus::Verified,
+                true,
+            );
+            assert_eq!(summary.fee_cap_status, FeeCapStatus::Planned);
+            assert_eq!(summary.classic_max_fee_per_op_stroops, Some(10_000));
+            assert_eq!(
+                summary.max_fee_per_classic_operation_xlm.as_deref(),
+                Some("0.001")
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_classic_cap_has_no_default_or_plan() {
+        for table in [
+            "",
+            "[protections]\nchain = \"stellar:testnet\"\n",
+            "[protections]\nclassic_max_fee_per_op_stroops = 500\n",
+        ] {
+            let summary = summarize_with_protection(
+                &doc(table),
+                Caip2::Testnet.network_passphrase(),
+                AuthorityStatus::Unavailable,
+                true,
+            );
+            assert_eq!(summary.classic_max_fee_per_op_stroops, None);
+            assert_eq!(summary.max_fee_per_classic_operation_xlm, None);
+            assert_eq!(summary.fee_cap_status, FeeCapStatus::Unavailable);
+        }
+    }
+
+    #[test]
     fn summary_fee_is_max_per_classic_operation() {
         let body = policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", false, true));
         let planned = summary_of(&body);
@@ -6160,7 +6256,7 @@ mod tests {
         let signed = summary_of(&format!(
             "{body}\n[mainnet]\nclassic_max_fee_per_op_stroops = 500\n"
         ));
-        assert_eq!(signed.fee_cap_status, FeeCapStatus::Signed);
+        assert_eq!(signed.fee_cap_status, FeeCapStatus::Planned);
         assert_eq!(signed.classic_max_fee_per_op_stroops, Some(500));
         assert_eq!(
             signed.max_fee_per_classic_operation_xlm.as_deref(),
@@ -6171,7 +6267,7 @@ mod tests {
         assert_eq!(json["max_fee_per_classic_operation_xlm"], "0.001");
         assert_eq!(
             serde_json::to_value(&signed).unwrap()["fee_cap_status"],
-            "signed"
+            "planned"
         );
     }
 
@@ -9494,7 +9590,7 @@ mod tests {
         let mainnet_summary = summary_of(&with_mainnet);
         let protections_summary = summary_of(&with_protections);
         assert_eq!(mainnet_summary, protections_summary);
-        assert_eq!(mainnet_summary.fee_cap_status, FeeCapStatus::Signed);
+        assert_eq!(mainnet_summary.fee_cap_status, FeeCapStatus::Planned);
         assert_eq!(mainnet_summary.classic_max_fee_per_op_stroops, Some(500));
 
         let plain_summary = summary_of(&base);

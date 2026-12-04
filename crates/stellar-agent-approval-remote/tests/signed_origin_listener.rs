@@ -2868,7 +2868,7 @@ fn public_remote_approval_docs_cover_signed_origin_and_counters() {
                 "before binding",
                 "canonical profile",
                 "redacted HTTP 404",
-                "CLI serving, enrollment and complete provisioning remain unavailable",
+                "CLI serving, credential enrollment and installation provisioning work in both builds",
                 "fingerprint",
                 "allowlist",
                 "zero",

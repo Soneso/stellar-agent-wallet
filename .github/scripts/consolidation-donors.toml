@@ -30,6 +30,7 @@ landed = [
   "passkey-chain-verification",
   "policy-views-floors",
   "pre-send-recorder-core",
+  "protection-provisioning-ceremonies",
   "protection-requirements",
   "refusal-classification-core",
   "remote-consent-origin",
@@ -215,7 +216,7 @@ scanner = [
 # Module forms the checker does not resolve: an out-of-line mod inside an
 # inline module block. Each row names the file Rust loads and its class.
 module_form = [
-  {file = "crates/stellar-agent-cli/src/commands/approve/run.rs", line = 1813, target = "crates/stellar-agent-cli/src/commands/approve/run/tests/durable/publication.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/commands/approve/run.rs", line = 1811, target = "crates/stellar-agent-cli/src/commands/approve/run/tests/durable/publication.rs", class = "test"},
   {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1268, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
   {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1270, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
   {file = "crates/stellar-agent-mpp/src/store.rs", line = 1801, target = "crates/stellar-agent-mpp/src/store/tests/generation.rs", class = "test"},

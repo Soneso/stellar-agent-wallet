@@ -18,6 +18,7 @@ stellar-agent-core	test:core	policy_v2::public_docs_cover_both_owner_ceremonies
 stellar-agent-core	test:core	policy_v2::protections_chain_mismatch_reference_covers_missing_chain
 stellar-agent-core	test:core	policy_v2::protections_public_constants_are_announced
 stellar-agent-cli	test:cli	profile_protections::enable_mainnet_rotate_help_names_identity_bindings
+stellar-agent-cli	test:cli	profile_protections::approve_help_names_protected_remote_policy
 stellar-agent-network	lib	policy_state::approvals::admission_tests::publication_protocol_documents_commit_points
 stellar-agent-network	lib	policy_state::approvals::lifecycle_tests::lifecycle_protocol_states_activation_limits
 stellar-agent-mcp	lib	tools::x402_create_payment::approval_tests::review_tests::approval_public_text_names_the_contract

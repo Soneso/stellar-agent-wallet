@@ -36,11 +36,10 @@
 //! does to `v1`, since the audit pre-flight is independent of the policy
 //! engine. On both engines, `next_steps` lists `rotate-audit-key` first,
 //! then `enroll-signer`, then `rotate-nonce-key` for MCP payment simulation.
-//! Protected testnet V1 initialization refuses because installation binding
-//! and approval-credential enrollment are unavailable. Protected testnet Noop
-//! prepends a notice that signing and submission refuse with
+//! Protected V1 initialization authors an actual-chain version 2 draft.
+//! Protected testnet guidance separately notes that runtime signing and submission refuse with
 //! `profile.protected_writes_unavailable`. Standard testnet V1 points at a
-//! version 1 policy file; mainnet V1 points at reviewing its generated
+//! version 1 policy file; protected V1 points at reviewing its generated
 //! version 2 policy file.
 //! The audit key must exist before the first key-writing command so its
 //! `keyring_key_written` audit row is written.
@@ -72,13 +71,13 @@
 //!
 //! # Fee cap
 //!
-//! A mainnet profile is written with `classic_max_fee_per_op_stroops = 10000`,
-//! because a mainnet classic stage refuses to sign or send without a
-//! per-operation fee cap. A testnet profile is written without one.
+//! Mainnet profiles and protected testnet V1 profiles store
+//! `classic_max_fee_per_op_stroops = 10000`. This provisioning cap does not
+//! change transaction fee defaults or grant verified consent.
 //!
-//! # Mainnet presets
+//! # Protected presets
 //!
-//! On `--network mainnet --engine v1`, `init` also writes the unsigned
+//! For a protected V1 profile, `init` also writes the unsigned
 //! `version = 2` policy body of a spending preset to
 //! `<policy_dir>/<name>.toml`. `--preset` names it (default `api-day`),
 //! `--asset` picks USDC or XLM, and XLM takes `--tolerated-loss` and
@@ -86,7 +85,8 @@
 //! unlisted recipients, shared by every payment tool, and `--total-budget`
 //! a non-renewing total for the signed policy's digest (see
 //! `stellar_agent_core::policy::v1::presets::TOTAL_BUDGET_ALLOCATION_RULE`).
-//! These flags and `--output` apply to mainnet V1 only.
+//! These flags and `--output` apply to protected V1 profiles only.
+//! USDC uses the repository pin for the actual chain; XLM keeps its amount inputs.
 //!
 //! At a terminal (stdin and stderr), `init` asks for a missing XLM amount,
 //! for a missing unlisted choice of an api preset, and for a missing total
@@ -110,9 +110,7 @@
 //! the rejected value. After the arguments parse, `init` refuses in this
 //! order: an unsafe profile name, `--network mainnet --protections standard`,
 //! mainnet without `--rpc-url`, an existing destination file, and an endpoint
-//! that breaks the endpoint rule, then protected-testnet V1 initialization.
-//! Installation binding and approval-credential enrollment are unavailable there.
-//! Then come a spending flag outside mainnet
+//! that breaks the endpoint rule. Then come a spending flag outside protected
 //! V1, a refused preset input, a generated body that does not load, an
 //! unwritable preview, the policy file, and the profile write.
 //!
@@ -167,11 +165,8 @@
 //!   `--profile <NAME>` already exists.
 //! - `validation.config_invalid` when the resolved `rpc_url` breaks the
 //!   endpoint rule.
-//! - `validation.config_invalid`, component `protections`, for protected-testnet
-//!   V1 initialization. Installation binding and approval-credential enrollment
-//!   are unavailable.
 //! - `validation.usage_error` when a spending flag or `--output` is given
-//!   outside `--network mainnet --engine v1`. The message names the flags,
+//!   outside protected V1 initialization. The message names the flags,
 //!   never their values.
 //! - `profile.preset_invalid` for an unknown preset, a malformed amount, or
 //!   an amount flag on a USDC preset. It also covers `--unlisted-budget yes`
@@ -204,6 +199,7 @@ use stellar_agent_core::policy::v1::presets::{
     PresetInput, PresetPlan, SpendingSummary,
 };
 use stellar_agent_core::policy::v1::validate_unsigned_policy;
+#[cfg(test)]
 use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::protections::{ProtectionRequirements, ProtectionSetting};
@@ -211,7 +207,7 @@ use stellar_agent_core::profile::schema::{
     KeyringEntryRef, PolicyEngineKind, Profile, default_policy_dir,
 };
 use stellar_agent_core::redact::redact_url_authority;
-use stellar_agent_stablecoin::pins::USDC_MAINNET_ISSUER;
+use stellar_agent_stablecoin::pins::{USDC_MAINNET_ISSUER, USDC_TESTNET_ISSUER};
 
 use crate::common::network::{EndpointUrlFlag, TargetNetwork};
 use crate::common::spending_preview::{SpendingPreview, with_shown_preview};
@@ -221,7 +217,7 @@ use crate::common::{render, resolve_profile_name, validate_path_component_ascii_
 /// The payment asset of a spending preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum PresetAssetArg {
-    /// USDC of the mainnet issuer.
+    /// USDC of the actual network's repository-pinned issuer.
     #[value(name = "USDC")]
     Usdc,
     /// Native XLM.
@@ -281,10 +277,10 @@ pub(crate) struct InitArgs {
     #[arg(long, default_value_t = PolicyEngineKind::V1, value_name = "ENGINE")]
     pub(crate) engine: PolicyEngineKind,
 
-    /// Spending preset of the generated mainnet policy body.
+    /// Spending preset of the generated protected policy draft.
     ///
     /// Defaults to `api-day`. Each `-week` preset fits an agent left
-    /// unattended for a week. Applies to `--network mainnet --engine v1`
+    /// unattended for a week. Applies to protected profiles with `--engine v1`
     /// only, as do the six flags after it.
     #[arg(long, value_name = "NAME")]
     pub(crate) preset: Option<String>,
@@ -350,10 +346,10 @@ struct InitData {
     /// before the profile can sign, in order. See
     /// [`next_steps_for_requirements`].
     next_steps: Vec<String>,
-    /// The bounds of the generated policy body, on mainnet V1 only.
+    /// The bounds of the generated policy body, on protected V1 profiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     spending_summary: Option<SpendingSummary>,
-    /// The funding plan of the preset, on mainnet V1 only.
+    /// The funding plan of the preset, on protected V1 profiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<PresetPlan>,
 }
@@ -446,10 +442,10 @@ fn init_refusal(args: &InitArgs, profile_name: &str, profile_dir: &Path) -> Opti
     None
 }
 
-/// The per-operation classic fee cap `init` writes into a mainnet profile.
+/// The per-operation classic cap stored for mainnet and protected testnet V1.
 ///
 /// A mainnet classic stage refuses to sign or send without a cap, so a
-/// freshly initialized mainnet profile carries one; the operator raises or
+/// freshly initialized protected V1 profile carries one; the operator raises or
 /// lowers it in the profile file.
 const MAINNET_CLASSIC_MAX_FEE_PER_OP_STROOPS: u32 = 10_000;
 
@@ -506,6 +502,11 @@ fn build_profile(args: &InitArgs, profile_name: &str) -> Result<Profile, WalletE
     };
     if args.engine == PolicyEngineKind::Noop {
         builder = builder.with_noop_engine();
+    } else if args.network == TargetNetwork::Testnet
+        && args.protections == Some(ProtectionSetting::MainnetEquivalent)
+    {
+        builder =
+            builder.classic_max_fee_per_op_stroops(Some(MAINNET_CLASSIC_MAX_FEE_PER_OP_STROOPS));
     }
     let profile = builder.build();
 
@@ -536,7 +537,7 @@ fn spending_flags(args: &InitArgs) -> Vec<&'static str> {
     .collect()
 }
 
-/// Refuses the spending flags outside `--network mainnet --engine v1`, where
+/// Refuses spending flags outside protected V1 initialization, where
 /// no policy body is generated. The message names the flags, never their
 /// values.
 fn spending_flag_refusal(args: &InitArgs) -> Option<Envelope<()>> {
@@ -545,7 +546,7 @@ fn spending_flag_refusal(args: &InitArgs) -> Option<Envelope<()>> {
         Envelope::err_raw(
             "validation.usage_error",
             format!(
-                "{}: these flags apply only to --network mainnet --engine v1",
+                "{}: these flags apply only to protected profiles with --engine v1",
                 flags.join(", ")
             ),
         )
@@ -648,7 +649,11 @@ where
         preset,
         asset: match asset_arg {
             PresetAssetArg::Usdc => PresetAsset::Usdc {
-                issuer: USDC_MAINNET_ISSUER.to_owned(),
+                issuer: match args.network {
+                    TargetNetwork::Mainnet => USDC_MAINNET_ISSUER,
+                    TargetNetwork::Testnet => USDC_TESTNET_ISSUER,
+                }
+                .to_owned(),
             },
             PresetAssetArg::Xlm => PresetAsset::Native,
         },
@@ -723,7 +728,7 @@ where
     presets::derive(&input)
 }
 
-/// The generated policy body of a mainnet V1 profile with its preview.
+/// The generated policy body of a protected V1 profile with its preview.
 struct GeneratedPolicy {
     body: String,
     summary: SpendingSummary,
@@ -745,11 +750,14 @@ where
     let derived = preset_spending(args, stderr, read_line)
         .await
         .map_err(|error| preset_refusal(&error))?;
-    let body = presets::policy_body(profile_name, Caip2::Mainnet, &derived);
+    let mut body = presets::policy_body(profile_name, profile.chain_id, &derived);
+    if !profile.chain_id.is_mainnet() {
+        body.push_str("\n[protections]\nchain = \"stellar:testnet\"\n");
+    }
     let does_not_load = |detail: String| {
         internal_refusal(format!("the generated policy body does not load: {detail}"))
     };
-    validate_unsigned_policy(&body, profile_name, MAINNET_PASSPHRASE)
+    validate_unsigned_policy(&body, profile_name, &profile.network_passphrase)
         .map_err(|error| does_not_load(error.to_string()))?;
     let document = body
         .parse::<toml_edit::DocumentMut>()
@@ -818,7 +826,7 @@ fn write_policy_file(
 /// temporary directories so unit tests never read or write the canonical
 /// data root.
 ///
-/// A mainnet V1 profile also gets the generated policy body. Its preview
+/// A protected V1 profile also gets the generated policy body. Its preview
 /// reaches stderr before the policy file, the policy file before the
 /// profile, and the profile before the envelope. Every refusal after the
 /// preview carries it at `error.details.preview`.
@@ -851,27 +859,13 @@ where
     };
 
     let requirements = profile.protection_requirements();
-    if requirements.is_protected()
-        && !requirements.chain().is_mainnet()
-        && args.engine == PolicyEngineKind::V1
-    {
-        let error = WalletError::Validation(ValidationError::ConfigInvalid {
-            component: "protections",
-            reason: "protected testnet V1 initialization is unavailable: installation binding \
-                     and approval-credential enrollment are unavailable for protected testnet."
-                .to_owned(),
-        });
-        render::render_json(&Envelope::<()>::err(&error));
-        return 1;
-    }
-
-    // ── Generate, preview, and write the policy body on mainnet V1 ───────────
-    let mainnet_v1 = args.network == TargetNetwork::Mainnet && args.engine == PolicyEngineKind::V1;
-    if !mainnet_v1 && let Some(refusal) = spending_flag_refusal(args) {
+    // Generate and preview before either no-clobber write.
+    let protected_v1 = requirements.is_protected() && args.engine == PolicyEngineKind::V1;
+    if !protected_v1 && let Some(refusal) = spending_flag_refusal(args) {
         render::render_json(&refusal);
         return 1;
     }
-    let generated = if mainnet_v1 {
+    let generated = if protected_v1 {
         match generate_policy(args, &profile_name, &profile, &mut *stderr, &mut read_line).await {
             Ok(generated) => Some(generated),
             Err(refusal) => {
@@ -946,7 +940,7 @@ fn next_steps_for_requirements(
     engine: PolicyEngineKind,
     requirements: ProtectionRequirements,
 ) -> Vec<String> {
-    let network = if requirements.chain().is_mainnet() {
+    let network = if requirements.is_protected() {
         TargetNetwork::Mainnet
     } else {
         TargetNetwork::Testnet
@@ -955,12 +949,17 @@ fn next_steps_for_requirements(
     let mut steps = Vec::new();
     if protected_testnet {
         steps.push(
-            "Actions that sign or submit on this profile refuse with \
-             `profile.protected_writes_unavailable`."
+            "Runtime transaction signing and submission refuse with \
+             `profile.protected_writes_unavailable`; operator provisioning signatures are permitted."
                 .to_owned(),
         );
     }
-    steps.extend(next_steps(profile_name, engine, network));
+    if requirements.is_protected() && profile_name == "default" {
+        steps.push("Create a dedicated nondefault profile with the same network and protection settings. Replace <NAME> below with that profile's name. The default profile cannot be enabled.".into());
+        steps.extend(next_steps("<NAME>", engine, network));
+    } else {
+        steps.extend(next_steps(profile_name, engine, network));
+    }
     steps
 }
 
@@ -974,9 +973,9 @@ fn next_steps_for_requirements(
 /// payment simulation requires the commit-nonce key. The V1 list then names
 /// owner enrollment, attestation key rotation, the policy file `sign-policy`
 /// reads, and policy signing, in that order. On standard testnet the operator
-/// creates a version 1 policy file; on mainnet `init` has generated a version 2
-/// body to review. A mainnet V1 profile adds the signer binding, the oracle
-/// setting, and what running without it costs.
+/// creates a version 1 policy file; for protected profiles `init` generates a version 2
+/// body to review. Protected V1 guidance adds signer binding, providers,
+/// credential enrollment, signing, enablement, re-signing, check and consent.
 fn next_steps(profile_name: &str, engine: PolicyEngineKind, network: TargetNetwork) -> Vec<String> {
     let mut steps = vec![
         format!(
@@ -1014,22 +1013,28 @@ fn next_steps(profile_name: &str, engine: PolicyEngineKind, network: TargetNetwo
                  \"Create the V1 policy file\" in the getting-started guide)."
             )
         });
+        if network == TargetNetwork::Mainnet {
+            steps.push(format!(
+                "Run `stellar-agent profile bind-signer --profile {profile_name} --owner-secret-env <VAR>` to bind the signer to its owner."
+            ));
+            steps.push(
+                "Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
+                 the profile file. Choose an independently administered endpoint on a different \
+                 host; `stellar-agent profile enable-protections` refuses a \
+                 protected profile without `oracle_provider_url` with \
+                 `profile.mainnet_oracle_required`."
+                    .to_owned(),
+            );
+            steps.push(format!("Enroll a real passkey with `stellar-agent approve credential enroll --profile {profile_name}` (add --origin-from <PATH> for a signed origin), add its public entry and a reviewed classic_max_fee_per_op_stroops cap (normally 10000) to the policy's protections table before signing."));
+        }
         steps.push(format!(
             "Run `stellar-agent profile sign-policy --profile {profile_name} --secret-env \
              <VAR>` to sign `policies/{profile_name}.toml`."
         ));
         if network == TargetNetwork::Mainnet {
-            steps.push(format!(
-                "Run `stellar-agent profile bind-signer --profile {profile_name} --owner-secret-env <VAR>` before `profile enable-mainnet` to bind the signer to its owner."
-            ));
-            steps.push(
-                "Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
-                 the profile file. Choose an independently administered endpoint on a different \
-                 host; `stellar-agent profile enable-mainnet` and every mainnet write refuse a \
-                 mainnet profile without `oracle_provider_url` with \
-                 `profile.mainnet_oracle_required`."
-                    .to_owned(),
-            );
+            steps.push(format!("Run `stellar-agent profile enable-protections --profile {profile_name}` (alias enable-mainnet), then sign-policy again to sign the installation binding."));
+            steps.push(format!("Load the signed policy normally to advance its pin, then run `stellar-agent profile enable-protections --profile {profile_name} --check`. Compare-only check cannot establish a pin."));
+            steps.push(format!("Use `stellar-agent approve serve --profile {profile_name} --open-by-operator` for local consent, or --remote --confirm-remote-exposure for the signed origin. Provisioning and consent grant no runtime write permission."));
         }
     }
     steps
@@ -1697,26 +1702,32 @@ mod tests {
         );
     }
 
-    /// A mainnet V1 profile ends with the oracle setting.
+    /// Protected V1 guidance orders bootstrap, binding and consent separately from runtime writes.
     #[test]
     fn next_steps_for_mainnet_v1_end_with_the_oracle_setting() {
         let steps = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Mainnet);
-        assert_eq!(steps.len(), 9, "{steps:#?}");
-        assert!(steps[7].contains("profile bind-signer --profile alpha --owner-secret-env <VAR>"));
-        assert!(steps[8].contains("`oracle_provider_url`"), "{}", steps[8]);
-        assert!(steps[8].contains("`[providers.oracle]`"), "{}", steps[8]);
-        assert!(steps[8].contains("`[providers.primary]`"), "{}", steps[8]);
-        assert!(steps[8].contains("different host"), "{}", steps[8]);
-        assert!(
-            steps[8].contains(
-                "`stellar-agent profile enable-mainnet` and every mainnet write refuse a \
-                 mainnet profile without `oracle_provider_url` with \
-                 `profile.mainnet_oracle_required`"
-            ),
-            "{}",
-            steps[8]
+        assert_steps_in_order(
+            &steps,
+            &[
+                "rotate-audit-key",
+                "enroll-signer",
+                "rotate-nonce-key",
+                "enroll-owner-key",
+                "rotate-attestation-key",
+                "version = 2",
+                "bind-signer",
+                "oracle_provider_url",
+                "credential enroll",
+                "sign-policy",
+                "enable-protections",
+                "--check",
+                "approve serve",
+            ],
         );
-        assert!(!steps[8].contains("skipped"), "{}", steps[8]);
+        assert!(steps[7].contains("`[providers.oracle]`"));
+        assert!(steps[7].contains("`[providers.primary]`"));
+        assert!(steps[7].contains("different host"));
+        assert!(steps[7].contains("profile.mainnet_oracle_required"));
     }
 
     #[tokio::test]
@@ -1796,6 +1807,165 @@ mod tests {
             &capture.captured_str(),
             "CREDMARKER7",
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_init_presets_and_outputs_use_actual_chain() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for network in [TargetNetwork::Mainnet, TargetNetwork::Testnet] {
+            for preset in presets::PRESETS {
+                for asset in [PresetAssetArg::Usdc, PresetAssetArg::Xlm] {
+                    for table_output in [false, true] {
+                        let dir = tempfile::tempdir().unwrap();
+                        let mut a = mainnet("matrix");
+                        a.network = network;
+                        a.protections = Some(ProtectionSetting::MainnetEquivalent);
+                        a.preset = Some(preset.name.to_owned());
+                        a.asset = Some(asset);
+                        let unlisted = preset.archetype == Archetype::Api && !table_output;
+                        a.unlisted_budget = Some(if unlisted { YesNo::Yes } else { YesNo::No });
+                        a.total_budget = Some(if table_output { YesNo::No } else { YesNo::Yes });
+                        if matches!(asset, PresetAssetArg::Xlm) {
+                            a.tolerated_loss = Some("10".into());
+                            a.typical_payment = Some("0.01".into());
+                        }
+                        if table_output {
+                            a.output = Some(OutputFormat::Table);
+                        }
+                        let out = init_at(&a, dir.path(), false, queue(&[])).await;
+                        assert_eq!(
+                            out.code, 0,
+                            "{network:?} {} {asset:?}: {}",
+                            preset.name, out.envelope
+                        );
+                        assert!(out.stderr.contains("before_write"));
+                        let raw =
+                            std::fs::read_to_string(policy_path(dir.path(), "matrix")).unwrap();
+                        let profile =
+                            load_from_dir("matrix", &dir.path().join("profiles"), None).unwrap();
+                        assert_eq!(profile.chain_id, network.caip2());
+                        assert_eq!(profile.classic_max_fee_per_op_stroops, Some(10_000));
+                        assert_eq!(
+                            out.envelope["data"]["spending_summary"]["authority_status"],
+                            "draft"
+                        );
+                        assert_eq!(out.envelope["data"]["plan"]["preset"], preset.name);
+                        if network == TargetNetwork::Testnet {
+                            let body: toml_edit::DocumentMut = raw.parse().unwrap();
+                            assert_eq!(
+                                body["protections"]["chain"].as_str(),
+                                Some("stellar:testnet")
+                            );
+                            assert!(!body.to_string().contains("stellar:mainnet"));
+                        } else if matches!(asset, PresetAssetArg::Usdc) {
+                            assert_eq!(
+                                raw,
+                                usdc_body("matrix", preset.name, unlisted, !table_output)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_init_failures_preserve_preview_and_no_clobber() {
+        struct RacingWriter(PathBuf);
+        impl Write for RacingWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                std::fs::create_dir_all(self.0.parent().unwrap())?;
+                if !self.0.exists() {
+                    std::fs::write(&self.0, "concurrent profile")?;
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for network in [TargetNetwork::Mainnet, TargetNetwork::Testnet] {
+            let mut a = mainnet("failure");
+            a.network = network;
+            a.protections = Some(ProtectionSetting::MainnetEquivalent);
+            a.unlisted_budget = Some(YesNo::No);
+            for obstruction in ["policies", "profiles"] {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join(obstruction), "obstruction").unwrap();
+                let out = init_at(&a, dir.path(), false, queue(&[])).await;
+                assert_eq!(out.code, 1);
+                assert!(out.stderr.contains("before_write"), "{}", out.envelope);
+                assert!(!profile_path(dir.path(), "failure").exists());
+                assert_eq!(
+                    policy_path(dir.path(), "failure").exists(),
+                    obstruction == "profiles"
+                );
+                if obstruction == "profiles" {
+                    let before = std::fs::read(policy_path(dir.path(), "failure")).unwrap();
+                    let (code, envelope) = init_into(
+                        &a,
+                        (&dir.path().join("retry"), &dir.path().join("policies")),
+                        false,
+                        &mut Vec::new(),
+                        queue(&[]),
+                    )
+                    .await;
+                    assert_eq!(code, 0, "{envelope}");
+                    assert_eq!(
+                        std::fs::read(policy_path(dir.path(), "failure")).unwrap(),
+                        before
+                    );
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("policies")).unwrap();
+            std::fs::write(policy_path(dir.path(), "failure"), "different policy").unwrap();
+            let out = init_at(&a, dir.path(), false, queue(&[])).await;
+            assert_eq!(out.code, 1);
+            assert_eq!(
+                std::fs::read_to_string(policy_path(dir.path(), "failure")).unwrap(),
+                "different policy"
+            );
+            assert!(!profile_path(dir.path(), "failure").exists());
+            let dir = tempfile::tempdir().unwrap();
+            let mut writer = RacingWriter(profile_path(dir.path(), "failure"));
+            let (code, _) = init_into(
+                &a,
+                (&dir.path().join("profiles"), &dir.path().join("policies")),
+                false,
+                &mut writer,
+                queue(&[]),
+            )
+            .await;
+            assert_eq!(code, 1);
+            assert_eq!(
+                std::fs::read_to_string(&writer.0).unwrap(),
+                "concurrent profile"
+            );
+            assert!(policy_path(dir.path(), "failure").exists());
+            for mut writer in [render::FailingWriter::Write, render::FailingWriter::Flush] {
+                let dir = tempfile::tempdir().unwrap();
+                let (code, envelope) = init_into(
+                    &a,
+                    (&dir.path().join("profiles"), &dir.path().join("policies")),
+                    false,
+                    &mut writer,
+                    queue(&[]),
+                )
+                .await;
+                assert_eq!(code, 1);
+                assert_eq!(
+                    envelope["error"]["code"],
+                    "profile.spending_preview_unwritable"
+                );
+                assert_nothing_written(dir.path(), "failure");
+            }
+        }
     }
 
     /// A mainnet V1 profile on a valid endpoint.
@@ -2285,7 +2455,7 @@ mod tests {
         }
     }
 
-    /// The spending flags and `--output` refuse outside mainnet V1, after
+    /// The spending flags and `--output` refuse outside protected V1, after
     /// the existing refusals, naming the flags in help order and never their
     /// values.
     #[tokio::test]
@@ -2324,7 +2494,9 @@ mod tests {
                 (
                     1,
                     "validation.usage_error",
-                    format!("{flags}: these flags apply only to --network mainnet --engine v1")
+                    format!(
+                        "{flags}: these flags apply only to protected profiles with --engine v1"
+                    )
                 ),
                 "{name}"
             );
@@ -2712,12 +2884,39 @@ mod tests {
         assert_eq!(out.envelope["error"]["details"]["preview"], out.preview());
     }
 
-    /// A mainnet V1 profile reviews the generated version 2 body; testnet
-    /// creates a version 1 file.
+    #[test]
+    fn protected_default_next_steps_require_a_dedicated_profile() {
+        use stellar_agent_core::profile::{
+            ProtectionRequirements, ProtectionSetting, caip2::Caip2,
+        };
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            let requirements =
+                ProtectionRequirements::derive(chain, Some(ProtectionSetting::MainnetEquivalent))
+                    .unwrap();
+            for engine in [PolicyEngineKind::V1, PolicyEngineKind::Noop] {
+                let steps = next_steps_for_requirements("default", engine, requirements);
+                let text = steps.join("\n");
+                assert!(text.contains("default profile cannot be enabled"));
+                assert!(text.contains("rotate-audit-key <NAME>"));
+                assert!(text.contains("enroll-signer --profile <NAME>"));
+                assert!(!text.contains("--profile default"));
+                assert_eq!(
+                    text.contains("profile enable-protections --profile <NAME>"),
+                    engine == PolicyEngineKind::V1
+                );
+                assert_eq!(
+                    text.contains("profile.protected_writes_unavailable"),
+                    chain == Caip2::Testnet
+                );
+            }
+        }
+    }
+
+    /// A mainnet V1 profile reviews the generated version 2 body.
     #[test]
     fn next_steps_for_mainnet_v1_require_policy_body_version_2() {
         let steps = next_steps("alpha", PolicyEngineKind::V1, TargetNetwork::Mainnet);
-        assert_eq!(steps.len(), 9, "{steps:#?}");
+        assert_eq!(steps.len(), 13, "{steps:#?}");
         for marker in [
             "policies/alpha.toml",
             "`version = 2`",
@@ -2757,7 +2956,7 @@ mod tests {
             "mainnet next_steps must not say 'the V1 policy file': {mainnet_steps:#?}"
         );
         assert_eq!(
-            mainnet_steps[6],
+            mainnet_steps[9],
             "Run `stellar-agent profile sign-policy --profile alpha --secret-env <VAR>` to sign \
              `policies/alpha.toml`."
         );
@@ -2903,7 +3102,7 @@ mod tests {
         );
         assert_eq!(
             steps[0],
-            "Actions that sign or submit on this profile refuse with `profile.protected_writes_unavailable`."
+            "Runtime transaction signing and submission refuse with `profile.protected_writes_unavailable`; operator provisioning signatures are permitted."
         );
         assert_eq!(
             steps.len(),

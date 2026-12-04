@@ -1,4 +1,4 @@
-//! Audited installation binding for a named mainnet profile.
+//! Audited installation binding for a named protected profile.
 //!
 //! Before it stores a nonce, the ceremony keeps a present policy pin and
 //! otherwise pins the installed policy, which must be a signed v2 policy.
@@ -50,7 +50,7 @@
 //! nothing. Every later refusal carries the preview at
 //! `error.details.preview`, and the result repeats it as `spending_summary`.
 //! A full binding writes `classic_max_fee_per_op_stroops = 10000` into
-//! `[mainnet]` when the body states no fee cap, and keeps an authored one.
+//! `[protections]` or `[mainnet]` when the body states no fee cap, and keeps an authored one.
 
 use super::policy_authoring::{
     acquire, missing_pin_lock_detail, pin_read_failure, read_pin_checked,
@@ -79,7 +79,7 @@ use stellar_agent_core::{
         enablement::{
             has_enablement_nonce, normalize_endpoint_host, read_enablement_nonce, verify_enablement,
         },
-        oracle::require_mainnet_oracle,
+        oracle::{require_mainnet_oracle, verify_enablement_oracle},
     },
     policy::{
         PolicyError,
@@ -116,10 +116,10 @@ use stellar_agent_network::{
 
 type Failure = (&'static str, String);
 
-/// Arguments for `profile enable-mainnet`.
+/// Arguments for `profile enable-protections` (alias `enable-mainnet`).
 #[derive(Debug, Args)]
 pub struct EnableMainnetArgs {
-    /// Explicit name of the mainnet profile.
+    /// Explicit name of the nondefault protected profile.
     #[arg(long)]
     pub(crate) profile: Option<String>,
     /// Check all bindings and restrictions without changing persisted state.
@@ -129,8 +129,9 @@ pub struct EnableMainnetArgs {
     #[arg(long, conflicts_with_all = ["check", "rotate"])]
     state: bool,
     /// Replace the installation nonce and bind the policy to it.
-    /// A missing protections table, or absence of any of `profile`,
-    /// `endpoint_host` and `oracle_host`, causes full binding.
+    /// Absence of any of `profile`, `endpoint_host` and `oracle_host`
+    /// causes full binding. Only legacy mainnet accepts a missing table;
+    /// protected testnet requires a table with its matching chain.
     /// A table containing those three keys retains its hosts during rotation
     /// and receives a new nonce digest.
     #[arg(long)]
@@ -146,11 +147,11 @@ enum Status {
     NotEvaluated,
 }
 
-/// The oracle check: a mainnet profile is enabled only with
+/// The oracle check: a protected profile is enabled only with
 /// `oracle_provider_url` and its `providers.oracle` record, the oracle every
-/// mainnet write requires.
-fn oracle_check(profile: &Profile) -> Check {
-    let result = require_mainnet_oracle(profile);
+/// protected write requires. Stored and supplied records must agree.
+fn oracle_check(name: &str, profile: &Profile, dir: &Path) -> Check {
+    let result = verify_enablement_oracle(name, profile, dir);
     Check {
         item: "oracle_provider_url".into(),
         status: if result.is_ok() {
@@ -188,7 +189,7 @@ struct Check {
     status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
-    /// The stable code of a usage failure; only the usage check sets it.
+    /// The stable code of a usage failure or runtime latch.
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
 }
@@ -253,24 +254,76 @@ const PROFILE_FLAG_REQUIRED: (&str, &str) = (
 );
 const DEFAULT_PROFILE_REFUSED: (&str, &str) = (
     "profile.enable_mainnet_default_refused",
-    "profile 'default' cannot be enabled for mainnet; pass a dedicated named profile with \
+    "profile 'default' cannot be enabled for protections; pass a dedicated named profile with \
      --profile <name>",
 );
 const NOT_MAINNET: (&str, &str) = (
     "profile.enable_mainnet_not_mainnet",
-    "the profile's chain_id must be stellar:mainnet",
+    "enablement requires a protected profile",
 );
 
-/// Checks that `profile` targets mainnet and that the selected keyring
+/// Checks that `profile` is protected and that the selected keyring
 /// backend is the platform keyring, before any keyring initialization.
 fn check_mainnet_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
-    if !profile.chain_id.is_mainnet() {
+    if !profile.protection_requirements().is_protected() {
         return Err((NOT_MAINNET.0, NOT_MAINNET.1.into()));
     }
     stellar_agent_network::mainnet::audit_readiness::require_platform_keyring(
         profile.protection_requirements(),
     )
     .map_err(|e| (e.code(), e.to_string()))
+}
+
+/// Admits persisted scope before backend initialization or nonce inspection.
+fn admit_stored_scope(name: &str, profile: &Profile, dir: &Path) -> Result<(), Failure> {
+    if let Some(error) =
+        stellar_agent_core::profile::name::profile_name_mismatch_refusal(profile, name)
+    {
+        return Err(("profile.name_mismatch", error.to_string()));
+    }
+    let raw = std::fs::read_to_string(dir.join(format!("{name}.toml")))
+        .map_err(|_| precondition("stored profile identity cannot be read"))?;
+    let stored =
+        loader::stored_requirements(name, &raw).map_err(|e| precondition(e.to_string()))?;
+    let doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| precondition("stored profile identity cannot be parsed"))?;
+    let mut identity = profile.clone();
+    identity.policy_owner_key_id = if let Some(owner) = doc.get("policy_owner_key_id") {
+        let field = |key| {
+            owner
+                .get(key)
+                .and_then(toml_edit::Item::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| precondition("stored owner identity is malformed"))
+        };
+        KeyringEntryRef::new(field("service")?, field("account")?)
+    } else {
+        KeyringEntryRef::default_owner_key(name)
+    };
+    if let Some(error) =
+        stellar_agent_core::profile::name::profile_name_mismatch_refusal(&identity, name)
+    {
+        return Err(("profile.name_mismatch", error.to_string()));
+    }
+    if stored != profile.protection_requirements() {
+        return Err(precondition(
+            "stored and supplied protection requirements differ",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks only persisted configuration and consumed provider records, without RPC.
+fn check_stored_configuration(name: &str, profile: &Profile, dir: &Path) -> Result<(), Failure> {
+    let stored =
+        loader::read_mainnet_view_on_disk(name, dir).map_err(|e| precondition(e.to_string()))?;
+    if stored.chain_id != profile.chain_id || stored.rpc_url != profile.rpc_url {
+        return Err(precondition(
+            "stored and supplied chain_id or rpc_url differs",
+        ));
+    }
+    verify_enablement_oracle(name, profile, dir).map_err(|e| (e.code(), e.to_string()))
 }
 
 /// Runs the ceremony or its read-only inspection and renders a JSON envelope.
@@ -310,6 +363,13 @@ fn run_with_keyring(
         )
         .map_err(|e| (e.code(), e.to_string()))?;
         check_mainnet_and_keyring_backend(&profile)?;
+        #[cfg(test)]
+        tests::BEFORE_ADMISSION.with(|slot| {
+            if let Some(action) = slot.borrow_mut().take() {
+                action();
+            }
+        });
+        admit_stored_scope(name, &profile, &profile_dir)?;
         init_keyring().map_err(|e| precondition(e.to_string()))?;
         execute(
             args,
@@ -388,6 +448,7 @@ pub(super) fn execute(
         return Err((DEFAULT_PROFILE_REFUSED.0, DEFAULT_PROFILE_REFUSED.1.into()));
     }
     check_mainnet_and_keyring_backend(profile)?;
+    admit_stored_scope(name, profile, profile_dir)?;
     if args.state {
         let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
         let (state, code) = match has_enablement_nonce(profile) {
@@ -505,9 +566,20 @@ pub(super) fn execute(
         // verified load; `null` when no signed body was read.
         let spending_summary = inspected_summary(&inspection, profile);
         checks.extend(inspection_checks(&inspection, name, profile, profile_dir));
-        checks.push(oracle_check(profile));
+        checks.push(oracle_check(name, profile, profile_dir));
         let (total_budget_usage, usage_check) = total_budget_usage(window, profile, &inspection);
         checks.push(usage_check);
+        if !profile.chain_id.is_mainnet() {
+            checks.push(Check {
+                item: "runtime_writes".into(),
+                status: Status::NotEvaluated,
+                detail: Some(
+                    "Provisioning permits consent; runtime signing and submission remain latched."
+                        .into(),
+                ),
+                code: Some("profile.protected_writes_unavailable"),
+            });
+        }
         let valid = checks.iter().all(|c| c.status != Status::Failed);
         return Ok(serde_json::json!({
             "profile": name,
@@ -524,6 +596,8 @@ pub(super) fn execute(
             failed.detail.as_deref().unwrap_or("failed")
         )));
     }
+    let oracle_host = staged_oracle_host(profile)?;
+    check_stored_configuration(name, profile, profile_dir)?;
     // The signed body the installation holds, read as the check branch reads
     // it; the preview summarizes the bound body only when one was read.
     let installed = {
@@ -549,6 +623,7 @@ pub(super) fn execute(
     let raw = std::fs::read_to_string(policy_path)
         .map_err(|e| precondition(format!("policy_file: {e}")))?;
     let body = parse_policy_body(&raw)?;
+    validate_protection_table(&body, profile.protection_requirements())?;
     let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
     let entry =
         keyring_core::Entry::new(&coordinate.service, &coordinate.account).map_err(|_| {
@@ -567,7 +642,6 @@ pub(super) fn execute(
         ));
     }
     let host = normalize_endpoint_host(&profile.rpc_url).map_err(|e| (e.code(), e.to_string()))?;
-    let oracle_host = staged_oracle_host(profile)?;
     use rand_core::{OsRng, RngCore as _};
     let mut random = zeroize::Zeroizing::new([0_u8; 32]);
     OsRng
@@ -575,7 +649,15 @@ pub(super) fn execute(
         .map_err(|_| precondition("nonce randomness"))?;
     let nonce = zeroize::Zeroizing::new(stellar_agent_core::hex::encode(random.as_ref()));
     let digest = stellar_agent_core::hex::encode(&sha2::Sha256::digest(nonce.as_bytes()));
-    let rewritten = rewrite_policy(&body, name, &host, &oracle_host, &digest, args.rotate)?;
+    let rewritten = rewrite_policy(
+        &body,
+        name,
+        &host,
+        &oracle_host,
+        &digest,
+        args.rotate,
+        profile.protection_requirements(),
+    )?;
     // The result names the hosts the written protections table carries: a
     // rotation of a bound table keeps its signed hosts, and an absent or
     // non-string field reads as `null`.
@@ -620,10 +702,12 @@ pub(super) fn execute(
     }
     #[cfg(test)]
     tests::observe_authoring("pin", policy_path);
+    admit_stored_scope(name, profile, profile_dir)?;
+    check_stored_configuration(name, profile, profile_dir)?;
     ensure_policy_pin(name, profile, policy_path, window.path(), &body)?;
     let mut audit = AuditEntry::new_tool_invocation(NewToolInvocation::new(
         "mainnet_enablement_minted",
-        "stellar:mainnet",
+        profile.chain_id.caip2_str(),
         vec![],
         PolicyDecision::Allow,
         uuid::Uuid::new_v4().to_string(),
@@ -668,7 +752,7 @@ pub(super) fn execute(
 /// Each policy hint appears only while its state is missing or invalid in
 /// `body` before the rewrite fills defaults. The sign-policy hint appears
 /// whenever `policy_needs_signature` is `true`. The build-feature notice stays
-/// present on builds without `mainnet-write`.
+/// present for actual mainnet on builds without `mainnet-write`.
 fn next_steps(
     name: &str,
     profile: &Profile,
@@ -698,19 +782,25 @@ fn next_steps(
     let has_credentials = passed("approval_credentials");
 
     let mut next = Vec::new();
+    let table = protections_table_key(body)
+        .ok()
+        .flatten()
+        .unwrap_or(LEGACY_PROTECTIONS_TABLE);
     if !has_fee_cap {
-        next.push("Review [mainnet].classic_max_fee_per_op_stroops (10000 when absent).".into());
+        next.push(format!(
+            "Review [{table}].classic_max_fee_per_op_stroops (10000 when absent)."
+        ));
     }
     if !has_ttl {
-        next.push("Set optional [mainnet].authorization_ttl_seconds.".into());
+        next.push(format!("Set optional [{table}].authorization_ttl_seconds."));
     }
     if !has_thresholds {
-        next.push("Set optional [mainnet].cross_check_thresholds.".into());
+        next.push(format!("Set optional [{table}].cross_check_thresholds."));
     }
     if !has_credentials {
         next.push(format!(
             "Enroll an approval credential with stellar-agent approve credential enroll \
-             --profile {name} and add its entry to [mainnet].approval_credentials."
+             --profile {name} and add its entry to [{table}].approval_credentials."
         ));
     }
     if policy_needs_signature {
@@ -718,7 +808,9 @@ fn next_steps(
             "stellar-agent profile sign-policy --profile {name} --secret-env OWNER_SEED"
         ));
     }
-    if !cfg!(feature = "mainnet-write") {
+    if !profile.chain_id.is_mainnet() {
+        next.push("Runtime signing and submission remain latched with profile.protected_writes_unavailable; the rebound body needs the owner's signature.".into());
+    } else if !cfg!(feature = "mainnet-write") {
         next.push("Mainnet writes require a build with mainnet-write enabled.".into());
     }
     next
@@ -750,7 +842,7 @@ fn refuse_absent_pin(
             "the installation holds a mainnet enablement nonce but no policy pin, and no wallet \
              command establishes the pin of an enabled installation; remove the keyring entry \
              with service '{}' and account '{}' with the platform keyring tool, rerun \
-             `stellar-agent profile enable-mainnet --profile {name}`, and sign the rebound \
+             `stellar-agent profile enable-protections --profile {name}` (alias enable-mainnet), and sign the rebound \
              policy; nothing was written",
             nonce.service, nonce.account
         ),
@@ -1154,19 +1246,42 @@ fn is_bound_protections_table(table: &dyn toml_edit::TableLike) -> bool {
         .all(|key| table.contains_key(key))
 }
 
-/// Writes the installation binding into the policy body.
+/// Checks declared scope even when an existing pin makes pin creation unnecessary.
+fn validate_protection_table(
+    body: &toml_edit::DocumentMut,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
+) -> Result<Option<&'static str>, Failure> {
+    let checked = (|| {
+        let Some(key) = protections_table_key(body)? else {
+            return if requirements.chain().is_mainnet() {
+                Ok(None)
+            } else {
+                Err(PolicyError::ProtectionsChainMismatch {
+                    expected: requirements.chain().caip2_str(),
+                })
+            };
+        };
+        let table =
+            body[key]
+                .as_table_like()
+                .ok_or_else(|| PolicyError::PolicyFileParseFailed {
+                    detail: format!("mainnet_table: the policy [{key}] entry must be a TOML table"),
+                })?;
+        stellar_agent_core::policy::v1::verified::check_signed_chain(table, requirements)?;
+        Ok(Some(key))
+    })();
+    checked.map_err(|e: PolicyError| match e {
+        PolicyError::PolicyFileParseFailed { detail } => precondition(detail),
+        other => (other.wire_code(), other.to_string()),
+    })
+}
+
+/// Rebinds the installation without changing its declared chain.
 ///
-/// A first ceremony, and a rotation of a body whose protections table is
-/// absent or lacks any of `profile`, `endpoint_host`, and `oracle_host`, bind
-/// in full: version 2, the profile, the endpoint host, the oracle host, and
-/// the nonce digest. A rotation of a bound table keeps its signed hosts and
-/// writes only the nonce digest. The binding goes into the table the body
-/// already carries (`[protections]` or `[mainnet]`), or `[mainnet]` when the
-/// body carries none; a body holding both tables is refused. A full binding
-/// also writes the preset fee cap, `classic_max_fee_per_op_stroops = 10000`,
-/// when the body states none, and keeps an authored cap. Every rewrite inserts
-/// an absent contract total fee bound and preserves an explicit value,
-/// including zero.
+/// First enablement and incomplete bindings receive the full identity. Rotation
+/// preserves fully bound hosts. Only legacy mainnet may omit the table; protected
+/// testnet requires an explicit matching chain. Existing caps, including zero,
+/// survive; missing caps receive the established provisioning constants.
 fn rewrite_policy(
     body: &toml_edit::DocumentMut,
     name: &str,
@@ -1174,7 +1289,10 @@ fn rewrite_policy(
     oracle_host: &str,
     digest: &str,
     rotate: bool,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
 ) -> Result<String, Failure> {
+    let table_key =
+        validate_protection_table(body, requirements)?.unwrap_or(LEGACY_PROTECTIONS_TABLE);
     let mut body = body.clone();
     if !matches!(
         body.get("version").and_then(toml_edit::Item::as_integer),
@@ -1191,12 +1309,6 @@ fn rewrite_policy(
         body["contract_transfer_max_fee_stroops"] =
             toml_edit::value(i64::from(DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS));
     }
-    let table_key = protections_table_key(&body)
-        .map_err(|error| match error {
-            PolicyError::PolicyFileParseFailed { detail } => precondition(detail),
-            other => precondition(other.to_string()),
-        })?
-        .unwrap_or(LEGACY_PROTECTIONS_TABLE);
     let bound = body
         .get(table_key)
         .and_then(toml_edit::Item::as_table_like)
@@ -1263,6 +1375,29 @@ mod tests {
     };
     use stellar_agent_test_support::keyring_mock;
     const FULL: &str = include_str!("../../../../stellar-agent-core/tests/fixtures/policy-v2.toml");
+
+    fn rewrite_policy(
+        body: &toml_edit::DocumentMut,
+        name: &str,
+        host: &str,
+        oracle: &str,
+        digest: &str,
+        rotate: bool,
+    ) -> Result<String, Failure> {
+        super::rewrite_policy(
+            body,
+            name,
+            host,
+            oracle,
+            digest,
+            rotate,
+            stellar_agent_core::profile::ProtectionRequirements::derive(
+                stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                None,
+            )
+            .unwrap(),
+        )
+    }
     /// The oracle host of the fixture profile's oracle URL.
     const ORACLE: &str = "oracle.example.invalid";
 
@@ -1349,6 +1484,7 @@ mod tests {
             .protections(ProtectionSetting::MainnetEquivalent)
             .build();
         loader::save_to_dir("protected-op", &profile, &sandbox.path().join("profiles")).unwrap();
+        let _backend = keyring_backend_env(Some("headless"), Some("fixture"));
         for (check, state, rotate) in [
             (false, false, false),
             (true, false, false),
@@ -1374,7 +1510,7 @@ mod tests {
             assert_eq!(result, 1);
             assert_eq!(
                 output[0]["error"]["code"],
-                "profile.enable_mainnet_not_mainnet"
+                "network.mainnet_keyring_backend_unsupported"
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert_eq!(
@@ -2344,6 +2480,10 @@ mod tests {
                 fixture.args.rotate = rotate;
                 let (code, detail) = fixture.run().unwrap_err();
                 assert_eq!(code, "policy.pin_absent", "{missing}, {rotate}: {detail}");
+                if missing == "pin" {
+                    assert!(detail.contains("profile enable-protections --profile operator"));
+                    assert!(detail.contains("alias enable-mainnet"));
+                }
                 assert!(
                     detail.contains(&fixture.nonce_ref().account),
                     "{missing}, {rotate}: {detail}"
@@ -2861,7 +3001,15 @@ mod tests {
                     Some("profile.mainnet_enablement_invalid: merged_oracle_host")
                 );
             } else {
-                assert_eq!(failed, ["oracle_provider_url"], "{gap:?}: {output}");
+                assert_eq!(
+                    failed,
+                    ["enablement", "oracle_provider_url"],
+                    "{gap:?}: {output}"
+                );
+                assert_eq!(
+                    check_of(&output, "enablement").1.as_deref(),
+                    Some(gap.text())
+                );
             }
             assert_eq!(std::fs::read(fixture.path()).unwrap(), file, "{gap:?}");
             assert_eq!(get(&fixture.nonce_ref()), nonce, "{gap:?}");
@@ -3338,7 +3486,7 @@ mod tests {
                 "chain_id" => NOT_MAINNET,
                 "disk_chain" => (
                     "profile.enable_mainnet_precondition",
-                    "chain_id: on-disk and merged chain_id differ",
+                    "stored and supplied protection requirements differ",
                 ),
                 "rpc_url" => (
                     "profile.enable_mainnet_precondition",
@@ -3469,13 +3617,13 @@ mod tests {
             (
                 Some("default".to_owned()),
                 "profile.enable_mainnet_default_refused",
-                "profile 'default' cannot be enabled for mainnet; pass a dedicated named profile \
+                "profile 'default' cannot be enabled for protections; pass a dedicated named profile \
                  with --profile <name>",
             ),
             (
                 Some("testnet-msg".to_owned()),
                 "profile.enable_mainnet_not_mainnet",
-                "the profile's chain_id must be stellar:mainnet",
+                "enablement requires a protected profile",
             ),
         ];
         for (profile, expected_code, expected_message) in cases {
@@ -3525,7 +3673,7 @@ mod tests {
             default_err,
             (
                 "profile.enable_mainnet_default_refused",
-                "profile 'default' cannot be enabled for mainnet; pass a dedicated named profile \
+                "profile 'default' cannot be enabled for protections; pass a dedicated named profile \
                  with --profile <name>"
                     .to_owned()
             )
@@ -3536,7 +3684,7 @@ mod tests {
             fixture.run().unwrap_err(),
             (
                 "profile.enable_mainnet_not_mainnet",
-                "the profile's chain_id must be stellar:mainnet".to_owned()
+                "enablement requires a protected profile".to_owned()
             )
         );
 
@@ -4075,7 +4223,7 @@ mod tests {
         assert!(preview.get("plan").is_none(), "{preview}");
         let summary = &preview["spending_summary"];
         assert_eq!(summary["authority_status"], "requires_signature");
-        assert_eq!(summary["fee_cap_status"], "signed");
+        assert_eq!(summary["fee_cap_status"], "planned");
         let rewritten = std::fs::read_to_string(fixture.path())
             .unwrap()
             .parse::<toml_edit::DocumentMut>()
@@ -5215,8 +5363,746 @@ mod tests {
         (fixture, home)
     }
 
+    fn protected_fixture() -> Fixture {
+        keyring_mock::install().unwrap();
+        let base = Fixture::profile();
+        let profile = Profile::builder_testnet_named(
+            "operator",
+            &base.mcp_signer_default.service,
+            &base.mcp_signer_default.account,
+            &base.mcp_nonce_key_alias.service,
+            &base.mcp_nonce_key_alias.account,
+        )
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .rpc_url(base.rpc_url.clone())
+        .oracle_provider_url(base.oracle_provider_url.clone())
+        .primary_provider(base.providers.as_ref().unwrap().primary.clone())
+        .oracle_provider(base.providers.as_ref().unwrap().oracle.clone())
+        .build();
+        let fixture = Fixture::seeded(profile);
+        let mut body: toml_edit::DocumentMut = unbound_body(false)
+            .replace("stellar:mainnet", "stellar:testnet")
+            .parse()
+            .unwrap();
+        body["mainnet"]["chain"] = toml_edit::value("stellar:testnet");
+        fixture.sign(&body.to_string());
+        fixture
+    }
+
+    #[test]
+    #[serial]
+    fn protected_enablement_modes_admit_before_backend_effects() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for mode in ["enable", "rotate", "check", "state"] {
+            let mut fixture = protected_fixture();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.dir.path());
+            fixture.args.rotate = mode == "rotate";
+            fixture.args.check = mode == "check";
+            fixture.args.state = mode == "state";
+            let initialized = std::cell::Cell::new(false);
+            render::take_rendered_for_test();
+            assert_eq!(
+                run_with_keyring(&fixture.args, || {
+                    initialized.set(true);
+                    Err(stellar_agent_core::WalletError::Validation(
+                        stellar_agent_core::ValidationError::MainnetEnablementInvalid {
+                            binding: "test_backend",
+                        },
+                    ))
+                }),
+                1
+            );
+            assert!(
+                initialized.get(),
+                "{mode} must admit protected testnet before initializing"
+            );
+            assert!(
+                render::take_rendered_for_test()[0]["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("test_backend")
+            );
+            let result = fixture.run().unwrap();
+            if mode == "state" {
+                assert_eq!(result["state"], "absent");
+            }
+            if mode == "check" || mode == "state" {
+                assert!(result.get("next").is_none());
+            }
+            let path = fixture.dir.path().join("profiles/operator.toml");
+            let mut stored: toml_edit::DocumentMut =
+                std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            let original = stored.to_string();
+            let path_for_hook = path.clone();
+            let original_for_hook = original.clone();
+            BEFORE_ADMISSION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let mut changed: toml_edit::DocumentMut = original_for_hook.parse().unwrap();
+                    changed["protections"] = toml_edit::value("standard");
+                    changed["version"] = toml_edit::value(2);
+                    std::fs::write(path_for_hook, changed.to_string()).unwrap();
+                }))
+            });
+            render::take_rendered_for_test();
+            initialized.set(false);
+            assert_eq!(
+                run_with_keyring(&fixture.args, || {
+                    initialized.set(true);
+                    Ok(())
+                }),
+                1
+            );
+            assert!(!initialized.get(), "scope drift initialized backend");
+            assert!(
+                render::take_rendered_for_test()[0]["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("stored and supplied protection requirements differ")
+            );
+            std::fs::write(&path, &original).unwrap();
+            stored["policy_owner_key_id"]["service"] =
+                toml_edit::value(KeyringEntryRef::default_owner_key("foreign").service);
+            std::fs::write(&path, stored.to_string()).unwrap();
+            let before = persisted(&fixture);
+            assert_eq!(fixture.run().unwrap_err().0, "profile.name_mismatch");
+            assert_eq!(persisted(&fixture), before);
+            stored = original.parse().unwrap();
+            stored["protections"] = toml_edit::value("standard");
+            stored["version"] = toml_edit::value(2);
+            std::fs::write(path, stored.to_string()).unwrap();
+            let before = persisted(&fixture);
+            assert_eq!(
+                fixture.run().unwrap_err().0,
+                "profile.enable_mainnet_precondition"
+            );
+            assert_eq!(persisted(&fixture), before);
+            assert_eq!(
+                run_with_keyring(&fixture.args, || panic!(
+                    "standard profile initialized backend"
+                )),
+                1
+            );
+        }
+    }
+
+    thread_local! {
+        pub(super) static BEFORE_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    #[serial]
+    fn protected_enablement_keeps_actual_chain_and_write_order() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for alias in ["mainnet", "protections"] {
+            let mut fixture = protected_fixture();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.dir.path());
+            if alias == "protections" {
+                let mut doc: toml_edit::DocumentMut = std::fs::read_to_string(fixture.path())
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let table = doc.remove("mainnet").unwrap();
+                doc[alias] = table;
+                fixture.sign(&doc.to_string());
+            }
+            let result = fixture
+                .run_with(
+                    |audit| {
+                        assert!(get(&fixture.nonce_ref()).is_none());
+                        assert!(matches!(fixture.pin(), PinState::Present(_)));
+                        assert_eq!(
+                            serde_json::to_value(audit).unwrap()["chain_id"],
+                            "stellar:testnet"
+                        );
+                        Ok(())
+                    },
+                    |path, text| {
+                        assert!(get(&fixture.nonce_ref()).is_some());
+                        atomic_write_string(path, text)
+                    },
+                )
+                .unwrap();
+            assert_eq!(result["policy_needs_signature"], true);
+            let next = result["next"].to_string();
+            assert!(next.contains("profile.protected_writes_unavailable"));
+            assert!(!next.contains("build with mainnet-write"));
+            let bound: toml_edit::DocumentMut = std::fs::read_to_string(fixture.path())
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(bound[alias]["chain"].as_str(), Some("stellar:testnet"));
+            let mut draft = bound.clone();
+            draft[alias]
+                .as_table_like_mut()
+                .unwrap()
+                .remove("approval_credentials");
+            let hints = next_steps("operator", &fixture.profile, &draft, false).join("\n");
+            assert!(hints.contains(&format!("[{alias}].approval_credentials")));
+            assert!(!hints.contains("profile sign-policy"));
+            fixture.args.rotate = true;
+            for chain in [
+                None,
+                Some(toml_edit::value("stellar:mainnet")),
+                Some(toml_edit::value(7)),
+            ] {
+                let mut invalid = bound.clone();
+                invalid[alias].as_table_like_mut().unwrap().remove("chain");
+                if let Some(chain) = chain {
+                    invalid[alias]["chain"] = chain;
+                }
+                std::fs::write(fixture.path(), invalid.to_string()).unwrap();
+                let before = persisted(&fixture);
+                fixture.preview.borrow_mut().clear();
+                assert!(fixture.run().is_err());
+                assert!(fixture.preview.borrow().is_empty());
+                assert_eq!(before, persisted(&fixture));
+            }
+            assert!(
+                super::rewrite_policy(
+                    &"version = 2\n".parse::<toml_edit::DocumentMut>().unwrap(),
+                    "operator",
+                    "rpc.example.invalid",
+                    ORACLE,
+                    &"2".repeat(64),
+                    true,
+                    fixture.profile.protection_requirements()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn protected_enablement_rechecks_scope_after_preview() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let fixture = protected_fixture();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.dir.path());
+        let policy = std::fs::read(fixture.path()).unwrap();
+        changed_during_preview(
+            &fixture,
+            || {
+                let path = fixture.dir.path().join("profiles/operator.toml");
+                let mut stored: toml_edit::DocumentMut =
+                    std::fs::read_to_string(&path).unwrap().parse().unwrap();
+                stored["protections"] = toml_edit::value("standard");
+                stored["version"] = toml_edit::value(2);
+                std::fs::write(path, stored.to_string()).unwrap();
+            },
+            "stored and supplied protection requirements differ",
+        );
+        assert_eq!(std::fs::read(fixture.path()).unwrap(), policy);
+        assert_eq!(fixture.pin(), PinState::Absent);
+        assert!(get(&fixture.nonce_ref()).is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn protected_enablement_rechecks_oracle_after_preview() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let fixture = protected_fixture();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.dir.path());
+        let policy = std::fs::read(fixture.path()).unwrap();
+        let mut writer = AtPreview {
+            bytes: Vec::new(),
+            action: Some(|| {
+                let path = fixture.dir.path().join("profiles/operator.toml");
+                let mut stored: toml_edit::DocumentMut =
+                    std::fs::read_to_string(&path).unwrap().parse().unwrap();
+                stored["oracle_provider_url"] =
+                    toml_edit::value("https://oracle.example.invalid/changed");
+                std::fs::write(path, stored.to_string()).unwrap();
+            }),
+        };
+        let result = fixture.run_into(&mut writer);
+        assert!(result.is_err(), "oracle drift must refuse before commit");
+        let failure = result.unwrap_err();
+        assert_eq!(
+            failure,
+            (
+                "profile.mainnet_enablement_invalid",
+                "profile.mainnet_enablement_invalid: oracle_provider".into()
+            )
+        );
+        let shown: serde_json::Value = serde_json::from_slice(&writer.bytes).unwrap();
+        let envelope =
+            serde_json::to_value(failure_envelope(failure.0, failure.1, Some(&shown))).unwrap();
+        assert_eq!(envelope["error"]["details"]["preview"], shown);
+        assert!(!fixture.dir.path().join("audit.jsonl").exists());
+        assert_eq!(std::fs::read(fixture.path()).unwrap(), policy);
+        assert_eq!(fixture.pin(), PinState::Absent);
+        assert!(get(&fixture.nonce_ref()).is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn protected_enablement_checks_persisted_oracle_but_state_needs_no_oracle() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for defect in ["missing", "url", "record"] {
+            let mut fixture = protected_fixture();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.dir.path());
+            let path = fixture.dir.path().join("profiles/operator.toml");
+            let mut stored: toml_edit::DocumentMut =
+                std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            match defect {
+                "missing" => {
+                    stored.remove("oracle_provider_url");
+                    stored["providers"]
+                        .as_table_like_mut()
+                        .unwrap()
+                        .remove("oracle");
+                }
+                "url" => {
+                    stored["oracle_provider_url"] = toml_edit::value(format!(
+                        "{}/different",
+                        fixture.profile.oracle_provider_url.as_ref().unwrap()
+                    ));
+                }
+                _ => {
+                    stored["providers"]["oracle"]["operator"] =
+                        toml_edit::value("Different independent operator");
+                }
+            }
+            std::fs::write(path, stored.to_string()).unwrap();
+            let before = persisted(&fixture);
+            assert!(fixture.run().is_err(), "{defect}");
+            fixture.args.rotate = true;
+            assert!(fixture.run().is_err(), "{defect}");
+            fixture.args.rotate = false;
+            fixture.args.check = true;
+            assert_eq!(fixture.run().unwrap()["valid"], false, "{defect}");
+            fixture.args.check = false;
+            fixture.args.state = true;
+            assert_eq!(fixture.run().unwrap()["state"], "absent", "{defect}");
+            assert_eq!(persisted(&fixture), before);
+        }
+    }
+
+    #[test]
+    fn neutral_enablement_alias_preserves_dispatch_and_preview_order() {
+        use clap::Parser;
+        for spelling in ["enable-protections", "enable-mainnet"] {
+            let parsed = crate::Cli::try_parse_from([
+                "stellar-agent",
+                "profile",
+                spelling,
+                "--profile",
+                "operator",
+            ])
+            .unwrap();
+            assert!(crate::defers_startup_advisory(&parsed.command));
+            assert_eq!(parsed.command.profile_flag(), Some("operator"));
+            assert!(matches!(
+                parsed.command,
+                crate::Commands::Profile(super::super::ProfileArgs {
+                    subcommand: super::super::ProfileSubcommand::EnableProtections(_),
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn protected_provisioning_cycle_keeps_runtime_writes_latched() {
+        use clap::Parser;
+        use stellar_agent_core::approval::{MainnetApprovalAuthority, PendingApprovalStore};
+        use stellar_agent_test_support::env_guard::ScopedEnvVar;
+        async fn public_routes(profile: &Profile, name: &str, nonce: &str) {
+            let sends = stellar_agent_network::client::send_attempts_on_this_thread();
+            let account = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
+            let parsed = crate::Cli::try_parse_from([
+                "stellar-agent",
+                "pay",
+                &account,
+                "1 XLM",
+                "--profile",
+                name,
+                "--source",
+                &account,
+                "--secret-env",
+                "PROVISION_AGENT_SEED",
+            ])
+            .unwrap();
+            let crate::Commands::Pay(args) = parsed.command else {
+                panic!("pay command")
+            };
+            let directory = stellar_agent_core::profile::schema::default_profile_dir().unwrap();
+            let state_root = directory.parent().unwrap();
+            let before = crate::common::test_support::tree(state_root);
+            render::take_rendered_for_test();
+            assert_eq!(crate::commands::pay::run(&args).await, 1);
+            assert_eq!(
+                render::take_rendered_for_test()[0]["error"]["code"],
+                "profile.protected_writes_unavailable"
+            );
+            let parsed = crate::Cli::try_parse_from([
+                "stellar-agent",
+                "approve",
+                "status",
+                nonce,
+                "--profile",
+                name,
+            ])
+            .unwrap();
+            let crate::Commands::Approve(args) = parsed.command else {
+                panic!("approval command")
+            };
+            render::take_rendered_for_test();
+            assert_eq!(crate::commands::approve::dispatch(args).await, 0);
+            assert_eq!(render::take_rendered_for_test()[0]["ok"], true);
+
+            use stellar_agent_mcp::transport::{BoundedTransport, build_selected_server, serve_on};
+            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+            let server = build_selected_server(
+                profile.clone(),
+                ProfileNameSource::Flag,
+                BindingCheck::Enforce,
+            )
+            .unwrap();
+            let (client, server_io) = tokio::io::duplex(64 * 1024);
+            let (server_read, server_write) = tokio::io::split(server_io);
+            let serve = serve_on(server, BoundedTransport::over(server_read, server_write));
+            let client = async {
+                let (read, mut write) = tokio::io::split(client);
+                let mut lines = BufReader::new(read).lines();
+                let mut requests = vec![
+                    serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"provisioning-test","version":"0"}}}),
+                ];
+                for (i, tool) in [
+                    "stellar_pay",
+                    "stellar_x402_create_payment",
+                    "stellar_toolset_invoke",
+                    "stellar_approval_status",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    requests.push(serde_json::json!({"jsonrpc":"2.0","id":i+2,"method":"tools/call","params":{"name":tool,"arguments": if tool == "stellar_approval_status" { serde_json::json!({"approval_id":nonce}) } else { serde_json::json!({}) }}}));
+                }
+                for request in requests {
+                    let mut bytes = serde_json::to_vec(&request).unwrap();
+                    bytes.push(b'\n');
+                    write.write_all(&bytes).await.unwrap();
+                    let response = loop {
+                        let response: serde_json::Value =
+                            serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
+                                .unwrap();
+                        if response["id"] == request["id"] {
+                            break response;
+                        }
+                    };
+                    if request["id"] == 1 {
+                        assert!(response.get("result").is_some(), "{response}");
+                        write
+                            .write_all(
+                                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                            )
+                            .await
+                            .unwrap();
+                    } else {
+                        let envelope: serde_json::Value = serde_json::from_str(
+                            response["result"]["content"][0]["text"].as_str().unwrap(),
+                        )
+                        .unwrap();
+                        if request["params"]["name"] == "stellar_approval_status" {
+                            assert_eq!(envelope["ok"], true, "{envelope}");
+                        } else {
+                            assert_eq!(
+                                envelope["error"]["code"], "profile.protected_writes_unavailable",
+                                "{response}"
+                            );
+                        }
+                    }
+                }
+            };
+            let (served, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::join!(serve, client)
+            })
+            .await
+            .unwrap();
+            served.unwrap();
+            assert_eq!(crate::common::test_support::tree(state_root), before);
+            assert_eq!(
+                stellar_agent_network::client::send_attempts_on_this_thread(),
+                sends
+            );
+        }
+        async fn command(args: &[&str]) -> serde_json::Value {
+            let parsed = crate::Cli::try_parse_from(
+                std::iter::once("stellar-agent").chain(args.iter().copied()),
+            )
+            .unwrap();
+            let crate::Commands::Profile(args) = parsed.command else {
+                panic!("profile command")
+            };
+            crate::common::render::take_rendered_for_test();
+            let code = crate::commands::profile::run(&args).await;
+            let output = crate::common::render::take_rendered_for_test();
+            assert_eq!(code, 0, "{args:?}: {output:?}");
+            output
+                .first()
+                .map_or(serde_json::Value::Null, |row| row["data"].clone())
+        }
+        for remote in [false, true] {
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            let name = if remote {
+                "cycle-remote"
+            } else {
+                "cycle-local"
+            };
+            let (owner, _, _) = super::super::sign_policy::tests::seed_material([11; 32]);
+            let (signer, _, signer_address) =
+                super::super::sign_policy::tests::seed_material([12; 32]);
+            let signer_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reads = signer_reads.clone();
+            keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+                &format!("stellar-agent-signer-{name}"),
+                &signer_address,
+                Arc::new(move || {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }),
+            )])
+            .unwrap();
+            let _owner = ScopedEnvVar::new("PROVISION_OWNER_SEED", Some(owner.as_ref()));
+            let _signer = ScopedEnvVar::new("PROVISION_AGENT_SEED", Some(signer.as_ref()));
+            let _tty = crate::common::tty::tests::test_tty(false, false);
+            command(&[
+                "profile",
+                "init",
+                "--profile",
+                name,
+                "--protections",
+                "mainnet-equivalent",
+                "--rpc-url",
+                "https://rpc.example.invalid",
+                "--asset",
+                "XLM",
+                "--tolerated-loss",
+                "10",
+                "--typical-payment",
+                "1",
+                "--unlisted-budget",
+                "no",
+            ])
+            .await;
+            let directory = loader::default_profile_dir().unwrap();
+            let mut profile =
+                loader::load_from_dir_without_overlays(name, &directory, None).unwrap();
+            profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
+            stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
+            loader::save_to_dir(name, &profile, &directory).unwrap();
+            command(&["profile", "rotate-audit-key", name]).await;
+            command(&[
+                "profile",
+                "enroll-signer",
+                "--profile",
+                name,
+                "--secret-env",
+                "PROVISION_AGENT_SEED",
+            ])
+            .await;
+            command(&[
+                "profile",
+                "enroll-owner-key",
+                "--profile",
+                name,
+                "--secret-env",
+                "PROVISION_OWNER_SEED",
+            ])
+            .await;
+            command(&[
+                "profile",
+                "bind-signer",
+                "--profile",
+                name,
+                "--owner-secret-env",
+                "PROVISION_OWNER_SEED",
+            ])
+            .await;
+            command(&["profile", "rotate-attestation-key", name]).await;
+            command(&["profile", "rotate-nonce-key", name]).await;
+            let mut profile =
+                loader::load_from_dir_without_overlays(name, &directory, None).unwrap();
+            let exported = crate::commands::approve::credential::tests::enroll_profile(
+                name,
+                &mut profile,
+                remote,
+            )
+            .await;
+            let path = loader::default_policy_dir()
+                .unwrap()
+                .join(format!("{name}.toml"));
+            let mut doc: toml_edit::DocumentMut =
+                std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            let mut entries: toml_edit::DocumentMut = format!(
+                "entries = [{}]",
+                exported["policy_entry_toml"].as_str().unwrap()
+            )
+            .parse()
+            .unwrap();
+            doc["protections"]["approval_credentials"] = entries.remove("entries").unwrap();
+            doc["protections"]["classic_max_fee_per_op_stroops"] = toml_edit::value(10000);
+            std::fs::write(&path, doc.to_string()).unwrap();
+            command(&[
+                "profile",
+                "sign-policy",
+                "--profile",
+                name,
+                "--secret-env",
+                "PROVISION_OWNER_SEED",
+            ])
+            .await;
+            command(&["profile", "enable-protections", "--profile", name]).await;
+            command(&[
+                "profile",
+                "sign-policy",
+                "--profile",
+                name,
+                "--secret-env",
+                "PROVISION_OWNER_SEED",
+            ])
+            .await;
+            let authority = MainnetApprovalAuthority::for_profile(name).unwrap();
+            let current = authority.load_current().unwrap();
+            assert_eq!(
+                current.policy().checked_requirements(),
+                Some(profile.protection_requirements())
+            );
+            assert_eq!(
+                command(&["profile", "enable-mainnet", "--profile", name, "--check"]).await["valid"],
+                true
+            );
+            crate::commands::smart_account::common::open_audit_writer(
+                &profile,
+                crate::common::profile_access::ProfileOrigin::Persisted,
+                name,
+            )
+            .unwrap()
+            .0
+            .lock()
+            .unwrap()
+            .initialize_consent_evidence()
+            .unwrap();
+            let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
+            let destination = stellar_strkey::ed25519::PublicKey([2; 32]).to_string();
+            let entry = stellar_agent_core::approval::fixtures::payment_pending(
+                &source,
+                &destination,
+                "XLM",
+                10,
+                None,
+                100,
+                1,
+                stellar_agent_core::approval::process_uid_for_attestation().unwrap(),
+                60_000,
+            );
+            crate::common::approval_fixture::open_record(name, &profile, &entry);
+            let store_path = crate::commands::approve::approval_store_dir()
+                .unwrap()
+                .join(format!("{name}.toml"));
+            PendingApprovalStore::open(store_path.clone())
+                .unwrap()
+                .insert(entry.clone(), entry.created_at_unix_ms)
+                .unwrap();
+            let invoke = || {
+                crate::commands::approve::run::run(crate::commands::approve::run::RunArgs {
+                    id: Some(entry.approval_nonce.clone()),
+                    profile: Some(name.into()),
+                    yes: false,
+                    open_by_operator: false,
+                })
+            };
+            if remote {
+                crate::common::mainnet_presence::bound_listener::take();
+                let browser = async {
+                    let address = loop {
+                        if let Some(address) =
+                            crate::common::mainnet_presence::bound_listener::take()
+                        {
+                            break address;
+                        }
+                        tokio::task::yield_now().await;
+                    };
+                    let mut browser = crate::common::remote_consent_fixture::Browser::new(address);
+                    browser.login().await;
+                    browser.consent(&entry.approval_nonce).await;
+                };
+                let (code, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    tokio::join!(invoke(), browser)
+                })
+                .await
+                .unwrap();
+                assert_eq!(code, 0);
+            } else {
+                let _driver = crate::common::mainnet_presence::listener_driver::install(5);
+                assert_eq!(invoke().await, 0);
+            }
+            let pending = PendingApprovalStore::open(store_path).unwrap();
+            assert_eq!(
+                pending
+                    .get(&entry.approval_nonce)
+                    .unwrap()
+                    .attestation_version,
+                5
+            );
+            drop(pending);
+            let status = stellar_agent_network::policy_state::ApprovalStatus::new(
+                &PersistedWindowStore::for_profile(name),
+                &profile,
+            )
+            .find_by_nonce(&entry.approval_nonce)
+            .unwrap()
+            .unwrap();
+            assert!(status.record.consent.is_some());
+            render::take_rendered_for_test();
+            assert_eq!(
+                invoke().await,
+                1,
+                "repeat approve refuses an already attested consent"
+            );
+            let repeated = render::take_rendered_for_test();
+            assert_eq!(repeated.len(), 1, "{repeated:?}");
+            assert_eq!(
+                repeated[0]["error"]["code"], "approval.already_attested",
+                "{repeated:?}"
+            );
+            let after_repeat = stellar_agent_network::policy_state::ApprovalStatus::new(
+                &PersistedWindowStore::for_profile(name),
+                &profile,
+            )
+            .find_by_nonce(&entry.approval_nonce)
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                after_repeat.record, status.record,
+                "repeat preserves the same committed consent"
+            );
+            let reads = signer_reads.load(std::sync::atomic::Ordering::SeqCst);
+            public_routes(&profile, name, &entry.approval_nonce).await;
+            assert_eq!(
+                signer_reads.load(std::sync::atomic::Ordering::SeqCst),
+                reads,
+                "public write refusals and status must not load a transaction signer"
+            );
+        }
+    }
+
     async fn enable_native_body(fixture: &Fixture, remote: bool) -> serde_json::Value {
-        std::fs::write(fixture.path(), unbound_body(remote)).unwrap();
+        let mut body: toml_edit::DocumentMut = unbound_body(remote)
+            .replace("stellar:mainnet", fixture.profile.chain_id.caip2_str())
+            .parse()
+            .unwrap();
+        if !fixture.profile.chain_id.is_mainnet() {
+            body["mainnet"]["chain"] = toml_edit::value(fixture.profile.chain_id.caip2_str());
+        }
+        std::fs::write(fixture.path(), body.to_string()).unwrap();
         let (status, output) =
             super::super::sign_policy::tests::native_sign(&fixture.profile, &fixture.path(), false)
                 .await;
@@ -5349,6 +6235,48 @@ mod tests {
         assert_eq!(state.unwrap()["state"], "enabled");
         assert!(matches!(fixture.pin(), PinState::Present(pin) if pin.sequence() == 8));
         assert!(get(&fixture.nonce_ref()).is_some());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn protected_enablement_inspection_is_compare_only() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for remote in [false, true] {
+            let mut fixture = protected_fixture();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.dir.path());
+            fixture.profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
+            fixture.window =
+                stellar_agent_core::profile::schema::default_policy_window_state_path_for(
+                    "operator",
+                );
+            enable_native_body(&fixture, remote).await;
+            let rebound = persisted(&fixture);
+            assert_eq!(exit_code(&check_native_body(&mut fixture)), 1);
+            assert_eq!(exit_code(&native_state(&mut fixture)), 0);
+            assert_eq!(persisted(&fixture), rebound);
+            let (code, signed) = sign_bound_body(&fixture).await;
+            assert_eq!(code, 0, "{signed}");
+            let bytes = persisted(&fixture);
+            let pin = fixture.pin();
+            let nonce = get(&fixture.nonce_ref());
+            for _ in 0..2 {
+                let check = check_native_body(&mut fixture).unwrap();
+                assert_eq!(check["valid"], true, "{check}");
+                assert!(check.get("next").is_none());
+                assert!(
+                    check["checks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["code"] == "profile.protected_writes_unavailable")
+                );
+                assert_eq!(native_state(&mut fixture).unwrap()["state"], "enabled");
+                assert_eq!(persisted(&fixture), bytes);
+                assert_eq!(fixture.pin(), pin);
+                assert_eq!(get(&fixture.nonce_ref()), nonce);
+            }
+        }
     }
     #[tokio::test]
     #[serial]

@@ -1,0 +1,5 @@
+- Allow protected testnet profile initialization, installation enablement, approval credential enrollment and signed remote consent in both builds. Runtime signing and submission remain unavailable until activation.
+- Name the installation command `profile enable-protections`, with visible compatibility alias `enable-mainnet`. Both spellings share enable, rotate, check and state modes.
+- Validate unsigned bootstrap policy scope and signed enrollment inputs before listener startup. Export credentials only after terminal confirmation; owner signing establishes consent trust.
+- Expose the existing signed-chain predicate, stored requirements parser and shared enablement oracle check for bootstrap and provisioning validation. Use the normal testnet RPC default in stored enablement views without rewriting the profile.
+- Compare stored and supplied oracle configuration during enablement and again after its preview. Keep unavailable classic fee caps unset; report a signed cap only for an integer in verified policy.
