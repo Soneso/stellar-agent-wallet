@@ -2,7 +2,7 @@
 
 use super::asset_equivalence::{assets_equivalent, pinned_asset};
 use crate::{policy::PolicyError, profile::schema::Profile};
-use toml_edit::{DocumentMut, InlineTable, Item, TableLike, Value};
+use toml_edit::{DocumentMut, Item, TableLike, Value};
 
 /// Registry tools whose value behavior is read-only, plus local reconciliation.
 pub const MAINNET_READ_ONLY_TOOLS: &[&str] = &[
@@ -332,15 +332,10 @@ pub fn evaluate(
             }
         }
     }
-    let rules: Vec<&dyn TableLike> = match doc.get("rules") {
-        Some(Item::ArrayOfTables(rules)) => rules.iter().map(|r| r as &dyn TableLike).collect(),
-        Some(Item::Value(Value::Array(rules))) => rules
-            .iter()
-            .filter_map(Value::as_inline_table)
-            .map(|r| r as &dyn TableLike)
-            .collect(),
-        _ => Vec::new(),
-    };
+    let rules: Vec<&dyn TableLike> = super::schema::indexed_tables(doc.get("rules"))
+        .into_iter()
+        .map(|(_, table)| table)
+        .collect();
     findings.body(
         Requirement::RulesEmpty,
         rules
@@ -390,15 +385,12 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
                 .and_then(Item::as_integer)
                 .is_some_and(|ttl| (1..=86_400).contains(&ttl)),
     );
-    let criteria: Vec<&InlineTable> = rule
-        .get("criteria")
-        .and_then(Item::as_array)
+    let criteria: Vec<&dyn TableLike> = super::schema::indexed_tables(rule.get("criteria"))
         .into_iter()
-        .flatten()
-        .filter_map(Value::as_inline_table)
+        .map(|(_, table)| table)
         .collect();
-    fn kind<'a>(c: &&'a InlineTable) -> &'a str {
-        c.get("kind").and_then(Value::as_str).unwrap_or("")
+    fn kind<'a>(c: &&'a dyn TableLike) -> &'a str {
+        c.get("kind").and_then(Item::as_str).unwrap_or("")
     }
     findings.rule(
         Requirement::HomeDomain,
@@ -407,7 +399,7 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
             kind(c) == "home_domain_resolved"
                 || (kind(c) == "counterparty_allowlist"
                     && c.get("kinds")
-                        .and_then(Value::as_array)
+                        .and_then(Item::as_array)
                         .is_some_and(|kinds| {
                             kinds.iter().any(|k| k.as_str() == Some("HOME_DOMAIN"))
                         }))
@@ -439,7 +431,7 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
     let assets: Vec<_> = allowlists
         .first()
         .and_then(|c| c.get("assets"))
-        .and_then(Value::as_array)
+        .and_then(Item::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
@@ -460,7 +452,7 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
         criteria.iter().any(|c| {
             kind(c) == "counterparty_allowlist"
                 && c.get("kinds")
-                    .and_then(Value::as_array)
+                    .and_then(Item::as_array)
                     .is_some_and(|kinds| {
                         kinds
                             .iter()
@@ -485,7 +477,7 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
                 && assets.iter().all(|asset| {
                     criteria.iter().any(|c| {
                         kind(c) == name
-                            && c.get("asset").and_then(Value::as_str).is_some_and(|cap| {
+                            && c.get("asset").and_then(Item::as_str).is_some_and(|cap| {
                                 assets_equivalent(asset, cap, &profile.network_passphrase)
                             })
                     })

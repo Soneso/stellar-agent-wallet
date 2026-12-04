@@ -2759,6 +2759,7 @@ impl PersistedWindowStore {
         profile: &Profile,
         capability: &LedgerWitnessCapability,
     ) -> Result<(), WindowStoreError> {
+        ChainScope::for_profile(profile)?;
         self.ensure_parent_dir()?;
         let lock = WindowStoreLock::acquire_for_with_retry(
             &self.path,
@@ -2822,6 +2823,7 @@ impl PersistedWindowStore {
     /// Verification failures remain visible to the gate's required state refresh.
     pub async fn observe_before_policy(&self, profile: &Profile) {
         let snapshot = (|| -> Result<Option<WireFile>, WindowStoreError> {
+            ChainScope::for_profile(profile)?;
             self.ensure_parent_dir()?;
             let _lock = WindowStoreLock::acquire_for_with_retry(
                 &self.path,
@@ -2965,6 +2967,7 @@ impl PersistedWindowStore {
         facts: &crate::BindFacts,
         legs: &[WindowEntry],
     ) -> Result<(), WindowStoreError> {
+        ChainScope::for_profile(profile)?;
         check_total_shape(legs)?;
         self.ensure_parent_dir()?;
         let lock = WindowStoreLock::acquire_for_with_retry(
@@ -3250,6 +3253,7 @@ impl PersistedWindowStore {
         profile: &Profile,
         unsent: UnsentReservation,
     ) -> Result<(), WindowStoreError> {
+        ChainScope::for_profile(profile)?;
         self.ensure_parent_dir()?;
         let lock = WindowStoreLock::acquire_for_with_retry(
             &self.path,
@@ -3346,6 +3350,7 @@ impl PersistedWindowStore {
         profile: &Profile,
         decision: AccountingDecision,
     ) -> Result<Option<String>, WindowStoreError> {
+        ChainScope::for_profile(profile)?;
         self.ensure_parent_dir()?;
         let lock = WindowStoreLock::acquire_for_with_retry(
             &self.path,
@@ -3781,6 +3786,7 @@ impl PersistedWindowStore {
         {
             return Err(before_mint(WindowStoreError::ResetProfileMismatch));
         }
+        ChainScope::for_profile(profile).map_err(before_mint)?;
         self.ensure_parent_dir().map_err(before_mint)?;
         let lock = WindowStoreLock::acquire_for_with_retry(
             &self.path,
@@ -4110,6 +4116,7 @@ impl PersistedWindowStore {
     /// [`WindowStoreError::ChainUnverifiable`] refuses incomplete authenticated scope.
     /// Generation, version, and keyring errors also refuse before writing.
     pub fn resign(&self, profile: &Profile, new_key: &[u8; 32]) -> Result<(), WindowStoreError> {
+        ChainScope::for_profile(profile)?;
         self.ensure_parent_dir()?;
         let _lock = WindowStoreLock::acquire_for_with_retry(
             &self.path,
@@ -4155,6 +4162,7 @@ impl PersistedWindowStore {
         profile: &Profile,
         mutate: impl FnOnce(&mut WireFile) -> Result<bool, WindowStoreError>,
     ) -> Result<(), WindowStoreError> {
+        ChainScope::for_profile(profile)?;
         self.ensure_parent_dir()?;
         let lock = WindowStoreLock::acquire_for_with_retry(
             &self.path,
@@ -28362,6 +28370,394 @@ mod tests {
                 after_floor.version, WIRE_VERSION_OPERATION_PROVENANCE,
                 "reset must not downgrade a version-20 file even without an operations section"
             );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn direct_store_operations_validate_chain_scope_before_effects() {
+        assert_direct_store_validates_chain_scope_before_effects(None).await;
+    }
+
+    macro_rules! scope_validation_test {
+        ($name:ident, $operation:literal) => {
+            #[tokio::test]
+            #[serial_test::serial(keyring)]
+            #[serial_test::serial(mainnet_clock)]
+            #[serial_test::serial]
+            async fn $name() {
+                assert_direct_store_validates_chain_scope_before_effects(Some($operation)).await;
+            }
+        };
+    }
+
+    scope_validation_test!(
+        scope_before_observe_signed_intents,
+        "observe_signed_intents"
+    );
+    scope_validation_test!(scope_before_observe_policy, "observe_before_policy");
+    scope_validation_test!(scope_before_bind_signed_intent, "bind_signed_intent");
+    scope_validation_test!(scope_before_release_unsent, "release_unsent");
+    scope_validation_test!(
+        scope_before_accounting_decision,
+        "apply_accounting_decision"
+    );
+    scope_validation_test!(scope_before_reset, "reset");
+    scope_validation_test!(scope_before_resign, "resign");
+    scope_validation_test!(scope_before_rewrite_records, "rewrite_records");
+
+    async fn assert_direct_store_validates_chain_scope_before_effects(selected: Option<&str>) {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use stellar_agent_test_support::keyring_mock::{self, DefaultStoreGuard};
+
+        #[derive(Debug)]
+        struct Counters {
+            builds: AtomicUsize,
+            reads: AtomicUsize,
+            writes: AtomicUsize,
+        }
+        impl Counters {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    builds: AtomicUsize::new(0),
+                    reads: AtomicUsize::new(0),
+                    writes: AtomicUsize::new(0),
+                })
+            }
+            fn totals(&self) -> (usize, usize, usize) {
+                (
+                    self.builds.load(Ordering::SeqCst),
+                    self.reads.load(Ordering::SeqCst),
+                    self.writes.load(Ordering::SeqCst),
+                )
+            }
+        }
+
+        #[derive(Debug)]
+        struct CountingCred {
+            entry: keyring_core::Entry,
+            counters: Arc<Counters>,
+        }
+        impl keyring_core::api::CredentialApi for CountingCred {
+            fn set_secret(&self, secret: &[u8]) -> keyring_core::Result<()> {
+                self.counters.writes.fetch_add(1, Ordering::SeqCst);
+                self.entry.set_secret(secret)
+            }
+            fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
+                self.counters.reads.fetch_add(1, Ordering::SeqCst);
+                self.entry.get_secret()
+            }
+            fn update_attributes(
+                &self,
+                attributes: &std::collections::HashMap<&str, &str>,
+            ) -> keyring_core::Result<()> {
+                self.counters.writes.fetch_add(1, Ordering::SeqCst);
+                self.entry.update_attributes(attributes)
+            }
+            fn delete_credential(&self) -> keyring_core::Result<()> {
+                self.counters.writes.fetch_add(1, Ordering::SeqCst);
+                self.entry.delete_credential()
+            }
+            fn get_credential(
+                &self,
+            ) -> keyring_core::Result<Option<Arc<keyring_core::api::Credential>>> {
+                Ok(None)
+            }
+            fn get_specifiers(&self) -> Option<(String, String)> {
+                self.entry.get_specifiers()
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        #[derive(Debug)]
+        struct CountingStore {
+            inner: Arc<keyring_core::CredentialStore>,
+            counters: Arc<Counters>,
+        }
+        impl keyring_core::api::CredentialStoreApi for CountingStore {
+            fn vendor(&self) -> String {
+                self.inner.vendor()
+            }
+            fn id(&self) -> String {
+                self.inner.id()
+            }
+            fn build(
+                &self,
+                service: &str,
+                user: &str,
+                modifiers: Option<&std::collections::HashMap<&str, &str>>,
+            ) -> keyring_core::Result<keyring_core::Entry> {
+                self.counters.builds.fetch_add(1, Ordering::SeqCst);
+                let entry = self.inner.build(service, user, modifiers)?;
+                Ok(keyring_core::Entry::new_with_credential(Arc::new(
+                    CountingCred {
+                        entry,
+                        counters: Arc::clone(&self.counters),
+                    },
+                )))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+            let mut out = BTreeMap::new();
+            fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+                if !dir.exists() {
+                    return;
+                }
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    let rel = path.strip_prefix(base).unwrap().to_path_buf();
+                    if path.is_dir() {
+                        out.insert(rel, None);
+                        walk(base, &path, out);
+                    } else {
+                        out.insert(rel, Some(std::fs::read(&path).unwrap()));
+                    }
+                }
+            }
+            walk(root, root, &mut out);
+            out
+        }
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        keyring_mock::install().unwrap();
+
+        let valid = Profile::builder_testnet_named(
+            "scope-guard",
+            "stellar-agent-signer-scope-guard",
+            "default",
+            "stellar-agent-nonce-scope-guard",
+            "default",
+        )
+        .build();
+        let mut invalid = valid.clone();
+        invalid.network_passphrase = Caip2::Mainnet.network_passphrase().to_owned();
+
+        let now = now_ms().unwrap();
+        let instant = tokio::time::Instant::now();
+        let capability = LedgerWitnessCapability::for_test(
+            ChainScope::for_chain(Caip2::Testnet),
+            [
+                "https://primary.example.invalid",
+                "https://secondary.example.invalid",
+            ],
+            [100, 100],
+            [instant, instant],
+            [now, now],
+            instant + std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        let contract = stellar_strkey::Contract([5; 32]).to_string();
+        let envelope = crate::signing::ledger_witness::operation_state_envelope(
+            &contract,
+            &[7; 32],
+            Caip2::Testnet.network_passphrase(),
+        )
+        .unwrap();
+        let bind_facts =
+            crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                .unwrap();
+
+        let entry = WindowEntry::new(
+            StateKey::new("scope-guard", 1, "native", 86_400),
+            now,
+            50,
+            WindowLimit::Amount {
+                asset: "native".to_owned(),
+                window: "1d".to_owned(),
+                max_stroops: 1_000,
+            },
+        );
+        let hold = SubmissionHold {
+            destinations: PaymentDestinations::None,
+            chain_scope: ChainScope::for_chain(Caip2::Testnet),
+            submission_anchor: None,
+            id: "11".repeat(32),
+            tx_hash: "22".repeat(32),
+            source: stellar_strkey::ed25519::PublicKey([1; 32])
+                .to_string()
+                .as_str()
+                .to_owned(),
+            sequence: 1,
+            max_time: (now / 1_000) + 600,
+            pending_since_ms: now,
+            submission_ledger: 100,
+            operator_required: false,
+        };
+
+        let cases = [
+            "observe_signed_intents",
+            "observe_before_policy",
+            "bind_signed_intent",
+            "release_unsent",
+            "apply_accounting_decision",
+            "reset",
+            "resign",
+            "rewrite_records",
+        ];
+
+        for existing_store in [false, true] {
+            for case in cases {
+                if selected.is_some_and(|selected| selected != case) {
+                    continue;
+                }
+                keyring_mock::install().unwrap();
+                let root = tempfile::TempDir::new().unwrap();
+                // Build valid capabilities before installing the counting guard.
+                let seed_dir = tempfile::TempDir::new().unwrap();
+                let target_path = if existing_store {
+                    root.path().join("window")
+                } else {
+                    root.path().join("absent").join("nested").join("window")
+                };
+                let store = PersistedWindowStore::at_path(target_path.clone());
+                let seed_store = if existing_store {
+                    PersistedWindowStore::at_path(target_path.clone())
+                } else {
+                    PersistedWindowStore::at_path(seed_dir.path().join("seed-window"))
+                };
+                let (_, unsent) = seed_store
+                    .record_pending_unsent(&valid, std::slice::from_ref(&entry), &hold)
+                    .unwrap();
+                let decision = seed_store
+                    .pre_exposure_cancellation(&valid, &hold.id)
+                    .unwrap();
+                if existing_store {
+                    assert!(target_path.is_file(), "existing store must be materialized");
+                    let lock_path = stellar_agent_core::policy::state_lock::window_lock_path(
+                        &target_path,
+                        &valid.policy_window_state_key_id,
+                    );
+                    let _ = std::fs::remove_file(&lock_path);
+                } else {
+                    assert!(!root.path().join("absent").exists());
+                }
+
+                let before_tree = snapshot_tree(root.path());
+                let counters = Counters::new();
+                let _counting = DefaultStoreGuard::install(Arc::new(CountingStore {
+                    inner: keyring_core::get_default_store().unwrap(),
+                    counters: Arc::clone(&counters),
+                }));
+
+                match case {
+                    "observe_signed_intents" => {
+                        let err = store
+                            .observe_signed_intents(&invalid, &capability)
+                            .unwrap_err();
+                        assert!(
+                            matches!(err, WindowStoreError::ChainMismatch),
+                            "{case} existing={existing_store}: {err:?}"
+                        );
+                    }
+                    "observe_before_policy" => {
+                        store.observe_before_policy(&invalid).await;
+                    }
+                    "bind_signed_intent" => {
+                        let err = store
+                            .bind_signed_intent(&invalid, "intent-id", &bind_facts, &[])
+                            .unwrap_err();
+                        assert!(
+                            matches!(err, WindowStoreError::ChainMismatch),
+                            "{case} existing={existing_store}: {err:?}"
+                        );
+                    }
+                    "release_unsent" => {
+                        let err = store.release_unsent(&invalid, unsent).unwrap_err();
+                        assert!(
+                            matches!(err, WindowStoreError::ChainMismatch),
+                            "{case} existing={existing_store}: {err:?}"
+                        );
+                    }
+                    "apply_accounting_decision" => {
+                        let err = store
+                            .apply_accounting_decision(&invalid, decision)
+                            .unwrap_err();
+                        assert!(
+                            matches!(err, WindowStoreError::ChainMismatch),
+                            "{case} existing={existing_store}: {err:?}"
+                        );
+                    }
+                    "reset" => {
+                        let mut auth_called = false;
+                        let mut rec_called = false;
+                        let err = store
+                            .reset(
+                                &invalid,
+                                "scope-guard",
+                                now,
+                                "scope-test",
+                                "req-1",
+                                |_| {
+                                    auth_called = true;
+                                    Err::<ResetConsent, _>(())
+                                },
+                                |_, _| {
+                                    rec_called = true;
+                                    Ok(())
+                                },
+                            )
+                            .unwrap_err();
+                        assert!(
+                            matches!(
+                                err,
+                                ResetError::Store {
+                                    error: WindowStoreError::ChainMismatch,
+                                    minted: false,
+                                }
+                            ),
+                            "{case} existing={existing_store}: {err:?}"
+                        );
+                        assert!(!auth_called && !rec_called);
+                    }
+                    "resign" => {
+                        let result = store.resign(&invalid, &[0xaa; 32]);
+                        assert!(
+                            result.is_err(),
+                            "{case} existing={existing_store}: must refuse"
+                        );
+                        let err = result.unwrap_err();
+                        assert!(
+                            matches!(err, WindowStoreError::ChainMismatch),
+                            "{case} existing={existing_store}: {err:?}"
+                        );
+                    }
+                    "rewrite_records" => {
+                        let err = store
+                            .rewrite_records(&invalid, |_| {
+                                panic!("mutate must not run on invalid scope")
+                            })
+                            .unwrap_err();
+                        assert!(
+                            matches!(err, WindowStoreError::ChainMismatch),
+                            "{case} existing={existing_store}: {err:?}"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+
+                assert_eq!(
+                    snapshot_tree(root.path()),
+                    before_tree,
+                    "{case} existing={existing_store}: filesystem image must stay identical"
+                );
+                assert_eq!(
+                    counters.totals(),
+                    (0, 0, 0),
+                    "{case} existing={existing_store}: zero keyring builds/reads/writes allowed"
+                );
+            }
         }
     }
 }

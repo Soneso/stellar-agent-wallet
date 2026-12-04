@@ -18,8 +18,9 @@ malformed body, or drop the assignment. A hook can change the state or run a
 second claim before a call. Each case asserts the exact call list, the final
 assignees, the comments, the exit code, and a fragment of the output. Needs
 PyYAML, bash, and jq.
-With --mutations, also revert each reply guard in memory and require its
-selected cases to fail. The workflow on disk remains unchanged.
+With --mutations, revert each guard in a scratch copy and require its selected
+cases to fail, then restore identical bytes and require the cases to pass.
+The workflow on disk remains unchanged.
 """
 
 import json
@@ -152,7 +153,7 @@ if method == "GET" and path.startswith(prefix + "?"):
     items.sort(key=lambda item: item["number"], reverse=True)
     size = state["page_size"]
     pages = [items[start:start + size] for start in range(0, len(items), size)] or [[]]
-    for page in pages:
+    for page in pages if paginate else pages[:1]:
         print(json.dumps(page))
     sys.exit(0)
 
@@ -172,7 +173,8 @@ elif method == "GET" and parts[1:] == ["comments"]:
         for body in state["comments"].get(parts[0], [])
     ]
     size = state["page_size"]
-    for page in [items[start:start + size] for start in range(0, len(items), size)] or [[]]:
+    pages = [items[start:start + size] for start in range(0, len(items), size)] or [[]]
+    for page in pages if paginate else pages[:1]:
         print(json.dumps(page))
 elif method == "POST" and parts[1:] == ["assignees"]:
     if not state["drop_assignment"]:
@@ -481,7 +483,7 @@ def check_structure(workflow_path):
     return step["run"], problems
 
 
-def run_case(case, script, bindir):
+def run_case(case, script, bindir, ignore_pagination_flag=False):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
         state = {
@@ -515,6 +517,9 @@ def run_case(case, script, bindir):
             problems.append(f"exit {result.returncode}, want {case.want_rc}")
         got_calls = final["calls"]
         want_calls = case.want_calls
+        if ignore_pagination_flag:
+            got_calls = [call.replace(' --paginate', '') for call in got_calls]
+            want_calls = [call.replace(' --paginate', '') for call in want_calls]
         if got_calls != want_calls:
             problems.append("calls differ:\n          got  " + "\n               ".join(got_calls)
                             + "\n          want " + "\n               ".join(want_calls))
@@ -545,13 +550,16 @@ def run_mutations(script, bindir):
          ["mixed-case login recognizes earlier reply", "mixed-case login writes lowercase marker"]),
         ("bot login", '.user.login? == "github-actions[bot]"', "true",
          ["other bot marker does not suppress"]),
-        ("bot type", '.user.type? == "Bot"', "true",
+        ("bot type", '.user.type == "Bot"', "true",
          ["user with bot login does not suppress"]),
         ("optional user login", ".user.login?", ".user.login",
          ["non-object comment user does not suppress"]),
-        ("optional user fields", '.user.login? == "github-actions[bot]"\n          and .user.type?',
-         '.user.login == "github-actions[bot]"\n          and .user.type',
-         ["non-object comment user does not suppress"]),
+        ("issue pagination", 'gh api --paginate "repos/$GH_REPO/issues?',
+         'gh api "repos/$GH_REPO/issues?',
+         ["held issue on the second page, with a pull request and other users"]),
+        ("comment pagination", 'gh api --paginate "repos/$GH_REPO/issues/$NUMBER/comments"',
+         'gh api "repos/$GH_REPO/issues/$NUMBER/comments"',
+         ["reply on a later page suppresses duplicates"]),
         ("body type", '(.body | type == "string")', "true",
          ["null bot body does not suppress"]),
         ("marker suffix", "endswith($marker)", "contains($marker)",
@@ -588,13 +596,23 @@ def run_mutations(script, bindir):
             failures += 1
             continue
         mutant = script.replace(old, new, 1)
+        scratch = pathlib.Path(bindir) / 'take.sh'
+        scratch.write_text(mutant)
         for case_name in selected:
-            problems = run_case(cases[case_name], mutant, bindir)
+            problems = run_case(cases[case_name], scratch.read_text(), bindir, 'pagination' in name)
             if not problems:
                 print(f"FAIL  mutation {name}: {case_name} stayed green")
                 failures += 1
             else:
                 print(f"ok    mutation {name}: {case_name} turns red")
+        scratch.write_text(script)
+        for case_name in selected:
+            problems = run_case(cases[case_name], scratch.read_text(), bindir, 'pagination' in name)
+            if problems:
+                print(f"FAIL  restored {name}: {case_name}: {problems}")
+                failures += 1
+            else:
+                print(f"ok    restored {name}: {case_name}")
     print(f"take mutation controls: {len(mutations)} probes, {failures} failures")
     return failures
 

@@ -3778,9 +3778,10 @@ impl WalletServer {
         // keyring reads, an HMAC verify and a receipt-store read per call for
         // an answer nothing in that call uses.
         //
-        // On mainnet the pass runs only on the startup enablement record and
-        // a fresh per-call check of it; a failed check refuses the dispatch as
-        // the value tools refuse it.
+        // Outside preparation, non-read-only dispatches with a window store
+        // reconcile reservations when settlement is allowed, then observe the
+        // window store before policy evaluation. On mainnet, settlement checks
+        // the startup enablement record again; a failed check refuses dispatch.
         if !matches!(mode, GateMode::Preparation)
             && descriptor.value_kind != stellar_agent_core::policy::ToolValueKind::ReadOnly
             && self.policy_engine.window_state_store().is_some()
@@ -11190,6 +11191,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn dispatch_carries_evaluation_ttls_and_exact_confirmation_scope() {
             /// Asserts that `outcome` of `tool` is `Allow` with 600,000 ms
@@ -11632,6 +11634,7 @@ pub(crate) mod tests {
         /// Every public classic pair acquires its frame once.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn classic_public_pairs_acquire_one_frame_per_handler() {
             async fn account_reads(rpc: &wiremock::MockServer, account: &str) -> usize {
@@ -11912,6 +11915,7 @@ pub(crate) mod tests {
         /// or refusal.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_authority_maps_every_case() {
             let cases = authority_cases().await;
@@ -11946,6 +11950,7 @@ pub(crate) mod tests {
         /// consent and no tombstone.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_authority_never_writes_the_approval_store() {
             // Each case compares the store bytes before and after its call.
@@ -11997,6 +12002,7 @@ pub(crate) mod tests {
         /// of the two rules and the reason of the governing rule.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn paired_preparation_persists_the_minimum_lifetime_and_reason() {
             for (prepare, commit, ttl_ms, reason) in [
@@ -12064,6 +12070,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn resumed_payment_retains_envelope_facts_and_waiting_end() {
             use stellar_xdr::{
@@ -12201,6 +12208,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_gate_returns_a_real_classic_witness_and_checks_subject() {
             use stellar_agent_core::approval::subject::approval_subject_classic;
@@ -15061,6 +15069,7 @@ pub(crate) mod tests {
         /// row, before the seed read when the row is dropped.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_canonical_delivery_gate_precedes_seed() {
             use stellar_agent_core::approval::witness::ApprovedKind;
@@ -15156,9 +15165,9 @@ pub(crate) mod tests {
             .unwrap()
         }
 
-        /// The witness the producer's verifier gives an attested approval of
-        /// the fixture's payment envelope. The approval has no durable
-        /// record; callers that need one use a [`ClassicRun`].
+        /// Returns the verifier's witness for an attested approval of the
+        /// fixture's payment envelope. Attestation persists the approval and
+        /// its consent in the operator's approval store.
         pub(crate) async fn payment_witness(
             f: &Fixture,
         ) -> stellar_agent_core::approval::witness::ApprovalWitness {
@@ -15734,6 +15743,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_pay_accepts_and_consumes_once() {
             accept(Tool::Pay).await;
@@ -16374,6 +16384,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_recovery_concurrent_retries_after_commit_replay_with_one_effect() {
             let run = ClassicRun::new(Tool::Pay).await;
@@ -16508,18 +16519,21 @@ pub(crate) mod tests {
         }
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_claim_accepts_and_consumes_once() {
             accept(Tool::Claim).await;
         }
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_create_account_accepts_and_consumes_once() {
             accept(Tool::CreateAccount).await;
         }
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_trustline_accepts_and_consumes_once() {
             accept(Tool::Trustline).await;
@@ -16567,6 +16581,7 @@ pub(crate) mod tests {
         /// unattested and writes no audit row.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn a_remote_listener_records_no_mainnet_consent() {
             use base64::Engine as _;
@@ -16660,6 +16675,7 @@ pub(crate) mod tests {
         /// commits on the same server state once that writer drops.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn a_held_listener_writer_refuses_a_mainnet_commit_until_it_drops() {
             let run = ClassicRun::with(Tool::Pay, |raw| raw, |_| {}, |_| {}).await;
@@ -16758,6 +16774,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_changed_enablement_or_policy() {
             for tool in Tool::ALL {
@@ -16786,6 +16803,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_malformed_envelopes_and_mismatched_arguments() {
             for tool in Tool::ALL {
@@ -16852,6 +16870,7 @@ pub(crate) mod tests {
         /// shows that it does.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_pay_commit_refuses_a_mismatched_unit_before_the_freshness_check() {
             let run = ClassicRun::new(Tool::Pay).await;
@@ -16888,6 +16907,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_probe_the_endpoint_before_reading() {
             for tool in Tool::ALL {
@@ -16934,6 +16954,7 @@ pub(crate) mod tests {
         /// account read, attempt, reservation, receipt, signature or send.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_envelope_unready_primary_counterexample() {
             use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
@@ -17713,6 +17734,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_require_their_approval_before_the_protocol_nonce() {
             for tool in Tool::ALL {
@@ -18440,6 +18462,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_a_commit_time_denial_or_evaluation_failure() {
             for tool in Tool::ALL {
@@ -18531,6 +18554,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_signed_fee_and_rebuild_changes() {
             for tool in Tool::ALL {
@@ -18677,6 +18701,7 @@ pub(crate) mod tests {
         /// issuer that enabled clawback.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_changed_ledger_state() {
             use stellar_xdr::*;
@@ -18766,6 +18791,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_a_disagreeing_witness() {
             for tool in [Tool::Pay, Tool::Claim, Tool::Trustline] {
@@ -18792,6 +18818,7 @@ pub(crate) mod tests {
         /// carries a memo and pays exactly the floor.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_pay_requires_a_bound_oracle_witness() {
             let floor = stellar_agent_core::profile::schema::MINIMUM_FLOOR;
@@ -18821,6 +18848,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_without_audit_readiness() {
             // The canonical lookup runs under the operation recorder, whose
@@ -18853,6 +18881,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_changed_protocol_nonces() {
             for tool in Tool::ALL {
@@ -18933,6 +18962,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_a_changed_enrollment() {
             use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
@@ -18980,6 +19010,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_recorder_preparation_refuses_before_mint() {
             for tool in Tool::ALL {
@@ -19022,6 +19053,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_resolver_refusals_keep_their_codes() {
             for tool in Tool::ALL {
@@ -19061,6 +19093,7 @@ pub(crate) mod tests {
         /// the source balance dropped, before anything is authorized.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_resolver_reevaluates_the_policy_atomically() {
             use stellar_xdr::*;
@@ -19114,6 +19147,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_lazy_signer_failure_keeps_the_claimed_spend() {
             for tool in Tool::ALL {
@@ -19147,6 +19181,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_pre_send_failure_keeps_the_primary_error_and_the_claim() {
             for tool in Tool::ALL {
@@ -19221,6 +19256,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_submit_passphrase_change_refuses_before_pre_send() {
             for tool in Tool::ALL {
@@ -19239,6 +19275,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_refused_send_keeps_the_converted_rows() {
             for tool in Tool::ALL {
@@ -19278,6 +19315,7 @@ pub(crate) mod tests {
         /// pending: a reported failure does not release possible spending.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_failure_the_oracle_confirms_keeps_the_converted_rows() {
             for tool in Tool::ALL {
@@ -19309,6 +19347,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_consumption_without_send_keeps_the_primary_error_and_spends_the_approval_nonce()
          {
@@ -19404,6 +19443,7 @@ pub(crate) mod tests {
         /// keeps its holds.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_cleanup_failure_keeps_the_primary_error() {
             for tool in Tool::ALL {
@@ -19466,6 +19506,7 @@ pub(crate) mod tests {
         #[cfg(unix)]
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_receipt_held_approval_refuses_a_replay() {
             for tool in Tool::ALL {
@@ -19696,7 +19737,8 @@ pub(crate) mod tests {
                 }
             }
 
-            /// Runs the preparation call and attests its pending approval.
+            /// Prepares the payment without RPC requests, then attests its
+            /// stored pending approval and returns the nonce and attestation.
             pub(crate) async fn approve(f: &Fixture, control: &RpcControl) -> (String, String) {
                 let prepared = wire(
                     &f.server
@@ -21630,6 +21672,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_gate_preserves_overlong_approval_for_resolver_refusal() {
             use stellar_agent_network::mainnet::resolve::{TxSignRequest, resolve_tx_sign};

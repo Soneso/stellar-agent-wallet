@@ -2306,3 +2306,672 @@ fn payment_binding_of_a_built_entry_keeps_one_entry_per_key() {
     );
     assert_eq!(store.snapshot(START + 1).len(), 1);
 }
+
+#[test]
+#[serial_test::serial]
+fn protected_testnet_sac_recovery_retains_protection_and_context() {
+    use crate::approval::{IntentAsset, fixtures};
+    let fixture = MainnetConsentFixture::new("protected-sac-recovery");
+    let policy = fixture.current_policy();
+    let sample = fixtures::sac_payment_pending(Caip2::Testnet, IntentAsset::Native);
+    let ApprovalKind::PaymentSimulated {
+        envelope_xdr_b64: envelope,
+        sac_payment_context: Some(sac),
+        ..
+    } = &sample.kind
+    else {
+        panic!("sac payment fixture");
+    };
+    let protected = PaymentRecoveryContext {
+        profile: "protected-sac-recovery",
+        chain: Caip2::Testnet,
+        requirements: ProtectionRequirements::derive(
+            Caip2::Testnet,
+            Some(ProtectionSetting::MainnetEquivalent),
+        )
+        .unwrap(),
+        policy: &policy,
+        operation: Some(([7; 16], RETAIN)),
+    };
+    let request = ApprovalRequest::new("review".into(), 600).with_reason("review".into());
+    let path = fixture.store_path();
+    let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+
+    // Protected testnet requires an operation ID before inserting or selecting.
+    let no_operation = PaymentRecoveryContext {
+        operation: None,
+        ..protected
+    };
+    assert!(matches!(
+        store.recover_payment_with_context(
+            no_operation,
+            envelope,
+            "1000".into(),
+            START,
+            END,
+            START,
+            &request,
+            SubjectKind::EnvelopeText,
+            Some(sac),
+        ),
+        Err(ApprovalError::InvalidEntry { .. })
+    ));
+
+    let first = store
+        .recover_payment_with_context(
+            protected,
+            envelope,
+            "1000".into(),
+            START,
+            END,
+            START + 25,
+            &request,
+            SubjectKind::EnvelopeText,
+            Some(sac),
+        )
+        .unwrap();
+    let wire = std::fs::read(&path).unwrap();
+    drop(store);
+
+    let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), wire, "open is read-only");
+    let binding = &store.payment_recovery[0];
+    assert_eq!(binding.key.version, Some(1));
+    assert_eq!(
+        binding.key.protections,
+        Some(ProtectionSetting::MainnetEquivalent)
+    );
+    assert_eq!(binding.key.chain, Caip2::Testnet);
+    assert_eq!(binding.key.operation, Some([7; 16]));
+    assert_eq!(
+        (binding.created, binding.expires, binding.retain_until),
+        (START, END, RETAIN)
+    );
+
+    let reused = store
+        .recover_payment_with_context(
+            protected,
+            envelope,
+            "1001".into(),
+            START + 50,
+            END + 50,
+            START + 50,
+            &request,
+            SubjectKind::EnvelopeText,
+            Some(sac),
+        )
+        .unwrap();
+    assert_eq!(reused.approval_nonce, first.approval_nonce);
+    assert_eq!(std::fs::read(&path).unwrap(), wire, "retry is read-only");
+
+    let selected = store
+        .select_payment_recovery(
+            protected,
+            envelope,
+            (START, RETAIN),
+            SubjectKind::EnvelopeText,
+            START + 50,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.approval_nonce, first.approval_nonce);
+    assert_eq!(std::fs::read(&path).unwrap(), wire);
+
+    // Standard setting on the same identity refuses on both recovery and selection.
+    let standard = PaymentRecoveryContext {
+        requirements: ProtectionRequirements::derive(
+            Caip2::Testnet,
+            Some(ProtectionSetting::Standard),
+        )
+        .unwrap(),
+        ..protected
+    };
+    assert!(matches!(
+        store.recover_payment_with_context(
+            standard,
+            envelope,
+            "1000".into(),
+            START,
+            END,
+            START + 50,
+            &request,
+            SubjectKind::EnvelopeText,
+            Some(sac),
+        ),
+        Err(ApprovalError::RecoveryInconsistent)
+    ));
+    assert!(matches!(
+        store.select_payment_recovery(
+            standard,
+            envelope,
+            (START, RETAIN),
+            SubjectKind::EnvelopeText,
+            START + 50,
+        ),
+        Err(ApprovalError::RecoveryInconsistent)
+    ));
+
+    // Omitting SAC context or presenting a wrong SAC chain/asset refuses.
+    assert!(matches!(
+        store.recover_payment(
+            protected,
+            envelope,
+            "1000".into(),
+            START,
+            END,
+            START + 50,
+            &request,
+            SubjectKind::EnvelopeText,
+        ),
+        Err(ApprovalError::RecoveryInconsistent)
+    ));
+    let wrong_chain =
+        crate::sac_payment::SacPaymentContext::new(Caip2::Mainnet, IntentAsset::Native).unwrap();
+    assert!(matches!(
+        store.recover_payment_with_context(
+            protected,
+            envelope,
+            "1000".into(),
+            START,
+            END,
+            START + 50,
+            &request,
+            SubjectKind::EnvelopeText,
+            Some(&wrong_chain),
+        ),
+        Err(ApprovalError::RecoveryInconsistent)
+    ));
+    let wrong_asset = crate::sac_payment::SacPaymentContext::new(
+        Caip2::Testnet,
+        IntentAsset::Issued {
+            code: "USD".into(),
+            issuer: ToString::to_string(&stellar_strkey::ed25519::PublicKey([9; 32])),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        store.recover_payment_with_context(
+            protected,
+            envelope,
+            "1000".into(),
+            START,
+            END,
+            START + 50,
+            &request,
+            SubjectKind::EnvelopeText,
+            Some(&wrong_asset),
+        ),
+        Err(ApprovalError::RecoveryInconsistent)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), wire);
+}
+
+#[test]
+#[serial_test::serial]
+fn broken_recovery_links_refuse_every_consumer() {
+    use crate::approval::attest::{
+        ConsentAudit, ConsentAuthorization, Surface, attest_and_persist, load_and_validate_entry,
+        refuse_unless_still_pending,
+    };
+    use crate::approval::mainnet_fixtures::ATTESTATION_KEY;
+    use crate::approval::subject::approval_subject_classic;
+    use crate::approval::user_id::ApproverIdentity;
+    use crate::approval::witness::{ApprovalExpectation, ApprovedKind, verify_approval};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    // Part 1: load_and_validate_entry and refuse_unless_still_pending on a valid
+    // on-disk store whose recovery binding link is broken.
+    let pending_fixture = MainnetConsentFixture::new("broken-link-pending");
+    let pending_policy = pending_fixture.current_policy();
+    let now = crate::timefmt::now_unix_ms().unwrap();
+    let created = now - 1_000;
+    let expires = now + 60_000;
+    let retain = now + 120_000;
+    let uid = crate::approval::process_uid_for_attestation().unwrap();
+    let identity = ApproverIdentity::OsUid(uid.clone());
+    let pending_path = pending_fixture.store_path();
+    let protected_ctx = PaymentRecoveryContext {
+        profile: pending_fixture.name(),
+        chain: Caip2::Testnet,
+        requirements: ProtectionRequirements::derive(
+            Caip2::Testnet,
+            Some(ProtectionSetting::MainnetEquivalent),
+        )
+        .unwrap(),
+        policy: &pending_policy,
+        operation: Some(([7; 16], retain)),
+    };
+    let mut store = PendingApprovalStore::open(pending_path.clone()).unwrap();
+    let entry = store
+        .recover_payment(
+            protected_ctx,
+            &envelope(),
+            uid,
+            created,
+            expires,
+            now,
+            &ApprovalRequest::new("review".into(), 60),
+            SubjectKind::EnvelopeText,
+        )
+        .unwrap();
+    drop(store);
+
+    // Healthy control: valid store passes both consumers.
+    let mut store = PendingApprovalStore::open(pending_path.clone()).unwrap();
+    let validated = load_and_validate_entry(&store, &entry.approval_nonce, &identity, &[]).unwrap();
+    refuse_unless_still_pending(&store, &validated, now).unwrap();
+
+    // Consumer-specific broken link (interval mismatch): open still succeeds,
+    // while both consumers refuse with approval.entry_inconsistent.
+    store.payment_recovery[0].created -= 1;
+    store.persist().unwrap();
+    drop(store);
+    let mut store = PendingApprovalStore::open(pending_path.clone()).unwrap();
+    assert_eq!(
+        load_and_validate_entry(&store, &entry.approval_nonce, &identity, &[])
+            .unwrap_err()
+            .code(),
+        "approval.entry_inconsistent"
+    );
+    assert_eq!(
+        refuse_unless_still_pending(&store, &validated, now)
+            .unwrap_err()
+            .code(),
+        "approval.entry_inconsistent"
+    );
+
+    // Consumer-specific broken link (missing payload for active binding): open
+    // still succeeds, while both consumers refuse with approval.entry_inconsistent
+    // rather than approval.not_found.
+    store.payment_recovery[0].created = created;
+    store.entries.clear();
+    store.persist().unwrap();
+    drop(store);
+    let store = PendingApprovalStore::open(pending_path).unwrap();
+    assert_eq!(
+        load_and_validate_entry(&store, &entry.approval_nonce, &identity, &[])
+            .unwrap_err()
+            .code(),
+        "approval.entry_inconsistent"
+    );
+    assert_eq!(
+        refuse_unless_still_pending(&store, &validated, now)
+            .unwrap_err()
+            .code(),
+        "approval.entry_inconsistent"
+    );
+    drop(store);
+    drop(pending_fixture);
+
+    // Part 2: verify_approval on an attested mainnet payment whose recovery link
+    // is broken while the on-disk store itself remains valid to open.
+    let verify_fixture = MainnetConsentFixture::new("broken-link-verify");
+    let verify_policy = verify_fixture.current_policy();
+    let payment = verify_fixture.payment(60_000);
+    let ApprovalKind::PaymentSimulated {
+        envelope_xdr_b64: payment_envelope,
+        ..
+    } = &payment.kind
+    else {
+        panic!("payment fixture");
+    };
+    let expected = ApprovalExpectation {
+        kind: ApprovedKind::Payment,
+        subject: approval_subject_classic(payment_envelope),
+    };
+    let verify_path = verify_fixture.store_path();
+    let mut store = PendingApprovalStore::open(verify_path.clone()).unwrap();
+    let mainnet_ctx = PaymentRecoveryContext {
+        profile: verify_fixture.name(),
+        chain: Caip2::Mainnet,
+        requirements: ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap(),
+        policy: &verify_policy,
+        operation: Some(([8; 16], payment.expires_at_unix_ms + 60_000)),
+    };
+    store
+        .bind_payment(mainnet_ctx, payment.clone(), payment.created_at_unix_ms)
+        .unwrap();
+    let presence = verify_fixture.presence(&payment, &verify_policy);
+    let mut writer = verify_fixture.audit_writer();
+    let surfaced = attest_and_persist(
+        &mut store,
+        &payment,
+        &ATTESTATION_KEY,
+        &verify_fixture.binding(),
+        Surface::Cli,
+        ConsentAudit::Writer(&mut writer),
+        ConsentAuthorization::Mainnet {
+            presence,
+            policy: &verify_policy,
+        },
+        |_, _| Err("no toolset grant".to_owned()),
+    )
+    .unwrap()
+    .expect("mainnet payment consent surfaces attestation blob");
+    let blob: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(surfaced)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    drop(store);
+
+    // Healthy control: verify_approval succeeds on the reopened store.
+    let mut store = PendingApprovalStore::open(verify_path.clone()).unwrap();
+    let check_now = crate::timefmt::now_unix_ms().unwrap();
+    let witness = verify_approval(
+        &store,
+        verify_fixture.profile(),
+        verify_fixture.name(),
+        &payment.approval_nonce,
+        &blob,
+        &expected,
+        &verify_policy,
+        check_now,
+    )
+    .unwrap();
+    assert_eq!(witness.kind(), ApprovedKind::Payment);
+
+    // Break interval link on disk; open succeeds, verify_approval refuses.
+    store.payment_recovery[0].created -= 1;
+    store.persist().unwrap();
+    drop(store);
+    let mut store = PendingApprovalStore::open(verify_path.clone()).unwrap();
+    assert_eq!(
+        verify_approval(
+            &store,
+            verify_fixture.profile(),
+            verify_fixture.name(),
+            &payment.approval_nonce,
+            &blob,
+            &expected,
+            &verify_policy,
+            check_now,
+        )
+        .unwrap_err()
+        .code(),
+        "approval.entry_inconsistent"
+    );
+
+    // Break active-payload link on disk; open succeeds, verify_approval refuses
+    // with approval.entry_inconsistent rather than approval.not_found.
+    store.payment_recovery[0].created = payment.created_at_unix_ms;
+    store.entries.clear();
+    store.persist().unwrap();
+    drop(store);
+    let store = PendingApprovalStore::open(verify_path).unwrap();
+    assert_eq!(
+        verify_approval(
+            &store,
+            verify_fixture.profile(),
+            verify_fixture.name(),
+            &payment.approval_nonce,
+            &blob,
+            &expected,
+            &verify_policy,
+            check_now,
+        )
+        .unwrap_err()
+        .code(),
+        "approval.entry_inconsistent"
+    );
+    drop(store);
+
+    // Part 3: bind_payment rejects both an entry with a broken digest link and a
+    // retry against a retained broken-link binding in a valid reopened store.
+    let bind_path = verify_fixture.home().join("broken-link-bind.toml");
+    let bind_ctx = PaymentRecoveryContext {
+        profile: verify_fixture.name(),
+        chain: Caip2::Testnet,
+        requirements: ProtectionRequirements::derive(
+            Caip2::Testnet,
+            Some(ProtectionSetting::MainnetEquivalent),
+        )
+        .unwrap(),
+        policy: &verify_policy,
+        operation: Some(([9; 16], RETAIN)),
+    };
+    let mut store = PendingApprovalStore::open(bind_path.clone()).unwrap();
+    let mut mismatched = PendingApproval::new_payment_pending_until(
+        envelope(),
+        "1000".into(),
+        START,
+        END,
+        START,
+        None,
+    )
+    .unwrap();
+    let ApprovalKind::PaymentSimulated {
+        envelope_sha256_hex,
+        ..
+    } = &mut mismatched.kind
+    else {
+        panic!("payment entry");
+    };
+    *envelope_sha256_hex = "00".repeat(32);
+    assert!(matches!(
+        store.bind_payment(bind_ctx, mismatched, START),
+        Err(ApprovalError::RecoveryInconsistent)
+    ));
+    assert!(store.is_empty() && store.payment_recovery.is_empty());
+
+    let valid = PendingApproval::new_payment_pending_until(
+        envelope(),
+        "1000".into(),
+        START,
+        END,
+        START,
+        None,
+    )
+    .unwrap();
+    store.bind_payment(bind_ctx, valid, START).unwrap();
+    store.payment_recovery[0].created -= 1;
+    store.persist().unwrap();
+    drop(store);
+
+    let mut store = PendingApprovalStore::open(bind_path.clone()).unwrap();
+    let before = std::fs::read(&bind_path).unwrap();
+    let replacement = PendingApproval::new_payment_pending_until(
+        envelope(),
+        "1000".into(),
+        START,
+        END,
+        START,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        store.bind_payment(bind_ctx, replacement, START),
+        Err(ApprovalError::RecoveryInconsistent)
+    ));
+    assert_eq!(std::fs::read(&bind_path).unwrap(), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn protected_testnet_store_lifecycle_insert_gc_and_sent_consumption() {
+    let fixture = MainnetConsentFixture::new("protected-testnet-lifecycle");
+    let policy = fixture.current_policy();
+    let request = ApprovalRequest::new("review".into(), 600);
+    let requirements =
+        ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::MainnetEquivalent))
+            .unwrap();
+
+    // Part A: insert duplicate-nonce protection across active and retained-after-expiry
+    // protected-testnet bindings, and gc_expired pruning at END vs RETAIN.
+    let gc_path = fixture.home().join("protected-gc.toml");
+    let gc_ctx = PaymentRecoveryContext {
+        profile: fixture.name(),
+        chain: Caip2::Testnet,
+        requirements,
+        policy: &policy,
+        operation: Some(([7; 16], RETAIN)),
+    };
+    let mut store = PendingApprovalStore::open(gc_path.clone()).unwrap();
+    let first = store
+        .recover_payment(
+            gc_ctx,
+            &envelope(),
+            "1000".into(),
+            START,
+            END,
+            START,
+            &request,
+            SubjectKind::EnvelopeText,
+        )
+        .unwrap();
+    let mut duplicate = PendingApproval::new_payment_pending_until(
+        envelope(),
+        "1000".into(),
+        START,
+        RETAIN + 1_000,
+        START,
+        None,
+    )
+    .unwrap();
+    duplicate.approval_nonce = first.approval_nonce.clone();
+    assert!(matches!(
+        store.insert(duplicate.clone(), START),
+        Err(ApprovalError::DuplicateNonce { .. })
+    ));
+
+    // At END (before RETAIN), gc_expired removes the expired payload while retaining
+    // the protected-testnet binding in Expired disposition.
+    assert_eq!(store.gc_expired(END).unwrap(), 1);
+    drop(store);
+    let mut store = PendingApprovalStore::open(gc_path.clone()).unwrap();
+    assert!(store.get(&first.approval_nonce).is_none());
+    assert_eq!(store.payment_recovery.len(), 1);
+    assert_eq!(store.payment_recovery[0].disposition, Disposition::Expired);
+    assert_eq!(store.payment_recovery[0].key.version, Some(1));
+    assert_eq!(
+        store.payment_recovery[0].key.protections,
+        Some(ProtectionSetting::MainnetEquivalent)
+    );
+
+    // Retained expired protected-testnet binding still blocks insert of its nonce,
+    // while an unrelated live entry inserts cleanly without disturbing the binding.
+    assert!(matches!(
+        store.insert(duplicate.clone(), END),
+        Err(ApprovalError::DuplicateNonce { .. })
+    ));
+    let unrelated = PendingApproval::new_payment_pending_until(
+        envelope(),
+        "1000".into(),
+        END,
+        RETAIN + 1_000,
+        END,
+        None,
+    )
+    .unwrap();
+    store.insert(unrelated.clone(), END).unwrap();
+    assert_eq!(store.payment_recovery.len(), 1);
+    assert_eq!(store.payment_recovery[0].nonce, first.approval_nonce);
+
+    // At RETAIN, gc_expired drops the protected-testnet binding; inserting the old
+    // nonce now succeeds because retention has ended.
+    assert_eq!(store.gc_expired(RETAIN).unwrap(), 0);
+    drop(store);
+    let mut store = PendingApprovalStore::open(gc_path).unwrap();
+    assert!(store.payment_recovery.is_empty());
+    assert!(store.get(&unrelated.approval_nonce).is_some());
+    store.insert(duplicate, RETAIN).unwrap();
+    assert!(store.get(&first.approval_nonce).is_some());
+
+    // Part B: record_sent_consumption on a protected-testnet binding persists
+    // Consumed disposition, enforces idempotency/immutability, blocks recovery,
+    // and keeps the tombstone until collection evidence is supplied.
+    let consume_path = fixture.home().join("protected-consume.toml");
+    let consume_ctx = PaymentRecoveryContext {
+        profile: fixture.name(),
+        chain: Caip2::Testnet,
+        requirements,
+        policy: &policy,
+        operation: Some(([8; 16], RETAIN)),
+    };
+    let mut store = PendingApprovalStore::open(consume_path.clone()).unwrap();
+    let entry = store
+        .recover_payment(
+            consume_ctx,
+            &envelope(),
+            "1000".into(),
+            START,
+            END,
+            START,
+            &request,
+            SubjectKind::EnvelopeText,
+        )
+        .unwrap();
+    let tx_hash = "ab".repeat(32);
+    assert!(
+        store
+            .record_sent_consumption(&entry.approval_nonce, &tx_hash, ConsumedOutcome::Confirmed)
+            .unwrap()
+    );
+    drop(store);
+
+    let mut store = PendingApprovalStore::open(consume_path.clone()).unwrap();
+    let binding = &store.payment_recovery[0];
+    assert_eq!(binding.disposition, Disposition::Consumed);
+    assert_eq!(binding.key.version, Some(1));
+    assert_eq!(
+        binding.key.protections,
+        Some(ProtectionSetting::MainnetEquivalent)
+    );
+    assert_eq!(binding.key.chain, Caip2::Testnet);
+    assert_eq!(binding.key.operation, Some([8; 16]));
+    assert!(matches!(
+        &store.get(&entry.approval_nonce).unwrap().kind,
+        ApprovalKind::Consumed {
+            tx_hash: stored,
+            outcome: ConsumedOutcome::Confirmed,
+            ..
+        } if stored == &tx_hash
+    ));
+
+    let before = std::fs::read(&consume_path).unwrap();
+    assert!(
+        !store
+            .record_sent_consumption(&entry.approval_nonce, &tx_hash, ConsumedOutcome::Confirmed)
+            .unwrap(),
+        "exact replay is write-free"
+    );
+    assert!(matches!(
+        store.record_sent_consumption(&entry.approval_nonce, &tx_hash, ConsumedOutcome::Unknown),
+        Err(ApprovalError::InvalidEntry { .. })
+    ));
+    assert!(matches!(
+        store.record_sent_consumption(
+            &entry.approval_nonce,
+            &"cd".repeat(32),
+            ConsumedOutcome::Confirmed
+        ),
+        Err(ApprovalError::InvalidEntry { .. })
+    ));
+    assert_eq!(std::fs::read(&consume_path).unwrap(), before);
+    assert!(matches!(
+        store.recover_payment(
+            consume_ctx,
+            &envelope(),
+            "1000".into(),
+            START,
+            END,
+            START,
+            &request,
+            SubjectKind::EnvelopeText,
+        ),
+        Err(ApprovalError::Consumed)
+    ));
+
+    // Without collection evidence, gc_expired keeps the consumed tombstone and binding.
+    assert_eq!(store.gc_expired(END).unwrap(), 0);
+    assert!(store.get(&entry.approval_nonce).is_some());
+    assert_eq!(store.payment_recovery.len(), 1);
+
+    // With collection evidence at RETAIN, both tombstone and binding are collected.
+    store.allow_collection_with(|_| true);
+    assert_eq!(store.gc_expired(RETAIN).unwrap(), 1);
+    drop(store);
+    let store = PendingApprovalStore::open(consume_path).unwrap();
+    assert!(store.is_empty() && store.payment_recovery.is_empty());
+}

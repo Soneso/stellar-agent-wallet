@@ -509,11 +509,15 @@ jobs:
           AFTER_SHA: ${{ github.event.after }}
           FORCED: ${{ github.event.forced }}
         run: python3 .github/scripts/check-consolidation.py event
+      - name: Check serial key order
+        run: python3 .github/scripts/check-serial-order.py
       - name: Self-test feature discipline and assertions
         if: needs.changes.outputs.selftest_rust != 'false'
         run: |
           "$RUNNER_TEMP/feature-check/bin/python" .github/scripts/test-check-feature-discipline.py --mutations
           python3 .github/scripts/test-check-consolidation.py --mutations
+          python3 .github/scripts/test-check-serial-order.py
+          python3 .github/scripts/test-check-serial-order.py --mutations
           bash .github/scripts/test-check-binary-marker.sh
           bash .github/scripts/test-release-checks.sh
           "$RUNNER_TEMP/feature-check/bin/python" .github/scripts/test-check-provenance.py --mutations
@@ -672,6 +676,9 @@ jobs:
       - name: Self-test the documentation read check
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: python3 .github/scripts/test-check-docs-reads.py
+      - name: Self-test maintenance documentation
+        if: needs.changes.outputs.selftest_docs != 'false'
+        run: python3 .github/scripts/test-maintenance-docs.py
       - name: Self-test the package installation
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: python3 .github/scripts/test-install-packages.py
@@ -684,6 +691,9 @@ jobs:
       - name: Self-test the unsigned archive validation
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: python3 .github/scripts/test-validate-unsigned-archive.py
+      - name: Self-test shell exit sentinels
+        if: needs.changes.outputs.selftest_scripts != 'false'
+        run: python3 .github/scripts/test-shell-exit-sentinels.py
       # The runner image documents no PyYAML for its system Python, so the
       # structural workflow check runs from a virtual environment with a
       # hash-pinned PyYAML.
@@ -700,6 +710,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/test-check-workflow-invariants.py
           "$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/test-take-workflow.py
+          "$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/test-take-workflow.py --mutations
           "$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/test-sync-labels.py
           "$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/test-triage-workflow.py
           "$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/test-welcome-workflow.py

@@ -56,7 +56,7 @@ known; counts per crate and class equal the measured counts; the literal
 #[cfg(feature = "mainnet-write")] counts under src/ at the baseline commit
 equal BASELINE_LITERALS; each owner span lies in its baseline file and
 covers a baseline site; unassigned counts the production sites whose
-baseline identity no owner span or retained row covers, and is 0 in every
+identity no owner span, retained row or moved destination covers, and is 0 in every
 crate once CLOSURE landed; once every change of a migrate owner row landed,
 no production site keeps an identity that row covered, apart from a retained
 one; retained, ungated and moved rows name known changes, and a retained row
@@ -837,6 +837,8 @@ def check_tree(tree, errors, baselines={}):
     for row in [*gates.get('ungated', []), *gates.get('moved', [])]:
         if row['change'] not in known:
             errors.append(f'{GATES}: {row.get("identity", row.get("from"))}: unknown change {row["change"]}')
+    for row in gates.get('moved', []):
+        covered.add(row['to'])
     recorded = {row['name']: row for row in gates['crate']}
     for crate in sorted(measured.keys() | recorded.keys()):
         row = recorded.get(crate)

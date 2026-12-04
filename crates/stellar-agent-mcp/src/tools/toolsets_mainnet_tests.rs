@@ -5656,7 +5656,7 @@ fn fill_inbox(run: &Run) -> (std::path::PathBuf, String) {
 /// ends with the record's waiting window, so the consent to the stored intent
 /// admits the commit. On an envelope record the entry starts at the retry and
 /// ends with the window.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
@@ -5668,6 +5668,13 @@ async fn public_retry_after_a_lost_first_entry_completes() {
         [(false, false), (false, true), (true, true), (true, false)]
     {
         let label = format!("first_toolset={first_toolset} retry_toolset={retry_toolset}");
+        let base = now_unix_ms().unwrap();
+        let _core = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || Ok(base)),
+        ));
+        let network = stellar_agent_network::clock::set_now_ms_for_test(base);
+        let policy =
+            stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(base);
         let run = Run::new(
             "allow",
             "require_approval",
@@ -5682,11 +5689,9 @@ async fn public_retry_after_a_lost_first_entry_completes() {
         let (path, before) = fill_inbox(&run);
         let args = Tool::Pay.prepare_args(&run.f);
         // The retry remains inside the signed window with a sendable remainder.
-        let opened_at = now_unix_ms().unwrap() - 5_000;
-        let network = stellar_agent_network::clock::set_now_ms_for_test(opened_at);
-        let policy = stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
-            opened_at,
-        );
+        let opened_at = base - 5_000;
+        network.set(opened_at);
+        policy.set(opened_at);
         let lost = if first_toolset {
             run.f
                 .server
@@ -5700,7 +5705,18 @@ async fn public_retry_after_a_lost_first_entry_completes() {
         } else {
             Tool::Pay.prepare_result(&run.f.server, &args).await
         };
-        drop((network, policy));
+        network.set(base);
+        policy.set(base);
+        assert_eq!(
+            now_unix_ms().unwrap(),
+            base,
+            "{label}: core clock stays pinned"
+        );
+        assert_eq!(
+            stellar_agent_network::clock::now_ms().unwrap(),
+            base,
+            "{label}: network clock returns explicitly to base"
+        );
         assert!(
             !lost
                 .as_ref()

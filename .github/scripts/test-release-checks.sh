@@ -61,6 +61,9 @@ attempts() {
 
 # --signatures runs only the manifest, bundle, and workflow fixtures.
 if [ "${1:-}" != --signatures ]; then
+python3 .github/scripts/test-shell-exit-sentinels.py --bash "$BASH" --target check-packaged-markers.sh
+python3 .github/scripts/test-shell-exit-sentinels.py --bash "$BASH" --target release/verify-archive.sh
+python3 .github/scripts/test-shell-exit-sentinels.py --bash "$BASH" --target release/verify-install.sh
 expect signatures-mode 0 bash .github/scripts/test-release-checks.sh --signatures
 expect_output signatures-mode 'ok signatures-six-exact-pairs'
 expect_output signatures-mode 'ok signatures-restored'

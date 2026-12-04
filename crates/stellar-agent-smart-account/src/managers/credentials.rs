@@ -942,7 +942,10 @@ pub enum WebauthnKeyDataError {
     )]
     CredentialIdEmpty,
     /// The concatenation exceeds the External key-data limit.
-    #[error("resolved pubkey_data is {got} bytes, max is 256 (OZ MAX_EXTERNAL_KEY_SIZE)")]
+    #[error(
+        "resolved pubkey_data is {got} bytes, max is {} (OZ MAX_EXTERNAL_KEY_SIZE)",
+        super::rules::OZ_MAX_EXTERNAL_KEY_SIZE
+    )]
     KeyDataTooLong {
         /// Combined key and credential-id byte length.
         got: usize,
@@ -6001,5 +6004,33 @@ registered_at_unix_ms = 1700000000000
         let c = make_metadata("key-b");
         assert_eq!(a, b, "identical metadata must be equal");
         assert_ne!(a, c, "metadata with different names must not be equal");
+    }
+
+    #[test]
+    fn key_data_too_long_display_uses_authoritative_cap() {
+        let cap = super::super::rules::OZ_MAX_EXTERNAL_KEY_SIZE;
+        let max_id_len = cap - PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN;
+        let mut pubkey = [0x22u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN];
+        pubkey[0] = 0x04;
+        let pubkey_b64 = URL_SAFE_NO_PAD.encode(pubkey);
+
+        let mut at_cap = make_metadata("cap-ok");
+        at_cap.public_key_sec1_b64 = pubkey_b64.clone();
+        at_cap.credential_id_b64url = URL_SAFE_NO_PAD.encode(vec![0xab; max_id_len]);
+        let decoded = webauthn_signer_key_data(&at_cap).unwrap();
+        assert_eq!(decoded.len(), cap);
+
+        let mut over_cap = make_metadata("cap-over");
+        over_cap.public_key_sec1_b64 = pubkey_b64;
+        over_cap.credential_id_b64url = URL_SAFE_NO_PAD.encode(vec![0xab; max_id_len + 1]);
+        let err = webauthn_signer_key_data(&over_cap).unwrap_err();
+        assert_eq!(err, WebauthnKeyDataError::KeyDataTooLong { got: cap + 1 });
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "resolved pubkey_data is {} bytes, max is {cap} (OZ MAX_EXTERNAL_KEY_SIZE)",
+                cap + 1
+            )
+        );
     }
 }

@@ -174,6 +174,24 @@ bind only tags whose commit carries them. The settings in
 
 No job that holds a credential compiles code or runs dependency code.
 
+The `signing-env` check confines `APPLE_` secrets and `release-signing` to the two signing jobs.
+A non-signing job may read `secrets[vars.NAME]` with an eligible environment name.
+The environment must be a string or a mapping whose `name` is a string, non-empty after stripping whitespace.
+After stripping, only a literal without `${{`, or exactly `${{ vars.NAME }}` or `${{ needs.JOB.outputs.NAME }}` gives the allowance.
+Every other value is rejected, including other contexts, functions, quoted strings, bracket reads, and mixed templates.
+Expression identifiers are ASCII; job and output names may contain hyphens.
+Context keywords ignore case; whitespace is allowed inside delimiters and around dots.
+The whole index must be one ASCII dot-form variable property read; context names are case-insensitive.
+A repository variable names the secret, and only maintainers set it in repository settings.
+Pull requests and dispatch inputs cannot change that variable.
+Other dynamic indices, wildcards, and whole-context secret reads require a signing job.
+References to `release-signing` are forbidden outside signing jobs regardless of case.
+An expression the parser refuses counts as an unrestricted secret read.
+Job and step `if` values without `${{` are implicit expressions.
+A value containing `${{` anywhere is a template, and every `${{ }}` in it is evaluated, including after quoted prefixes.
+Other `if` keys hold plain values unless they contain `${{ }}`.
+The `workflow-mapping` rule rejects a workflow whose `env`, or a job or step whose `with` or `env`, is not a mapping and reports its location.
+
 | Workflow | Job | Credential | Compiles code |
 |---|---|---|---|
 | `release.yml` | `preflight` | none | no |

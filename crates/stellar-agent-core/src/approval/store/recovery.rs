@@ -224,6 +224,8 @@ impl PendingApprovalStore {
     /// # Errors
     /// Refuses invalid context, inconsistent links or conventions, terminal
     /// bindings, and times outside the retained or caller interval.
+    /// Malformed recovery metadata, including duplicate bindings, returns
+    /// [`ApprovalError::InvalidEntry`] before lookup.
     pub fn select_payment_recovery(
         &self,
         context: PaymentRecoveryContext<'_>,
@@ -332,9 +334,7 @@ impl PendingApprovalStore {
     /// # Errors
     /// Returns the recorded expiry, rejection, or consumption, or
     /// [`ApprovalError::RecoveryInconsistent`] when the binding does not match its payload.
-    /// Malformed recovery metadata returns [`ApprovalError::InvalidEntry`].
     pub fn check_payment_recovery(&self, nonce: &str) -> Result<(), ApprovalError> {
-        self.validate_recovery()?;
         if let Some(binding) = self.payment_recovery.iter().find(|b| b.nonce == nonce) {
             binding.check_link(&self.entries)?;
             binding.status()?;
@@ -354,7 +354,6 @@ impl PendingApprovalStore {
         nonce: &str,
         now: u64,
     ) -> Result<(), ApprovalError> {
-        self.validate_recovery()?;
         let Some(index) = self.payment_recovery.iter().position(|b| b.nonce == nonce) else {
             return Ok(());
         };
@@ -496,7 +495,6 @@ impl PendingApprovalStore {
     ) -> Result<PendingApproval, ApprovalError> {
         let key = RecoveryKey::new(&context, envelope);
         key.check_context(&context, created, expires)?;
-        self.validate_recovery()?;
         let payment = if let Some(sac) = sac_context {
             if sac.chain() != context.chain {
                 return Err(ApprovalError::RecoveryInconsistent);
@@ -608,7 +606,6 @@ impl PendingApprovalStore {
         let key = RecoveryKey::new(&context, envelope_xdr_b64);
         let interval = (entry.created_at_unix_ms, entry.expires_at_unix_ms);
         key.check_context(&context, interval.0, interval.1)?;
-        self.validate_recovery()?;
         if self
             .payment_recovery
             .iter()

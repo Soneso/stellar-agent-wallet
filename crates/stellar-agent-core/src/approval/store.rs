@@ -6145,8 +6145,9 @@ impl PendingApprovalStore {
     /// it always fails closed.
     ///
     /// Returns `Ok(true)` if an entry with `approval_nonce` was present and
-    /// replaced, `Ok(false)` if absent or already consumed. A consumed row keeps
-    /// every field and recovery disposition, with no persistence or clock update.
+    /// replaced, `Ok(false)` if absent or already rejected or consumed. An
+    /// already rejected or consumed row keeps every field, stored byte, and
+    /// recovery disposition, with no persistence or clock update.
     ///
     /// # Errors
     ///
@@ -6165,7 +6166,10 @@ impl PendingApprovalStore {
             return Ok(false);
         };
 
-        if matches!(self.entries[idx].kind, ApprovalKind::Consumed { .. }) {
+        if matches!(
+            self.entries[idx].kind,
+            ApprovalKind::Consumed { .. } | ApprovalKind::Rejected { .. }
+        ) {
             return Ok(false);
         }
         let original_kind_name = self.entries[idx].kind.kind_name().to_owned();
@@ -16088,5 +16092,117 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
             BASE_INBOX,
             "the constructors serialize the entries to the vector"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn repeated_reject_is_idempotent_and_preserves_tombstone_and_bytes() {
+        use super::super::mainnet_fixtures::MainnetConsentFixture;
+        use crate::policy::ApprovalRequest;
+        use crate::profile::{ProtectionRequirements, caip2::Caip2};
+
+        let fixture = MainnetConsentFixture::new("reject-idempotent");
+        let policy = fixture.current_policy();
+        let path = fixture.store_path();
+        let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+        let envelope = super::super::fixtures::payment_envelope(
+            &stellar_strkey::ed25519::PublicKey([3; 32]).to_string(),
+            super::super::mainnet_fixtures::ALLOWED_DESTINATION,
+            "XLM",
+            1_000_000,
+            None,
+            100,
+            1,
+        );
+        let start = 1_800_000_000_000;
+        let entry = store
+            .recover_payment(
+                PaymentRecoveryContext {
+                    profile: "reject-idempotent",
+                    chain: Caip2::Mainnet,
+                    requirements: ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap(),
+                    policy: &policy,
+                    operation: Some(([7; 16], start + 600_000)),
+                },
+                &envelope,
+                "1000".to_owned(),
+                start,
+                start + 60_000,
+                start,
+                &ApprovalRequest::new("review".to_owned(), 60),
+                SubjectKind::EnvelopeText,
+            )
+            .unwrap();
+        let nonce = entry.approval_nonce.clone();
+
+        // First rejection converts to Rejected tombstone.
+        assert!(store.reject(&nonce, start + 1_000, 30_000).unwrap());
+        let first_entry = store.get(&nonce).unwrap().clone();
+        assert_eq!(
+            first_entry.kind,
+            ApprovalKind::Rejected {
+                original_kind_name: "PaymentSimulated".to_owned(),
+            }
+        );
+        assert_eq!(first_entry.created_at_unix_ms, start + 1_000);
+        assert_eq!(first_entry.expires_at_unix_ms, start + 31_000);
+        assert_eq!(
+            serde_json::to_value(&store.payment_recovery[0]).unwrap()["disposition"],
+            serde_json::json!("rejected")
+        );
+        let first_bytes = std::fs::read(&path).unwrap();
+
+        // Second rejection later with a different TTL is a write-free no-op.
+        let (changed, persists) =
+            persists_during(|| store.reject(&nonce, start + 20_000, 999_000).unwrap());
+        assert!(!changed);
+        assert_eq!(persists, 0);
+        let after_entry = store.get(&nonce).unwrap();
+        assert_eq!(after_entry.kind, first_entry.kind);
+        assert_eq!(
+            after_entry.created_at_unix_ms,
+            first_entry.created_at_unix_ms
+        );
+        assert_eq!(
+            after_entry.expires_at_unix_ms,
+            first_entry.expires_at_unix_ms
+        );
+        assert_eq!(
+            serde_json::to_value(&store.payment_recovery[0]).unwrap()["disposition"],
+            serde_json::json!("rejected")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), first_bytes);
+
+        // Consumed and absent entries also return false without writing.
+        let consumed = make_payment_entry(DEFAULT_TTL_MS);
+        let consumed_nonce = consumed.approval_nonce.clone();
+        store.insert(consumed, start).unwrap();
+        assert!(
+            store
+                .consume(
+                    &consumed_nonce,
+                    &"ab".repeat(32),
+                    ConsumedOutcome::Confirmed
+                )
+                .unwrap()
+        );
+        let before_consumed = std::fs::read(&path).unwrap();
+        let (changed, persists) = persists_during(|| {
+            store
+                .reject(&consumed_nonce, start + 50_000, 10_000)
+                .unwrap()
+        });
+        assert!(!changed);
+        assert_eq!(persists, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before_consumed);
+
+        let (changed, persists) = persists_during(|| {
+            store
+                .reject("absent0000000000000000", start + 50_000, 10_000)
+                .unwrap()
+        });
+        assert!(!changed);
+        assert_eq!(persists, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before_consumed);
     }
 }

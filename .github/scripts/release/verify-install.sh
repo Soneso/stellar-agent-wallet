@@ -24,7 +24,9 @@ fi
 V=${TAG#v}
 script_dir=$(cd "$(dirname "$0")/.." && pwd)
 log_dir=$(mktemp -d "$RUNNER_TEMP/verify-install-log.XXXXXX")
-trap 'rm -rf -- "$log_dir"' EXIT
+DONE=0
+# shellcheck disable=SC2154 # rc is assigned inside the trap.
+trap 'rc=$?; rm -rf -- "$log_dir"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 log=$(mktemp "$log_dir/install.XXXXXX")
 package=stellar-agent-cli
 installed=0
@@ -48,3 +50,4 @@ cmp "$bin/stellar-agent" "$bin/stellar-agent-mcp"
 for binary in stellar-agent stellar-agent-mcp; do
   bash "$script_dir/check-binary-marker.sh" "$bin/$binary" "$expected" "$binary $V"
 done
+DONE=1

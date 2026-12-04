@@ -533,9 +533,11 @@ struct DiscardedOwnerValue(String);
 
 impl zeroize::Zeroize for DiscardedOwnerValue {
     fn zeroize(&mut self) {
-        zeroize::Zeroize::zeroize(self.0.as_mut_str());
         #[cfg(test)]
-        OWNER_VALUE_ZEROIZED.with(|seen| seen.set(Some(self.0.bytes().all(|byte| byte == 0))));
+        {
+            zeroize::Zeroize::zeroize(self.0.as_mut_str());
+            OWNER_VALUE_ZEROIZED.with(|seen| seen.set(Some(self.0.bytes().all(|byte| byte == 0))));
+        }
         zeroize::Zeroize::zeroize(&mut self.0);
     }
 }

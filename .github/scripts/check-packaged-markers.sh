@@ -37,9 +37,12 @@ esac
 suffix=
 [ "$candidate" = "$target_dir/debug/$binary" ] || suffix=.exe
 alias_dir=$(mktemp -d)
-trap 'rm -rf "$alias_dir"' EXIT
+DONE=0
+# shellcheck disable=SC2154 # rc is assigned inside the trap.
+trap 'rc=$?; rm -rf "$alias_dir"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 alias="$alias_dir/stellar-agent-mcp$suffix"
 cp "$candidate" "$alias"
 cmp "$candidate" "$alias"
 bash "$script_dir/check-binary-marker.sh" "$candidate" "$expected" "stellar-agent $version"
 bash "$script_dir/check-binary-marker.sh" "$alias" "$expected" "stellar-agent-mcp $version"
+DONE=1

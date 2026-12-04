@@ -16,7 +16,9 @@ BASE = (".github/**", "Cargo.toml", "**/Cargo.toml", "Cargo.lock", "**/Cargo.loc
 GROUPS = {
     "scripts": (".config/nextest.toml",),  # Workflow invariants check the nextest profile; deletions check CODEOWNERS.
     "rust": ("crates/**", "build.rs", "**/build.rs", "docs/maintainers/building.md"),
-    "docs": ("*.md", "skills/**", ".claude-plugin/**"),
+    "docs": ("*.md", "skills/**", ".claude-plugin/**",
+             "crates/stellar-agent-mcp/src/tools/transaction_status.rs",
+             "crates/stellar-agent-approval-remote/Cargo.toml"),
     "preflight": ("changelog.d/**", "CHANGELOG.md", "CONTRIBUTING.md",
                   "docs/maintainers/building.md", "skills/**",
                   "crates/stellar-agent-smart-account/vendor/cap85-beacon/v0.1.0/REFERENCE.md",

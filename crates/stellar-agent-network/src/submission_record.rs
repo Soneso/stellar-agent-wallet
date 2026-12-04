@@ -2656,6 +2656,10 @@ mod tests {
                 .unwrap()
                 .submitted
         );
+        assert!(
+            stellar_agent_core::audit_log::test_helpers::verified_audit_entries(&writer).is_empty(),
+            "precheck refusal writes no audit entry"
+        );
     }
 
     #[cfg(feature = "test-hooks")]
@@ -3003,284 +3007,39 @@ mod tests {
         checked_ledger_accounting_case("operation_ledger");
     }
 
-    #[allow(clippy::panic, reason = "checked fixture variant assertions")]
-    fn checked_ledger_accounting_case(request_id: &str) {
-        use crate::policy_state::DomainBinding;
-        use crate::policy_state::ledger::tests::Ledger;
-        use crate::policy_state::ledger::{AuthorizationState, ConsumeExpect};
-        use stellar_agent_core::audit_log::tip_anchor::{InMemoryTipAnchorStore, KeyedAuditAccess};
-        use stellar_agent_core::policy::v1::criteria::state_store::{
-            StateKey, WindowEntry, WindowLimit,
-        };
-        use stellar_agent_core::profile::caip2::Caip2;
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        for chain in [Caip2::Testnet, Caip2::Mainnet] {
-            for entries in [false, true] {
-                for (failed_mark, operation) in
-                    [(false, false), (true, false), (false, true), (true, true)]
-                {
-                    let ledger = Ledger::on_chain(chain, false);
-                    let writer = Arc::new(Mutex::new(
-                        AuditWriter::open(
-                            ledger.profile.audit_log_path.clone(),
-                            Some(KeyedAuditAccess::new(
-                                zeroize::Zeroizing::new([0x5c; 32]),
-                                Arc::new(InMemoryTipAnchorStore::new()),
-                            )),
-                        )
-                        .unwrap(),
-                    ));
-                    let recorded =
-                        covered_audit_facts(writer.lock().unwrap().verified_tip_facts().unwrap())
-                            .unwrap();
-                    let mut intent = DestinationRecorderFixture::intent(
-                        crate::submit::destination_tests::destination_provenance(),
-                    );
-                    intent.chain_scope = crate::policy_state::ChainScope::for_chain(chain);
-                    let unsigned =
-                        stellar_agent_test_support::signed_envelope::SignedTestEnvelope::builder(
-                            [0x2a; 32],
-                        )
-                        .network_passphrase(chain.network_passphrase())
-                        .sequence(intent.sequence)
-                        .time_bounds(0, 1_800_000_120)
-                        .unsigned()
-                        .build();
-                    intent.source = unsigned.source().to_owned();
-                    intent.tx_hash = unsigned.tx_hash_hex().to_owned();
-                    intent.max_time = 1_800_000_120;
-                    let envelope_hash = decode_intent_hash(&intent.envelope_hash).unwrap();
-                    let tx_hash = decode_intent_hash(&intent.tx_hash).unwrap();
-                    let binding = DomainBinding::Transaction {
-                        unsigned_envelope_sha256: crate::operation_entry::unsigned_envelope_sha256(
-                            unsigned.envelope_xdr(),
-                        ),
-                        tx_hash,
-                        source: intent.source.clone(),
-                        sequence: intent.sequence,
-                    };
-                    let holds = if entries {
-                        vec![
-                            WindowEntry::new(
-                                StateKey::new("ledger", 1, "total:native", 0),
-                                1_800_000_000_000,
-                                6,
-                                WindowLimit::Total {
-                                    asset: "native".to_owned(),
-                                    max_stroops: 10,
-                                },
-                            )
-                            .with_epoch(Some([7; 32])),
-                        ]
-                    } else {
-                        vec![]
-                    };
-                    let mut request = ledger.request(binding, holds);
-                    let handle = operation.then(|| {
-                        use crate::policy_state::{
-                            BusinessId, IntentSlot, OpenOutcome, OpenRequest, OperationKind,
-                            OperationTool,
-                        };
-                        let opened = OperationRecorder::new(
-                            &ledger.store,
-                            &ledger.profile,
-                            &mut *writer.lock().unwrap(),
-                            request_id,
-                        )
-                        .open(&OpenRequest {
-                            business_id: Some(BusinessId::parse("checked-operation").unwrap()),
-                            tool: OperationTool::CliPay,
-                            kind: OperationKind::Pay,
-                            intent: IntentSlot::Envelope {
-                                unsigned_envelope_sha256:
-                                    crate::operation_entry::unsigned_envelope_sha256(
-                                        unsigned.envelope_xdr(),
-                                    ),
-                                intent_digest: [7; 32],
-                                max_time: intent.max_time,
-                            },
-                            envelope_xdr: Some(unsigned.envelope_xdr().to_owned()),
-                            prepared_decision: None,
-                            rule_ttl_ms: None,
-                        })
-                        .unwrap();
-                        let OpenOutcome::New(handle) = opened else {
-                            panic!("new operation")
-                        };
-                        request.operation =
-                            Some(crate::operation_entry::next_attempt_link(&handle));
-                        handle
-                    });
-                    let minted = ledger.mint(&request).unwrap();
-                    let attempt = handle.as_ref().map(|handle| {
-                        crate::operation_entry::begin_classic_attempt(
-                            &ledger.store,
-                            &ledger.profile,
-                            &writer,
-                            request_id,
-                            handle,
-                            unsigned.envelope_xdr(),
-                        )
-                        .unwrap()
-                    });
-                    let receipts = ReceiptStore::open_at(
-                        ledger.profile.audit_log_path.parent().unwrap(),
-                        "ledger",
-                    )
-                    .unwrap();
-                    let recorder = WalletSubmissionRecorder::new(
-                        &ledger.profile,
-                        "ledger",
-                        "stellar_pay",
-                        None,
-                        PolicyDecision::Allow,
-                        vec![],
-                        vec![],
-                        receipts.clone(),
-                        ledger.store.clone(),
-                        Some(writer.clone()),
-                        None,
-                        request_id,
-                        1_800_000_000_000,
-                    )
-                    .with_operation(attempt)
-                    .with_pre_exposure_ledger(Some(999));
-                    let expect = |audit| {
-                        ConsumeExpect::new(
-                            "ledger".to_owned(),
-                            chain,
-                            request.consumer,
-                            request.binding.clone(),
-                            request.policy_sequence,
-                            request.policy_digest,
-                            request.authority.clone(),
-                            minted.reservation.as_ref().map(|r| r.id()),
-                            minted.bindings_digest,
-                            recorded,
-                            &RecomputedFacts {
-                                content_digest: crate::mainnet::digest::content_digest(
-                                    AuthorizationDomain::Transaction,
-                                    &tx_hash,
-                                ),
-                                entries_digest: crate::mainnet::digest::entries_digest(
-                                    &request.holds,
-                                ),
-                                audit,
-                            },
-                        )
-                    };
-                    struct Reset;
-                    impl Drop for Reset {
-                        fn drop(&mut self) {
-                            TEST_FAIL_MARK_SUBMITTED.set(false);
-                        }
-                    }
-                    let _reset = Reset;
-                    TEST_FAIL_MARK_SUBMITTED.set(failed_mark);
-                    let result = recorder.pre_send_inner(
-                        &intent,
-                        AccountingAction::Consume {
-                            writer: &writer,
-                            authorization_id: minted.id,
-                            envelope_hash,
-                            tx_hash,
-                            expect: &expect,
-                        },
-                    );
-                    assert_eq!(
-                        result.is_err(),
-                        failed_mark,
-                        "{chain:?} entries={entries}: {result:?}"
-                    );
-                    let (state, consumption) = ledger.consumed_record(minted.id);
-                    assert_eq!(state, AuthorizationState::Used);
-                    let ConsumptionBinding::Transaction(bound) = consumption.unwrap() else {
-                        panic!("transaction binding")
-                    };
-                    assert_eq!(bound.envelope_hash, envelope_hash);
-                    assert_eq!(bound.tx_hash, tx_hash);
-                    assert_eq!(bound.chain_scope, Some(intent.chain_scope));
-                    assert_eq!(bound.sequence, intent.sequence);
-                    assert_eq!(bound.source, intent.source);
-                    assert_eq!(bound.submission_ledger, intent.submission_ledger);
-                    assert_eq!(bound.max_time, intent.max_time);
-                    assert_eq!(bound.pending_since_ms, recorder.now_ms);
-                    assert_eq!(bound.destinations, (&intent.destinations).into());
-                    assert_eq!(bound.fee_bump, None);
-                    assert_eq!(bound.submission_anchor, None);
-                    let rows = stellar_agent_core::audit_log::test_helpers::verified_audit_entries(
-                        &writer,
-                    );
-                    assert!(rows.iter().filter(|row| matches!(row.event_kind, stellar_agent_core::audit_log::schema::EventKind::OperationTransition { .. } | stellar_agent_core::audit_log::schema::EventKind::ValueActionPending { .. })).all(|row| row.request_id == request_id), "one request identity across the stages");
-                    if let Some(attempt) = attempt {
-                        let bytes = std::fs::read(ledger.store.path()).unwrap();
-                        let wire: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
-                        let id = serde_json::to_value(attempt.operation_id).unwrap();
-                        let record = wire["operations"]["records"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .find(|r| r["id"] == id)
-                            .unwrap();
-                        assert_eq!(
-                            record["state"],
-                            if failed_mark { "not_sent" } else { "sending" }
-                        );
-                        let exposure = &record["attempts"][0]["exposure"];
-                        assert_eq!(
-                            exposure["identity"],
-                            serde_json::to_value(ExposureIdentity::Classic {
-                                envelope_sha256: envelope_hash,
-                                tx_hash,
-                                sequence: intent.sequence,
-                                max_time: intent.max_time,
-                                receipt: intent.envelope_hash.clone(),
-                            })
-                            .unwrap()
-                        );
-                        assert_eq!(exposure["source"], intent.source);
-                        assert_eq!(exposure["submission_ledger"], intent.submission_ledger);
-                        assert_eq!(record["attempts"][0]["pre_exposure_ledger"], 999);
-                        assert_eq!(record["attempts"][0]["request_id"], request_id);
-                    }
-                    assert_eq!(
-                        receipts.get(&intent.envelope_hash).unwrap().is_some(),
-                        !failed_mark
-                    );
-                    assert_eq!(
-                        ledger
-                            .store
-                            .pending_reservations(&ledger.profile)
-                            .unwrap()
-                            .len(),
-                        usize::from(entries && !failed_mark)
-                    );
-                    assert!(writer.try_lock().is_ok(), "completion releases writer");
-                    if failed_mark && entries {
-                        ledger.store.record_authorized(&ledger.profile, &request.holds).expect("the failed mark releases the converted total debit even with empty recorder entries");
-                    }
-                }
-            }
-        }
+    struct CheckedRecorderFixture {
+        chain: stellar_agent_core::profile::caip2::Caip2,
+        anchors: Arc<stellar_agent_core::audit_log::tip_anchor::InMemoryTipAnchorStore>,
+        ledger: crate::policy_state::ledger::tests::Ledger,
+        writer: AuditWriterHandle,
+        recorded: AuditFacts,
+        intent: SubmissionIntent,
+        envelope_hash: [u8; 32],
+        tx_hash: [u8; 32],
+        request: crate::policy_state::ledger::MintRequest,
+        minted: crate::policy_state::ledger::MintedRecord,
+        attempt: Option<OperationAttempt>,
+        receipts: ReceiptStore,
+        request_id: String,
     }
 
-    #[allow(clippy::panic, reason = "checked fixture assertions")]
-    async fn checked_refusal_case(case: &str) {
-        let request_id = "checked-refusal";
-        use crate::policy_state::DomainBinding;
-        use crate::policy_state::ledger::tests::Ledger;
-        use crate::policy_state::ledger::{AuthorizationState, ConsumeExpect};
-        use stellar_agent_core::audit_log::tip_anchor::{InMemoryTipAnchorStore, KeyedAuditAccess};
-        use stellar_agent_core::policy::v1::criteria::state_store::{
-            StateKey, WindowEntry, WindowLimit,
-        };
-        use stellar_agent_core::profile::caip2::Caip2;
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        for chain in [Caip2::Testnet, Caip2::Mainnet] {
-            let entries = true;
-            let operation = true;
+    impl CheckedRecorderFixture {
+        #[allow(clippy::panic, reason = "checked fixture assertions")]
+        fn new(
+            chain: stellar_agent_core::profile::caip2::Caip2,
+            request_id: &str,
+            with_entries: bool,
+            with_operation: bool,
+        ) -> Self {
+            use crate::policy_state::DomainBinding;
+            use crate::policy_state::ledger::tests::Ledger;
+            use stellar_agent_core::audit_log::tip_anchor::{
+                InMemoryTipAnchorStore, KeyedAuditAccess,
+            };
+            use stellar_agent_core::policy::v1::criteria::state_store::{
+                StateKey, WindowEntry, WindowLimit,
+            };
+
             let anchors = Arc::new(InMemoryTipAnchorStore::new());
             let ledger = Ledger::on_chain(chain, false);
             let writer = Arc::new(Mutex::new(
@@ -3321,7 +3080,7 @@ mod tests {
                 source: intent.source.clone(),
                 sequence: intent.sequence,
             };
-            let holds = if entries {
+            let holds = if with_entries {
                 vec![
                     WindowEntry::new(
                         StateKey::new("ledger", 1, "total:native", 0),
@@ -3338,7 +3097,7 @@ mod tests {
                 vec![]
             };
             let mut request = ledger.request(binding, holds);
-            let handle = operation.then(|| {
+            let handle = with_operation.then(|| {
                 use crate::policy_state::{
                     BusinessId, IntentSlot, OpenOutcome, OpenRequest, OperationKind, OperationTool,
                 };
@@ -3385,66 +3144,222 @@ mod tests {
             let receipts =
                 ReceiptStore::open_at(ledger.profile.audit_log_path.parent().unwrap(), "ledger")
                     .unwrap();
+            Self {
+                chain,
+                anchors,
+                ledger,
+                writer,
+                recorded,
+                intent,
+                envelope_hash,
+                tx_hash,
+                request,
+                minted,
+                attempt,
+                receipts,
+                request_id: request_id.to_owned(),
+            }
+        }
+
+        fn recorder(&self, deferred_approval: bool) -> WalletSubmissionRecorder<'_> {
             let recorder = WalletSubmissionRecorder::new(
-                &ledger.profile,
+                &self.ledger.profile,
                 "ledger",
                 "stellar_pay",
                 None,
                 PolicyDecision::Allow,
                 vec![],
                 vec![],
-                receipts.clone(),
-                ledger.store.clone(),
-                Some(writer.clone()),
+                self.receipts.clone(),
+                self.ledger.store.clone(),
+                Some(self.writer.clone()),
                 None,
-                request_id,
+                self.request_id.clone(),
                 1_800_000_000_000,
             )
-            .with_operation(attempt)
-            .with_pre_exposure_ledger(Some(999))
-            .with_deferred_approval(true);
+            .with_operation(self.attempt)
+            .with_pre_exposure_ledger(Some(999));
+            if deferred_approval {
+                recorder.with_deferred_approval(true)
+            } else {
+                recorder
+            }
+        }
+
+        fn consume_expect(
+            &self,
+            chain_override: Option<stellar_agent_core::profile::caip2::Caip2>,
+            digest_override: Option<[u8; 32]>,
+            audit: AuditFacts,
+        ) -> crate::policy_state::ledger::ConsumeExpect {
+            crate::policy_state::ledger::ConsumeExpect::new(
+                "ledger".to_owned(),
+                chain_override.unwrap_or(self.chain),
+                self.request.consumer,
+                self.request.binding.clone(),
+                self.request.policy_sequence,
+                self.request.policy_digest,
+                self.request.authority.clone(),
+                self.minted.reservation.as_ref().map(|r| r.id()),
+                self.minted.bindings_digest,
+                self.recorded,
+                &RecomputedFacts {
+                    content_digest: crate::mainnet::digest::content_digest(
+                        AuthorizationDomain::Transaction,
+                        &digest_override.unwrap_or(self.tx_hash),
+                    ),
+                    entries_digest: crate::mainnet::digest::entries_digest(&self.request.holds),
+                    audit,
+                },
+            )
+        }
+    }
+
+    #[allow(clippy::panic, reason = "checked fixture variant assertions")]
+    fn checked_ledger_accounting_case(request_id: &str) {
+        use crate::policy_state::ledger::AuthorizationState;
+        use stellar_agent_core::profile::caip2::Caip2;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            for entries in [false, true] {
+                for (failed_mark, operation) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let fx = CheckedRecorderFixture::new(chain, request_id, entries, operation);
+                    let recorder = fx.recorder(false);
+                    let expect = |audit| fx.consume_expect(None, None, audit);
+                    struct Reset;
+                    impl Drop for Reset {
+                        fn drop(&mut self) {
+                            TEST_FAIL_MARK_SUBMITTED.set(false);
+                        }
+                    }
+                    let _reset = Reset;
+                    TEST_FAIL_MARK_SUBMITTED.set(failed_mark);
+                    let result = recorder.pre_send_inner(
+                        &fx.intent,
+                        AccountingAction::Consume {
+                            writer: &fx.writer,
+                            authorization_id: fx.minted.id,
+                            envelope_hash: fx.envelope_hash,
+                            tx_hash: fx.tx_hash,
+                            expect: &expect,
+                        },
+                    );
+                    assert_eq!(
+                        result.is_err(),
+                        failed_mark,
+                        "{chain:?} entries={entries}: {result:?}"
+                    );
+                    let (state, consumption) = fx.ledger.consumed_record(fx.minted.id);
+                    assert_eq!(state, AuthorizationState::Used);
+                    let ConsumptionBinding::Transaction(bound) = consumption.unwrap() else {
+                        panic!("transaction binding")
+                    };
+                    assert_eq!(bound.envelope_hash, fx.envelope_hash);
+                    assert_eq!(bound.tx_hash, fx.tx_hash);
+                    assert_eq!(bound.chain_scope, Some(fx.intent.chain_scope));
+                    assert_eq!(bound.sequence, fx.intent.sequence);
+                    assert_eq!(bound.source, fx.intent.source);
+                    assert_eq!(bound.submission_ledger, fx.intent.submission_ledger);
+                    assert_eq!(bound.max_time, fx.intent.max_time);
+                    assert_eq!(bound.pending_since_ms, recorder.now_ms);
+                    assert_eq!(bound.destinations, (&fx.intent.destinations).into());
+                    assert_eq!(bound.fee_bump, None);
+                    assert_eq!(bound.submission_anchor, None);
+                    let rows = stellar_agent_core::audit_log::test_helpers::verified_audit_entries(
+                        &fx.writer,
+                    );
+                    assert!(
+                        rows.iter()
+                            .filter(|row| matches!(
+                                row.event_kind,
+                                stellar_agent_core::audit_log::schema::EventKind::OperationTransition { .. }
+                                    | stellar_agent_core::audit_log::schema::EventKind::ValueActionPending { .. }
+                            ))
+                            .all(|row| row.request_id == request_id),
+                        "one request identity across the stages"
+                    );
+                    if let Some(attempt) = fx.attempt {
+                        let bytes = std::fs::read(fx.ledger.store.path()).unwrap();
+                        let wire: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
+                        let id = serde_json::to_value(attempt.operation_id).unwrap();
+                        let record = wire["operations"]["records"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|r| r["id"] == id)
+                            .unwrap();
+                        assert_eq!(
+                            record["state"],
+                            if failed_mark { "not_sent" } else { "sending" }
+                        );
+                        let exposure = &record["attempts"][0]["exposure"];
+                        assert_eq!(
+                            exposure["identity"],
+                            serde_json::to_value(ExposureIdentity::Classic {
+                                envelope_sha256: fx.envelope_hash,
+                                tx_hash: fx.tx_hash,
+                                sequence: fx.intent.sequence,
+                                max_time: fx.intent.max_time,
+                                receipt: fx.intent.envelope_hash.clone(),
+                            })
+                            .unwrap()
+                        );
+                        assert_eq!(exposure["source"], fx.intent.source);
+                        assert_eq!(exposure["submission_ledger"], fx.intent.submission_ledger);
+                        assert_eq!(record["attempts"][0]["pre_exposure_ledger"], 999);
+                        assert_eq!(record["attempts"][0]["request_id"], request_id);
+                    }
+                    assert_eq!(
+                        fx.receipts.get(&fx.intent.envelope_hash).unwrap().is_some(),
+                        !failed_mark
+                    );
+                    assert_eq!(
+                        fx.ledger
+                            .store
+                            .pending_reservations(&fx.ledger.profile)
+                            .unwrap()
+                            .len(),
+                        usize::from(entries && !failed_mark)
+                    );
+                    assert!(fx.writer.try_lock().is_ok(), "completion releases writer");
+                    if failed_mark && entries {
+                        fx.ledger
+                            .store
+                            .record_authorized(&fx.ledger.profile, &fx.request.holds)
+                            .expect("the failed mark releases the converted total debit even with empty recorder entries");
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::panic, reason = "checked fixture assertions")]
+    async fn checked_refusal_case(case: &str) {
+        let request_id = "checked-refusal";
+        use crate::policy_state::DomainBinding;
+        use crate::policy_state::ledger::AuthorizationState;
+        use stellar_agent_core::profile::caip2::Caip2;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            let mut fx = CheckedRecorderFixture::new(chain, request_id, true, true);
             if case == "pin" {
-                ledger.pin(8, [8; 32]);
+                fx.ledger.pin(8, [8; 32]);
             }
             if case == "binding"
-                && let DomainBinding::Transaction { sequence, .. } = &mut request.binding
+                && let DomainBinding::Transaction { sequence, .. } = &mut fx.request.binding
             {
                 *sequence += 1;
             }
-            let expect = |audit| {
-                ConsumeExpect::new(
-                    "ledger".to_owned(),
-                    if case == "chain" {
-                        if chain == Caip2::Mainnet {
-                            Caip2::Testnet
-                        } else {
-                            Caip2::Mainnet
-                        }
-                    } else {
-                        chain
-                    },
-                    request.consumer,
-                    request.binding.clone(),
-                    request.policy_sequence,
-                    request.policy_digest,
-                    request.authority.clone(),
-                    minted.reservation.as_ref().map(|r| r.id()),
-                    minted.bindings_digest,
-                    recorded,
-                    &RecomputedFacts {
-                        content_digest: crate::mainnet::digest::content_digest(
-                            AuthorizationDomain::Transaction,
-                            &if case == "digest" {
-                                [0xff; 32]
-                            } else {
-                                tx_hash
-                            },
-                        ),
-                        entries_digest: crate::mainnet::digest::entries_digest(&request.holds),
-                        audit,
-                    },
-                )
-            };
+            let chain_override = (case == "chain").then_some(if chain == Caip2::Mainnet {
+                Caip2::Testnet
+            } else {
+                Caip2::Mainnet
+            });
+            let digest_override = (case == "digest").then_some([0xff; 32]);
 
             struct Reset;
             impl Drop for Reset {
@@ -3457,7 +3372,8 @@ mod tests {
             let _reset = Reset;
             let approval = if case == "exposed" {
                 use stellar_agent_core::approval::{PendingApproval, PendingApprovalStore};
-                let directory = ledger
+                let directory = fx
+                    .ledger
                     .profile
                     .audit_log_path
                     .parent()
@@ -3467,7 +3383,7 @@ mod tests {
                 let pending = PendingApproval::new_payment_pending(
                     "b64".into(),
                     b"scope",
-                    intent.source.clone(),
+                    fx.intent.source.clone(),
                     7,
                     "XLM".into(),
                     None,
@@ -3487,39 +3403,29 @@ mod tests {
             } else {
                 None
             };
-            let recorder = if let Some((directory, _, nonce)) = &approval {
-                recorder.with_approval(Some(ApprovalTombstone {
-                    store_dir: directory.clone(),
-                    profile_name: "ledger".into(),
-                    approval_nonce: nonce.clone(),
-                }))
-            } else {
-                recorder
-            };
             if case.starts_with("early-") {
                 match case {
                     "early-scope" => {
-                        intent.chain_scope =
-                            crate::policy_state::ChainScope::for_chain(if chain == Caip2::Mainnet {
+                        fx.intent.chain_scope = crate::policy_state::ChainScope::for_chain(
+                            if chain == Caip2::Mainnet {
                                 Caip2::Testnet
                             } else {
                                 Caip2::Mainnet
-                            })
+                            },
+                        );
                     }
                     "early-anchor" => {
-                        anchors.fail_next_writes(3);
-                        writer
-                            .lock()
-                            .unwrap()
-                            .write_entry(recorder.pending_entry(&intent))
-                            .unwrap();
+                        let pending = fx.recorder(true).pending_entry(&fx.intent);
+                        fx.anchors.fail_next_writes(3);
+                        fx.writer.lock().unwrap().write_entry(pending).unwrap();
                     }
-                    "early-claim" => recorder.claim_receipt(&intent).unwrap(),
+                    "early-claim" => fx.recorder(true).claim_receipt(&fx.intent).unwrap(),
                     _ => unreachable!(),
                 }
-                let error = recorder.pre_send(&intent).await.unwrap_err();
+                let recorder = fx.recorder(true);
+                let error = recorder.pre_send(&fx.intent).await.unwrap_err();
                 let wire: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(ledger.store.path()).unwrap()[32..])
+                    serde_json::from_slice(&std::fs::read(fx.ledger.store.path()).unwrap()[32..])
                         .unwrap();
                 assert_eq!(
                     wire["operations"]["records"][0]["state"],
@@ -3544,20 +3450,26 @@ mod tests {
                     "always"
                 );
                 assert_eq!(
-                    receipts.get(&intent.envelope_hash).unwrap().is_some(),
+                    fx.receipts.get(&fx.intent.envelope_hash).unwrap().is_some(),
                     case == "early-claim"
                 );
                 if case == "early-anchor" {
                     let rows = stellar_agent_core::audit_log::test_helpers::verified_audit_entries(
-                        &writer,
+                        &fx.writer,
                     );
-                    assert!(rows.iter().any(|r| matches!(r.event_kind, stellar_agent_core::audit_log::schema::EventKind::OperationTransition { ref step, .. } if step == "not_sent")), "anchor refusal records the closing attempt row");
+                    assert!(
+                        rows.iter().any(|r| matches!(
+                            r.event_kind,
+                            stellar_agent_core::audit_log::schema::EventKind::OperationTransition { ref step, .. } if step == "not_sent"
+                        )),
+                        "anchor refusal records the closing attempt row"
+                    );
                 }
                 continue;
             }
             let phase = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let started = phase.clone();
-            let writer_at_consume = writer.clone();
+            let writer_at_consume = fx.writer.clone();
             let failed_write = std::rc::Rc::new(std::cell::RefCell::new(None));
             let write_slot = failed_write.clone();
             let poison = case == "poison";
@@ -3581,7 +3493,7 @@ mod tests {
             let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let count = observed.clone();
             let lock_phase = phase.clone();
-            let lock_writer = writer.clone();
+            let lock_writer = fx.writer.clone();
             let observer =
                 stellar_agent_core::policy::state_lock::lock_requests::observe(move |_| {
                     if lock_phase.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3596,13 +3508,23 @@ mod tests {
             if case == "tip" {
                 UNCOVERED_AUTHORIZED_TIP.store(true, std::sync::atomic::Ordering::Release);
             }
+            let expect = |audit| fx.consume_expect(chain_override, digest_override, audit);
+            let recorder = if let Some((directory, _, nonce)) = &approval {
+                fx.recorder(true).with_approval(Some(ApprovalTombstone {
+                    store_dir: directory.clone(),
+                    profile_name: "ledger".into(),
+                    approval_nonce: nonce.clone(),
+                }))
+            } else {
+                fx.recorder(true)
+            };
             let result = recorder.pre_send_inner(
-                &intent,
+                &fx.intent,
                 AccountingAction::Consume {
-                    writer: &writer,
-                    authorization_id: minted.id,
-                    envelope_hash,
-                    tx_hash,
+                    writer: &fx.writer,
+                    authorization_id: fx.minted.id,
+                    envelope_hash: fx.envelope_hash,
+                    tx_hash: fx.tx_hash,
                     expect: &expect,
                 },
             );
@@ -3612,29 +3534,30 @@ mod tests {
             if matches!(case, "locks" | "exposed") {
                 result.unwrap();
                 assert!(observed.load(std::sync::atomic::Ordering::SeqCst) > 0);
-                assert!(writer.try_lock().is_ok(), "consume guard released");
+                assert!(fx.writer.try_lock().is_ok(), "consume guard released");
                 assert!(
-                    receipts
-                        .get(&intent.envelope_hash)
+                    fx.receipts
+                        .get(&fx.intent.envelope_hash)
                         .unwrap()
                         .unwrap()
                         .submitted
                 );
                 assert_eq!(
-                    ledger.consumed_record(minted.id).0,
+                    fx.ledger.consumed_record(fx.minted.id).0,
                     AuthorizationState::Used
                 );
                 if case == "exposed" {
-                    intent.chain_scope =
+                    let mut exposed_intent = fx.intent.clone();
+                    exposed_intent.chain_scope =
                         crate::policy_state::ChainScope::for_chain(if chain == Caip2::Mainnet {
                             Caip2::Testnet
                         } else {
                             Caip2::Mainnet
                         });
-                    recorder.mark_exposed(&intent.envelope_hash, &intent.tx_hash);
+                    recorder.mark_exposed(&exposed_intent.envelope_hash, &exposed_intent.tx_hash);
                     let error = recorder
                         .pre_send_inner(
-                            &intent,
+                            &exposed_intent,
                             AccountingAction::Reserve {
                                 linked: None,
                                 exposed: true,
@@ -3644,11 +3567,12 @@ mod tests {
                         .report("test");
                     assert_eq!(
                         error.code(),
-                        reservation_refusal(WindowStoreError::ChainMismatch, &intent).code()
+                        reservation_refusal(WindowStoreError::ChainMismatch, &exposed_intent)
+                            .code()
                     );
                     assert_eq!(
                         *recorder.owed_approval.as_ref().unwrap().lock().unwrap(),
-                        Some(intent.envelope_hash.clone()),
+                        Some(exposed_intent.envelope_hash.clone()),
                         "scope refusal defers approval"
                     );
                     use stellar_agent_core::approval::{ApprovalKind, PendingApprovalStore};
@@ -3676,24 +3600,25 @@ mod tests {
                         ),
                         "deferred completion consumes the approval"
                     );
-                    let wire: serde_json::Value =
-                        serde_json::from_slice(&std::fs::read(ledger.store.path()).unwrap()[32..])
-                            .unwrap();
+                    let wire: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(fx.ledger.store.path()).unwrap()[32..],
+                    )
+                    .unwrap();
                     assert_eq!(
                         wire["operations"]["records"][0]["state"],
                         "sent_outcome_unknown"
                     );
                     assert_eq!(
-                        ledger
+                        fx.ledger
                             .store
-                            .pending_reservations(&ledger.profile)
+                            .pending_reservations(&fx.ledger.profile)
                             .unwrap()
                             .len(),
                         1
                     );
                     assert!(
-                        receipts
-                            .get(&intent.envelope_hash)
+                        fx.receipts
+                            .get(&exposed_intent.envelope_hash)
                             .unwrap()
                             .unwrap()
                             .submitted
@@ -3725,7 +3650,7 @@ mod tests {
                     }
                 );
                 assert_eq!(
-                    ledger.consumed_record(minted.id).0,
+                    fx.ledger.consumed_record(fx.minted.id).0,
                     if poison || ledger_failure {
                         AuthorizationState::Open
                     } else {
@@ -3734,43 +3659,53 @@ mod tests {
                     "refusal never consumes; a successful unsent attempt end invalidates its authorization"
                 );
                 assert!(
-                    ledger
+                    fx.ledger
                         .store
-                        .pending_reservations(&ledger.profile)
+                        .pending_reservations(&fx.ledger.profile)
                         .unwrap()
                         .is_empty(),
                     "refusal commits no reservation"
                 );
                 assert!(
-                    receipts.get(&intent.envelope_hash).unwrap().is_none(),
+                    fx.receipts.get(&fx.intent.envelope_hash).unwrap().is_none(),
                     "owned receipt removed"
                 );
                 if poison {
                     assert!(error.message().contains("audit writer mutex is poisoned"));
                     assert!(
-                        matches!(writer.try_lock(), Err(std::sync::TryLockError::Poisoned(_))),
+                        matches!(
+                            fx.writer.try_lock(),
+                            Err(std::sync::TryLockError::Poisoned(_))
+                        ),
                         "poisoned guard released"
                     );
                 } else {
-                    assert!(writer.try_lock().is_ok(), "refusal releases writer");
+                    assert!(fx.writer.try_lock().is_ok(), "refusal releases writer");
                     let rows = stellar_agent_core::audit_log::test_helpers::verified_audit_entries(
-                        &writer,
+                        &fx.writer,
                     );
-                    assert!(rows.iter().any(|r| matches!(r.event_kind, stellar_agent_core::audit_log::schema::EventKind::ValueActionFailed { .. })), "owned pending row closes");
+                    assert!(
+                        rows.iter().any(|r| matches!(
+                            r.event_kind,
+                            stellar_agent_core::audit_log::schema::EventKind::ValueActionFailed { .. }
+                        )),
+                        "owned pending row closes"
+                    );
                 }
                 if poison || ledger_failure {
-                    let wire: serde_json::Value =
-                        serde_json::from_slice(&std::fs::read(ledger.store.path()).unwrap()[32..])
-                            .unwrap();
+                    let wire: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(fx.ledger.store.path()).unwrap()[32..],
+                    )
+                    .unwrap();
                     assert_eq!(
                         wire["operations"]["records"][0]["state"], "sending",
                         "failed best-effort cleanup leaves the attempt recoverable"
                     );
                     assert!(
                         matches!(
-                            ledger
+                            fx.ledger
                                 .store
-                                .record_authorized(&ledger.profile, &request.holds),
+                                .record_authorized(&fx.ledger.profile, &fx.request.holds),
                             Err(WindowStoreError::PolicyDenied { .. })
                         ),
                         "the original six-stroop hold still consumes capacity"
@@ -8793,12 +8728,66 @@ mod tests {
         }
 
         fn submission() -> Submission {
-            let unsigned = fixtures::unsigned_envelope();
-            let signed: SignedTestEnvelope = fixtures::signed_envelope();
+            let max_time = NOW / 1000 + 120;
+            let unsigned = SignedTestEnvelope::builder(fixtures::SIGNER_SEED)
+                .network_passphrase(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE)
+                .time_bounds(0, max_time)
+                .sequence(fixtures::SEQUENCE)
+                .unsigned()
+                .build();
+            let signed = SignedTestEnvelope::builder(fixtures::SIGNER_SEED)
+                .network_passphrase(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE)
+                .time_bounds(0, max_time)
+                .sequence(fixtures::SEQUENCE)
+                .build();
             Submission {
                 binding: fixtures::tx_binding(unsigned.envelope_xdr(), unsigned.tx_hash_hex()),
                 intent: fixtures::intent(&signed),
             }
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn submission_fixture_uses_explicit_deadline_without_ambient_clock() {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            let clock_error = crate::clock::set_clock_error_for_test();
+            let sub = submission();
+            drop(clock_error);
+            let expected_max_time = NOW / 1000 + 120;
+            assert_eq!(sub.intent.max_time, expected_max_time);
+            let DomainBinding::Transaction { tx_hash, .. } = &sub.binding else {
+                panic!("expected transaction binding");
+            };
+            assert_eq!(
+                stellar_agent_core::hex::encode(tx_hash),
+                sub.intent.tx_hash,
+                "unsigned binding and signed intent must share the exact same time bounds"
+            );
+            let fx = LedgerFixture::new("explicit-deadline-outcome", NOW);
+            let holds = holds(&fx, 100);
+            let (attempt, authorization) =
+                fx.linked_attempt(sub.binding.clone(), &holds, "explicit-1");
+            let id = authorization.id();
+            let recorder = fx
+                .recorder(holds, Some(Arc::clone(&fx.writer)))
+                .with_operation(Some(attempt));
+            recorder
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .await
+                .unwrap();
+            recorder
+                .outcome(
+                    &sub.intent,
+                    &SubmissionOutcome::NotSent {
+                        code: "submission.tx_rejected".to_owned(),
+                        error: "rejected before send".to_owned(),
+                    },
+                )
+                .await;
+            assert_not_sent(&fx, attempt, id, "submission.tx_rejected");
         }
 
         /// A rebuilt envelope with the same source and sequence and a different amount.

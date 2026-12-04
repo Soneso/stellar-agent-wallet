@@ -3471,22 +3471,12 @@ pub(crate) mod tests {
             observed.set(observed.get() + 1);
             base(idx, src)
         }));
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(CreateBuildRpcResponder::new(
-                account_ledger_key_xdr(&g),
-                account_entry_xdr_with_balance(&g, 100_000_000_000),
-                fee_stats_result("100", "100"),
-            ))
-            .mount(&server)
-            .await;
-        let context = NetworkContext::from_profile(&profile)
-            .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
+        let context = NetworkContext::from_profile(&profile);
         let mut args = minimal_sponsored_args();
         args.sponsor = Some(g.clone());
         args.sign_with_ledger = true;
         args.fee = Some("100".into());
-        let client = context.primary_client().expect("routed mock client");
+        let client = context.primary_client().expect("invalid-host client");
         let (_, selection) = select_create_fee(&client, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
@@ -3497,7 +3487,7 @@ pub(crate) mod tests {
             StellarAmount::parse_with_unit("1 XLM").expect("amount"),
             selection.per_op_stroops,
         )
-        .expect("build against mock");
+        .expect("build with explicit fee");
         let result = sign_envelope(&context, &args, &built, &g, &profile, "enrolled").await;
         assert_eq!(
             calls.get(),
@@ -3559,22 +3549,12 @@ pub(crate) mod tests {
             observed.set(observed.get() + 1);
             base(idx, src)
         }));
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(CreateBuildRpcResponder::new(
-                account_ledger_key_xdr(&g),
-                account_entry_xdr_with_balance(&g, 100_000_000_000),
-                fee_stats_result("100", "100"),
-            ))
-            .mount(&server)
-            .await;
-        let context = NetworkContext::from_profile(&profile)
-            .with_test_transport_routes(&[("rpc.example.invalid", &server.uri())]);
+        let context = NetworkContext::from_profile(&profile);
         let mut args = minimal_sponsored_args();
         args.sponsor = Some(g.clone());
         args.sign_with_ledger = true;
         args.fee = Some("100".into());
-        let client = context.primary_client().expect("routed mock client");
+        let client = context.primary_client().expect("invalid-host client");
         let (_, selection) = select_create_fee(&client, &args).await.unwrap();
         let built = build_sponsored_unsigned_envelope(
             &context,
@@ -3585,7 +3565,7 @@ pub(crate) mod tests {
             StellarAmount::parse_with_unit("1 XLM").expect("amount"),
             selection.per_op_stroops,
         )
-        .expect("build against mock");
+        .expect("build with explicit fee");
         let result = sign_envelope(&context, &args, &built, &other, &profile, "enrolled").await;
         let err = result.expect_err("a source outside the enrolled evidence must be refused");
         assert_eq!(signer_resolutions_on_this_thread(), resolutions);

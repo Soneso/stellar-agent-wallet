@@ -1753,26 +1753,30 @@ fn lose_send_answer(
 }
 
 /// Polls `getTransaction` through `poll` until an answer ends the poll or
-/// `send_deadline` passes, and reports the outcome to `recorder`.
+/// `send_deadline` passes, and awaits durable recording of the outcome in
+/// `recorder`.
 ///
 /// `poll` issues one `getTransaction` request for the submitted transaction.
 /// Each poll reads the raw answer: status, ledger and created-at are read as
 /// received, and the result XDR is decoded only for a `FAILED` transaction, so
 /// an answer whose meta the wallet cannot decode still confirms.
 ///
-/// The deadline bounds every step. No poll request starts at or past it, an
-/// in-flight request is cut at it, and each sleep between polls ends at it at
-/// the latest. Tokio polls a request before its deadline timer, so an answer
-/// can complete after the deadline; the deadline is therefore checked again
-/// before the answer is read or any record changes. Every deadline exit
-/// records [`SubmissionOutcome::Timeout`] and returns
-/// [`SubmissionError::TxTimeout`]: an answer that arrives too late is not
-/// accepted, and the hash it names is reconciled later.
+/// `send_deadline` bounds confirmation polling and network waits, not the
+/// durable completion of `rec.outcome()`. No poll request starts at or past
+/// `send_deadline`, an in-flight request is cut at it, and each sleep between
+/// polls ends at it at the latest. Tokio polls a request before its deadline
+/// timer, so an answer can complete after `send_deadline`; the deadline is
+/// therefore checked again before the answer is read or any record changes.
+/// Every deadline exit awaits recording [`SubmissionOutcome::Timeout`] and
+/// returns [`SubmissionError::TxTimeout`]: an answer that arrives too late is
+/// not accepted, and the hash it names is reconciled later. Durable outcome
+/// recording, including timeout disposition, is awaited to completion and may
+/// finish after `send_deadline`.
 ///
 /// Transient `JsonRpc(_)` errors are treated like `NOT_FOUND`: logged at debug
 /// level and followed by the next poll, so a transient rate-limit does not
-/// abort the submission. Every path ends at the deadline at the latest, even
-/// when every poll errors.
+/// abort the submission. Polling ends at `send_deadline` at the latest, even
+/// when every poll errors; durable outcome recording then runs to completion.
 ///
 /// A `FAILED` answer is reported as [`settle_failed_answer`] decides under
 /// `witness`; the record and its reservation stand.
@@ -5004,17 +5008,10 @@ mod tests {
                         .unwrap()
                         .is_none()
                 );
-                let requests = case.server.received_requests().await.unwrap();
-                let methods = requests
-                    .iter()
-                    .map(|r| {
-                        r.body_json::<serde_json::Value>().unwrap()["method"]
-                            .as_str()
-                            .unwrap()
-                            .to_owned()
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(methods, ["getNetwork", "getLedgerEntries"]);
+                assert_eq!(
+                    methods_asked(&case.server).await,
+                    ["getNetwork", "getLedgerEntries"]
+                );
                 case.server.verify().await;
             }
         }

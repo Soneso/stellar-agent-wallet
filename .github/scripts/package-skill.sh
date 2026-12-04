@@ -82,7 +82,9 @@ done
 
 tmp_root=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${tmp_root%/}/package-skill.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT
+DONE=0
+# shellcheck disable=SC2154 # rc is assigned inside the trap.
+trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
 build_archive() {
   local output=$1 stage=$2
@@ -130,3 +132,4 @@ else
   mv "$TMP/first.zip" "$ARCHIVE"
   echo "built skills/stellar-agent-wallet.zip ($(shasum -a 256 "$ARCHIVE" | awk '{print $1}'))"
 fi
+DONE=1

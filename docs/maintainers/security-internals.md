@@ -413,12 +413,14 @@ profile, chain, operation and approval subject before observing expiry.
 Bindings without an operation compare the other three fields. This read-only
 check selects no entry and leaves policy metadata to existing recovery checks.
 
-Opening the store refuses a malformed binding and duplicate keys or nonces.
+Opening the store and selecting payment recovery refuse malformed bindings
+and duplicate keys or nonces. Selection validates this metadata before lookup.
 Each binding's creation time, expiry, and subject are checked against its
 payload at use, so a broken link refuses only its own payment.
 
-Lookup precedes pruning and capacity checks. Unpublished recovery treats a
-binding past retention as absent and prunes it on the next insertion.
+Unpublished recovery lookup precedes pruning and insertion capacity checks.
+Unpublished recovery treats a binding past retention as absent and prunes it
+on the next insertion.
 Published selection refuses a matching elapsed binding while it remains stored.
 Consumed payloads require independent durable evidence for collection. A
 retained terminal binding refuses replacement even after its payload is

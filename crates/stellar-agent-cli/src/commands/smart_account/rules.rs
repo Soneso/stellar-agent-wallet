@@ -3316,6 +3316,7 @@ mod tests {
     )]
 
     use super::*;
+    use base64::Engine as _;
     use stellar_agent_test_support::rejected_value::{assert_refusal_text, capture_refusal};
 
     const CONTEXT_GRAMMAR: &str = "accepted --context forms: 'default' (or omit the flag), \
@@ -6789,6 +6790,101 @@ mod tests {
                 weighted_err.to_string(),
                 format!("--weighted-signer-webauthn: {shared_text}"),
                 "weighted add-policy {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn weighted_webauthn_key_data_matches_shared_validator() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mgr = CredentialsManager::new(dir.path().to_path_buf(), "default", "localhost", None);
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+
+        let mut valid_pubkey = [0x33u8; 65];
+        valid_pubkey[0] = 0x04;
+        let mut bad_marker_pubkey = valid_pubkey;
+        bad_marker_pubkey[0] = 0x02;
+
+        let id_valid = vec![0x5au8; 16];
+        let id_191 = vec![0x7bu8; 191];
+        let id_192 = vec![0x7cu8; 192];
+
+        let registry_toml = format!(
+            concat!(
+                "[[credentials]]\n",
+                "credential_name = \"valid\"\n",
+                "credential_id_b64url = \"{valid_id}\"\n",
+                "rp_id = \"localhost\"\n",
+                "transports = \"internal\"\n",
+                "registered_at_unix_ms = 1\n",
+                "public_key_sec1_b64 = \"{valid_pk}\"\n\n",
+                "[[credentials]]\n",
+                "credential_name = \"bad-marker\"\n",
+                "credential_id_b64url = \"{valid_id}\"\n",
+                "rp_id = \"localhost\"\n",
+                "transports = \"internal\"\n",
+                "registered_at_unix_ms = 1\n",
+                "public_key_sec1_b64 = \"{bad_pk}\"\n\n",
+                "[[credentials]]\n",
+                "credential_name = \"empty-id\"\n",
+                "credential_id_b64url = \"\"\n",
+                "rp_id = \"localhost\"\n",
+                "transports = \"internal\"\n",
+                "registered_at_unix_ms = 1\n",
+                "public_key_sec1_b64 = \"{valid_pk}\"\n\n",
+                "[[credentials]]\n",
+                "credential_name = \"max-191\"\n",
+                "credential_id_b64url = \"{id191}\"\n",
+                "rp_id = \"localhost\"\n",
+                "transports = \"internal\"\n",
+                "registered_at_unix_ms = 1\n",
+                "public_key_sec1_b64 = \"{valid_pk}\"\n\n",
+                "[[credentials]]\n",
+                "credential_name = \"over-192\"\n",
+                "credential_id_b64url = \"{id192}\"\n",
+                "rp_id = \"localhost\"\n",
+                "transports = \"internal\"\n",
+                "registered_at_unix_ms = 1\n",
+                "public_key_sec1_b64 = \"{valid_pk}\"\n"
+            ),
+            valid_id = encode(&id_valid),
+            valid_pk = encode(&valid_pubkey),
+            bad_pk = encode(&bad_marker_pubkey),
+            id191 = encode(&id_191),
+            id192 = encode(&id_192),
+        );
+        std::fs::write(mgr.registry_path(), registry_toml).unwrap();
+
+        let mut expected_valid = Vec::with_capacity(65 + id_valid.len());
+        expected_valid.extend_from_slice(&valid_pubkey);
+        expected_valid.extend_from_slice(&id_valid);
+        assert_eq!(
+            resolve_weighted_webauthn_key_data(&mgr, "valid").unwrap(),
+            expected_valid
+        );
+
+        let mut expected_191 = Vec::with_capacity(65 + id_191.len());
+        expected_191.extend_from_slice(&valid_pubkey);
+        expected_191.extend_from_slice(&id_191);
+        let decoded_191 = resolve_weighted_webauthn_key_data(&mgr, "max-191").unwrap();
+        assert_eq!(decoded_191.len(), 256);
+        assert_eq!(decoded_191, expected_191);
+
+        for (name, expected_fragment) in [
+            ("bad-marker", "first byte must be 0x04"),
+            ("empty-id", "credential_id_b64url is empty"),
+            ("over-192", "resolved pubkey_data is 257 bytes, max is 256"),
+            ("missing", "names a passkey credential that cannot be read"),
+        ] {
+            let err = resolve_weighted_webauthn_key_data(&mgr, name).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("--weighted-signer-webauthn"),
+                "{name}: expected flag prefix, got {msg}"
+            );
+            assert!(
+                msg.contains(expected_fragment),
+                "{name}: expected {expected_fragment:?}, got {msg}"
             );
         }
     }

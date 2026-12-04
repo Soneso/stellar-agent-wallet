@@ -17,8 +17,8 @@ Also reads the composite action
 ``rust-toolchain.toml``, every ``*.yml`` and ``*.yaml`` workflow, and every
 ``action.yml`` under ``.github/actions/``. Needs Python 3.11 or later and PyYAML.
 
-A job is credentialed when it references ``secrets.``, passes secrets to a
-reusable workflow, declares ``environment:``, or holds ``id-token: write``,
+A job is credentialed when it reads the ``secrets`` expression context,
+passes secrets to a reusable workflow, declares ``environment:``, or holds ``id-token: write``,
 ``contents: write``, or ``write-all`` (its own permissions, else the
 workflow's). Shared shell checks drop comment lines before joining continuation
 lines. The release-evidence template keeps physical lines and comments.
@@ -28,6 +28,8 @@ The check fails when any of these holds:
   valid YAML.
 - ``missing-job``: a job that a release, publish, or notarization rule below
   names does not exist.
+- ``workflow-mapping``: a workflow has a non-mapping ``env``, or a job or step has a non-mapping ``with`` or ``env``.
+  The finding names its location; later checks receive an empty mapping.
 - ``workflow-permissions``: a workflow sets no top-level ``permissions``.
 - ``cred-compile``: a credentialed job uses ``Swatinem/rust-cache``,
   ``actions/cache``, or a sub-action of either, runs ``cross``, or runs a
@@ -43,6 +45,20 @@ The check fails when any of these holds:
 - ``signing-env``: a job other than the two signing jobs references
   ``release-signing`` or an ``APPLE_`` secret, or a signing job does not
   declare ``environment: release-signing``.
+  Secret expressions are case-insensitive and accept dot or literal bracket access.
+  A non-signing job may read ``secrets[vars.NAME]`` with an eligible environment name.
+  The environment is a string or a mapping with a string ``name``, non-empty after stripping whitespace.
+  After stripping, only a literal without ``${{``, or exactly ``${{ vars.NAME }}``
+  or ``${{ needs.JOB.outputs.NAME }}`` gives the allowance; every other value is rejected.
+  Expression identifiers are ASCII; job and output names may contain hyphens.
+  Context keywords ignore case; whitespace is allowed inside delimiters and around dots.
+  The whole index must be one ASCII dot-form property read, with case-insensitive contexts.
+  A repository variable names the secret; only maintainers set it in repository settings.
+  Pull requests and dispatch inputs cannot change that variable.
+  Other dynamic indexing, wildcards and whole-context reads require a signing job.
+  References to ``release-signing`` are forbidden outside signing jobs regardless of case.
+  An expression the parser refuses counts as an unrestricted secret read.
+  Prose and quoted expression strings name no secret context.
 - ``checkout-credentials``: an ``actions/checkout`` step lacks
   ``persist-credentials: false``.
 - ``run-inputs``: a ``run:`` block holds an expression that reads ``inputs.``.
@@ -154,7 +170,9 @@ The check fails when any of these holds:
   ``contents: read``. An expression reads the ``secrets`` context, the
   workflow token ``github.token``, or the ``github`` context other than by a
   named property. The expressions are the ``${{ }}`` parts of every key and
-  value and the whole value of every ``if`` key, read without regard to case.
+  value and job and step ``if`` conditions, read without regard to case.
+  A condition with any ``${{`` is a template; only a condition without one is an implicit expression.
+  An ``if`` key in other mappings is a plain value unless it contains ``${{ }}``.
   An unterminated expression or quoted string is refused, and so is a parsed
   value other than a mapping, list, string, number, boolean, date or null.
   A double quote outside a single-quoted string is refused as well, because
@@ -812,11 +830,15 @@ SELFTESTS = {
     "ci.yml:feature-discipline": {
         "\"$RUNNER_TEMP/feature-check/bin/python\" .github/scripts/test-check-feature-discipline.py --mutations": "rust",
         "python3 .github/scripts/test-check-consolidation.py --mutations": "rust",
+        "python3 .github/scripts/test-check-serial-order.py": "rust",
+        "python3 .github/scripts/test-check-serial-order.py --mutations": "rust",
         "bash .github/scripts/test-check-binary-marker.sh": "rust",
         "bash .github/scripts/test-release-checks.sh": "rust",
         "\"$RUNNER_TEMP/feature-check/bin/python\" .github/scripts/test-check-provenance.py --mutations": "rust",
     },
     "ci.yml:release-contracts": {
+        "python3 .github/scripts/test-maintenance-docs.py": "docs",
+        "python3 .github/scripts/test-shell-exit-sentinels.py": "scripts",
         "python3 .github/scripts/test-install-packages.py": "scripts",
         "python3 .github/scripts/test-check-production-surface.py": "scripts",
         "python3 .github/scripts/test-check-test-results.py": "scripts",
@@ -841,6 +863,7 @@ SELFTESTS = {
         "python3 .github/scripts/test-validate-unsigned-archive.py": "scripts",
         "\"$RUNNER_TEMP/workflow-check/bin/python\" .github/scripts/test-check-workflow-invariants.py": "scripts",
         "\"$RUNNER_TEMP/workflow-check/bin/python\" .github/scripts/test-take-workflow.py": "scripts",
+        "\"$RUNNER_TEMP/workflow-check/bin/python\" .github/scripts/test-take-workflow.py --mutations": "scripts",
         "\"$RUNNER_TEMP/workflow-check/bin/python\" .github/scripts/test-sync-labels.py": "scripts",
         "\"$RUNNER_TEMP/workflow-check/bin/python\" .github/scripts/test-triage-workflow.py": "scripts",
         "\"$RUNNER_TEMP/workflow-check/bin/python\" .github/scripts/test-welcome-workflow.py": "scripts",
@@ -1009,6 +1032,9 @@ CI_FEATURE_JOBS = {
         "cargo fetch --locked",
         '"$RUNNER_TEMP/feature-check/bin/python" .github/scripts/check-feature-discipline.py',
         "python3 .github/scripts/check-consolidation.py event",
+        "python3 .github/scripts/check-serial-order.py",
+        "python3 .github/scripts/test-check-serial-order.py",
+        "python3 .github/scripts/test-check-serial-order.py --mutations",
         '"$RUNNER_TEMP/feature-check/bin/python" .github/scripts/test-check-feature-discipline.py --mutations',
         "python3 .github/scripts/test-check-consolidation.py --mutations",
         "bash .github/scripts/test-check-binary-marker.sh",
@@ -1345,7 +1371,10 @@ class Checker:
         return self.workflow_documents[relative]
 
     def normalize_workflow(self, workflow, doc):
-        """Keep only mapping jobs and steps, with a list for each steps container."""
+        """Keep mapping jobs and steps, list steps containers, and mapping with/env fields."""
+        if not isinstance(doc.get("env", {}), dict):
+            self.report(workflow, "workflow-mapping", "env must be a mapping")
+            doc["env"] = {}
         jobs = doc.get("jobs", {})
         if not isinstance(jobs, dict):
             self.report(workflow, "apt-bounds", "jobs must be a mapping")
@@ -1357,6 +1386,7 @@ class Checker:
                 self.report(where, "apt-bounds", "job must be a mapping")
                 continue
             doc["jobs"][name] = job
+            self.normalize_mapping_fields(where, job)
             steps = job.get("steps", [])
             if not isinstance(steps, list):
                 self.report(where, "apt-bounds", "steps must be a list")
@@ -1368,7 +1398,15 @@ class Checker:
                     self.report(f"{where} step {index + 1}", "apt-bounds", "step must be a mapping")
                     continue
                 valid_steps.append(step)
+                self.normalize_mapping_fields(f"{where} step {index + 1}", step)
             steps[:] = valid_steps
+
+    def normalize_mapping_fields(self, where, node):
+        """Report malformed with/env fields before checks that consume mappings."""
+        for field in ("with", "env"):
+            if not isinstance(node.get(field, {}), dict):
+                self.report(where, "workflow-mapping", f"{field} must be a mapping")
+                node[field] = {}
 
     def action_steps(self, relative, doc):
         """Cache valid action steps with their original indices; report malformed containers once."""
@@ -1388,6 +1426,7 @@ class Checker:
                     self.report(f"{relative} step {index + 1}", "apt-bounds", "step must be a mapping")
                     continue
                 valid.append((index, step))
+                self.normalize_mapping_fields(f"{relative} step {index + 1}", step)
         return self.action_step_lists[relative]
 
     @staticmethod
@@ -1396,7 +1435,7 @@ class Checker:
 
         Each ends at the first ``}}`` outside a single-quoted string.
         GitHub rejects a double quote outside a single-quoted string. The
-        rehearsal check refuses one through require_closed, so the boundary
+        require_closed option refuses one, so the boundary
         and the masking handle single-quoted strings only.
 
         Doubled single quotes belong to their string. With require_closed,
@@ -1528,6 +1567,31 @@ class Checker:
                 self.check_referenced_files(where, content, seen)
 
     @staticmethod
+    def secret_accesses(node, allow_variable_names=False):
+        """Secret names, an empty name for allowed vars.NAME indices, or None
+        for unrestricted or unparseable reads. Variable names require an environment
+        name matching the literal, vars, or needs whole-value allowlist in check_job.
+        """
+        try:
+            expressions = list(Checker.expression_values(node, ("jobs", "<job>")))
+        except ValueError:
+            # A refused expression cannot establish a restricted secret read.
+            return [None]
+        accesses = []
+        for expression in expressions:
+            # Preserve offsets so literal bracket names can be read from the original.
+            masked = EXPRESSION_STRING.sub(lambda match: ' ' * len(match[0]), expression)
+            for context in SECRETS_CONTEXT.finditer(masked):
+                tail = expression[context.end():]
+                name = NAMED_PROPERTY.match(tail)
+                bracket = re.match(r"\s*\[\s*'((?:[^']|'')*)'\s*\]", tail)
+                variable = allow_variable_names and re.match(
+                    r"\s*\[\s*vars\s*\.\s*[A-Za-z_][A-Za-z0-9_-]*\s*\]", tail, re.IGNORECASE | re.ASCII)
+                accesses.append("" if variable else name[1].upper() if name else
+                                bracket[1].replace("''", "'").upper() if bracket else None)
+        return accesses
+
+    @staticmethod
     def credential_reasons(job, workflow_doc):
         """Returns why a job is credentialed, one phrase per reason,
         or no phrase.
@@ -1537,7 +1601,7 @@ class Checker:
             reasons.append("passes secrets")
         if "environment" in job:
             reasons.append("declares an environment")
-        if re.search(r"\bsecrets\.", yaml.safe_dump(job)):
+        if Checker.secret_accesses(job):
             reasons.append("references secrets.")
         permissions = job.get("permissions", workflow_doc.get("permissions"))
         if permissions == "write-all":
@@ -1597,16 +1661,23 @@ class Checker:
         environment = job.get("environment")
         if isinstance(environment, dict):
             environment = environment.get("name")
+        trusted_environment = (
+            isinstance(environment, str) and bool(environment.strip())
+            and ("${{" not in environment or re.fullmatch(
+                r"\$\{\{\s*(?:vars\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|"
+                r"needs\s*\.\s*[A-Za-z_][A-Za-z0-9_-]*\s*\.\s*outputs\s*\.\s*[A-Za-z_][A-Za-z0-9_-]*)\s*\}\}",
+                environment.strip(), re.IGNORECASE | re.ASCII)))
         steps = job.get("steps", []) or []
 
         if (workflow, job_id) in SIGNING_JOBS:
             if environment != "release-signing":
                 self.report(where, "signing-env", "signing job does not declare environment: release-signing")
         else:
-            if "release-signing" in dumped:
+            if "release-signing" in dumped.lower():
                 self.report(where, "signing-env", "references release-signing")
-            if re.search(r"\bsecrets\.APPLE_", dumped):
-                self.report(where, "signing-env", "references an APPLE_ secret")
+            if any(name is None or name.startswith("APPLE_") for name in
+                   self.secret_accesses(job, allow_variable_names=trusted_environment)):
+                self.report(where, "signing-env", "references an APPLE_ secret or unrestricted secrets context")
 
         if "uses" in job and credentialed:
             for key, value in (job.get("with") or {}).items():
@@ -1652,7 +1723,8 @@ class Checker:
 
             if not credentialed:
                 continue
-            for key, value in (step.get("env") or {}).items():
+            env = step.get("env") or {}
+            for key, value in env.items():
                 if self.reads(value, r"\b(needs|inputs)\.") and not self.runs(run, "=~"):
                     self.report(step_where, "cred-env-validation", f"env {key} reads {value} with no =~ test in this step")
             if uses:
@@ -1955,11 +2027,14 @@ class Checker:
         return str(permissions)
 
     @staticmethod
-    def expression_values(node, key=None):
+    def expression_values(node, path=()):
         """Yields the expressions of a parsed workflow node.
 
-        These are the ${{ }} parts of each string, and the whole value of an
-        if key, which GitHub evaluates as an expression without the braces.
+        These are the ${{ }} parts of each string, and the whole value of a
+        job or step if condition containing no ${{ opener anywhere.
+        Conditions containing an opener are templates, including quoted prefixes.
+        Other if keys hold plain values; only their ${{ }} parts are expressions.
+        Paths start at a workflow or composite action root.
         Every key is scanned for credential expressions whether or not
         GitHub evaluates it. An unterminated expression or quoted string is
         refused, and so is a parsed value other than a mapping, list, string,
@@ -1971,13 +2046,15 @@ class Checker:
             for child_key, child in node.items():
                 if isinstance(child_key, str):
                     yield from Checker.expressions(child_key, require_closed=True)
-                yield from Checker.expression_values(child, child_key)
+                yield from Checker.expression_values(child, path + (child_key,))
         elif isinstance(node, list):
-            for child in node:
-                yield from Checker.expression_values(child)
+            for index, child in enumerate(node):
+                yield from Checker.expression_values(child, path + (index,))
         elif isinstance(node, str):
-            if key == "if" and not node.lstrip().startswith("${{"):
-                node = "${{" + node + "}}"
+            match path:
+                case ("jobs", _, "if") | ("jobs", _, "steps", _, "if") | ("runs", "steps", _, "if"):
+                    if "${{" not in node:
+                        node = "${{" + node + "}}"
             yield from Checker.expressions(node, require_closed=True)
         elif node is not None and not isinstance(node, (int, float, date)):
             raise ValueError(f"unsupported workflow node type: {type(node).__name__}")
@@ -2018,7 +2095,7 @@ class Checker:
                 self.report(where, "rehearsal-credentials",
                             f"effective permissions are {self.describe_permissions(permissions)}, "
                             "expected exactly contents: read")
-            self.check_credential_expressions(where, {job_id: job}, "rehearsal-credentials")
+            self.check_credential_expressions(where, {"jobs": {job_id: job}}, "rehearsal-credentials")
 
     def read_script(self, relative, rule):
         try:
@@ -2309,7 +2386,7 @@ class Checker:
             where = f"{workflow}:{name}"
             if self.credentialed(job, self.docs[workflow]) or job.get("permissions") != {"contents": "read"}:
                 self.report(where, "verification-credentials", "must be uncredentialed with contents: read")
-            self.check_credential_expressions(where, {name: job}, "verification-credentials")
+            self.check_credential_expressions(where, {"jobs": {name: job}}, "verification-credentials")
             # rehearsal-credentials reads every expression of the rehearsal.
             if workflow != REHEARSAL_WORKFLOW:
                 inherited = {key: self.docs[workflow][key] for key in ("env", "defaults")
@@ -2407,7 +2484,7 @@ class Checker:
             scanned_steps.append(dict(step, env=env))
         inherited = {key: self.docs[workflow][key] for key in ("env", "defaults") if key in self.docs[workflow]}
         scanned = dict(job, steps=scanned_steps)
-        self.check_credential_expressions(workflow, {"release-evidence": scanned, **inherited}, rule)
+        self.check_credential_expressions(workflow, {"jobs": {"release-evidence": scanned}, **inherited}, rule)
         environments = [inherited.get("env"), job.get("env"), *(step["env"] for step in scanned_steps)]
         for env in environments:
             for key in env or {}:
@@ -2753,7 +2830,7 @@ class Checker:
         scanned = dict(job, steps=[{key: value for key, value in step.items() if not (i in evidence and key == "env")}
                                    for i, step in enumerate(steps)])
         inherited = {key: doc[key] for key in ("env", "defaults") if key in doc}
-        self.check_credential_expressions(f"{workflow}:preflight", {"preflight": scanned, **inherited}, rule)
+        self.check_credential_expressions(f"{workflow}:preflight", {"jobs": {"preflight": scanned}, **inherited}, rule)
 
     def check_ci_feature_jobs(self):
         profile = self.read_script(pathlib.Path(".config/nextest.toml"), "ci-feature-jobs")
