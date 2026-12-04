@@ -249,6 +249,11 @@ def run_mutations(selected):
 
 def main():
     failures = []
+    failure = test_dispatch()
+    if failure:
+        failures.append(failure)
+    else:
+        print("ok   argument dispatch")
     for case in CASES:
         _, failure = run_floor_case(SCRIPT, case)
         if failure:
@@ -294,7 +299,44 @@ def main():
     return 0
 
 
+def dispatch(args, default_runner, mutation_runner):
+    if not args:
+        return default_runner()
+    if args[0] == "--mutations" and len(args) in (1, 2):
+        return mutation_runner(args[1] if len(args) == 2 else None)
+    print("usage: test-check-coverage.py [--mutations [CONTROL]]", file=sys.stderr)
+    return 2
+
+
+def test_dispatch():
+    calls = []
+
+    def default_runner():
+        calls.append(("default",))
+        return 17
+
+    def mutation_runner(control):
+        calls.append(("mutations", control))
+        return 18
+
+    cases = (
+        ([], 17, [("default",)]),
+        (["--mutations"], 18, [("mutations", None)]),
+        (["--mutations", "floor"], 18, [("mutations", "floor")]),
+        (["--mutation"], 2, []),
+        (["--mutations", "floor", "extra"], 2, []),
+        (["extra"], 2, []),
+    )
+    for args, expected, expected_calls in cases:
+        calls.clear()
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            result = dispatch(args, default_runner, mutation_runner)
+        if result != expected or calls != expected_calls:
+            return f"dispatch-{args!r}: exit {result}, calls {calls!r}"
+        if expected == 2 and "usage:" not in stderr.getvalue():
+            return f"dispatch-{args!r}: missing usage line"
+    return None
+
+
 if __name__ == "__main__":
-    if len(sys.argv) in (2, 3) and sys.argv[1] == "--mutations":
-        sys.exit(run_mutations(sys.argv[2] if len(sys.argv) == 3 else None))
-    sys.exit(main())
+    sys.exit(dispatch(sys.argv[1:], main, run_mutations))
