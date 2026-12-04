@@ -6,9 +6,8 @@
 //! (`Providers::credential`). A client built through this module carries
 //! that credential only when the caller's URL equals the profile's URL for
 //! the role byte for byte. The credential is read from the keyring when the
-//! client is built. An overriding URL, such as a CLI flag or an agent's tool
-//! input, therefore never receives the credential of the endpoint the profile
-//! attests. Without a matching binding no keyring entry is opened.
+//! client is built. A URL supplied by a CLI flag or tool input keeps this
+//! exact binding rule. Without a matching binding no keyring entry is opened.
 
 use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::profile::schema::{
@@ -18,6 +17,82 @@ use stellar_agent_core::profile::schema::{
 use crate::client::StellarRpcClient;
 use crate::keyring::read_rpc_credential;
 use crate::redact::redact_url_authority;
+
+/// Provenance of an endpoint used by a balance or fee utility.
+pub enum ReadEndpoint<'a> {
+    /// A standalone URL admitted by the surface's existing URL rules, without credentials.
+    Standalone(String),
+    /// An already resolved context, retaining its primary binding and transport routes.
+    Context(crate::NetworkContext),
+    /// A profile fee read whose optional URL must match a configured endpoint origin.
+    ProfileFee {
+        /// Existing profile-bound context, including its selected default URL.
+        context: &'a crate::NetworkContext,
+        /// Active security profile used only for override admission.
+        profile: &'a Profile,
+        /// Full override URL, or the context's selected URL when absent.
+        rpc_url: Option<&'a str>,
+    },
+}
+
+/// Distinguishes endpoint input refusals from credential or transport construction failures.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadClientError {
+    /// An explicit profile fee URL fails the existing origin or credential rule.
+    #[error("{0}")]
+    InvalidInput(crate::fees::RpcUrlError),
+    /// Client construction fails with its existing wallet error.
+    #[error("{0}")]
+    Construction(WalletError),
+}
+
+impl ReadClientError {
+    /// Maps an input refusal to a configuration error naming the supplied argument.
+    /// Credential and transport failures retain their original wallet error.
+    #[must_use]
+    pub fn into_wallet_error(self, argument: &'static str) -> WalletError {
+        match self {
+            Self::InvalidInput(error) => {
+                stellar_agent_core::error::ValidationError::ConfigInvalid {
+                    component: argument,
+                    reason: error.to_string(),
+                }
+                .into()
+            }
+            Self::Construction(error) => error,
+        }
+    }
+}
+
+/// Builds a read client without fetching, resolving profiles, or evaluating policy.
+///
+/// Profile overrides change only the context's selected URL. Primary credentials
+/// remain bound byte for byte to the stored primary URL, independently of origin admission.
+/// Context transport routes apply to both default and overridden fee reads.
+///
+/// # Errors
+/// Returns [`ReadClientError::InvalidInput`] before construction for an invalid override.
+/// Returns [`ReadClientError::Construction`] for existing credential or transport failures.
+pub fn build_read_client(endpoint: ReadEndpoint<'_>) -> Result<StellarRpcClient, ReadClientError> {
+    match endpoint {
+        ReadEndpoint::Standalone(url) => StellarRpcClient::new(&url),
+        ReadEndpoint::Context(context) => context.primary_client(),
+        ReadEndpoint::ProfileFee {
+            context,
+            profile,
+            rpc_url,
+        } => {
+            let mut selected = context.clone();
+            if let Some(url) = rpc_url {
+                crate::fees::validate_profile_rpc_url(url, profile)
+                    .map_err(ReadClientError::InvalidInput)?;
+                selected.rpc_url = url.to_owned();
+            }
+            selected.primary_client()
+        }
+    }
+    .map_err(ReadClientError::Construction)
+}
 
 /// The keyring credential a profile configures for one role's endpoint.
 ///
@@ -231,6 +306,167 @@ mod tests {
                 .unwrap();
         }
         reads
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn read_client_input_errors_name_argument() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = profile();
+        let context = crate::NetworkContext::from_profile(&profile);
+        #[cfg(feature = "test-hooks")]
+        let before = crate::client::constructions_on_this_thread();
+        let error = build_read_client(ReadEndpoint::ProfileFee {
+            context: &context,
+            profile: &profile,
+            rpc_url: Some("DO-NOT-ECHO %%"),
+        })
+        .err()
+        .unwrap()
+        .into_wallet_error("--rpc-url");
+        assert_eq!(error.code(), "validation.config_invalid");
+        let message = error.to_string();
+        assert!(message.contains("--rpc-url"), "{message}");
+        assert!(message.contains("invalid RPC URL"), "{message}");
+        assert!(!message.contains("DO-NOT-ECHO"));
+        #[cfg(feature = "test-hooks")]
+        assert_eq!(crate::client::constructions_on_this_thread(), before);
+    }
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn balance_fee_endpoint_binding_matrix() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let _restore = RestoreStore::new();
+        for placement in [
+            header(),
+            RpcCredentialPlacement::Query {
+                name: "apikey".into(),
+            },
+            RpcCredentialPlacement::Path {},
+        ] {
+            let mut profile = profile();
+            profile.providers.as_mut().unwrap().primary = Some(
+                PrimaryProviderRecord::new("Primary", "primary.example")
+                    .with_credential(entry("primary"), placement),
+            );
+            let context = crate::NetworkContext::from_profile(&profile);
+            let reads = counted_store(Some("synthetic-read-credential"));
+            for url in [PRIMARY, "http://standalone.example/rpc"] {
+                assert_eq!(
+                    build_read_client(ReadEndpoint::Standalone(url.into()))
+                        .unwrap()
+                        .url(),
+                    url
+                );
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                build_read_client(ReadEndpoint::Context(context.clone()))
+                    .unwrap()
+                    .url(),
+                PRIMARY
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            for input in [None, Some(PRIMARY)] {
+                assert_eq!(
+                    build_read_client(ReadEndpoint::ProfileFee {
+                        context: &context,
+                        profile: &profile,
+                        rpc_url: input
+                    })
+                    .unwrap()
+                    .url(),
+                    PRIMARY
+                );
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), 3);
+            for url in [
+                "https://primary.example/changed",
+                "https://primary.example/rpc?q=1",
+                "https://primary.example:443/rpc",
+                "https://PRIMARY.example/rpc",
+                "https://secondary.example",
+                "https://oracle.example",
+            ] {
+                assert_eq!(
+                    build_read_client(ReadEndpoint::ProfileFee {
+                        context: &context,
+                        profile: &profile,
+                        rpc_url: Some(url)
+                    })
+                    .unwrap()
+                    .url(),
+                    url
+                );
+                let mut selected = context.clone();
+                selected.rpc_url = url.into();
+                assert_eq!(
+                    build_read_client(ReadEndpoint::Context(selected.clone()))
+                        .unwrap()
+                        .url(),
+                    url
+                );
+                assert_eq!(
+                    build_read_client(ReadEndpoint::ProfileFee {
+                        context: &selected,
+                        profile: &profile,
+                        rpc_url: None
+                    })
+                    .unwrap()
+                    .url(),
+                    url
+                );
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), 3);
+            for url in [
+                "https://wrong.example",
+                "https://primary.example:444/rpc",
+                "http://primary.example/rpc",
+                "https://user:DO-NOT-ECHO@primary.example/rpc",
+                "DO-NOT-ECHO %%",
+            ] {
+                let error = build_read_client(ReadEndpoint::ProfileFee {
+                    context: &context,
+                    profile: &profile,
+                    rpc_url: Some(url),
+                })
+                .err()
+                .unwrap();
+                assert!(matches!(error, ReadClientError::InvalidInput(_)));
+                assert!(!error.to_string().contains("DO-NOT-ECHO"));
+                assert_eq!(
+                    error.into_wallet_error("rpc_url").code(),
+                    "validation.config_invalid"
+                );
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), 3);
+            for (value, code) in [
+                (None, "auth.keyring_not_found"),
+                (Some(""), "network.rpc_credential_refused"),
+            ] {
+                let reads = counted_store(value);
+                let error = build_read_client(ReadEndpoint::Context(context.clone()))
+                    .err()
+                    .unwrap();
+                assert!(matches!(error, ReadClientError::Construction(_)));
+                assert_eq!(error.into_wallet_error("rpc_url").code(), code);
+                assert_eq!(reads.load(Ordering::SeqCst), 1);
+            }
+        }
+        let error = build_read_client(ReadEndpoint::Standalone(
+            "https://bad host/DO-NOT-ECHO".into(),
+        ))
+        .err()
+        .unwrap();
+        assert!(matches!(error, ReadClientError::Construction(_)));
+        assert_eq!(
+            error.into_wallet_error("rpc_url").code(),
+            "network.rpc_unreachable"
+        );
     }
 
     #[test]

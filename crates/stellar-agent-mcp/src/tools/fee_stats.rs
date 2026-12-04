@@ -9,7 +9,7 @@ use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
 use crate::server::WalletServer;
-use stellar_agent_network::fetch_fee_stats;
+use stellar_agent_network::{ReadClientError, ReadEndpoint, build_read_client, fetch_fee_stats};
 
 /// Arguments for the `stellar_fee_stats` MCP tool.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -19,7 +19,7 @@ pub struct StellarFeeStatsArgs {
     pub chain_id: String,
 
     /// Optional Stellar RPC URL override matching an endpoint configured on the
-    /// active profile.
+    /// active security profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc_url: Option<String>,
 }
@@ -72,7 +72,7 @@ impl WalletServer {
             }
             Err(err) => {
                 let wallet_err = stellar_agent_core::WalletError::Network(err);
-                let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&wallet_err);
+                let envelope = crate::tools::common::redacted_wallet_error_envelope(&wallet_err);
                 let json = envelope
                     .to_json_pretty()
                     .unwrap_or_else(|_| String::from("{}"));
@@ -85,38 +85,35 @@ impl WalletServer {
 }
 
 impl WalletServer {
-    /// Builds the client `stellar_fee_stats` reads through: the profile's
-    /// primary endpoint, or an `input` URL whose scheme, host, and port equal
-    /// an endpoint configured on the active profile.
+    /// Builds the client `stellar_fee_stats` reads through: the context's
+    /// selected endpoint, or an `input` URL whose scheme, host, and effective port
+    /// equal an endpoint configured on the active security profile.
     ///
     /// The primary credential goes only to the profile's own `rpc_url`, so an
-    /// input URL that differs from it gets a client without a credential and
+    /// input URL that differs by any byte gets a client without a credential and
     /// opens no keyring entry.
     ///
     /// # Errors
     ///
     /// Returns [`FeeStatsClientError::InvalidInput`] when `input` is invalid,
     /// carries credentials, or does not match an endpoint configured on the
-    /// active profile, and [`FeeStatsClientError::Construction`] when the
+    /// active security profile, and [`FeeStatsClientError::Construction`] when the
     /// client cannot be built.
     fn fee_stats_client(
         &self,
         input: Option<&str>,
     ) -> Result<stellar_agent_network::StellarRpcClient, FeeStatsClientError> {
-        let rpc_url = match input {
-            Some(url) => {
-                validate_rpc_url_for_mcp(url, &self.profile)
-                    .map_err(FeeStatsClientError::InvalidInput)?;
-                url
-            }
-            None => self.context.rpc_url.as_str(),
-        };
-        stellar_agent_network::profile_rpc_client(
-            &self.profile,
-            stellar_agent_core::profile::schema::ProviderRole::Primary,
-            rpc_url,
-        )
-        .map_err(FeeStatsClientError::Construction)
+        build_read_client(ReadEndpoint::ProfileFee {
+            context: &self.context,
+            profile: self.security_profile(),
+            rpc_url: input,
+        })
+        .map_err(|error| match error {
+            ReadClientError::InvalidInput(error) => FeeStatsClientError::InvalidInput(
+                rmcp::ErrorData::invalid_params(format!("invalid rpc_url: {error}"), None),
+            ),
+            ReadClientError::Construction(error) => FeeStatsClientError::Construction(error),
+        })
     }
 }
 
@@ -124,7 +121,7 @@ impl WalletServer {
 #[derive(Debug)]
 enum FeeStatsClientError {
     /// The `rpc_url` input is invalid, carries credentials, or does not match
-    /// an endpoint configured on the active profile.
+    /// an endpoint configured on the active security profile.
     InvalidInput(rmcp::ErrorData),
     /// The client could not be built: a credential failure or a transport
     /// refusal of the URL.
@@ -156,14 +153,6 @@ impl WalletServer {
     }
 }
 
-fn validate_rpc_url_for_mcp(
-    url: &str,
-    profile: &stellar_agent_core::profile::schema::Profile,
-) -> Result<(), rmcp::ErrorData> {
-    stellar_agent_network::validate_profile_rpc_url(url, profile)
-        .map_err(|err| rmcp::ErrorData::invalid_params(format!("invalid rpc_url: {err}"), None))
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -184,6 +173,130 @@ mod tests {
     use crate::server::WalletServer;
 
     const PROFILE_RPC: &str = "https://rpc.profile.example/v1";
+
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn fee_stats_client_refusals_keep_error_channels() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let entry = KeyringEntryRef::new("read-refusals", "primary");
+        let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+            .rpc_url(PROFILE_RPC)
+            .primary_provider(
+                PrimaryProviderRecord::new("Primary", "rpc.profile.example").with_credential(
+                    entry.clone(),
+                    RpcCredentialPlacement::Header {
+                        name: "X-API-Key".into(),
+                    },
+                ),
+            )
+            .with_noop_engine()
+            .build();
+        let mut server = WalletServer::new(profile).unwrap();
+        for (value, code) in [
+            (None, "auth.keyring_not_found"),
+            (Some(""), "network.rpc_credential_refused"),
+        ] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counter = reads.clone();
+            keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+                &entry.service,
+                &entry.account,
+                Arc::new(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }),
+            )])
+            .unwrap();
+            if let Some(value) = value {
+                keyring_core::Entry::new(&entry.service, &entry.account)
+                    .unwrap()
+                    .set_password(value)
+                    .unwrap();
+            }
+            let error = server
+                .fee_stats_client(Some("DO-NOT-ECHO %%"))
+                .err()
+                .unwrap()
+                .into_tool_outcome()
+                .unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(!error.message.contains("DO-NOT-ECHO"));
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+            let result = server
+                .fee_stats_client(None)
+                .err()
+                .unwrap()
+                .into_tool_outcome()
+                .unwrap();
+            assert_eq!(result.is_error, Some(true));
+            let text = &result.content[0].as_text().unwrap().text;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(text).unwrap()["error"]["code"],
+                code
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            server.context.rpc_url = "ftp://transport.invalid/DO-NOT-ECHO".into();
+            let error = server
+                .fee_stats_client(None)
+                .err()
+                .unwrap()
+                .into_tool_outcome()
+                .unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+            assert!(error.message.contains("rpc_client_error"));
+            assert!(!error.message.contains("DO-NOT-ECHO"));
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            server.context.rpc_url = PROFILE_RPC.into();
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn fee_stats_override_uses_active_security_profile() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile =
+            Profile::builder_mainnet_named("read", PROFILE_RPC, "svc", "acct", "n-svc", "n-acct")
+                .with_noop_engine()
+                .build();
+        let mut server = WalletServer::new(profile.clone()).unwrap();
+        let selected = "https://rpc.profile.example/selected";
+        server.context.rpc_url = selected.into();
+        assert_eq!(server.fee_stats_client(None).unwrap().url(), selected);
+        assert_eq!(
+            server.fee_stats_client(Some(PROFILE_RPC)).unwrap().url(),
+            PROFILE_RPC
+        );
+        let directory = home.path().join("profiles");
+        stellar_agent_core::profile::loader::save_to_dir("read", &profile, &directory).unwrap();
+        let context = stellar_agent_network::NetworkContext::mainnet_write(
+            &profile,
+            &stellar_agent_core::profile::ResolvedProfileName::from_flag("read"),
+            &directory,
+            stellar_agent_network::MainnetEndpointFlags::default(),
+        );
+        if stellar_agent_core::build_info::MAINNET_WRITE {
+            let context = context.unwrap();
+            server.mainnet_context = Some(Arc::new(context));
+            // A stale public view cannot replace the checked profile's admission endpoints.
+            Arc::make_mut(&mut server.profile).rpc_url = "https://stale.example/rpc".into();
+            assert_eq!(
+                server.fee_stats_client(Some(PROFILE_RPC)).unwrap().url(),
+                PROFILE_RPC
+            );
+            assert!(matches!(
+                server.fee_stats_client(Some("https://stale.example/rpc")),
+                Err(super::FeeStatsClientError::InvalidInput(_))
+            ));
+            assert_eq!(server.fee_stats_client(None).unwrap().url(), selected);
+        } else {
+            assert_eq!(
+                context.err().unwrap().code(),
+                "network.mainnet_write_forbidden"
+            );
+        }
+    }
 
     /// Configured profile endpoints whose URL differs from `profile.rpc_url`
     /// build a client without the primary credential and read no keyring entry;

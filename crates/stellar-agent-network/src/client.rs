@@ -444,15 +444,23 @@ impl StellarRpcClient {
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError`] when the RPC request fails or the response
-    /// cannot be mapped.  The `url` field in the error is authority-only
-    /// (scheme://host\[:port\]).
+    /// Returns [`NetworkError::RpcCredentialRejected`] when the endpoint
+    /// answers HTTP 401 or 403, [`NetworkError::RpcUnreachable`] on other
+    /// transport or RPC failures, or [`NetworkError::RpcResponseMalformed`]
+    /// when the response cannot be mapped.  The `url` field in endpoint errors
+    /// is authority-only (scheme://host\[:port\]).
     pub async fn get_fee_stats(&self) -> Result<FeeStatsView, NetworkError> {
         let response = self
             .inner
             .get_fee_stats()
             .await
-            .map_err(|e| rpc_unreachable(&self.url, "", &e))?;
+            .map_err(|e| match rejected_status(&e) {
+                Some(status @ (401 | 403)) => NetworkError::RpcCredentialRejected {
+                    url: self.redacted_url(),
+                    status,
+                },
+                _ => rpc_unreachable(&self.url, "", &e),
+            })?;
         FeeStatsView::from_rpc(&response)
     }
 
@@ -2925,5 +2933,48 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "network.endpoint_not_ready", "{err:?}");
         assert!(!err.to_string().contains("SECRET-TOKEN"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_fee_stats_classifies_http_401_and_403_as_credential_rejected() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for status in [401_u16, 403_u16] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client =
+                StellarRpcClient::new(&format!("{}/rpc?token=SECRET", server.uri())).unwrap();
+            let err = client.get_fee_stats().await.unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    NetworkError::RpcCredentialRejected { url, status: actual }
+                        if url == &server.uri() && *actual == status
+                ),
+                "HTTP {status} must map to RpcCredentialRejected with authority URL, got {err:?}"
+            );
+            assert_eq!(
+                WalletError::Network(err).code(),
+                "network.rpc_credential_refused"
+            );
+            server.verify().await;
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let err = client.get_fee_stats().await.unwrap_err();
+        assert!(
+            matches!(err, NetworkError::RpcUnreachable { .. }),
+            "HTTP 500 must stay RpcUnreachable, got {err:?}"
+        );
+        server.verify().await;
     }
 }

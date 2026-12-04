@@ -8819,11 +8819,10 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_source_other_than_the_enrolled_key_refuses() {
+            let agent =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
             let fixture = Spec::new("mainnet-pay-other-source")
-                .primary(accounts().with_entry(
-                    account_ledger_key_xdr(DEST_G),
-                    account_entry_xdr_with_seq(DEST_G, BALANCE, 0, ACCOUNT_SEQUENCE),
-                ))
+                .primary(ClassicRpc::mainnet(&[&agent, DESTINATION, DEST_G]))
                 .build()
                 .await;
             let mut args = memo_args(&fixture);

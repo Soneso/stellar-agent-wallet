@@ -129,9 +129,13 @@ Fetches the native XLM balance and trustlines for a Stellar account.
 - `chain_id` (string, required): CAIP-2 chain identifier. Accepted values: `stellar:testnet`, `stellar:mainnet`.
 - `account_id` (string, required): Stellar G-strkey, or M-strkey whose G base account is read; the response echoes the address as given.
 
-- `assets` (array, optional): Non-native trustlines to include. Each element is `{ "code": "USDC", "issuer": "GA5Z..." }`. Returns the native XLM balance plus any trustlines listed in the optional `assets` argument. Up to 100 trustline assets may be queried per call; assets the account does not currently trust are omitted from the returned `balances` list.
+- `assets` (array, optional): Non-native trustlines to include. Each element is `{ "code": "USDC", "issuer": "GA5Z..." }`. Returns the native XLM balance plus any trustlines listed in the optional `assets` argument. Up to 100 raw entries may be queried per call, including repeats; assets the account does not currently trust are omitted from the returned `balances` list.
 
-**Returns:** JSON envelope identical to `stellar-agent balances --account <G>`.
+**Returns:** JSON envelope identical to `stellar-agent balances --account <G_OR_M>`.
+The 100-entry cap counts duplicates. Invalid accounts, excess entries, and invalid assets return protocol `invalid_params` after admission.
+Policy Deny can refuse a read; RequireApproval proceeds without publishing an approval.
+Fetch failures return tool-error envelopes.
+Account reads accept each requested ledger key at most once. Native trustline entries, substituted accounts or assets, and unrequested, duplicate, or conflicting entries return `network.rpc_response_malformed`.
 In each `balances` entry, `asset.asset_type` is `native`, `credit_alphanum4`,
 or `credit_alphanum12`. Credit assets carry `asset.code` and `asset.issuer`;
 native XLM omits both. Codes of 1 to 4 characters use `credit_alphanum4`;

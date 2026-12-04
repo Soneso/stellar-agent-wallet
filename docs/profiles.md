@@ -729,7 +729,7 @@ The Friendbot path of `accounts create`, `stellar_friendbot`, and the smart-acco
 
 A missing entry reports `auth.keyring_not_found`.
 A stored value that is empty, longer than 1024 bytes, or holds a control character reports `network.rpc_credential_refused`.
-An HTTP 401 or 403 on the endpoint identity check or signer-set read reports the same code without retrying.
+An HTTP 401 or 403 on the endpoint identity check, account read, signer-set read, or fee-stats read reports the same code without retrying.
 The readiness check instead reports `network.endpoint_not_ready` for HTTP 401 or 403, also without retrying.
 The network layer reports a JSON-RPC error object from the primary endpoint as `network.rpc_unreachable` on a read before a submission is recorded.
 A command or tool that wraps such a read reports its own code instead, for example `trustline.source_account_fetch_failed` for the source account read of CLI `trustline`.

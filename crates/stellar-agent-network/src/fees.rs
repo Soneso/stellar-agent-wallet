@@ -525,7 +525,9 @@ pub fn check_classic_fee_cap_signed(
 ///
 /// # Errors
 ///
-/// Returns [`NetworkError`] for RPC or parse failures.
+/// Returns [`NetworkError::RpcCredentialRejected`] when the endpoint answers
+/// HTTP 401 or 403, [`NetworkError::RpcUnreachable`] on other RPC failures,
+/// or [`NetworkError::RpcResponseMalformed`] on parse failures.
 pub async fn fetch_fee_stats(client: &StellarRpcClient) -> Result<FeeStatsView, NetworkError> {
     client.get_fee_stats().await
 }

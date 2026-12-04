@@ -5,7 +5,7 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_network::{
-    FeeStatsView, NetworkContext, StellarRpcClient, fetch_fee_stats, validate_rpc_url,
+    FeeStatsView, ReadEndpoint, build_read_client, fetch_fee_stats, validate_rpc_url,
 };
 
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
@@ -29,25 +29,6 @@ pub struct FeesStatsArgs {
     pub output: OutputFormat,
 }
 
-/// The endpoint `fees stats` reads: a profile's primary endpoint, which
-/// carries the profile's primary credential while `--rpc-url` leaves it
-/// unchanged, or a bare URL without any credential.
-enum FeeStatsEndpoint {
-    /// The primary endpoint of the profile `--profile` names.
-    Profile(NetworkContext),
-    /// `--rpc-url`, or the testnet default, without a profile.
-    Url(String),
-}
-
-impl FeeStatsEndpoint {
-    fn client(&self) -> Result<StellarRpcClient, WalletError> {
-        match self {
-            Self::Profile(context) => context.primary_client(),
-            Self::Url(url) => StellarRpcClient::new(url),
-        }
-    }
-}
-
 /// Runs `stellar-agent fees stats`.
 pub async fn run(args: &FeesStatsArgs) -> i32 {
     let endpoint = match resolve_rpc_url(args) {
@@ -59,10 +40,10 @@ pub async fn run(args: &FeesStatsArgs) -> i32 {
         }
     };
 
-    let client = match endpoint.client() {
+    let client = match build_read_client(endpoint) {
         Ok(client) => client,
         Err(err) => {
-            let envelope = Envelope::<()>::err(&err);
+            let envelope = Envelope::<()>::err(&err.into_wallet_error("--rpc-url"));
             print_error(&envelope, args.output);
             return 1;
         }
@@ -83,7 +64,7 @@ pub async fn run(args: &FeesStatsArgs) -> i32 {
     }
 }
 
-fn resolve_rpc_url(args: &FeesStatsArgs) -> Result<FeeStatsEndpoint, WalletError> {
+fn resolve_rpc_url(args: &FeesStatsArgs) -> Result<ReadEndpoint<'static>, WalletError> {
     if let Some(name) = &args.profile {
         let profile = load_profile_reconciled(&ResolvedProfileName::from_flag(name))
             .map_err(|e| e.to_wallet_error())?;
@@ -96,7 +77,7 @@ fn resolve_rpc_url(args: &FeesStatsArgs) -> Result<FeeStatsEndpoint, WalletError
                 secondary_rpc_url: None,
             },
         )?;
-        return Ok(FeeStatsEndpoint::Profile(context));
+        return Ok(ReadEndpoint::Context(context));
     }
     let url = match args.rpc_url.as_deref() {
         Some(url) => {
@@ -105,7 +86,7 @@ fn resolve_rpc_url(args: &FeesStatsArgs) -> Result<FeeStatsEndpoint, WalletError
         }
         None => TESTNET_RPC_URL.to_owned(),
     };
-    Ok(FeeStatsEndpoint::Url(url))
+    Ok(ReadEndpoint::Standalone(url))
 }
 
 /// Refuses an `--rpc-url` without `--profile` that breaks the HTTPS-without-
@@ -165,7 +146,7 @@ mod tests {
         assert!(
             matches!(
                 resolve_rpc_url(&default).unwrap(),
-                FeeStatsEndpoint::Url(url) if url == TESTNET_RPC_URL
+                ReadEndpoint::Standalone(url) if url == TESTNET_RPC_URL
             ),
             "the testnet default without a profile"
         );
@@ -177,7 +158,7 @@ mod tests {
         assert!(
             matches!(
                 resolve_rpc_url(&flag).unwrap(),
-                FeeStatsEndpoint::Url(url) if url == "https://custom-rpc.example"
+                ReadEndpoint::Standalone(url) if url == "https://custom-rpc.example"
             ),
             "any HTTPS flag URL without credentials works without a profile"
         );
@@ -214,6 +195,102 @@ mod tests {
             assert_no_marker(&err, CREDENTIAL_MARKER);
             let envelope = serde_json::to_string(&Envelope::<()>::err(&err)).unwrap();
             assert!(!envelope.contains(CREDENTIAL_MARKER), "{envelope}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn profile_reads_keep_protections_and_routes() {
+        use stellar_agent_core::profile::{ProtectionSetting, loader, schema::Profile};
+        use stellar_agent_test_support::xdr_fixtures::EchoIdResponder;
+        use wiremock::{Mock, MockServer, matchers::method};
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let url = "https://fees.example/primary";
+        for (name, mainnet, protected) in [
+            ("standard", false, false),
+            ("protected", false, true),
+            ("mainnet-default", true, false),
+            ("mainnet-protected", true, true),
+        ] {
+            let mut builder = if mainnet {
+                Profile::builder_mainnet_named(
+                    name,
+                    url,
+                    &format!("stellar-agent-signer-{name}"),
+                    "default",
+                    &format!("stellar-agent-nonce-{name}"),
+                    "default",
+                )
+            } else {
+                Profile::builder_testnet_named(
+                    name,
+                    &format!("stellar-agent-signer-{name}"),
+                    "default",
+                    &format!("stellar-agent-nonce-{name}"),
+                    "default",
+                )
+                .rpc_url(url)
+            };
+            if protected {
+                builder = builder.protections(ProtectionSetting::MainnetEquivalent);
+            }
+            let profile = builder.with_noop_engine().build();
+            loader::save_to_dir(name, &profile, &home.path().join("profiles")).unwrap();
+            let mut args = FeesStatsArgs {
+                profile: Some(name.into()),
+                rpc_url: Some(url.into()),
+                output: OutputFormat::Json,
+            };
+            if protected || mainnet {
+                assert_eq!(
+                    resolve_rpc_url(&args).err().unwrap().code(),
+                    "profile.non_overlayable_field"
+                );
+            }
+            args.rpc_url = None;
+            assert!(
+                matches!(resolve_rpc_url(&args).unwrap(), ReadEndpoint::Context(context)
+                if context.rpc_url == url && context.chain_id == profile.chain_id)
+            );
+        }
+
+        let server = MockServer::start().await;
+        let fees = serde_json::json!({
+            "max": "100", "min": "100", "mode": "100", "p10": "100", "p20": "100",
+            "p30": "100", "p40": "100", "p50": "100", "p60": "100", "p70": "100",
+            "p80": "100", "p90": "100", "p95": "100", "p99": "100",
+            "transactionCount": "10", "ledgerCount": 5
+        });
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "sorobanInclusionFee": fees, "inclusionFee": fees, "latestLedger": 12345
+            })))
+            .mount(&server)
+            .await;
+        let _routes =
+            crate::common::mainnet_write::set_test_routes(&[("fees.example", &server.uri())]);
+        for name in [
+            "standard",
+            "protected",
+            "mainnet-default",
+            "mainnet-protected",
+        ] {
+            let args = FeesStatsArgs {
+                profile: Some(name.into()),
+                rpc_url: None,
+                output: OutputFormat::Json,
+            };
+            let client = build_read_client(resolve_rpc_url(&args).unwrap()).unwrap();
+            assert_eq!(fetch_fee_stats(&client).await.unwrap().latest_ledger, 12345);
+            assert_eq!(run(&args).await, 0);
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 8);
+        for request in requests {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["method"], "getFeeStats");
         }
     }
 }

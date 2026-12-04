@@ -50,6 +50,17 @@
 # acceptance_does_not_strengthen_profile_loading
 # Transport tests require unrestricted loopback execution before evidence is complete.
 # No live-gated target or public transaction cell is claimed by this helper.
+# Balance and fee utilities are read-only and add no value-tool rows or write proofs.
+# Their shared validation and endpoint binding evidence, in both builds:
+# stellar-agent-network / lib / account::tests::balance_read_asset_cap_counts_raw_entries
+# stellar-agent-network / lib / account::tests::balance_read_preparation_excludes_native_assets
+# stellar-agent-network / lib / rpc_endpoint::tests::balance_fee_endpoint_binding_matrix
+# stellar-agent-cli / test:cli / balances_validation::balances_reads_muxed_base_and_echoes_account
+# stellar-agent-mcp / test:mcp / registry_walk::balance_fee_clients_follow_validation
+# stellar-agent-mcp / test:mcp / registry_walk::balance_fee_shared_reads_follow_dispatch
+# Registry tests pin adapter order; consolidation-donors.toml pins single owners and delegation.
+# Dispatch snapshots and runtime activation retain their pending delivery cells below.
+#
 # Actual-chain library evidence, separate from the public-route cells below, in both builds:
 # Request representation does not activate execution.
 # stellar-agent-network / lib / mainnet::resolve::identity_tests::resolver_requests_carry_checked_chain (both)

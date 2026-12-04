@@ -490,10 +490,16 @@ and removes only terminal markers older than 30 days.
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--account <G_STRKEY>` (required) | Account to query | none |
-| `--asset <CODE:ISSUER>` | Trustline asset; repeatable (untrusted assets omitted) | none |
+| `--account <G_OR_M_STRKEY>` (required) | G base account to read; JSON echoes the full canonical G/M address | none |
+| `--asset <CODE:ISSUER>` | At most 100 raw entries, including repeats and case-insensitive native/XLM aliases; absent credit trustlines are omitted | none |
 | `--rpc-url <URL>` | Stellar RPC endpoint. The command reads no profile and queries the URL the flag gives; a URL with embedded credentials is refused | `https://soroban-testnet.stellar.org` |
 | `--output <FORMAT>` | `json` or `table` | `json` |
+
+Native aliases use the account entry's balance; they never request native trustlines. Account reads accept each requested ledger key at most once. Native trustlines, substituted accounts or assets, and unrequested, duplicate, or conflicting entries return `network.rpc_response_malformed`.
+After argument parsing, account validation precedes the raw count limit, asset parsing, client construction, and fetching.
+Invalid accounts return `validation.address_invalid` naming `--account`; excess entries return `validation.config_invalid` naming `--asset`, the count, and 100.
+Table output flushes after writing and sanitizes error messages. JSON escapes format characters without changing parsed values; a failed JSON or table write or flush exits `1`.
+HTTP balance endpoints remain accepted. The separate startup advisory can consult the environment or default profile.
 
 ```bash
 stellar-agent balances --account GABC...WXYZ \
@@ -621,7 +627,7 @@ Fee-statistics group. Subcommand: `stats`.
 
 ### `fees stats [flags]`
 
-Fetches RPC fee statistics for classic fee selection. Read-only; no mainnet gate. With `--profile`, the profile loads first and the shared endpoint rules apply: on standard testnet `--rpc-url` replaces the profile's endpoint, and protected profiles refuse it with `profile.non_overlayable_field`. The profile's primary credential goes only to a URL equal to its `rpc_url`. Without `--profile`, use `--rpc-url`, else the testnet endpoint, with no credential. That `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`.
+Fetches RPC fee statistics for classic fee selection. Read-only; no mainnet gate. With `--profile`, the profile loads first and the shared endpoint rules apply: on standard testnet `--rpc-url` replaces the profile's endpoint, and protected profiles refuse it with `profile.non_overlayable_field`. The profile's primary credential goes only to a URL equal to its `rpc_url`. Without `--profile`, use `--rpc-url`, else the testnet endpoint, with no credential. That `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`. An HTTP 401 or 403 answer reports `network.rpc_credential_refused`.
 
 | Flag | Meaning | Default |
 |---|---|---|

@@ -50,7 +50,7 @@ A handful of commands need neither model directly. `profile`, `credentials`, `ap
 | Command group | Account model | What you need first |
 |---|---|---|
 | `pay`, `trustline`, `claim`, `pool` | Classic | A funded classic keyring key (`friendbot` funds one on testnet). |
-| `balances`, `fees` | Classic | No key; both read public network state. |
+| `balances`, `fees` | Classic | No signing key; both read public network state. Profile-bound fee reads can use configured RPC provider credentials. |
 | `mpp` | Classic | A testnet profile with an enrolled keyring signer for `mpp charge authorize`. The other `mpp` verbs record or reconcile the charge state the profile stores. |
 | `tx` | Classic | No signing key. `tx status` reconciles a submitted transaction against the network, and `tx receipt clear` closes a submission record. |
 | `friendbot` | Classic | The G-address to fund on testnet or Futurenet; no key. |

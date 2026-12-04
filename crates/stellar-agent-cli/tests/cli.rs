@@ -22,6 +22,8 @@ mod audit_binding_cli;
 mod audit_path_discipline;
 #[path = "cli/audit_verify_codes.rs"]
 mod audit_verify_codes;
+#[path = "cli/balances_validation.rs"]
+mod balances_validation;
 #[path = "cli/classic_ledger.rs"]
 mod classic_ledger;
 #[path = "cli/consent_drain_source_order.rs"]

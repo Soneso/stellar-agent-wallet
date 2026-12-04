@@ -403,6 +403,7 @@ fn make_non_native_pay_args(amount_str: &str) -> StellarPayArgs {
 /// The mock returns the account entry but omits the trustline entry (simulating
 /// the case where the source account has no trustline for USDC).
 #[tokio::test]
+#[serial(keyring)]
 #[serial]
 async fn pay_nonnative_preflight_trustline_missing() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -424,7 +425,8 @@ async fn pay_nonnative_preflight_trustline_missing() {
     let account_xdr = account_entry_xdr(SOURCE_G, 200_000_000, 0);
     let account_key = account_ledger_key_xdr(SOURCE_G);
 
-    // Mock returns ONLY the account entry — no trustline.
+    // First call: getLedgerEntries for the source account: only the account
+    // entry, no trustline. Subsequent calls (destination lookup) see empty entries.
     crate::common::mount_testnet_identity(&mock_server).await;
     crate::common::mount_ready_endpoint(&mock_server).await;
     Mock::given(method("POST"))
@@ -432,6 +434,14 @@ async fn pay_nonnative_preflight_trustline_missing() {
             &account_xdr,
             &account_key,
         )))
+        .up_to_n_times(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(EchoIdResponder::new(serde_json::json!({
+            "entries": [],
+            "latestLedger": 1001
+        })))
         .mount(&mock_server)
         .await;
 
@@ -447,6 +457,7 @@ async fn pay_nonnative_preflight_trustline_missing() {
 /// Non-native payment: trustline balance insufficient → ledger.insufficient_balance
 /// with asset = USDC.
 #[tokio::test]
+#[serial(keyring)]
 #[serial]
 async fn pay_nonnative_preflight_trustline_balance_insufficient() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -481,6 +492,14 @@ async fn pay_nonnative_preflight_trustline_balance_insufficient() {
             &tl_xdr,
             &tl_key,
         )))
+        .up_to_n_times(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(EchoIdResponder::new(serde_json::json!({
+            "entries": [],
+            "latestLedger": 1001
+        })))
         .mount(&mock_server)
         .await;
 
@@ -497,6 +516,7 @@ async fn pay_nonnative_preflight_trustline_balance_insufficient() {
 /// pay the fee), trustline balance OK → ledger.insufficient_balance with
 /// asset = XLM (fee error wins, surfaced first).
 #[tokio::test]
+#[serial(keyring)]
 #[serial]
 async fn pay_nonnative_preflight_xlm_fee_insufficient() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -533,6 +553,14 @@ async fn pay_nonnative_preflight_xlm_fee_insufficient() {
             &tl_xdr,
             &tl_key,
         )))
+        .up_to_n_times(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(EchoIdResponder::new(serde_json::json!({
+            "entries": [],
+            "latestLedger": 1001
+        })))
         .mount(&mock_server)
         .await;
 

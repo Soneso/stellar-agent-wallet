@@ -103,7 +103,7 @@ pub struct StellarToolsetInvokeArgs {
     /// Tool-specific arguments forwarded to the routed tool.
     ///
     /// The structure of this object depends on the specific tool being invoked.
-    /// For `stellar_balances` this must include `account_id` (G-strkey).
+    /// For `stellar_balances` this must include `account_id` (G-strkey or M-strkey).
     /// For `stellar_pay` this must include the payment parameters.
     #[serde(default)]
     pub args: serde_json::Value,

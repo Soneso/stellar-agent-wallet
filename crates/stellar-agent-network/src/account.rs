@@ -12,7 +12,8 @@
 //! there is no "list all trustlines for account X" RPC method.  The caller
 //! passes an explicit `&[Asset]` slice to `fetch_account`; when non-empty,
 //! both the `LedgerKey::Account` entry and one `LedgerKey::Trustline` per
-//! asset are fetched in a **single** batched `getLedgerEntries` call.  Assets
+//! credit asset are fetched in a **single** batched `getLedgerEntries` call.
+//! Native assets use the account entry and add no trustline key. Assets
 //! that the account does not currently trust are silently omitted from the
 //! returned `balances` list (not present = no trustline; matches Horizon
 //! semantics where trustlines that do not exist simply do not appear in the
@@ -41,12 +42,61 @@ use stellar_agent_core::policy::v1::ObservedAccount;
 use stellar_rpc_client::Error as RpcError;
 use stellar_xdr::{
     AccountEntry, AccountId, LedgerEntryData, LedgerKey, LedgerKeyAccount, LedgerKeyData,
-    LedgerKeyTrustLine, PublicKey, ReadXdr, Signer as XdrSigner, Uint256, WriteXdr,
+    LedgerKeyTrustLine, PublicKey, ReadXdr, Signer as XdrSigner, Uint256,
 };
 
 use crate::builder::Asset;
 use crate::client::{GET_LEDGER_ENTRIES_FAILED, RpcEndpoint, StellarRpcClient, rpc_unreachable};
 use crate::counterparty::validation::is_valid_ldh_home_domain;
+
+/// Maximum raw asset entries in a public balance read, including repeats and native aliases.
+pub const MAX_TRUSTLINE_ASSETS_PER_CALL: usize = 100;
+
+/// A balance utility's account or raw asset-count refusal, without rejected input text.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BalanceReadError {
+    /// The account is not a canonical, checksum-valid G or M address.
+    #[error("invalid balance account")]
+    InvalidAccount,
+    /// The raw supplied list exceeds the utility limit.
+    #[error(
+        "too many trustline assets requested: {count}; maximum is {}",
+        MAX_TRUSTLINE_ASSETS_PER_CALL
+    )]
+    AssetLimit {
+        /// Number of supplied entries before conversion or native filtering.
+        count: usize,
+    },
+}
+
+/// Validates a balance utility account before bounding its raw asset list.
+///
+/// The returned account supplies the G base for fetching and the canonical G/M
+/// address for the utility response. Generic account reads retain their G-only contract.
+///
+/// # Errors
+/// Returns [`BalanceReadError::InvalidAccount`] before any asset-count refusal.
+/// Returns [`BalanceReadError::AssetLimit`] above 100 entries, including duplicates.
+pub fn validate_balance_read(
+    account: &str,
+    asset_count: usize,
+) -> Result<stellar_agent_core::payment_accounts::PaymentAccount, BalanceReadError> {
+    let account = stellar_agent_core::payment_accounts::PaymentAccount::parse(account)
+        .map_err(|_| BalanceReadError::InvalidAccount)?;
+    if asset_count > MAX_TRUSTLINE_ASSETS_PER_CALL {
+        return Err(BalanceReadError::AssetLimit { count: asset_count });
+    }
+    Ok(account)
+}
+
+/// Prepares validated utility assets for a read, preserving credit order and duplicates.
+/// Native aliases request the balance already supplied by the account entry.
+/// Call [`validate_balance_read`] with the raw count before converting this list.
+#[must_use]
+pub fn prepare_balance_assets(mut assets: Vec<Asset>) -> Vec<Asset> {
+    assets.retain(|asset| !matches!(asset, Asset::Native));
+    assets
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AccountView and sub-types
@@ -80,7 +130,7 @@ use crate::counterparty::validation::is_valid_ldh_home_domain;
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountView {
-    /// The Stellar G-strkey of the queried account.
+    /// The queried G-strkey, or the canonical G/M input echoed by a balance utility.
     ///
     /// Full account ID shown to the operator; redaction applies at log
     /// boundaries only, not in user-facing output.
@@ -586,17 +636,20 @@ impl SignerView {
 // fetch_account
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Fetches the current on-chain state of a Stellar account via Stellar RPC.
+/// Fetches the current on-chain state of a G-strkey account via Stellar RPC.
 ///
 /// When `trustline_assets` is empty, issues a single `getLedgerEntries` call
 /// for the `LedgerKey::Account` entry and returns an [`AccountView`] with the
 /// native XLM balance only.
 ///
 /// When `trustline_assets` is non-empty, issues a **single** batched
-/// `getLedgerEntries` call for all N+1 keys (1 account key + N trustline
-/// keys).  The account entry is projected to the `AccountView` base; each
-/// present trustline entry is appended to `balances`.  Trustline keys that
-/// return no entry (account does not trust that asset) are silently omitted.
+/// `getLedgerEntries` call for one account key and each requested credit trustline.
+/// Native assets add no key; their balance comes from the account entry.
+/// The account entry is projected to the `AccountView` base; each
+/// requested credit asset whose trustline is present is appended to `balances`
+/// in request order, filling repeated slots from the one entry.  Trustline keys
+/// that return no entry (account does not trust that asset) are silently
+/// omitted.
 ///
 /// Account IDs appearing in `tracing::debug!` calls are redacted to the
 /// first-5-last-5 form.  The returned `AccountView` carries the full account
@@ -612,6 +665,10 @@ impl SignerView {
 ///   if the endpoint answers HTTP 401 or 403.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if the
 ///   endpoint is unreachable.
+/// - [`WalletError::Network`] wrapping [`NetworkError::RpcResponseMalformed`]
+///   if the response holds the same ledger key twice, carries a native
+///   trustline entry, a substituted account or asset, any unrequested ledger
+///   entry, or entry data conflicting with its key.
 /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`]
 ///   if the returned XDR cannot be decoded or a trustline asset cannot be
 ///   converted to XDR (should not occur for validated [`Asset`] values).
@@ -738,6 +795,10 @@ async fn fetch_account_at(
     keys.push(account_key);
 
     for asset in trustline_assets {
+        // Native balances come from the account entry, never a trustline key.
+        if matches!(asset, Asset::Native) {
+            continue;
+        }
         let tl_asset = asset.to_xdr_trust_line_asset()?;
         keys.push(LedgerKey::Trustline(LedgerKeyTrustLine {
             account_id: xdr_account_id.clone(),
@@ -761,26 +822,43 @@ fn project_account_response(
     xdr_account_id: &AccountId,
     response: stellar_rpc_client::GetLedgerEntriesResponse,
 ) -> Result<(AccountView, i64), WalletError> {
+    use std::collections::hash_map::Entry;
+    use std::collections::{HashMap, HashSet};
+    use stellar_xdr::{TrustLineAsset, TrustLineEntry};
+
     let latest_ledger = response.latest_ledger;
     let entries = response.entries.unwrap_or_default();
 
-    // Decode each response key XDR exactly once and classify entries (Account
-    // vs Trustline), populating a HashMap from base64-key → entry-index for
-    // the trustline lookup step.  Then iterate `trustline_assets` in
-    // caller-supplied order and look up each by re-encoding its expected
-    // LedgerKey to base64.  This guarantees `view.balances[1..]` is in
-    // caller-specified order regardless of RPC response order.
+    // Native balances come only from the account entry, never a trustline key.
+    // Record requested credit assets in caller order and the distinct requested
+    // set so the response validator accepts each requested ledger key at most
+    // once while preserving requested order and duplicate credit slots on
+    // projection.
+    let mut requested_credit_assets: Vec<TrustLineAsset> =
+        Vec::with_capacity(trustline_assets.len());
+    let mut requested_assets: HashSet<TrustLineAsset> =
+        HashSet::with_capacity(trustline_assets.len());
+    for asset in trustline_assets {
+        if matches!(asset, Asset::Native) {
+            continue;
+        }
+        let tl_asset = asset.to_xdr_trust_line_asset()?;
+        requested_assets.insert(tl_asset.clone());
+        requested_credit_assets.push(tl_asset);
+    }
+
+    // Validate every returned ledger entry against the requested account key
+    // and requested credit trustline keys.
     //
     // The RPC returns `LedgerEntryResult { key: LedgerKey XDR, xdr: LedgerEntryData XDR }`.
     // `entry.xdr` is `LedgerEntryData`, NOT a full `LedgerEntry`.  This matches the
     // `get_account` helper in rs-stellar-rpc-client which decodes via
     // `LedgerEntryData::read_xdr_base64`.
     let mut account_entry_opt: Option<AccountEntry> = None;
-    // key_to_entry_idx: maps the raw base64 key string to its position in entries.
-    let mut key_to_entry_idx: std::collections::HashMap<&str, usize> =
-        std::collections::HashMap::with_capacity(entries.len());
+    let mut trustlines: HashMap<TrustLineAsset, TrustLineEntry> =
+        HashMap::with_capacity(requested_assets.len());
 
-    for (idx, e) in entries.iter().enumerate() {
+    for e in &entries {
         // Keys and entry data come from an untrusted RPC response; bounded limits
         // prevent a malformed nested structure from exhausting the stack.
         let lk = LedgerKey::from_xdr_base64(
@@ -794,7 +872,17 @@ fn project_account_response(
         })?;
 
         match lk {
-            LedgerKey::Account(_) => {
+            LedgerKey::Account(key_account) => {
+                if key_account.account_id != *xdr_account_id {
+                    return Err(account_malformed(
+                        "response contains an account key for a different account",
+                    ));
+                }
+                if account_entry_opt.is_some() {
+                    return Err(account_malformed(
+                        "response contains duplicate account entries",
+                    ));
+                }
                 // Decode the entry data as LedgerEntryData (what the RPC returns).
                 let led = LedgerEntryData::from_xdr_base64(
                     &e.xdr,
@@ -805,14 +893,67 @@ fn project_account_response(
                         detail: format!("failed to decode account entry data XDR: {err}"),
                     })
                 })?;
-                if let LedgerEntryData::Account(ae) = led {
-                    account_entry_opt = Some(ae);
+                let LedgerEntryData::Account(ae) = led else {
+                    return Err(account_malformed(
+                        "response account key does not match an account entry",
+                    ));
+                };
+                if ae.account_id != *xdr_account_id {
+                    return Err(account_malformed(
+                        "response account entry belongs to a different account",
+                    ));
                 }
+                account_entry_opt = Some(ae);
             }
-            LedgerKey::Trustline(_) => {
-                key_to_entry_idx.insert(e.key.as_str(), idx);
+            LedgerKey::Trustline(key_tl) => {
+                if key_tl.account_id != *xdr_account_id {
+                    return Err(account_malformed(
+                        "response contains a trustline key for a different account",
+                    ));
+                }
+                if !requested_assets.contains(&key_tl.asset) {
+                    return Err(account_malformed(
+                        "response contains an unrequested trustline entry",
+                    ));
+                }
+                let Entry::Vacant(slot) = trustlines.entry(key_tl.asset) else {
+                    return Err(account_malformed(
+                        "response contains duplicate trustline entries",
+                    ));
+                };
+                // Trustline entry data comes from an untrusted RPC response; bounded
+                // limits prevent a malformed nested structure from exhausting the stack.
+                let led = LedgerEntryData::from_xdr_base64(
+                    &e.xdr,
+                    stellar_agent_xdr_limits::untrusted_decode_limits(e.xdr.len()),
+                )
+                .map_err(|err| {
+                    WalletError::Protocol(ProtocolError::XdrCodecFailed {
+                        detail: format!("failed to decode trustline entry data XDR: {err}"),
+                    })
+                })?;
+                let LedgerEntryData::Trustline(tl_entry) = led else {
+                    return Err(account_malformed(
+                        "response trustline key does not match a trustline entry",
+                    ));
+                };
+                if tl_entry.account_id != *xdr_account_id {
+                    return Err(account_malformed(
+                        "response trustline entry belongs to a different account",
+                    ));
+                }
+                if tl_entry.asset != *slot.key() {
+                    return Err(account_malformed(
+                        "response trustline entry asset does not match requested key",
+                    ));
+                }
+                slot.insert(tl_entry);
             }
-            _ => {}
+            _ => {
+                return Err(account_malformed(
+                    "response contains an unrequested ledger entry",
+                ));
+            }
         }
     }
 
@@ -835,46 +976,17 @@ fn project_account_response(
 
     // Append trustline entries in request order.
     //
-    // Iterating over `trustline_assets` (the caller-supplied slice) guarantees
-    // that `view.balances[1..]` is in the same order as the request.  Assets
+    // Iterating over `requested_credit_assets` guarantees that
+    // `view.balances[1..]` is in the caller-supplied credit order.  Assets
     // the account does not trust (absent from the RPC response) are silently
     // omitted — not represented as zero-balance placeholders.
-    for asset in trustline_assets {
-        // Reconstruct the expected LedgerKey for this asset.
-        let tl_asset = asset.to_xdr_trust_line_asset()?;
-        let expected_key = LedgerKey::Trustline(LedgerKeyTrustLine {
-            account_id: xdr_account_id.clone(),
-            asset: tl_asset,
-        });
-        let expected_key_b64 = expected_key
-            .to_xdr_base64(stellar_xdr::Limits::none())
-            .map_err(|e| {
-                WalletError::Protocol(ProtocolError::XdrCodecFailed {
-                    detail: format!("failed to encode trustline key for lookup: {e}"),
-                })
-            })?;
-
-        let Some(&idx) = key_to_entry_idx.get(expected_key_b64.as_str()) else {
+    for tl_asset in &requested_credit_assets {
+        let Some(tl_entry) = trustlines.get(tl_asset) else {
             // RPC did not return this trustline — account does not trust this asset.
             continue;
         };
-
-        // Trustline entry data comes from an untrusted RPC response; bounded
-        // limits prevent a malformed nested structure from exhausting the stack.
-        let led = LedgerEntryData::from_xdr_base64(
-            &entries[idx].xdr,
-            stellar_agent_xdr_limits::untrusted_decode_limits(entries[idx].xdr.len()),
-        )
-        .map_err(|e| {
-            WalletError::Protocol(ProtocolError::XdrCodecFailed {
-                detail: format!("failed to decode trustline entry data XDR: {e}"),
-            })
-        })?;
-
-        if let LedgerEntryData::Trustline(tl_entry) = led {
-            let balance_view = project_trustline_entry(&tl_entry)?;
-            view.balances.push(balance_view);
-        }
+        let balance_view = project_trustline_entry(tl_entry)?;
+        view.balances.push(balance_view);
     }
 
     Ok((view, latest_ledger))
@@ -1059,8 +1171,8 @@ pub async fn fetch_account_signers(
 /// zero liabilities.
 ///
 /// Asset reconstruction:
-/// - `TrustLineAsset::Native` → `AssetView::native()` (edge case; native XLM
-///   does not normally appear as a trustline, but handled defensively).
+/// - `TrustLineAsset::Native` returns `WalletError::Network(RpcResponseMalformed)`;
+///   native XLM balances come only from the account entry, never a trustline.
 /// - `TrustLineAsset::CreditAlphanum4` / `CreditAlphanum12` → `AssetView::credit`
 ///   with the null-padded code bytes trimmed and the issuer G-strkey encoded.
 /// - `TrustLineAsset::PoolShare` → returns `WalletError::Protocol`; liquidity-pool
@@ -1072,7 +1184,11 @@ pub(crate) fn project_trustline_entry(
     use stellar_xdr::TrustLineAsset;
 
     let asset_view = match &tl.asset {
-        TrustLineAsset::Native => AssetView::native(),
+        TrustLineAsset::Native => {
+            return Err(account_malformed(
+                "native XLM balance cannot be projected from a trustline entry",
+            ));
+        }
         TrustLineAsset::CreditAlphanum4(a) => {
             // Strip trailing null bytes from the 4-byte code array and validate ASCII.
             let code = trim_asset_code(&a.asset_code.0)?;
@@ -1648,6 +1764,141 @@ fn map_signer_fetch_error(e: &RpcError, endpoint: &RpcEndpoint) -> WalletError {
 )]
 mod tests {
     use super::*;
+    use stellar_xdr::WriteXdr;
+    #[test]
+    fn balance_read_asset_cap_counts_raw_entries() {
+        let base = stellar_strkey::ed25519::PublicKey([2; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+        for count in [0, 99, 100] {
+            assert_eq!(
+                validate_balance_read(&base, count).unwrap().canonical(),
+                base
+            );
+        }
+        for count in [101, usize::MAX] {
+            assert_eq!(
+                validate_balance_read(&base, count).unwrap_err(),
+                BalanceReadError::AssetLimit { count }
+            );
+            let message = validate_balance_read(&base, count).unwrap_err().to_string();
+            assert!(message.contains(&count.to_string()));
+            assert!(message.contains("maximum is 100"));
+        }
+        for id in [0, 17, u64::MAX] {
+            let address = stellar_strkey::ed25519::MuxedAccount {
+                ed25519: [2; 32],
+                id,
+            }
+            .to_string()
+            .as_str()
+            .to_owned();
+            let account = validate_balance_read(&address, 100).unwrap();
+            assert_eq!(account.base_account(), base);
+            assert_eq!(account.canonical(), address);
+            assert_eq!(account.muxed_id(), Some(id));
+        }
+        for bad in [
+            "rejected-account".to_owned(),
+            format!(" {base}"),
+            format!("{base} "),
+        ] {
+            assert_eq!(
+                validate_balance_read(&bad, 101).unwrap_err(),
+                BalanceReadError::InvalidAccount
+            );
+            assert!(
+                !validate_balance_read(&bad, 0)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&bad)
+            );
+        }
+    }
+
+    #[test]
+    fn balance_read_preparation_excludes_native_assets() {
+        let a =
+            Asset::parse("USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN").unwrap();
+        let b =
+            Asset::parse("EURC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN").unwrap();
+        assert!(prepare_balance_assets(vec![]).is_empty());
+        assert!(prepare_balance_assets(vec![Asset::Native, Asset::Native]).is_empty());
+        assert_eq!(
+            prepare_balance_assets(vec![
+                Asset::Native,
+                a.clone(),
+                b.clone(),
+                Asset::Native,
+                a.clone()
+            ]),
+            vec![a.clone(), b, a]
+        );
+    }
+    #[tokio::test]
+    async fn fetch_account_skips_native_trustline_keys() {
+        use stellar_agent_test_support::xdr_fixtures::{
+            EchoIdResponder, account_entry_xdr_with_balance, account_ledger_key_xdr,
+        };
+        use wiremock::{Mock, MockServer, matchers::method};
+        const OWNER: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+        let credit =
+            Asset::parse("USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN").unwrap();
+        for assets in [
+            vec![Asset::Native],
+            vec![credit.clone(), Asset::Native, credit.clone()],
+            vec![credit],
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(EchoIdResponder::new(serde_json::json!({
+                    "entries": [{"key": account_ledger_key_xdr(OWNER),
+                        "xdr": account_entry_xdr_with_balance(OWNER, 25_000_000),
+                        "lastModifiedLedgerSeq": 1000}], "latestLedger": 1001
+                })))
+                .mount(&server)
+                .await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let view = fetch_account(&client, OWNER, &assets).await.unwrap();
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            let actual: Vec<LedgerKey> = body["params"]["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|key| {
+                    LedgerKey::from_xdr_base64(key.as_str().unwrap(), stellar_xdr::Limits::none())
+                        .unwrap()
+                })
+                .collect();
+            let mut expected = vec![
+                LedgerKey::from_xdr_base64(
+                    account_ledger_key_xdr(OWNER),
+                    stellar_xdr::Limits::none(),
+                )
+                .unwrap(),
+            ];
+            for asset in assets
+                .iter()
+                .filter(|asset| !matches!(asset, Asset::Native))
+            {
+                expected.push(LedgerKey::Trustline(LedgerKeyTrustLine {
+                    account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                        stellar_strkey::ed25519::PublicKey::from_string(OWNER)
+                            .unwrap()
+                            .0,
+                    ))),
+                    asset: asset.to_xdr_trust_line_asset().unwrap(),
+                }));
+            }
+            assert_eq!(actual, expected, "only credit trustline keys are sent");
+            assert_eq!(view.balances.len(), 1);
+            assert_eq!(view.balances[0].balance.to_string(), "2.5000000");
+            assert_eq!(view.requested_trustlines.len(), expected.len() - 1);
+        }
+    }
     #[test]
     fn claim_single_key_read_rejects_wrong_key_and_extra_entries() {
         use stellar_xdr::{
@@ -2725,5 +2976,348 @@ mod tests {
             view_no_domain.account_flags.is_none(),
             "None account_flags must round-trip through the constructor"
         );
+    }
+
+    mod account_response_validation {
+        use super::*;
+        use stellar_agent_test_support::xdr_fixtures::{
+            EchoIdResponder, account_entry_xdr_with_balance, account_ledger_key_xdr,
+        };
+        use stellar_xdr::{
+            DataEntry, DataEntryExt, DataValue, LedgerKeyData, Limits, String64, TrustLineAsset,
+            TrustLineEntry, TrustLineEntryExt,
+        };
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer};
+
+        const OWNER: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+        const OTHER: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+        const ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+
+        fn account_id(g: &str) -> AccountId {
+            let pk = stellar_strkey::ed25519::PublicKey::from_string(g).unwrap();
+            AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0)))
+        }
+
+        fn usdc() -> Asset {
+            Asset::from_code_and_issuer("USDC", ISSUER).unwrap()
+        }
+
+        fn eurc() -> Asset {
+            Asset::from_code_and_issuer("EURC", ISSUER).unwrap()
+        }
+
+        fn tl_key_b64(owner: &str, asset: TrustLineAsset) -> String {
+            LedgerKey::Trustline(LedgerKeyTrustLine {
+                account_id: account_id(owner),
+                asset,
+            })
+            .to_xdr_base64(Limits::none())
+            .unwrap()
+        }
+
+        fn tl_entry(owner: &str, asset: TrustLineAsset, balance: i64) -> TrustLineEntry {
+            TrustLineEntry {
+                account_id: account_id(owner),
+                asset,
+                balance,
+                limit: 1_000_000_000,
+                flags: 1,
+                ext: TrustLineEntryExt::V0,
+            }
+        }
+
+        fn tl_data_b64(owner: &str, asset: TrustLineAsset, balance: i64) -> String {
+            LedgerEntryData::Trustline(tl_entry(owner, asset, balance))
+                .to_xdr_base64(Limits::none())
+                .unwrap()
+        }
+
+        fn entry_obj(key: &str, xdr: &str) -> serde_json::Value {
+            serde_json::json!({
+                "key": key,
+                "xdr": xdr,
+                "lastModifiedLedgerSeq": 1000,
+            })
+        }
+
+        fn owner_account_obj() -> serde_json::Value {
+            entry_obj(
+                &account_ledger_key_xdr(OWNER),
+                &account_entry_xdr_with_balance(OWNER, 25_000_000),
+            )
+        }
+
+        async fn mock_entries(entries: Vec<serde_json::Value>) -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(EchoIdResponder::new(serde_json::json!({
+                    "entries": entries,
+                    "latestLedger": 1001,
+                })))
+                .mount(&server)
+                .await;
+            server
+        }
+
+        fn assert_malformed(err: &WalletError) {
+            assert_eq!(err.code(), "network.rpc_response_malformed", "{err:?}");
+            assert!(
+                matches!(
+                    err,
+                    WalletError::Network(NetworkError::RpcResponseMalformed { method, .. })
+                        if method == "getLedgerEntries"
+                ),
+                "expected getLedgerEntries RpcResponseMalformed, got {err:?}"
+            );
+        }
+
+        async fn assert_malformed_on_both_paths(assets: &[Asset], entries: Vec<serde_json::Value>) {
+            let server = mock_entries(entries).await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let direct_err = fetch_account(&client, OWNER, assets).await.unwrap_err();
+            assert_malformed(&direct_err);
+            let at_err = fetch_account_at(&client, OWNER, assets).await.unwrap_err();
+            assert_malformed(&at_err);
+        }
+
+        #[tokio::test]
+        async fn native_trustline_refused_on_both_paths() {
+            let native_tl = entry_obj(
+                &tl_key_b64(OWNER, TrustLineAsset::Native),
+                &tl_data_b64(OWNER, TrustLineAsset::Native, 10_000_000),
+            );
+            for assets in [vec![Asset::Native], vec![], vec![usdc()]] {
+                assert_malformed_on_both_paths(
+                    &assets,
+                    vec![owner_account_obj(), native_tl.clone()],
+                )
+                .await;
+            }
+            // Even without an account entry, a native trustline must be refused
+            // as malformed rather than accepted into the trustline map.
+            assert_malformed_on_both_paths(&[Asset::Native], vec![native_tl]).await;
+
+            // Positive control: native balance comes only from the account entry.
+            let server = mock_entries(vec![owner_account_obj()]).await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let direct = fetch_account(&client, OWNER, &[Asset::Native])
+                .await
+                .unwrap();
+            let (at_view, latest) = fetch_account_at(&client, OWNER, &[Asset::Native])
+                .await
+                .unwrap();
+            assert_eq!(latest, 1001);
+            for view in [direct, at_view] {
+                assert_eq!(view.balances.len(), 1);
+                assert_eq!(view.balances[0].asset.asset_type, AssetType::Native);
+                assert_eq!(view.balances[0].balance, "2.5000000");
+                assert!(view.requested_trustlines.is_empty());
+            }
+        }
+
+        #[test]
+        fn project_trustline_entry_refuses_native_asset() {
+            let err = project_trustline_entry(&tl_entry(OWNER, TrustLineAsset::Native, 10_000_000))
+                .unwrap_err();
+            assert_malformed(&err);
+        }
+
+        #[tokio::test]
+        async fn foreign_account_key_refused_on_both_paths() {
+            let foreign_key = entry_obj(
+                &account_ledger_key_xdr(OTHER),
+                &account_entry_xdr_with_balance(OWNER, 25_000_000),
+            );
+            assert_malformed_on_both_paths(&[], vec![foreign_key]).await;
+        }
+
+        #[tokio::test]
+        async fn foreign_account_entry_refused_on_both_paths() {
+            let foreign_data = entry_obj(
+                &account_ledger_key_xdr(OWNER),
+                &account_entry_xdr_with_balance(OTHER, 25_000_000),
+            );
+            assert_malformed_on_both_paths(&[], vec![foreign_data]).await;
+        }
+
+        #[tokio::test]
+        async fn duplicate_account_entry_refused_on_both_paths() {
+            assert_malformed_on_both_paths(&[], vec![owner_account_obj(), owner_account_obj()])
+                .await;
+        }
+
+        #[tokio::test]
+        async fn non_account_data_for_account_key_refused_on_both_paths() {
+            let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
+            let bad = entry_obj(
+                &account_ledger_key_xdr(OWNER),
+                &tl_data_b64(OWNER, usdc_tl, 5_000_000),
+            );
+            assert_malformed_on_both_paths(&[], vec![bad]).await;
+        }
+
+        #[tokio::test]
+        async fn foreign_trustline_key_refused_on_both_paths() {
+            let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
+            let bad = entry_obj(
+                &tl_key_b64(OTHER, usdc_tl.clone()),
+                &tl_data_b64(OWNER, usdc_tl, 5_000_000),
+            );
+            assert_malformed_on_both_paths(&[usdc()], vec![owner_account_obj(), bad]).await;
+        }
+
+        #[tokio::test]
+        async fn unrequested_trustline_asset_refused_on_both_paths() {
+            let eurc_tl = eurc().to_xdr_trust_line_asset().unwrap();
+            let extra = entry_obj(
+                &tl_key_b64(OWNER, eurc_tl.clone()),
+                &tl_data_b64(OWNER, eurc_tl, 5_000_000),
+            );
+            for assets in [vec![], vec![usdc()]] {
+                assert_malformed_on_both_paths(&assets, vec![owner_account_obj(), extra.clone()])
+                    .await;
+            }
+        }
+
+        #[tokio::test]
+        async fn non_trustline_data_for_trustline_key_refused_on_both_paths() {
+            let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
+            let bad = entry_obj(
+                &tl_key_b64(OWNER, usdc_tl),
+                &account_entry_xdr_with_balance(OWNER, 25_000_000),
+            );
+            assert_malformed_on_both_paths(&[usdc()], vec![owner_account_obj(), bad]).await;
+        }
+
+        #[tokio::test]
+        async fn foreign_trustline_entry_refused_on_both_paths() {
+            let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
+            let bad = entry_obj(
+                &tl_key_b64(OWNER, usdc_tl.clone()),
+                &tl_data_b64(OTHER, usdc_tl, 5_000_000),
+            );
+            assert_malformed_on_both_paths(&[usdc()], vec![owner_account_obj(), bad]).await;
+        }
+
+        #[tokio::test]
+        async fn substituted_trustline_asset_refused_on_both_paths() {
+            let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
+            let eurc_tl = eurc().to_xdr_trust_line_asset().unwrap();
+            for wrong_asset in [eurc_tl, TrustLineAsset::Native] {
+                let bad = entry_obj(
+                    &tl_key_b64(OWNER, usdc_tl.clone()),
+                    &tl_data_b64(OWNER, wrong_asset, 5_000_000),
+                );
+                assert_malformed_on_both_paths(&[usdc()], vec![owner_account_obj(), bad]).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn conflicting_duplicate_trustline_refused_on_both_paths() {
+            let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
+            let first = entry_obj(
+                &tl_key_b64(OWNER, usdc_tl.clone()),
+                &tl_data_b64(OWNER, usdc_tl.clone(), 10_000_000),
+            );
+            let second = entry_obj(
+                &tl_key_b64(OWNER, usdc_tl.clone()),
+                &tl_data_b64(OWNER, usdc_tl, 20_000_000),
+            );
+            assert_malformed_on_both_paths(
+                &[usdc(), usdc()],
+                vec![owner_account_obj(), first, second],
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn excess_duplicate_trustline_refused_on_both_paths() {
+            let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
+            let one = entry_obj(
+                &tl_key_b64(OWNER, usdc_tl.clone()),
+                &tl_data_b64(OWNER, usdc_tl, 10_000_000),
+            );
+            assert_malformed_on_both_paths(
+                &[usdc()],
+                vec![owner_account_obj(), one.clone(), one.clone()],
+            )
+            .await;
+            assert_malformed_on_both_paths(
+                &[usdc(), usdc()],
+                vec![owner_account_obj(), one.clone(), one.clone(), one],
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn unrequested_data_key_refused_on_both_paths() {
+            let name =
+                String64::from(stellar_xdr::StringM::<64>::try_from(b"extra".to_vec()).unwrap());
+            let data_key = LedgerKey::Data(LedgerKeyData {
+                account_id: account_id(OWNER),
+                data_name: name.clone(),
+            })
+            .to_xdr_base64(Limits::none())
+            .unwrap();
+            let data_xdr = LedgerEntryData::Data(DataEntry {
+                account_id: account_id(OWNER),
+                data_name: name,
+                data_value: DataValue(vec![1u8].try_into().unwrap()),
+                ext: DataEntryExt::V0,
+            })
+            .to_xdr_base64(Limits::none())
+            .unwrap();
+            assert_malformed_on_both_paths(
+                &[],
+                vec![owner_account_obj(), entry_obj(&data_key, &data_xdr)],
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn requested_duplicate_credit_trustlines_preserve_order_on_both_paths() {
+            let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
+            let eurc_tl = eurc().to_xdr_trust_line_asset().unwrap();
+            let usdc_obj = entry_obj(
+                &tl_key_b64(OWNER, usdc_tl.clone()),
+                &tl_data_b64(OWNER, usdc_tl, 10_000_000),
+            );
+            let eurc_obj = entry_obj(
+                &tl_key_b64(OWNER, eurc_tl.clone()),
+                &tl_data_b64(OWNER, eurc_tl, 20_000_000),
+            );
+            let assets = [usdc(), eurc(), usdc()];
+            let server = mock_entries(vec![
+                owner_account_obj(),
+                eurc_obj.clone(),
+                usdc_obj.clone(),
+            ])
+            .await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let direct = fetch_account(&client, OWNER, &assets).await.unwrap();
+            let (at_view, latest) = fetch_account_at(&client, OWNER, &assets).await.unwrap();
+            assert_eq!(latest, 1001);
+            for view in [direct, at_view] {
+                let codes: Vec<Option<&str>> = view
+                    .balances
+                    .iter()
+                    .map(|b| b.asset.code.as_deref())
+                    .collect();
+                assert_eq!(codes, vec![None, Some("USDC"), Some("EURC"), Some("USDC")]);
+                assert_eq!(view.balances[0].balance, "2.5000000");
+                assert_eq!(view.balances[1].balance, "1.0000000");
+                assert_eq!(view.balances[2].balance, "2.0000000");
+                assert_eq!(view.balances[3].balance, "1.0000000");
+            }
+
+            // Two identical trust-line entries for the same ledger key are refused
+            // even when the request named the asset twice.
+            assert_malformed_on_both_paths(
+                &assets,
+                vec![owner_account_obj(), usdc_obj.clone(), eurc_obj, usdc_obj],
+            )
+            .await;
+        }
     }
 }

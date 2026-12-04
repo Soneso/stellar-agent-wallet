@@ -94,14 +94,31 @@ impl Respond for StatusRpc {
                 "cursor": "2000",
                 "ledgers": [],
             }),
-            "getLedgerEntries" => json!({
-                "entries": [{
-                    "key": account_ledger_key_xdr(SOURCE),
-                    "xdr": account_entry_xdr_with_seq(SOURCE, 100_000_000_000, 0, ACCOUNT_SEQUENCE),
-                    "lastModifiedLedgerSeq": 1_000,
-                }],
-                "latestLedger": 2_000,
-            }),
+            "getLedgerEntries" => {
+                let requested: Vec<&str> = body["params"]["keys"]
+                    .as_array()
+                    .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let source_key = account_ledger_key_xdr(SOURCE);
+                let entries = if requested.contains(&source_key.as_str()) {
+                    vec![json!({
+                        "key": source_key,
+                        "xdr": account_entry_xdr_with_seq(
+                            SOURCE,
+                            100_000_000_000,
+                            0,
+                            ACCOUNT_SEQUENCE,
+                        ),
+                        "lastModifiedLedgerSeq": 1_000,
+                    })]
+                } else {
+                    Vec::new()
+                };
+                json!({
+                    "entries": entries,
+                    "latestLedger": 2_000,
+                })
+            }
             "sendTransaction" => {
                 self.sends.fetch_add(1, Ordering::SeqCst);
                 return ResponseTemplate::new(500);

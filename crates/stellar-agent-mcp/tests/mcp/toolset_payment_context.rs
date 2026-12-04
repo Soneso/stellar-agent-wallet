@@ -63,13 +63,13 @@ fn testnet_requirements() -> stellar_agent_core::profile::ProtectionRequirements
 /// Answers each tool with its configured decision, `Allow` otherwise, and
 /// records every evaluated tool name and its arguments.
 #[derive(Clone, Default)]
-struct PerToolEngine {
+pub(super) struct PerToolEngine {
     decisions: Arc<Mutex<HashMap<&'static str, Decision>>>,
     evaluated: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
 }
 
 impl PerToolEngine {
-    fn decide(&self, tool: &'static str, decision: Decision) {
+    pub(super) fn decide(&self, tool: &'static str, decision: Decision) {
         self.decisions.lock().unwrap().insert(tool, decision);
     }
 
@@ -83,7 +83,7 @@ impl PerToolEngine {
             .collect()
     }
 
-    fn evaluations(&self) -> Vec<String> {
+    pub(super) fn evaluations(&self) -> Vec<String> {
         self.evaluated
             .lock()
             .unwrap()
@@ -92,7 +92,7 @@ impl PerToolEngine {
             .collect()
     }
 
-    fn clear(&self) {
+    pub(super) fn clear(&self) {
         self.evaluated.lock().unwrap().clear();
     }
 }
