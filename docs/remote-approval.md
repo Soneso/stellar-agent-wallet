@@ -234,6 +234,13 @@ The command writes no profile, policy, store or keyring item.
 Add the entry to `approval_credentials`, sign the policy and restart the listener.
 Run enrollment and the `[remote_approval]` setup in the provisioning tier, never as a runtime service.
 
+Protected Testnet [browser-origin acceptance](maintainers/building.md#protected-browser-origin-acceptance)
+exercises library enrollment, short-lived readiness checks, independent browser
+TLS trust and wallet SPKI pinning, separate real CLI consent children and
+verified delivered consent with a virtual authenticator. Queued CLI persistence
+(`audit.outbox_queued`) is distinct from verified delivered consent, and
+protected runtime writes remain latched.
+
 ## Starting the standard-testnet listener
 
 ```bash

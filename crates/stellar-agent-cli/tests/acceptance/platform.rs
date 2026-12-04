@@ -37,6 +37,8 @@ pub(crate) const SIGNER: (&str, &str) = (
     "STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF",
     "STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED",
 );
+pub(crate) const PLATFORM_HARNESS: &str = "platform-provisioning";
+pub(crate) const BROWSER_HARNESS: &str = "browser-origin";
 const ROLES: [ProviderRole; 3] = [
     ProviderRole::Primary,
     ProviderRole::Secondary,
@@ -48,6 +50,25 @@ pub(crate) fn refused(field: &'static str, category: &'static str) -> Refusal {
         role: "platform",
         field,
         category,
+        cleanup_failed: false,
+    }
+}
+
+impl Refusal {
+    pub(crate) fn teardown(mut self) -> Self {
+        self.cleanup_failed = true;
+        self
+    }
+}
+
+/// Keeps the primary failure and carries a failed teardown through the caller.
+pub(crate) fn finish_cleanup<T, U>(
+    primary: Result<T, Refusal>,
+    cleanup: Result<U, Refusal>,
+) -> Result<T, Refusal> {
+    match (primary, cleanup) {
+        (result, Ok(_)) => result,
+        (Err(error), Err(_)) | (Ok(_), Err(error)) => Err(error.teardown()),
     }
 }
 
@@ -60,8 +81,8 @@ pub(crate) struct AttemptFailure {
 impl From<Refusal> for AttemptFailure {
     fn from(refusal: Refusal) -> Self {
         Self {
+            cleanup_failed: refusal.cleanup_failed,
             refusal,
-            cleanup_failed: false,
         }
     }
 }
@@ -97,7 +118,7 @@ pub(crate) struct Configuration {
     prefix: String,
     owner_secret_ref: String,
     signer_secret_ref: String,
-    approval_export: String,
+    approval_export: Option<String>,
     rp_id: String,
     origin_mode: String,
     approval_origin: Option<String>,
@@ -130,8 +151,34 @@ struct Export {
 pub(crate) struct Inputs {
     pub(crate) providers: Manifest,
     config: Configuration,
-    credential: MainnetApprovalCredential,
+    credential: Option<MainnetApprovalCredential>,
+    preexisting_export_id: Option<String>,
     pub(crate) binary: PathBuf,
+}
+
+fn parse_approval_export(raw: &str) -> Result<MainnetApprovalCredential, Refusal> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| refused("approval_credential", "invalid"))?;
+    let data = if let Some(data) = value.get("data") {
+        if value.get("ok") != Some(&serde_json::Value::Bool(true))
+            || value.as_object().is_none_or(|v| {
+                v.keys()
+                    .any(|k| !["ok", "data", "request_id"].contains(&k.as_str()))
+            })
+        {
+            return Err(refused("approval_credential", "invalid"));
+        }
+        data.clone()
+    } else {
+        value
+    };
+    let export: Export =
+        serde_json::from_value(data).map_err(|_| refused("approval_credential", "invalid"))?;
+    MainnetApprovalCredential::from_encoded(
+        &export.credential_id_b64url,
+        &export.public_key_sec1_b64url,
+    )
+    .map_err(|_| refused("approval_credential", "invalid"))
 }
 
 impl Inputs {
@@ -139,6 +186,24 @@ impl Inputs {
         env: &impl Environment,
         binary: PathBuf,
         live_feature: bool,
+    ) -> Result<Self, Refusal> {
+        Self::read_with_credential_mode(env, binary, live_feature, true)
+    }
+
+    /// Validates shared platform inputs without requiring or adopting a preexisting export.
+    pub(crate) fn read_for_browser(
+        env: &impl Environment,
+        binary: PathBuf,
+        live_feature: bool,
+    ) -> Result<Self, Refusal> {
+        Self::read_with_credential_mode(env, binary, live_feature, false)
+    }
+
+    fn read_with_credential_mode(
+        env: &impl Environment,
+        binary: PathBuf,
+        live_feature: bool,
+        require_export: bool,
     ) -> Result<Self, Refusal> {
         let (providers, mut profile) = providers::configuration(env)?;
         profile.oracle_provider_url = Some(
@@ -183,28 +248,15 @@ impl Inputs {
         if config.owner_secret_ref == config.signer_secret_ref {
             return Err(refused("references", "distinct_required"));
         }
-        let value: serde_json::Value = serde_json::from_str(&config.approval_export)
-            .map_err(|_| refused("approval_credential", "invalid"))?;
-        let data = if let Some(data) = value.get("data") {
-            if value.get("ok") != Some(&serde_json::Value::Bool(true))
-                || value.as_object().is_none_or(|v| {
-                    v.keys()
-                        .any(|k| !["ok", "data", "request_id"].contains(&k.as_str()))
-                })
-            {
-                return Err(refused("approval_credential", "invalid"));
+        let (credential, preexisting_export_id) = match (&config.approval_export, require_export) {
+            (Some(raw), true) => (Some(parse_approval_export(raw)?), None),
+            (None, true) => return Err(refused("configuration", "invalid_schema")),
+            (Some(raw), false) if !raw.trim().is_empty() => {
+                let parsed = parse_approval_export(raw)?;
+                (None, Some(parsed.credential_id_b64url().to_owned()))
             }
-            data.clone()
-        } else {
-            value
+            (_, false) => (None, None),
         };
-        let export: Export =
-            serde_json::from_value(data).map_err(|_| refused("approval_credential", "invalid"))?;
-        let credential = MainnetApprovalCredential::from_encoded(
-            &export.credential_id_b64url,
-            &export.public_key_sec1_b64url,
-        )
-        .map_err(|_| refused("approval_credential", "invalid"))?;
         let mut origin = toml_edit::Table::new();
         if let Some(value) = &config.approval_origin {
             origin["approval_origin"] = toml_edit::value(value);
@@ -232,9 +284,21 @@ impl Inputs {
             providers,
             config,
             credential,
+            preexisting_export_id,
             binary,
         };
-        let body = inputs.policy_body("acceptance")?;
+        let validation_credential = match &inputs.credential {
+            Some(credential) => credential.clone(),
+            None => {
+                let sample = stellar_agent_test_support::webauthn::fixture_authenticator();
+                MainnetApprovalCredential::from_encoded(
+                    &sample.credential_id_b64url(),
+                    &sample.public_key_sec1_b64url(),
+                )
+                .map_err(|_| refused("approval_credential", "invalid"))?
+            }
+        };
+        let body = inputs.policy_body_with("acceptance", &validation_credential)?;
         stellar_agent_core::policy::v1::validate_unsigned_policy(
             &body.to_string(),
             "acceptance",
@@ -246,6 +310,160 @@ impl Inputs {
         stellar_agent_core::policy::v1::mainnet_minimum::validate(&body, &profile, "acceptance")
             .map_err(|_| refused("policy", "minimum_unmet"))?;
         Ok(inputs)
+    }
+
+    pub(crate) fn origin_mode(&self) -> &str {
+        &self.config.origin_mode
+    }
+
+    pub(crate) fn rp_id(&self) -> &str {
+        &self.config.rp_id
+    }
+
+    pub(crate) fn approval_origin(&self) -> Option<&str> {
+        self.config.approval_origin.as_deref()
+    }
+
+    pub(crate) fn approval_cert_spki_sha256(&self) -> Option<&str> {
+        self.config.approval_cert_spki_sha256.as_deref()
+    }
+
+    pub(crate) fn prefix(&self) -> &str {
+        &self.config.prefix
+    }
+
+    pub(crate) fn preexisting_export_id(&self) -> Option<&str> {
+        self.preexisting_export_id.as_deref()
+    }
+
+    pub(crate) fn supplied_credential(&self) -> Option<&MainnetApprovalCredential> {
+        self.credential.as_ref()
+    }
+
+    pub(crate) fn supply_credential(
+        &mut self,
+        credential: MainnetApprovalCredential,
+    ) -> Result<(), Refusal> {
+        if self
+            .preexisting_export_id
+            .as_deref()
+            .is_some_and(|existing| existing == credential.credential_id_b64url())
+        {
+            return Err(refused("approval_credential", "preexisting_reused"));
+        }
+        self.credential = Some(credential);
+        Ok(())
+    }
+
+    /// Derives a separate local-control configuration with no signed remote origin.
+    pub(crate) fn local_control_copy(
+        &self,
+        credential: MainnetApprovalCredential,
+    ) -> Result<Self, Refusal> {
+        let mut config = Configuration {
+            schema: self.config.schema,
+            environment: self.config.environment.clone(),
+            configuration: self.config.configuration.clone(),
+            setup: self.config.setup.clone(),
+            no_unlock_secret: self.config.no_unlock_secret,
+            prefix: self.config.prefix.clone(),
+            owner_secret_ref: self.config.owner_secret_ref.clone(),
+            signer_secret_ref: self.config.signer_secret_ref.clone(),
+            approval_export: None,
+            rp_id: MAINNET_APPROVAL_RP_ID.to_owned(),
+            origin_mode: "local".to_owned(),
+            approval_origin: None,
+            approval_cert_spki_sha256: None,
+            preset: self.config.preset.clone(),
+            asset: self.config.asset.clone(),
+            tolerated_loss: self.config.tolerated_loss.clone(),
+            typical_payment: self.config.typical_payment.clone(),
+            unlisted_budget: self.config.unlisted_budget,
+            total_budget: self.config.total_budget,
+            classic_max_fee_per_op_stroops: self.config.classic_max_fee_per_op_stroops,
+            contract_transfer_max_fee_stroops: self.config.contract_transfer_max_fee_stroops,
+        };
+        if self
+            .preexisting_export_id
+            .as_deref()
+            .is_some_and(|existing| existing == credential.credential_id_b64url())
+        {
+            return Err(refused("approval_credential", "preexisting_reused"));
+        }
+        config.approval_origin = None;
+        config.approval_cert_spki_sha256 = None;
+        Ok(Self {
+            providers: self.providers.clone(),
+            config,
+            credential: Some(credential),
+            preexisting_export_id: self.preexisting_export_id.clone(),
+            binary: self.binary.clone(),
+        })
+    }
+
+    pub(crate) fn init_args(&self, name: &str) -> Vec<String> {
+        let mut init: Vec<String> = [
+            "profile",
+            "init",
+            "--profile",
+            name,
+            "--network",
+            "testnet",
+            "--protections",
+            "mainnet-equivalent",
+            "--engine",
+            "v1",
+            "--rpc-url",
+            &self.providers.primary.url,
+            "--preset",
+            &self.config.preset,
+            "--asset",
+            &self.config.asset,
+            "--unlisted-budget",
+            if self.config.unlisted_budget {
+                "yes"
+            } else {
+                "no"
+            },
+            "--total-budget",
+            if self.config.total_budget {
+                "yes"
+            } else {
+                "no"
+            },
+        ]
+        .map(str::to_owned)
+        .into();
+        for (flag, value) in [
+            ("--tolerated-loss", &self.config.tolerated_loss),
+            ("--typical-payment", &self.config.typical_payment),
+        ] {
+            if let Some(value) = value {
+                init.extend([flag.into(), value.clone()]);
+            }
+        }
+        init
+    }
+
+    pub(crate) fn oracle_fragment(&self) -> String {
+        let mut fragment = toml_edit::DocumentMut::new();
+        fragment["oracle_provider_url"] = toml_edit::value(&self.providers.oracle.url);
+        let mut providers = toml_edit::Table::new();
+        providers.set_implicit(true);
+        for (role, record) in [
+            ("primary", &self.providers.primary),
+            ("oracle", &self.providers.oracle),
+        ] {
+            let mut table = toml_edit::Table::new();
+            table["host"] = toml_edit::value(&record.host);
+            table["operator"] = toml_edit::value(&record.operator);
+            if role == "oracle" {
+                table["independent_of_primary"] = toml_edit::value(true);
+            }
+            providers.insert(role, toml_edit::Item::Table(table));
+        }
+        fragment.insert("providers", toml_edit::Item::Table(providers));
+        fragment.to_string()
     }
 
     fn roles(&self) -> [&providers::Role; 3] {
@@ -307,12 +525,16 @@ impl Inputs {
         Ok(())
     }
 
-    fn policy_body(&self, name: &str) -> Result<toml_edit::DocumentMut, Refusal> {
+    fn policy_body_with(
+        &self,
+        name: &str,
+        credential: &MainnetApprovalCredential,
+    ) -> Result<toml_edit::DocumentMut, Refusal> {
         let mut body: toml_edit::DocumentMut =
             presets::policy_body(name, Caip2::Testnet, &self.config.spending()?)
                 .parse()
                 .map_err(|_| refused("policy", "preset_invalid"))?;
-        self.configure_policy(&mut body)?;
+        self.configure_policy_with(&mut body, credential)?;
         Ok(body)
     }
 
@@ -320,16 +542,28 @@ impl Inputs {
         &self,
         body: &mut toml_edit::DocumentMut,
     ) -> Result<(), Refusal> {
+        let credential = self
+            .credential
+            .as_ref()
+            .ok_or_else(|| refused("approval_credential", "missing"))?;
+        self.configure_policy_with(body, credential)
+    }
+
+    fn configure_policy_with(
+        &self,
+        body: &mut toml_edit::DocumentMut,
+        credential: &MainnetApprovalCredential,
+    ) -> Result<(), Refusal> {
         body["protections"]["chain"] = toml_edit::value(Caip2::Testnet.caip2_str());
         let mut entries = toml_edit::Array::new();
         let mut entry = toml_edit::InlineTable::new();
         entry.insert(
             "credential_id_b64url",
-            self.credential.credential_id_b64url().into(),
+            credential.credential_id_b64url().into(),
         );
         entry.insert(
             "public_key_sec1_b64url",
-            self.credential.public_key_sec1_b64url().into(),
+            credential.public_key_sec1_b64url().into(),
         );
         entries.push(entry);
         body["protections"]["approval_credentials"] = toml_edit::value(entries);
@@ -443,6 +677,14 @@ pub(crate) fn selected_binary(
     env: &impl Environment,
     cargo_binary: &Path,
 ) -> Result<PathBuf, Refusal> {
+    selected_binary_for(env, cargo_binary, PLATFORM_HARNESS)
+}
+
+pub(crate) fn selected_binary_for(
+    env: &impl Environment,
+    cargo_binary: &Path,
+    expected_harness: &str,
+) -> Result<PathBuf, Refusal> {
     if !env.present("STELLAR_AGENT_ACCEPTANCE_BUNDLE") {
         if env.present("STELLAR_AGENT_ACCEPTANCE_CLI") {
             return Err(refused("artifact", "bundle_required"));
@@ -474,7 +716,8 @@ pub(crate) fn selected_binary(
     let filter = env
         .get("FILTER")
         .map_err(|_| refused("artifact", "selection_missing"))?;
-    let (binary, harness) = verify_bundle(&root, &bundle, &revision, &share, &filter)?;
+    let (binary, harness) =
+        verify_bundle_for(&root, &bundle, &revision, &share, &filter, expected_harness)?;
     if PathBuf::from(required(env, "STELLAR_AGENT_ACCEPTANCE_CLI", "binary")?.as_str())
         .canonicalize()
         .ok()
@@ -497,6 +740,17 @@ pub(crate) fn verify_bundle(
     revision: &str,
     share: &str,
     filter: &str,
+) -> Result<(PathBuf, PathBuf), Refusal> {
+    verify_bundle_for(root, bundle, revision, share, filter, PLATFORM_HARNESS)
+}
+
+pub(crate) fn verify_bundle_for(
+    root: &Path,
+    bundle: &Bundle,
+    revision: &str,
+    share: &str,
+    filter: &str,
+    expected_harness: &str,
 ) -> Result<(PathBuf, PathBuf), Refusal> {
     if bundle.schema != 1
         || bundle.revision != revision
@@ -537,7 +791,7 @@ pub(crate) fn verify_bundle(
     };
     Ok((
         file(&bundle.cli, "stellar-agent")?,
-        file(&bundle.harness, "platform-provisioning")?,
+        file(&bundle.harness, expected_harness)?,
     ))
 }
 
@@ -548,6 +802,14 @@ pub(crate) struct Secrets {
     providers: Vec<Option<Zeroizing<String>>>,
 }
 impl Secrets {
+    pub(crate) fn signer_public(&self) -> &str {
+        &self.signer_public
+    }
+
+    pub(crate) fn owner(&self) -> &str {
+        &self.owner
+    }
+
     pub(crate) fn read(inputs: &Inputs, env: &impl Environment) -> Result<Self, Refusal> {
         let owner = required(env, OWNER.1, "owner_seed")?;
         let signer = required(env, SIGNER.1, "signer_seed")?;
@@ -754,7 +1016,8 @@ impl OwnedEntries {
         Ok(())
     }
     pub(crate) fn cleanup(&mut self) -> Result<(), Refusal> {
-        let mut failed = false;
+        // Explicit cleanup owns this attempt; Drop must never retry after a failure.
+        self.clean = true;
         for coordinate in &self.entries {
             let result = (|| {
                 let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account)
@@ -772,14 +1035,16 @@ impl OwnedEntries {
                     Err(_) => Err(()),
                 }
             })();
-            failed |= result.is_err();
+            if result.is_err() {
+                return Err(refused("cleanup", "entries_remain_or_unverified").teardown());
+            }
         }
-        self.clean = !failed;
-        if failed {
-            Err(refused("cleanup", "entries_remain_or_unverified"))
-        } else {
-            Ok(())
-        }
+        Ok(())
+    }
+
+    /// Disarms drop-time deletion after any termination or cleanup failure.
+    pub(crate) fn retain_on_failed_termination(&mut self) {
+        self.clean = true;
     }
 }
 impl Drop for OwnedEntries {
@@ -974,11 +1239,42 @@ fn child_output(
     )
 }
 
-struct ChildOwner(std::process::Child);
+/// Stops and reaps a child, returning every unconfirmed termination as cleanup failure.
+pub(crate) fn stop_child(child: &mut std::process::Child) -> Result<(), Refusal> {
+    match child.try_wait() {
+        Ok(Some(_)) => Ok(()),
+        state => {
+            let primary = state
+                .map(|_| ())
+                .map_err(|_| refused("child", "wait_failed"));
+            let kill = child.kill().map_err(|_| refused("child", "kill_failed"));
+            let wait = if kill.is_ok() {
+                child
+                    .wait()
+                    .map(|_| ())
+                    .map_err(|_| refused("child", "wait_failed"))
+            } else {
+                child
+                    .try_wait()
+                    .map_err(|_| refused("child", "wait_failed"))
+                    .and_then(|status| {
+                        status
+                            .map(|_| ())
+                            .ok_or_else(|| refused("child", "termination_unconfirmed"))
+                    })
+            };
+            finish_cleanup(finish_cleanup(primary, kill), wait).map_err(Refusal::teardown)
+        }
+    }
+}
+
+pub(crate) struct ChildOwner(pub(crate) std::process::Child, pub(crate) bool);
 impl Drop for ChildOwner {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if !self.1 {
+            // Unwinding fails finalization; explicit exits report teardown below.
+            let _ = stop_child(&mut self.0);
+        }
     }
 }
 
@@ -1007,17 +1303,18 @@ fn execute_owned_with_cancellation(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let data = Zeroizing::new(input.unwrap_or_default().as_bytes().to_vec());
-    std::thread::scope(|scope| {
+    {
         let mut owner = ChildOwner(
             command
                 .spawn()
                 .map_err(|_| refused(stage, "spawn_failed"))?,
+            false,
         );
         let child = &mut owner.0;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let write = scope.spawn(move || {
+        let write = std::thread::spawn(move || {
             stdin
                 .ok_or(())
                 .and_then(|mut pipe| pipe.write_all(&data).map_err(|_| ()))
@@ -1030,8 +1327,8 @@ fn execute_owned_with_cancellation(
                 .map_err(|_| ())?;
             Ok::<_, ()>(bytes)
         };
-        let out = scope.spawn(move || read(stdout));
-        let err = scope.spawn(move || {
+        let out = std::thread::spawn(move || read(stdout));
+        let err = std::thread::spawn(move || {
             let mut bytes = Zeroizing::new(Vec::new());
             stderr
                 .ok_or(())?
@@ -1043,38 +1340,76 @@ fn execute_owned_with_cancellation(
         let deadline = std::time::Instant::now() + timeout;
         let status = loop {
             if cancelled(child) || std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(refused(stage, "cancelled_or_timed_out"));
+                break finish_cleanup(
+                    Err(refused(stage, "cancelled_or_timed_out")),
+                    stop_child(child),
+                );
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
                     break if status.success() {
                         Ok(())
                     } else {
-                        Err(refused(stage, "ceremony_failed"))
+                        let error = refused(stage, "ceremony_failed");
+                        Err(if stage == "worker" && status.code() == Some(3) {
+                            error.teardown()
+                        } else {
+                            error
+                        })
                     };
                 }
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
                 Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(refused(stage, "wait_failed"));
+                    break finish_cleanup(
+                        Err(refused(stage, "wait_failed").teardown()),
+                        stop_child(child),
+                    );
                 }
             }
         };
-        status?;
-        write
+        owner.1 = !status.as_ref().is_err_and(|error| error.cleanup_failed);
+        if !owner.1 && !matches!(owner.0.try_wait(), Ok(Some(_))) {
+            // Pipes may still be held by the surviving process. Retain all state
+            // and report the primary failure without blocking on its readers.
+            return finish_cleanup(
+                status,
+                Err::<(), _>(refused(stage, "termination_unconfirmed").teardown()),
+            )
+            .map(|()| Zeroizing::new(Vec::new()));
+        }
+        let write = write
             .join()
-            .map_err(|_| refused(stage, "input_failed"))?
-            .map_err(|_| refused(stage, "input_failed"))?;
-        err.join()
-            .map_err(|_| refused(stage, "output_failed"))?
-            .map_err(|_| refused(stage, "output_failed"))?;
-        out.join()
-            .map_err(|_| refused(stage, "output_failed"))?
+            .map_err(|_| refused(stage, "input_failed"))
+            .and_then(|result| result.map_err(|_| refused(stage, "input_failed")));
+        let err = err
+            .join()
             .map_err(|_| refused(stage, "output_failed"))
-    })
+            .and_then(|result| result.map_err(|_| refused(stage, "output_failed")));
+        let out = out
+            .join()
+            .map_err(|_| refused(stage, "output_failed"))
+            .and_then(|result| result.map_err(|_| refused(stage, "output_failed")));
+        let result = finish_cleanup(finish_cleanup(status, write), err);
+        finish_cleanup(
+            result,
+            out.as_ref()
+                .map(|_| ())
+                .map_err(|_| refused(stage, "output_failed")),
+        )?;
+        out
+    }
+}
+
+pub(crate) fn read_revision(env: &impl Environment) -> Result<Zeroizing<String>, Refusal> {
+    let revision = required(env, "EXPECTED_REVISION", "revision")?;
+    if revision.len() != 40
+        || !revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(refused("revision", "invalid"));
+    }
+    Ok(revision)
 }
 
 async fn prepare(
@@ -1084,14 +1419,23 @@ async fn prepare(
     live_feature: bool,
 ) -> Result<(Inputs, Secrets, Zeroizing<String>), Refusal> {
     let inputs = Inputs::read(env, binary, live_feature)?;
-    let revision = required(env, "EXPECTED_REVISION", "revision")?;
-    if revision.len() != 40
-        || !revision
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(refused("revision", "invalid"));
+    let revision = read_revision(env)?;
+    let secrets = Secrets::read(&inputs, env)?;
+    let preflight = providers::preflight(env, factory).await?;
+    if preflight["configuration"] != inputs.providers.configuration {
+        return Err(refused("preflight", "configuration_changed"));
     }
+    Ok((inputs, secrets, revision))
+}
+
+pub(crate) async fn prepare_for_browser(
+    env: &impl Environment,
+    factory: &impl ClientFactory,
+    binary: PathBuf,
+    live_feature: bool,
+) -> Result<(Inputs, Secrets, Zeroizing<String>), Refusal> {
+    let inputs = Inputs::read_for_browser(env, binary, live_feature)?;
+    let revision = read_revision(env)?;
     let secrets = Secrets::read(&inputs, env)?;
     let preflight = providers::preflight(env, factory).await?;
     if preflight["configuration"] != inputs.providers.configuration {
@@ -1171,65 +1515,8 @@ pub(crate) async fn run(
             adapter.invoke(&context, stage, &args, seed, input)
         };
         call("child_build", vec!["--version".into()], None, None)?;
-        let mut init: Vec<String> = [
-            "profile",
-            "init",
-            "--profile",
-            &name,
-            "--network",
-            "testnet",
-            "--protections",
-            "mainnet-equivalent",
-            "--engine",
-            "v1",
-            "--rpc-url",
-            &inputs.providers.primary.url,
-            "--preset",
-            &inputs.config.preset,
-            "--asset",
-            &inputs.config.asset,
-            "--unlisted-budget",
-            if inputs.config.unlisted_budget {
-                "yes"
-            } else {
-                "no"
-            },
-            "--total-budget",
-            if inputs.config.total_budget {
-                "yes"
-            } else {
-                "no"
-            },
-        ]
-        .map(str::to_owned)
-        .into();
-        for (flag, value) in [
-            ("--tolerated-loss", &inputs.config.tolerated_loss),
-            ("--typical-payment", &inputs.config.typical_payment),
-        ] {
-            if let Some(value) = value {
-                init.extend([flag.into(), value.clone()]);
-            }
-        }
-        call("init", init, None, None)?;
-        let mut fragment = toml_edit::DocumentMut::new();
-        fragment["oracle_provider_url"] = toml_edit::value(&inputs.providers.oracle.url);
-        let mut providers = toml_edit::Table::new();
-        providers.set_implicit(true);
-        for (role, record) in [
-            ("primary", &inputs.providers.primary),
-            ("oracle", &inputs.providers.oracle),
-        ] {
-            let mut table = toml_edit::Table::new();
-            table["host"] = toml_edit::value(&record.host);
-            table["operator"] = toml_edit::value(&record.operator);
-            if role == "oracle" {
-                table["independent_of_primary"] = toml_edit::value(true);
-            }
-            providers.insert(role, toml_edit::Item::Table(table));
-        }
-        fragment.insert("providers", toml_edit::Item::Table(providers));
-        let fragment = fragment.to_string();
+        call("init", inputs.init_args(&name), None, None)?;
+        let fragment = inputs.oracle_fragment();
         call(
             "oracle_configuration",
             ["profile", "apply-fragment", "--profile", &name]
@@ -1282,12 +1569,18 @@ pub(crate) async fn run(
             std::future::Future::poll(work.as_mut(), context)
         })) {
             Ok(result) => result,
+            // A stage panic is a primary failure; only a cleanup failure retains state.
             Err(_) => std::task::Poll::Ready(Err(refused("attempt", "unwind"))),
         }
     })
     .await;
     drop(work);
-    let cleanup = owned.cleanup();
+    let cleanup = if result.as_ref().is_err_and(|error| error.cleanup_failed) {
+        owned.retain_on_failed_termination();
+        Ok(())
+    } else {
+        owned.cleanup()
+    };
     match (result, cleanup) {
         (Ok(mut report), Ok(())) => {
             report["cleanup"] = "passed".into();
@@ -1493,8 +1786,14 @@ pub(crate) fn execute_worker(
             if cancelled() && !signalled {
                 signalled = true;
                 std::fs::write(home.join("cancel-request"), b"").ok();
-                let delivered = Command::new("kill")
+                let mut kill = Command::new("kill");
+                kill.env_clear();
+                if let Some(path) = std::env::var_os("PATH") {
+                    kill.env("PATH", path);
+                }
+                let delivered = kill
                     .args(["-TERM", &child.id().to_string()])
+                    .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status();
@@ -1506,7 +1805,9 @@ pub(crate) fn execute_worker(
         None,
     );
     if signalled || cancelled() {
-        return Err(refused("attempt", "cancelled"));
+        let mut failure = refused("attempt", "cancelled");
+        failure.cleanup_failed = result.as_ref().is_err_and(|error| error.cleanup_failed);
+        return Err(failure);
     }
     result
 }
@@ -1525,7 +1826,7 @@ impl From<Refusal> for EntryFailure {
             role: error.role.into(),
             field: error.field.into(),
             category: error.category.into(),
-            cleanup_failed: false,
+            cleanup_failed: error.cleanup_failed,
         }
     }
 }
@@ -1581,8 +1882,8 @@ pub(crate) async fn entry(
             .map_err(Into::into);
     }
     prerequisites(env, factory, binary, live_feature).await?;
-    let home = stellar_agent_test_support::sandbox::StateSandbox::temporary()
-        .map_err(|_| refused("home", "unavailable"))?;
+    let mut attempt_root = super::browser::OwnedAttemptRoot::temporary()?;
+    let home = attempt_root.paths().home().to_path_buf();
     let executable =
         std::env::current_exe().map_err(|_| refused("worker", "executable_missing"))?;
     let current_dir = std::env::current_dir().ok();
@@ -1601,7 +1902,7 @@ pub(crate) async fn entry(
             key.to_string_lossy()
                 .starts_with("STELLAR_AGENT_ACCEPTANCE_")
         }))
-        .env("STELLAR_AGENT_HOME", home.path())
+        .env("STELLAR_AGENT_HOME", &home)
         .env("STELLAR_AGENT_TEST_KEYRING", "platform")
         .env(
             "STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING",
@@ -1610,14 +1911,17 @@ pub(crate) async fn entry(
         .env(WORKER, "fresh-owned-home")
         .env("RUST_LOG", "off")
         .env("RUST_BACKTRACE", "0");
-    let captured = execute_worker(&mut command, home.path(), || adapter.cancelled());
+    let captured = execute_worker(&mut command, &home, || adapter.cancelled());
     let result: Result<serde_json::Value, EntryFailure> = (|| {
         let output = captured.map_err(|error| {
-            std::fs::read(home.path().join("failure.json"))
+            let cleanup_failed = error.cleanup_failed;
+            let mut failure = std::fs::read(home.join("failure.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<EntryFailure>(&bytes).ok())
                 .filter(EntryFailure::valid)
-                .unwrap_or_else(|| error.into())
+                .unwrap_or_else(|| error.into());
+            failure.cleanup_failed |= cleanup_failed;
+            failure
         })?;
         let mut observations = String::from_utf8_lossy(&output)
             .lines()
@@ -1641,10 +1945,21 @@ pub(crate) async fn entry(
         result["evidence"] = "platform-provisioning-offline".into();
         Ok(result)
     })();
-    // The parent retains the home through worker shutdown and verified key removal.
-    let path = home.path().to_path_buf();
-    drop(home);
-    if path.exists() {
+    let session_cleanup_failed = attempt_root
+        .paths()
+        .root()
+        .join("session-cleanup-failed")
+        .exists();
+    if session_cleanup_failed || result.as_ref().is_err_and(|failure| failure.cleanup_failed) {
+        attempt_root.retain_on_failed_termination();
+        let mut failure = result
+            .err()
+            .unwrap_or_else(|| refused("session", "cleanup_failed").into());
+        failure.cleanup_failed = true;
+        return Err(failure);
+    }
+    // The parent retains the root through worker shutdown and verified key removal.
+    if attempt_root.remove_now().is_err() {
         let mut failure = result
             .err()
             .unwrap_or_else(|| refused("cleanup", "home_remains").into());
@@ -1679,6 +1994,13 @@ pub(crate) fn check_worker_result(
 }
 
 pub(crate) fn verified_installation(profile: &Profile, name: &str) -> Result<(), Refusal> {
+    verified_installation_policy(profile, name).map(|_| ())
+}
+
+pub(crate) fn verified_installation_policy(
+    profile: &Profile,
+    name: &str,
+) -> Result<stellar_agent_core::mainnet::verified_policy::VerifiedPolicy, Refusal> {
     let dir = loader::default_profile_dir().map_err(|_| refused("verification", "directory"))?;
     let owner = stellar_agent_core::profile::owner_key::read_enrolled_owner(profile)
         .map_err(|_| refused("verification", "owner_unreadable"))?
@@ -1696,10 +2018,10 @@ pub(crate) fn verified_installation(profile: &Profile, name: &str) -> Result<(),
         OwnerKeySource::Keyring,
     )
     .map_err(|_| refused("verification", "policy_or_enablement_invalid"))?;
-    if built.verified.is_none() || built.enablement.is_none() {
+    let (Some(verified), Some(_enablement)) = (built.verified, built.enablement) else {
         return Err(refused("verification", "incomplete"));
-    }
-    Ok(())
+    };
+    Ok(verified)
 }
 
 pub(crate) fn check_report(value: &serde_json::Value) -> Result<(), Refusal> {

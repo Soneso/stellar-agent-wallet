@@ -1,9 +1,13 @@
 # Profile configuration reference
 
 Protected Testnet acceptance requires a real platform keyring, an owner-signed
-installation and current audit and endpoint readiness in both builds. See
-[maintainer setup](maintainers/building.md#protected-platform-provisioning) for required inputs,
-isolated attempts and cleanup. Enablement state alone is not readiness evidence.
+installation, current audit and endpoint readiness and signed-origin browser
+consent delivery with a virtual authenticator in both builds. See
+[platform setup](maintainers/building.md#protected-platform-provisioning) and
+[browser-origin setup](maintainers/building.md#protected-browser-origin-acceptance)
+for required inputs, isolated attempts and cleanup. Enablement state, unsigned
+bootstrap enrollment, browser TLS trust and queued CLI persistence
+(`audit.outbox_queued`) are each distinct from verified delivered consent.
 
 See [Mainnet configurations and scope](getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.

@@ -1,8 +1,43 @@
 #!/usr/bin/env bash
 # Shared retained attempts and test-harness result classification.
 
-ATTEMPT_SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || exit 1
+case "${BASH_SOURCE[0]}" in
+  */*) ATTEMPT_SCRIPT_DIR=${BASH_SOURCE[0]%/*} ;;
+  *) ATTEMPT_SCRIPT_DIR=. ;;
+esac
+ATTEMPT_SCRIPT_DIR=$(cd "$ATTEMPT_SCRIPT_DIR" && pwd) || exit 1
 REPO_ROOT=$(cd "$ATTEMPT_SCRIPT_DIR/../.." && pwd) || exit 1
+
+# Only the session coordinator and harness receive their selected credential slots.
+clear_execution_environment() {
+  local role="$1" name
+  while IFS= read -r name; do
+    case "$name" in
+      PATH|LANG|LC_ALL|LC_CTYPE|LD_LIBRARY_PATH|EXPECTED_REVISION|MAINNET_WRITE|SHARE|FILTER|TESTNET_ATTEMPT_DIR|BUNDLE_TARGET|BUNDLE_HARNESS|BUNDLE_LABEL|STELLAR_AGENT_ACCEPTANCE_BUNDLE) ;;
+      HOME|USER|LOGNAME|SSL_CERT_FILE|CHROMIUM|CHROME|FONTCONFIG_FILE|FONTCONFIG_PATH|RUST_LOG|RUST_BACKTRACE|STELLAR_AGENT_HOME|STELLAR_AGENT_TEST_KEYRING|STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING|STELLAR_AGENT_ACCEPTANCE_CLI|STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT|STELLAR_AGENT_ACCEPTANCE_PROVIDERS|STELLAR_AGENT_ACCEPTANCE_PLATFORM|STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_OWNER_SEED|STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED|STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL|STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL|STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL|ACCEPTANCE_BROWSER_TLS_DIR|ACCEPTANCE_BROWSER_ATTEMPT_ROOT)
+        if [ "$role" = auxiliary ]; then unset "$name"; fi ;;
+      STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE)
+        if [ "$role" != harness ]; then unset "$name"; fi ;;
+      TMPDIR) ;;
+      *) unset "$name" ;;
+    esac
+  done < <(compgen -e)
+  while IFS= read -r name; do export -n -f "$name"; done < <(compgen -A function)
+}
+
+run_aux() (
+  TMPDIR=${ACCEPTANCE_BROWSER_ATTEMPT_ROOT:-${STELLAR_AGENT_HOME:-${TESTNET_ATTEMPT_DIR:-$REPO_ROOT/target/tmp/testnet-attempts}}}
+  export TMPDIR
+  clear_execution_environment auxiliary
+  "$@"
+)
+
+run_harness() (
+  TMPDIR=${ACCEPTANCE_BROWSER_ATTEMPT_ROOT:-${STELLAR_AGENT_HOME:-$TESTNET_ATTEMPT_DIR}}
+  export TMPDIR
+  clear_execution_environment harness
+  "$@"
+)
 
 absolutize_path() {
   case "$1" in
@@ -12,12 +47,12 @@ absolutize_path() {
 }
 
 record_attempt() {
-  local crate="$1" feature="$2" target="$3" number=1 log status metrics
+  local crate="$1" feature="$2" target="$3" number=1 log status metrics rc
   local directory="${TESTNET_ATTEMPT_DIR:-$REPO_ROOT/target/tmp/testnet-attempts}"
   LAST_SECONDS=0
   LAST_SKIPS=0
   RECORD_ERROR=""
-  if ! mkdir -p "$directory"; then
+  if ! run_aux mkdir -p "$directory"; then
     RECORD_ERROR="attempt directory setup failed: $directory"
     echo "error: $RECORD_ERROR" >&2
     return 3
@@ -36,10 +71,11 @@ record_attempt() {
   fi
   # The pipeline streams output; the sidecar carries its subshell's measurements.
   {
-    run_suite "$crate" "$feature" "$target"
-    printf '%s\n' "$?" >> "$status"
+    rc=0
+    run_suite "$crate" "$feature" "$target" || rc=$?
+    printf '%s\n' "$rc" >> "$status"
     printf '%s %s\n' "$LAST_SECONDS" "$LAST_SKIPS" >> "$metrics"
-  } 2>&1 | tee "$log"
+  } 2>&1 | run_aux tee "$log"
   read -r LAST_STATUS < "$status"
   read -r LAST_SECONDS LAST_SKIPS < "$metrics"
   ATTEMPT_STATUSES="${ATTEMPT_STATUSES:+$ATTEMPT_STATUSES, }attempt $number: $LAST_STATUS"
@@ -51,12 +87,13 @@ assess_attempt() {
   local log="$1" status="$2" crate="$3" target="$4" summary executed deterministic
   # Last harness summary line, e.g.:
   #   test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; ...
-  summary=$(grep -E '^test result:' "$log" | tail -1)
-  executed=$(echo "$summary" | sed -nE 's/^test result: [^.]+\. ([0-9]+) passed; ([0-9]+) failed.*/\1 \2/p' \
-    | awk '{ print $1 + $2 }')
-  LAST_SKIPS=$(grep -cE '\bSKIP\b' "$log")
+  summary=$(run_aux grep -E '^test result:' "$log" | run_aux tail -1 || true)
+  executed=$(printf '%s\n' "$summary" | run_aux sed -nE 's/^test result: [^.]+\. ([0-9]+) passed; ([0-9]+) failed.*/\1 \2/p' \
+    | run_aux awk '{ print $1 + $2 }' || true)
+  LAST_SKIPS=$(run_aux grep -cE '\bSKIP\b' "$log" || true)
+  LAST_SKIPS=${LAST_SKIPS:-0}
   deterministic=0
-  if grep -qE '^error(\[E[0-9]+\])?: (could not compile|no test target)|does not contain (this|these) feature' "$log"; then
+  if run_aux grep -qE '^error(\[E[0-9]+\])?: (could not compile|no test target)|does not contain (this|these) feature' "$log"; then
     deterministic=1
   fi
   if [ "$status" -ne 0 ]; then
@@ -74,48 +111,135 @@ assess_attempt() {
 
 # Fixed Linux session adapter. Public validation and actual provider probes run
 # before session storage is allocated. No manifest value is a command or path.
-platform_session() {
-  exec python3 - "$1" <<'PYSESSION'
-import os, pathlib, secrets, select, signal, subprocess, sys, tempfile, time
+run_private_session() {
+  local ambient_tmp=${TMPDIR:-/tmp}
+  TMPDIR=${ACCEPTANCE_BROWSER_ATTEMPT_ROOT:-${STELLAR_AGENT_HOME-}}
+  export TMPDIR
+  clear_execution_environment session
+  exec python3 - "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$ambient_tmp" <<'PYSESSION'
+import json, os, pathlib, secrets, select, signal, subprocess, sys, tempfile, time
 bus = daemon = worker = directory_owner = None
 cancelled = False
+cleanup_failed = False
+attempt_root_path = None
 def cancel(signum, frame):
-    global cancelled
+    global cancelled, cleanup_failed
     cancelled = True
     if worker is not None and worker.poll() is None:
-        worker.terminate()
+        try:
+            worker.terminate()
+        except OSError:
+            cleanup_failed = True
 for event in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(event, cancel)
 status = 1
+label = sys.argv[6]
 try:
     path = pathlib.Path(sys.argv[1])
+    test_name, worker_env, marker, prefix, _, strip_tls = sys.argv[2:8]
     if not path.is_absolute() or not path.is_file():
-        raise RuntimeError('platform setup prerequisite failed')
-    command = [str(path), 'protected_testnet_platform_provisioning_is_ready', '--exact', '--test-threads=1', '--nocapture']
-    worker = subprocess.Popen(command, env=dict(os.environ, ACCEPTANCE_PLATFORM_WORKER='validate-only'), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        raise RuntimeError(f'{label} setup prerequisite failed')
+    daemon_allowlist = (
+        'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
+        'TMPDIR', 'LD_LIBRARY_PATH',
+    )
+    worker_extra_allowlist = (
+        'SSL_CERT_FILE', 'CHROMIUM', 'CHROME', 'FONTCONFIG_FILE', 'FONTCONFIG_PATH',
+        'EXPECTED_REVISION', 'MAINNET_WRITE', 'SHARE', 'FILTER',
+        'RUST_LOG', 'RUST_BACKTRACE', 'TESTNET_ATTEMPT_DIR',
+        'STELLAR_AGENT_HOME', 'STELLAR_AGENT_TEST_KEYRING',
+        'STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING',
+        'STELLAR_AGENT_ACCEPTANCE_BUNDLE', 'STELLAR_AGENT_ACCEPTANCE_CLI',
+        'STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT', 'STELLAR_AGENT_ACCEPTANCE_PROVIDERS',
+        'STELLAR_AGENT_ACCEPTANCE_PLATFORM',
+        'STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_OWNER_SEED',
+        'STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED',
+        'STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL',
+        'STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL',
+        'STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL',
+        'ACCEPTANCE_BROWSER_TLS_DIR', 'ACCEPTANCE_BROWSER_ATTEMPT_ROOT',
+    )
+    daemon_env = {key: os.environ[key] for key in daemon_allowlist if key in os.environ}
+    worker_base = {
+        key: os.environ[key]
+        for key in (*daemon_allowlist, *worker_extra_allowlist)
+        if key in os.environ
+    }
+    if strip_tls == '1':
+        worker_base.pop('STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF', None)
+        worker_base.pop('STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE', None)
+    platform_home = os.environ.get('STELLAR_AGENT_HOME')
+    attempt_root = os.environ.get('ACCEPTANCE_BROWSER_ATTEMPT_ROOT') if strip_tls == '1' else str(pathlib.Path(platform_home).parent) if platform_home else None
+    if not attempt_root:
+        raise RuntimeError(f'{label} attempt root missing')
+    attempt_root_path = pathlib.Path(attempt_root)
+    if not attempt_root_path.is_absolute() or not attempt_root_path.is_dir() or attempt_root_path.is_symlink():
+        raise RuntimeError(f'{label} attempt root invalid')
+    attempt_root_path = attempt_root_path.resolve(strict=True)
+    if attempt_root_path in {pathlib.Path(p).resolve() for p in ('/tmp', '/var/tmp', '/usr/tmp', sys.argv[8])}:
+        raise RuntimeError(f'{label} system temporary root refused')
+    home = pathlib.Path(os.environ.get('STELLAR_AGENT_HOME', str(attempt_root_path))).resolve(strict=True)
+    if not home.is_relative_to(attempt_root_path):
+        raise RuntimeError(f'{label} home outside attempt root')
+    if strip_tls == '1':
+        tls = pathlib.Path(os.environ.get('ACCEPTANCE_BROWSER_TLS_DIR', str(attempt_root_path))).resolve(strict=True)
+        if not tls.is_relative_to(attempt_root_path):
+            raise RuntimeError(f'{label} TLS outside attempt root')
+    temporary = attempt_root_path / 'tmp'
+    temporary.mkdir(mode=0o700, exist_ok=True)
+    if temporary.is_symlink() or not temporary.is_dir():
+        raise RuntimeError(f'{label} temporary directory invalid')
+    worker_base['TMPDIR'] = str(temporary)
+    daemon_env['TMPDIR'] = str(temporary)
+    command = [str(path), test_name, '--exact', '--test-threads=1', '--nocapture']
+    validate_env = dict(worker_base)
+    validate_env[worker_env] = 'validate-only'
+    worker = subprocess.Popen(command, env=validate_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if cancelled:
         raise RuntimeError('session cancelled')
     output, _ = worker.communicate(timeout=90)
-    if worker.returncode or b'platform-prerequisites-validated' not in output or cancelled:
-        raise RuntimeError('platform public prerequisites or provider preflight failed')
+    if worker.returncode or marker.encode() not in output or cancelled:
+        raise RuntimeError(f'{label} public prerequisites or provider preflight failed')
     worker = None
-    directory_owner = tempfile.TemporaryDirectory(prefix='platform-session-')
+    directory_owner = tempfile.TemporaryDirectory(prefix='s-', dir=str(attempt_root_path))
     directory = directory_owner.name
     root = pathlib.Path(directory)
     control = root / 'control'
     control.mkdir(mode=0o700)
     runtime = root / 'runtime'
     runtime.mkdir(mode=0o700)
+    session_tmp = root / 'tmp'
+    session_tmp.mkdir(mode=0o700)
+    daemon_env['TMPDIR'] = str(session_tmp)
+    worker_base['TMPDIR'] = str(session_tmp)
     # Python owns the bus until worker cleanup and keyring teardown finish.
-    bus = subprocess.Popen(['dbus-daemon', '--session', '--nofork', '--address=unix:path=' + str(root / 'bus'), '--print-address=1'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    bus = subprocess.Popen(
+        ['dbus-daemon', '--session', '--nofork', '--address=unix:path=' + str(root / 'bus'), '--print-address=1'],
+        env=daemon_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
     readable, _, _ = select.select([bus.stdout], [], [], 15)
     if not readable or cancelled:
         raise RuntimeError('session bus unavailable')
     address = bus.stdout.readline().decode().strip()
     if not address or bus.poll() is not None:
         raise RuntimeError('session bus unavailable')
-    env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=address, XDG_DATA_HOME=str(root / 'data'), XDG_RUNTIME_DIR=str(runtime), GNOME_KEYRING_CONTROL=str(control), ACCEPTANCE_PLATFORM_WORKER='fresh-owned-home')
-    daemon = subprocess.Popen(['gnome-keyring-daemon', '--foreground', '--components=secrets', '--control-directory', str(control)], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    keyring_env = dict(
+        daemon_env,
+        DBUS_SESSION_BUS_ADDRESS=address,
+        XDG_DATA_HOME=str(root / 'data'),
+        XDG_RUNTIME_DIR=str(runtime),
+        GNOME_KEYRING_CONTROL=str(control),
+    )
+    daemon = subprocess.Popen(
+        ['gnome-keyring-daemon', '--foreground', '--components=secrets', '--control-directory', str(control)],
+        env=keyring_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     deadline = time.monotonic() + 15
     while not (control / 'control').exists():
         if cancelled or daemon.poll() is not None or time.monotonic() >= deadline:
@@ -124,7 +248,13 @@ try:
     # Fresh per-attempt randomness exists only in this process and daemon stdin.
     unlock = secrets.token_urlsafe(48).encode()
     try:
-        worker = subprocess.Popen(['gnome-keyring-daemon', '--unlock', '--control-directory', str(control)], env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        worker = subprocess.Popen(
+            ['gnome-keyring-daemon', '--unlock', '--control-directory', str(control)],
+            env=keyring_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         if cancelled:
             raise RuntimeError('session cancelled')
         worker.communicate(input=unlock, timeout=15)
@@ -132,43 +262,88 @@ try:
         del unlock
     if worker.returncode or cancelled:
         raise RuntimeError('session unavailable')
+    env = dict(
+        worker_base,
+        DBUS_SESSION_BUS_ADDRESS=address,
+        XDG_DATA_HOME=str(root / 'data'),
+        XDG_RUNTIME_DIR=str(runtime),
+        GNOME_KEYRING_CONTROL=str(control),
+    )
+    env[worker_env] = 'fresh-owned-home'
     worker = subprocess.Popen(command, env=env)
     if cancelled:
         raise RuntimeError('session cancelled')
     status = worker.wait(timeout=1800)
-    daemon.terminate()
-    if daemon.wait(timeout=15) not in (0, -signal.SIGTERM):
-        status = 1
-    daemon = None
+    failure_record = home / 'failure.json'
+    if failure_record.exists():
+        try:
+            cleanup_failed |= json.loads(failure_record.read_text()).get('cleanup_failed', False) is True
+        except (OSError, ValueError, AttributeError):
+            cleanup_failed = True
 except (OSError, RuntimeError, subprocess.TimeoutExpired):
-    print('platform session prerequisite or teardown failed', file=sys.stderr)
+    print(f'{label} session prerequisite or teardown failed', file=sys.stderr)
     status = 1
 finally:
     # Keep both services alive while the worker removes its keyring entries.
+    all_terminated = True
     for process in (worker, daemon, bus):
         if process is not None:
             try:
-                if process.poll() is None:
+                exited_before_teardown = process.poll() is not None
+                if not exited_before_teardown:
                     process.terminate()
                 result = process.wait(timeout=120)
-                if process is not worker and result not in (0, -signal.SIGTERM):
-                    status = 1
+                if process is not worker:
+                    if exited_before_teardown:
+                        # A service that exited before teardown began is a primary failure.
+                        if status == 0:
+                            status = 1
+                    elif result not in (0, -signal.SIGTERM):
+                        # Only a failed or abnormal exit in response to teardown retains state.
+                        cleanup_failed = True
             except (OSError, subprocess.TimeoutExpired):
-                status = 1
-                process.kill()
-                process.wait()
+                cleanup_failed = True
+                try:
+                    process.kill()
+                    process.wait(timeout=15)
+                except (OSError, subprocess.TimeoutExpired):
+                    all_terminated = False
     if bus is not None:
-        bus.stdout.close()
-    if directory_owner is not None:
         try:
-            directory_owner.cleanup()
+            bus.stdout.close()
         except OSError:
-            print('platform session cleanup failed', file=sys.stderr)
+            cleanup_failed = True
+    if directory_owner is not None:
+        # No implicit finalizer may delete retained session state at interpreter exit.
+        directory_owner._finalizer.detach()
+        if all_terminated and not cleanup_failed:
+            try:
+                directory_owner.cleanup()
+            except OSError:
+                cleanup_failed = True
+    if cleanup_failed or not all_terminated:
+        print(f'{label} session cleanup_failed=true', file=sys.stderr)
+        if status == 0:
             status = 1
-if cancelled:
+        try:
+            if attempt_root_path is None:
+                raise OSError('attempt root unavailable')
+            (attempt_root_path / 'session-cleanup-failed').touch(mode=0o600)
+        except OSError:
+            # The parent also treats this fixed exit code as unconfirmed cleanup.
+            status = 3
+if cancelled and status != 3:
     status = 1
 raise SystemExit(status)
 PYSESSION
+}
+
+platform_session() {
+  run_private_session "$1" protected_testnet_platform_provisioning_is_ready ACCEPTANCE_PLATFORM_WORKER platform-prerequisites-validated platform-session- platform 0
+}
+
+browser_session() {
+  run_private_session "$1" protected_testnet_browser_origin_delivers_consent ACCEPTANCE_BROWSER_WORKER browser-prerequisites-validated browser-session- browser 1
 }
 
 platform_prerequisite_failure() {
@@ -178,8 +353,67 @@ platform_prerequisite_failure() {
   fi
   run_suite() { echo 'platform prebuilt prerequisite failed'; return 1; }
   ATTEMPT_STATUSES=''
-  record_attempt stellar-agent-cli '' platform_provisioning_testnet_acceptance
+  record_attempt stellar-agent-cli '' platform_provisioning_testnet_acceptance || true
   return 1
+}
+
+browser_prerequisite_failure() {
+  if [ "${1-}" = once ] || [ -z "${TESTNET_ATTEMPT_DIR-}" ]; then
+    echo 'browser prebuilt prerequisite failed' >&2
+    return 1
+  fi
+  run_suite() { echo 'browser prebuilt prerequisite failed'; return 1; }
+  ATTEMPT_STATUSES=''
+  record_attempt stellar-agent-cli '' browser_origin_testnet_acceptance || true
+  return 1
+}
+
+verify_bundle_manifest() {
+  export BUNDLE_TARGET="$1" BUNDLE_HARNESS="$2" BUNDLE_LABEL="$3"
+  local checked=0
+  if
+  run_aux python3 - "$ATTEMPT_SCRIPT_DIR/run-testnet-acceptance.sh" <<'PYBUNDLE'
+import hashlib, json, os, pathlib, re, sys
+label = os.environ['BUNDLE_LABEL']
+try:
+    target = os.environ['BUNDLE_TARGET']
+    harness = os.environ['BUNDLE_HARNESS']
+    root = pathlib.Path(os.environ['STELLAR_AGENT_ACCEPTANCE_BUNDLE']).resolve(strict=True)
+    row = json.loads((root / 'manifest.json').read_text())
+    # Read the single literal registry without executing its compiler-capable driver.
+    source = pathlib.Path(sys.argv[1]).read_text()
+    registry = re.search(r'^SUITES=\(\n(.*?)^\)', source, re.M | re.S)
+    assert registry is not None
+    rows = [line.strip().strip(chr(34)).split() for line in registry[1].splitlines() if line.strip().startswith(chr(34))]
+    indexes = [index for index, row in enumerate(rows) if row == ['stellar-agent-cli', 'testnet-acceptance,live-platform-keyring', target]]
+    assert len(indexes) == 1
+    share = os.environ.get('SHARE', '')
+    selected = os.environ.get('FILTER', '') in f'stellar-agent-cli/{target}'
+    if share:
+        numerator, denominator = map(int, share.split('/'))
+        assert 1 <= numerator <= denominator
+        selected = selected and indexes[0] % denominator == numerator - 1
+    assert row['schema'] == 1 and row['revision'] == os.environ['EXPECTED_REVISION']
+    assert row['mainnet_write'] == (os.environ['MAINNET_WRITE'] == 'on')
+    assert row['share'] == os.environ.get('SHARE', '') and row['filter'] == os.environ.get('FILTER', '') and row['selected'] == selected
+    if not selected:
+        raise SystemExit(2)
+    for role, name in [('cli', 'stellar-agent'), ('harness', harness)]:
+        item = row[role]
+        path = (root / name).resolve(strict=True)
+        assert item['path'] == name and path.parent == root
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == item['sha256']
+        path.chmod(path.stat().st_mode | 0o100)
+except (OSError, ValueError, KeyError, AssertionError, TypeError):
+    raise SystemExit(f'{label} artifact prerequisite failed')
+PYBUNDLE
+  then
+    checked=0
+  else
+    checked=$?
+  fi
+  unset BUNDLE_TARGET BUNDLE_HARNESS BUNDLE_LABEL
+  return "$checked"
 }
 
 # The credentialed entrance uses only the current run's checked bundle.
@@ -190,45 +424,14 @@ platform_prebuilt() {
   if [ -n "${TESTNET_ATTEMPT_DIR-}" ]; then
     TESTNET_ATTEMPT_DIR=$(absolutize_path "$TESTNET_ATTEMPT_DIR")
   fi
-  [[ "${EXPECTED_REVISION-}" =~ ^[0-9a-f]{40}$ && "${MAINNET_WRITE-}" =~ ^(off|on)$ ]] || { platform_prerequisite_failure "${1-}"; return 1; }
-  [[ "${SHARE+x}" = x && "${FILTER+x}" = x && "$SHARE" =~ ^([1-9][0-9]*/[1-9][0-9]*)?$ && "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ ]] || { platform_prerequisite_failure "${1-}"; return 1; }
-  [ -n "${STELLAR_AGENT_ACCEPTANCE_BUNDLE-}" ] && [ -n "${TESTNET_ATTEMPT_DIR-}" ] || { platform_prerequisite_failure "${1-}"; return 1; }
+  [[ "${EXPECTED_REVISION-}" =~ ^[0-9a-f]{40}$ && "${MAINNET_WRITE-}" =~ ^(off|on)$ ]] || { platform_prerequisite_failure "${1-}" || return 1; return 1; }
+  [[ "${SHARE+x}" = x && "${FILTER+x}" = x && "$SHARE" =~ ^([1-9][0-9]*/[1-9][0-9]*)?$ && "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ ]] || { platform_prerequisite_failure "${1-}" || return 1; return 1; }
+  [ -n "${STELLAR_AGENT_ACCEPTANCE_BUNDLE-}" ] && [ -n "${TESTNET_ATTEMPT_DIR-}" ] || { platform_prerequisite_failure "${1-}" || return 1; return 1; }
   export STELLAR_AGENT_ACCEPTANCE_BUNDLE
-  python3 - "$ATTEMPT_SCRIPT_DIR/run-testnet-acceptance.sh" <<'PYBUNDLE'
-import hashlib, json, os, pathlib, re, sys
-try:
-    root = pathlib.Path(os.environ['STELLAR_AGENT_ACCEPTANCE_BUNDLE']).resolve(strict=True)
-    row = json.loads((root / 'manifest.json').read_text())
-    # Read the single literal registry without executing its compiler-capable driver.
-    source = pathlib.Path(sys.argv[1]).read_text()
-    registry = re.search(r'^SUITES=\(\n(.*?)^\)', source, re.M | re.S)
-    assert registry is not None
-    rows = [line.strip().strip(chr(34)).split() for line in registry[1].splitlines() if line.strip().startswith(chr(34))]
-    indexes = [index for index, row in enumerate(rows) if row == ['stellar-agent-cli', 'testnet-acceptance,live-platform-keyring', 'platform_provisioning_testnet_acceptance']]
-    assert len(indexes) == 1
-    share = os.environ.get('SHARE', '')
-    selected = os.environ.get('FILTER', '') in 'stellar-agent-cli/platform_provisioning_testnet_acceptance'
-    if share:
-        numerator, denominator = map(int, share.split('/'))
-        assert 1 <= numerator <= denominator
-        selected = selected and indexes[0] % denominator == numerator - 1
-    assert row['schema'] == 1 and row['revision'] == os.environ['EXPECTED_REVISION']
-    assert row['mainnet_write'] == (os.environ['MAINNET_WRITE'] == 'on')
-    assert row['share'] == os.environ.get('SHARE', '') and row['filter'] == os.environ.get('FILTER', '') and row['selected'] == selected
-    if not selected:
-        raise SystemExit(2)
-    for role, name in [('cli', 'stellar-agent'), ('harness', 'platform-provisioning')]:
-        item = row[role]
-        path = (root / name).resolve(strict=True)
-        assert item['path'] == name and path.parent == root
-        assert hashlib.sha256(path.read_bytes()).hexdigest() == item['sha256']
-        path.chmod(path.stat().st_mode | 0o100)
-except (OSError, ValueError, KeyError, AssertionError, TypeError):
-    raise SystemExit('platform artifact prerequisite failed')
-PYBUNDLE
-  local checked=$?
+  local checked=0
+  verify_bundle_manifest platform_provisioning_testnet_acceptance platform-provisioning platform || checked=$?
   if [ "$checked" -eq 2 ]; then echo 'platform target not selected by share/filter'; return 0; fi
-  [ "$checked" -eq 0 ] || { platform_prerequisite_failure "${1-}"; return 1; }
+  [ "$checked" -eq 0 ] || { platform_prerequisite_failure "${1-}" || return 1; return 1; }
   export STELLAR_AGENT_ACCEPTANCE_CLI="$STELLAR_AGENT_ACCEPTANCE_BUNDLE/stellar-agent"
   export STELLAR_AGENT_TEST_KEYRING=platform STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring
   unset STELLAR_AGENT_KEYRING_BACKEND STELLAR_AGENT_HEADLESS_KEYRING_KEY ACCEPTANCE_PLATFORM_WORKER
@@ -241,30 +444,98 @@ PYBUNDLE
     done
   done
   run_suite() {
-    local start=$SECONDS status
-    mkdir -p "$TESTNET_ATTEMPT_DIR" || return 3
-    PLATFORM_ATTEMPT_LOG=$(mktemp "$TESTNET_ATTEMPT_DIR/platform-output.XXXXXX") || return 3
-    trap 'rm -f -- "$PLATFORM_ATTEMPT_LOG"' EXIT
+    local start=$SECONDS status=0 assessed=0
+    run_aux mkdir -p "$TESTNET_ATTEMPT_DIR" || return 3
+    PLATFORM_ATTEMPT_LOG=$(run_aux mktemp "$TESTNET_ATTEMPT_DIR/platform-output.XXXXXX") || return 3
+    trap 'run_aux rm -f -- "$PLATFORM_ATTEMPT_LOG"' EXIT
     trap 'exit 1' HUP INT TERM
-    "$STELLAR_AGENT_ACCEPTANCE_BUNDLE/platform-provisioning" protected_testnet_platform_provisioning_is_ready --exact --test-threads=1 --nocapture > "$PLATFORM_ATTEMPT_LOG" 2>&1
-    status=$?
-    cat "$PLATFORM_ATTEMPT_LOG"
+    run_harness "$STELLAR_AGENT_ACCEPTANCE_BUNDLE/platform-provisioning" protected_testnet_platform_provisioning_is_ready --exact --test-threads=1 --nocapture > "$PLATFORM_ATTEMPT_LOG" 2>&1 || status=$?
+    run_aux cat "$PLATFORM_ATTEMPT_LOG"
     LAST_SECONDS=$((SECONDS - start))
-    assess_attempt "$PLATFORM_ATTEMPT_LOG" "$status" "$1" "$3" || return $?
-    [ "$LAST_SKIPS" -eq 0 ] && grep -q '"evidence":"protected-testnet-platform-ready"' "$PLATFORM_ATTEMPT_LOG"
+    assess_attempt "$PLATFORM_ATTEMPT_LOG" "$status" "$1" "$3" || assessed=$?
+    if [ "$assessed" -ne 0 ]; then return "$assessed"; fi
+    if [ "$LAST_SKIPS" -ne 0 ] || ! run_aux grep -q '"evidence":"protected-testnet-platform-ready"' "$PLATFORM_ATTEMPT_LOG"; then
+      return 1
+    fi
+    return 0
   }
   if [ "${1-}" = once ]; then
-    run_suite stellar-agent-cli '' platform_provisioning_testnet_acceptance
-    return $?
+    local once_status=0
+    run_suite stellar-agent-cli '' platform_provisioning_testnet_acceptance || once_status=$?
+    return "$once_status"
   fi
   ATTEMPT_STATUSES=''
-  record_attempt stellar-agent-cli '' platform_provisioning_testnet_acceptance
-  local first=$?
+  local first=0
+  record_attempt stellar-agent-cli '' platform_provisioning_testnet_acceptance || first=$?
   if [ "$first" -eq 1 ]; then
-    sleep "${RETRY_COOLDOWN:-60}"
-    record_attempt stellar-agent-cli '' platform_provisioning_testnet_acceptance
+    run_aux sleep "${RETRY_COOLDOWN:-60}"
+    record_attempt stellar-agent-cli '' platform_provisioning_testnet_acceptance || true
   fi
   echo "platform provisioning: $ATTEMPT_STATUSES"
+  return "$first"
+}
+
+# The credentialed browser-origin entrance uses only the current run's checked bundle.
+browser_prebuilt() {
+  if [ -n "${STELLAR_AGENT_ACCEPTANCE_BUNDLE-}" ]; then
+    STELLAR_AGENT_ACCEPTANCE_BUNDLE=$(absolutize_path "$STELLAR_AGENT_ACCEPTANCE_BUNDLE")
+  fi
+  if [ -n "${TESTNET_ATTEMPT_DIR-}" ]; then
+    TESTNET_ATTEMPT_DIR=$(absolutize_path "$TESTNET_ATTEMPT_DIR")
+  fi
+  [[ "${EXPECTED_REVISION-}" =~ ^[0-9a-f]{40}$ && "${MAINNET_WRITE-}" =~ ^(off|on)$ ]] || { browser_prerequisite_failure "${1-}" || return 1; return 1; }
+  [[ "${SHARE+x}" = x && "${FILTER+x}" = x && "$SHARE" =~ ^([1-9][0-9]*/[1-9][0-9]*)?$ && "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ ]] || { browser_prerequisite_failure "${1-}" || return 1; return 1; }
+  [ -n "${STELLAR_AGENT_ACCEPTANCE_BUNDLE-}" ] && [ -n "${TESTNET_ATTEMPT_DIR-}" ] || { browser_prerequisite_failure "${1-}" || return 1; return 1; }
+  export STELLAR_AGENT_ACCEPTANCE_BUNDLE
+  local checked=0
+  verify_bundle_manifest browser_origin_testnet_acceptance browser-origin browser || checked=$?
+  if [ "$checked" -eq 2 ]; then echo 'browser target not selected by share/filter'; return 0; fi
+  [ "$checked" -eq 0 ] || { browser_prerequisite_failure "${1-}" || return 1; return 1; }
+  export STELLAR_AGENT_ACCEPTANCE_CLI="$STELLAR_AGENT_ACCEPTANCE_BUNDLE/stellar-agent"
+  export STELLAR_AGENT_TEST_KEYRING=platform STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring
+  unset STELLAR_AGENT_KEYRING_BACKEND STELLAR_AGENT_HEADLESS_KEYRING_KEY ACCEPTANCE_BROWSER_WORKER ACCEPTANCE_BROWSER_TLS_DIR ACCEPTANCE_BROWSER_ATTEMPT_ROOT ACCEPTANCE_BROWSER_READINESS_CHILD ACCEPTANCE_BROWSER_READINESS_PROFILE
+  # Empty CI slots represent absent bindings. Nonempty public-role bindings refuse.
+  local role kind slot
+  for role in PRIMARY SECONDARY ORACLE; do
+    for kind in SECRET_REF CREDENTIAL; do
+      slot="STELLAR_AGENT_ACCEPTANCE_${role}_${kind}"
+      if [ "${!slot-}" = '' ]; then unset "$slot"; fi
+    done
+  done
+  run_suite() {
+    local start=$SECONDS status=0 assessed=0
+    run_aux mkdir -p "$TESTNET_ATTEMPT_DIR" || return 3
+    BROWSER_ATTEMPT_LOG=$(run_aux mktemp "$TESTNET_ATTEMPT_DIR/browser-output.XXXXXX") || return 3
+    trap 'run_aux rm -f -- "$BROWSER_ATTEMPT_LOG"' EXIT
+    trap 'exit 1' HUP INT TERM
+    run_harness "$STELLAR_AGENT_ACCEPTANCE_BUNDLE/browser-origin" protected_testnet_browser_origin_delivers_consent --exact --test-threads=1 --nocapture > "$BROWSER_ATTEMPT_LOG" 2>&1 || status=$?
+    run_aux cat "$BROWSER_ATTEMPT_LOG"
+    LAST_SECONDS=$((SECONDS - start))
+    assess_attempt "$BROWSER_ATTEMPT_LOG" "$status" "$1" "$3" || assessed=$?
+    if [ "$assessed" -ne 0 ]; then return "$assessed"; fi
+    if [ "$LAST_SKIPS" -ne 0 ] || ! run_aux grep -q '"evidence":"protected-testnet-browser-origin-delivered"' "$BROWSER_ATTEMPT_LOG"; then
+      return 1
+    fi
+    return 0
+  }
+  if [ "${1-}" = once ]; then
+    local once_status=0
+    run_suite stellar-agent-cli '' browser_origin_testnet_acceptance || once_status=$?
+    return "$once_status"
+  fi
+  ATTEMPT_STATUSES=''
+  local first=0
+  record_attempt stellar-agent-cli '' browser_origin_testnet_acceptance || first=$?
+  if [ "$first" -eq 1 ]; then
+    run_aux sleep "${RETRY_COOLDOWN:-60}"
+    local second=0
+    record_attempt stellar-agent-cli '' browser_origin_testnet_acceptance || second=$?
+    if [ "$second" -eq 1 ]; then
+      run_aux sleep "${BROWSER_RETRY_COOLDOWN:-90}"
+      record_attempt stellar-agent-cli '' browser_origin_testnet_acceptance || true
+    fi
+  fi
+  echo "browser origin: $ATTEMPT_STATUSES"
   return "$first"
 }
 
@@ -287,6 +558,9 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       --platform-session) platform_session "${2-}" ;;
       --platform-prebuilt) platform_prebuilt ;;
       --platform-once) platform_prebuilt once ;;
+      --browser-session) browser_session "${2-}" ;;
+      --browser-prebuilt) browser_prebuilt ;;
+      --browser-once) browser_prebuilt once ;;
       *) echo 'unknown attempt entry' >&2; exit 1 ;;
     esac
   }

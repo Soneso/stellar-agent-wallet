@@ -4667,9 +4667,11 @@ version = "0.2.0-alpha.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "chromiumoxide",
  "clap",
  "ed25519-dalek",
  "flate2",
+ "futures",
  "hex",
  "hmac 0.13.0",
  "keyring-core",

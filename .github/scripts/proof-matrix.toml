@@ -29,6 +29,31 @@
 # test's path in that target's list, and the builds that hold it: both (the
 # default), feature-off or feature-on.
 
+# Browser-origin acceptance supporting assertions in both builds, separate from public routes:
+# stellar-agent-cli / test:browser_origin /
+# browser_runner_route_refuses_metadata_before_reading_secrets
+# browser_tls_bundle_requires_the_pinned_pair_and_strict_schema
+# browser_tls_files_are_private_fresh_and_removed
+# browser_runner_listener_refuses_a_port_collision
+# browser_seeded_payment_verifies_canonical_intent_and_releases_writer
+# browser_seeded_payment_preserves_envelopes_and_propagates_failures
+# browser_inputs_bind_the_provisioned_attempt
+# browser_origin_requires_both_trust_and_signed_admission
+# browser_enrollment_supplies_the_signed_credential
+# browser_consent_requires_verified_delivery
+# browser_rejections_leave_no_new_authority
+# browser_authenticated_reject_and_oneshot_cancel
+# browser_stale_listener_requires_restart
+# browser_delivery_failure_recovers_once
+# browser_policy_expiry_stops_later_stages
+# browser_driver_and_prebuilt_target_are_mandatory
+# browser_attempt_evidence_and_cleanup_are_owned
+# stellar-agent-approval-remote / lib /
+# test_helpers::tests::peer_tls_observation_checks_the_served_leaf
+# test_helpers::tests::controlled_tls_pages_stop_with_the_attempt
+# Real browser WebAuthn (virtual authenticator) and runner-local configured-origin
+# evidence require both feature legs through the driver and prebuilt route. No live
+# completion, public reachability, or public transaction cell is established here.
 # Platform provisioning supporting assertions in both builds, separate from public routes:
 # stellar-agent-cli / test:platform_provisioning /
 # platform_inputs_and_preflight_precede_effects

@@ -1199,8 +1199,8 @@ It also requires `FILTER` to be set; an empty value selects preflight.
 The build driver and runner resolve relative artifact and attempt paths from the caller's working directory.
 Temporary output lives in the attempt directory and is removed on exit;
 retained attempt logs, statuses and metrics remain available.
-Both legacy shares explicitly delegate the provider and platform targets; the
-final workflow result requires both legacy shares and both separate execution
+Both legacy shares explicitly delegate the provider, platform and browser targets; the
+final workflow result requires both legacy shares and all three separate execution
 results, together with their uncredentialed builds.
 Local driver execution still runs the target directly. Both paths reuse
 cargo-free attempt handling and retain first failures even after diagnostic
@@ -1256,8 +1256,13 @@ generated inside that execution step, retained in memory and sent through
 stdin. It is never a command argument, file or log.
 The Python session process owns a foreground `dbus-daemon` with its socket inside the attempt's mode-0700 directory.
 On TERM, INT, or HUP, it terminates and waits for the worker while the keyring daemon and bus still run.
-Teardown stops the worker, keyring daemon, and bus daemon in that order, then removes the directories.
-A teardown failure fails the attempt. Operators supply package/service
+Teardown stops the worker, keyring daemon, and bus daemon in that order. It
+removes session directories only after every process terminates and cleanup
+succeeds. A teardown failure fails the attempt, retains its root and remaining
+state, and preserves the primary error. A keyring daemon or bus that exited
+before teardown began is a primary failure: teardown still removes the session
+directories. Only a daemon or bus that fails or exits abnormally in response to
+teardown is a teardown failure. Operators supply package/service
 availability, session permissions and these fixed process bindings:
 
 | Selected reference | Secret value |
@@ -1292,8 +1297,9 @@ contact actual Testnet and must pass at the same source/configuration revision.
 Through the driver, select `FILTER=platform_provisioning_testnet_acceptance`,
 `STELLAR_AGENT_TEST_KEYRING=platform` and `MAINNET_WRITE=off`, then `on`.
 The driver clears headless selectors on explicit platform selection; direct
-execution refuses contradictions. Index 62 belongs to share `1/2` in the
-63-suite registry (32/31). An unfiltered local headless run now fails before
+execution refuses contradictions. Index 62 belongs to share `1/2` and
+`browser_origin_testnet_acceptance` at index 63 belongs to share `2/2` in the
+64-suite registry (32/32). An unfiltered local headless run now fails before
 building. Unrelated headless legacy filters remain supported.
 
 CI keeps legacy storage selection separate. `platform-build` installs only
@@ -1316,7 +1322,9 @@ Local attempts remove their temporary build bundle on exit, including build
 failures. Temporary platform output logs are removed on exit; retained attempt
 logs, statuses and metrics remain in the attempts directory.
 
-Each attempt creates a fresh nondefault profile and marked temporary home.
+Each attempt creates a fresh nondefault profile and marked `home/` inside an
+owned attempt root. Session and temporary directories are siblings of that
+home, so session startup preserves the worker's fresh-home check.
 After protected V1 init and oracle authoring, it losslessly edits only the
 configured secondary URL and provider fields, preserving other profile bytes,
 then uses the ordinary profile loader with no overlays. All three persisted
@@ -1375,9 +1383,10 @@ no evidence.
 To run the full live leg, use the serialized driver, which paces the suites so
 Friendbot and the RPC load balancer are not hit back-to-back:
 
-The full and first-share selections require the provider and platform inputs
-listed above, including the owner and signer references and values and the public
-approval export. Set `EXPECTED_REVISION` to the checkout's full commit hash.
+The full selection requires the provider, platform and browser TLS inputs listed
+above. The first share requires the provider and platform inputs, and the second
+share also requires the browser TLS slots. Set `EXPECTED_REVISION` to the
+checkout's full commit hash.
 
 ```bash
 STELLAR_AGENT_TEST_KEYRING=platform .github/scripts/run-testnet-acceptance.sh # everything
@@ -1402,9 +1411,9 @@ baseline self-test, workflow invariant cases and mutation controls, and the
 other release contract checks.
 
 A share with locally selected legacy suites first builds their isolated CLI.
-A failed build stops the share before any suite. The protected platform target
-builds its own matching harness and CLI bundle as described above. The legacy
-feature-off command is:
+A failed build stops the share before any suite. The protected platform and
+browser targets each build their own matching harness and CLI bundle as
+described above. The legacy feature-off command is:
 
 ```bash
 cargo build --locked --release -p stellar-agent-cli --bin stellar-agent \
@@ -1433,7 +1442,7 @@ replaced or deleted; another invocation continues the numbering.
 Sourcing the driver preserves the caller's working directory.
 The driver resolves relative `STELLAR_AGENT_ACCEPTANCE_BUNDLE`, `STELLAR_AGENT_ACCEPTANCE_CLI`, `PROVIDER_ARTIFACT`, `TESTNET_ATTEMPT_DIR`, `GITHUB_STEP_SUMMARY`, and `STELLAR_AGENT_PAYMENT_EVIDENCE_DIR` paths from the caller's working directory.
 The attempt runner resolves relative `STELLAR_AGENT_ACCEPTANCE_BUNDLE`, `STELLAR_AGENT_ACCEPTANCE_CLI`, and `TESTNET_ATTEMPT_DIR` paths from the caller's working directory.
-`main` then changes to the repository root before running Cargo or the harness, and `--platform-once` creates a missing attempt directory before writing temporary logs.
+`main` then changes to the repository root before running Cargo or the harness, and `--platform-once` and `--browser-once` create a missing attempt directory before writing temporary logs.
 The driver locates its own repository files through a single repository root.
 Suite discovery matches paths relative to the repository root, so checkout directory names do not affect the inventory.
 If changing to that root or listing suite files fails, the driver reports the failure on stderr and refuses the run.
@@ -1487,8 +1496,8 @@ Each legacy share uploads evidence and attempt records on every outcome; its
 artifact names include the feature state and `github.run_attempt`.
 Both shares keep the cache prefix `testnet` and share `testnet-on` or
 `testnet-off` through the config output. No artifacts transfer between the two
-legacy shares. Separate provider and platform builds transfer their current-run
-artifacts to the corresponding credentialed execution jobs.
+legacy shares. Separate provider, platform and browser builds transfer their
+current-run artifacts to the corresponding credentialed execution jobs.
 
 The browser suites need a Chromium binary on `PATH` (or the `CHROME` env var).
 Among them, the mainnet consent browser suite
@@ -1541,6 +1550,162 @@ establish separate administration, so choose a separately administered provider
 to exercise independence.
 The library suite also reads `STELLAR_AGENT_TESTNET_MULTICALL_ROUTER_ADDRESS`,
 which names a deployed router. An override that does not parse fails the suite.
+
+#### Protected browser-origin acceptance
+
+`browser_origin_testnet_acceptance` proves protected Testnet browser enrollment,
+signed-origin consent, authenticated consent delivery and mandatory rejection
+paths on a real Linux platform keyring with real Chromium WebAuthn. Its sole
+test is `protected_testnet_browser_origin_delivers_consent`. It runs with a
+fresh CDP **virtual** authenticator (labeled `virtual`) over the runner-local
+configured-origin route (`runner-local-configured-origin`). Missing browser,
+NSS, CA, keyring or origin prerequisites fail the run; nothing skips.
+
+This target inherits the provider manifest (`STELLAR_AGENT_ACCEPTANCE_PROVIDERS`),
+the signed-mode platform manifest (`STELLAR_AGENT_ACCEPTANCE_PLATFORM`) and the
+owner, signer and provider slots, plus two fixed TLS slots:
+
+| Selected reference | Secret value |
+| --- | --- |
+| `STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF` | `STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE` |
+
+The manifest must set `remote.reference = "runner-loopback-v1"`, an HTTPS
+`remote.origin` with an explicit port from 1024 through 65535, and `remote.rp`
+equal to that origin's host. `remote.tls.reference` must be `pem-bundle-v1`,
+`remote.tls.no_secret` must be false, and `remote.tls.secret_refs` must contain
+only the single reference name supplied in
+`STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF`. The platform manifest must use
+`origin_mode = "signed"` with matching origin, RP and SPKI pin. Public, platform
+and reference checks finish before reading `STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE`.
+
+The TLS bundle is bounded JSON with version 1, `chain_pem`, `key_pem` and
+optional `ca_pem`; unknown fields and a null CA refuse. The TLS helper verifies
+the certificate/key pair against the signed SPKI pin and validates any optional
+CA strictly. Parent setup creates an owned attempt root (`sa-att-*`) containing
+`home/`, `tls/`, `runtime/`, and session state, writing fresh mode-0700
+directories and mode-0600 PEM files inside `tls/` while refusing existing files
+and symlinks. Browser profiles, NSS databases, generated control keys, session
+directories, and child temporary files live under that root. The session
+launcher refuses missing roots, system temporary roots, and home or TLS paths
+outside the root. CLI children use their owned home as their default temporary
+directory; session children receive an owned temporary subdirectory.
+Every spawned executable (shell utilities, the session coordinator, private session daemons, worker,
+readiness child, Chromium version probe, `certutil`, Chromium via an
+attempt-owned `env -i` launcher, and CLI consent children) starts from a
+cleared environment plus a role-specific allowlist so TLS, owner, signer, and
+provider credentials reach only the process that needs them.
+
+Host prerequisites require Linux, `certutil` from `libnss3-tools`, a Chromium
+binary (`CHROMIUM`, `CHROME` or `PATH`) and a usable CA trust bundle. The peer
+helper loads `SSL_CERT_FILE` when set, otherwise
+`/etc/ssl/certs/ca-certificates.crt`. An invalid override never falls back. At
+least one OS root must be usable; every optional CA certificate must be usable,
+and an optional CA cannot rescue an unusable OS bundle. Combined CA PEM bundles
+are split and validated certificate-by-certificate before each certificate is
+imported into both NSS databases with its own `certutil -A` invocation. Both
+browser certificate validation and direct peer SPKI verification remain
+mandatory.
+
+The route maps only the configured origin host to `127.0.0.1` and binds the
+configured port, preserving URL, SNI, `Host`, RP and SPKI pin. A port collision
+refuses. Peer probes support separate dial host/port, SNI and HTTP `Host`
+authority. Direct probes against the live listener verify the served leaf SPKI
+and confirm HTTP 421 on foreign `Host`, HTTP 403 on foreign `Origin` and HTTP
+421 on forwarded headers. Local generated-trust negative controls run in
+separate Chromium and NSS profiles and an isolated protected Testnet control
+profile inside the worker's existing native keyring and attempt home (never
+replacing global native keyring or storage selection) so generated test roots
+never enter the positive browser profile. The foreign-origin control uses its
+own control listener, enrolled passkey and same-origin positive check before
+producing a foreign-origin assertion, kept distinct from a foreign-RP
+`SecurityError`.
+
+The harness drives three distinct public surfaces without CLI TTY automation:
+
+- **Library enrollment**: `start_mainnet_approval_enroll` (local control) and
+  `start_signed_enrollment` (signed remote origin) enroll fresh passkeys before
+  initial owner signing; local or preexisting credential substitution refuses.
+  Enrollment failure controls exercise cancellation, code exhaustion, expired
+  and reused bootstrap codes, mismatched confirmation codes, and authenticated
+  registration rejections for wrong challenge, wrong origin, wrong RP, and
+  missing UV (`400 registration_invalid`).
+- **Short-lived readiness child**: immediately before every consent child
+  starts (local inbox and one-shot, signed inbox and one-shot, fresh one-shot
+  ceremonies after UV-off cancellation, queued recovery, reject/cancel, `--yes` refusal,
+  assertion reuse, and both initial and restarted stale-listener children), the
+  worker re-executes the single live test binary with an internal readiness
+  marker, verifies current audit and endpoint readiness and exits so the parent
+  retains no process-cached audit writer lock.
+- **Separate real CLI consent children**: pending Payment subjects are seeded
+  with an unregistered keyed anchored writer that initializes authenticated
+  evidence and drops all handles before consent. Real CLI children then serve
+  `approve serve` (local and signed inbox) and `approve --id` (local and signed
+  one-shot) for canonical intent and envelope subjects, plus `--yes` refusal.
+  Consent verification binds to each consent child's actual handoff origin and
+  compares the rendered detail page's nonce, source, destination, decimal
+  amount, and stroop count against the authoritative pending state. Cancelling
+  a one-shot ceremony with UV off completes that command with
+  `approval.presence_canceled` so it cannot yield consent, after which a fresh
+  readiness-checked one-shot ceremony completes UV-on approval.
+
+Delivery checks distinguish queued CLI persistence (`audit.outbox_queued`) from
+verified delivered consent. Direct delivery confirms the reopened durable record
+and anchored audit row. For queued recovery, the harness acquires its readiness
+check before holding an unregistered keyed anchored writer (`has_tip_anchor()`)
+across one-shot consent, verifies post-verification delivery refusal while held,
+releases the holder and verifies once-only drain and repeat identity match.
+Mandatory live rejection controls also cover authenticated reject, one-shot
+cancel, UV-false refusal, assertion reuse across same/other approvals (while
+sign-counter replay is pinned by the mapped owner suite
+`signed_origin_listener::sign_counter_create_check_update_matrix`), stale
+listener refusal after re-sign requiring a readiness-checked restart, and policy
+expiry stopping later stages.
+
+For direct Cargo execution on Linux with all required operator inputs and
+`EXPECTED_REVISION` set, run:
+
+```bash
+STELLAR_AGENT_TEST_KEYRING=platform \
+STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring \
+cargo test -p stellar-agent-cli --no-default-features \
+  --features testnet-acceptance,live-platform-keyring \
+  --test browser_origin_testnet_acceptance \
+  protected_testnet_browser_origin_delivers_consent -- --exact --nocapture
+```
+
+Repeat with `mainnet-write,testnet-acceptance,live-platform-keyring`. Through
+the serialized driver, run `FILTER=browser_origin_testnet_acceptance
+STELLAR_AGENT_TEST_KEYRING=platform MAINNET_WRITE=off` and `on`. In CI,
+uncredentialed `browser-build` installs `libudev-dev pkg-config` and compiles
+the matching `stellar-agent` CLI and `browser-origin` harness for `SHARE=2/2`
+with every `STELLAR_AGENT_ACCEPTANCE_*` slot unset. Credentialed
+`browser-execution` installs `libnss3-tools gnome-keyring dbus`, downloads the
+current-run bundle beneath `runner.temp` and runs
+`run-testnet-attempt.sh --browser-prebuilt` without Cargo. It verifies manifest
+digests, runs up to three attempts (60 s then 90 s cooldowns) and retains the
+first failure even if a diagnostic retry passes.
+
+The harness owns Chromium's OS process before awaiting its connection
+handshake, and that connection keeps certificate errors fatal. A launch timeout
+terminates and reaps that process. A stage panic is a primary failure, not a
+cleanup failure: the attempt still stops everything and removes owned state
+when that cleanup succeeds. Every attempt
+stops, waits on, and joins Chromium, listeners, and child processes and
+propagates close, kill, wait, and join failures; owned keyring entries, TLS
+material, browser runtime directories, and the attempt root are deleted only
+after every child terminates and cleanup succeeds. Any teardown failure retains
+the remaining state, including after successful fallback termination. The
+session launcher disarms automatic directory deletion before finalization.
+Cleanup failure preserves any primary failure
+and prevents the live completion label
+`protected-testnet-browser-origin-delivered`. After an abrupt host crash or
+unconfirmed termination, remove residual `sa-att-*` attempt roots and that attempt's
+dedicated profile coordinates only. The offline `browser_origin` target tests
+orchestration, route/TLS validation, seeding, redaction and cleanup without
+Chromium or a native keyring. Neither offline checks nor runner-local
+virtual-authenticator evidence establishes public reachability, physical
+authenticator guarantees, payment execution or runtime activation; protected
+runtime writes remain latched.
 
 #### CAP-85 external-reference suites
 

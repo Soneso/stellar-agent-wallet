@@ -195,6 +195,10 @@ toml = { workspace = true }
 # Parse Rust source via AST and walk the advisory module's `use` graph in
 # tests/cli/advisory_no_network_deps.rs (the `visit` feature provides syn::visit::Visit).
 syn = { workspace = true, features = ["visit"] }
+# Real Chromium CDP virtual-authenticator driver for gated browser-origin acceptance.
+chromiumoxide = { workspace = true }
+# Stream polling for the chromiumoxide CDP handler task.
+futures = { workspace = true }
 
 [features]
 # On by default, so release, cargo install and source builds carry it, and
@@ -235,6 +239,10 @@ testnet-acceptance = [
     "stellar-agent-core/test-helpers",
     "stellar-agent-test-support/testnet-helpers",
 ]
+
+[[test]]
+name = "browser_origin_testnet_acceptance"
+required-features = ["testnet-acceptance", "live-platform-keyring"]
 
 [[test]]
 name = "platform_provisioning_testnet_acceptance"

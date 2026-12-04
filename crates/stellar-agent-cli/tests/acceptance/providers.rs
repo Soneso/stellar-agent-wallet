@@ -47,12 +47,16 @@ pub(crate) struct Refusal {
     pub(crate) role: &'static str,
     pub(crate) field: &'static str,
     pub(crate) category: &'static str,
+    #[serde(skip)]
+    pub(crate) cleanup_failed: bool,
 }
+
 fn refusal(role: &'static str, field: &'static str, category: &'static str) -> Refusal {
     Refusal {
         role,
         field,
         category,
+        cleanup_failed: false,
     }
 }
 
@@ -61,22 +65,22 @@ pub(crate) trait Environment {
     fn present(&self, name: &str) -> bool;
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Setup {
     pub(crate) reference: String,
     pub(crate) no_secret: bool,
     pub(crate) secret_refs: Vec<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Remote {
-    origin: String,
-    rp: String,
-    reference: String,
-    tls: Setup,
+pub(crate) struct Remote {
+    pub(crate) origin: String,
+    pub(crate) rp: String,
+    pub(crate) reference: String,
+    pub(crate) tls: Setup,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Authentication {
     Public {},
@@ -85,7 +89,7 @@ pub(crate) enum Authentication {
         placement: RpcCredentialPlacement,
     },
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Role {
     pub(crate) url: String,
@@ -94,7 +98,7 @@ pub(crate) struct Role {
     pub(crate) independent_of_primary: Option<bool>,
     pub(crate) authentication: Authentication,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
     schema: u32,
@@ -106,7 +110,7 @@ pub(crate) struct Manifest {
     pub(crate) secondary: Role,
     pub(crate) oracle: Role,
     pub(crate) platform: Setup,
-    remote: Remote,
+    pub(crate) remote: Remote,
 }
 fn nonempty(value: &str) -> bool {
     !value.trim().is_empty()
