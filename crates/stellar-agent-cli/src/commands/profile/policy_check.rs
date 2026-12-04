@@ -22,7 +22,7 @@ const INPUT_UNAVAILABLE: (&str, &str) = (
 );
 const MAINNET_REQUIRED: (&str, &str) = (
     "approve.operator_open_mainnet_required",
-    "Operator-open requires a mainnet profile.",
+    "Operator-open requires a protected profile.",
 );
 const INVALID_BODY: &str = "The policy body fails unsigned validation.";
 
@@ -45,16 +45,26 @@ pub(crate) enum Classification {
     Invalid(&'static str),
 }
 
+/// The validated bootstrap table and its paired origin and certificate pin.
+pub(crate) struct BootstrapPolicy {
+    pub table: Option<&'static str>,
+    pub origin: Option<stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin>,
+    pub pin: Option<[u8; 32]>,
+}
+
 /// Validates the body and its bootstrap origin/pin pair without reading authority.
 ///
-/// An unsigned version 2 body may omit `sequence` (treated as zero, as signing
-/// does), and a `[protections]` or `[mainnet]` table on a standard testnet
+/// An unsigned version 2 body may omit `sequence` (validated with one without
+/// writing it), and a `[protections]` or `[mainnet]` table on a standard testnet
 /// profile is refused with `policy.mainnet_table_on_testnet`.
-pub(crate) fn classify(body: &str, name: &str, profile: &Profile) -> Classification {
-    let mut doc = match body.parse::<toml_edit::DocumentMut>() {
-        Ok(doc) => doc,
-        Err(e) => return Classification::Invalid(PolicyError::toml_syntax(body, &e).wire_code()),
-    };
+pub(crate) fn validate_bootstrap_policy(
+    body: &str,
+    name: &str,
+    profile: &Profile,
+) -> Result<BootstrapPolicy, PolicyError> {
+    let mut doc = body
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| PolicyError::toml_syntax(body, &e))?;
     let validated = if doc.get("version").and_then(toml_edit::Item::as_integer) == Some(2)
         && doc.get("sequence").is_none()
     {
@@ -63,22 +73,39 @@ pub(crate) fn classify(body: &str, name: &str, profile: &Profile) -> Classificat
     } else {
         std::borrow::Cow::Borrowed(body)
     };
-    if let Err(error) = validate_unsigned_policy(&validated, name, &profile.network_passphrase) {
-        return Classification::Invalid(error.wire_code());
-    }
-    let item = match stellar_agent_core::policy::v1::schema::protections_item(&doc) {
-        Ok(item) => item,
-        Err(error) => return Classification::Invalid(error.wire_code()),
+    validate_unsigned_policy(&validated, name, &profile.network_passphrase)?;
+    let table_key = stellar_agent_core::policy::v1::schema::protections_table_key(&doc)?;
+    let (origin, pin) = if let Some(key) = table_key {
+        if !profile.protection_requirements().is_protected() {
+            return Err(PolicyError::MainnetTableOnTestnet);
+        }
+        let table = doc[key]
+            .as_table_like()
+            .ok_or_else(|| PolicyError::PolicyFileParseFailed {
+                detail: "the protections entry must be a table".into(),
+            })?;
+        stellar_agent_core::policy::v1::verified::check_signed_chain(
+            table,
+            profile.protection_requirements(),
+        )?;
+        validate_bootstrap(table)?
+    } else {
+        (None, None)
     };
-    let Some(table) = item.and_then(toml_edit::Item::as_table_like) else {
-        return Classification::LocalOnly;
-    };
-    if !profile.protection_requirements().is_protected() {
-        return Classification::Invalid(PolicyError::MainnetTableOnTestnet.wire_code());
-    }
-    match validate_bootstrap(table) {
-        Ok((Some(_), _)) => Classification::SignedOrigin,
-        Ok((None, _)) => Classification::LocalOnly,
+    Ok(BootstrapPolicy {
+        table: table_key,
+        origin,
+        pin,
+    })
+}
+
+/// Classifies bootstrap inputs without establishing signed authority.
+pub(crate) fn classify(body: &str, name: &str, profile: &Profile) -> Classification {
+    match validate_bootstrap_policy(body, name, profile) {
+        Ok(BootstrapPolicy {
+            origin: Some(_), ..
+        }) => Classification::SignedOrigin,
+        Ok(_) => Classification::LocalOnly,
         Err(error) => Classification::Invalid(error.wire_code()),
     }
 }
@@ -144,13 +171,13 @@ pub fn run(args: &PolicyCheckArgs) -> i32 {
 
 /// Refuses operator-open before any ceremony resource is acquired.
 pub(crate) fn guard_operator_open(name: &str, profile: &Profile) -> Result<(), Envelope<()>> {
-    if !profile.chain_id.is_mainnet() {
+    if !profile.protection_requirements().is_protected() {
         return Err(Envelope::err_raw(MAINNET_REQUIRED.0, MAINNET_REQUIRED.1));
     }
     guard_consent_operator_open(name, profile)
 }
 
-/// Operator URL handoff for local consent; enrollment retains its mainnet wrapper.
+/// Operator URL handoff for local consent and first credential enrollment.
 pub(crate) fn guard_consent_operator_open(
     name: &str,
     profile: &Profile,
@@ -334,6 +361,58 @@ pub(crate) mod tests {
                 65
             );
             assert_eq!(take_rendered_for_test()[0]["error"]["code"], code);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bootstrap_policy_checks_actual_chain_without_runtime_authority() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile = Profile::builder_testnet_named("main", "s", "a", "n", "b")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .build();
+        let raw = body(true);
+        for key in ["mainnet", "protections"] {
+            for chain in [
+                None,
+                Some("stellar:testnet"),
+                Some("stellar:mainnet"),
+                Some("malformed"),
+            ] {
+                let mut doc: toml_edit::DocumentMut = raw.parse().unwrap();
+                doc.remove("sequence");
+                doc.remove("signature");
+                let mut table = doc.remove("mainnet").unwrap();
+                for field in [
+                    "profile",
+                    "endpoint_host",
+                    "oracle_host",
+                    "installation_nonce_sha256",
+                    "approval_credentials",
+                ] {
+                    table.as_table_like_mut().unwrap().remove(field);
+                }
+                if let Some(chain) = chain {
+                    table["chain"] = toml_edit::value(chain);
+                }
+                doc[key] = table;
+                let text = doc.to_string();
+                if chain == Some("stellar:testnet") {
+                    assert_eq!(
+                        classify(&text, "main", &profile),
+                        Classification::SignedOrigin
+                    );
+                    let validated = validate_bootstrap_policy(&text, "main", &profile).unwrap();
+                    assert!(validated.origin.is_some());
+                    assert!(doc.get("sequence").is_none());
+                } else {
+                    assert!(matches!(
+                        classify(&text, "main", &profile),
+                        Classification::Invalid(_)
+                    ));
+                }
+            }
         }
     }
 
@@ -531,7 +610,7 @@ pub(crate) mod tests {
     }
 
     /// `profile policy-check` accepts a version 2 body without `sequence`
-    /// (treating the absent sequence as zero, as `sign-policy` does) while
+    /// (validating an absent sequence with one without writing it) while
     /// still refusing invalid explicit sequences and version 1 sequences.
     #[test]
     #[serial_test::serial]
@@ -717,7 +796,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             classify(&alias, "main", &protected),
-            Classification::SignedOrigin
+            Classification::Invalid("policy.protections_chain_mismatch")
         );
         alias_doc["protections"]["chain"] = toml_edit::value("stellar:testnet");
         assert_eq!(

@@ -109,8 +109,8 @@ bindings. Enabled mainnet starts with read access when `mainnet-write` is off.
 Its writes refuse with `network.mainnet_write_forbidden`.
 Protected testnet keeps its verified evidence and read access, uses no mainnet
 write context, and retains `profile.protected_writes_unavailable` for writes.
-Protected testnet V1 initialization refuses because installation binding and
-approval-credential enrollment are unavailable.
+Protected testnet V1 initialization authors an actual-chain unsigned draft.
+Enrollment and installation enablement work in both builds; runtime writes remain latched.
 
 Implicit selection of a protected profile exits with `profile.mainnet_requires_explicit_profile`.
 The message names the selection source and the recovery command:

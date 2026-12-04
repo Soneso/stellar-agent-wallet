@@ -166,7 +166,7 @@ consent.
 Without a signed approval origin, mainnet and protected Stellar Testnet profiles use the localhost passkey page for local consent.
 Both builds support this consent without granting transaction-signing authority.
 Protected-testnet signing and submission remain unavailable.
-Protected-testnet remote selection refuses with `approval.mainnet_remote_unsupported`, including a verified policy with a signed origin.
+Protected-testnet remote selection uses the verified current policy's signed origin and the shared protected remote admission checks.
 Mainnet signed-origin consent retains its HTTPS listener.
 Headless consent on a local protected profile requires operator-open mode. Local protected consent refuses `--yes` and `--no-open`. Mainnet remote consent requires a signed approval origin.
 Without a display, local protected consent needs `--open-by-operator`, which prints the localhost URL once without invoking a browser opener.
@@ -214,8 +214,7 @@ entry refusal with the prerequisite named. Resolver refusal uses
 `STELLAR_AGENT_KEYRING_BACKEND` is set to any value. Mainnet readiness and
 `profile enable-mainnet` refuse such a process before the
 keyring initializes.
-Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring. Testnet is
-unaffected.
+Running `profile enable-protections` (alias `enable-mainnet`) in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring. Standard testnet is unaffected.
 
 CLI messages distinguish the withheld result:
 

@@ -208,6 +208,7 @@ pub(crate) fn sign_presence_policy(home: &Path, name: &str, profile: &Profile) {
         1,
         &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
     );
+    let body = actual_chain_body(body, profile);
     let path = home.join("policies").join(format!("{name}.toml"));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, signed_policy_text(&body, &owner)).unwrap();
@@ -243,6 +244,30 @@ fn mainnet_home(home: &std::path::Path) -> (Profile, String) {
 /// [`mainnet_home`] with the consent scope that `scope` gives the profile
 /// before the pending record opens.
 fn mainnet_home_with(home: &std::path::Path, scope: fn(&Profile, &str)) -> (Profile, String) {
+    protected_home_with(
+        home,
+        scope,
+        stellar_agent_core::profile::caip2::Caip2::Mainnet,
+    )
+}
+
+fn actual_chain_body(body: String, profile: &Profile) -> String {
+    if profile.chain_id.is_mainnet() {
+        return body;
+    }
+    let mut doc: toml_edit::DocumentMut = body
+        .replace("stellar:mainnet", profile.chain_id.caip2_str())
+        .parse()
+        .unwrap();
+    doc["mainnet"]["chain"] = toml_edit::value(profile.chain_id.caip2_str());
+    doc.to_string()
+}
+
+fn protected_home_with(
+    home: &std::path::Path,
+    scope: fn(&Profile, &str),
+    chain: stellar_agent_core::profile::caip2::Caip2,
+) -> (Profile, String) {
     assert!(
         home.join(stellar_agent_test_support::sandbox::MARKER)
             .is_file(),
@@ -261,6 +286,14 @@ fn mainnet_home_with(home: &std::path::Path, scope: fn(&Profile, &str)) -> (Prof
     .audit_log_path(home.join("audit").join("presence.jsonl"))
     .build();
     stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
+    if !chain.is_mainnet() {
+        let mut value = serde_json::to_value(&profile).unwrap();
+        value["chain_id"] = chain.caip2_str().into();
+        value["network_passphrase"] = chain.network_passphrase().into();
+        value["protections"] = "mainnet-equivalent".into();
+        value["version"] = 3.into();
+        profile = serde_json::from_value(value).unwrap();
+    }
     profile.attestation_key_id = KeyringEntryRef::default_attestation_key(NAME);
     save_new_to_dir(NAME, &profile, &home.join("profiles")).unwrap();
     let store: Arc<keyring_core::CredentialStore> =
@@ -535,6 +568,10 @@ mod signed {
 
     impl Home {
         fn new() -> Self {
+            Self::on_chain(stellar_agent_core::profile::caip2::Caip2::Mainnet)
+        }
+
+        fn on_chain(chain: stellar_agent_core::profile::caip2::Caip2) -> Self {
             let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             assert!(
                 dir.path()
@@ -542,7 +579,11 @@ mod signed {
                     .is_file(),
                 "owned wallet root is marked before the home guard"
             );
-            let (mut profile, nonce) = mainnet_home(dir.path());
+            let (mut profile, nonce) = protected_home_with(
+                dir.path(),
+                crate::approval_fixture::initialize_consent_scope,
+                chain,
+            );
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
             let leaf = stellar_agent_approval_remote::signed_origin_test_leaf(SIGNED_RP_ID);
             let cert = dir.path().join("cert.pem");
@@ -578,6 +619,7 @@ mod signed {
                 Some((SIGNED_ORIGIN, &leaf.pin)),
             );
             let owner = ed25519_dalek::SigningKey::from_bytes(&OWNER_SEED);
+            let body = actual_chain_body(body, &profile);
             std::fs::write(
                 dir.path().join("policies").join(format!("{NAME}.toml")),
                 signed_policy_text(&body, &owner),
@@ -815,140 +857,9 @@ mod signed {
             }
         }
     }
-    struct Browser {
-        client: reqwest::Client,
-        address: SocketAddr,
-        cookie: String,
-    }
-    impl Browser {
-        fn new(address: SocketAddr) -> Self {
-            Self {
-                client: reqwest::Client::builder()
-                    .danger_accept_invalid_certs(true)
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .unwrap(),
-                address,
-                cookie: String::new(),
-            }
-        }
-        fn request(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
-            self.client
-                .request(
-                    method.parse().unwrap(),
-                    format!("https://{}{path}", self.address),
-                )
-                .header("host", SIGNED_ORIGIN.trim_start_matches("https://"))
-                .header("origin", SIGNED_ORIGIN)
-                .header("cookie", &self.cookie)
-        }
-        async fn login(&mut self) {
-            let options: Value = self
-                .request("POST", "/login/challenge")
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            let assertion = stellar_agent_test_support::webauthn::fixture_authenticator().assert(
-                URL_SAFE_NO_PAD
-                    .decode(options["challenge"].as_str().unwrap())
-                    .unwrap()
-                    .try_into()
-                    .unwrap(),
-                SIGNED_ORIGIN,
-                SIGNED_RP_ID,
-                5,
-                1,
-            );
-            let response = self.request("POST", "/login/assertion").json(&json!({"assertion":{
-                "id":URL_SAFE_NO_PAD.encode(assertion.credential_id),
-                "response":{"authenticator_data":URL_SAFE_NO_PAD.encode(assertion.authenticator_data),
-                "client_data_json":URL_SAFE_NO_PAD.encode(assertion.client_data_json),
-                "signature":URL_SAFE_NO_PAD.encode(assertion.signature_der)}
-            }})).send().await.unwrap();
-            assert_eq!(response.status(), 200);
-            self.cookie = response.headers()["set-cookie"]
-                .to_str()
-                .unwrap()
-                .split(';')
-                .next()
-                .unwrap()
-                .to_owned();
-        }
-        async fn page(&self, nonce: &str) -> Value {
-            let response = self
-                .request("GET", &format!("/approval/{nonce}"))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 200);
-            let html = response.text().await.unwrap();
-            let body = html
-                .split("id=\"presence-data\"")
-                .nth(1)
-                .unwrap()
-                .split_once('>')
-                .unwrap()
-                .1
-                .split("</script>")
-                .next()
-                .unwrap();
-            serde_json::from_str(body).unwrap()
-        }
-        async fn action(
-            &self,
-            nonce: &str,
-            page: &Value,
-            action: &str,
-            body: &Value,
-        ) -> reqwest::Response {
-            self.request("POST", &format!("/approval/{nonce}/{action}"))
-                .header("x-stellar-approval-csrf", page["csrf"].as_str().unwrap())
-                .json(body)
-                .send()
-                .await
-                .unwrap()
-        }
-        async fn consent(&self, nonce: &str) {
-            let page = self.page(nonce).await;
-            let response = self
-                .action(
-                    nonce,
-                    &page,
-                    "challenge",
-                    &json!({"consent_view_digest":page["consent_view_digest"]}),
-                )
-                .await;
-            assert_eq!(response.status(), 200);
-            let options: Value = response.json().await.unwrap();
-            assert_eq!(options["rp_id"], SIGNED_RP_ID);
-            let assertion = stellar_agent_test_support::webauthn::fixture_authenticator().assert(
-                URL_SAFE_NO_PAD
-                    .decode(options["challenge"].as_str().unwrap())
-                    .unwrap()
-                    .try_into()
-                    .unwrap(),
-                SIGNED_ORIGIN,
-                SIGNED_RP_ID,
-                5,
-                2,
-            );
-            let response = self.action(nonce,&page,"assertion",&json!({
-                "request_id":options["request_id"],
-                "credential_id_b64url":URL_SAFE_NO_PAD.encode(assertion.credential_id),
-                "authenticator_data_b64url":URL_SAFE_NO_PAD.encode(assertion.authenticator_data),
-                "client_data_json_b64url":URL_SAFE_NO_PAD.encode(assertion.client_data_json),
-                "signature_der_b64url":URL_SAFE_NO_PAD.encode(assertion.signature_der)
-            })).await;
-            assert_eq!(response.status(), 200);
-        }
-    }
+    use crate::remote_consent_fixture::Browser;
 
-    async fn complete_signed_one_shot() {
-        let home = Home::new();
+    async fn complete_signed_one_shot_on(home: Home) {
         let mut child: OwnedChild = home.command(false).spawn().unwrap().into();
         ready(&mut child, &home).await;
         let mut browser = Browser::new(home.address.get());
@@ -983,6 +894,51 @@ mod signed {
                 .contains(SIGNED_ORIGIN)
         );
         assert!(receipt.listener_policy_digest_hex().is_some());
+    }
+
+    async fn complete_signed_one_shot() {
+        complete_signed_one_shot_on(Home::new()).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn protected_cli_remote_consent_delegates_to_signed_admission() {
+        complete_signed_one_shot_on(Home::on_chain(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        ))
+        .await;
+        let home = Home::on_chain(stellar_agent_core::profile::caip2::Caip2::Testnet);
+        let denied = home.command(true).arg("--remote").output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&denied.stdout)
+                .contains("approve.remote_exposure_not_confirmed")
+        );
+        let mut child: OwnedChild = home
+            .command(true)
+            .args(["--remote", "--confirm-remote-exposure"])
+            .spawn()
+            .unwrap()
+            .into();
+        ready(&mut child, &home).await;
+        let mut browser = Browser::new(home.address.get());
+        browser.login().await;
+        browser.consent(&home.nonce).await;
+        let stored = home.stored();
+        assert_eq!(stored.attestation_version, 5);
+        send_interrupt(&child);
+        let (code, out, err) = finish(child).await;
+        assert_eq!(code, 0, "{out} {err}");
+        let recovered = home.command(false).output().unwrap();
+        assert_eq!(recovered.status.code(), Some(1), "{:?}", recovered);
+        let repeated: Value = serde_json::from_slice(&recovered.stdout).unwrap();
+        assert_eq!(
+            repeated["error"]["code"], "approval.already_attested",
+            "{repeated}"
+        );
+        assert_eq!(
+            serde_json::to_value(home.stored()).unwrap(),
+            serde_json::to_value(stored).unwrap()
+        );
     }
 
     #[tokio::test]

@@ -451,10 +451,10 @@ and placeholder signer/nonce keyring coordinates. The full setup flow is:
    `profile sign-policy`. See [Opt in to V1](profiles.md#opt-in-to-v1).
 
 Pass `--profile <NAME>` for a non-default profile, `--rpc-url <URL>` to
-override the testnet default. Protected testnet initialization requires
-`--protections mainnet-equivalent --engine noop` and authors schema version 3.
-Protected testnet V1 initialization refuses because installation binding and
-approval-credential enrollment are unavailable. Pass `--network mainnet
+override the testnet default. Protected testnet initialization uses
+`--protections mainnet-equivalent` and authors schema version 3.
+Protected testnet V1 initialization authors an actual-chain unsigned draft.
+Enrollment and installation enablement work in both builds; runtime writes remain latched. Pass `--network mainnet
 --rpc-url <URL>` for a mainnet profile. Mainnet has no default endpoint, so it
 requires an explicit `https://` `--rpc-url` with no username or password. Pass
 `--engine noop` to skip the V1 owner-key ceremony for now. See [`profile
@@ -568,8 +568,9 @@ Unlisted budgets, total budgets, balance floors, and memo bindings need
 `version = 2`; see [V1 engine](concepts.md#v1-engine). A protected testnet
 profile requires `version = 2` with a `[protections]` table carrying
 `chain = "stellar:testnet"`. Authoring this body does not provision an installation.
-Protected testnet V1 initialization refuses because installation binding and
-approval-credential enrollment are unavailable; see [Mainnet policy body](profiles.md#mainnet-policy-body).
+Protected testnet V1 initialization authors that unsigned draft. Follow the
+[protected bootstrap sequence](profiles.md#provision-a-protected-testnet-profile)
+to enroll a credential, bind the installation and sign the policy.
 
 Before `profile sign-policy`, create `policies/<name>.toml` in the wallet's
 state directory. The default paths are:

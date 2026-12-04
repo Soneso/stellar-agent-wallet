@@ -48,7 +48,7 @@ Each pending approval records who approved it: the local operator, or the operat
 Mainnet and protected Stellar Testnet remote consent require an approval origin and leaf SPKI pin in the current verified owner-signed policy.
 A mainnet context without protected authority retains its early unsupported-start refusal before profile or TLS access.
 Ordinary remote authorization refuses protected requirements with `approval.remote_authorization_unavailable` before allowlist or enrollment lookup.
-The CLI retains its `approval.mainnet_remote_unsupported` refusal for unavailable remote ceremonies.
+The CLI retains `approval.mainnet_remote_unsupported` when a protected profile declares no usable signed origin.
 Signed-origin consent records attestation version 5 for an envelope and version 6 for a canonical intent digest. Each carries a version 2 presence receipt and a mainnet passkey approver.
 The receipt binds the signed origin, policy digest and served leaf pin.
 The audit log distinguishes remote `approval_attested_remote` / `approval_rejected_remote` events from loopback `approval_attested` / `approval_rejected` events.
@@ -140,8 +140,12 @@ domain, not an address, and a browser will not run the ceremony against one.
 
 ## Signed-origin protected consent
 
+The [protected provisioning sequence](profiles.md#provision-a-protected-testnet-profile)
+covers first enrollment, initial signing, installation enablement, re-signing and check.
+Enrollment validates unsigned bootstrap inputs; consent requires current signed authority.
+
 The library admits mainnet and protected Stellar Testnet using their actual stored requirements.
-Protected-testnet CLI serving, enrollment and complete provisioning remain unavailable.
+Protected-testnet CLI serving, credential enrollment and installation provisioning work in both builds.
 Listener admission and verified presence grant no transaction execution authority; protected-testnet runtime writes remain latched.
 `from_profile` validates current profile identity, enabled configuration and RP before TLS preparation; `start_remote_serve` repeats admission.
 Standalone one-shot presence retains its admission snapshots through TLS preparation and startup, including remote and backend bind settings.

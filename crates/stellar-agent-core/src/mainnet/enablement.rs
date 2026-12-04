@@ -360,7 +360,8 @@ pub fn verify_enablement(
 /// names it, it is not `default`, its supplied requirements are protected,
 /// its stored, supplied and verified requirements agree,
 /// both endpoints match the signed host, both oracle URLs match the signed
-/// oracle host, and the keyring nonce matches the signed digest.
+/// oracle host, consumed stored and supplied oracle configuration agrees,
+/// and the keyring nonce matches the signed digest.
 ///
 /// It makes no claim about how the name was selected; [`verify_enablement`]
 /// adds the selection check at selected startup in both builds, on mainnet
@@ -416,6 +417,7 @@ pub(crate) fn verify_enablement_bindings(
     if !oracle_matches(profile.oracle_provider_url.as_ref().map(url::Url::as_str)) {
         return Err(invalid("merged_oracle_host"));
     }
+    super::oracle::verify_enablement_oracle(profile_name, profile, profile_dir)?;
     let coordinate =
         crate::profile::schema::mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
     let nonce = zeroize::Zeroizing::new(keyring(&coordinate)?);

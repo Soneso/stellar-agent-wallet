@@ -89,6 +89,20 @@
 # CLI provisioning, durable delivery or transaction execution. The existing
 # mainnet consent/commit cells and operator/feature-off exemptions remain unchanged.
 
+# Provisioning/consent references, both builds; no transaction execution claim:
+# stellar-agent-cli / test:cli / profile_protections::protected_v1_init_authors_actual_chain_draft
+# stellar-agent-cli / bin:stellar-agent /
+# commands::profile::enable_mainnet::tests::protected_enablement_modes_admit_before_backend_effects
+# commands::profile::enable_mainnet::tests::protected_enablement_keeps_actual_chain_and_write_order
+# commands::profile::enable_mainnet::tests::protected_enablement_inspection_is_compare_only
+# commands::profile::policy_check::tests::bootstrap_policy_checks_actual_chain_without_runtime_authority
+# commands::approve::credential::signed_tests::protected_credential_enrollment_exports_only_confirmed_public_key
+# commands::profile::enable_mainnet::tests::protected_provisioning_cycle_keeps_runtime_writes_latched
+# stellar-agent-cli / test:cli / mainnet_presence::signed::protected_cli_remote_consent_delegates_to_signed_admission
+# These compose existing strict publication and durable completion. Operator status,
+# CLI/MCP runtime latches, feature-off mainnet and read-only startup retain their
+# existing applicability and references; provisioning grants no execution authority.
+#
 # D11b library evidence, separate from the public-route cells below:
 # Rule 1: policy_state::ledger::tests::chain_tests::ledger_accounting_uses_actual_chain (both builds).
 # Rule 2: policy_state::ledger::tests::chain_tests::each_chain_claims_and_consumes_holds_once (both builds).

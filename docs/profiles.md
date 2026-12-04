@@ -20,6 +20,98 @@ and rotate profiles, see
 [cli-reference/profile-and-governance.md](cli-reference/profile-and-governance.md).
 For a first-run walkthrough, see [getting-started.md](getting-started.md).
 
+## Provision a protected testnet profile
+
+Provisioning and passkey consent work in both builds. Public runtime signing
+and submission still refuse with `profile.protected_writes_unavailable`.
+Operator enrollment, binding and policy signatures remain permitted.
+These ceremonies do not establish live provider or browser acceptance evidence.
+
+Use a dedicated nondefault name and select it explicitly for every ceremony.
+The installation command is `profile enable-protections`; `enable-mainnet` is
+its visible compatibility alias. Both names share enable, rotate, check and state.
+A profile named `default` cannot be enabled.
+
+### Local bootstrap
+
+```bash
+stellar-agent profile init --profile guarded --network testnet --protections mainnet-equivalent --unlisted-budget no
+stellar-agent profile rotate-audit-key guarded
+stellar-agent profile enroll-signer --profile guarded --secret-env AGENT_SEED
+stellar-agent profile enroll-owner-key --profile guarded --secret-env OWNER_SEED
+stellar-agent profile bind-signer --profile guarded --owner-secret-env OWNER_SEED
+stellar-agent profile rotate-attestation-key guarded
+stellar-agent profile rotate-nonce-key guarded
+```
+
+Supply environment-variable names, never seed values, on the command line.
+The audit key precedes key-writing ceremonies. Configure the persisted primary
+and oracle endpoints and their provider records before enabling protections.
+Use independent operators and different hosts for primary and oracle.
+Enablement checks local configuration; it makes no health request.
+
+Init writes an unsigned version 2 draft with `[protections]` and
+`chain = "stellar:testnet"`. It stores the planned classic cap of 10000 stroops.
+Classic spending summaries label an unsigned cap `planned`, retaining an authored
+integer or planning 10000 when absent. A verified integer cap is `signed`;
+unavailable authority or a non-integer verified value reports `unavailable`
+with no cap.
+Default and explicit USDC use the repository's testnet issuer; XLM requires
+`--tolerated-loss` and `--typical-payment`. Review the draft's caps and rules.
+The draft contains no fabricated approval credential or installation authority.
+
+```bash
+stellar-agent approve credential enroll --profile guarded --open-by-operator
+stellar-agent profile sign-policy --profile guarded --secret-env OWNER_SEED
+stellar-agent profile enable-protections --profile guarded
+stellar-agent profile sign-policy --profile guarded --secret-env OWNER_SEED
+stellar-agent profile enable-protections --profile guarded --check
+stellar-agent profile enable-protections --profile guarded --state
+stellar-agent approve serve --profile guarded --open-by-operator
+```
+
+After enrollment, add the confirmed public entry to `[protections].approval_credentials`
+before the first signature. Author `classic_max_fee_per_op_stroops = 10000`
+in that table (or your reviewed cap), and retain the root contract fee cap.
+Only a verified owner signature makes these protected caps effective.
+The legacy `[mainnet]` table is also accepted;
+the two tables are exclusive. Enrollment writes neither policy nor credential store.
+Only the owner's signature makes the credential trusted for consent.
+Enablement rewrites the installation binding, so sign the rebound body again.
+Check is compare-only and cannot establish or advance a pin. A normal verified
+policy load, such as consent-listener startup, advances a valid newer policy pin;
+repeat check afterward when its usage row reports a stale epoch.
+State reports nonce presence only. Neither inspection mode grants runtime authority.
+
+### Signed-origin bootstrap
+
+Follow the same init, audit, signer, owner and key setup with a separate nondefault
+profile such as `guarded-remote`. Before enrollment, add `approval_origin` and
+`approval_cert_spki_sha256` together to its unsigned protection table.
+Configure enabled `[remote_approval]` with matching `rp_id`, a validated backend
+bind address, and explicit certificate and private-key paths. Provision trusted TLS
+separately; the signed listener never generates a fallback certificate.
+
+```bash
+stellar-agent approve credential enroll --profile guarded-remote --origin-from bootstrap.toml
+stellar-agent profile sign-policy --profile guarded-remote --secret-env OWNER_SEED
+stellar-agent profile enable-protections --profile guarded-remote
+stellar-agent profile sign-policy --profile guarded-remote --secret-env OWNER_SEED
+stellar-agent profile enable-protections --profile guarded-remote --check
+stellar-agent approve serve --profile guarded-remote --remote --confirm-remote-exposure
+```
+
+The bootstrap body must name the actual chain but needs no signature, credential,
+installation binding or enablement. An absent version 2 sequence is normalized
+only for validation. Copy the confirmed entry and the reviewed classic cap into
+the policy before signing, as in the local sequence.
+The public signed origin remains independent of the validated backend port.
+Enrollment needs a terminal for both codes; signed serving needs no display.
+One-shot `approve --id` selects this transport from the verified current policy.
+Local operator-open refuses a declared signed origin. `--yes` never substitutes
+for protected passkey consent. See [remote approval](remote-approval.md) for TLS,
+revocation and listener lifecycle details.
+
 ## File location and selection
 
 Profile files live one-per-name in the OS-conventional data directory:
@@ -290,7 +382,7 @@ secret.
 |-------|------|----------|---------|-------------|
 | `version` | integer | yes | none | Schema version. Must be `3` for a protected testnet profile (`protections = "mainnet-equivalent"`) and `2` for every other valid profile. |
 | `chain_id` | string (CAIP-2) | yes | none | `stellar:testnet` or `stellar:mainnet`. Drives passphrase resolution and the mainnet-write gate. |
-| `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and refuses signing and submission actions with `profile.protected_writes_unavailable`. Not overlayable. |
+| `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and refuses runtime signing and submission actions with `profile.protected_writes_unavailable`. Not overlayable. |
 | `rpc_url` | string (URL) | on mainnet | testnet endpoint | Profile endpoint used by transaction commands. Omitted testnet values use `https://soroban-testnet.stellar.org`. Mainnet has no default endpoint, so a mainnet profile must set this field. Follows the endpoint rule in [Loader source order](#loader-source-order): `http` or `https`, and on protected profiles `https` with no username or password. Mainnet and protected testnet profiles refuse endpoint flags and overlays. `[providers.primary]` names its operator and host and can name a keyring credential for this endpoint. |
 | `network_passphrase` | string | resolved | from `chain_id` | The Stellar network passphrase. Resolved from `chain_id`; **not overridable** from the TOML or overlays. Surfaced for callers. |
 
@@ -1230,7 +1322,7 @@ decides `allow`, and sets `allow_opaque_signing = false`.
   reservations, a breach refuses `account.floor_refused`. Mainnet MCP `stellar_pay` reads both as
   well. These floor reads also apply to matching testnet rules, including
   CLI build-only, sign-only, and submit-only pay routes and MCP pay commits.
-  The generated preset's rules match mainnet only.
+  The generated preset's rules match the profile's actual chain.
   A matched floor refuses `account.unread` before comparing the balance
   while the window store lacks the native coverage marker.
 - Each payment rule's `counterparty_allowlist` selects `G_ACCOUNT` and
@@ -1293,7 +1385,7 @@ Stored scope, profile identity, enabled RP configuration, current policy and act
 Standalone one-shot presence retains its admitted configuration through TLS preparation and startup.
 The requested backend may differ from stored `bind`; both are validated and neither changes the signed public origin.
 Signed listeners use the canonical profile counter store. Ordinary authorization refuses after protection is enabled on disk.
-Protected-testnet remote CLI provisioning and serving remain unavailable; library consent does not unlock runtime writes.
+Protected-testnet remote CLI provisioning and serving use signed admission in both builds; consent does not unlock runtime writes.
 The origin's host is the relying-party ID; the profile's `rp_id` must match it.
 Configure `enabled = true`, `cert_path` and `key_path` in `[remote_approval]`.
 Use absolute paths for both TLS files.
@@ -1470,10 +1562,10 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `policy.state_lock_io` | The lock cannot be opened. The detail identifies the I/O failure. |
 | `policy.mainnet_minimum_unmet` | A protected version 2 policy with a protections table fails a named minimum requirement, in either build. |
 | `policy.pin_unusable` | The installation pin cannot be read or is malformed. |
-| `profile.mainnet_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, or `nonce_digest`. |
+| `profile.mainnet_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, `oracle_provider`, or `nonce_digest`. |
 | `profile.enable_mainnet_profile_flag_required` | Supply an explicit `--profile`. |
 | `profile.enable_mainnet_default_refused` | Select a dedicated profile whose name is not `default`. |
-| `profile.enable_mainnet_not_mainnet` | Select a mainnet profile. |
+| `profile.enable_mainnet_not_mainnet` | Select a protected profile with an explicit nondefault name. |
 | `profile.enable_mainnet_precondition` | A ceremony prerequisite or effect failed. The message names the failed check with its accepted form or cause, or carries the underlying error text. |
 | `profile.enable_mainnet_nonce_exists` | Use `--rotate` to replace the installation nonce. |
 | `sign_policy.sequence_exhausted` | The maximum of body and pinned sequence is `i64::MAX`. |
@@ -1502,7 +1594,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.presence_policy_busy` | The required policy-state lock stays busy through the retries. Freshness cannot be checked; retry the operation. A writer causes it, and so does a reader when the load must advance the pin. The signature and body checks may already have passed. The approval listener returns HTTP 503 `store_busy`. No busy answer grants a session, a consent, or a pin change. |
 | `approval.listener_policy_stale` | The approval listener serves an earlier owner-signed protected policy; restart it under the current policy. |
 | `approval.origin_signed_remote` | The owner-signed policy serves protected consent at its approval origin; approve there. |
-| `approval.mainnet_remote_unsupported` | Remote mainnet approval requires a signed approval origin. |
+| `approval.mainnet_remote_unsupported` | Protected remote approval requires a signed approval origin. |
 | `approve.remote_tls_unavailable` | Configure both TLS paths and a readable, matching PEM pair; the message names the field. |
 | `approval.cert_pin_mismatch` | The served leaf key differs from the policy's SPKI pin. |
 | `approval.origin_profile_mismatch` | The profile RP differs from the signed origin's host. |

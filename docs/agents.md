@@ -404,6 +404,8 @@ reserves and zero starting balances.
       "Bash(stellar agent profile enroll-owner-key *)",
       "Bash(stellar-agent profile bind-signer *)",
       "Bash(stellar agent profile bind-signer *)",
+      "Bash(stellar-agent profile enable-protections *)",
+      "Bash(stellar agent profile enable-protections *)",
       "Bash(stellar-agent profile enable-mainnet *)",
       "Bash(stellar agent profile enable-mainnet *)",
       "Bash(stellar-agent profile enroll-rpc-credential *)",

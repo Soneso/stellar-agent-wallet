@@ -15,6 +15,58 @@ keyring; the profile only names those entries. An endpoint URL can embed a
 credential in its path or query on any network. Protected profiles refuse a username
 or password in the URL. See [Secret discipline](#secret-discipline).
 
+## Protected testnet provisioning
+
+Use a dedicated nondefault profile, selected explicitly. These ceremonies work
+in both builds; public runtime signing and submission remain latched.
+`enable-mainnet` is the visible alias of `enable-protections`.
+
+```bash
+stellar-agent profile init --profile guarded --network testnet --protections mainnet-equivalent --unlisted-budget no
+stellar-agent profile rotate-audit-key guarded
+stellar-agent profile enroll-signer --profile guarded --secret-env AGENT_SEED
+stellar-agent profile enroll-owner-key --profile guarded --secret-env OWNER_SEED
+stellar-agent profile bind-signer --profile guarded --owner-secret-env OWNER_SEED
+stellar-agent profile rotate-attestation-key guarded
+stellar-agent profile rotate-nonce-key guarded
+stellar-agent approve credential enroll --profile guarded --open-by-operator
+```
+
+Configure persisted primary/oracle endpoints and independent provider records.
+Review the draft, add the confirmed public credential to `[protections].approval_credentials`,
+and author its classic cap, normally 10000 stroops, before signing. Keep the
+root contract cap. Enrollment writes neither policy nor credential store.
+
+```bash
+stellar-agent profile sign-policy --profile guarded --secret-env OWNER_SEED
+stellar-agent profile enable-protections --profile guarded
+stellar-agent profile sign-policy --profile guarded --secret-env OWNER_SEED
+stellar-agent profile enable-protections --profile guarded --check
+stellar-agent approve serve --profile guarded --open-by-operator
+```
+
+For signed-origin enrollment, use the same key setup on a separate profile.
+Author matching-chain `approval_origin` and `approval_cert_spki_sha256` together
+in the unsigned bootstrap body. Configure enabled remote approval, matching RP,
+validated backend bind and separately provisioned TLS paths, then run:
+
+```bash
+stellar-agent approve credential enroll --profile guarded-remote --origin-from bootstrap.toml
+stellar-agent profile sign-policy --profile guarded-remote --secret-env OWNER_SEED
+stellar-agent profile enable-protections --profile guarded-remote
+stellar-agent profile sign-policy --profile guarded-remote --secret-env OWNER_SEED
+stellar-agent profile enable-protections --profile guarded-remote --check
+stellar-agent approve serve --profile guarded-remote --remote --confirm-remote-exposure
+```
+
+Add the exported credential and reviewed classic cap before that first signature.
+Enrollment precedes trust: only the owner's signature authorizes the credential.
+Enablement rewrites installation bindings and therefore requires re-signing.
+Compare-only check cannot advance a pin; a normal verified policy load such as
+listener startup can advance it before repeating check. The signed public origin
+is independent of the backend port. These offline ceremonies establish no live
+provider or browser acceptance evidence and grant no public runtime write permission.
+
 ## File location and selection
 
 Profile files live one-per-name in the OS-conventional data directory:
@@ -72,12 +124,16 @@ mismatched profile, so the offending field can be read.
 
 Create a new profile file with `stellar-agent profile init` (name resolves
 `--profile` -> `STELLAR_AGENT_PROFILE` -> `default`; testnet,
-`engine = "v1"`). Protected testnet initialization requires
-`--protections mainnet-equivalent --engine noop` and authors schema version 3.
-Protected testnet V1 initialization refuses because installation binding and
-approval-credential enrollment are unavailable. Mainnet requires an explicit `https://`
+`engine = "v1"`). Protected testnet initialization uses
+`--protections mainnet-equivalent` and authors schema version 3.
+Protected testnet V1 initialization authors an actual-chain unsigned draft.
+Classic spending summaries mark draft caps as `planned`, retaining an authored
+integer or planning 10000 when absent. Only a verified integer cap is `signed`;
+unavailable authority or a non-integer verified value reports `unavailable`
+with no cap.
+Enrollment and installation enablement work in both builds; runtime writes remain latched. Mainnet requires an explicit `https://`
 `--rpc-url` and refuses `--protections standard`.
-On `--network mainnet --engine v1`, `init` also writes the unsigned v2 policy
+On a protected V1 profile, `init` also writes the unsigned v2 policy
 body of a spending preset (`--preset`, default `api-day`) to
 `policies/<name>.toml`, after it previews the bounds on stderr. Review that
 body, add recipients to its payment rules with
@@ -236,7 +292,7 @@ secret.
 |-------|------|----------|---------|-------------|
 | `version` | integer | yes | none | Schema version. Must be `3` for a protected testnet profile (`protections = "mainnet-equivalent"`) and `2` for every other valid profile. |
 | `chain_id` | string (CAIP-2) | yes | none | `stellar:testnet` or `stellar:mainnet`. Drives passphrase resolution and the mainnet-write gate. |
-| `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and refuses signing and submission actions with `profile.protected_writes_unavailable`. Not overlayable. |
+| `protections` | string | no | `"standard"` on testnet; `"mainnet-equivalent"` on mainnet | Protection level: `"standard"` or `"mainnet-equivalent"`. Mainnet refuses `"standard"`. Testnet with `"mainnet-equivalent"` requires `version = 3`, refuses standard-testnet overlays, loads only with `--profile`, and refuses runtime signing and submission actions with `profile.protected_writes_unavailable`. Not overlayable. |
 | `rpc_url` | string (URL) | on mainnet | testnet endpoint | Profile endpoint used by transaction commands. Omitted testnet values use `https://soroban-testnet.stellar.org`. Mainnet has no default endpoint, so a mainnet profile must set this field. Follows the endpoint rule in [Loader source order](#loader-source-order): `http` or `https`, and on protected profiles `https` with no username or password. Mainnet and protected testnet profiles refuse endpoint flags and overlays. `[providers.primary]` names its operator and host and can name a keyring credential for this endpoint. |
 | `network_passphrase` | string | resolved | from `chain_id` | The Stellar network passphrase. Resolved from `chain_id`; not overridable from the TOML or overlays. Surfaced for callers. |
 
@@ -1143,7 +1199,7 @@ The signed origin and certificate pin admit mainnet and protected Stellar Testne
 Preparation validates stored scope, profile identity, enabled RP configuration and current policy before TLS provisioning.
 Prepared remote serving repeats admission and checks the actual TLS bytes before binding; standalone one-shot presence retains its admitted configuration through preparation and startup.
 Validated backend overrides do not change the signed public origin. Signed counters use the canonical profile store.
-Running listeners refuse scope, RP, origin or pin drift. Protected-testnet remote CLI provisioning and serving remain unavailable, and runtime writes remain latched.
+Running listeners refuse scope, RP, origin or pin drift. Protected-testnet remote CLI provisioning and serving use signed admission in both builds; runtime writes remain latched.
 The origin's host is the relying-party ID; the profile's `rp_id` must match it.
 Configure `enabled = true`, `cert_path` and `key_path` in `[remote_approval]`.
 Use absolute paths for both TLS files.

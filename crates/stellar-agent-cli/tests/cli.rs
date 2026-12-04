@@ -2,6 +2,8 @@
 
 #[path = "../src/common/approval_fixture.rs"]
 mod approval_fixture;
+#[path = "../src/common/remote_consent_fixture.rs"]
+mod remote_consent_fixture;
 
 #[path = "cli/unified_dispatch.rs"]
 mod unified_dispatch;

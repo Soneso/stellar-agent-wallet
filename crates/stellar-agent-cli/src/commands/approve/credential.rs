@@ -1,5 +1,5 @@
 //! `stellar-agent approve credential enroll`: enrolls a WebAuthn approval
-//! credential for the owner-signed mainnet policy.
+//! credential for an owner-signed protected policy.
 //!
 //! Without `--origin-from` the command runs the loopback registration
 //! ceremony of `stellar_agent_approval_ui::operator_enroll` for
@@ -24,14 +24,14 @@
 //! In both modes the operator types the page's confirmation code at this
 //! terminal before the deadline. The command then prints one success envelope
 //! with the RP ID, the credential ID, the P-256 public key, its fingerprint and the
-//! inline-table entry for `mainnet.approval_credentials`. It writes nothing:
+//! inline-table entry for the policy's `approval_credentials`. It writes nothing:
 //! no profile, policy, keyring entry or operator credential store changes,
-//! and the label stays on the page. The credential approves mainnet consent
+//! and the label stays on the page. The credential approves protected consent
 //! only after the owner adds the entry to the policy and signs it with
 //! `profile sign-policy`.
 //!
-//! The profile must be a persisted mainnet profile; neither an enabled
-//! installation nor an existing mainnet policy is required, so a credential
+//! The profile must be a persisted protected profile; neither an enabled
+//! installation nor an existing policy is required, so a credential
 //! can be enrolled before the owner writes the policy that lists it.
 
 use std::io;
@@ -52,8 +52,7 @@ use stellar_agent_core::approval::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCreden
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{ApprovalFailure, WalletError};
 use stellar_agent_core::policy::PolicyError;
-use stellar_agent_core::policy::v1::approval_origin::{ApprovalOrigin, validate_bootstrap};
-use stellar_agent_core::policy::v1::loader::validate_unsigned_policy;
+use stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin;
 use stellar_agent_core::profile::ResolvedProfileName;
 
 use super::operator::print_confirmation_prompt;
@@ -64,10 +63,16 @@ use crate::common::served_pages::page_identity_for;
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
 use crate::common::{display_available, interrupted, validate_path_component_ascii_safe};
 
-/// The note printed on stderr after a successful enrollment.
-const POLICY_NOTE: &str = "Add this approval credential to mainnet.approval_credentials in the \
-                           policy file, review the key, then run profile sign-policy. \
-                           Enrollment alone grants no approval authority.";
+/// Guidance names the authored table, or both accepted spellings for first enrollment.
+fn policy_note(table: Option<&str>) -> String {
+    let target = table.map_or_else(
+        || "[protections].approval_credentials (legacy [mainnet].approval_credentials is also accepted)".to_owned(),
+        |table| format!("[{table}].approval_credentials"),
+    );
+    format!(
+        "Add this approval credential to {target} in the policy file, review the key, then run profile sign-policy. Enrollment alone grants no approval authority."
+    )
+}
 
 /// The refusals of the command, as `(code, message)`.
 const TTY_REQUIRED: (&str, &str) = (
@@ -77,7 +82,7 @@ const TTY_REQUIRED: (&str, &str) = (
 );
 const PROFILE_REQUIRED: (&str, &str) = (
     "approve.credential_enroll_profile_required",
-    "Approval credential enrollment requires a persisted mainnet profile selected with --profile.",
+    "Approval credential enrollment requires a persisted protected profile selected with --profile.",
 );
 const CONFIRMATION_MISMATCH: (&str, &str) = (
     "approve.credential_enroll_confirmation_mismatch",
@@ -120,13 +125,13 @@ pub struct CredentialArgs {
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 pub enum CredentialSubcommand {
-    /// Enroll a WebAuthn approval credential for the owner-signed mainnet
+    /// Enroll a WebAuthn approval credential for the owner-signed protected
     /// policy.
     ///
     /// Runs a local browser ceremony, or with `--origin-from` an HTTPS
     /// ceremony at the signed approval origin. Prints the credential's entry
-    /// for `mainnet.approval_credentials` after you type the code the page
-    /// shows. Writes nothing: the credential approves mainnet consent
+    /// for the policy's approval_credentials after you type the code the page
+    /// shows. Writes nothing: the credential approves protected consent
     /// only after the owner adds the entry and signs the policy.
     Enroll(EnrollApprovalCredentialArgs),
 }
@@ -138,7 +143,7 @@ pub struct EnrollApprovalCredentialArgs {
     /// Print the local ceremony URL for the operator to open.
     #[arg(long)]
     pub open_by_operator: bool,
-    /// The persisted mainnet profile the credential is for.
+    /// The persisted protected profile the credential is for.
     #[arg(long = "profile", value_name = "NAME")]
     pub profile: String,
 
@@ -184,9 +189,13 @@ impl CredentialArgs {
 pub async fn dispatch(args: CredentialArgs) -> i32 {
     match args.subcommand {
         CredentialSubcommand::Enroll(args) => {
-            run_enroll(args, print_enrollment_code, tokio::signal::ctrl_c(), || {
-                read_line_from_terminal("operator-enroll-code")
-            })
+            run_enroll(
+                args,
+                print_enrollment_code,
+                tokio::signal::ctrl_c(),
+                || read_line_from_terminal("operator-enroll-code"),
+                private_open::browser_opener,
+            )
             .await
         }
     }
@@ -205,6 +214,7 @@ async fn run_enroll<Code>(
     on_code: impl FnOnce(&str),
     interrupt: impl Future<Output = io::Result<()>>,
     read_code: impl FnOnce() -> Code,
+    opener: impl FnOnce(&str) -> io::Result<()>,
 ) -> i32
 where
     Code: Future<Output = io::Result<Option<String>>>,
@@ -219,7 +229,7 @@ where
     }
     let resolved = ResolvedProfileName::from_flag(args.profile.clone());
     let profile = match load_profile_reconciled(&resolved) {
-        Ok(profile) if profile.chain_id.is_mainnet() => profile,
+        Ok(profile) if profile.protection_requirements().is_protected() => profile,
         Ok(_) => return refuse(PROFILE_REQUIRED),
         Err(error) if error.requires_refusal() => {
             render_json(&Envelope::<()>::err(&error.to_wallet_error()));
@@ -238,11 +248,21 @@ where
         return 1;
     }
     let page_identity = page_identity_for(&profile);
+    let table = stellar_agent_core::profile::loader::default_policy_dir()
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join(format!("{}.toml", args.profile))).ok())
+        .and_then(|body| body.parse::<toml_edit::DocumentMut>().ok())
+        .and_then(|body| {
+            stellar_agent_core::policy::v1::schema::protections_table_key(&body)
+                .ok()
+                .flatten()
+        });
     if !args.open_by_operator && !display_available() {
         return report(
             EnrollmentEnd::BrowserRequired,
             &args.profile,
             MAINNET_APPROVAL_RP_ID,
+            table,
         );
     }
     let handle = match start_mainnet_approval_enroll(
@@ -262,16 +282,20 @@ where
         }
     };
     print_startup(&args.profile, args.open_by_operator);
+    #[cfg(test)]
+    tests::LOCAL_READY.with(|slot| {
+        *slot.borrow_mut() = Some((handle.local_addr(), handle.bootstrap_token_hex().to_owned()));
+    });
     let end = enroll_until_done(
         handle,
         args.open_by_operator.into(),
-        private_open::browser_opener,
+        opener,
         Duration::from_secs(args.timeout_seconds),
         interrupt,
         read_code,
     )
     .await;
-    report(end, &args.profile, MAINNET_APPROVAL_RP_ID)
+    report(end, &args.profile, MAINNET_APPROVAL_RP_ID, table)
 }
 
 /// Runs the enrollment at the signed origin of the unsigned body at `path`.
@@ -289,7 +313,7 @@ async fn run_signed<Code>(
 where
     Code: Future<Output = io::Result<Option<String>>>,
 {
-    let (origin, pin) = match signed_origin_from(path, &args.profile, &profile.network_passphrase) {
+    let (origin, pin, table) = match signed_origin_from(path, &args.profile, &profile) {
         Ok(found) => found,
         Err(envelope) => {
             render_json(&envelope);
@@ -321,7 +345,7 @@ where
         read_code,
     )
     .await;
-    report(end, &args.profile, &rp_id)
+    report(end, &args.profile, &rp_id, Some(table))
 }
 
 /// The opener of the signed branch, which launches no browser.
@@ -333,14 +357,14 @@ fn refuse_opener(_url: &str) -> io::Result<()> {
 
 /// The origin and the pin of the unsigned policy body at `path`.
 ///
-/// The body passes the unsigned policy checks for `profile_name` and
-/// `passphrase`, then the bootstrap checks of its `[protections]` or `[mainnet]`
+/// The body passes the unsigned policy checks for `profile_name` and the
+/// profile's passphrase, then bootstrap checks of its `[protections]` or `[mainnet]`
 /// table. No signature, credential or installed policy plays a part.
 fn signed_origin_from(
     path: &Path,
     profile_name: &str,
-    passphrase: &str,
-) -> Result<(ApprovalOrigin, [u8; 32]), Envelope<()>> {
+    profile: &stellar_agent_core::profile::schema::Profile,
+) -> Result<(ApprovalOrigin, [u8; 32], &'static str), Envelope<()>> {
     let policy_refusal =
         |error: &PolicyError| Envelope::<()>::err_raw(error.wire_code(), error.to_string());
     let body = std::fs::read_to_string(path).map_err(|_| {
@@ -348,19 +372,16 @@ fn signed_origin_from(
             detail: "the --origin-from file cannot be read".to_owned(),
         })
     })?;
-    validate_unsigned_policy(&body, profile_name, passphrase).map_err(|e| policy_refusal(&e))?;
-    let doc = body
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| policy_refusal(&PolicyError::toml_syntax(&body, &e)))?;
+    let checked = crate::commands::profile::policy_check::validate_bootstrap_policy(
+        &body,
+        profile_name,
+        profile,
+    )
+    .map_err(|e| policy_refusal(&e))?;
     let missing = || Envelope::<()>::err_raw(ORIGIN_MISSING.0, ORIGIN_MISSING.1);
-    let table = stellar_agent_core::policy::v1::schema::protections_item(&doc)
-        .map_err(|e| policy_refusal(&e))?
-        .and_then(toml_edit::Item::as_table_like)
-        .ok_or_else(missing)?;
-    match validate_bootstrap(table) {
-        Ok((Some(origin), Some(pin))) => Ok((origin, pin)),
-        Ok(_) => Err(missing()),
-        Err(error) => Err(policy_refusal(&error)),
+    match (checked.origin, checked.pin, checked.table) {
+        (Some(origin), Some(pin), Some(table)) => Ok((origin, pin, table)),
+        _ => Err(missing()),
     }
 }
 
@@ -582,7 +603,7 @@ struct EnrolledCredential {
 
 /// Renders how the enrollment ends and returns the exit code. `rp_id` is
 /// the RP the credential is registered for.
-fn report(end: EnrollmentEnd, profile: &str, rp_id: &str) -> i32 {
+fn report(end: EnrollmentEnd, profile: &str, rp_id: &str, table: Option<&str>) -> i32 {
     match end {
         EnrollmentEnd::Exported(credential) => {
             render_json(&Envelope::ok(EnrolledCredential {
@@ -593,7 +614,7 @@ fn report(end: EnrollmentEnd, profile: &str, rp_id: &str) -> i32 {
                 credential_fingerprint: credential.fingerprint(),
                 policy_entry_toml: credential.policy_entry_toml(),
             }));
-            print_note(POLICY_NOTE);
+            print_note(&policy_note(table));
             0
         }
         EnrollmentEnd::BrowserRequired => {
@@ -675,11 +696,144 @@ pub(crate) mod tests {
     use super::*;
     use crate::common::private_open::handoff_probe::HandoffProbe;
 
+    thread_local! {
+        pub(super) static LOCAL_READY: std::cell::RefCell<Option<(std::net::SocketAddr, String)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Registers the fixture authenticator through the command and confirms its public export.
+    pub(crate) async fn enroll_profile(
+        name: &str,
+        profile: &mut stellar_agent_core::profile::Profile,
+        remote: bool,
+    ) -> serde_json::Value {
+        enroll_profile_with_mode(name, profile, remote, false).await
+    }
+
+    async fn enroll_profile_with_mode(
+        name: &str,
+        profile: &mut stellar_agent_core::profile::Profile,
+        remote: bool,
+        private: bool,
+    ) -> serde_json::Value {
+        use stellar_agent_core::approval::mainnet_fixtures::{SIGNED_ORIGIN, SIGNED_RP_ID};
+        use stellar_agent_test_support::webauthn::{FIXTURE_CREDENTIAL_ID, FIXTURE_SEED};
+        let _tty = crate::common::tty::tests::test_tty(true, true);
+        let directory = stellar_agent_core::profile::loader::default_profile_dir().unwrap();
+        let policy_path = stellar_agent_core::profile::loader::default_policy_dir()
+            .unwrap()
+            .join(format!("{name}.toml"));
+        let leaf = stellar_agent_approval_remote::signed_origin_test_leaf(SIGNED_RP_ID);
+        let bind = if remote {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let bind = socket.local_addr().unwrap();
+            let cert = directory.join("test-leaf.pem");
+            let key = directory.join("test-leaf-private.pem");
+            std::fs::write(&cert, leaf.chain_pem()).unwrap();
+            std::fs::write(&key, &leaf.key_pem).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            profile.remote_approval = Some(serde_json::from_value(serde_json::json!({
+                "enabled": true, "bind": bind.to_string(), "rp_id": SIGNED_RP_ID, "cert_path":cert, "key_path":key
+            })).unwrap());
+            stellar_agent_core::profile::loader::save_to_dir(name, profile, &directory).unwrap();
+            let mut doc: toml_edit::DocumentMut = std::fs::read_to_string(&policy_path)
+                .unwrap()
+                .parse()
+                .unwrap();
+            doc["protections"]["approval_origin"] = toml_edit::value(SIGNED_ORIGIN);
+            doc["protections"]["approval_cert_spki_sha256"] =
+                toml_edit::value(stellar_agent_core::hex::encode(&leaf.pin));
+            std::fs::write(&policy_path, doc.to_string()).unwrap();
+            Some(bind)
+        } else {
+            None
+        };
+        LOCAL_READY.with(|slot| slot.borrow_mut().take());
+        let mut argv = vec!["prog", "--profile", name];
+        if remote {
+            argv.extend(["--origin-from", policy_path.to_str().unwrap()]);
+        } else if !private {
+            argv.push("--open-by-operator");
+        }
+        let args = Wrap::try_parse_from(argv).unwrap().args;
+        let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
+        let (typed_tx, typed_rx) = tokio::sync::oneshot::channel::<String>();
+        let probe = HandoffProbe::default();
+        let ceremony = super::run_enroll(
+            args,
+            |code| {
+                let _ = code_tx.send(code.to_owned());
+            },
+            std::future::pending(),
+            || async { Ok(Some(typed_rx.await.unwrap())) },
+            probe.opener(Ok(())),
+        );
+        let driver = async {
+            let registrar = SoftwareRegistrar::new(FIXTURE_SEED, FIXTURE_CREDENTIAL_ID.to_vec())
+                .with_rp_id(if remote { SIGNED_RP_ID } else { "localhost" });
+            let client = if let Some(bind) = bind {
+                EnrollmentClient::connect_signed_with_headers(
+                    bind,
+                    SIGNED_ORIGIN,
+                    &leaf.cert_pem,
+                    &code_rx.await.unwrap(),
+                    &[],
+                )
+                .await
+                .unwrap()
+            } else {
+                let ready = loop {
+                    if let Some(ready) = LOCAL_READY.with(|slot| slot.borrow_mut().take()) {
+                        break ready;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                EnrollmentClient::connect(ready.0, &ready.1).await.unwrap()
+            };
+            let (reply, builder) = client
+                .register_response(&registrar, "fixture passkey")
+                .await
+                .unwrap();
+            assert_eq!(reply.status, 200);
+            typed_tx
+                .send(builder.confirmation_code_for(EnrollmentPurpose::MainnetApproval))
+                .unwrap();
+        };
+        crate::common::render::take_rendered_for_test();
+        tokio::pin!(ceremony, driver);
+        let exit = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! { exit = &mut ceremony => exit, () = &mut driver => ceremony.await }
+        })
+        .await
+        .unwrap();
+        let output = crate::common::render::take_rendered_for_test();
+        assert_eq!(exit, 0, "{output:?}");
+        if private {
+            assert_eq!(probe.launched().len(), 1);
+            let file = probe.redirect_file();
+            assert!(!file.exists() && !file.parent().unwrap().exists());
+        } else {
+            assert!(probe.launched().is_empty());
+        }
+        assert_eq!(
+            output[0]["data"]["credential_id_b64url"],
+            stellar_agent_test_support::webauthn::fixture_authenticator().credential_id_b64url()
+        );
+        output[0]["data"].clone()
+    }
+
     /// The command as `dispatch` runs it, with the terminal and Ctrl-C.
     async fn run_enroll(args: EnrollApprovalCredentialArgs) -> i32 {
-        super::run_enroll(args, print_enrollment_code, tokio::signal::ctrl_c(), || {
-            read_line_from_terminal("operator-enroll-code")
-        })
+        super::run_enroll(
+            args,
+            print_enrollment_code,
+            tokio::signal::ctrl_c(),
+            || read_line_from_terminal("operator-enroll-code"),
+            private_open::browser_opener,
+        )
         .await
     }
 
@@ -860,6 +1014,49 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn protected_private_enrollment_exports_without_disclosing_url() {
+        if let Some((_stdout, stderr)) = crate::common::test_support::capture(
+            "protected_private_enrollment_exports_without_disclosing_url",
+        ) {
+            assert!(!stderr.contains("http://") && !stderr.contains("Open this URL"));
+            assert!(stderr.contains("[protections].approval_credentials"));
+            assert!(stderr.contains("legacy [mainnet].approval_credentials"));
+            return;
+        }
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let _display = crate::common::test_support::EnvGuard::set("DISPLAY".to_owned(), ":0");
+        let mut profile = stellar_agent_core::profile::Profile::builder_testnet_named(
+            "private-enroll",
+            "s",
+            "a",
+            "n",
+            "a",
+        )
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .build();
+        stellar_agent_core::profile::loader::save_to_dir(
+            "private-enroll",
+            &profile,
+            &sandbox.path().join("profiles"),
+        )
+        .unwrap();
+        let before = tree(sandbox.path());
+        let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
+        let data = enroll_profile_with_mode("private-enroll", &mut profile, false, true).await;
+        let credential = MainnetApprovalCredential::from_encoded(
+            data["credential_id_b64url"].as_str().unwrap(),
+            data["public_key_sec1_b64url"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["policy_entry_toml"], credential.policy_entry_toml());
+        assert_eq!(tree(sandbox.path()), before);
+        assert!(mutations.mutations().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn credential_open_by_operator_prints_url_once() {
         use crate::common::test_support::{assert_url_output, capture};
         if let Some((stdout, stderr)) = capture("credential_open_by_operator_prints_url_once") {
@@ -918,6 +1115,10 @@ pub(crate) mod tests {
             stderr = stderr
                 .replace(token, "{token}")
                 .replace(&format!("localhost:{port}"), "localhost:{port}");
+            let note = policy_note(None);
+            assert!(stderr.contains(&note), "{stderr}");
+            // Assert table guidance separately from the remaining transcript bytes.
+            stderr = stderr.replace(&note, "Add this approval credential to mainnet.approval_credentials in the policy file, review the key, then run profile sign-policy. Enrollment alone grants no approval authority.");
             let transcript = format!(
                 "{}\n--- stderr\n{stderr}",
                 without_request_ids(&stdout.join("\n"))
@@ -1116,7 +1317,7 @@ pub(crate) mod tests {
     /// The rendered envelope of `end`, with the exit code.
     fn rendered(end: EnrollmentEnd) -> (i32, serde_json::Value) {
         crate::common::render::take_rendered_for_test();
-        let code = report(end, "main", MAINNET_APPROVAL_RP_ID);
+        let code = report(end, "main", MAINNET_APPROVAL_RP_ID, None);
         let mut rendered = crate::common::render::take_rendered_for_test();
         assert_eq!(rendered.len(), 1, "{rendered:?}");
         (code, rendered.remove(0))

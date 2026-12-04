@@ -408,10 +408,10 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `policy.state_lock_io` | The lock cannot be opened. The detail identifies the I/O failure. |
 | `policy.mainnet_minimum_unmet` | A protected version 2 policy with a protections table fails a named minimum requirement, in either build. |
 | `policy.pin_unusable` | The installation pin cannot be read or is malformed. |
-| `profile.mainnet_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, or `nonce_digest`. |
+| `profile.mainnet_enablement_invalid` | The message names the failed binding: `mainnet_table`, `profile`, `source`, `default`, `on_disk`, `chain_id`, `on_disk_host`, `merged_host`, `on_disk_oracle_host`, `merged_oracle_host`, `oracle_provider`, or `nonce_digest`. |
 | `profile.enable_mainnet_profile_flag_required` | Supply an explicit `--profile`. |
 | `profile.enable_mainnet_default_refused` | Select a dedicated profile whose name is not `default`. |
-| `profile.enable_mainnet_not_mainnet` | Select a mainnet profile. |
+| `profile.enable_mainnet_not_mainnet` | Select a protected profile with an explicit nondefault name. |
 | `profile.enable_mainnet_precondition` | A ceremony prerequisite or effect failed. The message names the failed check with its accepted form or cause, or carries the underlying error text. |
 | `profile.mainnet_oracle_required` | The mainnet profile sets no `oracle_provider_url`. Enablement refuses before any keyring read, and every mainnet write before any signature; the MCP server applies an oracle change from its next start, where a removed oracle fails the enablement with `on_disk_oracle_host`. Set `oracle_provider_url` and its `providers.oracle` record in the profile file. |
 | `profile.enable_mainnet_nonce_exists` | Use `--rotate` to replace the installation nonce. |
@@ -436,7 +436,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.presence_policy_busy` | `approval.presence_policy_busy` means the required policy-state lock stays busy; the listener returns retriable HTTP 503 `store_busy`; retry the operation. |
 | `approval.listener_policy_stale` | The approval listener serves an earlier owner-signed protected policy; restart it under the current policy. |
 | `approval.origin_signed_remote` | The owner-signed policy serves protected consent at its approval origin; approve there. |
-| `approval.mainnet_remote_unsupported` | Remote mainnet approval requires a signed approval origin. |
+| `approval.mainnet_remote_unsupported` | Protected remote approval requires a signed approval origin. |
 | `approve.remote_tls_unavailable` | Configure both TLS paths and a readable, matching PEM pair; the message names the field. |
 | `approval.cert_pin_mismatch` | The served leaf key differs from the policy's SPKI pin. |
 | `approval.origin_profile_mismatch` | The profile RP differs from the signed origin's host. |
@@ -916,7 +916,7 @@ the operator. A running MCP server applies a halt from its next call.
 |---|---|---|
 | `profile.halted` | The operator halted the profile. The message names the halt time, the operator's reason, and the resume command. The call was refused before any call-time keyring access, signer read, policy evaluation, or network request; nothing was signed, reserved, or sent. Read-only tools, the resources, and read-only commands keep working. | Stop. Do not retry, do not switch to another profile, and never run `profile resume` yourself. Report the message to the operator; the halt stays until the operator lifts it. |
 | `profile.halt_unreadable` | The data root cannot be resolved, or a halt marker exists but cannot be read: a directory at its path, a file without read permission, or malformed or oversized content. The stop fails closed, so the same actions refuse as under `profile.halted`. | Stop and report the message to the operator. Restore data-directory resolution if it failed. `stellar-agent profile resume <name>` refuses an unreadable marker too, so the operator repairs the file or removes the marker path by hand. |
-| `profile.protected_writes_unavailable` | The profile selects `protections = "mainnet-equivalent"` on testnet (schema version 3). After applicable structural, build, and CLI endpoint checks, every CLI verb that signs or submits and every MCP tool that is not read-only refuses after the halt check before any signer read or network request. Read-only tools and resources keep answering. | Stop and report the message to the operator. Do not retry under another profile. |
+| `profile.protected_writes_unavailable` | The profile selects `protections = "mainnet-equivalent"` on testnet (schema version 3). After applicable structural, build, and CLI endpoint checks, every runtime CLI verb that signs or submits and every MCP tool that is not read-only refuses after the halt check before any signer read or network request. Read-only tools and resources keep answering. | Stop and report the message to the operator. Do not retry under another profile. |
 | `validation.reason_invalid` | `profile halt --reason` holds more than 128 characters or a control character. Nothing changed. A blank reason reports `validation.reason_empty`. | Operator-side: shorten the reason or drop the control character. |
 | `io.halt_marker` | `profile halt` could not write the marker, and the profile's halt state is what it was before the command. Or `profile resume` recorded its `profile_resumed` row and could not remove the marker, and the profile stays halted. | Operator-side: check the permissions of the data directory's `profiles` folder, then run the command again. |
 

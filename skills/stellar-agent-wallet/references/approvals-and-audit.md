@@ -69,7 +69,7 @@ platform. See the
 - The `profile`, `credentials`, `approve`, and `audit` groups operate only on
   local state (TOML files and platform-keyring entries). None submits a
   transaction. Profile selection and enablement enforce explicit-selection and
-  mainnet-specific prerequisites.
+  protection-specific prerequisites.
 
 ## The policy engine
 
@@ -101,7 +101,7 @@ a mismatched subject. MCP reports failed approval proofs as
 Without a signed approval origin, mainnet and protected Stellar Testnet profiles use the localhost passkey page for local consent.
 Both builds support this consent without granting transaction-signing authority.
 Protected-testnet signing and submission remain unavailable.
-Protected-testnet remote selection refuses with `approval.mainnet_remote_unsupported`, including a verified policy with a signed origin.
+Protected-testnet remote selection uses the verified current policy's signed origin and the shared protected remote admission checks.
 Mainnet signed-origin consent retains its HTTPS listener.
 Without a display, local protected consent refuses unless `--open-by-operator` prints the URL once without invoking an opener.
 Local protected consent refuses `--yes` and `--no-open`. Mainnet remote consent requires a signed approval origin.

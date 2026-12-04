@@ -5420,6 +5420,14 @@ mod tests {
         let mut profile = f.profile.clone();
         if !other_name {
             profile.rpc_url = "https://other.example.invalid".into();
+            profile
+                .providers
+                .as_mut()
+                .unwrap()
+                .primary
+                .as_mut()
+                .unwrap()
+                .host = "other.example.invalid".into();
         }
         let policy = f.alternate_policy(
             |doc| {

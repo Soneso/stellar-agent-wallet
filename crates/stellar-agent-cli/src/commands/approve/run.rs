@@ -494,7 +494,6 @@ async fn approve_mainnet(
     let authority = MainnetApprovalAuthority::for_profile(&context.profile_name)?;
     let current = authority.load_current()?;
     context.check_policy(&current)?;
-    crate::common::mainnet_presence::refuse_testnet_remote(&current)?;
     let intent =
         crate::common::mainnet_presence::stored_intent(entry, &context.profile_name, &current)?;
     if let Some(intent) = intent.as_ref() {
@@ -769,7 +768,6 @@ fn recover_durable_consent(
     let admission = authority.admit()?;
     let current = authority.load_admitted(&admission)?;
     context.check_policy(&current)?;
-    crate::common::mainnet_presence::refuse_testnet_remote(&current)?;
     let intent =
         crate::common::mainnet_presence::stored_intent(&entry, &context.profile_name, &current)?;
     let store = open_with_retry(store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
@@ -5391,19 +5389,34 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn protected_testnet_signed_origin_refuses_before_ceremony() {
+    async fn protected_testnet_signed_origin_requires_remote_configuration() {
         if let Some((_stdout, stderr)) = crate::common::test_support::capture(
-            "protected_testnet_signed_origin_refuses_before_ceremony",
+            "protected_testnet_signed_origin_requires_remote_configuration",
         ) {
-            assert!(!stderr.contains(crate::common::mainnet_confirm::SIGNED_CONSENT_LINE));
+            assert_eq!(
+                stderr
+                    .matches(crate::common::mainnet_confirm::SIGNED_CONSENT_LINE)
+                    .count(),
+                1
+            );
             assert!(!stderr.contains(crate::common::mainnet_confirm::CONSENT_LINE));
-            assert!(!stderr.contains("http"));
             return;
         }
         use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
         let mut fixture = MainnetConsentFixture::on_chain(
             "remote-refusal",
             stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        let key = &fixture.profile().audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
+            .unwrap();
+        drop(
+            crate::commands::smart_account::common::open_audit_writer(
+                fixture.profile(),
+                crate::common::profile_access::ProfileOrigin::Persisted,
+                fixture.name(),
+            )
+            .unwrap(),
         );
         fixture.sign_signed_origin_policy(
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
@@ -5412,6 +5425,17 @@ mod tests {
         let entry = fixture.payment(DEFAULT_TTL_MS);
         park(&fixture, &entry);
         let before = std::fs::read(fixture.store_path()).unwrap();
+        crate::commands::smart_account::common::open_audit_writer(
+            fixture.profile(),
+            crate::common::profile_access::ProfileOrigin::Persisted,
+            fixture.name(),
+        )
+        .unwrap()
+        .0
+        .lock()
+        .unwrap()
+        .initialize_consent_evidence()
+        .unwrap();
         for operator in [false, true] {
             crate::common::render::take_rendered_for_test();
             let code = run(RunArgs {
@@ -5428,7 +5452,7 @@ mod tests {
                 if operator {
                     "approval.origin_signed_remote"
                 } else {
-                    "approval.mainnet_remote_unsupported"
+                    "approval.remote_authorization_unavailable"
                 }
             );
             assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
@@ -5437,7 +5461,7 @@ mod tests {
         assert!(
             crate::commands::profile::policy_check::guard_operator_open(fixture.name(), profile)
                 .is_err(),
-            "enrollment stays mainnet only"
+            "a declared signed origin refuses local enrollment"
         );
     }
 

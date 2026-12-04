@@ -53,6 +53,10 @@ struct SignedSetup {
 
 impl SignedSetup {
     fn new(origin: &str) -> Self {
+        Self::on_chain(origin, stellar_agent_core::profile::caip2::Caip2::Mainnet)
+    }
+
+    fn on_chain(origin: &str, chain: stellar_agent_core::profile::caip2::Caip2) -> Self {
         let files = tempfile::tempdir().unwrap();
         let leaf = pinned_leaf(SIGNED_RP_ID);
         let cert = files.path().join("cert.pem");
@@ -69,6 +73,12 @@ impl SignedSetup {
             .local_addr()
             .unwrap();
         let mut fixture = MainnetConsentFixture::with_profile("main", |profile| {
+            let mut value = serde_json::to_value(&*profile).unwrap();
+            value["chain_id"] = chain.caip2_str().into();
+            value["network_passphrase"] = chain.network_passphrase().into();
+            value["protections"] = "mainnet-equivalent".into();
+            value["version"] = if chain.is_mainnet() { 2 } else { 3 }.into();
+            *profile = serde_json::from_value(value).unwrap();
             profile.remote_approval = Some(
                 serde_json::from_value(serde_json::json!({
                     "enabled": true, "bind": bind.to_string(), "rp_id": SIGNED_RP_ID,
@@ -100,7 +110,12 @@ impl SignedSetup {
             &[],
             Some((&self.origin, &self.leaf.pin)),
         );
+        let body = body.replace(
+            "stellar:mainnet",
+            self.fixture.profile().chain_id.caip2_str(),
+        );
         let mut doc: toml_edit::DocumentMut = body.parse().unwrap();
+        doc["mainnet"]["chain"] = toml_edit::value(self.fixture.profile().chain_id.caip2_str());
         doc["mainnet"]
             .as_table_mut()
             .unwrap()
@@ -331,7 +346,7 @@ async fn signed_run(
         Duration::from_secs(60),
         capture_enroll_output(async {
             tokio::join!(
-                super::run_enroll(args, on_code, interrupt, read_code),
+                super::run_enroll(args, on_code, interrupt, read_code, refuse_opener),
                 driver
             )
         }),
@@ -593,9 +608,13 @@ async fn signed_run_held(setup: &SignedSetup, args: EnrollApprovalCredentialArgs
         let _ = code_tx.send(code.to_owned());
     };
     let ((exit, code), rendered, logs) = capture_enroll_output(async {
-        let exit = super::run_enroll(args, on_code, std::future::pending(), || async {
-            panic!("no prompt after a startup refusal")
-        })
+        let exit = super::run_enroll(
+            args,
+            on_code,
+            std::future::pending(),
+            || async { panic!("no prompt after a startup refusal") },
+            refuse_opener,
+        )
         .await;
         (exit, code_rx.await.ok())
     })
@@ -622,8 +641,7 @@ async fn signed_run_held(setup: &SignedSetup, args: EnrollApprovalCredentialArgs
 async fn origin_from_enrollment_url_carries_no_secret() {
     let setup = SignedSetup::new(SIGNED_NONDEFAULT);
     let path = setup.write_body(&setup.body());
-    let (origin, pin) =
-        signed_origin_from(&path, "main", &setup.fixture.profile().network_passphrase).unwrap();
+    let (origin, pin, _) = signed_origin_from(&path, "main", setup.fixture.profile()).unwrap();
     let config = SignedEnrollmentConfig::new(
         "main",
         setup.fixture.profile().clone(),
@@ -1097,8 +1115,7 @@ async fn origin_from_accepts_wrapper_argv() {
 
     let setup = SignedSetup::new(SIGNED_NONDEFAULT);
     let path = setup.write_body(&setup.body());
-    let (origin, pin) =
-        signed_origin_from(&path, "main", &setup.fixture.profile().network_passphrase).unwrap();
+    let (origin, pin, _) = signed_origin_from(&path, "main", setup.fixture.profile()).unwrap();
     let handle = start_signed_enrollment(
         SignedEnrollmentConfig::new(
             "main",
@@ -1226,8 +1243,7 @@ async fn origin_from_prints_the_code_once_and_logs_it_nowhere() {
 /// shared ceremony loop ends unavailable. The handle's `Debug` output is
 /// checked for the code before the ceremony starts.
 async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedRun {
-    let (origin, pin) =
-        signed_origin_from(path, "main", &setup.fixture.profile().network_passphrase).unwrap();
+    let (origin, pin, _) = signed_origin_from(path, "main", setup.fixture.profile()).unwrap();
     let config = SignedEnrollmentConfig::new(
         "main",
         setup.fixture.profile().clone(),
@@ -1271,7 +1287,7 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         );
         assert!(matches!(end, EnrollmentEnd::Unavailable), "{end:?}");
         crate::common::test_support::assert_listeners_stopped(&tasks, 1);
-        (report(end, "main", SIGNED_RP_ID), code)
+        (report(end, "main", SIGNED_RP_ID, None), code)
     })
     .await;
     assert_eq!(exit, 1);
@@ -1291,23 +1307,67 @@ fn signed_origin_from_accepts_protections_table_alias() {
     let setup = SignedSetup::new(SIGNED_NONDEFAULT);
     let legacy_body = setup.body();
     let legacy_path = setup.write_body(&legacy_body);
-    let legacy = signed_origin_from(
-        &legacy_path,
-        "main",
-        &setup.fixture.profile().network_passphrase,
-    )
-    .unwrap();
+    let legacy = signed_origin_from(&legacy_path, "main", setup.fixture.profile()).unwrap();
 
     let mut alias_doc = legacy_body.parse::<toml_edit::DocumentMut>().unwrap();
     let table = alias_doc.remove("mainnet").unwrap();
     alias_doc.insert("protections", table);
     let alias_path = setup.write_body(&alias_doc.to_string());
-    let alias = signed_origin_from(
-        &alias_path,
-        "main",
-        &setup.fixture.profile().network_passphrase,
-    )
-    .unwrap();
+    let alias = signed_origin_from(&alias_path, "main", setup.fixture.profile()).unwrap();
 
-    assert_eq!(alias, legacy);
+    assert_eq!((&alias.0, alias.1), (&legacy.0, legacy.1));
+    assert_eq!(alias.2, "protections");
+    assert_eq!(legacy.2, "mainnet");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn protected_credential_enrollment_exports_only_confirmed_public_key() {
+    if let Some((_stdout, stderr)) = crate::common::test_support::capture(
+        "protected_credential_enrollment_exports_only_confirmed_public_key",
+    ) {
+        for alias in ["mainnet", "protections"] {
+            assert_eq!(stderr.matches(&format!("Add this approval credential to [{alias}].approval_credentials in the policy file")).count(), 1, "{stderr}");
+        }
+        assert!(
+            !stderr.contains("legacy [mainnet]"),
+            "an available body must select its table"
+        );
+        return;
+    }
+    let _tty = crate::common::tty::tests::test_tty(true, true);
+    let setup = SignedSetup::on_chain(
+        SIGNED_NONDEFAULT,
+        stellar_agent_core::profile::caip2::Caip2::Testnet,
+    );
+    for alias in ["mainnet", "protections"] {
+        let mut body: toml_edit::DocumentMut = setup.body().parse().unwrap();
+        body.remove("sequence");
+        if alias == "protections" {
+            body[alias] = body.remove("mainnet").unwrap();
+        }
+        let path = setup.write_body(&body.to_string());
+        let before = tree(setup.fixture.home());
+        let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
+        let run = signed_run(
+            &setup,
+            setup.args(&path, &[]),
+            Browser::Register(Typing::PageCode),
+        )
+        .await;
+        assert_eq!(run.exit, 0, "{:?}", run.rendered);
+        let data = &run.rendered[0]["data"];
+        assert_eq!(
+            data["credential_id_b64url"],
+            run.registrar.credential_id_b64url()
+        );
+        let credential = MainnetApprovalCredential::from_encoded(
+            data["credential_id_b64url"].as_str().unwrap(),
+            data["public_key_sec1_b64url"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["policy_entry_toml"], credential.policy_entry_toml());
+        assert_eq!(tree(setup.fixture.home()), before);
+        assert!(mutations.mutations().is_empty());
+    }
 }

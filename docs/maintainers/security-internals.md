@@ -1691,7 +1691,7 @@ Counter enforcement does not guarantee clone detection.
 Without a signed approval origin, mainnet and protected Stellar Testnet profiles use the localhost passkey page for local consent.
 Both builds support this consent without granting transaction-signing authority.
 Protected-testnet signing and submission remain unavailable.
-Protected-testnet remote selection refuses with `approval.mainnet_remote_unsupported`, including a verified policy with a signed origin.
+Protected-testnet remote selection uses the verified current policy's signed origin and the shared protected remote admission checks.
 Mainnet signed-origin consent retains its HTTPS listener.
 Headless consent on a local protected profile requires operator-open mode. Local protected consent refuses `--yes` and `--no-open`. Mainnet remote consent requires a signed approval origin.
 For mainnet with a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
@@ -1731,7 +1731,7 @@ GC cannot collect protected or retained-protected value tombstones using only th
 Operator approval status remains independent of agent-policy evaluation and available while halted in both builds.
 MCP approval status keeps its read-policy evaluation.
 Both use the shared snapshot without persisting expiry, consuming authority, renewing deadlines or writing consent, revocation or policy-pin state.
-Credential provisioning and mainnet-only enrollment commands retain their existing scope.
+Credential enrollment admits persisted protected profiles on both chains before enablement.
 The signed-origin listener uses the canonical policy origin and its explicit TLS paths.
 
 
@@ -2345,13 +2345,13 @@ tool matches, and no opaque signing or home-domain criteria.
 Approval rules require an explicit TTL of at most 86,400 seconds.
 
 Selected protected profiles with a verified table verify installation bindings
-in both builds. Stored and supplied chains must agree, and supplied requirements
-must be protected. This evidence checks neither stored protection/version drift
-nor secondary RPC configuration and grants no signing capability.
+in both builds. Stored, supplied and verified protection requirements must agree.
+The verifier validates stored protection/version identity and consumed oracle records
+before nonce access. It checks no secondary RPC configuration and grants no signing capability.
 MCP creates a mainnet write context only with the build capability, actual
 mainnet chain, and verified enablement. Signer-binding checks accompany that context.
-Protected testnet V1 initialization refuses because installation binding and
-approval-credential enrollment are unavailable.
+Protected testnet V1 initialization authors an actual-chain unsigned draft.
+Enrollment and installation enablement work in both builds; runtime writes remain latched.
 
 Non-deny value-out rules require one asset allowlist, a destination allowlist
 with `G_ACCOUNT` or `C_ACCOUNT`, per-transaction and per-period caps covering

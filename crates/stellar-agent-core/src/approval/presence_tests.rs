@@ -256,6 +256,116 @@ fn protected_presence_policy_scope_matches_actual_chain() {
 }
 
 #[test]
+#[serial_test::serial]
+fn enablement_checks_consumed_oracle_records_before_nonce() {
+    use crate::profile::caip2::Caip2;
+    for chain in [Caip2::Testnet, Caip2::Mainnet] {
+        let fixture = MainnetConsentFixture::on_chain("oracle-bindings", chain);
+        let policy = fixture.authority().load_current().unwrap().into_policy();
+        for defect in [
+            "missing_record",
+            "supplied_missing_record",
+            "supplied_primary_scheme",
+            "supplied_invalid_operator",
+            "primary_operator",
+            "operator",
+            "url_path",
+        ] {
+            let mut stored = fixture.profile().clone();
+            let mut supplied = fixture.profile().clone();
+            match defect {
+                "missing_record" => stored.providers.as_mut().unwrap().oracle = None,
+                "supplied_missing_record" => supplied.providers.as_mut().unwrap().oracle = None,
+                "supplied_primary_scheme" => {
+                    supplied.rpc_url = supplied.rpc_url.replacen("https://", "http://", 1);
+                }
+                "supplied_invalid_operator" => {
+                    supplied
+                        .providers
+                        .as_mut()
+                        .unwrap()
+                        .oracle
+                        .as_mut()
+                        .unwrap()
+                        .operator = supplied
+                        .providers
+                        .as_ref()
+                        .unwrap()
+                        .primary
+                        .as_ref()
+                        .unwrap()
+                        .operator
+                        .clone();
+                }
+                "primary_operator" => {
+                    stored
+                        .providers
+                        .as_mut()
+                        .unwrap()
+                        .primary
+                        .as_mut()
+                        .unwrap()
+                        .operator = "different primary operator".into();
+                }
+                "operator" => {
+                    stored.providers.as_mut().unwrap().oracle =
+                        Some(crate::profile::schema::ProviderRecord::new(
+                            "another operator",
+                            "oracle.example.invalid",
+                            true,
+                        ));
+                }
+                _ => stored
+                    .oracle_provider_url
+                    .as_mut()
+                    .unwrap()
+                    .set_path("/different"),
+            }
+            let directory = fixture.home().join("profiles");
+            crate::profile::loader::save_to_dir(fixture.name(), &stored, &directory).unwrap();
+            let nonce_reads = std::cell::Cell::new(0);
+            let result = crate::mainnet::enablement::verify_enablement_bindings(
+                &policy,
+                fixture.name(),
+                &supplied,
+                &directory,
+                &|_| {
+                    nonce_reads.set(nonce_reads.get() + 1);
+                    Ok("unexpected nonce".into())
+                },
+            );
+            assert_eq!(
+                nonce_reads.get(),
+                0,
+                "{defect}: oracle configuration must precede nonce lookup"
+            );
+            assert!(result.is_err(), "{defect}: invalid oracle must refuse");
+            let error = result.unwrap_err();
+            if defect == "supplied_missing_record" {
+                assert_eq!(error.code(), "profile.mainnet_oracle_required");
+                assert!(matches!(
+                    error,
+                    crate::error::ValidationError::MainnetOracleRequired {
+                        gap: crate::error::MainnetOracleGap::RecordMissing
+                    }
+                ));
+            } else {
+                assert_eq!(error.code(), "profile.mainnet_enablement_invalid");
+                let expected = if defect == "missing_record" {
+                    "on_disk"
+                } else {
+                    "oracle_provider"
+                };
+                assert!(
+                    matches!(error, crate::error::ValidationError::MainnetEnablementInvalid { binding } if binding == expected),
+                    "{defect}: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 #[serial]
 fn protected_presence_rejects_substitution_and_replay() {
     use crate::profile::caip2::Caip2;

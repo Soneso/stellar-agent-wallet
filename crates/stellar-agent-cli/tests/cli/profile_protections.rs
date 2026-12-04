@@ -269,7 +269,7 @@ fn protected_noop_init_refuses_insecure_endpoints() {
 }
 
 #[test]
-fn init_refuses_unprovisionable_protected_v1_without_effects() {
+fn protected_v1_init_authors_actual_chain_draft() {
     for (name, network, protection, endpoint, existing, code, detail) in [
         (
             "../bad",
@@ -357,7 +357,7 @@ fn init_refuses_unprovisionable_protected_v1_without_effects() {
         }
     }
     for explicit_engine in [false, true] {
-        for spending in [false, true] {
+        for asset in [None, Some("USDC"), Some("XLM")] {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let mut args = vec![
                 "profile",
@@ -368,35 +368,59 @@ fn init_refuses_unprovisionable_protected_v1_without_effects() {
                 "testnet",
                 "--protections",
                 "mainnet-equivalent",
+                "--unlisted-budget",
+                "no",
             ];
             if explicit_engine {
                 args.extend(["--engine", "v1"]);
             }
-            if spending {
-                args.extend(["--preset", "api-day"]);
+            if let Some(asset) = asset {
+                args.extend(["--asset", asset]);
+            }
+            if asset == Some("XLM") {
+                args.extend(["--tolerated-loss", "10", "--typical-payment", "1"]);
             }
             let result = run_in(home.path(), &args);
-            assert_eq!(result.code, 1, "{}", result.stdout);
-            assert_eq!(result.error_code(), Some("validation.config_invalid"));
-            let message = result.envelope["error"]["message"].as_str().unwrap();
-            assert!(
-                message.starts_with("configuration invalid for 'protections':"),
-                "{message}"
+            assert_eq!(result.code, 0, "{} {}", result.stdout, result.stderr);
+            let profile: toml::Value = toml::from_str(
+                &std::fs::read_to_string(home.path().join("profiles/p.toml")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(profile["version"].as_integer(), Some(3));
+            assert_eq!(
+                profile["classic_max_fee_per_op_stroops"].as_integer(),
+                Some(10000)
             );
-            for clause in [
-                "installation binding",
-                "approval-credential enrollment",
-                "protected testnet",
-            ] {
-                assert!(message.contains(clause), "{message}");
+            let policy = std::fs::read_to_string(home.path().join("policies/p.toml")).unwrap();
+            let body: toml::Value = toml::from_str(&policy).unwrap();
+            assert_eq!(body["version"].as_integer(), Some(2));
+            assert_eq!(
+                body["protections"]["chain"].as_str(),
+                Some("stellar:testnet")
+            );
+            assert!(body.get("signature").is_none());
+            assert!(!policy.contains("stellar:mainnet"));
+            if asset != Some("XLM") {
+                assert!(policy.contains(stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER));
+                assert!(!policy.contains(stellar_agent_stablecoin::pins::USDC_MAINNET_ISSUER));
             }
-            assert!(
-                result.stderr.is_empty(),
-                "no preview or prompt: {}",
-                result.stderr
+            let data = &result.envelope["data"];
+            assert_eq!(data["spending_summary"]["fee_cap_status"], "planned");
+            assert_eq!(
+                data["spending_summary"]["classic_max_fee_per_op_stroops"],
+                10000
             );
-            assert!(!home.path().join("profiles/p.toml").exists());
-            assert!(!home.path().join("policies/p.toml").exists());
+            assert!(
+                data["next_steps"]
+                    .to_string()
+                    .contains("enable-protections")
+            );
+            assert!(
+                data["next_steps"]
+                    .to_string()
+                    .contains(PROTECTED_WRITES_UNAVAILABLE_CODE)
+            );
+            assert!(!result.stderr.is_empty());
         }
     }
 }
@@ -431,18 +455,53 @@ fn init_preserves_standard_testnet_and_mainnet_v1() {
 }
 
 #[test]
+fn approve_help_names_protected_remote_policy() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let serve = run_in(home.path(), &["approve", "serve", "--help"]);
+    assert_eq!(serve.code, 0, "{}", serve.stderr);
+    for text in [
+        serve.stdout.as_str(),
+        include_str!("../../../../docs/cli-reference/profile-and-governance.md"),
+        include_str!("../../../../skills/stellar-agent-wallet/references/cli-reference.md"),
+    ] {
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized.contains("A protected profile (mainnet or protected testnet) requires a signed approval origin for `--remote`."),
+            "{normalized}"
+        );
+        assert!(!normalized.contains("Protected-testnet remote selection refuses."));
+    }
+    for args in [
+        vec!["approve", "--help"],
+        vec!["approve", "credential", "--help"],
+    ] {
+        let help = run_in(home.path(), &args);
+        assert_eq!(help.code, 0, "{}", help.stderr);
+        let normalized = help.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized.contains("owner-signed protected policy"),
+            "{normalized}"
+        );
+    }
+}
+
+#[test]
 fn enable_mainnet_rotate_help_names_identity_bindings() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let help = run_in(home.path(), &["profile", "enable-mainnet", "--help"]);
+    let neutral = run_in(home.path(), &["profile", "enable-protections", "--help"]);
+    assert_eq!(neutral.code, 0);
     assert_eq!(help.code, 0, "{}", help.stderr);
     for text in [
         help.stdout.as_str(),
+        neutral.stdout.as_str(),
         include_str!("../../../../docs/cli-reference/profile-and-governance.md"),
         include_str!("../../../../skills/stellar-agent-wallet/references/cli-reference.md"),
     ] {
         let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
         for sentence in [
-            "A missing protections table, or absence of any of `profile`, `endpoint_host` and `oracle_host`, causes full binding.",
+            "Absence of any of `profile`, `endpoint_host` and `oracle_host` causes full binding.",
+            "Only legacy mainnet accepts a missing table; protected testnet requires a table with its matching chain.",
             "A table containing those three keys retains its hosts during rotation and receives a new nonce digest",
         ] {
             assert!(normalized.contains(sentence), "{sentence}: {normalized}");

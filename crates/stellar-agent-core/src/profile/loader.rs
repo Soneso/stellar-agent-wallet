@@ -984,7 +984,13 @@ fn stored_identity(
 }
 
 /// Derives the profile's [`ProtectionRequirements`] from its file body alone.
-fn stored_requirements(name: &str, body: &str) -> Result<ProtectionRequirements, ProfileLoadError> {
+///
+/// # Errors
+/// Refuses malformed stored version, chain, or protection settings.
+pub fn stored_requirements(
+    name: &str,
+    body: &str,
+) -> Result<ProtectionRequirements, ProfileLoadError> {
     stored_identity(name, body).map(|(_, requirements)| requirements)
 }
 
@@ -1523,7 +1529,7 @@ pub fn read_signer_ref_on_disk(
     Ok(super::schema::KeyringEntryRef::new(service, account))
 }
 
-/// The mainnet fields read directly from the profile file, without overlays.
+/// The enablement fields read directly from the profile file, without overlays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnDiskMainnetView {
     /// The stored chain identity.
@@ -1536,14 +1542,14 @@ pub struct OnDiskMainnetView {
 
 /// Reads the stored chain, endpoint, and oracle endpoint without applying
 /// environment overlays. A missing or non-string oracle endpoint reads as
-/// `None`.
+/// `None`. An omitted testnet RPC URL uses the normal chain default without writing it.
 ///
 /// # Errors
 ///
 /// - [`ProfileLoadError::InvalidName`] for a name the loader refuses.
 /// - [`ProfileLoadError::NotFound`] when the profile file is absent.
 /// - [`ProfileLoadError::MainnetViewUnreadable`] on I/O or TOML parse
-///   failure, or when `chain_id` or `rpc_url` is missing or invalid.
+///   failure, an invalid chain or RPC field, or an omitted mainnet RPC URL.
 pub fn read_mainnet_view_on_disk(
     name: &str,
     dir: &Path,
@@ -1567,10 +1573,16 @@ pub fn read_mainnet_view_on_disk(
             .and_then(toml::Value::as_str)
             .ok_or_else(|| failure(format!("the profile file has no string '{key}' key")))
     };
-    let chain_id = field("chain_id")?
+    let chain_id: super::caip2::Caip2 = field("chain_id")?
         .parse()
         .map_err(|_| failure("chain_id must be stellar:testnet or stellar:mainnet".to_owned()))?;
-    let rpc_url = field("rpc_url")?.to_owned();
+    let rpc_url = match doc.get("rpc_url") {
+        Some(_) => field("rpc_url")?,
+        None => chain_id
+            .default_rpc_url()
+            .ok_or_else(|| failure("the profile file has no string 'rpc_url' key".to_owned()))?,
+    }
+    .to_owned();
     let oracle_provider_url = doc
         .get("oracle_provider_url")
         .and_then(toml::Value::as_str)
@@ -3188,7 +3200,7 @@ mod tests {
     /// naming the missing field and not the file path, which embeds the name.
     #[test]
     fn mainnet_view_failure_names_the_field() {
-        let (dir, name) = write_profile("chain_id = \"stellar:testnet\"\n");
+        let (dir, name) = write_profile("chain_id = \"stellar:mainnet\"\n");
         let error = read_mainnet_view_on_disk(&name, dir.path()).unwrap_err();
         assert!(
             matches!(
@@ -3198,6 +3210,34 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn enablement_disk_view_uses_chain_default() {
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let path = dir.path().join("scope.toml");
+        let body =
+            "version = 3\nchain_id = \"stellar:testnet\"\nprotections = \"mainnet-equivalent\"\n";
+        std::fs::write(&path, body).unwrap();
+        let omitted = read_mainnet_view_on_disk("scope", dir.path()).unwrap();
+        assert_eq!(
+            omitted.rpc_url,
+            super::super::caip2::Caip2::Testnet
+                .default_rpc_url()
+                .unwrap()
+        );
+        std::fs::write(&path, format!("{body}rpc_url = {:?}\n", omitted.rpc_url)).unwrap();
+        assert_eq!(
+            omitted,
+            read_mainnet_view_on_disk("scope", dir.path()).unwrap()
+        );
+        for invalid in [
+            format!("{body}rpc_url = 12\n"),
+            "chain_id = \"stellar:mainnet\"\n".into(),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(read_mainnet_view_on_disk("scope", dir.path()).is_err());
+        }
     }
 
     /// A stored `chain_id` the reader refuses is named by the accepted values;

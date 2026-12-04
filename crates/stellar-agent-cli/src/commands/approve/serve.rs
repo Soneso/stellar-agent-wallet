@@ -126,7 +126,7 @@ pub struct ServeArgs {
     ///
     /// Refuses to start unless the profile has a `[remote_approval]` block
     /// with `enabled = true` AND `--confirm-remote-exposure` is also passed.
-    /// On mainnet it also requires a signed approval origin in the policy;
+    /// A protected profile also requires a signed approval origin in the policy;
     /// without one it refuses with `approval.mainnet_remote_unsupported`.
     /// `--port` / `--no-open` / `--notify` / `--bell` / `--include-expired`
     /// are ignored in this mode (the remote surface has its own bind address
@@ -174,7 +174,7 @@ pub async fn run(args: ServeArgs) -> i32 {
     };
 
     let protected = profile.protection_requirements().is_protected();
-    let signed_remote = profile.chain_id.is_mainnet()
+    let signed_remote = protected
         && args.remote
         && crate::commands::profile::policy_check::has_signed_origin(&profile_name, &profile);
     if let Some(failure) = protected_browser_refusal(
@@ -496,9 +496,9 @@ async fn run_remote(
         }
     };
 
-    let signed = context.mainnet_authority.is_some();
+    let signed = context.context.requirements().is_protected();
 
-    // Testnet reads the live allowlist and enrollment from this authority.
+    // Standard profiles read the live allowlist and enrollment from this authority.
     // Signed mode uses the operator store only for policy credential counters.
     let authority =
         match stellar_agent_core::approval::RemoteApprovalAuthority::for_profile(profile_name) {
@@ -1091,11 +1091,22 @@ pub(crate) mod tests {
             (false, false, "approval.presence_browser_required"),
             (true, false, "approval.presence_browser_required"),
             (false, true, "approval.mainnet_remote_unsupported"),
-            (true, true, "approval.mainnet_remote_unsupported"),
+            (true, true, "internal.unexpected_state"),
         ] {
             let mut fixture = MainnetConsentFixture::on_chain(
-                "serve-testnet-selection",
+                &format!("serve-testnet-{signed}-{remote}"),
                 stellar_agent_core::profile::caip2::Caip2::Testnet,
+            );
+            let key = &fixture.profile().audit_log_hash_chain_key_id;
+            stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
+                .unwrap();
+            drop(
+                open_audit_writer(
+                    fixture.profile(),
+                    crate::common::profile_access::ProfileOrigin::Persisted,
+                    fixture.name(),
+                )
+                .unwrap(),
             );
             if signed {
                 fixture.sign_signed_origin_policy(
@@ -1110,7 +1121,7 @@ pub(crate) mod tests {
                         fixture.name(),
                         fixture.profile()
                     )
-                    .is_err()
+                    .is_ok()
                 );
             }
             let mut args = Wrap::try_parse_from(["prog", "--profile", fixture.name(), "--no-open"])
@@ -1143,7 +1154,24 @@ pub(crate) mod tests {
         use stellar_agent_core::profile::caip2::Caip2;
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
             for mode in ["remote", "no-open", "operator"] {
-                let fixture = MainnetConsentFixture::on_chain("serve-order", chain);
+                let fixture = MainnetConsentFixture::on_chain(
+                    &format!("serve-order-{}-{mode}", chain.is_mainnet()),
+                    chain,
+                );
+                let key = &fixture.profile().audit_log_hash_chain_key_id;
+                stellar_agent_network::keyring::rotate_keyring_secret_32(
+                    &key.service,
+                    &key.account,
+                )
+                .unwrap();
+                drop(
+                    open_audit_writer(
+                        fixture.profile(),
+                        crate::common::profile_access::ProfileOrigin::Persisted,
+                        fixture.name(),
+                    )
+                    .unwrap(),
+                );
                 std::fs::write(fixture.policy_path(), "this is not TOML").unwrap();
                 let flag = match mode {
                     "remote" => "--remote",
