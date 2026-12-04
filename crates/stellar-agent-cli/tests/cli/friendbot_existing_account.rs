@@ -209,3 +209,75 @@ async fn accounts_create_loopback_hook_requires_exact_one_and_keeps_userinfo_and
             .is_empty()
     );
 }
+
+/// Both funding surfaces send the endpoint's path and other query pairs, drop
+/// its fragment, and carry exactly one `addr` holding the account.
+#[cfg(feature = "test-loopback")]
+#[tokio::test]
+async fn friendbot_preserves_query_and_fragment() {
+    let surfaces: [&[&str]; 2] = [
+        &[
+            "friendbot",
+            "--account",
+            ACCOUNT,
+            "--friendbot-url-unchecked",
+        ],
+        &["accounts", "create", ACCOUNT, "--fund-with-friendbot"],
+    ];
+    let cases: [(&str, &[(&str, &str)]); 5] = [
+        ("/friendbot", &[]),
+        ("/friendbot?lang=en", &[("lang", "en")]),
+        ("/friendbot#details", &[]),
+        ("/friendbot?lang=en#details", &[("lang", "en")]),
+        ("/friendbot?addr=GOTHER&lang=en", &[("lang", "en")]),
+    ];
+    for args in surfaces {
+        for (suffix, kept) in cases {
+            let mock = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                    "type": "https://stellar.org/horizon-errors/bad_request",
+                    "title": "Bad Request",
+                    "status": 400,
+                    "detail": "createAccountAlreadyExist (AAAAAAAAAGT/////AAAAAQAAAAAAAAAA/////AAAAAA=)",
+                })))
+                .mount(&mock)
+                .await;
+
+            let home = StateSandbox::new().expect("isolated home");
+            let mut command = cli_command(env!("CARGO_BIN_EXE_stellar-agent"), home.path())
+                .expect("isolated CLI child");
+            command
+                .args(args)
+                .args(["--friendbot-url", &format!("{}{suffix}", mock.uri())])
+                .env("STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK", "1");
+            let output = tokio::task::spawn_blocking(move || command.output().expect("CLI runs"))
+                .await
+                .expect("CLI task");
+            let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
+            assert_eq!(
+                envelope["error"]["code"], "network.friendbot_account_already_funded",
+                "{args:?} {suffix}: {envelope}"
+            );
+
+            let requests = mock.received_requests().await.expect("received requests");
+            assert_eq!(requests.len(), 1, "{args:?} {suffix}");
+            let url = &requests[0].url;
+            assert_eq!(url.path(), "/friendbot", "{args:?} {suffix}");
+            let (addrs, others): (Vec<_>, Vec<_>) = url
+                .query_pairs()
+                .into_owned()
+                .partition(|(key, _)| key == "addr");
+            assert_eq!(
+                addrs,
+                [("addr".to_owned(), ACCOUNT.to_owned())],
+                "{args:?} {suffix}"
+            );
+            let expected: Vec<(String, String)> = kept
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            assert_eq!(others, expected, "{args:?} {suffix}");
+        }
+    }
+}
