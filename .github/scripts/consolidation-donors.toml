@@ -35,6 +35,7 @@ landed = [
   "refusal-classification-core",
   "remote-consent-origin",
   "requirement-selected-bounds",
+  "resolver-requests",
   "rule-proposal-install",
   "rule-read-source",
   "signed-policy-chain-binding",

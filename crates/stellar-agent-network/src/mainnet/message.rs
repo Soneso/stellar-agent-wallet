@@ -13,14 +13,16 @@
 //! [`check_client_account`] also runs before the mint, so a challenge issued
 //! for another account never spends an approval.
 //!
-//! Without the `mainnet-write` feature no receipt exists: its field is
-//! uninhabited, and the challenge check is the empty match that proves it.
+//! Without `mainnet-write`, Mainnet receipts remain uninhabited through their
+//! stored header's real chain marker. Generic storage supplies no Testnet
+//! receipt producer or challenge execution entry.
 
 use super::refusal::require;
 use super::{
     AuthorizationId, MainnetAuthorizationError, MainnetConsumer, MainnetPrecondition as P,
     MessageDomain,
 };
+use crate::{CheckedChain, Mainnet};
 
 /// The facts of one SEP-10 challenge signing, as the SEP-10 client proposes
 /// them.
@@ -55,24 +57,20 @@ pub struct ChallengeFacts<'a> {
 /// Proof that a message authorization was consumed: the record is durably
 /// used, and the receipt holds every fact it bound.
 ///
-/// Only the message consume constructs one. The receipt owns the
+/// Only concrete mainnet message consumption constructs one. The receipt owns the
 /// authorization's audit lease, which it releases when it drops. It derives
 /// nothing, so it cannot be copied into a second signing.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use stellar_agent_network::mainnet::message::MessageUseReceipt;
 /// fn requires_clone<T: Clone>() {}
 /// requires_clone::<MessageUseReceipt>();
 /// ```
-pub struct MessageUseReceipt(
-    #[cfg(feature = "mainnet-write")] ConsumedMessage,
-    #[cfg(not(feature = "mainnet-write"))] std::convert::Infallible,
-);
+pub struct MessageUseReceipt<C: CheckedChain = Mainnet>(ConsumedMessage<C>);
 
 /// The consumed authorization and the message facts its binding held.
-#[cfg(feature = "mainnet-write")]
-struct ConsumedMessage {
-    inner: super::authorization::MainnetMessageSignAuthorization,
+struct ConsumedMessage<C: CheckedChain> {
+    inner: super::authorization::Authorization<C, super::authorization::MessageSign>,
     facts: MessageFacts,
 }
 
@@ -86,76 +84,42 @@ impl MessageUseReceipt {
     ) -> Self {
         Self(ConsumedMessage { inner, facts })
     }
+}
 
+impl<C: CheckedChain> MessageUseReceipt<C> {
     /// The identity of the consumed authorization record.
     #[must_use]
     pub fn id(&self) -> AuthorizationId {
-        #[cfg(feature = "mainnet-write")]
-        {
-            self.0.inner.header.id
-        }
-        #[cfg(not(feature = "mainnet-write"))]
-        {
-            match self.0 {}
-        }
+        self.0.inner.header.id
     }
 
     /// The home domain the consumed authorization bound.
     #[must_use]
     pub fn home_domain(&self) -> &str {
-        #[cfg(feature = "mainnet-write")]
-        {
-            self.0.facts.domain.home_domain.as_str()
-        }
-        #[cfg(not(feature = "mainnet-write"))]
-        {
-            match self.0 {}
-        }
+        self.0.facts.domain.home_domain.as_str()
     }
 
     /// The content digest the consumed authorization bound.
     #[must_use]
     pub fn content_digest(&self) -> [u8; 32] {
-        #[cfg(feature = "mainnet-write")]
-        {
-            self.0.facts.content_digest
-        }
-        #[cfg(not(feature = "mainnet-write"))]
-        {
-            match self.0 {}
-        }
+        self.0.facts.content_digest
     }
 
     /// The ephemeral key the consumed authorization bound.
     #[must_use]
     pub fn ephemeral_public_key(&self) -> [u8; 32] {
-        #[cfg(feature = "mainnet-write")]
-        {
-            self.0.facts.ephemeral_public_key
-        }
-        #[cfg(not(feature = "mainnet-write"))]
-        {
-            match self.0 {}
-        }
+        self.0.facts.ephemeral_public_key
     }
 }
 
-impl std::fmt::Debug for MessageUseReceipt {
+impl<C: CheckedChain> std::fmt::Debug for MessageUseReceipt<C> {
     /// The domain, an identity prefix, and the home domain; nothing else.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[cfg(feature = "mainnet-write")]
-        {
-            f.debug_struct("MessageUseReceipt")
-                .field("domain", &self.0.inner.header.domain)
-                .field("id", &self.0.inner.header.id)
-                .field("home_domain", &self.home_domain())
-                .finish_non_exhaustive()
-        }
-        #[cfg(not(feature = "mainnet-write"))]
-        {
-            let _ = f;
-            match self.0 {}
-        }
+        f.debug_struct("MessageUseReceipt")
+            .field("domain", &self.0.inner.header.domain)
+            .field("id", &self.0.inner.header.id)
+            .field("home_domain", &self.home_domain())
+            .finish_non_exhaustive()
     }
 }
 
@@ -259,14 +223,34 @@ pub fn check_challenge_against_receipt(
     #[cfg(not(feature = "mainnet-write"))]
     {
         let _ = (consumer, challenge, now_ms);
-        match receipt.0 {}
+        match receipt.0.inner.header.chain_marker {}
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
     use super::*;
+
+    /// Storage fixture only: no message is minted, claimed or consumed here.
+    pub(in crate::mainnet) fn storage_receipt<C: CheckedChain>(
+        header: super::super::authorization::Header<C>,
+        facts: MessageFacts,
+    ) -> MessageUseReceipt<C> {
+        use super::super::authorization::{Authorization, MessageSignInner};
+        let binding = crate::policy_state::DomainBinding::Message {
+            domain: facts.domain.clone(),
+            content_digest: facts.content_digest,
+            ephemeral_public_key: facts.ephemeral_public_key,
+        };
+        MessageUseReceipt(ConsumedMessage {
+            inner: Authorization {
+                header,
+                payload: MessageSignInner { binding },
+            },
+            facts,
+        })
+    }
 
     fn account(key: [u8; 32]) -> String {
         stellar_strkey::ed25519::PublicKey(key)
