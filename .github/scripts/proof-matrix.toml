@@ -38,6 +38,11 @@
 # Transport tests require unrestricted loopback execution before evidence is complete.
 # No live-gated target or public transaction cell is claimed by this helper.
 # Actual-chain library evidence, separate from the public-route cells below, in both builds:
+# Request representation does not activate execution.
+# stellar-agent-network / lib / mainnet::resolve::identity_tests::resolver_requests_carry_checked_chain (both)
+# stellar-agent-network / lib / mainnet::resolve::identity_tests::resolver_continuation_types_keep_chain_and_ownership (both)
+# stellar-agent-network / lib / mainnet::resolve::identity_tests::classic_request_identity_rejects_source_and_consumer_substitution (both)
+# stellar-agent-network / lib / mainnet::resolve::identity_tests::specialized_request_identity_is_actual_chain_bound (both)
 # stellar-agent-core / lib / approval::presence::tests::protected_presence_policy_scope_matches_actual_chain
 # stellar-agent-core / lib / approval::presence::tests::protected_presence_rejects_substitution_and_replay
 # stellar-agent-core / lib / approval::attest::tests::protected_testnet_attestation_uses_shared_transaction
@@ -49,6 +54,17 @@
 # stellar-agent-network / lib / operation_entry::tests::protected_testnet_delivery_preserves_refusals
 # These establish actual-chain core verification, persistence and retained inspection.
 # These library tests do not activate CLI/MCP protected-testnet execution.
+#
+# Mainnet resolver evidence with mainnet-write enabled:
+# stellar-agent-network / lib / mainnet::resolve::tests::resolver_mainnet_compatibility_and_order_are_preserved (feature-on)
+# stellar-agent-network / lib / mainnet::resolve::tests::message_consumers_precede_policy_and_network (feature-on)
+# stellar-agent-network / lib / mainnet::resolve::tests::classic_operation_overrides_preserve_account_key_identity (feature-on)
+# stellar-agent-network / lib / mainnet::resolve::tests::classic_identity_reaches_fee_stage_for_each_consumer (feature-on; identity/fee boundary only)
+# stellar-agent-network / lib / mainnet::resolve::tests::classic_checked_consumer_preserves_memo_witness_requirement (feature-on)
+# stellar-agent-network / lib / mainnet::resolve::tests::specialized_identity_checks_keep_execution_order (feature-on)
+# stellar-agent-network / lib / mainnet::resolve::tests::submit_derivation_precedes_receipt_profile_and_chain (feature-on)
+# Mainnet operational checks require their transport and storage fixtures.
+# Public-route cells and pending protected execution claims remain unchanged.
 #
 # Local-consent evidence in both builds, separate from transaction-commit cells:
 # approval.mainnet_presence: stellar-agent-approval-ui / lib /

@@ -73,8 +73,16 @@ async fn canonical_resolver_refuses_stored_chain_mismatch_without_sockets() {
         req.consumer = MainnetConsumer::McpPay;
         req.operation = Some(OperationLink { operation_id: handle.id(), attempt_index: 1 });
         let before = fx.f.wire();
+        let (identity, _) = OperationContext::classic(context, req.consumer).unwrap();
+        let identity = identity
+            .classic_source(
+                &tx.tx.source_account,
+                Some(fx.f.source.source()),
+                fx.f.signer.public_key(),
+            )
+            .unwrap();
         let result = super::super::enabled::canonical_resolution(
-            &req, &tx, fx.f.source.source(), 500, fx.f.now,
+            &req, &tx, &identity, 500, fx.f.now,
         ).await;
         if chain == "stellar:mainnet" {
             assert!(matches!(result, Ok(Some(_))), "matching chain resolves");
@@ -114,7 +122,15 @@ async fn final_canonical_match_refuses_changed_payment_without_sockets() {
         req.unsigned_envelope_xdr = &envelope;
         req.operation = Some(fx.link);
         let before = fx.f.wire();
-        let result = super::super::enabled::canonical_resolution(&req, &tx, fx.f.source.source(), 500, fx.f.now).await;
+        let (identity, _) = OperationContext::classic(context, req.consumer).unwrap();
+        let identity = identity
+            .classic_source(
+                &tx.tx.source_account,
+                Some(fx.f.source.source()),
+                fx.f.signer.public_key(),
+            )
+            .unwrap();
+        let result = super::super::enabled::canonical_resolution(&req, &tx, &identity, 500, fx.f.now).await;
         if changed {
             assert!(matches!(result, Err(MainnetAuthorizationError::Refused(P::IntentDivergence))), "changed amount must fail final canonical matching");
         } else {

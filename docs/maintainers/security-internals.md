@@ -1350,6 +1350,20 @@ Steps 4 and 5 are two reads ahead of the send, so inside the submit layer every 
 
 ### Authorized signing and submission
 
+The four resolver requests accept a trailing checked-chain type parameter,
+defaulting to Mainnet. Their context retains checked configuration identity;
+envelopes, invocation facts and supplied proofs remain proposed work.
+Construction performs no admission, endpoint probe, clock read or signing.
+Intent and message receipts retain the same chain parameter and one-use ownership.
+Only concrete mainnet execution produces these receipts or resolves the requests.
+Classic source checks require an unmuxed transaction source matching the signer.
+The authoritative decoder normalizes operation-source overrides to their account key,
+so matching muxed overrides pass; foreign keys refuse. M destinations retain their identity.
+Resolver decisions and minted records use the consumer validated with that identity.
+Intent payers must be Account addresses whose key matches the enrolled signer.
+Intent network IDs remain SHA-256 of the checked context's actual passphrase.
+Submit checks receipt profile before applying the shared actual-chain comparison.
+
 The private `Header<C>` stores a real checked chain marker in both builds.
 Assembly takes the marker, scalar chain, claim profile, and profile name from
 one checked context. An independently supplied request chain must match it.
@@ -2619,7 +2633,7 @@ while its approval can still be presented; open and claimed records are not
 pruned. An approval nonce stays single use while its approval can be presented,
 through pruning and through a window state reset.
 
-`resolve_message_sign` checks the consumer, verified policy and enablement,
+`resolve_message_sign` reads the clock before checking both consumers, verified policy and enablement,
 intent network, approval binding and lifetime, and audit readiness before
 minting. The Message record binds the home domain, web-auth domain, server key,
 challenge digest, ephemeral key, policy, enablement, and approval. It reserves

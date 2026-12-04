@@ -20,6 +20,11 @@
 //!   subjects and labels by the names their consumers use.
 //! - [`message`]: the SEP-10 message facts, the message use receipt, and the
 //!   check of a challenge against the receipt before the ephemeral key signs.
+//! - [`resolve`]: proposed requests retaining checked chain configuration and
+//!   same-chain continuation ownership. Shared identity comparisons retain the
+//!   transaction's unmuxed source restriction and the operation source's account
+//!   key equality. Concrete mainnet engines produce and consume authority;
+//!   generic request storage grants no protected Testnet execution.
 //! - [`restriction`]: the live toolset grant evidence a restricted classic
 //!   payment binds.
 //! - [`soroban`]: the check of a Soroban authorization preimage against an

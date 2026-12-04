@@ -807,11 +807,11 @@ impl<C: CheckedChain> Header<C> {
             .map_err(crate::mainnet::refusal::store_error)
     }
 
-    fn check_profile(&self, profile: &str) -> Result<(), MainnetAuthorizationError> {
+    pub(crate) fn check_profile(&self, profile: &str) -> Result<(), MainnetAuthorizationError> {
         require(self.profile == profile, P::ProfileMismatch)
     }
 
-    fn check_chain(&self, chain: Caip2) -> Result<(), MainnetAuthorizationError> {
+    pub(crate) fn check_chain(&self, chain: Caip2) -> Result<(), MainnetAuthorizationError> {
         require(
             !C::CHAIN.is_mainnet() || (chain.is_mainnet() && self.chain.is_mainnet()),
             P::ChainNotMainnet,
@@ -1703,7 +1703,7 @@ pub(crate) fn check_message_domain(
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -1737,7 +1737,7 @@ mod tests {
             authorization_mainnet_not_constructible_off;
     }
 
-    mod typed_header {
+    pub(in crate::mainnet) mod typed_header {
         use super::*;
         use crate::policy_state::{MintAuthority, MintRequest, MintedRecord, PersistedWindowStore};
         use std::sync::Arc;
@@ -2228,7 +2228,7 @@ mod tests {
             });
         }
 
-        pub(super) fn inputs(
+        pub(in crate::mainnet) fn inputs(
             test: impl FnMut(
                 &CheckedWriteContext<crate::Testnet>,
                 &PersistedWindowStore,
@@ -2390,7 +2390,7 @@ mod tests {
             }
         }
 
-        fn assemble<C: CheckedChain>(
+        pub(in crate::mainnet) fn assemble<C: CheckedChain>(
             context: &CheckedWriteContext<C>,
             store: &PersistedWindowStore,
             request: &MintRequest,
