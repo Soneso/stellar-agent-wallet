@@ -913,7 +913,8 @@ def testnet_driver(m, function=None, assignment=None, extra=''):
             'SUITES=(\n  "a testnet-acceptance a_testnet"\n  "b testnet-integration b_testnet"\n)\n'
             'run_suite() {\n  local crate="$1" feature="$2" target="$3" features\n'
             f'  {assignment}\n{extra}'
-            '  cargo test -p "$crate" --no-default-features --features "$features" --test "$target"\n}\n')
+            '  cargo test -p "$crate" --no-default-features --features "$features" --test "$target"\n}\n'
+            'build_provider_preflight() {\n' + f'  {assignment}\n' + m.TESTNET_PROVIDER_BUILD + '\n}\n')
 
 
 def testnet_inventory(m, tmp, driver, manifests=('a', 'b')):
@@ -941,12 +942,12 @@ def case_testnet_driver_features(m, tmp, checker):
 def case_testnet_driver_partitions(m, tmp, checker):
     source = (ROOT / m.TESTNET_DRIVER).read_text()
     full = list(m.testnet_suite_entries(source))
-    assert len(full) == 61
+    assert len(full) == 62
     assert list(m.testnet_suite_entries(source, '')) == full
     for denominator in (2, 3):
         shares = [list(m.testnet_suite_entries(source, f'{k}/{denominator}'))
                   for k in range(1, denominator + 1)]
-        assert sum(map(len, shares)) == 61
+        assert sum(map(len, shares)) == 62
         for index, share in enumerate(shares):
             assert share == full[index::denominator], 'partition omits, duplicates or reorders a suite'
     for share in ('0/2', '3/2', '1/0', 'a/b', '1/2/3'):
@@ -958,15 +959,27 @@ def case_testnet_driver_partitions(m, tmp, checker):
             raise AssertionError(f'invalid share accepted: {share}')
     workflows = {'testnet.yml': {'jobs': {f'acceptance-{k}': {
         'runs-on': 'ubuntu-24.04', 'env': {'SHARE': f'{k}/2'},
-        'steps': [{'name': 'Run testnet acceptance suites', 'run': 'bash ' + m.TESTNET_DRIVER}]}
+        'steps': [{'name': 'Run testnet acceptance suites', 'run': 'bash ' + m.TESTNET_DRIVER + (' --delegate-provider-preflight' if k == 2 else '')}]}
         for k in (1, 2)}}}
-    rows = m.inventory(ROOT, workflows, {m.TESTNET_DRIVER: source})
+    workflows['testnet.yml']['jobs']['provider-build'] = {
+        'runs-on': 'ubuntu-24.04', 'steps': [{'name': 'Build provider preflight',
+        'env': {'SHARE': '2/2'}, 'run': m.TESTNET_PROVIDER_ENTRY}]}
+    helper = '.github/scripts/run-testnet-attempt.sh'
+    try:
+        rows = m.inventory(ROOT, workflows, {
+            m.TESTNET_DRIVER: source, helper: (ROOT / helper).read_text()})
+    except ValueError as error:
+        raise AssertionError(f'testnet-driver-partitions: valid driver rejected: {error}') from error
     reviewed = [row for row in m.INVOCATIONS if row['workflow'] == 'testnet.yml']
     assert sorted(map(str, rows)) == sorted(map(str, reviewed)), 'reviewed share inventory differs'
     for index in (1, 2):
         targets = {re.search(r'--test "([^" ]+)"', row['command'])[1]
                    for row in rows if row['job'] == f'acceptance-{index}' and '--test' in row['command']}
-        assert targets == {entry['target'] for entry in full[index - 1::2]}
+        assert targets == {entry['target'] for entry in full[index - 1::2]
+                           if entry['target'] != m.TESTNET_PROVIDER_TARGET}
+    builds = [row for row in rows if row['job'] == 'provider-build']
+    assert len(builds) == 2 and {row['relied_on'] for row in builds} == {'off', 'on'}
+    assert all('--no-run' in row['command'] and m.TESTNET_PROVIDER_TARGET in row['command'] for row in builds)
 
 
 @unit('testnet-driver-binary')
@@ -1055,6 +1068,35 @@ def case_testnet_driver_activation(m, tmp, checker):
         'testnet-driver-activation: another script allowed'
 
 
+@unit('provider-build-activation')
+def case_provider_build_activation(m, tmp, checker):
+    workflows, scripts = m.workflow_inputs(ROOT)
+    accepts(bare_checker(m, ROOT, workflows, scripts), 'D9', 'provider-build-activation')
+    import copy
+    for label, workflow_edit, source in [
+        ('wrong-job', True, scripts[m.TESTNET_DRIVER]),
+        ('changed-command', False, scripts[m.TESTNET_DRIVER].replace(m.TESTNET_PROVIDER_BUILD, m.TESTNET_PROVIDER_BUILD.replace(' --no-run', ''))),
+        ('extra-command', False, scripts[m.TESTNET_DRIVER].replace(m.TESTNET_PROVIDER_BUILD, 'cargo check -p stellar-agent-cli\n  ' + m.TESTNET_PROVIDER_BUILD)),
+    ]:
+        changed = copy.deepcopy(workflows)
+        if workflow_edit:
+            changed['testnet.yml']['jobs']['provider-other'] = changed['testnet.yml']['jobs'].pop('provider-build')
+        c = bare_checker(m, ROOT, changed, {**scripts, m.TESTNET_DRIVER: source})
+        c.D9()
+        assert c.errors, f'{label}: provider activation accepted'
+    wrong = copy.deepcopy(workflows)
+    steps = wrong['testnet.yml']['jobs']['provider-build']['steps']
+    for step in steps:
+        if m.TESTNET_PROVIDER_ENTRY in step.get('run', ''):
+            step['run'] = step['run'].replace(m.TESTNET_PROVIDER_ENTRY, 'bash ' + m.TESTNET_DRIVER)
+    rejects(bare_checker(m, ROOT, wrong, scripts), 'D9', 'provider build entry differs')
+    duplicate = copy.deepcopy(workflows)
+    for step in duplicate['testnet.yml']['jobs']['provider-build']['steps']:
+        if m.TESTNET_PROVIDER_ENTRY in step.get('run', ''):
+            step['run'] += '\nbash ' + m.TESTNET_DRIVER + '\n'
+    rejects(bare_checker(m, ROOT, duplicate, scripts), 'D9', 'provider build entry differs')
+
+
 def prebuild_driver(m, children='"m_child" "m_child_two"', prebuild=None):
     """A testnet acceptance driver with three MCP suites, two of them
     child-driver suites in share 1/2, and one suite of crate b."""
@@ -1068,7 +1110,8 @@ def prebuild_driver(m, children='"m_child" "m_child_two"', prebuild=None):
             'run_suite() {\n  local crate="$1" feature="$2" target="$3" features\n'
             f'  {m.TESTNET_FEATURES_ASSIGNMENT}\n'
             f'  if needs_server_child "$crate" "$target"; then\n    {prebuild} 2>&1 | tee "$log"\n  fi\n'
-            '  cargo test -p "$crate" --no-default-features --features "$features" --test "$target"\n}\n')
+            '  cargo test -p "$crate" --no-default-features --features "$features" --test "$target"\n}\n'
+            'build_provider_preflight() {\n' + f'  {m.TESTNET_FEATURES_ASSIGNMENT}\n' + m.TESTNET_PROVIDER_BUILD + '\n}\n')
 
 
 def prebuild_inventory(m, tmp, driver):
@@ -2329,7 +2372,7 @@ MUTATIONS = {
         "if prebuild and (entry['crate'] != PACKAGES[3] or entry['target'] not in children):",
         'if False:', 'testnet-driver-prebuild: prebuild rows'),
     'D3-testnet-prebuild-text': ('testnet-driver-prebuild',
-        "if '--no-run' in words and not prebuild:", 'if False:',
+        "if '--no-run' in words and not (prebuild or provider_build):", 'if False:',
         'testnet-driver-prebuild: changed prebuild: accepted'),
     'D3-isolate-workspace': ('graph-binary-views',
         "*translated['selection'], *translated['features']",
@@ -2364,13 +2407,13 @@ MUTATIONS = {
         'if functions != [TESTNET_FEATURES_FUNCTION]:', 'if False:',
         'testnet-driver-reviewed-text: changed function: accepted'),
     'D3-testnet-assignment': ('testnet-driver-reviewed-text',
-        'if assignments != [TESTNET_FEATURES_ASSIGNMENT]:', 'if False:',
+        'if assignments != [TESTNET_FEATURES_ASSIGNMENT, TESTNET_FEATURES_ASSIGNMENT]:', 'if False:',
         'testnet-driver-reviewed-text: changed assignment: accepted'),
     'D3-testnet-manifest': ('testnet-driver-reviewed-text',
         'if not manifest.is_file():', 'if False:',
         'testnet-driver-reviewed-text: missing manifest: FileNotFoundError'),
     'D9-testnet-allowance': ('testnet-driver-activation',
-        "TESTNET_ACTIVATION_ALLOWANCE = tuple(\n    ('testnet.yml', job, TESTNET_DRIVER) for job in ('acceptance-1', 'acceptance-2'))",
+        "TESTNET_ACTIVATION_ALLOWANCE = tuple(\n    ('testnet.yml', job, TESTNET_DRIVER) for job in ('acceptance-1', 'acceptance-2', 'provider-build'))",
         'TESTNET_ACTIVATION_ALLOWANCE = ()',
         'testnet-driver-activation: accepted form rejected: [\'D9: testnet.yml:acceptance-1:'),
     'D9-coverage-allowance': ('d9-coverage-allowance',

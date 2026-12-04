@@ -2349,7 +2349,7 @@ for workflow in (TESTNET, ".github/workflows/install-surface.yml", ".github/work
     CASES.append((f"{workflow} named permissions", "workflow-permissions", "no top-level permissions", [
         (workflow, "\npermissions:\n", "\nremoved-permissions:\n", 1)]))
 CASES.append(("testnet checkout credentials", "checkout-credentials", "persist-credentials", [
-    (TESTNET, "          persist-credentials: false\n", "          persist-credentials: true\n", 2)]))
+    (TESTNET, "          persist-credentials: false\n", "          persist-credentials: true\n", 4)]))
 CASES.append(("testnet config run input", "run-inputs", "run: reads", [
     (TESTNET, '          elif [ "$MAINNET_WRITE" = true ]; then',
      '          elif [ "${{ inputs.mainnet_write }}" = true ]; then', 1)]))
@@ -2378,7 +2378,7 @@ WALLET_TOOLCHAIN_CASES = [
     ("ci toolchain on stable", "with.toolchain", [
         (CI, CI_FMT_TOOLCHAIN, CI_FMT_TOOLCHAIN.replace('"1.100.0"', "stable"), 1)]),
     ("testnet toolchain differs", "with.toolchain", [
-        (TESTNET, TOOLCHAIN_LINE, TOOLCHAIN_LINE.replace("1.100.0", "1.99.0"), 2)]),
+        (TESTNET, TOOLCHAIN_LINE, TOOLCHAIN_LINE.replace("1.100.0", "1.99.0"), 3)]),
     ("toolchain input absent", "with.toolchain", [
         (CI, CI_FMT_TOOLCHAIN, CI_FMT_TOOLCHAIN.replace(TOOLCHAIN_LINE, ""), 1)]),
     ("mixed-case toolchain action differs", "with.toolchain", [

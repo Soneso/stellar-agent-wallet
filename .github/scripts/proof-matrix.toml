@@ -29,6 +29,14 @@
 # test's path in that target's list, and the builds that hold it: both (the
 # default), feature-off or feature-on.
 
+# Acceptance helper supporting evidence in both builds, separate from public routes:
+# stellar-agent-cli / test:provider_preflight /
+# acceptance_manifest_requires_complete_inputs_before_effects
+# acceptance_requires_three_distinct_attested_operators
+# acceptance_requires_three_distinct_hosts
+# acceptance_does_not_strengthen_profile_loading
+# Transport tests require unrestricted loopback execution before evidence is complete.
+# No live-gated target or public transaction cell is claimed by this helper.
 # Actual-chain library evidence, separate from the public-route cells below, in both builds:
 # stellar-agent-core / lib / approval::presence::tests::protected_presence_policy_scope_matches_actual_chain
 # stellar-agent-core / lib / approval::presence::tests::protected_presence_rejects_substitution_and_replay

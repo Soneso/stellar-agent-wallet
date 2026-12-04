@@ -3,6 +3,7 @@ schema = 1
 baseline = "0ddf274f0b36d964e19a1ba7e3898157115caa8e"
 # Keep landed sorted, with one key per line and a trailing comma.
 landed = [
+  "acceptance-provider-preflight",
   "admission-before-effects",
   "approval-consumption-store",
   "approval-producer-exclusion",

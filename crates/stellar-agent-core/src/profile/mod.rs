@@ -82,6 +82,7 @@ pub use receipt::{
 };
 pub use schema::{
     KeyringEntryRef, PolicyConfig, PolicyEngineKind, PoolChannelRecord, PoolConfig, Profile,
+    check_rpc_credential_endpoint, check_rpc_credential_placement,
 };
 
 /// Position-only TOML error diagnostics.

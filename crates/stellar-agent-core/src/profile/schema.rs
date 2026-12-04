@@ -2820,6 +2820,8 @@ fn is_loopback_endpoint(url: &Url) -> bool {
 /// `https` unless its host is a loopback address, and a query placement's
 /// name repeats no parameter of the URL's query, compared byte for byte
 /// after decoding.
+/// This pure check accesses no wallet file, secret, client or request and runs in
+/// acceptance preflight before credential resolution.
 ///
 /// # Errors
 ///
@@ -2827,7 +2829,7 @@ fn is_loopback_endpoint(url: &Url) -> bool {
 /// [`ProviderAttestationRejection::InsecureCredentialEndpoint`] on the role's
 /// URL field, or [`ProviderAttestationRejection::InvalidQueryParameterName`]
 /// on the placement name. A URL that does not parse refuses as insecure.
-pub(crate) fn check_rpc_credential_endpoint(
+pub fn check_rpc_credential_endpoint(
     role: ProviderRole,
     url: &str,
     placement: &RpcCredentialPlacement,

@@ -86,7 +86,8 @@ SHARE="${SHARE:-}"
 MAINNET_WRITE="${MAINNET_WRITE-off}"
 
 # Every suite uses a fresh marked wallet root.
-storage_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/target/tmp/test-sandboxes
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
+storage_root="$REPO_ROOT/target/tmp/test-sandboxes"
 mkdir -p "$storage_root"
 STELLAR_AGENT_HOME=$(mktemp -d "$storage_root/acceptance.XXXXXX")
 touch "$STELLAR_AGENT_HOME/.stellar-agent-test-sandbox"
@@ -227,17 +228,25 @@ prepare_browser_trust() {
 # *_browser_acceptance file, must be listed in SUITES below. The per-suite
 # zero-tests guard cannot catch a file that is never invoked at all, so an
 # unlisted file would silently not execute while the run reports green.
+# Match repository-relative paths so checkout directory names do not affect discovery.
+# Failed discovery refuses the run; a successful empty listing is valid.
 check_suite_completeness() {
-  local missing=0
-  while IFS= read -r f; do
-    local target
-    target="$(basename "$f" .rs)"
-    if ! printf '%s\n' "${SUITES[@]}" | grep " ${target}$" > /dev/null; then
-      echo "ERROR: ${f} is not listed in SUITES; add it, or rename it away from the *testnet* and *_browser_acceptance patterns if it is not a live suite" >&2
-      missing=1
-    fi
-  done < <(find crates -path '*/tests/*' \( -name '*testnet*.rs' -o -name '*_browser_acceptance.rs' \) \
-    -not -path '*fixtures*' | sort)
+  local missing=0 files
+  if ! files=$(cd "$REPO_ROOT" && find crates -path '*/tests/*' \( -name '*testnet*.rs' -o -name '*_browser_acceptance.rs' \) \
+    -not -path '*fixtures*' | sort); then
+    echo "error: suite discovery failed in $REPO_ROOT" >&2
+    return 1
+  fi
+  if [ -n "$files" ]; then
+    while IFS= read -r f; do
+      local target
+      target="$(basename "$f" .rs)"
+      if ! printf '%s\n' "${SUITES[@]}" | grep " ${target}$" > /dev/null; then
+        echo "ERROR: ${f} is not listed in SUITES; add it, or rename it away from the *testnet* and *_browser_acceptance patterns if it is not a live suite" >&2
+        missing=1
+      fi
+    done <<< "$files"
+  fi
   return "$missing"
 }
 
@@ -265,6 +274,7 @@ check_test_keyring() {
 # Audited storage routes; a crate feature alone does not grant native access.
 suite_storage() {
   case "$1/$2" in
+    stellar-agent-cli/provider_preflight_testnet_acceptance) echo no-keyring ;;
     stellar-agent-sep10/sep10_round_trip_testnet_acceptance) echo no-keyring ;;
     stellar-agent-sep10/sep10_replay_adversarial) echo no-keyring ;;
     stellar-agent-sep43/sep43_sdk_v17_interop_testnet_acceptance) echo no-keyring ;;
@@ -335,7 +345,7 @@ suite_features() {
   local crate="$1" feature="$2" target="$3" storage
   storage=$(suite_storage "$crate" "$target") || return 1
   if [ "$storage" = native-capable ]; then
-    if ! grep -qE '^live-platform-keyring *=' "crates/$crate/Cargo.toml"; then
+    if ! grep -qE '^live-platform-keyring *=' "$REPO_ROOT/crates/$crate/Cargo.toml"; then
       echo "error: native suite $crate/$target lacks live-platform-keyring" >&2
       return 1
     fi
@@ -343,7 +353,7 @@ suite_features() {
       feature="$feature,live-platform-keyring"
     fi
   fi
-  if [ "$MAINNET_WRITE" = "on" ] && grep -qE '^mainnet-write *=' "crates/$crate/Cargo.toml"; then
+  if [ "$MAINNET_WRITE" = "on" ] && grep -qE '^mainnet-write *=' "$REPO_ROOT/crates/$crate/Cargo.toml"; then
     printf 'mainnet-write,%s\n' "$feature"
   else
     printf '%s\n' "$feature"
@@ -417,6 +427,7 @@ SUITES=(
   "stellar-agent-approval-remote operator-enroll-browser-acceptance mainnet_presence_browser_acceptance"
   "stellar-agent-approval-remote testnet-acceptance remote_approval_browser_testnet_acceptance"
   "stellar-agent-approval-remote testnet-acceptance rule_proposal_remote_browser_testnet_acceptance"
+  "stellar-agent-cli testnet-acceptance provider_preflight_testnet_acceptance"
 )
 
 # Validate decimal shares before any build. Length comparisons avoid overflow.
@@ -456,40 +467,9 @@ build_acceptance_binary() {
 
 # Streams and records each attempt without replacing earlier records.
 # Returns 3 with RECORD_ERROR when the directory or record reservation fails.
-record_attempt() {
-  local crate="$1" feature="$2" target="$3" number=1 log status metrics
-  local directory="${TESTNET_ATTEMPT_DIR:-target/tmp/testnet-attempts}"
-  LAST_SECONDS=0
-  LAST_SKIPS=0
-  RECORD_ERROR=""
-  if ! mkdir -p "$directory"; then
-    RECORD_ERROR="attempt directory setup failed: $directory"
-    echo "error: $RECORD_ERROR" >&2
-    return 3
-  fi
-  while [ -e "$directory/$target.attempt-$number.log" ] || [ -e "$directory/$target.attempt-$number.status" ] || [ -e "$directory/$target.attempt-$number.metrics" ]; do
-    number=$((number + 1))
-  done
-  log="$directory/$target.attempt-$number.log"
-  status="$directory/$target.attempt-$number.status"
-  metrics="$directory/$target.attempt-$number.metrics"
-  # Noclobber also refuses a collision with another writer.
-  if ! (set -C; : > "$log" && : > "$status" && : > "$metrics"); then
-    RECORD_ERROR="attempt record reservation failed: $log, $status or $metrics"
-    echo "error: $RECORD_ERROR" >&2
-    return 3
-  fi
-  # The pipeline streams output; the sidecar carries its subshell's measurements.
-  {
-    run_suite "$crate" "$feature" "$target"
-    printf '%s\n' "$?" >> "$status"
-    printf '%s %s\n' "$LAST_SECONDS" "$LAST_SKIPS" >> "$metrics"
-  } 2>&1 | tee "$log"
-  read -r LAST_STATUS < "$status"
-  read -r LAST_SECONDS LAST_SKIPS < "$metrics"
-  ATTEMPT_STATUSES="${ATTEMPT_STATUSES:+$ATTEMPT_STATUSES, }attempt $number: $LAST_STATUS"
-  return "$LAST_STATUS"
-}
+# shellcheck source=.github/scripts/run-testnet-attempt.sh
+# shellcheck disable=SC1091 # The single-file gate does not follow sourced helpers.
+. "$REPO_ROOT/.github/scripts/run-testnet-attempt.sh"
 
 # Runs one suite; prints the cargo output as it streams. Returns 0 on a real
 # pass (at least one test executed), 1 on test failure, 2 on a vacuous pass
@@ -498,8 +478,8 @@ record_attempt() {
 # feature) that a retry cannot change.
 #
 # Sets LAST_SKIPS to the number of self-skip markers the suite printed. Tests
-# that need an unavailable precondition print a SKIP line and return without
-# failing; surfacing the count in the summary keeps a green run honest about
+# in legacy suites may print a SKIP line for unavailable prerequisites. Provider
+# preflight fails instead; the summary keeps a green run honest about
 # what did not execute. Sets LAST_SECONDS to the wall seconds of the last attempt.
 #
 # Every suite builds with --no-default-features and the list suite_features
@@ -511,7 +491,7 @@ record_attempt() {
 # suite runs. A suite of TRUSTED_BROWSER_SUITES first prepares its trust
 # directory; a failed setup returns 3 before any cargo call.
 run_suite() {
-  local crate="$1" feature="$2" target="$3" features log status summary executed deterministic tmp_root start
+  local crate="$1" feature="$2" target="$3" features log status tmp_root start
   local -a trust_env=()
   features=$(suite_features "$crate" "$feature" "$target") || return 3
   tmp_root=${TMPDIR:-/tmp}
@@ -543,28 +523,10 @@ run_suite() {
     -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$log"
   status=${PIPESTATUS[0]}
   LAST_SECONDS=$((SECONDS - start))
-  # Last harness summary line, e.g.:
-  #   test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; ...
-  summary=$(grep -E '^test result:' "$log" | tail -1)
-  executed=$(echo "$summary" | sed -nE 's/^test result: [^.]+\. ([0-9]+) passed; ([0-9]+) failed.*/\1 \2/p' \
-    | awk '{ print $1 + $2 }')
-  LAST_SKIPS=$(grep -cE '\bSKIP\b' "$log")
-  deterministic=0
-  if grep -qE '^error(\[E[0-9]+\])?: (could not compile|no test target)|does not contain (this|these) feature' "$log"; then
-    deterministic=1
-  fi
+  assess_attempt "$log" "$status" "$crate" "$target"
+  status=$?
   rm -f "$log"
-  if [ "$status" -ne 0 ]; then
-    if [ "$deterministic" -eq 1 ]; then
-      return 3
-    fi
-    return 1
-  fi
-  if [ -z "${executed:-}" ] || [ "$executed" -eq 0 ]; then
-    echo "error: $crate/$target passed but executed zero tests (broken feature gating?)" >&2
-    return 2
-  fi
-  return 0
+  return "$status"
 }
 
 # Prints a suite result: the outcome, then in parentheses its notes, the wall
@@ -579,8 +541,42 @@ format_result() {
   printf '%s (%s)\n' "$outcome" "$detail"
 }
 
+# Builds the selected provider target without any acceptance credentials.
+build_provider_preflight() {
+  check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
+  local index crate feature target selected=no features
+  for index in "${!SUITES[@]}"; do
+    read -r crate feature target <<< "${SUITES[$index]}"
+    [ "$target" = provider_preflight_testnet_acceptance ] || continue
+    features=$(suite_features "$crate" "$feature" "$target") || return 3
+    if in_share "$index" && [[ "$crate/$target" == *"$FILTER"* ]]; then selected=yes; fi
+    break
+  done
+  [ "$target" = provider_preflight_testnet_acceptance ] || return 3
+  mkdir -p "$PROVIDER_ARTIFACT" || return 3
+  printf '%s\n' "$EXPECTED_REVISION" "$MAINNET_WRITE" "$SHARE" "$FILTER" "$selected" "$target" > "$PROVIDER_ARTIFACT/metadata"
+  [ "$selected" = yes ] || return 0
+  cargo test -p stellar-agent-cli --no-default-features --features "$features" --test provider_preflight_testnet_acceptance --no-run --message-format=json > "$PROVIDER_ARTIFACT/build.jsonl" || return 3
+  python3 - "$PROVIDER_ARTIFACT" <<'PYBUILD'
+import json, pathlib, shutil, sys
+root = pathlib.Path(sys.argv[1])
+rows = [json.loads(line) for line in (root / "build.jsonl").read_text().splitlines()]
+binaries = [row["executable"] for row in rows if row.get("executable") and row.get("target", {}).get("name") == "provider_preflight_testnet_acceptance"]
+if len(binaries) != 1:
+    raise SystemExit("provider executable missing or ambiguous")
+shutil.copy2(binaries[0], root / "provider-preflight")
+PYBUILD
+}
+
 main() {
   local line crate feature target suite rc first_rc attempts suite_seconds outcome notes result leg_start leg_seconds i
+  local delegated=0
+  case "${1-}" in
+    '') ;;
+    --delegate-provider-preflight) delegated=1 ;;
+    --build-provider-preflight) build_provider_preflight; return $? ;;
+    *) echo 'error: unknown acceptance execution mode' >&2; return 2 ;;
+  esac
   check_mainnet_write || exit 2
   check_test_keyring || exit 2
   check_share || exit 2
@@ -613,6 +609,10 @@ main() {
     read -r crate feature target <<< "$line"
     suite="$crate/$target"
     if [ -n "$FILTER" ] && [[ "$suite" != *"$FILTER"* ]]; then
+      continue
+    fi
+    if [ "$delegated" -eq 1 ] && [ "$target" = provider_preflight_testnet_acceptance ]; then
+      echo "delegated: $suite (credentialed prebuilt execution required)"
       continue
     fi
     if [ "$ran" -gt 0 ]; then
@@ -707,7 +707,7 @@ ${BROWSER_RETRY_COOLDOWN}s cooldown"
     exit 1
   fi
   echo ""
-  echo "all suites passed"
+  if [ "$delegated" -eq 1 ]; then echo "legacy suites passed; delegated result required"; else echo "all suites passed"; fi
 }
 
 # The run starts only when the script is executed; a test sources it for its
