@@ -467,6 +467,106 @@ mod tests {
             error.into_wallet_error("rpc_url").code(),
             "network.rpc_unreachable"
         );
+
+        // Secondary and oracle credentials are never read, including when
+        // configured role URLs coincide with primary.
+        let primary_reads = Arc::new(AtomicUsize::new(0));
+        let secondary_reads = Arc::new(AtomicUsize::new(0));
+        let oracle_reads = Arc::new(AtomicUsize::new(0));
+        let p_entry = entry("primary");
+        let s_entry = entry("secondary");
+        let o_entry = entry("oracle");
+        keyring_mock::install_with_read_hooks(vec![
+            keyring_mock::ReadHook::new(
+                &p_entry.service,
+                &p_entry.account,
+                Arc::new({
+                    let c = Arc::clone(&primary_reads);
+                    move || {
+                        c.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+            ),
+            keyring_mock::ReadHook::new(
+                &s_entry.service,
+                &s_entry.account,
+                Arc::new({
+                    let c = Arc::clone(&secondary_reads);
+                    move || {
+                        c.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+            ),
+            keyring_mock::ReadHook::new(
+                &o_entry.service,
+                &o_entry.account,
+                Arc::new({
+                    let c = Arc::clone(&oracle_reads);
+                    move || {
+                        c.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+            ),
+        ])
+        .unwrap();
+        for (e, secret) in [
+            (&p_entry, "primary-cred"),
+            (&s_entry, "secondary-cred"),
+            (&o_entry, "oracle-cred"),
+        ] {
+            keyring_core::Entry::new(&e.service, &e.account)
+                .unwrap()
+                .set_password(secret)
+                .unwrap();
+        }
+        let mut coincident = profile();
+        coincident.secondary_rpc_url = Some(PRIMARY.to_owned());
+        coincident.oracle_provider_url = Some(url::Url::parse(PRIMARY).unwrap());
+        let coincident_ctx = crate::NetworkContext::from_profile(&coincident);
+        assert_eq!(
+            build_read_client(ReadEndpoint::ProfileFee {
+                context: &coincident_ctx,
+                profile: &coincident,
+                rpc_url: Some(PRIMARY),
+            })
+            .unwrap()
+            .url(),
+            PRIMARY
+        );
+        assert_eq!(primary_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(oracle_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            build_read_client(ReadEndpoint::ProfileFee {
+                context: &coincident_ctx,
+                profile: &coincident,
+                rpc_url: Some("https://primary.example/other"),
+            })
+            .unwrap()
+            .url(),
+            "https://primary.example/other"
+        );
+        assert_eq!(primary_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(oracle_reads.load(Ordering::SeqCst), 0);
+        // Non-coincident secondary and oracle overrides also never read secondary/oracle credentials.
+        let distinct = profile();
+        let distinct_ctx = crate::NetworkContext::from_profile(&distinct);
+        for url in ["https://secondary.example", "https://oracle.example"] {
+            assert_eq!(
+                build_read_client(ReadEndpoint::ProfileFee {
+                    context: &distinct_ctx,
+                    profile: &distinct,
+                    rpc_url: Some(url),
+                })
+                .unwrap()
+                .url(),
+                url
+            );
+        }
+        assert_eq!(primary_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(oracle_reads.load(Ordering::SeqCst), 0);
     }
 
     #[test]

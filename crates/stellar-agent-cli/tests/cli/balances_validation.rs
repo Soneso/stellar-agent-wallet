@@ -19,6 +19,7 @@ use wiremock::{Mock, MockServer};
 const ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
 const CREDIT: &str = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const OTHER_CREDIT: &str = "EURC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+const ABSENT_CREDIT: &str = "ABST:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 
 async fn endpoint() -> MockServer {
     endpoint_with_credits(false).await
@@ -122,64 +123,116 @@ fn muxed(id: u64) -> String {
 #[tokio::test]
 async fn balances_reads_muxed_base_and_echoes_account() {
     let home = StateSandbox::new().unwrap();
+    let issuer = CREDIT.split_once(':').unwrap().1;
+    type BalanceCase<'a> = (&'a [&'a str], &'a [&'a str], &'a [(&'a str, &'a str)]);
+    let cases: [BalanceCase<'_>; 3] = [
+        (&[], &[], &[]),
+        (&["native", "XLM"], &[], &[]),
+        (
+            &["XLM", CREDIT, OTHER_CREDIT, "native", CREDIT, ABSENT_CREDIT],
+            &["USDC", "EURC", "USDC", "ABST"],
+            &[
+                ("USDC", "3.0000000"),
+                ("EURC", "4.0000000"),
+                ("USDC", "3.0000000"),
+            ],
+        ),
+    ];
     for account in [ACCOUNT.to_owned(), muxed(0), muxed(17), muxed(u64::MAX)] {
-        for format in ["json", "table"] {
-            let server = endpoint_with_credits(true).await;
-            let output = run(
-                &home,
-                &server.uri(),
-                &account,
-                &[CREDIT, OTHER_CREDIT, CREDIT],
-                format,
-            );
-            assert_eq!(output.status.code(), Some(0), "{output:?}");
-            if format == "json" {
-                let value = payload(&output);
-                assert_eq!(value["data"]["account_id"], account);
-                assert_eq!(value["data"]["balances"][0]["balance"], "2.5000000");
-                let balances = value["data"]["balances"].as_array().unwrap();
-                assert_eq!(balances.len(), 4);
-                for (balance, (code, amount)) in balances[1..].iter().zip([
-                    ("USDC", "3.0000000"),
-                    ("EURC", "4.0000000"),
-                    ("USDC", "3.0000000"),
-                ]) {
-                    assert_eq!(balance["asset"]["code"], code);
-                    assert_eq!(balance["balance"], amount);
+        for (raw_assets, expected_key_codes, expected_credits) in cases {
+            for format in ["json", "table"] {
+                let server = endpoint_with_credits(!expected_credits.is_empty()).await;
+                let output = run(&home, &server.uri(), &account, raw_assets, format);
+                assert_eq!(output.status.code(), Some(0), "{output:?}");
+                if format == "json" {
+                    let mut expected_balances = vec![json!({
+                        "asset": {
+                            "asset_type": "native",
+                        },
+                        "balance": "2.5000000",
+                        "limit": null,
+                        "buying_liabilities": "0.0000000",
+                        "selling_liabilities": "0.0000000",
+                    })];
+                    expected_balances.extend(expected_credits.iter().map(|(code, amount)| {
+                        json!({
+                            "asset": {
+                                "asset_type": "credit_alphanum4",
+                                "code": *code,
+                                "issuer": issuer,
+                            },
+                            "balance": *amount,
+                            "limit": "922337203685.4775807",
+                            "buying_liabilities": "0.0000000",
+                            "selling_liabilities": "0.0000000",
+                        })
+                    }));
+                    let expected_data = json!({
+                        "account_id": account,
+                        "sequence_number": 100,
+                        "subentry_count": 0,
+                        "balances": expected_balances,
+                        "thresholds": {
+                            "low": 0,
+                            "med": 0,
+                            "high": 0,
+                            "master": 1,
+                        },
+                        "signers": [],
+                        "account_flags": {
+                            "auth_required": false,
+                            "auth_revocable": false,
+                            "auth_immutable": false,
+                            "auth_clawback_enabled": false,
+                        },
+                    });
+                    let mut value = payload(&output);
+                    let request_id = value
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("request_id")
+                        .expect("envelope must carry request_id");
+                    assert!(request_id.as_str().is_some_and(|id| !id.is_empty()));
+                    assert_eq!(
+                        value,
+                        json!({
+                            "ok": true,
+                            "data": expected_data,
+                        })
+                    );
+                } else {
+                    let text = String::from_utf8(output.stdout).unwrap();
+                    assert!(text.contains("Asset") && text.contains("Balance"), "{text}");
+                    assert!(text.contains("2.5000000"), "{text}");
+                    assert!(!text.contains("ABST"), "{text}");
+                    let rows: Vec<_> = text
+                        .lines()
+                        .filter(|line| line.contains("USDC") || line.contains("EURC"))
+                        .collect();
+                    assert_eq!(rows.len(), expected_credits.len(), "{text}");
+                    for (row, (code, _)) in rows.iter().zip(expected_credits) {
+                        assert!(row.contains(code), "{text}");
+                    }
                 }
-            } else {
-                let text = String::from_utf8(output.stdout).unwrap();
-                assert!(text.contains("Asset") && text.contains("Balance"), "{text}");
-                assert!(text.contains("2.5000000"), "{text}");
-                let rows: Vec<_> = text
-                    .lines()
-                    .filter(|line| line.contains("USDC") || line.contains("EURC"))
-                    .collect();
-                assert_eq!(rows.len(), 3, "{text}");
-                for (row, code) in rows.iter().zip(["USDC", "EURC", "USDC"]) {
-                    assert!(row.contains(code), "{text}");
-                }
-            }
-            let keys = keys(&server).await;
-            assert_eq!(keys.len(), 4);
-            assert_eq!(
-                keys[0],
-                LedgerKey::from_xdr_base64(account_ledger_key_xdr(ACCOUNT), Limits::none())
-                    .unwrap()
-            );
-            for (key, code) in keys[1..].iter().zip(["USDC", "EURC", "USDC"]) {
+                let keys = keys(&server).await;
+                assert_eq!(keys.len(), 1 + expected_key_codes.len());
                 assert_eq!(
-                    *key,
-                    LedgerKey::from_xdr_base64(
-                        stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr(
-                            ACCOUNT,
-                            code,
-                            CREDIT.split_once(':').unwrap().1
-                        ),
-                        Limits::none()
-                    )
-                    .unwrap()
+                    keys[0],
+                    LedgerKey::from_xdr_base64(account_ledger_key_xdr(ACCOUNT), Limits::none())
+                        .unwrap()
                 );
+                for (key, code) in keys[1..].iter().zip(expected_key_codes) {
+                    assert_eq!(
+                        *key,
+                        LedgerKey::from_xdr_base64(
+                            stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr(
+                                ACCOUNT, code, issuer
+                            ),
+                            Limits::none()
+                        )
+                        .unwrap()
+                    );
+                }
             }
         }
     }

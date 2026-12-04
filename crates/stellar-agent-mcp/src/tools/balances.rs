@@ -14,8 +14,7 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use crate::server::WalletServer;
 use crate::tools::common::redacted_wallet_error_envelope;
 use stellar_agent_network::{
-    Asset, BalanceReadError, ReadEndpoint, build_read_client, fetch_account,
-    prepare_balance_assets, validate_balance_read,
+    Asset, BalanceReadCompositionError, BalanceReadError, ReadEndpoint, read_balances,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -202,8 +201,26 @@ impl WalletServer {
             return e.into_result();
         }
 
-        let account =
-            validate_balance_read(&args.account_id, args.assets.len()).map_err(|error| {
+        // ── Shared balance read ──────────────────────────────────────────────
+        // The client reads the profile's rpc_url, which takes precedence over
+        // the chain_id argument's default RPC; the chain_id was validated
+        // above. It carries the profile's primary credential, if any.
+        match read_balances(
+            ReadEndpoint::Context(self.context.clone()),
+            &args.account_id,
+            &args.assets,
+            |arg| Asset::from_code_and_issuer(&arg.code, &arg.issuer),
+        )
+        .await
+        {
+            Ok(view) => {
+                let envelope = stellar_agent_core::envelope::Envelope::ok(view);
+                let json = envelope
+                    .to_json_pretty()
+                    .unwrap_or_else(|_| String::from("{}"));
+                Ok(CallToolResult::success(vec![Content::text(json)]))
+            }
+            Err(BalanceReadCompositionError::Validation(error)) => {
                 let message = match error {
                     BalanceReadError::InvalidAccount => {
                         let detail =
@@ -214,50 +231,16 @@ impl WalletServer {
                     }
                     BalanceReadError::AssetLimit { .. } => error.to_string(),
                 };
-                rmcp::ErrorData::invalid_params(message, None)
-            })?;
-
-        // ── Validate and convert trustline assets ────────────────────────────
-        // Trust boundary: code + issuer validated via Asset::from_code_and_issuer
-        // BEFORE network call.  Error messages do not echo asset code or issuer
-        // back into the error string (error variant carries the input internally
-        // but WalletError::code() is what flows to the client).
-        let mut trustline_assets: Vec<Asset> = Vec::with_capacity(args.assets.len());
-        for arg in &args.assets {
-            match Asset::from_code_and_issuer(&arg.code, &arg.issuer) {
-                Ok(a) => trustline_assets.push(a),
-                Err(err) => {
-                    return Err(rmcp::ErrorData::invalid_params(
-                        crate::tools::common::asset_refusal_text("invalid trustline asset", &err),
-                        None,
-                    ));
-                }
+                Err(rmcp::ErrorData::invalid_params(message, None))
             }
-        }
-
-        let trustline_assets = prepare_balance_assets(trustline_assets);
-
-        // ── Fetch account state ──────────────────────────────────────────────
-        // The client reads the profile's rpc_url, which takes precedence over
-        // the chain_id argument's default RPC; the chain_id was validated
-        // above. It carries the profile's primary credential, if any.
-        let client = match build_read_client(ReadEndpoint::Context(self.context.clone())) {
-            Ok(c) => c,
-            Err(err) => {
-                return crate::tools::common::rpc_client_failure(&err.into_wallet_error("rpc_url"));
+            Err(BalanceReadCompositionError::Asset(err)) => Err(rmcp::ErrorData::invalid_params(
+                crate::tools::common::asset_refusal_text("invalid trustline asset", &err),
+                None,
+            )),
+            Err(BalanceReadCompositionError::Client(err)) => {
+                crate::tools::common::rpc_client_failure(&err.into_wallet_error("rpc_url"))
             }
-        };
-
-        match fetch_account(&client, account.base_account(), &trustline_assets).await {
-            Ok(mut view) => {
-                account.canonical().clone_into(&mut view.account_id);
-                let envelope = stellar_agent_core::envelope::Envelope::ok(view);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json)]))
-            }
-            Err(err) => {
+            Err(BalanceReadCompositionError::Fetch(err)) => {
                 let envelope = redacted_wallet_error_envelope(&err);
                 let json = envelope
                     .to_json_pretty()

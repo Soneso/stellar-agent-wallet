@@ -635,6 +635,8 @@ Fetches RPC fee statistics for classic fee selection. Read-only; no mainnet gate
 | `--rpc-url <URL>` | Endpoint override. Replaces a standard-testnet profile's endpoint and is refused with a protected profile; without `--profile`, an HTTPS URL without credentials | profile endpoint, or testnet without `--profile` |
 | `--output` | shared | `json` |
 
+Table output flushes after writing and sanitizes error messages; failed JSON or table writes and flushes exit `1` without panicking.
+
 ```bash
 stellar-agent fees stats --output table
 ```

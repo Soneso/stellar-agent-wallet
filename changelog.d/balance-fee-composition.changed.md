@@ -1,0 +1,2 @@
+- Share balance and fee-statistics read workflows across CLI and MCP while preserving standalone endpoints, profile credential binding, results, and error channels.
+- Exit with code 1 without panicking when fee-statistics table output cannot be written or flushed.

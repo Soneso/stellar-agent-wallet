@@ -48,6 +48,7 @@ use stellar_xdr::{
 use crate::builder::Asset;
 use crate::client::{GET_LEDGER_ENTRIES_FAILED, RpcEndpoint, StellarRpcClient, rpc_unreachable};
 use crate::counterparty::validation::is_valid_ldh_home_domain;
+use crate::rpc_endpoint::{ReadClientError, ReadEndpoint, build_read_client};
 
 /// Maximum raw asset entries in a public balance read, including repeats and native aliases.
 pub const MAX_TRUSTLINE_ASSETS_PER_CALL: usize = 100;
@@ -98,6 +99,84 @@ pub fn prepare_balance_assets(mut assets: Vec<Asset>) -> Vec<Asset> {
     assets
 }
 
+/// Phase-distinguishing failures returned by [`read_balances`].
+///
+/// Each variant preserves the stage that failed so CLI and MCP adapters retain
+/// their existing wire error codes, protocol versus tool-envelope channels,
+/// and exit codes.
+#[derive(Debug, thiserror::Error)]
+pub enum BalanceReadCompositionError {
+    /// The account address or raw asset count failed [`validate_balance_read`].
+    #[error("{0}")]
+    Validation(BalanceReadError),
+    /// A raw asset entry failed the surface-supplied conversion grammar.
+    #[error("{0}")]
+    Asset(WalletError),
+    /// Client construction failed in [`build_read_client`].
+    #[error("{0}")]
+    Client(ReadClientError),
+    /// The batched ledger-entry fetch failed in [`fetch_account`].
+    #[error("{0}")]
+    Fetch(WalletError),
+}
+
+/// Validates, prepares, constructs a client for, and fetches a balance utility read.
+///
+/// The caller supplies endpoint provenance explicitly via [`ReadEndpoint`] and
+/// supplies a borrowed raw asset slice together with a side-effect-free item
+/// conversion function (such as [`Asset::parse`] or [`Asset::from_code_and_issuer`]).
+///
+/// # Order and side effects
+///
+/// 1. Validates `account` (canonical G or M strkey) and `raw_assets.len()` against
+///    [`MAX_TRUSTLINE_ASSETS_PER_CALL`] through [`validate_balance_read`] before
+///    allocating or invoking `convert_asset`.
+/// 2. Allocates the converted list and converts each raw entry in order, stopping
+///    at the first conversion failure before client construction.
+/// 3. Removes native aliases while preserving credit order and duplicates through
+///    [`prepare_balance_assets`].
+/// 4. Constructs one RPC client through [`build_read_client`]; no profile
+///    resolution, policy evaluation, signing-key access, or network request runs
+///    before this step.
+/// 5. Fetches the parsed G base account and prepared credit trustlines in one
+///    batched call through [`fetch_account`], then echoes the canonical G or M
+///    address in [`AccountView::account_id`].
+///
+/// # Errors
+///
+/// - [`BalanceReadCompositionError::Validation`] when `account` is invalid or
+///   `raw_assets.len()` exceeds [`MAX_TRUSTLINE_ASSETS_PER_CALL`].
+/// - [`BalanceReadCompositionError::Asset`] on the first entry rejected by
+///   `convert_asset`, before client construction or any RPC call.
+/// - [`BalanceReadCompositionError::Client`] when [`build_read_client`] rejects
+///   the endpoint input, credential, or transport.
+/// - [`BalanceReadCompositionError::Fetch`] when [`fetch_account`] fails,
+///   including transport errors, HTTP 401/403 credential rejections, missing
+///   accounts, and malformed responses.
+pub async fn read_balances<T, F>(
+    endpoint: ReadEndpoint<'_>,
+    account: &str,
+    raw_assets: &[T],
+    mut convert_asset: F,
+) -> Result<AccountView, BalanceReadCompositionError>
+where
+    F: FnMut(&T) -> Result<Asset, WalletError>,
+{
+    let account = validate_balance_read(account, raw_assets.len())
+        .map_err(BalanceReadCompositionError::Validation)?;
+    let mut assets = Vec::with_capacity(raw_assets.len());
+    for raw in raw_assets {
+        assets.push(convert_asset(raw).map_err(BalanceReadCompositionError::Asset)?);
+    }
+    let trustline_assets = prepare_balance_assets(assets);
+    let client = build_read_client(endpoint).map_err(BalanceReadCompositionError::Client)?;
+    let mut view = fetch_account(&client, account.base_account(), &trustline_assets)
+        .await
+        .map_err(BalanceReadCompositionError::Fetch)?;
+    account.canonical().clone_into(&mut view.account_id);
+    Ok(view)
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // AccountView and sub-types
 // ─────────────────────────────────────────────────────────────────────────────
@@ -105,9 +184,10 @@ pub fn prepare_balance_assets(mut assets: Vec<Asset>) -> Vec<Asset> {
 /// A serialisable, `#[non_exhaustive]` view of a Stellar account's on-chain
 /// state.
 ///
-/// Produced by [`fetch_account`] and consumed by the `balances` CLI command
-/// and MCP tools. All balance strings use the 7-decimal Stellar representation
-/// (e.g. `"1234.5678900"`) matching [`stellar_agent_core::StellarAmount`]
+/// Produced generically for G-strkeys by [`fetch_account`] and composed with
+/// canonical G/M address echoing by [`read_balances`] for the `balances` CLI
+/// command and MCP tool. All balance strings use the 7-decimal Stellar
+/// representation (e.g. `"1234.5678900"`) matching [`stellar_agent_core::StellarAmount`]
 /// formatting.
 ///
 /// # Non-exhaustive note
@@ -1835,6 +1915,259 @@ mod tests {
             ]),
             vec![a.clone(), b, a]
         );
+    }
+
+    #[tokio::test]
+    async fn balance_read_composition_preserves_sequence() {
+        use stellar_agent_test_support::xdr_fixtures::{
+            EchoIdResponder, account_entry_xdr_with_balance, account_ledger_key_xdr,
+            trustline_entry_xdr, trustline_ledger_key_xdr,
+        };
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const OWNER: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+        const ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+        let usdc = format!("USDC:{ISSUER}");
+        let eurc = format!("EURC:{ISSUER}");
+        let absent = format!("ABST:{ISSUER}");
+
+        // 1. Invalid account wins over excess raw count, malformed assets, and bad endpoint;
+        //    conversion never runs and no client is constructed.
+        let mut conversions = 0usize;
+        #[cfg(feature = "test-hooks")]
+        let before = crate::client::constructions_on_this_thread();
+        let excess_bad = vec!["malformed-asset".to_owned(); 101];
+        let err = read_balances(
+            ReadEndpoint::Standalone("ftp://example.invalid".into()),
+            "rejected-account",
+            &excess_bad,
+            |raw| {
+                conversions += 1;
+                Asset::parse(raw)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            BalanceReadCompositionError::Validation(BalanceReadError::InvalidAccount)
+        ));
+        assert_eq!(conversions, 0);
+        #[cfg(feature = "test-hooks")]
+        assert_eq!(crate::client::constructions_on_this_thread(), before);
+
+        // 2. Excess raw count wins over malformed assets and bad endpoint;
+        //    conversion never runs and no client is constructed.
+        #[cfg(feature = "test-hooks")]
+        let before = crate::client::constructions_on_this_thread();
+        let err = read_balances(
+            ReadEndpoint::Standalone("ftp://example.invalid".into()),
+            OWNER,
+            &excess_bad,
+            |raw| {
+                conversions += 1;
+                Asset::parse(raw)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            BalanceReadCompositionError::Validation(BalanceReadError::AssetLimit { count: 101 })
+        ));
+        assert_eq!(conversions, 0);
+        #[cfg(feature = "test-hooks")]
+        assert_eq!(crate::client::constructions_on_this_thread(), before);
+
+        // 3. Asset conversion stops at the first failure before client construction.
+        #[cfg(feature = "test-hooks")]
+        let before = crate::client::constructions_on_this_thread();
+        let partial = vec!["native".to_owned(), "bad-asset".to_owned(), usdc.clone()];
+        let err = read_balances(
+            ReadEndpoint::Standalone("ftp://example.invalid".into()),
+            OWNER,
+            &partial,
+            |raw| {
+                conversions += 1;
+                Asset::parse(raw)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            BalanceReadCompositionError::Asset(ref e) if e.code() == "validation.asset_invalid"
+        ));
+        assert_eq!(conversions, 2);
+        #[cfg(feature = "test-hooks")]
+        assert_eq!(crate::client::constructions_on_this_thread(), before);
+
+        // 4. Client construction failure happens after all assets convert and stays Client phase.
+        conversions = 0;
+        let valid_assets = vec!["XLM".to_owned(), usdc.clone()];
+        let err = read_balances(
+            ReadEndpoint::Standalone("ftp://example.invalid".into()),
+            OWNER,
+            &valid_assets,
+            |raw| {
+                conversions += 1;
+                Asset::parse(raw)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            BalanceReadCompositionError::Client(ReadClientError::Construction(ref e))
+                if e.code() == "network.rpc_unreachable"
+        ));
+        assert_eq!(conversions, 2);
+
+        // 5. Complete success path for G and M(0)/M(17)/M(max): native filtered from request keys,
+        //    duplicate credits preserved in order, absent credit omitted, canonical address echoed.
+        let owner_pk = stellar_strkey::ed25519::PublicKey::from_string(OWNER)
+            .unwrap()
+            .0;
+        let accounts = [
+            OWNER.to_owned(),
+            stellar_strkey::ed25519::MuxedAccount {
+                ed25519: owner_pk,
+                id: 0,
+            }
+            .to_string()
+            .as_str()
+            .to_owned(),
+            stellar_strkey::ed25519::MuxedAccount {
+                ed25519: owner_pk,
+                id: 17,
+            }
+            .to_string()
+            .as_str()
+            .to_owned(),
+            stellar_strkey::ed25519::MuxedAccount {
+                ed25519: owner_pk,
+                id: u64::MAX,
+            }
+            .to_string()
+            .as_str()
+            .to_owned(),
+        ];
+        let mixed = vec![
+            "native".to_owned(),
+            usdc.clone(),
+            eurc.clone(),
+            "XLM".to_owned(),
+            usdc.clone(),
+            absent.clone(),
+        ];
+        for account in accounts {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(EchoIdResponder::new(serde_json::json!({
+                    "entries": [
+                        {
+                            "key": account_ledger_key_xdr(OWNER),
+                            "xdr": account_entry_xdr_with_balance(OWNER, 25_000_000),
+                            "lastModifiedLedgerSeq": 1000
+                        },
+                        {
+                            "key": trustline_ledger_key_xdr(OWNER, "EURC", ISSUER),
+                            "xdr": trustline_entry_xdr(OWNER, "EURC", ISSUER, 40_000_000),
+                            "lastModifiedLedgerSeq": 1000
+                        },
+                        {
+                            "key": trustline_ledger_key_xdr(OWNER, "USDC", ISSUER),
+                            "xdr": trustline_entry_xdr(OWNER, "USDC", ISSUER, 30_000_000),
+                            "lastModifiedLedgerSeq": 1000
+                        }
+                    ],
+                    "latestLedger": 1001
+                })))
+                .mount(&server)
+                .await;
+
+            let mut converted = 0usize;
+            let view = read_balances(
+                ReadEndpoint::Standalone(server.uri()),
+                &account,
+                &mixed,
+                |raw| {
+                    converted += 1;
+                    Asset::parse(raw)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(converted, mixed.len());
+            assert_eq!(view.account_id, account);
+            assert_eq!(view.balances.len(), 4);
+            assert_eq!(view.balances[0].asset.asset_type, AssetType::Native);
+            assert_eq!(view.balances[0].balance, "2.5000000");
+            assert_eq!(view.balances[1].asset.code.as_deref(), Some("USDC"));
+            assert_eq!(view.balances[1].balance, "3.0000000");
+            assert_eq!(view.balances[2].asset.code.as_deref(), Some("EURC"));
+            assert_eq!(view.balances[2].balance, "4.0000000");
+            assert_eq!(view.balances[3].asset.code.as_deref(), Some("USDC"));
+            assert_eq!(view.balances[3].balance, "3.0000000");
+
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            assert_eq!(body["method"], "getLedgerEntries");
+            let expected_keys = vec![
+                account_ledger_key_xdr(OWNER),
+                trustline_ledger_key_xdr(OWNER, "USDC", ISSUER),
+                trustline_ledger_key_xdr(OWNER, "EURC", ISSUER),
+                trustline_ledger_key_xdr(OWNER, "USDC", ISSUER),
+                trustline_ledger_key_xdr(OWNER, "ABST", ISSUER),
+            ];
+            assert_eq!(body["params"]["keys"], serde_json::json!(expected_keys));
+        }
+
+        // 6. Fetch-phase errors stay in BalanceReadCompositionError::Fetch.
+        let empty_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "entries": [],
+                "latestLedger": 1001
+            })))
+            .mount(&empty_server)
+            .await;
+        let err = read_balances(
+            ReadEndpoint::Standalone(empty_server.uri()),
+            OWNER,
+            &[] as &[String],
+            |raw| Asset::parse(raw),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            BalanceReadCompositionError::Fetch(WalletError::Network(
+                NetworkError::AccountNotFound { .. }
+            ))
+        ));
+
+        let unauth_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&unauth_server)
+            .await;
+        let err = read_balances(
+            ReadEndpoint::Standalone(unauth_server.uri()),
+            OWNER,
+            &[] as &[String],
+            |raw| Asset::parse(raw),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            BalanceReadCompositionError::Fetch(WalletError::Network(
+                NetworkError::RpcCredentialRejected { status: 401, .. }
+            ))
+        ));
     }
     #[tokio::test]
     async fn fetch_account_skips_native_trustline_keys() {

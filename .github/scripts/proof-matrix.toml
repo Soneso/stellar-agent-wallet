@@ -51,14 +51,21 @@
 # Transport tests require unrestricted loopback execution before evidence is complete.
 # No live-gated target or public transaction cell is claimed by this helper.
 # Balance and fee utilities are read-only and add no value-tool rows or write proofs.
-# Their shared validation and endpoint binding evidence, in both builds:
+# Their shared validation, composition, output-boundary and endpoint binding evidence, in both builds:
 # stellar-agent-network / lib / account::tests::balance_read_asset_cap_counts_raw_entries
 # stellar-agent-network / lib / account::tests::balance_read_preparation_excludes_native_assets
+# stellar-agent-network / lib / account::tests::balance_read_composition_preserves_sequence
+# stellar-agent-network / lib / fees::tests::fee_read_composition_preserves_result_and_failure_phase
 # stellar-agent-network / lib / rpc_endpoint::tests::balance_fee_endpoint_binding_matrix
 # stellar-agent-cli / test:cli / balances_validation::balances_reads_muxed_base_and_echoes_account
+# stellar-agent-cli / test:cli / fees_stats_endpoint_rules::fees_stats_table_broken_pipe_exits_one
+# stellar-agent-mcp / test:mcp / registry_walk::balances_use_one_read_composition
+# stellar-agent-mcp / test:mcp / registry_walk::fees_use_one_read_composition
 # stellar-agent-mcp / test:mcp / registry_walk::balance_fee_clients_follow_validation
 # stellar-agent-mcp / test:mcp / registry_walk::balance_fee_shared_reads_follow_dispatch
-# Registry tests pin adapter order; consolidation-donors.toml pins single owners and delegation.
+# stellar-agent-mcp / test:mcp / registry_walk::balance_fee_composition_keeps_output_boundaries
+# stellar-agent-mcp / test:mcp / registry_walk::balance_fee_composition_has_no_surface_donors
+# Registry tests pin adapter order; consolidation-donors.toml pins single owners, delegation and adapter absence.
 # Dispatch snapshots and runtime activation retain their pending delivery cells below.
 #
 # Actual-chain library evidence, separate from the public-route cells below, in both builds:

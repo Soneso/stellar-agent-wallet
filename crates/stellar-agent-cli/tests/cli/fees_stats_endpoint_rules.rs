@@ -30,18 +30,24 @@ impl Respond for FeeStatsRpc {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["method"].as_str(), Some("getFeeStats"));
-        let fees = json!({
-            "max": "100", "min": "100", "mode": "100", "p10": "100", "p20": "100",
-            "p30": "100", "p40": "100", "p50": "100", "p60": "100", "p70": "100",
-            "p80": "100", "p90": "100", "p95": "100", "p99": "100",
+        let classic = json!({
+            "max": "900", "min": "100", "mode": "105", "p10": "110", "p20": "120",
+            "p30": "130", "p40": "140", "p50": "150", "p60": "160", "p70": "170",
+            "p80": "180", "p90": "190", "p95": "205", "p99": "400",
             "transactionCount": "10", "ledgerCount": 5
+        });
+        let soroban = json!({
+            "max": "9000", "min": "1000", "mode": "1050", "p10": "1100", "p20": "1200",
+            "p30": "1300", "p40": "1400", "p50": "1500", "p60": "1600", "p70": "1700",
+            "p80": "1800", "p90": "1900", "p95": "2050", "p99": "4000",
+            "transactionCount": "20", "ledgerCount": 6
         });
         ResponseTemplate::new(200).set_body_json(json!({
             "jsonrpc": "2.0",
             "id": body["id"],
             "result": {
-                "sorobanInclusionFee": fees,
-                "inclusionFee": fees,
+                "sorobanInclusionFee": soroban,
+                "inclusionFee": classic,
                 "latestLedger": self.latest_ledger
             }
         }))
@@ -137,6 +143,16 @@ async fn fees_stats_testnet_profile_accepts_any_override_host() {
 
     assert_eq!(run.code, 0, "override must succeed: {}", run.json);
     assert_eq!(run.json["data"]["latest_ledger"], json!(2222));
+    assert_eq!(run.json["data"]["inclusion_fee"]["p95"], json!("205"));
+    assert_eq!(
+        run.json["data"]["soroban_inclusion_fee"]["p95"],
+        json!("2050")
+    );
+    assert_eq!(run.json["data"]["inclusion_fee"]["transaction_count"], 10);
+    assert_eq!(
+        run.json["data"]["soroban_inclusion_fee"]["transaction_count"],
+        20
+    );
     assert!(
         profile_server.received_requests().await.unwrap().is_empty(),
         "profile server must receive no requests when overridden"
@@ -196,4 +212,101 @@ fn fees_stats_without_profile_refuses_http_naming_the_rule_and_credentials_namin
     );
     assert_no_marker_in_text(&cred_run.stdout, CREDENTIAL_MARKER);
     assert_no_marker_in_text(&cred_run.stderr, CREDENTIAL_MARKER);
+}
+
+fn run_cli_broken_stdout_pipe(home: &Path, args: &[&str]) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    stellar_agent_test_support::cli_child::cli_command(env!("CARGO_BIN_EXE_stellar-agent"), home)
+        .expect("isolated CLI child")
+        .args(args)
+        .env("STELLAR_AGENT_HOME", home)
+        .env_remove("STELLAR_AGENT_PROFILE")
+        .env_remove("STELLAR_AGENT_RPC_URL")
+        .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
+        .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY)
+        .stdout(std::process::Stdio::from(writer))
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("stellar-agent binary must run")
+}
+
+#[tokio::test]
+async fn fees_stats_table_broken_pipe_exits_one() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+
+    // Error-table path: fast pre-fetch refusal with closed stdout pipe before spawn.
+    let error_output = run_cli_broken_stdout_pipe(
+        home.path(),
+        &[
+            "fees",
+            "stats",
+            "--rpc-url",
+            "http://custom-rpc.example/fees",
+            "--output",
+            "table",
+        ],
+    );
+    let error_stderr = String::from_utf8_lossy(&error_output.stderr);
+    assert_eq!(
+        error_output.status.code(),
+        Some(1),
+        "error table on closed pipe must exit 1, not panic: stderr={error_stderr}"
+    );
+    assert!(
+        !error_stderr.contains("panicked")
+            && !error_stderr.contains("panic_message")
+            && !error_stderr.contains("\"message\":\"panic\""),
+        "error table on closed pipe must not panic: stderr={error_stderr}"
+    );
+    assert!(
+        error_stderr
+            .lines()
+            .any(|line| line.starts_with("stellar-agent: writing the command output failed: ")),
+        "error table stderr must name output failure: {error_stderr}"
+    );
+
+    // Success-table path: explicit profile backed by mock RPC endpoint.
+    let server = start_fee_stats_rpc(4242).await;
+    let name = "fees-table-broken-pipe";
+    let profile = Profile::builder_testnet_named(
+        name,
+        "stellar-agent-signer",
+        "default",
+        "stellar-agent-nonce",
+        "default",
+    )
+    .rpc_url(server.uri())
+    .audit_log_path(home.path().join(format!("audit/{name}.jsonl")))
+    .with_noop_engine()
+    .build();
+    loader::save_to_dir(name, &profile, &home.path().join("profiles")).unwrap();
+
+    let ok_output = run_cli_broken_stdout_pipe(
+        home.path(),
+        &["fees", "stats", "--profile", name, "--output", "table"],
+    );
+    let ok_stderr = String::from_utf8_lossy(&ok_output.stderr);
+    assert_eq!(
+        ok_output.status.code(),
+        Some(1),
+        "success table on closed pipe must exit 1, not panic: stderr={ok_stderr}"
+    );
+    assert!(
+        !ok_stderr.contains("panicked")
+            && !ok_stderr.contains("panic_message")
+            && !ok_stderr.contains("\"message\":\"panic\""),
+        "success table on closed pipe must not panic: stderr={ok_stderr}"
+    );
+    assert!(
+        ok_stderr
+            .lines()
+            .any(|line| line.starts_with("stellar-agent: writing the command output failed: ")),
+        "success table stderr must name output failure: {ok_stderr}"
+    );
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "success path must reach the mock RPC before writing the table"
+    );
 }

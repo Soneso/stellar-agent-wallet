@@ -13,7 +13,7 @@
 //!
 //! # Primary consumers
 //!
-//! - `stellar-agent-cli` — CLI binary; invokes `fetch_account` for the
+//! - `stellar-agent-cli`: CLI binary; invokes `read_balances` for the
 //!   `balances` command and `submit_transaction_and_wait` for write commands.
 //! - `stellar-agent-mcp` — MCP server binary.
 //!
@@ -98,10 +98,11 @@ pub use redact::{
 };
 
 pub use account::{
-    AccountView, AssetType, AssetView, BASE_RESERVE_STROOPS, BalanceReadError, BalanceView,
-    LedgerReadError, MAX_TRUSTLINE_ASSETS_PER_CALL, SignerView, ThresholdsView, fetch_account,
-    fetch_account_observed, fetch_claimable_balance_entry, fetch_data_entry, fetch_trustline_entry,
-    prepare_balance_assets, validate_balance_read,
+    AccountView, AssetType, AssetView, BASE_RESERVE_STROOPS, BalanceReadCompositionError,
+    BalanceReadError, BalanceView, LedgerReadError, MAX_TRUSTLINE_ASSETS_PER_CALL, SignerView,
+    ThresholdsView, fetch_account, fetch_account_observed, fetch_claimable_balance_entry,
+    fetch_data_entry, fetch_trustline_entry, prepare_balance_assets, read_balances,
+    validate_balance_read,
 };
 pub use builder::{Asset, ClassicOpBuilder};
 pub use client::{
@@ -121,10 +122,11 @@ pub use fee_bump_retry::submit_fee_bump_idempotent;
 pub use fees::validate_rpc_url_allowing_loopback;
 pub use fees::{
     CLASSIC_SINGLE_OPERATION_COUNT, ClassicFeeChoice, ClassicFeeSelection, FeeDistribution,
-    FeePercentile, FeeStatsView, RpcUrlError, check_built_fee_cap, check_classic_fee_cap,
-    check_contract_transfer_fee_cap, classic_fee_source, classic_fee_source_for_argument,
-    contract_transfer_fee_cap, contract_transfer_fee_cap_for_requirements, fetch_fee_stats,
-    parse_classic_fee_choice, resolve_classic_fee_selection, select_signed_classic_fee_cap,
+    FeePercentile, FeeReadCompositionError, FeeStatsView, RpcUrlError, check_built_fee_cap,
+    check_classic_fee_cap, check_contract_transfer_fee_cap, classic_fee_source,
+    classic_fee_source_for_argument, contract_transfer_fee_cap,
+    contract_transfer_fee_cap_for_requirements, fetch_fee_stats, parse_classic_fee_choice,
+    read_fee_statistics, resolve_classic_fee_selection, select_signed_classic_fee_cap,
     validate_profile_rpc_url, validate_rpc_url,
 };
 pub use friendbot::{

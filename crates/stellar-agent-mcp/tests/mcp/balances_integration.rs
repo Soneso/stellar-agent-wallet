@@ -369,6 +369,10 @@ async fn assert_balances_account_id_invalid_params(account_id: String) {
     );
     let detail = err.message.as_ref();
     assert!(
+        detail.ends_with("; an M-strkey is also accepted"),
+        "invalid_params detail must preserve M-strkey guidance; got: {detail}"
+    );
+    assert!(
         !detail.contains(&account_id),
         "invalid_params detail must not echo key-material-adjacent strkey; got: {detail}"
     );
@@ -445,99 +449,181 @@ async fn stellar_balances_reads_the_base_of_an_m_strkey_account_id() {
         .as_str()
         .to_owned();
     let base_key = account_ledger_key_xdr(&base);
-    for id in [0, 7, 17, u64::MAX] {
-        let account_id = if id == 7 {
-            disposable_m_strkey()
-        } else {
+    let accounts: Vec<(String, String)> = vec![
+        ("G".into(), base.clone()),
+        (
+            "M0".into(),
             stellar_strkey::ed25519::MuxedAccount {
                 ed25519: [2_u8; 32],
-                id,
+                id: 0,
             }
             .to_string()
             .as_str()
-            .to_owned()
-        };
-        let mock_server = MockServer::start().await;
-        let mut entries = vec![serde_json::json!({
-            "key": base_key,
-            "xdr": account_entry_xdr_with_balance(&base, 25_000_000),
-            "lastModifiedLedgerSeq": 1000
-        })];
-        for (code, balance) in [("EURC", 40_000_000), ("USDC", 30_000_000)] {
-            entries.push(serde_json::json!({
-                "key": stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr(&base, code, TEST_USDC_ISSUER),
-                "xdr": stellar_agent_test_support::xdr_fixtures::trustline_entry_xdr(&base, code, TEST_USDC_ISSUER, balance),
+            .to_owned(),
+        ),
+        ("M7".into(), disposable_m_strkey()),
+        (
+            "M17".into(),
+            stellar_strkey::ed25519::MuxedAccount {
+                ed25519: [2_u8; 32],
+                id: 17,
+            }
+            .to_string()
+            .as_str()
+            .to_owned(),
+        ),
+        (
+            "Mmax".into(),
+            stellar_strkey::ed25519::MuxedAccount {
+                ed25519: [2_u8; 32],
+                id: u64::MAX,
+            }
+            .to_string()
+            .as_str()
+            .to_owned(),
+        ),
+    ];
+    type BalanceCase<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
+    let cases: [BalanceCase<'_>; 2] = [
+        (&[], &[]),
+        (
+            &["USDC", "EURC", "USDC", "ABST"],
+            &[
+                ("USDC", "3.0000000"),
+                ("EURC", "4.0000000"),
+                ("USDC", "3.0000000"),
+            ],
+        ),
+    ];
+    for (label, account_id) in accounts {
+        for (requested_codes, expected_credits) in cases {
+            let mock_server = MockServer::start().await;
+            let mut entries = vec![serde_json::json!({
+                "key": base_key,
+                "xdr": account_entry_xdr_with_balance(&base, 25_000_000),
                 "lastModifiedLedgerSeq": 1000
+            })];
+            if !expected_credits.is_empty() {
+                for (code, balance) in [("EURC", 40_000_000), ("USDC", 30_000_000)] {
+                    entries.push(serde_json::json!({
+                        "key": stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr(&base, code, TEST_USDC_ISSUER),
+                        "xdr": stellar_agent_test_support::xdr_fixtures::trustline_entry_xdr(&base, code, TEST_USDC_ISSUER, balance),
+                        "lastModifiedLedgerSeq": 1000
+                    }));
+                }
+            }
+            Mock::given(method("POST"))
+                .respond_with(EchoIdResponder::new(serde_json::json!({
+                    "entries": entries,
+                    "latestLedger": 1001
+                })))
+                .mount(&mock_server)
+                .await;
+            let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+                .rpc_url(mock_server.uri())
+                .with_noop_engine()
+                .build();
+            let server = WalletServer::new(profile).expect("WalletServer::new must succeed");
+            let result = server
+                .call_stellar_balances(StellarBalancesArgs {
+                    chain_id: "stellar:testnet".to_owned(),
+                    account_id: account_id.clone(),
+                    assets: requested_codes
+                        .iter()
+                        .map(|code| stellar_agent_mcp::server::TrustlineAssetArg {
+                            code: (*code).into(),
+                            issuer: TEST_USDC_ISSUER.into(),
+                        })
+                        .collect(),
+                })
+                .await
+                .expect("a canonical G or M account_id must be accepted");
+            assert_ne!(result.is_error, Some(true), "{}", call_result_text(&result));
+            let mut expected_balances = vec![serde_json::json!({
+                "asset": {
+                    "asset_type": "native",
+                },
+                "balance": "2.5000000",
+                "limit": null,
+                "buying_liabilities": "0.0000000",
+                "selling_liabilities": "0.0000000",
+            })];
+            expected_balances.extend(expected_credits.iter().map(|(code, amount)| {
+                serde_json::json!({
+                    "asset": {
+                        "asset_type": "credit_alphanum4",
+                        "code": *code,
+                        "issuer": TEST_USDC_ISSUER,
+                    },
+                    "balance": *amount,
+                    "limit": "922337203685.4775807",
+                    "buying_liabilities": "0.0000000",
+                    "selling_liabilities": "0.0000000",
+                })
             }));
+            let expected_data = serde_json::json!({
+                "account_id": account_id,
+                "sequence_number": 100,
+                "subentry_count": 0,
+                "balances": expected_balances,
+                "thresholds": {
+                    "low": 0,
+                    "med": 0,
+                    "high": 0,
+                    "master": 1,
+                },
+                "signers": [],
+                "account_flags": {
+                    "auth_required": false,
+                    "auth_revocable": false,
+                    "auth_immutable": false,
+                    "auth_clawback_enabled": false,
+                },
+            });
+            let mut payload = call_result_json(&result);
+            let request_id = payload
+                .as_object_mut()
+                .unwrap()
+                .remove("request_id")
+                .expect("envelope must carry request_id");
+            assert!(request_id.as_str().is_some_and(|id| !id.is_empty()));
+            assert_eq!(
+                payload,
+                serde_json::json!({
+                    "ok": true,
+                    "data": expected_data,
+                }),
+                "{label} envelope matches complete expected AccountView DTO"
+            );
+            let requests = mock_server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            assert_eq!(body["method"], "getLedgerEntries");
+            let requested: Vec<String> = requests
+                .iter()
+                .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+                .filter(|body| body["method"] == "getLedgerEntries")
+                .flat_map(|body| {
+                    body["params"]["keys"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .filter_map(|key| key.as_str().map(str::to_owned))
+                .collect();
+            let mut expected = vec![base_key.clone()];
+            expected.extend(requested_codes.iter().map(|code| {
+                stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr(
+                    &base,
+                    code,
+                    TEST_USDC_ISSUER,
+                )
+            }));
+            assert_eq!(
+                requested, expected,
+                "{label} reads its G base and ordered credit requests"
+            );
         }
-        Mock::given(method("POST"))
-            .respond_with(EchoIdResponder::new(serde_json::json!({
-                "entries": entries,
-                "latestLedger": 1001
-            })))
-            .mount(&mock_server)
-            .await;
-        let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
-            .rpc_url(mock_server.uri())
-            .with_noop_engine()
-            .build();
-        let server = WalletServer::new(profile).expect("WalletServer::new must succeed");
-        let result = server
-            .call_stellar_balances(StellarBalancesArgs {
-                chain_id: "stellar:testnet".to_owned(),
-                account_id: account_id.clone(),
-                assets: ["USDC", "EURC", "USDC"]
-                    .into_iter()
-                    .map(|code| stellar_agent_mcp::server::TrustlineAssetArg {
-                        code: code.into(),
-                        issuer: TEST_USDC_ISSUER.into(),
-                    })
-                    .collect(),
-            })
-            .await
-            .expect("an M account_id must be accepted");
-        assert_ne!(result.is_error, Some(true), "{}", call_result_text(&result));
-        let payload = call_result_json(&result);
-        assert_eq!(payload["data"]["account_id"], account_id, "M{id} is echoed");
-        assert_eq!(payload["data"]["balances"][0]["balance"], "2.5000000");
-        let balances = payload["data"]["balances"].as_array().unwrap();
-        assert_eq!(balances.len(), 4);
-        for (balance, (code, amount)) in balances[1..].iter().zip([
-            ("USDC", "3.0000000"),
-            ("EURC", "4.0000000"),
-            ("USDC", "3.0000000"),
-        ]) {
-            assert_eq!(balance["asset"]["code"], code);
-            assert_eq!(balance["balance"], amount);
-        }
-        let requests = mock_server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 1);
-        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(body["method"], "getLedgerEntries");
-        let requested: Vec<String> = requests
-            .iter()
-            .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
-            .filter(|body| body["method"] == "getLedgerEntries")
-            .flat_map(|body| {
-                body["params"]["keys"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .filter_map(|key| key.as_str().map(str::to_owned))
-            .collect();
-        let mut expected = vec![base_key.clone()];
-        expected.extend(["USDC", "EURC", "USDC"].into_iter().map(|code| {
-            stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr(
-                &base,
-                code,
-                TEST_USDC_ISSUER,
-            )
-        }));
-        assert_eq!(
-            requested, expected,
-            "M{id} reads its G base and ordered credit requests"
-        );
     }
 }
 
@@ -947,4 +1033,308 @@ async fn stellar_balances_accepts_assets_at_cap() {
             100
         ]);
     assert_eq!(body["params"]["keys"], serde_json::json!(keys));
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn stellar_balances_mainnet_allow_returns_native_and_credits() {
+    use stellar_agent_core::profile::{ProtectionSetting, schema::Profile};
+    use stellar_agent_mcp::server::{TrustlineAssetArg, WalletServer};
+    use stellar_agent_test_support::xdr_fixtures::{
+        EchoIdResponder, account_entry_xdr_with_balance, account_ledger_key_xdr,
+        trustline_entry_xdr, trustline_ledger_key_xdr,
+    };
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer};
+
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let base_pk = stellar_strkey::ed25519::PublicKey::from_string(TEST_ACCOUNT)
+        .unwrap()
+        .0;
+    let muxed = stellar_strkey::ed25519::MuxedAccount {
+        ed25519: base_pk,
+        id: 42,
+    }
+    .to_string()
+    .as_str()
+    .to_owned();
+
+    for protected in [false, true] {
+        for account_id in [TEST_ACCOUNT.to_owned(), muxed.clone()] {
+            let rpc = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(EchoIdResponder::new(serde_json::json!({
+                    "entries": [
+                        {
+                            "key": account_ledger_key_xdr(TEST_ACCOUNT),
+                            "xdr": account_entry_xdr_with_balance(TEST_ACCOUNT, 50_000_000),
+                            "lastModifiedLedgerSeq": 100
+                        },
+                        {
+                            "key": trustline_ledger_key_xdr(TEST_ACCOUNT, "EURC", TEST_USDC_ISSUER),
+                            "xdr": trustline_entry_xdr(TEST_ACCOUNT, "EURC", TEST_USDC_ISSUER, 70_000_000),
+                            "lastModifiedLedgerSeq": 100
+                        },
+                        {
+                            "key": trustline_ledger_key_xdr(TEST_ACCOUNT, "USDC", TEST_USDC_ISSUER),
+                            "xdr": trustline_entry_xdr(TEST_ACCOUNT, "USDC", TEST_USDC_ISSUER, 60_000_000),
+                            "lastModifiedLedgerSeq": 100
+                        }
+                    ],
+                    "latestLedger": 101
+                })))
+                .mount(&rpc)
+                .await;
+
+            let mut builder = Profile::builder_mainnet(rpc.uri(), "svc", "acct", "n-svc", "n-acct")
+                .with_noop_engine();
+            if protected {
+                builder = builder.protections(ProtectionSetting::MainnetEquivalent);
+            }
+            let server = WalletServer::new(builder.build()).unwrap();
+            let result = server
+                .call_stellar_balances(StellarBalancesArgs {
+                    chain_id: "stellar:mainnet".into(),
+                    account_id: account_id.clone(),
+                    assets: ["USDC", "EURC", "USDC", "ABSENT"]
+                        .into_iter()
+                        .map(|code| TrustlineAssetArg {
+                            code: code.into(),
+                            issuer: TEST_USDC_ISSUER.into(),
+                        })
+                        .collect(),
+                })
+                .await
+                .unwrap();
+            assert_ne!(result.is_error, Some(true), "{}", call_result_text(&result));
+            let payload = call_result_json(&result);
+            assert_eq!(payload["ok"], true);
+            assert_eq!(payload["data"]["account_id"], account_id);
+            let balances = payload["data"]["balances"].as_array().unwrap();
+            assert_eq!(balances.len(), 4);
+            assert_eq!(balances[0]["asset"]["asset_type"], "native");
+            assert_eq!(balances[0]["balance"], "5.0000000");
+            assert_eq!(balances[1]["asset"]["code"], "USDC");
+            assert_eq!(balances[1]["balance"], "6.0000000");
+            assert_eq!(balances[2]["asset"]["code"], "EURC");
+            assert_eq!(balances[2]["balance"], "7.0000000");
+            assert_eq!(balances[3]["asset"]["code"], "USDC");
+            assert_eq!(balances[3]["balance"], "6.0000000");
+            assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn stellar_balances_client_construction_refusals_keep_error_channels() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use stellar_agent_core::profile::schema::{
+        KeyringEntryRef, PrimaryProviderRecord, Profile, RpcCredentialPlacement,
+    };
+    use stellar_agent_mcp::server::WalletServer;
+    use stellar_agent_test_support::keyring_mock;
+    use wiremock::MockServer;
+
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let rpc = MockServer::start().await;
+    let entry = KeyringEntryRef::new("balances-client-refusal", "primary");
+
+    for (credential, expected_code) in [
+        (None, "auth.keyring_not_found"),
+        (Some(""), "network.rpc_credential_refused"),
+    ] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+            &entry.service,
+            &entry.account,
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        )])
+        .unwrap();
+        if let Some(value) = credential {
+            keyring_core::Entry::new(&entry.service, &entry.account)
+                .unwrap()
+                .set_password(value)
+                .unwrap();
+        }
+        let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+            .rpc_url(rpc.uri())
+            .primary_provider(
+                PrimaryProviderRecord::new("Primary", "127.0.0.1").with_credential(
+                    entry.clone(),
+                    RpcCredentialPlacement::Header {
+                        name: "X-API-Key".into(),
+                    },
+                ),
+            )
+            .with_noop_engine()
+            .build();
+        let server = WalletServer::new(profile).unwrap();
+        let result = server
+            .call_stellar_balances(StellarBalancesArgs {
+                chain_id: "stellar:testnet".into(),
+                account_id: TEST_ACCOUNT.into(),
+                assets: vec![],
+            })
+            .await
+            .expect("credential construction failure must return tool-error envelope");
+        assert_eq!(result.is_error, Some(true));
+        let payload = call_result_json(&result);
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["error"]["code"], expected_code);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(rpc.received_requests().await.unwrap().is_empty());
+    }
+
+    // Transport construction refusal returns protocol INTERNAL_ERROR with rpc_client_error.
+    let bad_profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+        .rpc_url("ftp://transport.invalid/DO-NOT-ECHO")
+        .with_noop_engine()
+        .build();
+    let bad_server = WalletServer::new(bad_profile).unwrap();
+    let err = bad_server
+        .call_stellar_balances(StellarBalancesArgs {
+            chain_id: "stellar:testnet".into(),
+            account_id: TEST_ACCOUNT.into(),
+            assets: vec![],
+        })
+        .await
+        .expect_err("transport construction failure must return protocol INTERNAL_ERROR");
+    assert_eq!(err.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert!(err.message.contains("rpc_client_error"), "{err}");
+    assert!(!err.message.contains("DO-NOT-ECHO"), "{err}");
+    assert!(rpc.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn stellar_balances_fetch_failures_keep_error_channels() {
+    use stellar_agent_core::profile::schema::Profile;
+    use stellar_agent_mcp::server::WalletServer;
+    use stellar_agent_test_support::xdr_fixtures::{
+        EchoIdResponder, account_entry_xdr_with_balance, account_ledger_key_xdr,
+    };
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+
+    // 1. AccountNotFound -> tool-error envelope with redacted G-strkey, single request.
+    let not_found_rpc = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(EchoIdResponder::new(serde_json::json!({
+            "entries": [],
+            "latestLedger": 500
+        })))
+        .expect(1)
+        .mount(&not_found_rpc)
+        .await;
+    let server = WalletServer::new(
+        Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+            .rpc_url(not_found_rpc.uri())
+            .with_noop_engine()
+            .build(),
+    )
+    .unwrap();
+    let result = server
+        .call_stellar_balances(StellarBalancesArgs {
+            chain_id: "stellar:testnet".into(),
+            account_id: TEST_ACCOUNT.into(),
+            assets: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    let text = call_result_text(&result);
+    assert!(
+        !text.contains(TEST_ACCOUNT),
+        "AccountNotFound message must redact full G-strkey: {text}"
+    );
+    let payload = call_result_json(&result);
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["error"]["code"], "network.account_not_found");
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("GBZXN...NMADI"),
+        "AccountNotFound message must carry first-5-last-5 redaction: {payload}"
+    );
+    not_found_rpc.verify().await;
+
+    // 2. HTTP 401 and 403 -> tool-error envelope network.rpc_credential_refused, no retry.
+    for status in [401_u16, 403_u16] {
+        let auth_rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&auth_rpc)
+            .await;
+        let auth_server = WalletServer::new(
+            Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+                .rpc_url(auth_rpc.uri())
+                .with_noop_engine()
+                .build(),
+        )
+        .unwrap();
+        let result = auth_server
+            .call_stellar_balances(StellarBalancesArgs {
+                chain_id: "stellar:testnet".into(),
+                account_id: TEST_ACCOUNT.into(),
+                assets: vec![],
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let payload = call_result_json(&result);
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["error"]["code"], "network.rpc_credential_refused");
+        auth_rpc.verify().await;
+    }
+
+    // 3. Malformed account response (duplicate account entries) -> network.rpc_response_malformed.
+    let malformed_rpc = MockServer::start().await;
+    let account_obj = serde_json::json!({
+        "key": account_ledger_key_xdr(TEST_ACCOUNT),
+        "xdr": account_entry_xdr_with_balance(TEST_ACCOUNT, 25_000_000),
+        "lastModifiedLedgerSeq": 500
+    });
+    Mock::given(method("POST"))
+        .respond_with(EchoIdResponder::new(serde_json::json!({
+            "entries": [account_obj.clone(), account_obj],
+            "latestLedger": 500
+        })))
+        .expect(1)
+        .mount(&malformed_rpc)
+        .await;
+    let malformed_server = WalletServer::new(
+        Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+            .rpc_url(malformed_rpc.uri())
+            .with_noop_engine()
+            .build(),
+    )
+    .unwrap();
+    let result = malformed_server
+        .call_stellar_balances(StellarBalancesArgs {
+            chain_id: "stellar:testnet".into(),
+            account_id: TEST_ACCOUNT.into(),
+            assets: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    let payload = call_result_json(&result);
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["error"]["code"], "network.rpc_response_malformed");
+    malformed_rpc.verify().await;
 }

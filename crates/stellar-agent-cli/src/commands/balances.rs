@@ -1,7 +1,7 @@
 //! `stellar-agent balances` subcommand.
 //!
 //! Displays the native XLM balance and trustlines for a Stellar account. Uses
-//! the Stellar RPC `getLedgerEntries` via `stellar-agent-network::fetch_account`.
+//! the Stellar RPC `getLedgerEntries` via `stellar_agent_network::read_balances`.
 //! Read-only; no signing or key access.
 //!
 //! Account lookup routes through Stellar RPC.
@@ -23,8 +23,7 @@ use clap::Args;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_network::{
-    AccountView, Asset, BalanceReadError, ReadEndpoint, build_read_client, fetch_account,
-    prepare_balance_assets, validate_balance_read,
+    AccountView, Asset, BalanceReadCompositionError, BalanceReadError, ReadEndpoint, read_balances,
 };
 
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
@@ -86,9 +85,16 @@ pub struct BalancesArgs {
 /// Only if UUID generation or `serde_json` serialisation panics
 /// (effectively never in practice).
 pub async fn run(args: &BalancesArgs) -> i32 {
-    let account = match validate_balance_read(&args.account, args.assets.len()) {
-        Ok(account) => account,
-        Err(error) => {
+    match read_balances(
+        ReadEndpoint::Standalone(args.rpc_url.clone()),
+        &args.account,
+        &args.assets,
+        |raw| Asset::parse(raw),
+    )
+    .await
+    {
+        Ok(view) => print_success(&Envelope::ok(view), args.output),
+        Err(BalanceReadCompositionError::Validation(error)) => {
             let error: WalletError = match error {
                 BalanceReadError::InvalidAccount => {
                     ValidationError::address_argument("--account").into()
@@ -99,32 +105,18 @@ pub async fn run(args: &BalancesArgs) -> i32 {
                 }
                 .into(),
             };
-            return print_error(&Envelope::err(&error), args.output);
+            print_error(&Envelope::err(&error), args.output)
         }
-    };
-    let mut assets = Vec::with_capacity(args.assets.len());
-    for raw in &args.assets {
-        match Asset::parse(raw) {
-            Ok(asset) => assets.push(asset),
-            Err(error) => return print_error(&Envelope::err(&error), args.output),
+        Err(BalanceReadCompositionError::Asset(error)) => {
+            print_error(&Envelope::err(&error), args.output)
         }
-    }
-    let trustline_assets = prepare_balance_assets(assets);
-    let client = match build_read_client(ReadEndpoint::Standalone(args.rpc_url.clone())) {
-        Ok(client) => client,
-        Err(error) => {
-            return print_error(
-                &Envelope::err(&error.into_wallet_error("--rpc-url")),
-                args.output,
-            );
+        Err(BalanceReadCompositionError::Client(error)) => print_error(
+            &Envelope::err(&error.into_wallet_error("--rpc-url")),
+            args.output,
+        ),
+        Err(BalanceReadCompositionError::Fetch(error)) => {
+            print_error(&Envelope::err(&error), args.output)
         }
-    };
-    match fetch_account(&client, account.base_account(), &trustline_assets).await {
-        Ok(mut view) => {
-            account.canonical().clone_into(&mut view.account_id);
-            print_success(&Envelope::ok(view), args.output)
-        }
-        Err(error) => print_error(&Envelope::err(&error), args.output),
     }
 }
 
