@@ -254,8 +254,10 @@ The x402 payment tools report these mainnet refusals:
 - For the plain tool, authorization refusals use
   `network.mainnet_authorization_refused`. Policy denials keep `policy.deny.*` or the balance floor's `account.*` code.
   Other payment errors keep their own codes.
-- For the authenticated tool, authorization refusals identify the withheld
-  payment payload. Policy, endpoint, and witness errors keep their codes. Other
+- For the authenticated tool, authorization, deadline, and margin refusals
+  identify the withheld payment payload (`network.mainnet_authorization_refused`).
+  Policy, endpoint identity, readiness (`network.endpoint_not_ready`), clock
+  (`wallet.clock_error`), and witness errors keep their codes. Other genuine
   payment-build failures use `x402.payment_build_failed`. Other identity
   failures keep their `identity.*` codes, such as `identity.sep10_auth_failed`
   after a failed challenge submission.
@@ -305,24 +307,24 @@ tool.
    - x402 reads: Each call of both x402 tools can leave this state before policy evaluation through two unsigned reads. A W payee triggers the endpoint identity request. A first matching rule with `balance_floor` or `minimum_reserve` triggers the payer account read.
    - x402 under RequireApproval: call 1 sends nothing else and ends here. Under Allow, call 1 is the signing call.
    - Plain x402 call 2 sends nothing else before the payment build. Its checks up to there: requirements, `chain_id`, the approval pair, enrollment and address, local policy evaluation, forced approval, the attestation, audit readiness, the signing handle.
-   - Authenticated x402 call 2 runs the same checks through the attestation, plus the home domain, the audit pre-flight, and identity audit readiness. It leaves this state at the identity exchange.
+   - Authenticated x402 call 2 runs the same checks through the attestation, plus the home domain and the audit pre-flight. It leaves this state at the primary entry readiness check that precedes the SEP-10 identity exchange.
    - Codes: `network.mainnet_write_forbidden`, profile and validation codes, `policy.engine_unavailable` and `trustline.policy_engine_unavailable` (CLI), keyring codes, `network.rpc_unreachable`, `network.rpc_credential_refused`, `simulation.divergence` (classic MCP), JSON-RPC invalid params, `x402.*` requirement codes, `identity.home_domain_invalid`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `policy.deny.*`, `policy.engine_required`, `policy.unexpected_decision`, `auth.enrolled_*`, `audit.*`, approval-store codes.
 2. Unsigned requests sent: the endpoint identity probe, the endpoint readiness reads, account and chain reads, the oracle simulation or latest-ledger read, the unsigned payment simulation (x402).
    - URL: endpoint identity, protocol version.
    - Entry: the remaining input decoding (CLI, classic MCP).
    - Policy: the engine rebuilt after the reconcile pass (CLI), the rebuilt envelope (classic MCP), the policy evaluation, and the fee cap and the operation conditions (CLI, classic MCP). Policy also checks the required witness, the oracle's ledger bound below the threshold on mainnet, and the health read (x402).
    - Authorization: the attestation or the browser confirmation, audit readiness, the nonce, signer enrollment, the resolver's sealed checks (CLI, classic MCP); the payment intent authorization (x402).
-   - Authenticated x402: the bound SEP-10 authentication runs in this state, and its signed challenge reaches the web-auth server before the payment checks. Payment audit readiness, the signing handle, the payment asset, and client construction follow it.
-   - Codes: `network.endpoint_network_mismatch`, `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`, `network.endpoint_not_ready` (CLI, classic MCP), `network.rpc_credential_refused`, `network.rpc_unreachable` (authenticated x402), read codes, keyring codes, `simulation.divergence`, `network.mainnet_write_forbidden` (CLI), `profile.mainnet_enablement_invalid`, `policy.engine_unavailable`, `trustline.policy_engine_unavailable`, `policy.deny.*`, `account.*`, `policy.engine_required`, `policy.unexpected_decision`, fee-cap codes, `trustline.*`, `network.witness_unavailable`, `approval.presence_*`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `audit.*`, `nonce.*`, `auth.enrolled_*`, `identity.*`, `x402.rpc_simulate_failed`, `x402.unexpected_auth_entries`, `x402.invalid_asset_address` (authenticated x402), `x402.payment_build_failed` (authenticated), `network.mainnet_authorization_refused`.
+   - Authenticated x402: primary endpoint readiness runs before the bound SEP-10 authentication on the lazily built primary client. The SEP-10 signed challenge then reaches the web-auth server before payment simulation. Payment audit readiness, the signing handle, and payment construction reuse that same primary client.
+   - Codes: `network.endpoint_network_mismatch`, `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`, `network.endpoint_not_ready` (CLI, classic MCP prepares/commits, x402), `wallet.clock_error`, `network.rpc_credential_refused`, `network.rpc_unreachable` (authenticated x402), read codes, keyring codes, `simulation.divergence`, `network.mainnet_write_forbidden` (CLI), `profile.mainnet_enablement_invalid`, `policy.engine_unavailable`, `trustline.policy_engine_unavailable`, `policy.deny.*`, `account.*`, `policy.engine_required`, `policy.unexpected_decision`, fee-cap codes, `trustline.*`, `network.witness_unavailable`, `approval.presence_*`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `audit.*`, `nonce.*`, `auth.enrolled_*`, `identity.*`, `x402.rpc_simulate_failed`, `x402.unexpected_auth_entries`, `x402.invalid_asset_address` (authenticated x402), `x402.payment_build_failed` (authenticated), `network.mainnet_authorization_refused`.
 3. Signed locally, no signed material sent.
    - Authorization: the signer and the signature check.
    - Submission (CLI, classic MCP): the shared checks before the send: authorization, envelope shape, endpoint identity recheck, signature network binding, transaction hash, pre-send record, consumption proof.
-   - x402: the entry signature, the audit row, and the intent consumption before the re-simulation.
-   - Codes: `network.mainnet_authorization_refused`, keyring and signer codes, `audit.*`, `protocol.xdr_codec_failed`, endpoint and protocol codes, `submission.record_unavailable`, `submission.tx_already_submitted`, `policy.deny.*`, `x402.transaction_build_failed`, `x402.payment_build_failed` (authenticated).
+   - x402: the entry signature, the post-sign `getLatestLedger` headroom check (protected/mainnet), wall-clock `send_by_ms` recheck, the audit row, and the intent consumption before the re-simulation.
+   - Codes: `network.mainnet_authorization_refused`, `network.endpoint_not_ready`, `wallet.clock_error`, keyring and signer codes, `audit.*`, `protocol.xdr_codec_failed`, endpoint and protocol codes, `submission.record_unavailable`, `submission.tx_already_submitted`, `policy.deny.*`, `x402.transaction_build_failed`, `x402.payment_build_failed` (authenticated).
 4. Signed material sent.
    - Submission (CLI, classic MCP): the send and the confirmation; reconcile an unknown outcome.
-   - x402: the signed re-simulation sends the signed authorization to the configured RPC. After it, the re-simulation answer checks, the release authorization, the payload encoding, the release consumption, and the pending-approval consumption withhold the payload.
-   - Codes: `submission.*`, `x402.rpc_simulate_failed`, `x402.transaction_build_failed`, `x402.unexpected_auth_entries`, `x402.payment_build_failed` (authenticated), encoding codes, approval-store codes, `network.mainnet_authorization_refused` (payload withheld).
+   - x402: the signed re-simulation sends the signed authorization to the configured RPC (checking the unchanged wall-clock `send_by_ms` before the first request and each busy retry). After it, the re-simulation answer checks, the release authorization, the payload encoding, wall-clock `send_by_ms` checks before and after release consumption (no ledger read after exposure), release consumption, and pending-approval consumption withhold the payload.
+   - Codes: `submission.*`, `x402.rpc_simulate_failed`, `x402.transaction_build_failed`, `x402.unexpected_auth_entries`, `x402.payment_build_failed` (authenticated), encoding codes, approval-store codes, `wallet.clock_error`, `network.mainnet_authorization_refused` (payload withheld).
 
 A code can appear in more than one state. For the plain x402 tool, the message
 prefix names the stage: `payment withheld before signed transmission`,
@@ -501,7 +503,7 @@ own check comes after the nonce is consumed.
 | `network.endpoint_network_mismatch` | The endpoint serves a different network than the one declared (an RPC URL and a `chain_id` / network passphrase that disagree). | Do not retry as-is. Report to the operator: the profile's `rpc_url` and its network do not name the same chain. |
 | `network.endpoint_identity_unavailable` | The endpoint's network identity could not be established within the check's deadline, or its `getNetwork` answer did not parse. A transport failure is retried with bounded backoff; an answer that does not parse is not retried. The probe never falls back to the declared network. | No transaction or payment was sent. Treat the endpoint as unusable and surface it to the operator; do not switch to a different endpoint on your own. |
 | `network.pre_send_timeout` | A read the submit layer makes before the send, the endpoint identity probe or the signer-set read, did not answer within the 30-second pre-send budget. The message names the read. `--timeout-seconds` and `submit_timeout_seconds` do not change the budget. | No transaction send starts. An exposed signing intent can still retain a receipt, reservation and spent approval. Reconcile any retained submission before retrying. Otherwise retry once the endpoint answers promptly; report a persistent refusal to the operator. Do not switch endpoints on your own. |
-| `network.endpoint_not_ready` | The endpoint reports a status other than healthy, its latest-ledger read failed, or its latest ledger closed more than 60 seconds from the host clock. The message names the reason. The classic MCP prepare tools and CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` run this check before they sign. | No transaction was signed or sent. Retry once the endpoint is current; if the refusal persists, report the reason to the operator and check the host clock. Do not switch to a different endpoint on your own. |
+| `network.endpoint_not_ready` | The endpoint reports a status other than healthy, its latest-ledger read failed, or its latest ledger closed more than 60 seconds from the host clock. The message names the reason. Classic MCP prepares and commits, CLI `pay`, `claim`, sponsored `accounts create`, and `trustline`, and both x402 payment tools run this check before operating reads, SEP-10/admission, and signing; protected/mainnet x402 can also return it on an in-budget endpoint failure during the post-sign `getLatestLedger` headroom read (before transmission or exposure). | No classic transaction or payment payload was sent. On protected/mainnet x402, the post-sign headroom check can return this code after local signing (before transmission or exposure, invalidating the unconsumed authorization); on authenticated x402, a post-SEP-10 refusal can occur after the SEP-10 challenge was signed. Retry once the endpoint is current; if the refusal persists, report the reason to the operator and check the host clock. Do not switch to a different endpoint on your own. |
 | `network.rpc_credential_refused` | RPC credential invalid or rejected. | See below. |
 | `network.unsupported_protocol_version` | A protected profile probe reports a version outside this release's supported range, protocols 29 and 30. The message names the version and range. Standard testnet and matching custom-passphrase probes warn outside the range. Ordinary submission refuses mainnet before this check. | No transaction or payment was sent. Report the version to the operator; do not switch to a different endpoint on your own. |
 | `network.envelope_signed_for_mainnet` | A signature fails under the endpoint network and verifies under mainnet. | Do not retry; the envelope cannot be relayed onto this chain. Re-run the simulate step for the intended network. |
@@ -512,13 +514,18 @@ own check comes after the nonce is consumed.
 `network.rpc_credential_refused` means the credential is empty, exceeds 1024 bytes,
 holds a control character, or an endpoint answers a request with HTTP 401 or 403.
 A rejected request is not retried. No transaction was sent.
-
-For the x402 payment tools, a payment endpoint refusal occurs before the payer
-signs. For authenticated payment, the SEP-10 challenge can already have been
-signed and submitted.
 Report it to the operator, who reruns
 `stellar-agent profile enroll-rpc-credential --role <role> --force` and checks the
 placement against the provider's documentation.
+
+For the x402 payment tools, initial primary identity and operational readiness
+checks precede SEP-10 and spending admission, so an initial refusal occurs
+before the SEP-10 challenge and before the payer signs. A later post-SEP-10
+readiness refusal precedes the payer signature, though the SEP-10 challenge
+can already have been signed and submitted. On protected/mainnet x402, an
+in-budget endpoint error on the post-sign `getLatestLedger` headroom check can
+also return `network.endpoint_not_ready` after local signing, before
+transmission or exposure (invalidating the unconsumed authorization).
 
 ## Friendbot code
 
@@ -795,10 +802,11 @@ A witness refusal precedes the payer signature. Authenticated identity exchange
 can already be complete. Re-simulate and retry; report persistent disagreements
 to the operator. Envelope decoding and envelope rebuild also produce this code.
 
-The x402 witness runs before the health read, which keeps the deadline of
-`submit_timeout_seconds`. A witness that overruns it surfaces at the health read,
-as `x402.rpc_simulate_failed` in `stellar_x402_create_payment` and as
-`x402.payment_build_failed` in `stellar_x402_authenticated_payment`.
+The x402 witness and later operational readiness check share the cumulative
+30-second preparation budget (independent of `submit_timeout_seconds`). A
+witness or preparation step that overruns that budget refuses before signing
+with `network.mainnet_authorization_refused` in both
+`stellar_x402_create_payment` and `stellar_x402_authenticated_payment`.
 
 `network.witness_unavailable` means the required oracle or asset threshold is
 missing, or the oracle cannot be constructed, identified, or read successfully.

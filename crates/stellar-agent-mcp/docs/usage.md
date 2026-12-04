@@ -72,14 +72,20 @@ requires the signed cap. The resolver independently reevaluates effective fees
 and thresholds. An admitted mainnet prepare probes endpoint identity before
 action reads, as does commit before consuming its nonce.
 
-In builds without `mainnet-write`, the four classic prepares refuse a mainnet
-profile at entry with `network.mainnet_write_forbidden`, before endpoint
-requests, key access, or state writes.
-On testnet and in builds with `mainnet-write`, each classic prepare checks that the endpoint reports a
-healthy status and that its latest ledger closed within 60 seconds of the host
-clock, before it reads the account it signs against. A failed check refuses with
-`network.endpoint_not_ready`. The prepare result carries the observed ledger as
-`operational`: `{latest_ledger, close_time_unix, close_lag_seconds}`.
+In builds without `mainnet-write`, the four classic prepares, their commits, and
+both x402 payment tools refuse a mainnet profile at entry with
+`network.mainnet_write_forbidden`, before endpoint requests, key access, or
+state writes. Protected testnet writes remain latched with
+`profile.protected_writes_unavailable`.
+On standard testnet and in builds with `mainnet-write`, each classic prepare,
+each classic commit (both supplied-envelope and canonical routes), and both x402
+payment tools run the shared operational readiness check (healthy status and
+latest ledger closed within 60 seconds of the host clock) before operating reads,
+SEP-10/window admission, or signing, and classic commits and x402 re-check
+readiness before signing. A failed check refuses with
+`network.endpoint_not_ready` (or `wallet.clock_error` when the host clock cannot
+be read). The prepare result carries the observed ledger as `operational`:
+`{latest_ledger, close_time_unix, close_lag_seconds}`.
 
 Endpoint refusals preserve `network.endpoint_network_mismatch`,
 `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`,

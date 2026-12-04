@@ -503,6 +503,34 @@ impl StellarRpcClient {
         .map_err(|e| rpc_unreachable(&self.url, GET_HEALTH_FAILED, &e))
     }
 
+    /// Reads the endpoint's latest ledger sequence within `deadline`.
+    ///
+    /// Sends at most one `getLatestLedger` request. An already-ended `deadline`
+    /// refuses before polling, and an answer that arrives when
+    /// `Instant::now() >= deadline` refuses even when the RPC response succeeded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetworkError::EndpointNotReady`] when `deadline` has ended
+    /// before or upon completion, or when `getLatestLedger` fails. Any echoed
+    /// endpoint credentials are scrubbed from the error reason.
+    pub async fn latest_ledger_within(&self, deadline: Instant) -> Result<u32, WalletError> {
+        let response =
+            crate::operational::await_before_deadline(deadline, self.inner.get_latest_ledger())
+                .await
+                .ok_or_else(|| {
+                    WalletError::Network(NetworkError::EndpointNotReady {
+                        reason: "getLatestLedger exceeded the deadline".to_owned(),
+                    })
+                })?
+                .map_err(|e| {
+                    WalletError::Network(NetworkError::EndpointNotReady {
+                        reason: format!("getLatestLedger failed: {}", self.url.scrub_display(&e)),
+                    })
+                })?;
+        Ok(response.sequence)
+    }
+
     /// Simulates `envelope` through Stellar RPC `simulateTransaction`.
     ///
     /// The request carries the envelope as given and no `authMode` field, so
@@ -535,6 +563,63 @@ impl StellarRpcClient {
                     )),
                 ),
             })
+    }
+
+    /// Simulates `envelope` with busy retries bounded by `deadline`, running
+    /// `before_attempt` immediately before the first request and each retry.
+    ///
+    /// If `before_attempt` returns `Err(error)`, no request is sent for that
+    /// attempt, retries stop immediately without sleeping, and `Err(error)` is
+    /// returned. If `deadline` expires before polling, in flight, or at the
+    /// exact deadline tick, returns `Ok(None)`. Otherwise returns
+    /// `Ok(Some(result))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caller's guard error `E` whenever `before_attempt` refuses
+    /// an attempt.
+    pub async fn simulate_transaction_envelope_within<E>(
+        &self,
+        envelope: &TransactionEnvelope,
+        deadline: Instant,
+        mut before_attempt: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<Result<SimulateTransactionResponse, NetworkError>>, E> {
+        let mut guard_error: Option<E> = None;
+        let answer = crate::operational::await_before_deadline(
+            deadline,
+            crate::retry::retry_preflight_busy(Some(deadline), || {
+                let halted = match before_attempt() {
+                    Ok(()) => None,
+                    Err(error) => {
+                        guard_error = Some(error);
+                        Some(stellar_rpc_client::Error::JsonRpc(
+                            jsonrpsee_core::ClientError::Custom(
+                                "attempt refused by caller guard".to_owned(),
+                            ),
+                        ))
+                    }
+                };
+                async move {
+                    if let Some(error) = halted {
+                        return Err(error);
+                    }
+                    self.witness_simulate(envelope).await
+                }
+            }),
+        )
+        .await;
+        if let Some(error) = guard_error {
+            return Err(error);
+        }
+        match answer {
+            None | Some(Err(crate::retry::BusyRetryError::Expired)) => Ok(None),
+            Some(Ok(response)) => Ok(Some(Ok(response))),
+            Some(Err(crate::retry::BusyRetryError::Rpc(error))) => Ok(Some(Err(rpc_unreachable(
+                &self.url,
+                SIMULATE_TRANSACTION_FAILED,
+                &error,
+            )))),
+        }
     }
 
     /// Simulates `envelope` as [`Self::simulate_transaction_envelope`] does
@@ -1196,8 +1281,8 @@ impl PreparedSigningLedgerRead<'_> {
     /// # Errors
     ///
     /// [`NetworkError::RpcUnreachable`] if the identity names another client,
-    /// or if the `getLatestLedger` request does not complete within the
-    /// deadline, fails, or returns a body that does not deserialize. The
+    /// or if the `getLatestLedger` request does not complete strictly before
+    /// the deadline, fails, or returns a body that does not deserialize. The
     /// `url` field is authority-only.
     /// [`stellar_agent_core::error::WalletStateError::ClockError`] if the local
     /// arrival time cannot be read in store clock milliseconds.
@@ -1209,17 +1294,20 @@ impl PreparedSigningLedgerRead<'_> {
                 reason: PREPARED_READ_CLIENT_MISMATCH.to_owned(),
             }));
         }
-        let latest = tokio::time::timeout_at(self.deadline, client.witness_latest_ledger())
-            .await
-            .map_err(|_| {
-                WalletError::Network(NetworkError::RpcUnreachable {
-                    url: client.redacted_url(),
-                    reason: LATEST_LEDGER_DEADLINE_ELAPSED.to_owned(),
-                })
-            })?
-            .map_err(|e| {
-                WalletError::Network(rpc_unreachable(&client.url, GET_LATEST_LEDGER_FAILED, &e))
-            })?;
+        let latest = crate::operational::await_before_deadline(
+            self.deadline,
+            client.witness_latest_ledger(),
+        )
+        .await
+        .ok_or_else(|| {
+            WalletError::Network(NetworkError::RpcUnreachable {
+                url: client.redacted_url(),
+                reason: LATEST_LEDGER_DEADLINE_ELAPSED.to_owned(),
+            })
+        })?
+        .map_err(|e| {
+            WalletError::Network(rpc_unreachable(&client.url, GET_LATEST_LEDGER_FAILED, &e))
+        })?;
         Ok(SigningLedgerObservation::checked(
             self.identity.clone(),
             latest.sequence,
@@ -2595,5 +2683,247 @@ mod tests {
         };
         assert_eq!(bound.read().await.unwrap().ledger(), 1000);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    struct GatedRpcResponder {
+        result: serde_json::Value,
+        arrived: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        release: std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    }
+
+    impl wiremock::Respond for GatedRpcResponder {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            self.arrived
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let rx = self.release.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.recv();
+            }
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": self.result,
+            }))
+        }
+    }
+
+    /// Under a paused Tokio clock, an answer that arrives at `Instant::now() == deadline`
+    /// refuses even when the RPC answer succeeded; an answer arriving just before the
+    /// deadline succeeds, and an already-ended deadline sends no request.
+    #[tokio::test(start_paused = true)]
+    async fn prepared_signing_ledger_read_refuses_answer_at_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        use stellar_agent_test_support::timing::{ClockHold, let_io_run, wait_until};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer};
+
+        for at_deadline in [true, false] {
+            let _hold = ClockHold::new();
+            let arrived = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(GatedRpcResponder {
+                    result: serde_json::json!({
+                        "id": "ab".repeat(32),
+                        "sequence": 1000,
+                        "protocolVersion": 29,
+                    }),
+                    arrived: Arc::clone(&arrived),
+                    release: Arc::new(Mutex::new(Some(rx))),
+                })
+                .mount(&server)
+                .await;
+
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let start = Instant::now();
+            let span = Duration::from_secs(2);
+            let deadline = start + span;
+            let identity = EndpointIdentity::checked(
+                Some(Caip2::Testnet),
+                29,
+                client.redacted_url(),
+                client.id(),
+            );
+            let prepared = PreparedSigningLedgerRead {
+                identity,
+                client: &client,
+                deadline,
+            };
+
+            let mut read = std::pin::pin!(prepared.read());
+            tokio::select! {
+                biased;
+                res = &mut read => panic!("gated read completed before release: {res:?}"),
+                () = wait_until("getLatestLedger arrived", || arrived.load(Ordering::SeqCst)) => {}
+            }
+            assert_eq!(Instant::now(), start);
+
+            tx.send(()).unwrap();
+            let_io_run(Duration::from_millis(50)).await;
+            assert_eq!(Instant::now(), start);
+
+            let step = if at_deadline {
+                span
+            } else {
+                span - Duration::from_millis(1)
+            };
+            tokio::time::advance(step).await;
+            if at_deadline {
+                assert_eq!(Instant::now(), deadline);
+            } else {
+                assert!(Instant::now() < deadline);
+            }
+
+            let result = read.await;
+            if at_deadline {
+                match result {
+                    Err(WalletError::Network(NetworkError::RpcUnreachable { url, reason })) => {
+                        assert_eq!(url, server.uri());
+                        assert_eq!(reason, LATEST_LEDGER_DEADLINE_ELAPSED);
+                    }
+                    other => panic!("answer arriving at exact deadline must refuse: {other:?}"),
+                }
+            } else {
+                assert_eq!(result.unwrap().ledger(), 1000);
+            }
+        }
+
+        // Already-ended deadline sends no request.
+        let _hold = ClockHold::new();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({"id": "ab".repeat(32), "sequence": 1000, "protocolVersion": 29}),
+            ))
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let expired = PreparedSigningLedgerRead {
+            identity: EndpointIdentity::checked(
+                Some(Caip2::Testnet),
+                29,
+                client.redacted_url(),
+                client.id(),
+            ),
+            client: &client,
+            deadline: Instant::now(),
+        };
+        match expired.read().await {
+            Err(WalletError::Network(NetworkError::RpcUnreachable { url, reason })) => {
+                assert_eq!(url, server.uri());
+                assert_eq!(reason, LATEST_LEDGER_DEADLINE_ELAPSED);
+            }
+            other => panic!("expired prepared read must refuse: {other:?}"),
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Under a paused Tokio clock, `latest_ledger_within` refuses an already-ended
+    /// deadline without sending a request, refuses an answer arriving exactly at
+    /// `deadline` with `network.endpoint_not_ready`, accepts an answer arriving
+    /// just before `deadline`, and maps an in-budget RPC error to
+    /// `network.endpoint_not_ready` with credential scrubbing.
+    #[tokio::test(start_paused = true)]
+    async fn latest_ledger_within_refuses_at_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        use stellar_agent_test_support::timing::{ClockHold, let_io_run, wait_until};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer};
+
+        for at_deadline in [true, false] {
+            let _hold = ClockHold::new();
+            let arrived = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(GatedRpcResponder {
+                    result: serde_json::json!({
+                        "id": "ab".repeat(32),
+                        "sequence": 4321,
+                        "protocolVersion": 29,
+                    }),
+                    arrived: Arc::clone(&arrived),
+                    release: Arc::new(Mutex::new(Some(rx))),
+                })
+                .mount(&server)
+                .await;
+
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let start = Instant::now();
+            let span = Duration::from_secs(2);
+            let deadline = start + span;
+
+            let mut read = std::pin::pin!(client.latest_ledger_within(deadline));
+            tokio::select! {
+                biased;
+                res = &mut read => panic!("gated latest_ledger_within finished early: {res:?}"),
+                () = wait_until("latest_ledger_within arrived", || arrived.load(Ordering::SeqCst)) => {}
+            }
+            assert_eq!(Instant::now(), start);
+
+            tx.send(()).unwrap();
+            let_io_run(Duration::from_millis(50)).await;
+            assert_eq!(Instant::now(), start);
+
+            let step = if at_deadline {
+                span
+            } else {
+                span - Duration::from_millis(1)
+            };
+            tokio::time::advance(step).await;
+            let result = read.await;
+            if at_deadline {
+                let err = result.unwrap_err();
+                assert_eq!(err.code(), "network.endpoint_not_ready", "{err:?}");
+            } else {
+                assert_eq!(result.unwrap(), 4321);
+            }
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+
+        // Already-ended deadline sends no request.
+        let _hold = ClockHold::new();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({"id": "ab".repeat(32), "sequence": 4321, "protocolVersion": 29}),
+            ))
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let err = client
+            .latest_ledger_within(Instant::now())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "network.endpoint_not_ready", "{err:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // In-budget RPC error maps to EndpointNotReady and scrubs credentials.
+        let err_server = MockServer::start().await;
+        let authority = err_server.address().to_string();
+        let url = format!("http://agent:SECRET-TOKEN@{authority}/rpc");
+        Mock::given(method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": { "code": -32603, "message": format!("upstream {url} failed") }
+                })),
+            )
+            .mount(&err_server)
+            .await;
+        let cred_client = StellarRpcClient::new(&url).unwrap();
+        let err = cred_client
+            .latest_ledger_within(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "network.endpoint_not_ready", "{err:?}");
+        assert!(!err.to_string().contains("SECRET-TOKEN"), "{err}");
     }
 }

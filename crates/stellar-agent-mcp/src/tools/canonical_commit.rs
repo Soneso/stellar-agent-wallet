@@ -133,26 +133,30 @@ impl WalletServer {
         source: &str,
         matches: impl FnOnce(&ClassicIntent) -> bool,
     ) -> Result<
-        (stellar_agent_network::StellarRpcClient, CanonicalTarget),
+        (
+            stellar_agent_network::StellarRpcClient,
+            CanonicalTarget,
+            tokio::time::Instant,
+        ),
         Result<CallToolResult, rmcp::ErrorData>,
     > {
         let client = match self.write_primary_client() {
             Ok(client) => client,
             Err(error) => return Err(crate::tools::common::rpc_client_failure(&error)),
         };
-        if let Err(error) = self
-            .probe_write_endpoint(
-                &client,
-                tokio::time::Instant::now() + stellar_agent_network::PRE_SEND_BUDGET,
-            )
-            .await
-        {
+        let deadline = stellar_agent_network::operational::readiness_deadline();
+        if let Err(error) = self.probe_write_endpoint(&client, deadline).await {
             return Err(Ok(crate::tools::common::endpoint_refusal_result(&error)));
         }
         let target = self
             .canonical_commit_target(guard.policy, business_id, source, matches)
             .map_err(Ok)?;
-        Ok((client, target))
+        // Enforce primary operational readiness after replay lookup and before
+        // any execution account or ancillary reads on this commit.
+        if let Err(error) = self.check_write_endpoint_ready(&client, deadline).await {
+            return Err(Ok(crate::tools::common::endpoint_refusal_result(&error)));
+        }
+        Ok((client, target, deadline))
     }
 
     /// Commits `target` under `guard` through `client`, the endpoint the
@@ -186,6 +190,7 @@ impl WalletServer {
         guard: &MainnetWriteGuard<'_>,
         client: &stellar_agent_network::StellarRpcClient,
         target: &CanonicalTarget,
+        readiness_deadline: tokio::time::Instant,
         mut commit: CanonicalCommit<'_>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let profile = self.security_profile();
@@ -223,11 +228,12 @@ impl WalletServer {
         // The rebuild reads the source once the endpoint shows the sequence
         // this process last confirmed for it, as the envelope route reads it.
         // Policy uses this read unless a matched floor supplies another observed view.
-        let source_view = match crate::sequence_floor::fetch_account_with_sequence_catchup(
+        let source_view = match crate::sequence_floor::fetch_account_with_sequence_catchup_within(
             &self.sequence_floor,
             client,
             intent.base().source(),
             &requested,
+            readiness_deadline,
         )
         .await
         {

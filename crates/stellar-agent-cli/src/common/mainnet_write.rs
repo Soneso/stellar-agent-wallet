@@ -490,6 +490,12 @@ fn refused(
 pub(crate) async fn authorize_and_submit(
     req: MainnetWriteRequest<'_>,
 ) -> Result<MainnetSubmitted, Envelope<()>> {
+    Box::pin(authorize_and_submit_inner(req)).await
+}
+
+async fn authorize_and_submit_inner(
+    req: MainnetWriteRequest<'_>,
+) -> Result<MainnetSubmitted, Envelope<()>> {
     let MainnetWriteRequest {
         context,
         profiles_dir,
@@ -575,9 +581,9 @@ pub(crate) async fn authorize_and_submit(
             .map(|intent| (handle, intent, inputs)),
         _ => None,
     };
-    let rebuilt = match &canonical {
-        Some((handle, intent, inputs)) => Some(
-            rebuild_canonical(CanonicalRebuildRequest {
+    let (rebuilt, post_consent_report) = match &canonical {
+        Some((handle, intent, inputs)) => {
+            let rebuilt = rebuild_canonical(CanonicalRebuildRequest {
                 profile,
                 network: &context.network_context(),
                 client,
@@ -603,9 +609,22 @@ pub(crate) async fn authorize_and_submit(
                 .min(handle.execution_expires_at_ms().unwrap_or(u64::MAX)),
             })
             .await
-            .map_err(|e| refused(PipelineStep::Resolver, &e, "", verb, None))?,
-        ),
-        None => None,
+            .map_err(|e| refused(PipelineStep::Resolver, &e, "", verb, None))?;
+            let report = rebuilt.report.clone();
+            (Some(rebuilt), report)
+        }
+        None => {
+            // Envelope execution acquires a fresh post-consent readiness report
+            // before consent drain, mint, or attempt begin; never reuse the
+            // pre-consent report across a potentially slow ceremony.
+            let report = super::network::check_endpoint_ready(
+                client,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .map_err(|e| refused(PipelineStep::Resolver, &e, "", verb, None))?;
+            (None, report)
+        }
     };
     let (unsigned_xdr, cross_check_witness) = match &rebuilt {
         Some(rebuilt) => (
@@ -734,13 +753,13 @@ pub(crate) async fn authorize_and_submit(
         }
     };
     // The oracle bound read follows the last refusal before signing and
-    // reuses the readiness report, so the primary sees no added request. Its
-    // deadline leaves the authorization most of its lifetime. A failed or
-    // late read stores no bound and changes no outcome.
+    // reuses the post-consent readiness report (from the canonical rebuild or
+    // the fresh envelope post-consent check), so the primary sees no added
+    // request. Its deadline leaves the authorization most of its lifetime. A
+    // failed or late oracle read stores no oracle bound and changes no outcome.
     let observation = stellar_agent_network::policy_state::submission_observation(
-        client,
         oracle.as_ref(),
-        Some(&ledger),
+        &post_consent_report,
         stellar_agent_network::policy_state::recovery::bound_read_deadline(&auth),
     )
     .await;
@@ -1485,5 +1504,568 @@ mod tests {
         let err = WalletError::from(MainnetAuthorizationError::FeatureDisabled);
         let (code, _) = rendered(&err, RenderStage::SignatureWithheld, "");
         assert_eq!(code, "network.mainnet_write_forbidden");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PublicVerb {
+        Pay,
+        Claim,
+        Trustline,
+        CreateAccount,
+    }
+
+    impl PublicVerb {
+        const ALL: [Self; 4] = [Self::Pay, Self::Claim, Self::Trustline, Self::CreateAccount];
+    }
+
+    /// Runs one of the four public CLI value verbs against a persisted profile
+    /// and returns `(exit_code, rendered_envelope)`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test helper forwards public CLI verb arguments"
+    )]
+    async fn run_public_cli_verb(
+        verb: PublicVerb,
+        profile_name: &str,
+        source: &str,
+        destination: &str,
+        issuer: &str,
+        balance_id: &str,
+        secret_env: Option<&str>,
+        timeout_seconds: Option<u64>,
+    ) -> (i32, serde_json::Value) {
+        use clap::Parser as _;
+        match verb {
+            PublicVerb::Pay => {
+                #[derive(clap::Parser)]
+                struct Wrap {
+                    #[command(flatten)]
+                    args: crate::commands::pay::PayArgs,
+                }
+                let mut argv = vec![
+                    "pay".to_owned(),
+                    "--profile".to_owned(),
+                    profile_name.to_owned(),
+                    "--source".to_owned(),
+                    source.to_owned(),
+                    "--output".to_owned(),
+                    "json".to_owned(),
+                ];
+                if let Some(var) = secret_env {
+                    argv.extend(["--secret-env".to_owned(), var.to_owned()]);
+                }
+                if let Some(secs) = timeout_seconds {
+                    argv.extend(["--timeout-seconds".to_owned(), secs.to_string()]);
+                }
+                argv.extend([
+                    destination.to_owned(),
+                    "1 XLM".to_owned(),
+                    "native".to_owned(),
+                ]);
+                let parsed = Wrap::parse_from(argv);
+                let code = crate::commands::pay::run(&parsed.args).await;
+                (code, crate::test_rpc::last_rendered())
+            }
+            PublicVerb::Claim => {
+                #[derive(clap::Parser)]
+                struct Wrap {
+                    #[command(flatten)]
+                    args: crate::commands::claim::ClaimArgs,
+                }
+                let mut argv = vec![
+                    "claim".to_owned(),
+                    "--profile".to_owned(),
+                    profile_name.to_owned(),
+                    "--source".to_owned(),
+                    source.to_owned(),
+                    "--output".to_owned(),
+                    "json".to_owned(),
+                ];
+                if let Some(var) = secret_env {
+                    argv.extend(["--secret-env".to_owned(), var.to_owned()]);
+                }
+                if let Some(secs) = timeout_seconds {
+                    argv.extend(["--timeout-seconds".to_owned(), secs.to_string()]);
+                }
+                argv.push(balance_id.to_owned());
+                let parsed = Wrap::parse_from(argv);
+                crate::commands::claim::tests::run_capturing(&parsed.args).await
+            }
+            PublicVerb::Trustline => {
+                let args = crate::commands::trustline::TrustlineArgs {
+                    profile: Some(profile_name.to_owned()),
+                    from: source.to_owned(),
+                    asset: format!("USDC:{issuer}"),
+                    limit_stroops: Some(1_000_000),
+                    classic_base: Some("100".to_owned()),
+                    timeout_seconds,
+                    business_id: None,
+                };
+                crate::commands::trustline::tests::run_capturing(&args).await
+            }
+            PublicVerb::CreateAccount => {
+                #[derive(clap::Parser)]
+                struct Wrap {
+                    #[command(flatten)]
+                    args: crate::commands::accounts::create::CreateArgs,
+                }
+                let mut argv = vec![
+                    "create".to_owned(),
+                    "--profile".to_owned(),
+                    profile_name.to_owned(),
+                    "--sponsor".to_owned(),
+                    source.to_owned(),
+                    "--starting-balance".to_owned(),
+                    "2 XLM".to_owned(),
+                    "--output".to_owned(),
+                    "json".to_owned(),
+                ];
+                if let Some(var) = secret_env {
+                    argv.extend(["--secret-env".to_owned(), var.to_owned()]);
+                }
+                if let Some(secs) = timeout_seconds {
+                    argv.extend(["--timeout-seconds".to_owned(), secs.to_string()]);
+                }
+                argv.push(destination.to_owned());
+                let parsed = Wrap::parse_from(argv);
+                let code = crate::commands::accounts::create::run(&parsed.args).await;
+                (code, crate::test_rpc::last_rendered())
+            }
+        }
+    }
+
+    fn claimable_balance_entry(claimant: &str, balance_id_bytes: [u8; 32]) -> (String, String) {
+        use stellar_xdr::{
+            AccountId, Asset, ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt,
+            ClaimableBalanceId, Claimant, ClaimantV0, Hash, LedgerEntryData, LedgerKey,
+            LedgerKeyClaimableBalance, Limits, PublicKey, Uint256, WriteXdr as _,
+        };
+        let balance_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash(balance_id_bytes));
+        let key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
+            balance_id: balance_id.clone(),
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let pk = stellar_strkey::ed25519::PublicKey::from_string(claimant).unwrap();
+        let entry = LedgerEntryData::ClaimableBalance(ClaimableBalanceEntry {
+            balance_id,
+            claimants: vec![Claimant::ClaimantTypeV0(ClaimantV0 {
+                destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0))),
+                predicate: ClaimPredicate::Unconditional,
+            })]
+            .try_into()
+            .unwrap(),
+            asset: Asset::Native,
+            amount: 50_000_000,
+            ext: ClaimableBalanceEntryExt::V0,
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        (key, entry)
+    }
+
+    struct ObservedRpc {
+        inner: crate::test_rpc::ClassicRpc,
+        delay_health: Option<std::time::Duration>,
+        arm_clock_fail_on_ledgers: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    impl wiremock::Respond for ObservedRpc {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let method = body["method"].as_str().unwrap_or("");
+            if method == "getHealth"
+                && let Some(delay) = self.delay_health
+            {
+                std::thread::sleep(delay);
+            }
+            if method == "getLedgers"
+                && let Some(flag) = &self.arm_clock_fail_on_ledgers
+            {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.respond(request)
+        }
+    }
+
+    /// Rule 6/8 CLI matrix (both builds): in a feature-off build, all four CLI
+    /// value verbs refuse a mainnet profile with `network.mainnet_write_forbidden`
+    /// before any RPC request, signing, or state mutation.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn feature_off_mainnet_readiness_deadline_refusal_matrix() {
+        if mainnet_write_build_refusal().is_none() {
+            return;
+        }
+        use stellar_agent_core::profile::loader;
+        let _home = crate::test_rpc::zero_config();
+        let signer = crate::test_rpc::EnvSigner::new([0x31; 32], "CLI_FEAT_OFF_SIGNER");
+        let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x32; 32]);
+        let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x33; 32]);
+        let balance_id = "ab".repeat(32);
+
+        let rpc = crate::test_rpc::ClassicRpc::testnet(&[&signer.g, &dest, &issuer]);
+        let server = rpc.serve().await;
+        let _routes = set_test_routes(&[("mainnet.example.invalid", &server.uri())]);
+        let name = "cli-feat-off-mainnet";
+        let profile = Profile::builder_mainnet_named(
+            name,
+            "https://mainnet.example.invalid",
+            &format!("svc-{name}"),
+            &signer.g,
+            "nonce-svc",
+            name,
+        )
+        .with_noop_engine()
+        .build();
+        loader::save_to_dir(
+            name,
+            &profile,
+            &stellar_agent_core::profile::loader::default_profile_dir().unwrap(),
+        )
+        .unwrap();
+
+        let before_signers = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+        for verb in PublicVerb::ALL {
+            let (code, envelope) = run_public_cli_verb(
+                verb,
+                name,
+                &signer.g,
+                &dest,
+                &issuer,
+                &balance_id,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(code, 1, "{verb:?}: {envelope}");
+            assert_eq!(
+                envelope["error"]["code"], "network.mainnet_write_forbidden",
+                "{verb:?}: {envelope}"
+            );
+        }
+        assert!(
+            crate::test_rpc::methods(&server).await.is_empty(),
+            "feature-off mainnet refusal must send zero RPC requests"
+        );
+        assert_eq!(
+            crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+            before_signers
+        );
+        assert!(!profile.audit_log_path.exists());
+    }
+
+    /// Rule 6/8 CLI matrix (both builds): all four CLI value verbs refuse a
+    /// `ProtectionSetting::MainnetEquivalent` testnet profile with
+    /// `profile.protected_writes_unavailable` before any RPC, signing, or state effect.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_testnet_public_write_latch_matrix() {
+        use stellar_agent_core::profile::{ProtectionSetting, loader};
+        let _home = crate::test_rpc::zero_config();
+        let signer = crate::test_rpc::EnvSigner::new([0x41; 32], "CLI_PROT_LATCH_SIGNER");
+        let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x42; 32]);
+        let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x43; 32]);
+        let balance_id = "cd".repeat(32);
+
+        let rpc = crate::test_rpc::ClassicRpc::testnet(&[&signer.g, &dest, &issuer]);
+        let server = rpc.serve().await;
+        let _routes = set_test_routes(&[("protected.example.invalid", &server.uri())]);
+        let name = "cli-prot-testnet-latch";
+        let profile = Profile::builder_testnet_named(
+            name,
+            &format!("svc-{name}"),
+            &signer.g,
+            "nonce-svc",
+            name,
+        )
+        .rpc_url("https://protected.example.invalid")
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .with_noop_engine()
+        .build();
+        loader::save_to_dir(
+            name,
+            &profile,
+            &stellar_agent_core::profile::loader::default_profile_dir().unwrap(),
+        )
+        .unwrap();
+
+        let before_signers = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+        for verb in PublicVerb::ALL {
+            let (code, envelope) = run_public_cli_verb(
+                verb,
+                name,
+                &signer.g,
+                &dest,
+                &issuer,
+                &balance_id,
+                Some(signer.var),
+                None,
+            )
+            .await;
+            assert_eq!(code, 1, "{verb:?}: {envelope}");
+            assert_eq!(
+                envelope["error"]["code"], "profile.protected_writes_unavailable",
+                "{verb:?}: {envelope}"
+            );
+        }
+        assert!(
+            crate::test_rpc::methods(&server).await.is_empty(),
+            "protected-testnet latch must send zero RPC requests"
+        );
+        assert_eq!(
+            crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+            before_signers
+        );
+        assert!(!profile.audit_log_path.exists());
+    }
+
+    /// Rules 1, 3, 6, 7, 8 CLI matrix (both builds): all four public CLI value
+    /// verbs on standard testnet delegate to the shared operational readiness gate
+    /// and fixed 30s readiness budget — refusing unhealthy, stale, and clock-error
+    /// endpoints before account reads/signing/sending, and completing a probe slower
+    /// than a 1s submit timeout when ready.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn public_entries_share_readiness_and_deadline_contract() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use stellar_agent_core::profile::loader;
+
+        let _home = crate::test_rpc::zero_config();
+        let seed = [0x51; 32];
+        let signer = crate::test_rpc::EnvSigner::new(seed, "CLI_STD_CONTRACT_SIGNER");
+        let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x52; 32]);
+        let issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5".to_owned();
+        let balance_bytes = [0xef; 32];
+        let balance_id = hex::encode(balance_bytes);
+        let (cb_key, cb_entry) = claimable_balance_entry(&signer.g, balance_bytes);
+
+        let audit_dir = tempfile::tempdir().unwrap();
+        let make_profile = |name: &str, url: String| -> Profile {
+            let mut wallet = stellar_agent_core::profile::schema::WalletConfig::default();
+            wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
+            wallet.unlock_ttl_seconds = stellar_agent_core::wallet::DEFAULT_TTL_SECONDS;
+            let mut profile = Profile::builder_testnet_named(
+                name,
+                &format!("svc-{name}"),
+                &signer.g,
+                "stellar-agent-nonce",
+                name,
+            )
+            .policy_engine(stellar_agent_core::profile::schema::PolicyEngineKind::Noop)
+            .wallet(wallet)
+            .rpc_url(url)
+            .audit_log_path(audit_dir.path().join(format!("{name}.audit.jsonl")))
+            .build();
+            stellar_agent_network::keyring::rotate_keyring_secret_32(
+                &profile.audit_log_hash_chain_key_id.service,
+                &profile.audit_log_hash_chain_key_id.account,
+            )
+            .unwrap();
+            profile.classic_max_fee_per_op_stroops = Some(1000);
+            let secret = stellar_strkey::ed25519::PrivateKey(seed)
+                .as_unredacted()
+                .to_string()
+                .to_string();
+            keyring_core::Entry::new(
+                &profile.mcp_signer_default.service,
+                &profile.mcp_signer_default.account,
+            )
+            .unwrap()
+            .set_password(&secret)
+            .unwrap();
+            crate::common::identity_fixture::store_signer_identity_of_seed(name, &profile, seed);
+            loader::save_to_dir(
+                name,
+                &profile,
+                &stellar_agent_core::profile::loader::default_profile_dir().unwrap(),
+            )
+            .unwrap();
+            profile
+        };
+
+        for verb in PublicVerb::ALL {
+            let fresh_dest =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed([0x62; 32]);
+            let base_rpc = || {
+                let accounts: Vec<&str> = match verb {
+                    PublicVerb::CreateAccount => vec![&signer.g],
+                    _ => vec![&signer.g, &dest, &issuer],
+                };
+                crate::test_rpc::ClassicRpc::testnet(&accounts)
+                    .with_entry(cb_key.clone(), cb_entry.clone())
+            };
+            let target_dest = match verb {
+                PublicVerb::CreateAccount => fresh_dest.as_str(),
+                _ => dest.as_str(),
+            };
+
+            // 1. Unhealthy primary refuses network.endpoint_not_ready before account reads/signing.
+            let unhealthy = base_rpc();
+            unhealthy.report_health("unhealthy");
+            let server = unhealthy.serve().await;
+            let name = format!("cli-std-unh-{verb:?}").to_lowercase();
+            let _profile = make_profile(&name, server.uri());
+            let before_signers =
+                crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+            let (code, envelope) = run_public_cli_verb(
+                verb,
+                &name,
+                &signer.g,
+                target_dest,
+                &issuer,
+                &balance_id,
+                Some(signer.var),
+                None,
+            )
+            .await;
+            assert_eq!(code, 1, "{verb:?} unhealthy: {envelope}");
+            assert_eq!(
+                envelope["error"]["code"], "network.endpoint_not_ready",
+                "{verb:?} unhealthy: {envelope}"
+            );
+            let methods = crate::test_rpc::methods(&server).await;
+            assert!(methods.iter().any(|m| m == "getHealth"), "{methods:?}");
+            assert!(
+                !methods
+                    .iter()
+                    .any(|m| m == "getLedgerEntries" || m == "sendTransaction"),
+                "{verb:?} unhealthy must stop before account reads and sends: {methods:?}"
+            );
+            assert_eq!(
+                crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+                before_signers
+            );
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(&name);
+
+            // 2. Healthy-but-stale primary refuses network.endpoint_not_ready before account reads.
+            let stale = base_rpc();
+            stale.close_ledgers_ago(120);
+            let server = stale.serve().await;
+            let name = format!("cli-std-stl-{verb:?}").to_lowercase();
+            let _profile = make_profile(&name, server.uri());
+            let (code, envelope) = run_public_cli_verb(
+                verb,
+                &name,
+                &signer.g,
+                target_dest,
+                &issuer,
+                &balance_id,
+                Some(signer.var),
+                None,
+            )
+            .await;
+            assert_eq!(code, 1, "{verb:?} stale: {envelope}");
+            assert_eq!(
+                envelope["error"]["code"], "network.endpoint_not_ready",
+                "{verb:?} stale: {envelope}"
+            );
+            let methods = crate::test_rpc::methods(&server).await;
+            assert!(
+                methods.iter().any(|m| m == "getHealth")
+                    && methods.iter().any(|m| m == "getLedgers"),
+                "{methods:?}"
+            );
+            assert!(
+                !methods
+                    .iter()
+                    .any(|m| m == "getLedgerEntries" || m == "sendTransaction"),
+                "{verb:?} stale must stop before account reads and sends: {methods:?}"
+            );
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(&name);
+
+            // 3. Clock failure during readiness surfaces wallet.clock_error before account reads.
+            let fail_clock = Arc::new(AtomicBool::new(false));
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(ObservedRpc {
+                    inner: base_rpc(),
+                    delay_health: None,
+                    arm_clock_fail_on_ledgers: Some(Arc::clone(&fail_clock)),
+                })
+                .mount(&server)
+                .await;
+            let name = format!("cli-std-clk-{verb:?}").to_lowercase();
+            let _profile = make_profile(&name, server.uri());
+            let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let flag = Arc::clone(&fail_clock);
+            let _clock_err = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || {
+                    if flag.load(Ordering::SeqCst) {
+                        Err(
+                            stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                                detail: "clock unavailable".into(),
+                                source: None,
+                            },
+                        )
+                    } else {
+                        Ok(now_ms)
+                    }
+                }),
+            ));
+            let (code, envelope) = run_public_cli_verb(
+                verb,
+                &name,
+                &signer.g,
+                target_dest,
+                &issuer,
+                &balance_id,
+                Some(signer.var),
+                None,
+            )
+            .await;
+            drop(_clock_err);
+            assert_eq!(code, 1, "{verb:?} clock error: {envelope}");
+            assert_eq!(
+                envelope["error"]["code"], "wallet.clock_error",
+                "{verb:?} clock error: {envelope}"
+            );
+            let methods = crate::test_rpc::methods(&server).await;
+            assert!(
+                !methods
+                    .iter()
+                    .any(|m| m == "getLedgerEntries" || m == "sendTransaction"),
+                "{verb:?} clock error must stop before account reads and sends: {methods:?}"
+            );
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(&name);
+
+            // 4. Ready control with 1s submit timeout and 1.2s health probe succeeds
+            // (proves readiness uses the fixed 30s budget, independent of submit timeout).
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(ObservedRpc {
+                    inner: base_rpc(),
+                    delay_health: Some(std::time::Duration::from_millis(1_200)),
+                    arm_clock_fail_on_ledgers: None,
+                })
+                .mount(&server)
+                .await;
+            let name = format!("cli-std-ok-{verb:?}").to_lowercase();
+            let _profile = make_profile(&name, server.uri());
+            let (code, envelope) = run_public_cli_verb(
+                verb,
+                &name,
+                &signer.g,
+                target_dest,
+                &issuer,
+                &balance_id,
+                Some(signer.var),
+                Some(1),
+            )
+            .await;
+            assert_eq!(code, 0, "{verb:?} slow-health ready control: {envelope}");
+            let methods = crate::test_rpc::methods(&server).await;
+            assert!(
+                methods.iter().any(|m| m == "getHealth")
+                    && methods.iter().any(|m| m == "getLedgers")
+                    && methods.iter().any(|m| m == "sendTransaction"),
+                "{verb:?} ready control must pass readiness and submit: {methods:?}"
+            );
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(&name);
+        }
     }
 }

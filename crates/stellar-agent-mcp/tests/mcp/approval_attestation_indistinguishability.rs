@@ -226,6 +226,27 @@ impl Respond for AccountLedgerResponder {
                 });
         let body = if method == Some("getNetwork") {
             crate::common::EndpointNetwork::testnet().result()
+        } else if method == Some("getHealth") {
+            serde_json::json!({
+                "status": "healthy",
+                "latestLedger": 1001,
+                "oldestLedger": 1,
+                "ledgerRetentionWindow": 17_280,
+            })
+        } else if method == Some("getLedgers") {
+            let close_time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .saturating_sub(2);
+            serde_json::json!({
+                "latestLedger": 1001,
+                "latestLedgerCloseTime": close_time.to_string(),
+                "oldestLedger": 1,
+                "oldestLedgerCloseTime": 1,
+                "cursor": "1001",
+                "ledgers": [],
+            })
         } else if account_requested {
             serde_json::json!({
                 "entries": [{

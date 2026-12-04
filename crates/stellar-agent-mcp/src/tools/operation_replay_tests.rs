@@ -1809,3 +1809,136 @@ async fn transaction_status_forwards_retry_on_a_managed_attempt() {
         "no transaction is sent"
     );
 }
+
+/// Rules 1, 6, 8 MCP replay matrix: once a classic or x402 mainnet operation
+/// is recorded, replaying it under an unhealthy or stale primary answers from
+/// the stored record without invoking operational readiness, preserving
+/// `BEFORE_LOOKUP` (identity probe only for classic; zero RPCs for x402) and
+/// leaving persisted state unchanged.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn mcp_unready_recorded_operation_replays_without_readiness() {
+    for mode in ["unhealthy", "stale"] {
+        // 1. All four classic commit tools.
+        for tool in Tool::ALL {
+            let id = fresh_business_id();
+            let run = classic_run(tool, &id).await;
+            let first = run.commit().await;
+            assert_eq!(first["ok"], true, "{tool:?} {mode}: {first}");
+            let before = Effects::of(&run.f);
+            run.control.clear();
+            run.oracle_control.clear();
+            match mode {
+                "unhealthy" => run.control.unhealthy.store(true, Ordering::SeqCst),
+                "stale" => run
+                    .control
+                    .stale_close_age_secs
+                    .store(120, Ordering::SeqCst),
+                _ => unreachable!(),
+            }
+            let replayed = run.commit_with(fresh_commit_args(&run)).await;
+            assert_eq!(replayed["ok"], true, "{tool:?} {mode} replay: {replayed}");
+            assert_eq!(
+                replayed["data"]["status"], "replayed",
+                "{tool:?} {mode} replay: {replayed}"
+            );
+            assert_eq!(
+                run.control.methods(),
+                BEFORE_LOOKUP,
+                "{tool:?} {mode}: replay must not run readiness"
+            );
+            assert!(
+                run.oracle_control.methods().is_empty(),
+                "{tool:?} {mode}: replay must not touch oracle"
+            );
+            assert_eq!(
+                Effects::of(&run.f),
+                before,
+                "{tool:?} {mode}: replay must leave persisted state unchanged"
+            );
+        }
+
+        // 2. x402 create_payment tool.
+        {
+            let run = X402Run::new().await;
+            let id = fresh_business_id();
+            let (nonce, attestation) = x402_prepare_under(&run, &id).await;
+            let first = run
+                .pay_with(x402_args_under(&run.f, Some((&nonce, &attestation)), &id))
+                .await;
+            assert_eq!(first["ok"], true, "x402 create {mode}: {first}");
+            let before = Effects::of(&run.f);
+            run.control.clear();
+            match mode {
+                "unhealthy" => run.control.unhealthy.store(true, Ordering::SeqCst),
+                "stale" => run
+                    .control
+                    .stale_close_age_secs
+                    .store(120, Ordering::SeqCst),
+                _ => unreachable!(),
+            }
+            let replayed = run
+                .pay_with(x402_args_under(&run.f, Some((&nonce, &attestation)), &id))
+                .await;
+            assert_eq!(
+                replayed["ok"], true,
+                "x402 create {mode} replay: {replayed}"
+            );
+            assert_eq!(
+                replayed["data"]["status"], "replayed",
+                "x402 create {mode} replay: {replayed}"
+            );
+            assert!(
+                run.control.methods().is_empty(),
+                "x402 create {mode}: replay must run zero RPCs: {:?}",
+                run.control.methods()
+            );
+            assert_eq!(Effects::of(&run.f), before);
+        }
+
+        // 3. x402 authenticated_payment tool.
+        {
+            let run = AuthenticatedRun::new().await;
+            let id = fresh_business_id();
+            let (nonce, attestation) = authenticated_prepare_under(&run, &id).await;
+            let first = run
+                .call(authenticated_args_under(
+                    &run,
+                    Some((&nonce, &attestation)),
+                    &id,
+                ))
+                .await;
+            assert_eq!(first["ok"], true, "x402 auth {mode}: {first}");
+            let before = Effects::of(&run.f);
+            run.control.clear();
+            match mode {
+                "unhealthy" => run.control.unhealthy.store(true, Ordering::SeqCst),
+                "stale" => run
+                    .control
+                    .stale_close_age_secs
+                    .store(120, Ordering::SeqCst),
+                _ => unreachable!(),
+            }
+            let replayed = run
+                .call(authenticated_args_under(
+                    &run,
+                    Some((&nonce, &attestation)),
+                    &id,
+                ))
+                .await;
+            assert_eq!(replayed["ok"], true, "x402 auth {mode} replay: {replayed}");
+            assert_eq!(
+                replayed["data"]["status"], "replayed",
+                "x402 auth {mode} replay: {replayed}"
+            );
+            assert!(
+                run.control.methods().is_empty(),
+                "x402 auth {mode}: replay must run zero RPCs: {:?}",
+                run.control.methods()
+            );
+            assert_eq!(Effects::of(&run.f), before);
+        }
+    }
+}

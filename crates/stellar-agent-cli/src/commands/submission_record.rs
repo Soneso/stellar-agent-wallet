@@ -961,9 +961,10 @@ mod tests {
         }
     }
 
-    /// Runs a mainnet payment whose primary report is older than the
-    /// submission and whose oracle stands at `oracle_ledger`. The exposure
-    /// stores `min(primary, oracle)`, or `None` when the oracle read fails.
+    /// Runs a mainnet payment whose canonical rebuild report (ledger 2000) is
+    /// newer than the pre-build report (ledger 700) and whose oracle stands at
+    /// `oracle_ledger`. The exposure stores `min(primary_rebuild, oracle)`, or
+    /// `None` when the oracle read fails.
     #[cfg(feature = "mainnet-write")]
     async fn cli_bind_stores_the_bound(name: &'static str, oracle_ledger: Option<u32>) {
         use crate::commands::pay::tests::mainnet_full::{mainnet_args, run};
@@ -1032,11 +1033,11 @@ mod tests {
         let exposure = &state["operations"]["records"][0]["attempts"][0];
         assert_eq!(
             exposure["pre_exposure_ledger"],
-            serde_json::json!(oracle_ledger.map(|value| value.min(700)))
+            serde_json::json!(oracle_ledger.map(|value| value.min(2000)))
         );
-        // The submission reuses the report of the check before the build and
-        // reads the primary once.
-        assert_eq!(state["last_observation"]["ledger"], 700);
+        // The submission uses the post-consent canonical rebuild report rather
+        // than reusing the stale pre-build report.
+        assert_eq!(state["last_observation"]["ledger"], 2000);
     }
 
     #[test]

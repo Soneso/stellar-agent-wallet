@@ -2,9 +2,10 @@
 //! identified client, within its ledger and fee bounds.
 //!
 //! A mock RPC on loopback answers every method the flow sends, routed by
-//! method: `getNetwork` for the endpoint identity check, `getHealth` for the
-//! ledger consistency read, and `simulateTransaction` for both simulations.
-//! Any other method panics. The unsigned first simulation answers with
+//! method: `getNetwork` for the endpoint identity check, `getHealth` and
+//! `getLedgers` for the entry and pre-sign endpoint readiness checks, and
+//! `simulateTransaction` for both simulations. Any other method panics. The
+//! unsigned first simulation answers with
 //! authorization entries shaped from the honest entry: the payer's unsigned
 //! `Address` entry for exactly the transfer the requirements describe, built
 //! here from the test's own values. The signed re-simulation answers with
@@ -356,6 +357,23 @@ fn health_result(status: &str, ledger: u32) -> serde_json::Value {
     })
 }
 
+/// A `getLedgers` result for `ledger` closed `age_secs` before wall-clock now.
+fn ledgers_result(ledger: u32, age_secs: u64) -> serde_json::Value {
+    let close_time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(age_secs);
+    serde_json::json!({
+        "latestLedger": ledger,
+        "latestLedgerCloseTime": close_time.to_string(),
+        "oldestLedger": 1,
+        "oldestLedgerCloseTime": 1,
+        "cursor": ledger.to_string(),
+        "ledgers": [],
+    })
+}
+
 /// A JSON-RPC success answer to the request with `id`.
 fn rpc_result(id: &serde_json::Value, result: &serde_json::Value) -> ResponseTemplate {
     ResponseTemplate::new(200)
@@ -420,7 +438,9 @@ type Resimulation = Box<dyn Fn(&[SorobanAuthorizationEntry]) -> serde_json::Valu
 /// simulation, and one with entries is the signed re-simulation.
 struct PaymentRpc {
     network: MethodAnswer,
+    entry_health: Option<MethodAnswer>,
     health: MethodAnswer,
+    ledgers: Option<MethodAnswer>,
     first: serde_json::Value,
     resimulation: Resimulation,
     /// How long the endpoint takes to answer a simulation.
@@ -429,6 +449,8 @@ struct PaymentRpc {
     network_requests: AtomicUsize,
     /// `getHealth` requests answered so far.
     health_requests: AtomicUsize,
+    /// `getLedgers` requests answered so far.
+    ledgers_requests: AtomicUsize,
     /// The entries each re-simulation request carried.
     received_signed: Arc<Mutex<Vec<Vec<SorobanAuthorizationEntry>>>>,
 }
@@ -469,7 +491,30 @@ impl Respond for PaymentRpc {
             }
             Some("getHealth") => {
                 let seen = self.health_requests.fetch_add(1, Ordering::SeqCst);
-                self.health.respond(&body["id"], seen)
+                if seen == 0
+                    && let Some(entry) = &self.entry_health
+                {
+                    entry.respond(&body["id"], 0)
+                } else {
+                    let index = if self.entry_health.is_some() {
+                        seen.saturating_sub(1)
+                    } else {
+                        seen
+                    };
+                    self.health.respond(&body["id"], index)
+                }
+            }
+            Some("getLedgers") => {
+                let seen = self.ledgers_requests.fetch_add(1, Ordering::SeqCst);
+                if let Some(ledgers) = &self.ledgers {
+                    ledgers.respond(&body["id"], seen)
+                } else {
+                    let seq = body["params"]["startLedger"]
+                        .as_u64()
+                        .and_then(|value| u32::try_from(value).ok())
+                        .unwrap_or(LATEST_LEDGER);
+                    rpc_result(&body["id"], &ledgers_result(seq, 2))
+                }
             }
             Some("simulateTransaction") => self.simulate(&body),
             other => panic!("the x402 flow sends no {other:?} request"),
@@ -565,7 +610,9 @@ struct OracleScenario {
 struct Scenario {
     requirements: PaymentRequirements,
     network: MethodAnswer,
+    entry_health: Option<MethodAnswer>,
     health: MethodAnswer,
+    ledgers: Option<MethodAnswer>,
     first: serde_json::Value,
     resimulation: Resimulation,
     deadline: Duration,
@@ -604,7 +651,9 @@ impl Scenario {
         Self {
             requirements: requirements(),
             network: MethodAnswer::Result(network_result(TESTNET_PASSPHRASE)),
+            entry_health: None,
             health: MethodAnswer::Result(health_result("healthy", LATEST_LEDGER)),
+            ledgers: None,
             first: answer(&[honest_entry()]),
             resimulation: Box::new(|_| answer(&[])),
             deadline: GENEROUS_DEADLINE,
@@ -650,6 +699,22 @@ impl Scenario {
 
     fn with_health(mut self, health: MethodAnswer) -> Self {
         self.health = health;
+        self
+    }
+
+    /// Passes entry readiness at `LATEST_LEDGER`, then answers later health
+    /// reads with `health`.
+    fn with_later_health(mut self, health: MethodAnswer) -> Self {
+        self.entry_health = Some(MethodAnswer::Result(health_result(
+            "healthy",
+            LATEST_LEDGER,
+        )));
+        self.health = health;
+        self
+    }
+
+    fn with_ledgers(mut self, ledgers: MethodAnswer) -> Self {
+        self.ledgers = Some(ledgers);
         self
     }
 
@@ -728,12 +793,15 @@ async fn run(scenario: Scenario) -> Outcome {
     Mock::given(method("POST"))
         .respond_with(PaymentRpc {
             network: scenario.network,
+            entry_health: scenario.entry_health,
             health: scenario.health,
+            ledgers: scenario.ledgers,
             first: scenario.first,
             resimulation: scenario.resimulation,
             simulate_delay: Duration::ZERO,
             network_requests: AtomicUsize::new(0),
             health_requests: AtomicUsize::new(0),
+            ledgers_requests: AtomicUsize::new(0),
             received_signed: Arc::clone(&received_signed),
         })
         .mount(&server)
@@ -745,12 +813,15 @@ async fn run(scenario: Scenario) -> Outcome {
             Mock::given(method("POST"))
                 .respond_with(PaymentRpc {
                     network: MethodAnswer::Result(network_result(TESTNET_PASSPHRASE)),
+                    entry_health: None,
                     health: MethodAnswer::Result(health_result("healthy", LATEST_LEDGER)),
+                    ledgers: None,
                     first: oracle.simulation,
                     resimulation: Box::new(|_| answer(&[])),
                     simulate_delay: oracle.simulate_delay,
                     network_requests: AtomicUsize::new(0),
                     health_requests: AtomicUsize::new(0),
+                    ledgers_requests: AtomicUsize::new(0),
                     received_signed: Arc::clone(&oracle_received_signed),
                 })
                 .mount(&oracle_server)
@@ -1053,7 +1124,7 @@ fn assert_refused_before_signing(case: &str, outcome: &Outcome, expected: &str) 
         outcome.simulate_requests, 1,
         "case {case}: only the unsigned simulation is sent"
     );
-    assert_eq!(outcome.requests, 2, "case {case}: no other request is sent");
+    assert_eq!(outcome.requests, 4, "case {case}: no other request is sent");
 }
 
 /// Asserts that the payer signed once, the gate ran once, and both
@@ -1067,7 +1138,7 @@ fn assert_signed_and_sent_once(outcome: &Outcome) {
     assert_eq!(outcome.signing_calls, 1, "no other signing primitive runs");
     assert_eq!(outcome.gate_calls, 1, "the transmit gate runs once");
     assert_eq!(outcome.simulate_requests, 2, "both simulations are sent");
-    assert_eq!(outcome.requests, 4, "no other request is sent");
+    assert_eq!(outcome.requests, 7, "no other request is sent");
 }
 
 /// Asserts that the re-simulation answer was refused with `code` and exactly
@@ -1169,33 +1240,36 @@ async fn an_honest_simulation_signs_the_built_transfer_once() {
 async fn pre_sign_callback_refusal_signs_nothing() {
     struct ObservedRpc {
         rpc: PaymentRpc,
-        health: Arc<std::sync::atomic::AtomicBool>,
+        health: Arc<AtomicUsize>,
     }
     impl Respond for ObservedRpc {
         fn respond(&self, request: &Request) -> ResponseTemplate {
             let value: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             let response = self.rpc.respond(request);
             if value["method"] == "getHealth" {
-                self.health.store(true, Ordering::SeqCst);
+                self.health.fetch_add(1, Ordering::SeqCst);
             }
             response
         }
     }
     for refuse in [true, false] {
         let scenario = Scenario::honest();
-        let health = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let health = Arc::new(AtomicUsize::new(0));
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ObservedRpc {
                 health: health.clone(),
                 rpc: PaymentRpc {
                     network: scenario.network,
+                    entry_health: scenario.entry_health,
                     health: scenario.health,
+                    ledgers: scenario.ledgers,
                     first: scenario.first,
                     resimulation: scenario.resimulation,
                     simulate_delay: Duration::ZERO,
                     network_requests: AtomicUsize::new(0),
                     health_requests: AtomicUsize::new(0),
+                    ledgers_requests: AtomicUsize::new(0),
                     received_signed: Arc::new(Mutex::new(Vec::new())),
                 },
             })
@@ -1215,8 +1289,8 @@ async fn pre_sign_callback_refusal_signs_nothing() {
             Some(Box::new(|| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 assert!(
-                    health.load(Ordering::SeqCst),
-                    "health precedes the pre-sign callback"
+                    health.load(Ordering::SeqCst) >= 2,
+                    "both entry and pre-sign readiness precede the pre-sign callback"
                 );
                 if refuse {
                     Err(X402Error::TransmitGateRefused {
@@ -1620,10 +1694,22 @@ async fn a_resimulation_with_an_undecodable_result_value_is_a_failed_simulation(
 // ── Shared assertions of the bounds tests ────────────────────────────────────
 
 /// The successful primary sequence of one payment.
-const PAYMENT_METHODS: [&str; 4] = [
+const PAYMENT_METHODS: [&str; 7] = [
     "getNetwork",
+    "getHealth",
+    "getLedgers",
     "simulateTransaction",
     "getHealth",
+    "getLedgers",
+    "simulateTransaction",
+];
+
+/// Primary requests sent before a refusal of the unsigned first simulation or
+/// its cross-check witness.
+const PRE_SIGN_SIMULATION_METHODS: [&str; 4] = [
+    "getNetwork",
+    "getHealth",
+    "getLedgers",
     "simulateTransaction",
 ];
 
@@ -1713,8 +1799,11 @@ async fn an_identity_retry_precedes_the_first_simulation() {
         [
             "getNetwork",
             "getNetwork",
+            "getHealth",
+            "getLedgers",
             "simulateTransaction",
             "getHealth",
+            "getLedgers",
             "simulateTransaction",
         ]
     );
@@ -1899,7 +1988,7 @@ async fn timeouts_above_the_maximum_sign_a_sixty_ledger_window() {
 async fn simulation_ledger_must_bracket_health_and_expiration() {
     // One ledger of skew between backends is tolerated.
     let outcome = run(
-        Scenario::honest().with_health(MethodAnswer::Result(health_result(
+        Scenario::honest().with_later_health(MethodAnswer::Result(health_result(
             "healthy",
             LATEST_LEDGER - 1,
         ))),
@@ -1907,9 +1996,28 @@ async fn simulation_ledger_must_bracket_health_and_expiration() {
     .await;
     assert_paid(&outcome);
 
-    // `(first simulation ledger, health ledger, re-simulation ledger,
-    // detail)`. The re-simulation ledger lets the payment complete if the
-    // first-phase check fails to refuse.
+    // Ledger zero is checked alongside later readiness and refuses before signing.
+    let zero_outcome = run(Scenario::honest()
+        .with_first(answer_at(&[honest_entry()], 0))
+        .with_resimulation(|_| answer_at(&[], 0)))
+    .await;
+    assert_simulate_failed(&zero_outcome.result, "the simulation reports ledger zero");
+    assert_nothing_signed_after(
+        &zero_outcome,
+        &[
+            "getNetwork",
+            "getHealth",
+            "getLedgers",
+            "simulateTransaction",
+            "getHealth",
+            "getLedgers",
+        ],
+    );
+
+    // `(first simulation ledger, later health ledger, re-simulation ledger,
+    // detail)`. Entry readiness succeeds at `LATEST_LEDGER`; the re-simulation
+    // ledger lets the payment complete if the later-readiness check fails to
+    // refuse.
     let cases = [
         (
             LATEST_LEDGER,
@@ -1917,7 +2025,6 @@ async fn simulation_ledger_must_bracket_health_and_expiration() {
             LATEST_LEDGER,
             "the simulation reports a ledger more than one ahead of the endpoint's health",
         ),
-        (0, 0, 0, "the simulation reports ledger zero"),
         (
             LATEST_LEDGER,
             EXPECTED_EXPIRATION,
@@ -1934,19 +2041,26 @@ async fn simulation_ledger_must_bracket_health_and_expiration() {
     for (simulation, health, resimulation, detail) in cases {
         let outcome = run(Scenario::honest()
             .with_first(answer_at(&[honest_entry()], simulation))
-            .with_health(MethodAnswer::Result(health_result("healthy", health)))
+            .with_later_health(MethodAnswer::Result(health_result("healthy", health)))
             .with_resimulation(move |_| answer_at(&[], resimulation)))
         .await;
         assert_simulate_failed(&outcome.result, detail);
         assert_nothing_signed_after(
             &outcome,
-            &["getNetwork", "simulateTransaction", "getHealth"],
+            &[
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "simulateTransaction",
+                "getHealth",
+                "getLedgers",
+            ],
         );
     }
 }
 
-/// A simulation ledger without room for the window refuses before the
-/// health read and before signing.
+/// A simulation ledger without room for the window refuses before the later
+/// readiness check and before signing.
 #[tokio::test]
 async fn expiration_overflow_refuses_before_signing() {
     let ledger = u32::MAX - 10;
@@ -1959,7 +2073,7 @@ async fn expiration_overflow_refuses_before_signing() {
         &outcome.result,
         "the simulation's latest ledger leaves no room for the signature expiration window",
     );
-    assert_nothing_signed_after(&outcome, &["getNetwork", "simulateTransaction"]);
+    assert_nothing_signed_after(&outcome, &PRE_SIGN_SIMULATION_METHODS);
 }
 
 /// The re-simulation's ledger is at most one ledger behind the health ledger
@@ -1992,37 +2106,78 @@ async fn resimulation_must_remain_before_expiration() {
     }
 }
 
-/// Asserts that a payment whose health read answered `health` refuses with
-/// `detail` before signing, after the first simulation and at least one
-/// health read.
-async fn assert_health_refused(health: MethodAnswer, detail: &str) {
-    let outcome = run(Scenario::honest()
-        .with_health(health)
+/// Asserts that a payment whose readiness health check answered `health`
+/// refuses with typed `X402Error::Readiness` (`network.endpoint_not_ready`)
+/// before signing — at entry readiness before the unsigned simulation, and at
+/// later readiness after the unsigned simulation.
+async fn assert_health_refused(health: MethodAnswer) {
+    let entry_outcome = run(Scenario::honest()
+        .with_health(health.clone())
         .with_deadline(SHORT_DEADLINE))
     .await;
-    assert_simulate_failed(&outcome.result, detail);
-    assert_eq!(outcome.signing_calls, 0, "nothing is signed");
-    assert_eq!(outcome.gate_calls, 0, "the gate does not run");
-    assert_eq!(outcome.simulate_requests, 1, "only the first simulation");
+    let Err(error) = &entry_outcome.result else {
+        panic!("expected Readiness refusal at entry, got payment");
+    };
     assert!(
-        outcome
+        matches!(error, X402Error::Readiness(_)),
+        "entry refusal must be typed Readiness, got {error:?}"
+    );
+    assert_eq!(error.wire_code(), "network.endpoint_not_ready");
+    assert_eq!(entry_outcome.signing_calls, 0, "nothing is signed");
+    assert_eq!(entry_outcome.gate_calls, 0, "the gate does not run");
+    assert_eq!(
+        entry_outcome.simulate_requests, 0,
+        "entry readiness refusal precedes unsigned simulation"
+    );
+    assert!(
+        entry_outcome
             .methods
-            .starts_with(&["getNetwork".to_owned(), "simulateTransaction".to_owned()])
-            && outcome.methods[2..].iter().all(|m| m == "getHealth")
-            && outcome.methods.len() > 2,
+            .starts_with(&["getNetwork".to_owned()])
+            && entry_outcome.methods[1..].iter().all(|m| m == "getHealth")
+            && entry_outcome.methods.len() > 1,
         "{:?}",
-        outcome.methods
+        entry_outcome.methods
+    );
+
+    let later_outcome = run(Scenario::honest()
+        .with_later_health(health)
+        .with_deadline(SHORT_DEADLINE))
+    .await;
+    let Err(error) = &later_outcome.result else {
+        panic!("expected Readiness refusal at later check, got payment");
+    };
+    assert!(
+        matches!(error, X402Error::Readiness(_)),
+        "later refusal must be typed Readiness, got {error:?}"
+    );
+    assert_eq!(error.wire_code(), "network.endpoint_not_ready");
+    assert_eq!(later_outcome.signing_calls, 0, "nothing is signed");
+    assert_eq!(later_outcome.gate_calls, 0, "the gate does not run");
+    assert_eq!(
+        later_outcome.simulate_requests, 1,
+        "only the unsigned simulation ran before later readiness refused"
+    );
+    assert!(
+        later_outcome.methods.starts_with(&[
+            "getNetwork".to_owned(),
+            "getHealth".to_owned(),
+            "getLedgers".to_owned(),
+            "simulateTransaction".to_owned(),
+        ]) && later_outcome.methods[4..].iter().all(|m| m == "getHealth")
+            && later_outcome.methods.len() > 4,
+        "{:?}",
+        later_outcome.methods
     );
 }
 
 /// A health read that reports a status other than `healthy` refuses before
-/// signing.
+/// signing with typed `X402Error::Readiness`.
 #[tokio::test]
 async fn an_unhealthy_status_refuses_before_signing() {
-    assert_health_refused(
-        MethodAnswer::Result(health_result("unhealthy", LATEST_LEDGER)),
-        "the endpoint reports a health status other than healthy",
-    )
+    assert_health_refused(MethodAnswer::Result(health_result(
+        "unhealthy",
+        LATEST_LEDGER,
+    )))
     .await;
 }
 
@@ -2030,25 +2185,18 @@ async fn an_unhealthy_status_refuses_before_signing() {
 /// signing once its deadline ends the retries.
 #[tokio::test]
 async fn a_health_error_object_refuses_before_signing() {
-    assert_health_refused(
-        MethodAnswer::ErrorObject,
-        "the endpoint's health could not be read",
-    )
-    .await;
+    assert_health_refused(MethodAnswer::ErrorObject).await;
 }
 
 /// A health answer without `ledgerRetentionWindow` does not deserialize and
 /// refuses before signing.
 #[tokio::test]
 async fn a_health_answer_without_a_field_refuses_before_signing() {
-    assert_health_refused(
-        MethodAnswer::Result(serde_json::json!({
-            "status": "healthy",
-            "latestLedger": LATEST_LEDGER,
-            "oldestLedger": 1,
-        })),
-        "the endpoint's health could not be read",
-    )
+    assert_health_refused(MethodAnswer::Result(serde_json::json!({
+        "status": "healthy",
+        "latestLedger": LATEST_LEDGER,
+        "oldestLedger": 1,
+    })))
     .await;
 }
 
@@ -2056,11 +2204,27 @@ async fn a_health_answer_without_a_field_refuses_before_signing() {
 /// deadline ends the retries.
 #[tokio::test]
 async fn a_health_transport_failure_refuses_before_signing() {
-    assert_health_refused(
-        MethodAnswer::HttpStatus(503),
-        "the endpoint's health could not be read",
-    )
+    assert_health_refused(MethodAnswer::HttpStatus(503)).await;
+}
+
+/// A healthy primary whose latest ledger close time is stale refuses before
+/// unsigned simulation and signing with `X402Error::Readiness`.
+#[tokio::test]
+async fn a_stale_close_time_refuses_before_signing() {
+    let outcome = run(Scenario::honest()
+        .with_ledgers(MethodAnswer::Result(ledgers_result(LATEST_LEDGER, 120)))
+        .with_deadline(SHORT_DEADLINE))
     .await;
+    let Err(error) = &outcome.result else {
+        panic!("expected Readiness refusal on stale close time, got payment");
+    };
+    assert!(matches!(error, X402Error::Readiness(_)), "{error:?}");
+    assert_eq!(error.wire_code(), "network.endpoint_not_ready");
+    assert_eq!(outcome.signing_calls, 0);
+    assert_eq!(outcome.gate_calls, 0);
+    assert_eq!(outcome.simulate_requests, 0);
+    assert!(outcome.methods.iter().any(|m| m == "getHealth"));
+    assert!(outcome.methods.iter().any(|m| m == "getLedgers"));
 }
 
 // ── Resource fee ceiling ─────────────────────────────────────────────────────
@@ -2097,7 +2261,7 @@ async fn resource_fee_ceiling_applies_to_both_simulations() {
         )))
         .await;
         assert_simulate_failed(&outcome.result, first_detail);
-        assert_nothing_signed_after(&outcome, &["getNetwork", "simulateTransaction"]);
+        assert_nothing_signed_after(&outcome, &PRE_SIGN_SIMULATION_METHODS);
 
         let outcome = run(Scenario::honest()
             .with_resimulation(move |_| answer_with(&[], "minResourceFee", fee_value.clone())))
@@ -2116,7 +2280,7 @@ async fn empty_transaction_data_in_first_simulation_refuses_before_signing() {
         &outcome.result,
         "simulate returned no min_resource_fee / transaction_data",
     );
-    assert_nothing_signed_after(&outcome, &["getNetwork", "simulateTransaction"]);
+    assert_nothing_signed_after(&outcome, &PRE_SIGN_SIMULATION_METHODS);
 }
 
 /// A re-simulation with a positive minimum resource fee and empty transaction
@@ -2154,7 +2318,7 @@ async fn embedded_resource_fee_is_bounded_and_covered() {
         first["minResourceFee"] = minimum.clone();
         let outcome = run(Scenario::honest().with_first(first)).await;
         assert_simulate_failed(&outcome.result, first_detail);
-        assert_nothing_signed_after(&outcome, &["getNetwork", "simulateTransaction"]);
+        assert_nothing_signed_after(&outcome, &PRE_SIGN_SIMULATION_METHODS);
 
         let outcome = run(Scenario::honest().with_resimulation(move |_| {
             let mut answer = answer_with(&[], "transactionData", data.clone());
@@ -2215,7 +2379,7 @@ async fn restore_in_first_simulation_refuses_before_signing() {
             "the simulation returned a restore preamble; this wallet does not restore archived \
              ledger entries",
         );
-        assert_nothing_signed_after(&outcome, &["getNetwork", "simulateTransaction"]);
+        assert_nothing_signed_after(&outcome, &PRE_SIGN_SIMULATION_METHODS);
     }
 }
 
@@ -2257,7 +2421,7 @@ async fn archived_entries_in_first_simulation_refuse_before_signing() {
         "the simulation's transaction data restores archived ledger entries; this wallet does \
          not restore them",
     );
-    assert_nothing_signed_after(&outcome, &["getNetwork", "simulateTransaction"]);
+    assert_nothing_signed_after(&outcome, &PRE_SIGN_SIMULATION_METHODS);
 }
 
 /// Transaction data of the re-simulation that restores archived entries
@@ -2295,7 +2459,7 @@ async fn an_undecodable_first_transaction_data_is_refused_before_signing() {
         &outcome.result,
         "the simulation's transaction data does not decode",
     );
-    assert_nothing_signed_after(&outcome, &["getNetwork", "simulateTransaction"]);
+    assert_nothing_signed_after(&outcome, &PRE_SIGN_SIMULATION_METHODS);
 }
 
 /// A simulation request that fails carries a phase prefix and the scrubbed
@@ -2339,12 +2503,15 @@ async fn a_failed_simulation_request_carries_a_phase_prefix_and_no_credentials()
                 simulations: AtomicUsize::new(0),
                 inner: PaymentRpc {
                     network: MethodAnswer::Result(network_result(TESTNET_PASSPHRASE)),
+                    entry_health: None,
                     health: MethodAnswer::Result(health_result("healthy", LATEST_LEDGER)),
+                    ledgers: None,
                     first: answer(&[honest_entry()]),
                     resimulation: Box::new(|_| answer(&[])),
                     simulate_delay: Duration::ZERO,
                     network_requests: AtomicUsize::new(0),
                     health_requests: AtomicUsize::new(0),
+                    ledgers_requests: AtomicUsize::new(0),
                     received_signed: Arc::new(Mutex::new(Vec::new())),
                 },
             })
@@ -2433,12 +2600,15 @@ async fn busy_resimulation_server(busy: usize, passphrase: &str) -> MockServer {
             requests: AtomicUsize::new(0),
             inner: PaymentRpc {
                 network: MethodAnswer::Result(network_result(passphrase)),
+                entry_health: None,
                 health: MethodAnswer::Result(health_result("healthy", LATEST_LEDGER)),
+                ledgers: None,
                 first: answer(&[honest_entry()]),
                 resimulation: Box::new(|_| answer(&[])),
                 simulate_delay: Duration::ZERO,
                 network_requests: AtomicUsize::new(0),
                 health_requests: AtomicUsize::new(0),
+                ledgers_requests: AtomicUsize::new(0),
                 received_signed: Arc::new(Mutex::new(Vec::new())),
             },
         })
@@ -2512,9 +2682,7 @@ async fn busy_mainnet_resimulation(busy: usize) {
         OpenOutcome, OpenRequest, OperationKind, OperationRecorder, OperationTool,
         PersistedWindowStore, X402Intent,
     };
-    use stellar_agent_x402::exact::{
-        OperationHooks, X402MainnetProofs, create_payment_authorized, intent_digest, payment_root,
-    };
+    use stellar_agent_x402::exact::{X402MainnetProofs, intent_digest, payment_root};
 
     let server = busy_resimulation_server(busy, MAINNET_PASSPHRASE).await;
     let oracle = busy_resimulation_server(0, MAINNET_PASSPHRASE).await;
@@ -2754,74 +2922,87 @@ async fn busy_mainnet_resimulation(busy: usize) {
         },
     )
     .unwrap();
-    let result = create_payment_authorized(
+    let primary_client = context.primary_client().unwrap();
+    let recorded_send_by = std::sync::atomic::AtomicU64::new(0);
+    let authorized_result = X402MainnetProofs::new(
+        &context,
+        &policy,
+        &enablement,
+        &MainnetAuthority::from_decision(&decision, Some(&approval)).unwrap(),
+        &signer,
+        &signing_handle,
+        readiness,
+        &store,
+    )
+    .with_operation(stellar_agent_network::operation_entry::next_attempt_link(
+        &operation,
+    ))
+    .create_payment_with_timeout(
+        &primary_client,
         &requirements,
         MainnetConsumer::X402Create,
-        X402MainnetProofs::new(
-            &context,
-            &policy,
-            &enablement,
-            &MainnetAuthority::from_decision(&decision, Some(&approval)).unwrap(),
-            &signer,
-            &signing_handle,
-            readiness,
-            &store,
-        )
-        .with_operation(stellar_agent_network::operation_entry::next_attempt_link(
-            &operation,
-        )),
         CrossCheckValue::Amount {
             asset: &stellar_agent_core::asset_id::CanonicalAsset::Contract(ASSET.to_owned()),
             base_units: i128::from(AMOUNT),
         },
         tokio::time::Instant::now() + GENEROUS_DEADLINE,
+        Duration::from_secs(60),
         |_| {
             gates.fetch_add(1, Ordering::SeqCst);
             Ok(())
         },
-        OperationHooks {
-            before_sign: Box::new(|_| {
-                let started = OperationRecorder::new(
-                    &store,
-                    profile,
-                    &mut *writer.lock().unwrap(),
-                    "busy-x402",
-                )
-                .begin_attempt(
-                    &operation,
-                    &AttemptRequest {
-                        envelope: None,
-                        authorization: AttemptAuthorization::Linked,
-                        send_by_ms: u64::MAX,
-                    },
-                )
-                .unwrap();
-                Ok(Some(stellar_agent_network::OperationAttempt {
-                    operation_id: operation.id(),
-                    attempt_index: started.attempt_index,
-                }))
-            }),
-            expose: Box::new(|transmit| {
-                exposures.fetch_add(1, Ordering::SeqCst);
-                let attempt = transmit.operation.unwrap();
+        |_, send_by_ms| {
+            recorded_send_by.store(send_by_ms, Ordering::SeqCst);
+            let started =
                 OperationRecorder::new(&store, profile, &mut *writer.lock().unwrap(), "busy-x402")
-                    .expose(
-                        attempt.operation_id,
-                        attempt.attempt_index,
-                        &ExposureIdentity::X402 {
-                            authorization_id: transmit.authorization_id.unwrap(),
-                            auth_entry_sha256: transmit.signed_entries_sha256,
-                            signature_expiration_ledger: transmit.signature_expiration_ledger,
+                    .begin_attempt(
+                        &operation,
+                        &AttemptRequest {
+                            envelope: None,
+                            authorization: AttemptAuthorization::Linked,
+                            send_by_ms,
                         },
-                        None,
                     )
                     .unwrap();
-                Ok(())
-            }),
+            Ok(Some(stellar_agent_network::OperationAttempt {
+                operation_id: operation.id(),
+                attempt_index: started.attempt_index,
+            }))
         },
+        Box::new(|transmit| {
+            exposures.fetch_add(1, Ordering::SeqCst);
+            let attempt = transmit.operation.unwrap();
+            OperationRecorder::new(&store, profile, &mut *writer.lock().unwrap(), "busy-x402")
+                .expose(
+                    attempt.operation_id,
+                    attempt.attempt_index,
+                    &ExposureIdentity::X402 {
+                        authorization_id: transmit.authorization_id.unwrap(),
+                        auth_entry_sha256: transmit.signed_entries_sha256,
+                        signature_expiration_ledger: transmit.signature_expiration_ledger,
+                    },
+                    None,
+                )
+                .unwrap();
+            Ok(())
+        }),
     )
-    .await
-    .map(|authorized| authorized.payment);
+    .await;
+    let persisted_send_by = recorded_send_by.load(Ordering::SeqCst);
+    assert!(
+        persisted_send_by > 0 && persisted_send_by < u64::MAX,
+        "before_sign must receive a real computed send_by_ms: {persisted_send_by}"
+    );
+    let result = match authorized_result {
+        Ok(authorized) => {
+            assert_eq!(
+                authorized.send_by_ms, persisted_send_by,
+                "AuthorizedPayment.send_by_ms must equal the before_sign bound"
+            );
+            Ok(authorized.payment)
+        }
+        Err(error) => Err(error),
+    };
     if busy == 1 {
         assert!(result.is_ok(), "{result:?}");
     } else {
@@ -2852,6 +3033,11 @@ async fn busy_mainnet_resimulation(busy: usize) {
     assert_eq!(records.len(), 1);
     let attempts = records[0]["attempts"].as_array().unwrap();
     assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0]["send_by_ms"].as_u64(),
+        Some(persisted_send_by),
+        "persisted AttemptRequest.send_by_ms must match before_sign: {state}"
+    );
     assert!(attempts[0]["exposure"].is_object(), "{state}");
     let audit = std::fs::read_to_string(fixture.audit_path()).unwrap();
     let exposures = audit
@@ -2922,15 +3108,17 @@ fn methods_of(bodies: &[serde_json::Value]) -> Vec<&str> {
 }
 
 /// Asserts that the witness refused before anything was signed: the primary
-/// received exactly its identity check and its simulation, and the oracle its
-/// identity check and the unsigned simulation.
+/// received its identity check, entry readiness, and unsigned simulation, and
+/// the oracle received its identity check and unsigned simulation.
 fn assert_witness_refused_before_signing(outcome: &Outcome) {
     assert_eq!(outcome.signing_calls, 0, "nothing is signed");
     assert_eq!(outcome.gate_calls, 0, "the transmit gate does not run");
-    assert_eq!(outcome.requests, 2, "the primary's identity and simulation");
     assert_eq!(
-        outcome.methods,
-        ["getNetwork", "simulateTransaction"],
+        outcome.requests, 4,
+        "the primary's identity, readiness, and simulation"
+    );
+    assert_eq!(
+        outcome.methods, PRE_SIGN_SIMULATION_METHODS,
         "the primary's requests"
     );
     assert_eq!(
@@ -3337,7 +3525,7 @@ async fn witness_oracle_simulates_the_primary_envelope() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let outcome = run(Scenario::honest().with_oracle(answer(&[honest_entry()]))).await;
     assert_paid_with_witness(&outcome, LATEST_LEDGER);
-    let primary = &outcome.bodies[1];
+    let primary = &outcome.bodies[3];
     let oracle = &outcome.oracle_bodies[1];
     assert_eq!(primary["method"], "simulateTransaction");
     assert_eq!(oracle["method"], "simulateTransaction");
@@ -3408,12 +3596,13 @@ async fn a_second_primary_result_refuses_before_the_witness() {
         .with_oracle(answer(&[honest_entry()])))
     .await;
     assert_simulate_failed(&outcome.result, "simulation returned more than one result");
-    assert_nothing_signed_after(&outcome, &["getNetwork", "simulateTransaction"]);
+    assert_nothing_signed_after(&outcome, &PRE_SIGN_SIMULATION_METHODS);
     assert!(outcome.oracle_bodies.is_empty(), "no oracle request");
 }
 
-/// A witness that outlasts the caller's deadline refuses at the health read,
-/// which keeps the absolute deadline, before anything is signed.
+/// A witness that outlasts the caller's preparation deadline refuses under the
+/// shared preparation budget as typed `X402Error::Deadline` before later
+/// readiness and before anything is signed.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_witness_slower_than_the_deadline_refuses_at_the_health_read() {
@@ -3425,7 +3614,15 @@ async fn a_witness_slower_than_the_deadline_refuses_at_the_health_read() {
         .with_oracle(answer(&[honest_entry()]))
         .with_oracle_delay(Duration::from_millis(1_500)))
     .await;
-    assert_simulate_failed(&outcome.result, "the endpoint's health could not be read");
+    assert!(
+        matches!(outcome.result, Err(X402Error::Deadline)),
+        "expected typed Deadline refusal on slow witness, got {:?}",
+        outcome.result
+    );
+    assert_eq!(
+        outcome.result.as_ref().unwrap_err().wire_code(),
+        "network.mainnet_authorization_refused"
+    );
     assert_eq!(outcome.signing_calls, 0, "nothing is signed");
     assert_eq!(outcome.gate_calls, 0, "the transmit gate does not run");
     assert_eq!(
@@ -3438,7 +3635,699 @@ async fn a_witness_slower_than_the_deadline_refuses_at_the_health_read() {
         "the signed re-simulation is never sent"
     );
     assert_eq!(
+        outcome.methods, PRE_SIGN_SIMULATION_METHODS,
+        "refusal stops at the bounded witness before later readiness"
+    );
+    assert_eq!(
         methods_of(&outcome.oracle_bodies),
         ["getNetwork", "simulateTransaction"]
     );
+}
+
+/// Additive payment API compatibility: unchanged `create_payment` and
+/// `create_payment_with_pre_sign` default to a 60-second post-sign timeout,
+/// while `create_payment_with_pre_sign_and_timeout` enforces a short explicit
+/// post-sign timeout on signed re-simulation (after the transmit gate).
+#[tokio::test]
+async fn x402_additive_payment_api_preserves_callers() {
+    // 1. Slow signed re-simulation (800 ms) succeeds under the unchanged
+    //    60-second default of `create_payment` and `create_payment_with_pre_sign`,
+    //    and refuses with typed `X402Error::Deadline` under a 250 ms post-sign
+    //    timeout via `create_payment_with_pre_sign_and_timeout`.
+    struct SlowResimRpc {
+        inner: PaymentRpc,
+        resim_delay: Duration,
+    }
+    impl Respond for SlowResimRpc {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let resp = self.inner.respond(request);
+            if body["method"] == "simulateTransaction" {
+                let envelope = body["params"]["transaction"].as_str().unwrap();
+                let TransactionEnvelope::Tx(tx) =
+                    TransactionEnvelope::from_xdr_base64(envelope, Limits::none()).unwrap()
+                else {
+                    panic!("v1 envelope");
+                };
+                if let OperationBody::InvokeHostFunction(host) = &tx.tx.operations[0].body
+                    && !host.auth.is_empty()
+                {
+                    return resp.set_delay(self.resim_delay);
+                }
+            }
+            resp
+        }
+    }
+    let make_server = || async {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(SlowResimRpc {
+                resim_delay: Duration::from_millis(800),
+                inner: PaymentRpc {
+                    network: MethodAnswer::Result(network_result(TESTNET_PASSPHRASE)),
+                    entry_health: None,
+                    health: MethodAnswer::Result(health_result("healthy", LATEST_LEDGER)),
+                    ledgers: None,
+                    first: answer(&[honest_entry()]),
+                    resimulation: Box::new(|_| answer(&[])),
+                    simulate_delay: Duration::ZERO,
+                    network_requests: AtomicUsize::new(0),
+                    health_requests: AtomicUsize::new(0),
+                    ledgers_requests: AtomicUsize::new(0),
+                    received_signed: Arc::new(Mutex::new(Vec::new())),
+                },
+            })
+            .mount(&server)
+            .await;
+        server
+    };
+
+    let server_default = make_server().await;
+    let client_default = StellarRpcClient::new(&server_default.uri()).unwrap();
+    let signer_default = CountingSigner::new();
+    let default_ok = create_payment(
+        &requirements(),
+        &signer_default,
+        &client_default,
+        &SorobanCrossCheck::NotRequired,
+        TESTNET_PASSPHRASE,
+        tokio::time::Instant::now() + GENEROUS_DEADLINE,
+        |_| Ok(()),
+    )
+    .await;
+    assert!(
+        default_ok.is_ok(),
+        "default 60s timeout must allow 800ms resimulation: {default_ok:?}"
+    );
+
+    let server_pre_sign = make_server().await;
+    let client_pre_sign = StellarRpcClient::new(&server_pre_sign.uri()).unwrap();
+    let signer_pre_sign = CountingSigner::new();
+    let pre_sign_called = AtomicUsize::new(0);
+    let pre_sign_ok = stellar_agent_x402::exact::create_payment_with_pre_sign(
+        &requirements(),
+        &signer_pre_sign,
+        &client_pre_sign,
+        &SorobanCrossCheck::NotRequired,
+        TESTNET_PASSPHRASE,
+        tokio::time::Instant::now() + GENEROUS_DEADLINE,
+        Some(Box::new(|| {
+            pre_sign_called.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })),
+        |_| Ok(()),
+    )
+    .await;
+    assert!(
+        pre_sign_ok.is_ok(),
+        "create_payment_with_pre_sign 60s default must allow 800ms resimulation: {pre_sign_ok:?}"
+    );
+    assert_eq!(pre_sign_called.load(Ordering::SeqCst), 1);
+
+    let server_short = make_server().await;
+    let client_short = StellarRpcClient::new(&server_short.uri()).unwrap();
+    let signer_short = CountingSigner::new();
+    let gate_calls = AtomicUsize::new(0);
+    let short_err = stellar_agent_x402::exact::create_payment_with_pre_sign_and_timeout(
+        &requirements(),
+        &signer_short,
+        &client_short,
+        &SorobanCrossCheck::NotRequired,
+        TESTNET_PASSPHRASE,
+        tokio::time::Instant::now() + GENEROUS_DEADLINE,
+        Duration::from_millis(250),
+        None,
+        |_| {
+            gate_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .await;
+    assert!(
+        matches!(short_err, Err(X402Error::Deadline)),
+        "250ms explicit post-sign timeout must cut off 800ms signed re-simulation: {short_err:?}"
+    );
+    assert_eq!(
+        short_err.unwrap_err().wire_code(),
+        "network.mainnet_authorization_refused"
+    );
+    assert_eq!(
+        gate_calls.load(Ordering::SeqCst),
+        1,
+        "transmit gate ran before signed re-simulation timed out"
+    );
+}
+
+/// Under paused Tokio time, pins both the independent 30-second preparation
+/// budget cap (`PreSendBudget`, even when the caller supplies a 120-second
+/// `identity_deadline`) and the 60-second `DEFAULT_POST_SIGN_TIMEOUT` on both
+/// `create_payment` and `create_payment_with_pre_sign` (against a 265-second
+/// send-by window).
+#[tokio::test(start_paused = true)]
+async fn x402_preparation_budget_cap_and_default_post_sign_timeout() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use stellar_agent_test_support::timing::{ClockHold, let_io_run, wait_until};
+
+    struct GatedSimulateRpc {
+        inner: PaymentRpc,
+        gate_signed: bool,
+        arrived: Arc<AtomicBool>,
+        release: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    }
+    impl Respond for GatedSimulateRpc {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let should_gate = if body["method"] == "simulateTransaction" {
+                let envelope = body["params"]["transaction"].as_str().unwrap();
+                let TransactionEnvelope::Tx(tx) =
+                    TransactionEnvelope::from_xdr_base64(envelope, Limits::none()).unwrap()
+                else {
+                    panic!("v1 envelope");
+                };
+                let OperationBody::InvokeHostFunction(host) = &tx.tx.operations[0].body else {
+                    panic!("InvokeHostFunction");
+                };
+                !host.auth.is_empty() == self.gate_signed
+            } else {
+                false
+            };
+            if should_gate {
+                self.arrived.store(true, Ordering::SeqCst);
+                let rx = self.release.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.recv();
+                }
+            }
+            self.inner.respond(request)
+        }
+    }
+
+    let make_gated = |gate_signed: bool| async move {
+        let arrived = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(GatedSimulateRpc {
+                gate_signed,
+                arrived: Arc::clone(&arrived),
+                release: Arc::new(Mutex::new(Some(rx))),
+                inner: PaymentRpc {
+                    network: MethodAnswer::Result(network_result(TESTNET_PASSPHRASE)),
+                    entry_health: None,
+                    health: MethodAnswer::Result(health_result("healthy", LATEST_LEDGER)),
+                    ledgers: None,
+                    first: answer(&[honest_entry()]),
+                    resimulation: Box::new(|_| answer(&[])),
+                    simulate_delay: Duration::ZERO,
+                    network_requests: AtomicUsize::new(0),
+                    health_requests: AtomicUsize::new(0),
+                    ledgers_requests: AtomicUsize::new(0),
+                    received_signed: Arc::new(Mutex::new(Vec::new())),
+                },
+            })
+            .mount(&server)
+            .await;
+        (server, arrived, tx)
+    };
+
+    // 1. Independent 30-second PreSendBudget cap against a 120-second caller
+    //    `identity_deadline`.
+    for (label, advance_secs, expect_ok) in [
+        ("prep cap 30s refuses", 30_u64, false),
+        ("prep cap 29s control succeeds", 29_u64, true),
+    ] {
+        let _hold = ClockHold::new();
+        let (server, arrived, tx) = make_gated(false).await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let signer = CountingSigner::new();
+        let gate_calls = AtomicUsize::new(0);
+        let req = requirements();
+        let start = tokio::time::Instant::now();
+        let mut call = std::pin::pin!(create_payment(
+            &req,
+            &signer,
+            &client,
+            &SorobanCrossCheck::NotRequired,
+            TESTNET_PASSPHRASE,
+            start + Duration::from_secs(120),
+            |_| {
+                gate_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        tokio::select! {
+            biased;
+            res = &mut call => panic!("{label}: finished before release: {res:?}"),
+            () = wait_until(label, || arrived.load(Ordering::SeqCst)) => {}
+        }
+        assert_eq!(tokio::time::Instant::now(), start, "{label}");
+        tx.send(()).unwrap();
+        let_io_run(Duration::from_millis(50)).await;
+        tokio::time::advance(Duration::from_secs(advance_secs)).await;
+        let result = call.await;
+        if expect_ok {
+            assert!(result.is_ok(), "{label}: {result:?}");
+            assert_eq!(
+                signer.address_auth_digests.lock().unwrap().len(),
+                1,
+                "{label}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(X402Error::Deadline)),
+                "{label}: expected Deadline, got {result:?}"
+            );
+            assert_eq!(
+                signer.address_auth_digests.lock().unwrap().len(),
+                0,
+                "{label}"
+            );
+            assert_eq!(gate_calls.load(Ordering::SeqCst), 0, "{label}");
+            assert_eq!(
+                rpc_request_count(&server, "simulateTransaction").await,
+                1,
+                "{label}"
+            );
+        }
+    }
+
+    // 2. Default 60-second post-sign timeout on both `create_payment` and
+    //    `create_payment_with_pre_sign` (send-by is 265s away).
+    for (label, use_pre_sign, advance_secs, expect_ok) in [
+        ("create_payment 60s default refuses", false, 60_u64, false),
+        ("create_payment 59s control succeeds", false, 59_u64, true),
+        (
+            "create_payment_with_pre_sign 60s default refuses",
+            true,
+            60_u64,
+            false,
+        ),
+        (
+            "create_payment_with_pre_sign 59s control succeeds",
+            true,
+            59_u64,
+            true,
+        ),
+    ] {
+        let _hold = ClockHold::new();
+        let (server, arrived, tx) = make_gated(true).await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let signer = CountingSigner::new();
+        let gate_calls = AtomicUsize::new(0);
+        let req = requirements();
+        let start = tokio::time::Instant::now();
+        let result = if use_pre_sign {
+            let mut call = std::pin::pin!(stellar_agent_x402::exact::create_payment_with_pre_sign(
+                &req,
+                &signer,
+                &client,
+                &SorobanCrossCheck::NotRequired,
+                TESTNET_PASSPHRASE,
+                start + GENEROUS_DEADLINE,
+                Some(Box::new(|| Ok(()))),
+                |_| {
+                    gate_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            ));
+            tokio::select! {
+                biased;
+                res = &mut call => panic!("{label}: finished before release: {res:?}"),
+                () = wait_until(label, || arrived.load(Ordering::SeqCst)) => {}
+            }
+            assert_eq!(tokio::time::Instant::now(), start, "{label}");
+            tx.send(()).unwrap();
+            let_io_run(Duration::from_millis(50)).await;
+            tokio::time::advance(Duration::from_secs(advance_secs)).await;
+            call.await
+        } else {
+            let mut call = std::pin::pin!(create_payment(
+                &req,
+                &signer,
+                &client,
+                &SorobanCrossCheck::NotRequired,
+                TESTNET_PASSPHRASE,
+                start + GENEROUS_DEADLINE,
+                |_| {
+                    gate_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            ));
+            tokio::select! {
+                biased;
+                res = &mut call => panic!("{label}: finished before release: {res:?}"),
+                () = wait_until(label, || arrived.load(Ordering::SeqCst)) => {}
+            }
+            assert_eq!(tokio::time::Instant::now(), start, "{label}");
+            tx.send(()).unwrap();
+            let_io_run(Duration::from_millis(50)).await;
+            tokio::time::advance(Duration::from_secs(advance_secs)).await;
+            call.await
+        };
+        assert_eq!(
+            signer.address_auth_digests.lock().unwrap().len(),
+            1,
+            "{label}"
+        );
+        assert_eq!(gate_calls.load(Ordering::SeqCst), 1, "{label}");
+        if expect_ok {
+            assert!(result.is_ok(), "{label}: {result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(X402Error::Deadline)),
+                "{label}: expected Deadline, got {result:?}"
+            );
+        }
+    }
+}
+
+/// If the first signed `simulateTransaction` returns busy (`-32004`) and the
+/// wall clock crosses the fixed `send_by_ms` during the busy response/backoff
+/// while the monotonic post-sign timeout remains open, no second signed
+/// request is sent and the flow refuses with `X402Error::Deadline`. When the
+/// clock stays 1 ms before `send_by_ms`, the busy retry proceeds and succeeds.
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_signed_simulation_busy_retry_cuts_off_at_send_by() {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    struct BusyCutoffRpc {
+        inner: PaymentRpc,
+        signed_attempts: Arc<AtomicUsize>,
+        clock_ms: Arc<AtomicU64>,
+        clock_err: Arc<AtomicBool>,
+        fail_clock: bool,
+        advance_to_ms: u64,
+    }
+    impl Respond for BusyCutoffRpc {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            if body["method"] == "simulateTransaction" {
+                let envelope = body["params"]["transaction"].as_str().unwrap();
+                let TransactionEnvelope::Tx(tx) =
+                    TransactionEnvelope::from_xdr_base64(envelope, Limits::none()).unwrap()
+                else {
+                    panic!("v1 envelope");
+                };
+                let OperationBody::InvokeHostFunction(host) = &tx.tx.operations[0].body else {
+                    panic!("InvokeHostFunction");
+                };
+                if !host.auth.is_empty() {
+                    let attempt = self.signed_attempts.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        if self.fail_clock {
+                            self.clock_err.store(true, Ordering::SeqCst);
+                        } else {
+                            self.clock_ms.store(self.advance_to_ms, Ordering::SeqCst);
+                        }
+                        return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "error": { "code": -32004, "message": "server busy" },
+                        }));
+                    }
+                }
+            }
+            self.inner.respond(request)
+        }
+    }
+
+    // MAX_TIMEOUT_SECONDS = 300 -> expiration = 1060, health = 1000.
+    // Standard testnet (margin = 0): usable_ms = (1060 - 1000) * 5_000 = 300_000 ms.
+    let usable_ms = 300_000_u64;
+    for (label, delta_ms, fail_clock, expect_ok) in [
+        (
+            "wall clock crosses send_by on busy retry",
+            usable_ms,
+            false,
+            false,
+        ),
+        ("wall clock fails on busy retry", 0, true, false),
+        (
+            "wall clock 1ms before send_by allows retry",
+            usable_ms - 1,
+            false,
+            true,
+        ),
+    ] {
+        let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let clock_ms = Arc::new(AtomicU64::new(base_ms));
+        let clock_err = Arc::new(AtomicBool::new(false));
+        let clock_read = Arc::clone(&clock_ms);
+        let clock_err_read = Arc::clone(&clock_err);
+        let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || {
+                if clock_err_read.load(Ordering::SeqCst) {
+                    return Err(
+                        stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                            detail: "busy-retry clock fault".to_owned(),
+                            source: None,
+                        },
+                    );
+                }
+                Ok(clock_read.load(Ordering::SeqCst))
+            }),
+        ));
+
+        let signed_attempts = Arc::new(AtomicUsize::new(0));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(BusyCutoffRpc {
+                signed_attempts: Arc::clone(&signed_attempts),
+                clock_ms: Arc::clone(&clock_ms),
+                clock_err: Arc::clone(&clock_err),
+                fail_clock,
+                advance_to_ms: base_ms + delta_ms,
+                inner: PaymentRpc {
+                    network: MethodAnswer::Result(network_result(TESTNET_PASSPHRASE)),
+                    entry_health: None,
+                    health: MethodAnswer::Result(health_result("healthy", LATEST_LEDGER)),
+                    ledgers: None,
+                    first: answer(&[honest_entry()]),
+                    resimulation: Box::new(|_| answer(&[])),
+                    simulate_delay: Duration::ZERO,
+                    network_requests: AtomicUsize::new(0),
+                    health_requests: AtomicUsize::new(0),
+                    ledgers_requests: AtomicUsize::new(0),
+                    received_signed: Arc::new(Mutex::new(Vec::new())),
+                },
+            })
+            .mount(&server)
+            .await;
+
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let signer = CountingSigner::new();
+        let result = stellar_agent_x402::exact::create_payment_with_pre_sign_and_timeout(
+            &requirements(),
+            &signer,
+            &client,
+            &SorobanCrossCheck::NotRequired,
+            TESTNET_PASSPHRASE,
+            tokio::time::Instant::now() + GENEROUS_DEADLINE,
+            Duration::from_secs(60),
+            None,
+            |_| Ok(()),
+        )
+        .await;
+        if expect_ok {
+            assert!(result.is_ok(), "{label}: {result:?}");
+            assert_eq!(signed_attempts.load(Ordering::SeqCst), 2, "{label}");
+        } else if fail_clock {
+            let err = result.unwrap_err();
+            assert_eq!(err.wire_code(), "wallet.clock_error", "{label}: {err:?}");
+            assert_eq!(
+                signed_attempts.load(Ordering::SeqCst),
+                1,
+                "{label}: no second signed request may be sent after clock fault"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(X402Error::Deadline)),
+                "{label}: expected Deadline, got {result:?}"
+            );
+            assert_eq!(
+                result.unwrap_err().wire_code(),
+                "network.mainnet_authorization_refused",
+                "{label}"
+            );
+            assert_eq!(
+                signed_attempts.load(Ordering::SeqCst),
+                1,
+                "{label}: no second signed request may be sent after send_by"
+            );
+        }
+    }
+}
+
+/// A slow `before_payer_sign` callback that exhausts either the wall-clock
+/// `send_by_ms` or the original monotonic preparation deadline refuses with
+/// `X402Error::Deadline` immediately before signing, producing zero signatures
+/// and zero signed re-simulations.
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn x402_slow_pre_sign_callback_refuses_without_signing() {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    let make_server = || async {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(PaymentRpc {
+                network: MethodAnswer::Result(network_result(TESTNET_PASSPHRASE)),
+                entry_health: None,
+                health: MethodAnswer::Result(health_result("healthy", LATEST_LEDGER)),
+                ledgers: None,
+                first: answer(&[honest_entry()]),
+                resimulation: Box::new(|_| answer(&[])),
+                simulate_delay: Duration::ZERO,
+                network_requests: AtomicUsize::new(0),
+                health_requests: AtomicUsize::new(0),
+                ledgers_requests: AtomicUsize::new(0),
+                received_signed: Arc::new(Mutex::new(Vec::new())),
+            })
+            .mount(&server)
+            .await;
+        server
+    };
+
+    // 1. Callback advances wall clock to send_by_ms or triggers a clock fault
+    //    (monotonic deadline still open).
+    let usable_ms = 300_000_u64;
+    for (label, delta_ms, fail_clock, expect_ok) in [
+        ("callback reaches send_by_ms", usable_ms, false, false),
+        ("callback triggers clock fault", 0, true, false),
+        (
+            "callback before send_by_ms succeeds",
+            usable_ms - 2_000,
+            false,
+            true,
+        ),
+    ] {
+        let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let clock_ms = Arc::new(AtomicU64::new(base_ms));
+        let clock_err = Arc::new(AtomicBool::new(false));
+        let clock_read = Arc::clone(&clock_ms);
+        let clock_err_read = Arc::clone(&clock_err);
+        let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || {
+                if clock_err_read.load(Ordering::SeqCst) {
+                    return Err(
+                        stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                            detail: "pre-sign clock fault".to_owned(),
+                            source: None,
+                        },
+                    );
+                }
+                Ok(clock_read.load(Ordering::SeqCst))
+            }),
+        ));
+        let server = make_server().await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let signer = CountingSigner::new();
+        let gate_calls = AtomicUsize::new(0);
+        let clock_bump = Arc::clone(&clock_ms);
+        let clock_fault = Arc::clone(&clock_err);
+        let result = stellar_agent_x402::exact::create_payment_with_pre_sign(
+            &requirements(),
+            &signer,
+            &client,
+            &SorobanCrossCheck::NotRequired,
+            TESTNET_PASSPHRASE,
+            tokio::time::Instant::now() + GENEROUS_DEADLINE,
+            Some(Box::new(move || {
+                if fail_clock {
+                    clock_fault.store(true, Ordering::SeqCst);
+                } else {
+                    clock_bump.store(base_ms + delta_ms, Ordering::SeqCst);
+                }
+                Ok(())
+            })),
+            |_| {
+                gate_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        if expect_ok {
+            assert!(result.is_ok(), "{label}: {result:?}");
+            assert_eq!(
+                signer.address_auth_digests.lock().unwrap().len(),
+                1,
+                "{label}"
+            );
+        } else {
+            if fail_clock {
+                assert_eq!(
+                    result.unwrap_err().wire_code(),
+                    "wallet.clock_error",
+                    "{label}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(X402Error::Deadline)),
+                    "{label}: expected Deadline, got {result:?}"
+                );
+            }
+            assert_eq!(
+                signer.address_auth_digests.lock().unwrap().len(),
+                0,
+                "{label}: zero signatures"
+            );
+            assert_eq!(
+                signer.other_signing_calls.load(Ordering::SeqCst),
+                0,
+                "{label}"
+            );
+            assert_eq!(gate_calls.load(Ordering::SeqCst), 0, "{label}");
+            assert_eq!(
+                rpc_request_count(&server, "simulateTransaction").await,
+                1,
+                "{label}"
+            );
+        }
+    }
+
+    // 2. Callback sleeps past the original monotonic preparation deadline while
+    //    the wall-clock test clock does not move.
+    {
+        let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || Ok(base_ms)),
+        ));
+        let server = make_server().await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let signer = CountingSigner::new();
+        let gate_calls = AtomicUsize::new(0);
+        let result = stellar_agent_x402::exact::create_payment_with_pre_sign(
+            &requirements(),
+            &signer,
+            &client,
+            &SorobanCrossCheck::NotRequired,
+            TESTNET_PASSPHRASE,
+            tokio::time::Instant::now() + Duration::from_millis(500),
+            Some(Box::new(|| {
+                std::thread::sleep(Duration::from_millis(550));
+                Ok(())
+            })),
+            |_| {
+                gate_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(X402Error::Deadline)),
+            "slow callback past prep_deadline must refuse with Deadline, got {result:?}"
+        );
+        assert_eq!(
+            signer.address_auth_digests.lock().unwrap().len(),
+            0,
+            "zero signatures when callback exhausts prep_deadline"
+        );
+        assert_eq!(signer.other_signing_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(gate_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(rpc_request_count(&server, "simulateTransaction").await, 1);
+    }
 }

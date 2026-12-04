@@ -407,7 +407,8 @@ pub(crate) const IDENTITY_PROBE_READ: &str = "endpoint identity probe";
 pub(crate) const SIGNER_SET_READ: &str = "signer-set read";
 
 /// The bound of the reads before one send: [`PRE_SEND_BUDGET`] from the
-/// instant the first read starts, or `send_by` when that comes first.
+/// instant the first read or [`Self::deadline`] call starts, or `send_by` when
+/// that comes first.
 ///
 /// Each read runs under the earlier of the two instants and receives it as
 /// its own deadline. No read starts at or after it, a read in flight is cut
@@ -415,7 +416,12 @@ pub(crate) const SIGNER_SET_READ: &str = "signer-set read";
 /// that fails at or after the instant refuses as a cut one does. A cut at the
 /// budget's end refuses with [`NetworkError::PreSendTimeout`] naming the read;
 /// a cut at an earlier `send_by` is [`SentByError::Elapsed`].
-pub(crate) struct PreSendBudget {
+///
+/// Non-classic callers (such as x402 payment preparation) read the same
+/// cumulative phase bound through [`Self::deadline`] without polling or
+/// dropping mutating futures.
+#[derive(Debug)]
+pub struct PreSendBudget {
     send_by: Option<tokio::time::Instant>,
     start: BudgetStart,
 }
@@ -430,6 +436,7 @@ enum ReadCut {
 
 /// The instant the first read of a budget starts, from which
 /// [`PRE_SEND_BUDGET`] runs.
+#[derive(Debug)]
 struct BudgetStart(std::sync::OnceLock<tokio::time::Instant>);
 
 impl BudgetStart {
@@ -460,26 +467,31 @@ where
     F: FnOnce(tokio::time::Instant) -> Fut,
     Fut: std::future::Future<Output = Result<T, WalletError>>,
 {
-    if tokio::time::Instant::now() >= end {
-        return Err(ReadElapsed);
-    }
-    let answer = tokio::time::timeout_at(end, step(end)).await;
-    // Tokio polls the read before its deadline timer, so an answer can
-    // complete at the deadline; it is not read.
-    if tokio::time::Instant::now() >= end {
-        return Err(ReadElapsed);
-    }
-    answer.map_err(|_| ReadElapsed)
+    crate::operational::await_before_deadline(end, step(end))
+        .await
+        .ok_or(ReadElapsed)
 }
 
 impl PreSendBudget {
-    /// A budget whose reads also end at `send_by`, when there is one. The
-    /// budget starts with the first read.
-    pub(crate) fn new(send_by: Option<tokio::time::Instant>) -> Self {
+    /// Creates a pre-send budget capped by [`PRE_SEND_BUDGET`] from its first
+    /// use, and also by `send_by` when supplied.
+    #[must_use]
+    pub fn new(send_by: Option<tokio::time::Instant>) -> Self {
         Self {
             send_by,
             start: BudgetStart::new(),
         }
+    }
+
+    /// Returns the cumulative phase deadline: the earlier of
+    /// `start + PRE_SEND_BUDGET` and any caller-supplied `send_by`.
+    ///
+    /// The budget starts lazily on the first call to this method or to an
+    /// internal read, and never resets afterward. This accessor never polls or
+    /// drops any caller future.
+    #[must_use]
+    pub fn deadline(&self) -> tokio::time::Instant {
+        self.end().0
     }
 
     /// The instant the reads end at, and which bound it is.

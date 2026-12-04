@@ -367,7 +367,9 @@ impl Respond for TimeoutRpcResponder {
                 "latestLedger": 1002,
                 "oldestLedger": 1,
             }),
-            _ => serde_json::json!({}),
+            other => {
+                crate::common::operational_result(other).unwrap_or_else(|| serde_json::json!({}))
+            }
         };
 
         ResponseTemplate::new(200)

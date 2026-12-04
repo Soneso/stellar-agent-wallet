@@ -171,7 +171,7 @@ pub(crate) struct ClassicRpc {
     stall: Arc<Mutex<Option<(String, usize, std::time::Duration)>>>,
     /// How many seconds before the request the latest ledger closed.
     close_age_secs: Arc<Mutex<u64>>,
-    close_clock: fn() -> u64,
+    close_clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// How many seconds after the request the latest ledger closed in the
     /// `getHealth` answers; `getLedgers` keeps the unshifted clock.
     health_lead_secs: Arc<Mutex<u64>>,
@@ -206,7 +206,7 @@ impl ClassicRpc {
             counts: Arc::default(),
             stall: Arc::default(),
             close_age_secs: Arc::default(),
-            close_clock: now_secs,
+            close_clock: Arc::new(now_secs),
             health_lead_secs: Arc::default(),
             health_status: Arc::new(Mutex::new("healthy".to_owned())),
             entries_ledger: Arc::new(std::sync::atomic::AtomicU32::new(1001)),
@@ -346,8 +346,11 @@ impl ClassicRpc {
 
     /// Uses the test's clock for readiness ledger close times.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) fn with_close_clock(mut self, clock: fn() -> u64) -> Self {
-        self.close_clock = clock;
+    pub(crate) fn with_close_clock(
+        mut self,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        self.close_clock = Arc::new(clock);
         self
     }
 

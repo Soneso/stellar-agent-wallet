@@ -298,7 +298,7 @@ impl WalletServer {
                 } if *balance_id == id.to_hex72() && *claimant == source
             ) && intent.base().source() == source
         });
-        let (client, target) = match entry.await {
+        let (client, target, readiness_deadline) = match entry.await {
             Ok(entry) => entry,
             Err(answer) => return answer,
         };
@@ -335,6 +335,7 @@ impl WalletServer {
             guard,
             &client,
             &target,
+            readiness_deadline,
             crate::tools::canonical_commit::CanonicalCommit {
                 consumer: stellar_agent_network::mainnet::MainnetConsumer::McpClaim,
                 prepare_tool: "stellar_claim",
@@ -1022,13 +1023,8 @@ impl WalletServer {
         // rebuilt envelope that is signed, and the account views feed the
         // policy gate. A refusal here consumes no nonce, so the caller can
         // correct the endpoint and retry with the same approval.
-        if let Err(e) = self
-            .probe_write_endpoint(
-                &client,
-                tokio::time::Instant::now() + stellar_agent_network::PRE_SEND_BUDGET,
-            )
-            .await
-        {
+        let readiness_deadline = stellar_agent_network::operational::readiness_deadline();
+        if let Err(e) = self.probe_write_endpoint(&client, readiness_deadline).await {
             return Ok(crate::tools::common::endpoint_refusal_result(&e));
         }
 
@@ -1054,13 +1050,23 @@ impl WalletServer {
             Err(result) => return Ok(result),
         };
 
+        // Enforce primary operational readiness after replay lookup and before
+        // any execution account reads, on both mainnet and standard testnet.
+        if let Err(e) = self
+            .check_write_endpoint_ready(&client, readiness_deadline)
+            .await
+        {
+            return Ok(crate::tools::common::endpoint_refusal_result(&e));
+        }
+
         // Read the source for the rebuild sequence and policy's fallback view.
         // A matched floor supplies another observed source read for policy.
-        let account_view = match crate::sequence_floor::fetch_account_with_sequence_catchup(
+        let account_view = match crate::sequence_floor::fetch_account_with_sequence_catchup_within(
             &self.sequence_floor,
             &client,
             &source,
             &[],
+            readiness_deadline,
         )
         .await
         {

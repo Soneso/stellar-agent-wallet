@@ -136,6 +136,29 @@ const TEST_AUDIT_KEY_BYTES: [u8; 32] = [0x37_u8; 32];
 /// directories are left for the OS temp-directory cleanup policy.
 static TEST_AUDIT_LOG_DIRS: Mutex<Vec<(Arc<keyring_core::CredentialStore>, tempfile::TempDir)>> =
     Mutex::new(Vec::new());
+static TEST_AUDIT_PROFILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn evict_stale_audit_writers() {
+    let stale: Vec<String> = {
+        let mut profiles = TEST_AUDIT_PROFILES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *profiles)
+    };
+    for name in stale {
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(&name);
+    }
+}
+
+fn track_audit_profile(profile: &stellar_agent_core::profile::schema::Profile) {
+    let name = stellar_agent_core::profile::name::profile_name_for_approval(profile);
+    let mut profiles = TEST_AUDIT_PROFILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !profiles.contains(&name) {
+        profiles.push(name);
+    }
+}
 
 /// Redirects `profile.audit_log_path` into the audit log directory of the
 /// current mock keyring and seeds a fixed 32-byte audit chain-root HMAC key at
@@ -183,11 +206,13 @@ pub fn install_test_audit_key(profile: &mut stellar_agent_core::profile::schema:
         .last()
         .is_some_and(|(current, _)| Arc::ptr_eq(current, &store));
     if !same_store {
+        evict_stale_audit_writers();
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(
             &stellar_agent_core::profile::name::profile_name_for_approval(profile),
         );
         dirs.push((store, tempfile::tempdir().expect("tempdir for audit log")));
     }
+    track_audit_profile(profile);
     let (_, dir) = dirs.last().expect("a current audit log directory");
     profile.audit_log_path = dir
         .path()
@@ -230,6 +255,7 @@ pub fn install_test_audit_key_for(
         .last()
         .is_some_and(|(current, _)| Arc::ptr_eq(current, &store));
     if !same_store {
+        evict_stale_audit_writers();
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(
             &stellar_agent_core::profile::name::profile_name_for_approval(profile),
         );
@@ -237,6 +263,7 @@ pub fn install_test_audit_key_for(
             .unwrap_or_else(|e| panic!("case {case_label}: tempdir for audit log: {e}"));
         dirs.push((store, dir));
     }
+    track_audit_profile(profile);
     let (_, dir) = dirs
         .last()
         .unwrap_or_else(|| panic!("case {case_label}: a current audit log directory"));

@@ -599,6 +599,8 @@ pub struct CanonicalRebuild {
     pub max_time_s: u64,
     /// The oracle outcome bound to the rebuilt envelope.
     pub cross_check: crate::cross_check::CrossCheckOutcome,
+    /// The primary operational readiness report observed during the rebuild.
+    pub report: crate::operational::OperationalReport,
 }
 
 /// The deadline, in Unix seconds, of a canonical envelope built at `now_ms`
@@ -643,7 +645,7 @@ pub async fn rebuild_canonical(
     use stellar_agent_core::cross_check::CrossCheckValue;
     use stellar_agent_core::error::DerivedFee;
     let intent = request.intent;
-    crate::operational::operational_check(request.client, request.deadline).await?;
+    let report = crate::operational::operational_check(request.client, request.deadline).await?;
     let account = crate::operational::read_within_readiness_deadline(
         request.deadline,
         crate::account::fetch_account(request.client, intent.base().source(), &[]),
@@ -734,6 +736,7 @@ pub async fn rebuild_canonical(
         fee_per_op_stroops: fee,
         max_time_s,
         cross_check,
+        report,
     })
 }
 

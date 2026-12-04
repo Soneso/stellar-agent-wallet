@@ -414,11 +414,14 @@ commit actions. See `references/toolsets-feature.md`.
   - `network.envelope_signature_unverifiable`: a signature does not verify.
   - `network.envelope_unsigned`: a required signature set is empty.
 
-  `network.endpoint_not_ready` reports an endpoint that is not healthy or whose
-  latest ledger closed more than 60 seconds from the host clock. The classic MCP
-  prepare tools and the CLI `pay`, `claim`, sponsored `accounts create`, and
-  `trustline` verbs check this before they sign, so nothing was sent. Report
-  the reason to the operator; do not switch to a different endpoint on your own.
+  `network.endpoint_not_ready` reports an endpoint that is not healthy, failed a
+  bounded ledger read, or whose latest ledger closed more than 60 seconds from
+  the host clock. Classic MCP prepares and commits, CLI `pay`, `claim`,
+  sponsored `accounts create`, and `trustline`, and both x402 payment tools
+  check this before operating reads, SEP-10/admission, and signing (and
+  protected/mainnet x402 can also return it on an in-budget post-sign headroom
+  read error before transmission or exposure). Report the reason to the
+  operator; do not switch to a different endpoint on your own.
 
   `network.witness_unavailable` separately reports an unavailable required oracle
   witness for all four classic MCP commits and CLI `pay`, `claim`, sponsored

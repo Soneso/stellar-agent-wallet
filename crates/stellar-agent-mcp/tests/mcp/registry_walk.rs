@@ -1331,7 +1331,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             "mainnet_authority(",
             "audit_readiness(",
             "x402_mainnet_signing_handle(",
-            "create_payment_authorized(",
+            "create_payment_with_timeout(",
         ],
     );
     assert_calls_in_order(
@@ -1343,7 +1343,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             "audit_readiness(",
             ".verify_x402_counterparty_authorized(",
             "x402_mainnet_signing_handle(",
-            "create_payment_authorized(",
+            "create_payment_with_timeout(",
         ],
     );
     assert_calls_in_order(

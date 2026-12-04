@@ -33,8 +33,11 @@
 //!   the x402 `network` field and the profile passphrase is a hard error.
 //! - The payment requirements are validated in full before the dispatch gate,
 //!   so invalid requirements never reach the spending window.
-//! - One RPC client serves the payment. Its first request is the endpoint
-//!   identity check, under the profile's `submit_timeout_seconds`.
+//! - One lazily built RPC client serves the entire payment (W-payee check,
+//!   payer reads, entry readiness, and library requests). Its preparation work
+//!   uses the shared 30-second pre-send readiness budget (never the profile's
+//!   `submit_timeout_seconds`); the profile's `submit_timeout_seconds` bounds
+//!   signed re-simulation alongside the fixed send-by bound.
 //! - Before the signer is read, the cross-check rule decides from the
 //!   transfer amount, in the asset's atomic units, and the profile's
 //!   thresholds and oracle whether the payment needs the independent-RPC
@@ -257,8 +260,13 @@ impl WalletServer {
         name = "stellar_x402_create_payment",
         description = "Construct and sign an x402 v2 PAYMENT-SIGNATURE payload for the Exact Stellar scheme. \
                        Accepts a PaymentRequirements object (base64 PAYMENT-REQUIRED header or raw JSON), \
-                       validates, simulates, obtains the cross-check witness, signs the SAC \
-                       transfer auth-entry, re-simulates, and returns { paymentSignature: string, \
+                       runs local checks, oracle preparation, and signer load, enforces primary endpoint \
+                       identity, payee protocol, and operational readiness before window admission, \
+                       reads account inputs and runs bounded unsigned simulation under the fixed \
+                       30-second preparation budget, obtains the cross-check witness, signs the SAC \
+                       transfer auth-entry, runs bounded signed re-simulation under the profile submit \
+                       timeout and fixed send-by bound, checks the wall-clock bound at release, and \
+                       returns { paymentSignature: string, \
                        payer: string, asset: string, amount: string, payTo: string, \
                        network: string, cross_check: object }. \
                        When policy requires approval, the first call returns an approval block \
@@ -288,7 +296,9 @@ impl WalletServer {
             x402_approval_callback, x402_protocol_refusal,
         };
         use stellar_agent_network::keyring::enrolled_keyring_signer;
-        use stellar_agent_x402::exact::{create_payment_with_pre_sign, validate_requirements};
+        use stellar_agent_x402::exact::{
+            create_payment_with_pre_sign_and_timeout, validate_requirements,
+        };
 
         if self.context.chain_id.is_mainnet() {
             let guard = match self.mainnet_write_admission(
@@ -330,10 +340,14 @@ impl WalletServer {
             Ok(amount) => amount,
             Err(ref err) => return Ok(x402_error_to_tool_result(err)),
         };
+        let mut primary =
+            crate::tools::common::LazyPrimaryClient::new(|| self.context.primary_client());
+        let mut early_deadline = crate::tools::common::LazyReadinessDeadline::new();
         if let Err(result) = crate::tools::common::check_x402_payee_protocol(
             &requirements.pay_to,
             &self.profile,
-            || self.context.primary_client(),
+            &mut primary,
+            &mut early_deadline,
         )
         .await
         {
@@ -554,19 +568,33 @@ impl WalletServer {
         };
 
         // ── One RPC client for the payment, from the active profile ──────────
-        // The URL is operator-controlled, never facilitator-supplied. Every
-        // request of the payment goes to this client, and `create_payment`
-        // makes the endpoint identity check its first request. The witness
-        // requests go to the oracle client prepared above.
-        let client = match self.context.primary_client() {
+        // Reuses the client built for a W-payee probe (if any) or constructs it
+        // lazily here after local/oracle/signer checks. Every primary RPC of
+        // this payment goes through this client.
+        let client = match primary.get() {
             Ok(client) => client,
             Err(err) => return Ok(crate::tools::common::endpoint_refusal_result(&err)),
         };
         let profile_passphrase = self.context.network_passphrase();
 
+        // Enforce primary identity, W-payee protocol, and operational readiness
+        // BEFORE shared-window admission so an unready or incompatible endpoint
+        // records no authorization and spends no window budget.
+        let entry_deadline = early_deadline.get();
+        if let Err(result) = crate::tools::common::check_x402_entry_ready(
+            self,
+            client,
+            &requirements.pay_to,
+            entry_deadline,
+        )
+        .await
+        {
+            return Ok(result);
+        }
+
         let payer_address = account.to_owned();
 
-        // ── Dispatch to stellar_agent_x402::create_payment ───────────────────
+        // ── Dispatch to stellar_agent_x402::create_payment_with_pre_sign_and_timeout ─
         let signer: Arc<dyn stellar_agent_network::signing::Signer + Send + Sync> =
             Arc::new(X402CheckedSigner {
                 inner: signer_handle,
@@ -575,9 +603,9 @@ impl WalletServer {
                 refusal: &approval_refusal,
             });
 
-        // Shared-window admission precedes signing and the signed RPC
-        // re-simulation. A failure after it, an endpoint identity refusal
-        // included, keeps the admitted spend.
+        // Shared-window admission follows entry readiness and precedes signing
+        // and the signed RPC re-simulation. A failure after admission keeps
+        // the admitted spend.
         if let Err(refusal) = crate::tools::x402_create_payment::record_x402_authorization(
             self,
             "stellar_x402_create_payment",
@@ -604,19 +632,18 @@ impl WalletServer {
                     governing_ttl_ms: proof.governing_ttl_ms,
                 });
         }
-        // The identity check runs under the profile's submit timeout, resolved
-        // here; the requirement's `maxTimeoutSeconds` bounds the signed
-        // authorization, never this deadline. Admission above stays when the
-        // check refuses.
-        let identity_deadline =
-            tokio::time::Instant::now() + crate::tools::common::submit_timeout(&self.profile);
-        let created = create_payment_with_pre_sign(
+        // Preparation uses the fixed 30-second readiness budget (never the
+        // profile submit timeout); `submit_timeout` bounds the post-sign phase.
+        let prep_deadline = stellar_agent_network::operational::readiness_deadline();
+        let submit_timeout = crate::tools::common::submit_timeout(&self.profile);
+        let created = create_payment_with_pre_sign_and_timeout(
             &requirements,
             signer.as_ref(),
-            &client,
+            client,
             &cross_check,
             profile_passphrase,
-            identity_deadline,
+            prep_deadline,
+            submit_timeout,
             x402_approval_callback(self, &approval_proof, &approval_refusal),
             |authorization| audit.before_transmit(authorization),
         )
@@ -643,9 +670,12 @@ impl WalletServer {
                     return Ok(crate::tools::common::endpoint_refusal_result(refusal));
                 }
                 // A cross-check refusal precedes the transmit gate, so no row
-                // is written; the fallback below carries its own code and
-                // text, as `X402Error::CrossCheck` answers its wallet error's.
+                // is written; readiness, deadline, and margin errors preserve
+                // their typed wire codes and record withholding if post-gate.
                 audit.record_withheld(X402Failure::CreatePayment(err));
+                if let stellar_agent_x402::X402Error::Readiness(refusal) = err {
+                    return Ok(crate::tools::common::endpoint_refusal_result(refusal));
+                }
                 return Ok(x402_error_to_tool_result(err));
             }
         };
@@ -675,8 +705,7 @@ impl WalletServer {
         use stellar_agent_core::approval::subject::approval_subject_x402;
         use stellar_agent_network::mainnet::authority::{AuthorityRefusal, MainnetAuthority};
         use stellar_agent_x402::exact::{
-            X402MainnetProofs, create_payment_authorized, intent_digest, payment_root,
-            validate_requirements_for_payment,
+            X402MainnetProofs, intent_digest, payment_root, validate_requirements_for_payment,
         };
         let profile = guard.context.profile();
         let name = guard.context.profile_name();
@@ -691,11 +720,16 @@ impl WalletServer {
             Ok(amount) => amount,
             Err(error) => return Ok(x402_error_to_tool_result(&error)),
         };
-        if let Err(result) =
-            crate::tools::common::check_x402_payee_protocol(&requirements.pay_to, profile, || {
-                guard.context.primary_client()
-            })
-            .await
+        let mut primary =
+            crate::tools::common::LazyPrimaryClient::new(|| guard.context.primary_client());
+        let mut early_deadline = crate::tools::common::LazyReadinessDeadline::new();
+        if let Err(result) = crate::tools::common::check_x402_payee_protocol(
+            &requirements.pay_to,
+            profile,
+            &mut primary,
+            &mut early_deadline,
+        )
+        .await
         {
             return Ok(result);
         }
@@ -764,7 +798,8 @@ impl WalletServer {
         let audit_leg = ValueLegRecord::from(&x402_value_leg(&requirements, amount));
         let payer_view = match self
             .x402_payer_view(
-                || guard.context.primary_client(),
+                &mut primary,
+                &mut early_deadline,
                 &payer,
                 "stellar_x402_create_payment",
             )
@@ -900,19 +935,28 @@ impl WalletServer {
             Some(link) => proofs.with_operation(link),
             None => proofs,
         };
-        let created = create_payment_authorized(
-            &requirements,
-            stellar_agent_network::mainnet::MainnetConsumer::X402Create,
-            proofs,
-            CrossCheckValue::Amount {
-                asset: &asset,
-                base_units: amount,
-            },
-            tokio::time::Instant::now() + crate::tools::common::submit_timeout(profile),
-            |authorization| audit.before_transmit(authorization),
-            steps.hooks(),
-        )
-        .await;
+        let client = match primary.get() {
+            Ok(client) => client,
+            Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
+        };
+        let created = proofs
+            .create_payment_with_timeout(
+                client,
+                &requirements,
+                stellar_agent_network::mainnet::MainnetConsumer::X402Create,
+                CrossCheckValue::Amount {
+                    asset: &asset,
+                    base_units: amount,
+                },
+                early_deadline.get(),
+                crate::tools::common::submit_timeout(profile),
+                |authorization| audit.before_transmit(authorization),
+                |authorization_id, send_by_ms| {
+                    steps.before_sign_with_bound(authorization_id, send_by_ms)
+                },
+                steps.expose_hook(),
+            )
+            .await;
         let created = match created {
             Ok(created) => created,
             Err(error) => {
@@ -939,6 +983,8 @@ impl WalletServer {
                 ));
             }
         };
+        // Copy the fixed wall-clock send-by bound before moving authorization.
+        let send_by_ms = created.send_by_ms;
         let id = created.authorization.id();
         let withhold = |failure: ReleaseFailure| {
             let decision = release_decision(failure);
@@ -965,6 +1011,15 @@ impl WalletServer {
                 ));
             }
         };
+        // Wall-clock release check #1 (before child consumption; no ledger RPC).
+        if let Err(result) = Self::enforce_x402_release_send_by(
+            send_by_ms,
+            ReleaseFailure::DeadlineBeforeConsume,
+            withhold,
+            |error, withheld| mainnet_x402_error(error, withheld, audit.transmitted_ledger()),
+        ) {
+            return Ok(result);
+        }
         let envelope = &created.payment.payload.payload.transaction;
         if let Err(error) = stellar_agent_network::mainnet::resolve::consume_soroban_submit(
             guard.context,
@@ -1003,8 +1058,45 @@ impl WalletServer {
                 ));
             }
         }
+        // Wall-clock release check #2 (final handoff after terminal approval;
+        // child is already consumed, so no child invalidation and no ledger RPC).
+        if let Err(result) = Self::enforce_x402_release_send_by(
+            send_by_ms,
+            ReleaseFailure::DeadlineAfterConsume,
+            withhold,
+            |error, withheld| mainnet_x402_error(error, withheld, audit.transmitted_ledger()),
+        ) {
+            return Ok(result);
+        }
         steps.released();
         Ok(response)
+    }
+
+    /// Checks the fixed wall-clock `send_by_ms` bound before payload release
+    /// without issuing any ledger RPC.
+    ///
+    /// On a wallet-clock error or once `now_ms >= send_by_ms`, runs
+    /// `withhold(failure)` and renders the withheld response via `render`.
+    pub(super) fn enforce_x402_release_send_by(
+        send_by_ms: u64,
+        failure: ReleaseFailure,
+        withhold: impl FnOnce(ReleaseFailure) -> &'static str,
+        render: impl FnOnce(&stellar_agent_x402::X402Error, &'static str) -> CallToolResult,
+    ) -> Result<(), CallToolResult> {
+        let now_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now_ms) => now_ms,
+            Err(error) => {
+                let withheld = withhold(failure);
+                let error = stellar_agent_x402::X402Error::Readiness(error);
+                return Err(render(&error, withheld));
+            }
+        };
+        if now_ms >= send_by_ms {
+            let withheld = withhold(failure);
+            let error = stellar_agent_x402::X402Error::Deadline;
+            return Err(render(&error, withheld));
+        }
+        Ok(())
     }
 }
 
@@ -1484,11 +1576,17 @@ pub(super) fn approval_response(view: &ApprovalView<'_>) -> CallToolResult {
 pub(super) enum ReleaseFailure {
     /// The payload could not be encoded as the `PAYMENT-SIGNATURE` value.
     Encoding,
+    /// The fixed send-by bound elapsed (or the wall clock failed) before the
+    /// child release authorization was consumed.
+    DeadlineBeforeConsume,
     /// The release consumption of the child authorization refused.
     ReleaseConsume,
     /// The pending approval could not be tombstoned after the release
     /// consumption.
     TerminalApproval,
+    /// The fixed send-by bound elapsed (or the wall clock failed) at final
+    /// handoff after the child authorization was already consumed.
+    DeadlineAfterConsume,
 }
 
 /// What the handler does for a [`ReleaseFailure`]; it returns no payload in
@@ -1521,6 +1619,11 @@ pub(super) fn release_decision(failure: ReleaseFailure) -> ReleaseDecision {
             withheld: X402Failure::Encoding,
             withheld_at: "at payload encoding",
         },
+        ReleaseFailure::DeadlineBeforeConsume => ReleaseDecision {
+            cleanup: Some(InvalidationStage::PayloadReleaseRefused),
+            withheld: X402Failure::PayloadRelease,
+            withheld_at: "at payload release",
+        },
         ReleaseFailure::ReleaseConsume => ReleaseDecision {
             cleanup: Some(InvalidationStage::PayloadReleaseRefused),
             withheld: X402Failure::PayloadRelease,
@@ -1530,6 +1633,11 @@ pub(super) fn release_decision(failure: ReleaseFailure) -> ReleaseDecision {
             cleanup: None,
             withheld: X402Failure::TerminalApproval,
             withheld_at: "at terminal approval",
+        },
+        ReleaseFailure::DeadlineAfterConsume => ReleaseDecision {
+            cleanup: None,
+            withheld: X402Failure::PayloadRelease,
+            withheld_at: "at payload release",
         },
     }
 }
@@ -2025,6 +2133,9 @@ fn classify_x402_error(err: &stellar_agent_x402::X402Error) -> &'static str {
         X402Error::TransmitGateRefused { .. } => "transmit_gate_refused",
         X402Error::EndpointIdentity(_) => "endpoint_identity",
         X402Error::CrossCheck(_) => "cross_check",
+        X402Error::Readiness(_) => "readiness",
+        X402Error::Deadline => "deadline",
+        X402Error::Margin => "margin",
         _ => "x402_error",
     }
 }
@@ -2102,9 +2213,23 @@ pub(super) mod approval_tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
-        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        let mut fixture = crate::tools::message_signing_tests::Fixture::new();
         fixture.seed_signer();
         fixture.seed_audit();
+        let mock = MockServer::start().await;
+        fixture.profile.rpc_url = mock.uri();
+        let public = stellar_strkey::ed25519::PublicKey::from_string(&fixture.account).unwrap();
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(Rpc {
+                payer: stellar_xdr::ScAddress::Account(stellar_xdr::AccountId(
+                    stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(public.0)),
+                )),
+                clock: Arc::new(AtomicU64::new(0)),
+                health_expiry: Arc::new(AtomicU64::new(0)),
+                simulations: Arc::new(AtomicUsize::new(0)),
+            })
+            .mount(&mock)
+            .await;
         let mut server = fixture.server();
         server.policy_engine = super::tests::make_require_approval_server().policy_engine;
         server.set_approval_dir_for_test(fixture.dir.path().join("approvals"));
@@ -2139,6 +2264,10 @@ pub(super) mod approval_tests {
             .clone();
         assert!(matches!(entry.kind, ApprovalKind::X402Payment { .. }));
         assert!(entry.attestation_blob_b64.is_some());
+        assert!(
+            !server.window_store.exists(),
+            "SEP-10 identity failure must not admit or debit the shared window"
+        );
     }
 
     struct FailingClock;
@@ -2287,11 +2416,29 @@ pub(super) mod approval_tests {
                     json!({"passphrase":"Test SDF Network ; September 2015","protocolVersion":30})
                 }
                 "getHealth" => {
+                    // Only advance the test clock after the first unsigned
+                    // simulation so entry readiness leaves the clock alone and
+                    // expiration occurs before the approval preparation callback.
                     let expiry = self.health_expiry.load(Ordering::SeqCst);
-                    if expiry != 0 {
+                    if expiry != 0 && self.simulations.load(Ordering::SeqCst) >= 1 {
                         self.clock.store(expiry, Ordering::SeqCst);
                     }
                     json!({"status":"healthy","latestLedger":1000,"oldestLedger":1,"ledgerRetentionWindow":17280})
+                }
+                "getLedgers" => {
+                    let close_time = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        .saturating_sub(2);
+                    json!({
+                        "latestLedger": 1000,
+                        "latestLedgerCloseTime": close_time.to_string(),
+                        "oldestLedger": 1,
+                        "oldestLedgerCloseTime": 1,
+                        "cursor": "1000",
+                        "ledgers": [],
+                    })
                 }
                 "simulateTransaction" => {
                     self.simulations.fetch_add(1, Ordering::SeqCst);
@@ -3999,6 +4146,12 @@ mod tests {
                 "at payload encoding",
             ),
             (
+                ReleaseFailure::DeadlineBeforeConsume,
+                Some(InvalidationStage::PayloadReleaseRefused),
+                "payload_release",
+                "at payload release",
+            ),
+            (
                 ReleaseFailure::ReleaseConsume,
                 Some(InvalidationStage::PayloadReleaseRefused),
                 "payload_release",
@@ -4009,6 +4162,12 @@ mod tests {
                 None,
                 "terminal_approval",
                 "at terminal approval",
+            ),
+            (
+                ReleaseFailure::DeadlineAfterConsume,
+                None,
+                "payload_release",
+                "at payload release",
             ),
         ] {
             let decision = release_decision(failure);
@@ -4154,6 +4313,7 @@ mod tests {
             "network.mainnet_authorization_refused",
             "payment withheld after intent authorization: ",
         )];
+        let deadline_err = stellar_agent_x402::X402Error::Deadline;
         for (failure, error, code) in [
             (
                 ReleaseFailure::Encoding,
@@ -4161,8 +4321,18 @@ mod tests {
                 "x402.transaction_build_failed",
             ),
             (
+                ReleaseFailure::DeadlineBeforeConsume,
+                &deadline_err,
+                "network.mainnet_authorization_refused",
+            ),
+            (
                 ReleaseFailure::ReleaseConsume,
                 &refused,
+                "network.mainnet_authorization_refused",
+            ),
+            (
+                ReleaseFailure::DeadlineAfterConsume,
+                &deadline_err,
                 "network.mainnet_authorization_refused",
             ),
         ] {
@@ -4800,7 +4970,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             crate::tools::common::assert_business_envelope(&result).0,
-            "network.rpc_unreachable"
+            "network.endpoint_identity_unavailable"
         );
         assert!(!approvals(&f).exists());
         drop(f);

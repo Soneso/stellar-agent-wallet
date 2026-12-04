@@ -300,8 +300,11 @@ A call refused before its submission is reserved or its authorization is
 recorded does not count either.
 A recorded x402 or MPP authorization stays counted when a later step fails,
 such as signing or delivering the credential.
-For testnet x402 that includes a refused endpoint identity check. On mainnet
-the endpoint identity check runs before the intent is minted.
+For testnet x402, initial primary endpoint identity, W-payee protocol, readiness,
+and SEP-10 checks precede admission and consume no window budget on refusal; a
+later post-admission identity, readiness, or simulation refusal retains admitted
+spend. On mainnet, primary endpoint identity and readiness run before SEP-10 and
+before the intent is minted.
 A sent submission keeps counting after an endpoint report alone, including a failure on chain or a refusal at the send.
 Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
 A reported ledger close time alone never backdates that horizon or releases spending.

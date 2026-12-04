@@ -485,7 +485,7 @@ impl WalletServer {
                 stellar_agent_core::approval::IntentPayload::Trustline { .. }
             ) && intent.base().source() == args.from
         });
-        let (client, target) = match entry.await {
+        let (client, target, readiness_deadline) = match entry.await {
             Ok(entry) => entry,
             Err(answer) => return answer,
         };
@@ -512,6 +512,7 @@ impl WalletServer {
             guard,
             &client,
             &target,
+            readiness_deadline,
             crate::tools::canonical_commit::CanonicalCommit {
                 consumer: stellar_agent_network::mainnet::MainnetConsumer::McpTrustline,
                 prepare_tool: "stellar_trustline",
@@ -1446,13 +1447,8 @@ impl WalletServer {
         // rebuilt envelope that is signed, and the account views feed the
         // policy gate. A refusal here consumes no nonce, so the caller can
         // correct the endpoint and retry with the same approval.
-        if let Err(e) = self
-            .probe_write_endpoint(
-                &client,
-                tokio::time::Instant::now() + stellar_agent_network::PRE_SEND_BUDGET,
-            )
-            .await
-        {
+        let readiness_deadline = stellar_agent_network::operational::readiness_deadline();
+        if let Err(e) = self.probe_write_endpoint(&client, readiness_deadline).await {
             return Ok(crate::tools::common::endpoint_refusal_result(&e));
         }
 
@@ -1478,26 +1474,37 @@ impl WalletServer {
             Err(result) => return Ok(result),
         };
 
-        let requested = Asset::trustline_request(&auth_asset_code, &auth_asset_issuer);
-        let source_account_view = match crate::sequence_floor::fetch_account_with_sequence_catchup(
-            &self.sequence_floor,
-            &client,
-            &args.from,
-            &requested,
-        )
-        .await
+        // Enforce primary operational readiness after replay lookup and before
+        // any execution account reads, on both mainnet and standard testnet.
+        if let Err(e) = self
+            .check_write_endpoint_ready(&client, readiness_deadline)
+            .await
         {
-            Ok(v) => v,
-            Err(err) => {
-                let envelope = redacted_wallet_error_envelope(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
-        };
+            return Ok(crate::tools::common::endpoint_refusal_result(&e));
+        }
+
+        let requested = Asset::trustline_request(&auth_asset_code, &auth_asset_issuer);
+        let source_account_view =
+            match crate::sequence_floor::fetch_account_with_sequence_catchup_within(
+                &self.sequence_floor,
+                &client,
+                &args.from,
+                &requested,
+                readiness_deadline,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let envelope = redacted_wallet_error_envelope(&err);
+                    let json = envelope
+                        .to_json_pretty()
+                        .unwrap_or_else(|_| String::from("{}"));
+                    let mut result = CallToolResult::success(vec![Content::text(json)]);
+                    result.is_error = Some(true);
+                    return Ok(result);
+                }
+            };
         let source_sequence = source_account_view.sequence_number;
 
         // ── Dispatch gate (authoritative args + source account_view) ──────────
