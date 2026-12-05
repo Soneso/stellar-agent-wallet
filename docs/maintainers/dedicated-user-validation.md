@@ -49,7 +49,12 @@ A complete JSON object with top-level boolean `"ok": true` and a 64-hex `data.tx
 The paste stops at a complete JSON value or 200 lines; invalid or truncated JSON remains incomplete at that bound.
 The `initialize` request is the only request a script sends to an MCP server.
 Its response must be a complete JSON object with top-level numeric ID 1, a `result` member, and no top-level `error`.
-On exit or interruption, the collector closes its server's input, waits, sends TERM if needed, and escalates to KILL after a second timeout before joining the child.
+On exit or interruption, the collector closes its server's input and waits up to five seconds for both the sudo monitor (`ps -p`) and wallet server (`pgrep`).
+It calls `wait` only after `ps` shows the monitor gone.
+A timeout records `server end: running`; the process-refusal and mcp-stdio observations assess it as failed.
+The operator cannot signal root sudo or the wallet account, so the collector sends neither TERM nor KILL to these processes.
+It prints a root `pkill -TERM` command matching the installed wallet server and the sudo monitor PID to inspect with `ps`.
+If TERM fails, root must send KILL to the remaining processes; the collector returns without waiting for them or retrying the join on exit.
 Signed-upgrade evidence requires valid SHA-256 measurements before and after the upgrade; missing or invalid digests leave the observation incomplete.
 
 A wrapper step keeps standard output and standard error in memory; its entry records the command, the exit code, the refusal line, native error codes, and the signs of a missing command, verb, or option.

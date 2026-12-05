@@ -361,7 +361,10 @@ STUB
     # entry line; plain, an entry line without the + mark; garbled, an
     # entry line outside the grammar; empty, no output; fail, the listing
     # and exit 1. "."
-    # is the current directory. An unmarked path meets the real ls
+    # is the current directory. A marked form keeps only the type and the
+    # nine permission characters of the real listing, the first ten, so a
+    # marker that the host's ls appends for the path (@, +, or .) does not
+    # change the form. An unmarked path meets the real ls
     # on a macOS host and a listing without entries on a Linux host, whose
     # ls has no -e. Bootstrap reads it from its own stub directory.
     stub_header "$STUBS/ls" ls
@@ -374,12 +377,17 @@ if [ -z "$form" ] && [ "$HOST_PLATFORM" = macos ]; then
   exec /bin/ls "$@"
 fi
 listing=$(/bin/ls -ld "$path") || exit 1
-mode=${listing%% *}
+mode=${listing:0:10}
 rest=${listing#* }
 case "$form" in
   '') printf '%s\n' "$listing" ;;
   deny) printf '%s+ %s\n 0: group:everyone deny delete\n' "$mode" "$rest" ;;
   allow) printf '%s+ %s\n 0: group:everyone deny delete\n 1: group:staff allow read\n' "$mode" "$rest" ;;
+  xattr) printf '%s@ %s\n' "$mode" "$rest" ;;
+  deny-xattr) printf '%s@ %s\n 0: group:everyone deny delete\n' "$mode" "$rest" ;;
+  allow-xattr) printf '%s@ %s\n 0: group:everyone allow read\n' "$mode" "$rest" ;;
+  garbled-xattr) printf '%s@ %s\n unreadable entry\n' "$mode" "$rest" ;;
+  fail-xattr) printf '%s@ %s\n 0: group:everyone deny delete\n' "$mode" "$rest"; exit 1 ;;
   inherited) printf '%s+ %s\n 0: user:other inherited allow read,file_inherit\n' "$mode" "$rest" ;;
   unreadable) printf '%s+ %s\n' "$mode" "$rest" ;;
   plain) printf '%s %s\n 0: group:everyone deny delete\n' "$mode" "$rest" ;;
@@ -643,7 +651,9 @@ clear_native_acl() {
 # Linux a masked named user (access) or group (group), a mask alone
 # (mask), and default entries (default), each leaving the stat mode as it
 # was; on macOS one deny entry (deny) and an allow entry after a deny
-# entry (allow). Every other form, and every form of the other rendering,
+# entry (allow). The -xattr forms add an extended attribute alongside
+# the named entry, and xattr adds the attribute alone.
+# Every other form, and every form of the other rendering,
 # is a mark in the acl state file for the ls or getfacl stub.
 set_acl() {
   local native=yes
@@ -655,6 +665,9 @@ set_acl() {
       linux/default) setfacl -d -m "u::rwx" "$2" ;;
       macos/deny) chmod +a "everyone deny delete" "$2" ;;
       macos/allow) chmod +a "everyone deny delete" "$2" && chmod +a "everyone allow read" "$2" ;;
+      macos/xattr) xattr -w com.stellar.deploy-test value "$2" ;;
+      macos/deny-xattr) chmod +a "everyone deny delete" "$2" && xattr -w com.stellar.deploy-test value "$2" ;;
+      macos/allow-xattr) chmod +a "everyone allow read" "$2" && xattr -w com.stellar.deploy-test value "$2" ;;
       *) native=no ;;
     esac || fail "$P the host could not put the $1 access control form on $2"
     [ "$native" = no ] || return 0
@@ -666,6 +679,9 @@ set_acl() {
 clear_acl() {
   if [ "$P" = "$HOST_PLATFORM" ]; then
     clear_native_acl "$1"
+    if [ "$P" = macos ]; then
+      xattr -d com.stellar.deploy-test "$1" 2>/dev/null || true
+    fi
   fi
   : >"$STATE/acl"
 }
@@ -3131,7 +3147,7 @@ refusing_acl_forms() {
   case "$P/$1" in
     linux/directory) echo "access group mask default" ;;
     linux/file) echo "access group mask" ;;
-    macos/*) echo "allow inherited" ;;
+    macos/*) echo "allow inherited allow-xattr" ;;
   esac
 }
 
@@ -3178,11 +3194,13 @@ case_private_path_drift_all_wrappers() {
         clear_acl "$path"
       done
       if [ "$P" = macos ]; then
-        # A deny entry only removes rights.
-        set_acl deny "$path"
-        run cli-launch profile show
-        [ "$RC" -eq 0 ] || fail "$P a deny entry on $name refused: $ERR"
-        clear_acl "$path"
+        # Extended attributes can hide the ACL marker in ls's mode field.
+        for form in deny deny-xattr xattr; do
+          set_acl "$form" "$path"
+          run cli-launch profile show
+          [ "$RC" -eq 0 ] || fail "$P $form on $name refused: $ERR"
+          clear_acl "$path"
+        done
       fi
     done
     run cli-launch profile show
@@ -3214,7 +3232,11 @@ case_acl_inspection_error_refuses() {
         done
         : >"$WORK/getfacl-target"
       else
-        for form in fail empty unreadable plain garbled; do
+        for form in fail empty unreadable plain garbled fail-xattr garbled-xattr; do
+          # On a macOS host the path also carries an extended attribute, as
+          # a file does on a host that tags new files, so its real ls
+          # prints @.
+          [ "$P" != "$HOST_PLATFORM" ] || set_acl xattr "$path"
           set_acl "$form" "$path"
           drift_refuses_every_form
           clear_acl "$path"
@@ -3485,7 +3507,7 @@ case_bootstrap_acl_postcondition() {
     bootstrap_args
     save_installation
     case "$P" in
-      macos) forms="allow inherited" ;;
+      macos) forms="allow inherited allow-xattr" ;;
       linux) forms="access default" ;;
     esac
     for dir in "$HOME_DIR" "$RUN_DIR" "$HOME_DIR/tmp" "$DATA_ROOT"; do
@@ -3531,10 +3553,12 @@ case_bootstrap_acl_postcondition() {
     clear_acl "$parent"
     [ "$BOOT_RC" -eq 0 ] || fail "$P an entry on a parent of the data root refused: $BOOT_ERR"
     if [ "$P" = macos ]; then
-      set_acl deny "$HOME_DIR"
-      run_bootstrap "${BOOT_ARGS[@]}"
-      clear_acl "$HOME_DIR"
-      [ "$BOOT_RC" -eq 0 ] || fail "$P a deny entry on the home refused: $BOOT_ERR"
+      for form in deny deny-xattr xattr; do
+        set_acl "$form" "$HOME_DIR"
+        run_bootstrap "${BOOT_ARGS[@]}"
+        clear_acl "$HOME_DIR"
+        [ "$BOOT_RC" -eq 0 ] || fail "$P $form on the home refused: $BOOT_ERR"
+      done
     fi
     # getfacl is a Linux prerequisite, checked before any account step.
     edit_file "$BASE/deploy/bootstrap.sh" "GETFACL_TOOL='$(rendered_getfacl)'" "GETFACL_TOOL='$WORK/getfacl-missing'"
@@ -5489,32 +5513,11 @@ case_validation_joins_its_clients() {
     prepare_validation "$platform" "$root"
     script=$VALIDATION_SCRIPT
     echo o >"$root/mode"
-    printf 'mcp=deaf\n' >"$root/conf"
-    run_validation "$script" "$root" local deaf
-    record="$root/record-deaf"
-    [ "$RC" -eq 1 ] || fail "validate-$platform.sh with a deaf server exited $RC"
-    expect_assessment "$record" process-refusal failed
-    expect_assessment "$record" mcp-stdio failed
-    grep -qx 'server end: terminated' "$(entry_file "$record" mcp-stdio)" || fail "the server was not terminated"
-    [ ! -s "$root/state/procs" ] || fail "a server stub remains registered: $(cat "$root/state/procs")"
-    if pgrep -f -- "$root/prefix/mcp-launch" >/dev/null; then
-      fail "a server stub process remains"
-    fi
-    # Force both bounded waits to expire, while TERM still stops the real
-    # fixture child. Log escalation and wait independently of the verdict.
-    # Nonzero signal and wait statuses must still permit cleanup to finish.
-    edit_file "$root/validation-common.sh" '  local tries=0' '  sleep 0.2
-  return 1
-  local tries=0'
-    edit_file "$root/validation-common.sh" 'SERVER_PID=""' "SERVER_PID=\"\"
-kill() { printf '%s\\n' \"signal \$*\" >>'$root/lifecycle'; builtin kill \"\$@\" || true; [ \"\$1\" != -KILL ]; }
-wait() { printf '%s\\n' \"wait \$* tracked=\$SERVER_PID\" >>'$root/lifecycle'; builtin wait \"\$@\" || true; return 7; }"
-    run_validation "$script" "$root" local escalation
-    grep -q '^signal -KILL ' "$root/lifecycle" || fail "the second timeout did not escalate"
-    grep -Eq '^wait ([0-9]+) tracked=\1$' "$root/lifecycle" || fail "the child was not joined while tracked"
-    [ "$(grep -c '^wait ' "$root/lifecycle")" -eq 2 ] || fail "cleanup joined an absent or already reaped child"
-    grep -qx 'server end: killed' "$(entry_file "$root/record-escalation" mcp-stdio)" || fail "the escalation result is not recorded"
-    restore_edits
+    run_validation "$script" "$root" local normal
+    record="$root/record-normal"
+    expect_assessment "$record" process-refusal ok
+    expect_assessment "$record" mcp-stdio ok
+    grep -qx 'server end: joined' "$(entry_file "$record" mcp-stdio)" || fail "the server was not joined"
     # Reset inherited SIGINT handling before exec so a background fixture
     # can exercise the same INT trap as an interactive collector.
     # shellcheck disable=SC2016 # The launcher expands its arguments.
@@ -5558,10 +5561,143 @@ wait() { printf '%s\\n' \"wait \$* tracked=\$SERVER_PID\" >>'$root/join-$signal'
         sleep 0.05
       done
       [ "$leaked" = no ] || fail "$signal left a collector-owned client"
+      ! grep -q '^assessment: failed' "$(entry_file "$root/record-interrupted-$signal" process-refusal)" || fail "$signal recorded a timeout after a successful join"
       grep -Eq '^wait ([0-9]+) tracked=\1$' "$root/join-$signal" || fail "$signal did not join the tracked child"
       [ ! -e "$root/record-interrupted-$signal/.server-input" ] || fail "$signal left the server FIFO"
       restore_edits
     done
+  done
+}
+
+# Stops the timeout fixtures even when an assertion or mutation fails.
+stop_timeout_servers() {
+  local child tries
+  while IFS=$'\t' read -r child _; do
+    kill -TERM "$child" 2>/dev/null || true
+    tries=0
+    while pgrep -f -- "$root/prefix/mcp-launch" | grep -qx "$child"; do
+      tries=$((tries + 1))
+      [ "$tries" -lt 100 ] || break
+      sleep 0.05
+    done
+  done <"$root/state/procs"
+}
+
+case_validation_unreachable_server() {
+  local platform root script variant record started elapsed escaped_root intervals expected_rc monitor entry
+  for platform in $PLATFORMS; do
+    for variant in monitor detached exit exit-tty; do
+      root="$WORK/unreachable-$platform-$variant"
+      escaped_root=${root//./\\.}
+      prepare_validation "$platform" "$root"
+      script=$VALIDATION_SCRIPT
+      intervals=20 expected_rc=1
+      if [[ "$variant" = exit* ]]; then
+        intervals=10 expected_rc=9
+        # shellcheck disable=SC2016 # Match the source expression literally.
+        edit_file "$root/validation-common.sh" '  sleep "$SETTLE_SECONDS"' '  sleep "$SETTLE_SECONDS"; exit 9'
+        if [ "$variant" = exit-tty ]; then
+          # A terminal that cannot be written must not prevent cleanup.
+          # shellcheck disable=SC2016 # The validator expands RECORD.
+          edit_file "$root/validation-common.sh" '; exit 9' '; TTY_PATH="$RECORD"; exit 9'
+        fi
+      fi
+      echo o >"$root/mode"
+      printf 'mcp=deaf\n' >"$root/conf"
+      # Exercise monitor liveness independently of wallet-side discovery.
+      [ "$variant" != monitor ] || printf 'pgrep=no-server\n' >>"$root/conf"
+      if [ "$variant" = detached ]; then
+        # The tracked sudo exits while its server keeps the FIFO open.
+        # kill -0 on that tracked PID fails although the server lives.
+        # shellcheck disable=SC2016 # The sudo stub expands its arguments.
+        edit_file "$root/stubs/sudo" 'exec "$@"' 'case "$1" in
+  */mcp-launch) "$@" <&0 & exit 0 ;;
+  *) exec "$@" ;;
+esac'
+      fi
+      # Model EPERM on a live sudo monitor. Refuse an unsafe wait before
+      # it can hang the harness, and log the call for an independent assertion.
+      edit_file "$root/validation-common.sh" 'SERVER_PID=""' "SERVER_PID=\"\"
+kill() { printf '%s\\n' \"signal \$*\" >>'$root/lifecycle'; return 1; }
+sleep() {
+  if [ \"\${FUNCNAME[1]}\" = wait_gone ]; then printf '%s\\n' \"\$*\" >>'$root/join-sleeps'; fi
+  command sleep \"\$@\"
+}
+wait() {
+  if ps -p \"\$1\" >/dev/null 2>&1; then
+    echo live-wait >>'$root/lifecycle'; return 9
+  fi
+  printf '%s\\n' \"wait \$* tracked=\$SERVER_PID\" >>'$root/lifecycle'
+  builtin wait \"\$@\" || true
+  return 7
+}"
+      # shellcheck disable=SC2016 # Capture the monitor in the validator.
+      edit_file "$root/validation-common.sh" '  SERVER_PID=$!' "  SERVER_PID=\$!
+  printf '%s\\n' \"\$SERVER_PID\" >>'$root/monitors'"
+      trap 'stop_timeout_servers; restore_edits' EXIT
+      started=$SECONDS
+      run_validation "$script" "$root" local "$variant"
+      elapsed=$((SECONDS - started))
+      stop_timeout_servers
+      record="$root/record-$variant"
+      [ "$elapsed" -lt 15 ] || fail "the $variant collector exceeded the shutdown bound: $elapsed seconds"
+      [ "$(grep -cx '0.1' "$root/join-sleeps")" -eq "$intervals" ] || fail "the $variant join did not wait ten intervals per server"
+      [ "$RC" -eq "$expected_rc" ] || fail "the $variant collector exited $RC"
+      expect_assessment "$record" process-refusal failed
+      grep -qx 'server end: running' "$(entry_file "$record" process-refusal)" || fail "the $variant timeout was not recorded"
+      if [[ "$variant" != exit* ]]; then
+        expect_assessment "$record" mcp-stdio failed
+        grep -qx 'server end: running' "$(entry_file "$record" mcp-stdio)" || fail "the $variant stdio timeout was not recorded"
+      fi
+      for entry in "$record"/[0-9]*.txt; do
+        [ "$(grep -c '^assessment:' "$entry")" -eq 1 ] || fail "the $variant cleanup duplicated or omitted an assessment"
+      done
+      if [ "$variant" != exit-tty ]; then
+        case "$TTY_OUTPUT" in
+          *"pkill -TERM -u stellar-agent -f -- '^$escaped_root/prefix/bin/stellar-agent-mcp( |$)'"*) ;;
+          *) fail "the $variant timeout omitted the root cleanup command" ;;
+        esac
+        while read -r monitor; do
+          case "$TTY_OUTPUT" in
+            *"sudo monitor (PID $monitor)"*) ;;
+            *) fail "the $variant timeout omitted the monitor PID" ;;
+          esac
+        done <"$root/monitors"
+      fi
+      if [ -e "$root/lifecycle" ]; then
+        ! grep -Eq '^(live-wait|signal)' "$root/lifecycle" || fail "the $variant collector tried an unsafe wait or signal"
+      fi
+      if [ "$variant" = detached ]; then
+        [ "$(grep -c '^wait ' "$root/lifecycle")" -eq 2 ] || fail "detached monitors were not reaped exactly once"
+        grep -Eq '^wait ([0-9]+) tracked=\1$' "$root/lifecycle" || fail "a detached monitor lost its identity before wait"
+      else
+        [ ! -e "$root/lifecycle" ] || fail "a live monitor was reaped"
+      fi
+      [ ! -e "$record/.server-input" ] || fail "the timeout left its FIFO"
+      restore_edits
+      trap restore_edits EXIT
+    done
+  done
+}
+
+case_validation_json_isolated() {
+  local platform root script module
+  for platform in $PLATFORMS; do
+    root="$WORK/isolated-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    for module in json re; do
+      printf 'raise RuntimeError("local module must not load")\n' >"$root/$module.py"
+    done
+    # Keep both the working directory and PYTHONPATH hostile to imports.
+    (
+      cd "$root"
+      export PYTHONPATH="$root"
+      REPLIES=("enter its approval id:=<ENTER>")
+      run_validation "$script" "$root" local isolated
+      expect_assessment "$root/record-isolated" mcp-stdio ok
+    )
   done
 }
 
@@ -5585,7 +5721,6 @@ case_validation_refuses_key_option() {
 --phase both --rpc-url https://rpc.example --providers $root/providers.toml --policy $root/policy.toml
 --phase local --providers $root/providers.toml --policy $root/policy.toml
 --phase local --rpc-url https://rpc.example --providers $root/providers.toml --policy $root/policy.toml --bind 127.0.0.1:8443
---phase signed-origin --rpc-url https://rpc.example --providers $root/providers.toml --policy $root/policy.toml --bind 127.0.0.1:8443 --rp-id wallet.example
 --phase local --rpc-url https://rpc.example --providers
 USAGE
     for option in --bind --rp-id --cert; do
@@ -5597,6 +5732,18 @@ USAGE
         [ "$RC" -eq 64 ] || fail "$platform local $option '$value' exited $RC"
         [ ! -e "$root/record-usage" ] || fail "$platform local $option created a record"
       done
+    done
+    for omitted in --bind --rp-id --cert; do
+      options=(--record "$root/record-usage" --phase signed-origin --rpc-url https://rpc.example
+        --providers "$root/providers.toml" --policy "$root/policy.toml")
+      [ "$omitted" = --bind ] || options+=(--bind 127.0.0.1:8443)
+      [ "$omitted" = --rp-id ] || options+=(--rp-id wallet.example)
+      [ "$omitted" = --cert ] || options+=(--cert "$root/cert.pem")
+      RC=0
+      PATH="$root/stubs:$PATH" bash "$script" "${options[@]}" \
+        </dev/null >"$root/out-usage" 2>"$root/err-usage" || RC=$?
+      [ "$RC" -eq 64 ] || fail "$platform signed-origin without $omitted exited $RC"
+      [ ! -e "$root/record-usage" ] || fail "$platform signed-origin without $omitted created a record"
     done
     for omitted in --record --providers --policy; do
       options=(--phase local --rpc-url https://rpc.example)
@@ -5946,6 +6093,8 @@ validation_commit_line_bound
 validation_sensitive_output_never_saved
 validation_refuses_a_provisioned_host
 validation_joins_its_clients
+validation_unreachable_server
+validation_json_isolated
 validation_refuses_key_option
 validation_acl_fixture_restores_the_home
 validation_acl_measurements

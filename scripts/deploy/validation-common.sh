@@ -301,11 +301,17 @@ pause_for_policy() {
   STEP_RC=0
 }
 
-# The exit handler joins the owned server and removes the UID fixture.
+# The exit handler attempts a bounded server join and removes the UID fixture.
 # While acl-refusal waits for its restore, it prints the restore command
 # and ends that entry as incomplete.
 on_validator_exit() {
-  join_server
+  if [ -n "$SERVER_PID" ]; then
+    join_server
+    if [ "$SERVER_END" = running ]; then
+      note "server end: $SERVER_END"
+      assess failed "the server did not end within the bounded wait"
+    fi
+  fi
   if [ -n "$UID_FIXTURE" ]; then
     rm -rf "$UID_FIXTURE"
     UID_FIXTURE=""
@@ -352,10 +358,11 @@ account_processes() {
   pgrep -u "$ACCOUNT" -f -- "$1" 2>/dev/null | tr '\n' ' ' | sed 's/ $//' || true
 }
 
-# Waits up to $2 seconds for process $1 to end. Fails when it still runs.
+# Waits up to $2 seconds for monitor $1 and wallet servers matching $3
+# to end. ps checks liveness even when sudo cannot be signaled by its caller.
 wait_gone() {
   local tries=0
-  while kill -0 "$1" 2>/dev/null; do
+  while ps -p "$1" >/dev/null 2>&1 || [ -n "$(account_processes "$3")" ]; do
     tries=$((tries + 1))
     [ "$tries" -le $(($2 * 10)) ] || return 1
     sleep 0.1
@@ -373,25 +380,25 @@ start_server() {
   exec 7>"$SERVER_INPUT"
 }
 
-# Closes the server's input and joins it: it waits CLIENT_SECONDS for the
-# end, then sends TERM and waits as long again before escalating to KILL.
-# The PID stays tracked until wait reaps it. Safe to call again on exit.
-# Sets SERVER_END to joined, terminated, or killed.
+# Closes the server's input and waits CLIENT_SECONDS for the monitor and
+# wallet server. A timeout needs root cleanup: the operator cannot signal
+# root sudo or the wallet account. Reap only a monitor that ps shows gone.
+# Sets SERVER_END to joined or running. Safe to call again on exit.
 join_server() {
+  local pattern
   [ -n "$SERVER_PID" ] || return 0
   exec 7>&-
-  if wait_gone "$SERVER_PID" "$CLIENT_SECONDS"; then
+  pattern="^$(regex_escape "$PREFIX")/bin/stellar-agent-mcp( |\$)"
+  if wait_gone "$SERVER_PID" "$CLIENT_SECONDS" "$pattern"; then
     SERVER_END=joined
   else
-    kill -TERM "$SERVER_PID" 2>/dev/null || true
-    if wait_gone "$SERVER_PID" "$CLIENT_SECONDS"; then
-      SERVER_END=terminated
-    else
-      kill -KILL "$SERVER_PID" 2>/dev/null || true
-      SERVER_END=killed
-    fi
+    SERVER_END=running
+    printf 'Server shutdown timed out. In a root terminal, run:\n  pkill -TERM -u %s -f -- %s\nCheck the server and sudo monitor (PID %s) with ps; use KILL as root if TERM does not stop them.\n' \
+      "$ACCOUNT" "$(quoted "$pattern")" "$SERVER_PID" >"$TTY_PATH" 2>/dev/null || true
   fi
-  wait "$SERVER_PID" 2>/dev/null || true
+  if ! ps -p "$SERVER_PID" >/dev/null 2>&1; then
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
   rm -f "$SERVER_INPUT"
   SERVER_PID=""
 }
@@ -848,7 +855,7 @@ observe_approval_uid() {
 # the response envelope; commit emits only its validated hash and optional
 # numeric ledger. complete tests framing without recording any content.
 json_evidence() {
-  python3 -c '
+  python3 -I -c '
 import json, re, sys
 def reject_constant(_):
     raise ValueError("nonfinite JSON number")

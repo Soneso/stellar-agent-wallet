@@ -51,8 +51,9 @@ linux_acl_state() {
 # A macOS deny entry only removes rights, and a home built from the user
 # template may carry one, so the path is clean with no entry or with deny
 # entries only; any allow entry grants access. A failed or empty ls, an
-# entry line outside the grammar, and a first field whose + mark
-# disagrees with the entry lines cannot be inspected.
+# entry line outside the grammar, and a first field whose ACL marker
+# disagrees with the entry lines cannot be inspected. An @ marks extended
+# attributes and can hide +; the entry lines still decide access.
 macos_acl_state() {
   local listing first line entries=0 allow=0
   listing=$(ls -lde "$1" 2>/dev/null) || return 2
@@ -68,6 +69,7 @@ macos_acl_state() {
   first=${first%% *}
   case "$first" in
     *+*) [ "$entries" -gt 0 ] || return 2 ;;
+    *@*) ;;
     *) [ "$entries" -eq 0 ] || return 2 ;;
   esac
   [ "$allow" -eq 0 ] || return 1
