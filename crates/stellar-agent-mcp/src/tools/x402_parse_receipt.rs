@@ -374,17 +374,38 @@ mod tests {
         .build();
         let server = WalletServer::new(profile).unwrap();
         let cases = [
-            ("malformed JSON", "{not-json", ""),
-            ("missing fields", r#"{"success":true}"#, ""),
+            (
+                "malformed JSON",
+                "{not-json",
+                "",
+                [
+                    "receipt parse failed: the SettleResponse input is not valid JSON (line 1, column 2)",
+                    "receipt parse failed: the PAYMENT-RESPONSE payload is not valid JSON (line 1, column 2)",
+                ],
+            ),
+            (
+                "missing fields",
+                r#"{"success":true}"#,
+                "",
+                [
+                    "receipt parse failed: the SettleResponse input has a missing field or a field of the wrong type or value (line 1, column 16)",
+                    "receipt parse failed: the PAYMENT-RESPONSE payload has a missing field or a field of the wrong type or value (line 1, column 16)",
+                ],
+            ),
             (
                 "wrong field types",
                 r#"{"success":"MARKERSECRET"}"#,
                 "MARKERSECRET",
+                [
+                    "receipt parse failed: the SettleResponse input has a missing field or a field of the wrong type or value (line 1, column 25)",
+                    "receipt parse failed: the PAYMENT-RESPONSE payload has a missing field or a field of the wrong type or value (line 1, column 25)",
+                ],
             ),
         ];
 
-        for (label, raw, rejected_value) in cases {
-            for base64_input in [false, true] {
+        for (label, raw, rejected_value, expected_messages) in cases {
+            for (base64_input, expected_message) in [false, true].into_iter().zip(expected_messages)
+            {
                 let payment_response = if base64_input {
                     base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
                 } else {
@@ -409,10 +430,8 @@ mod tests {
                     envelope["error"]["code"], "x402.receipt_parse_failed",
                     "{label}, base64={base64_input}: {text}"
                 );
-                assert!(
-                    envelope["error"]["message"]
-                        .as_str()
-                        .is_some_and(|message| !message.is_empty()),
+                assert_eq!(
+                    envelope["error"]["message"], expected_message,
                     "{label}, base64={base64_input}: {text}"
                 );
                 assert!(
@@ -424,7 +443,7 @@ mod tests {
                 if !rejected_value.is_empty() {
                     assert!(
                         !text.contains(rejected_value),
-                        "rejected value leaked: {text}"
+                        "{label}, base64={base64_input}: rejected value leaked: {text}"
                     );
                 }
             }
@@ -472,28 +491,23 @@ mod tests {
                 assert_ne!(
                     result.is_error,
                     Some(true),
-                    "{success}, base64={base64_input}: {text}"
+                    "success={success}, base64={base64_input}: {text}"
                 );
-                assert_eq!(envelope["ok"], true, "{text}");
-                assert_eq!(envelope["data"]["success"], success, "{text}");
                 assert_eq!(
-                    envelope["data"]["transaction"], "abcdef0123456789",
-                    "{text}"
+                    envelope["ok"], true,
+                    "success={success}, base64={base64_input}: {text}"
                 );
-                assert_eq!(envelope["data"]["network"], "stellar:testnet", "{text}");
-                assert_eq!(envelope["data"]["payer"], serde_json::Value::Null, "{text}");
-                if success {
-                    assert_eq!(
-                        envelope["data"]["errorReason"],
-                        serde_json::Value::Null,
-                        "{text}"
-                    );
-                } else {
-                    assert_eq!(
-                        envelope["data"]["errorReason"], "insufficient_funds",
-                        "{text}"
-                    );
-                }
+                assert_eq!(
+                    envelope["data"],
+                    serde_json::json!({
+                        "success": success,
+                        "transaction": "abcdef0123456789",
+                        "payer": null,
+                        "network": "stellar:testnet",
+                        "errorReason": if success { None } else { Some("insufficient_funds") },
+                    }),
+                    "success={success}, base64={base64_input}: {text}"
+                );
             }
         }
     }
