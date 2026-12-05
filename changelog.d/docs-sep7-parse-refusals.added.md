@@ -1,0 +1,1 @@
+- Document SEP-7 message length and chain depth refusals.
