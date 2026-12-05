@@ -125,6 +125,11 @@ CONTROLS = {
         " and comment_only(members[EXEMPT_CRATE])",
         "",
     ),
+    "glob-member": (
+        "glob includes missing report member",
+        "for path in sorted(root.glob(member)):",
+        "for path in sorted(root.glob(member))[:1]:",
+    ),
 }
 
 
