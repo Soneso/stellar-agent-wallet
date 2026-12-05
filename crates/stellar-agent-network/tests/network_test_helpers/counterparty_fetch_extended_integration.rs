@@ -15,6 +15,10 @@
 //! - `fetch_stellar_toml` content-type edge cases: `text/plain` accepts,
 //!   `application/json` rejects, missing content-type rejects.
 //! - Body at exactly the cap boundary (MAX_BODY_BYTES accepted, MAX+1 rejected).
+//! - Streamed bodies via the `fetch_with_base_url` test-mode path: a body
+//!   without a length that passes MAX_BODY_BYTES and never ends is refused
+//!   within the bound, and a body that breaks off mid-stream is a transient
+//!   read failure.
 //! - UTF-8 body enforcement via the `fetch_with_base_url` test-mode path.
 
 #![allow(
@@ -37,6 +41,11 @@ use stellar_agent_test_support::keyring_mock;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::raw_http_server::{
+    AfterResponse, STREAM_GUARD, serve_raw_response, text_response_broken_mid_body,
+    unsized_text_response,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -223,8 +232,8 @@ async fn fetch_403_returns_fetch_failed() {
 
 /// A body of exactly MAX_BODY_BYTES bytes must be accepted (boundary included).
 ///
-/// This verifies the cap is inclusive: `body.len() > MAX_BODY_BYTES` rejects,
-/// so exactly MAX_BODY_BYTES must succeed.  The body is valid TOML (a comment
+/// This verifies the cap is inclusive: a body of exactly MAX_BODY_BYTES is
+/// accepted and one byte more is refused.  The body is valid TOML (a comment
 /// padded to length) to pass the subsequent parse step.
 #[tokio::test]
 #[serial]
@@ -309,10 +318,106 @@ async fn fetch_body_one_over_cap_is_rejected() {
     } = err
     {
         assert!(!transient, "an oversized body must not be transient");
-        assert!(
-            detail.contains("large") || detail.contains("bytes"),
-            "FetchFailed detail must describe the size violation; got: {detail:?}"
-        );
+        assert_eq!(detail, "body too large (limit is 65536 bytes)");
+    }
+    mock_server.verify().await;
+}
+
+/// A body without a length that passes MAX_BODY_BYTES and never ends is
+/// refused by the `fetch_with_base_url` test helper once it passes the limit,
+/// before its 10 s request timeout.
+#[tokio::test]
+#[serial]
+async fn resolver_test_fetch_refuses_an_unended_body_over_the_limit() {
+    keyring_mock::install().expect("mock keyring init");
+    let dir = TempDir::new().expect("tmpdir");
+    let profile = unique_profile("unended-over-cap");
+
+    let (base_url, server) = serve_raw_response(
+        unsized_text_response(MAX_BODY_BYTES + 1),
+        AfterResponse::HoldOpen,
+    )
+    .await;
+
+    let resolver = build_resolver(&profile, dir.path(), &base_url);
+    let err = tokio::time::timeout(STREAM_GUARD, resolver.refresh(TEST_DOMAIN))
+        .await
+        .expect("the refusal must not wait for the end of the body")
+        .expect_err("a body over the limit must be refused");
+
+    match err {
+        CounterpartyError::FetchFailed {
+            transient,
+            ref detail,
+        } => {
+            assert!(!transient, "a body over the limit must not be transient");
+            assert_eq!(detail, "body too large (limit is 65536 bytes)");
+        }
+        other => panic!("a body over the limit must map to FetchFailed; got: {other:?}"),
+    }
+    server.abort();
+}
+
+/// A body that breaks off before its declared length is a transient read
+/// failure of the `fetch_with_base_url` test helper.
+#[tokio::test]
+#[serial]
+async fn resolver_test_fetch_maps_a_body_broken_mid_stream_to_a_transient_read_failure() {
+    keyring_mock::install().expect("mock keyring init");
+    let dir = TempDir::new().expect("tmpdir");
+    let profile = unique_profile("broken-body");
+
+    let (base_url, server) =
+        serve_raw_response(text_response_broken_mid_body(), AfterResponse::Close).await;
+
+    let resolver = build_resolver(&profile, dir.path(), &base_url);
+    let err = tokio::time::timeout(STREAM_GUARD, resolver.refresh(TEST_DOMAIN))
+        .await
+        .expect("a broken body must fail within the bound")
+        .expect_err("a broken body must be refused");
+
+    match err {
+        CounterpartyError::FetchFailed {
+            transient,
+            ref detail,
+        } => {
+            assert!(transient, "a broken body must be transient");
+            assert_eq!(detail, "body read error: error decoding response body");
+        }
+        other => panic!("a broken body must map to FetchFailed; got: {other:?}"),
+    }
+    server.abort();
+}
+
+/// Invalid UTF-8 is refused before a lossy TOML comment could be accepted.
+#[tokio::test]
+#[serial]
+async fn resolver_test_fetch_invalid_utf8_returns_non_transient_fetch_failed() {
+    keyring_mock::install().expect("mock keyring init");
+    let dir = TempDir::new().expect("tmpdir");
+    let profile = unique_profile("invalid-utf8");
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/stellar.toml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/plain")
+                .set_body_bytes(b"# \xff".to_vec()),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let resolver = build_resolver(&profile, dir.path(), &mock_server.uri());
+    let err = resolver
+        .refresh(TEST_DOMAIN)
+        .await
+        .expect_err("invalid UTF-8 must be refused");
+    match err {
+        CounterpartyError::FetchFailed { transient, detail } => {
+            assert!(!transient, "invalid UTF-8 must not be transient");
+            assert_eq!(detail, "body is not valid UTF-8");
+        }
+        other => panic!("invalid UTF-8 must map to FetchFailed; got: {other:?}"),
     }
     mock_server.verify().await;
 }
