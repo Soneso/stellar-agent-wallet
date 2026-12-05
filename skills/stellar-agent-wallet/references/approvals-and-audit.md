@@ -382,9 +382,10 @@ and evaluates both versions. Every nested value is signed.
   MCP pay, claim, create-account, and trustline preparations and commits also
   supply these facts. Off mainnet, direct commits select floors from their own rule.
   Toolset payment preparations and commits also select the outer invocation rule
-  and share one observed source across their evaluations; on testnet, the outer
-  toolset floor is read, and the carried provisional outer outcome does not
-  enforce it.
+  and share one observed source across their evaluations; on testnet, the early
+  outer gate defers the floor, and the routed preparation and envelope commit
+  evaluate the outer rule strictly against that source while the early
+  outcome's approval and absolute end still apply.
   On mainnet, commits consider both preparation and commit rules, and signing
   resolution binds the routed and outer first-rule floors under the mint lock.
   Mainnet x402 tools also read the payer's balance and reservations.

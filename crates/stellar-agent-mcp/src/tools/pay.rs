@@ -14,7 +14,7 @@ use stellar_xdr::Memo;
 
 use crate::server::WalletServer;
 use crate::tools::common::{
-    CLASSIC_SINGLE_OPERATION_COUNT, DEFAULT_NONCE_TTL_MS, DispatchOutcome,
+    CLASSIC_SINGLE_OPERATION_COUNT, DEFAULT_NONCE_TTL_MS, DispatchOutcome, ToolError,
     commit_envelope_and_verify_nonce, commit_path_error_result, hash_to_lower_hex,
     ledger_err_result, nonce_id_prefix, redacted_wallet_error_envelope, total_classic_fee_stroops,
     validate_g_strkey, validate_payment_destination, verify_attestation_gate,
@@ -637,7 +637,9 @@ pub(crate) struct PreparedPaymentNonce {
 }
 
 /// A verified proposal route's raw invocation and provisional outer outcome.
-/// It conveys no signing authority; commit resolves its own grant.
+/// The preparation evaluates the outer rule strictly in its routed frame and
+/// keeps this outcome as a constraint. It conveys no signing authority;
+/// commit resolves its own grant.
 pub(crate) struct ToolsetPreparationContext {
     pub(super) toolset: String,
     pub(super) action: String,
@@ -648,8 +650,10 @@ pub(crate) struct ToolsetPreparationContext {
 ///
 /// It holds the raw toolset and action names, the grant the gated resolver
 /// verified for them, and, on a server without a mainnet context, the
-/// outcome of the invocation's outer `stellar_toolset_invoke` gate. The
-/// public dispatcher builds one only from a verified `Resolved` outcome.
+/// provisional outcome of the invocation's early outer
+/// `stellar_toolset_invoke` gate, which the commit keeps as a constraint on
+/// its own strict outer evaluation. The public dispatcher builds one only
+/// from a verified `Resolved` outcome.
 pub(crate) struct ToolsetPaymentContext {
     pub(super) toolset: String,
     pub(super) action: String,
@@ -789,7 +793,8 @@ impl WalletServer {
     /// durable approval record of the operation this process prepared for
     /// `nonce` and `expires_at_unix_ms`, as a direct preparation does. A
     /// supplied operation target must name that same operation, even for identical envelopes.
-    /// An unavailable nonce-lookup clock returns the business refusal `wallet.clock_error`.
+    /// An unavailable nonce-lookup or approval-insertion clock returns the
+    /// business refusal `wallet.clock_error` before any approval write.
     pub(super) async fn queue_toolset_payment(
         &self,
         (envelope_xdr, nonce, expires_at_unix_ms): (&str, &str, u64),
@@ -865,15 +870,16 @@ impl WalletServer {
                 Ok(Err(error)) => return payment_store_refusal(&error, &profile),
                 Err(error) => return Ok(super::common::ledger_err_result(&error)),
             },
-            None => match self
-                .clock
-                .now_unix_ms()
-                .map_err(approval_storage_error)
-                .and_then(|now| super::business_entry::InboxWrite::persist(&write(now), None))
-            {
-                Ok(entry) => entry,
-                Err(error) => return payment_recovery_refusal(&error, &profile, GATED_CREATE),
-            },
+            None => {
+                let now = match self.clock.now_unix_ms() {
+                    Ok(now) => now,
+                    Err(error) => return Ok(super::common::policy_clock_result(&error)),
+                };
+                match super::business_entry::InboxWrite::persist(&write(now), None) {
+                    Ok(entry) => entry,
+                    Err(error) => return payment_recovery_refusal(&error, &profile, GATED_CREATE),
+                }
+            }
         };
         tracing::debug!(
             nonce = %entry.approval_nonce,
@@ -1712,7 +1718,10 @@ impl WalletServer {
             .and_then(crate::tools::business_entry::ClassicOperation::stored_envelope)
             .map(str::to_owned);
         let built = stored_envelope.is_none();
-        let envelope_xdr = preparation.assemble(stored_envelope.as_deref(), None)?;
+        let envelope_xdr = match preparation.assemble(stored_envelope.as_deref(), None) {
+            Ok(envelope_xdr) => envelope_xdr,
+            Err(error) => return error.into_result(),
+        };
 
         // The governing decision of this preparation and its commit is the
         // one the record keeps, so it is evaluated before the record opens.
@@ -1791,12 +1800,17 @@ impl WalletServer {
                     Ok(interval) => interval,
                     Err(error) => return error.into_result(),
                 };
-                let now_ms = stellar_agent_network::clock::now_ms()
-                    .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))?;
+                let now_ms = match stellar_agent_network::clock::now_ms() {
+                    Ok(now_ms) => now_ms,
+                    Err(error) => return Ok(ledger_err_result(&error)),
+                };
                 let cap = stellar_agent_network::operation_entry::canonical_max_time_s(now_ms, end);
                 match crate::tools::common::presented_classic_deadline(&envelope_xdr) {
                     Ok(max_time) if max_time <= cap => envelope_xdr,
-                    Ok(_) => build(Some(cap))?,
+                    Ok(_) => match build(Some(cap)) {
+                        Ok(envelope_xdr) => envelope_xdr,
+                        Err(error) => return error.into_result(),
+                    },
                     Err(result) => return Ok(result),
                 }
             }
@@ -1896,8 +1910,10 @@ impl WalletServer {
             };
 
         // ── Mint nonce ────────────────────────────────────────────────────────
-        let now_ms = now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        let now_ms = match now_unix_ms() {
+            Ok(now_ms) => now_ms,
+            Err(error) => return Ok(super::common::policy_clock_result(&error)),
+        };
         let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
 
         let nonce = match self.nonce_mint.mint(
@@ -2594,8 +2610,10 @@ impl WalletServer {
         // Running AFTER the attestation gate means the nonce is only consumed
         // when the approval has been verified.  This prevents replay-window
         // pollution by unauthenticated callers.
-        let now_ms = now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        let now_ms = match now_unix_ms() {
+            Ok(now_ms) => now_ms,
+            Err(error) => return Ok(super::common::policy_clock_result(&error)),
+        };
 
         // ── Audit pre-flight (fail-closed) ────────────────────────────────────
         // Proves the profile's audit chain-root key is acquirable BEFORE the
@@ -2778,9 +2796,16 @@ struct PayPreparation<'a> {
 }
 
 impl PayPreparation<'_> {
-    fn builder(&self, deadline: Option<u64>) -> Result<ClassicOpBuilder, rmcp::ErrorData> {
-        let error =
-            |err| rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None);
+    /// An unreadable protection-deadline clock refuses with the business
+    /// result `wallet.clock_error`; other build failures stay protocol
+    /// `envelope_build_error` faults.
+    fn builder(&self, deadline: Option<u64>) -> Result<ClassicOpBuilder, ToolError> {
+        let error = |err| {
+            ToolError::Protocol(rmcp::ErrorData::internal_error(
+                format!("envelope_build_error: {err}"),
+                None,
+            ))
+        };
         let mut builder = ClassicOpBuilder::new(
             &self.args.source,
             self.sequence,
@@ -2800,21 +2825,20 @@ impl PayPreparation<'_> {
                     .with_protection_deadline(
                         self.server.security_profile().protection_requirements(),
                     )
-                    .map_err(error)?;
+                    .map_err(|err| ToolError::Business(ledger_err_result(&err)))?;
             }
         }
         Ok(builder)
     }
 
-    fn assemble(
-        &self,
-        stored: Option<&str>,
-        deadline: Option<u64>,
-    ) -> Result<String, rmcp::ErrorData> {
+    fn assemble(&self, stored: Option<&str>, deadline: Option<u64>) -> Result<String, ToolError> {
         match stored {
             Some(stored) => Ok(stored.to_owned()),
             None => self.builder(deadline)?.build().map_err(|err| {
-                rmcp::ErrorData::internal_error(format!("envelope_build_error: {err}"), None)
+                ToolError::Protocol(rmcp::ErrorData::internal_error(
+                    format!("envelope_build_error: {err}"),
+                    None,
+                ))
             }),
         }
     }
@@ -2925,6 +2949,18 @@ pub(crate) mod tests {
     mod protection_bounds {
         use super::*;
 
+        /// The protocol fault of a failed preparation build.
+        fn protocol(error: ToolError) -> rmcp::ErrorData {
+            assert!(
+                matches!(error, ToolError::Protocol(_)),
+                "a protocol fault, not {error:?}"
+            );
+            let ToolError::Protocol(error) = error else {
+                unreachable!("asserted above")
+            };
+            error
+        }
+
         #[test]
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
@@ -2951,7 +2987,7 @@ pub(crate) mod tests {
                 memo: &bad_memo,
                 ..preparation
             };
-            let result = bad.assemble(None, None);
+            let result = bad.assemble(None, None).map_err(protocol);
             assert_eq!(
                 result.as_ref().unwrap_err().code,
                 rmcp::model::ErrorCode::INTERNAL_ERROR
@@ -2992,7 +3028,7 @@ pub(crate) mod tests {
                 args: &bad_args,
                 ..preparation
             };
-            let result = bad.assemble(None, None);
+            let result = bad.assemble(None, None).map_err(protocol);
             assert_eq!(
                 result.as_ref().unwrap_err().code,
                 rmcp::model::ErrorCode::INTERNAL_ERROR
@@ -3063,7 +3099,7 @@ pub(crate) mod tests {
                 args: &bad_args,
                 ..preparation
             };
-            let result = bad.assemble(None, None);
+            let result = bad.assemble(None, None).map_err(protocol);
             assert_eq!(
                 result.as_ref().unwrap_err().code,
                 rmcp::model::ErrorCode::INTERNAL_ERROR
@@ -3134,12 +3170,11 @@ pub(crate) mod tests {
             drop(clock);
             let _failure = stellar_agent_network::clock::set_clock_error_for_test();
             let error = preparation.assemble(None, None).unwrap_err();
-            assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
             assert!(
-                error.message.starts_with("envelope_build_error:"),
-                "{error:?}"
+                matches!(error, crate::tools::common::ToolError::Business(_)),
+                "C7 must return a business result: {error:?}"
             );
-            assert!(error.message.contains("clock"), "{error:?}");
+            assert_eq!(error.code(), "wallet.clock_error");
         }
 
         #[test]
@@ -3772,18 +3807,21 @@ pub(crate) mod tests {
             assert_eq!(queued.expires_at_unix_ms, sample.expires_at_unix_ms);
         }
         let before = std::fs::read(&path).unwrap();
-        let error = server
+        let result = server
             .queue_toolset_payment(
                 (envelope, "unused-off-mainnet", sample.expires_at_unix_ms),
                 None,
                 &outcome,
                 &request,
             )
-            .await
-            .unwrap_err();
+            .await;
+        assert!(
+            result.is_ok(),
+            "the queue clock failure is a business result: {result:?}"
+        );
         assert_eq!(
-            error.message,
-            "toolset.gated_approval_create: approval I/O error: Other"
+            crate::tools::common::assert_business_envelope(&result.unwrap()).0,
+            "wallet.clock_error"
         );
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -3795,6 +3833,111 @@ pub(crate) mod tests {
             before,
             "failed toolset clock writes no state"
         );
+
+        // The payment helper returns its clock failure as the typed wallet
+        // clock error in its outer result, before any approval write.
+        let directory = fixture.home().join("helper-clock");
+        server.set_approval_dir_for_test(directory.clone());
+        let result = server.payment_pending_approval(
+            None,
+            PolicyDecision::RequireApproval,
+            (now, sample.expires_at_unix_ms),
+            |now_ms| PaymentWrite {
+                now_ms,
+                server: &server,
+                envelope_xdr: envelope,
+                interval: (now, sample.expires_at_unix_ms),
+                profile_name: "producer",
+                request: &request,
+                queue: PaymentQueue::Toolset(None),
+            },
+        );
+        assert!(
+            matches!(
+                result,
+                Err(stellar_agent_core::WalletError::WalletState(
+                    stellar_agent_core::error::WalletStateError::ClockError { .. }
+                ))
+            ),
+            "the helper's clock failure is its outer wallet error: {result:?}"
+        );
+        let Err(error) = result else {
+            unreachable!("asserted above")
+        };
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(
+                &crate::tools::common::ledger_err_result(&error)
+            )
+            .0,
+            "wallet.clock_error"
+        );
+        assert!(!directory.exists(), "a failed helper clock writes nothing");
+
+        // Real persistence failures under a readable clock keep their
+        // contracts: the helper's inner approval I/O error, the direct
+        // protocol store fallback, and the toolset queue's protocol fallback.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let failing_clock = server.clock.clone();
+        server.set_clock_for_test(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(now)
+            },
+        )));
+        let blocked = fixture.home().join("blocked-approvals");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        server.set_approval_dir_for_test(blocked.join("approvals"));
+        let result = server.payment_pending_approval(
+            None,
+            PolicyDecision::RequireApproval,
+            (now, sample.expires_at_unix_ms),
+            |now_ms| PaymentWrite {
+                now_ms,
+                server: &server,
+                envelope_xdr: envelope,
+                interval: (now, sample.expires_at_unix_ms),
+                profile_name: "producer",
+                request: &request,
+                queue: PaymentQueue::Toolset(None),
+            },
+        );
+        assert!(
+            matches!(result, Ok(Err(ApprovalError::Io { .. }))),
+            "a persistence failure stays the inner approval error: {result:?}"
+        );
+        let Ok(Err(error)) = result else {
+            unreachable!("asserted above")
+        };
+        let refusal = payment_store_refusal(&error, "producer").unwrap_err();
+        assert_eq!(refusal.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            refusal.message.starts_with("approval.store_error:"),
+            "{refusal:?}"
+        );
+        let refusal = server
+            .queue_toolset_payment(
+                (envelope, "unused-off-mainnet", sample.expires_at_unix_ms),
+                None,
+                &outcome,
+                &request,
+            )
+            .await;
+        assert!(
+            refusal.is_err(),
+            "a queue persistence failure keeps its protocol fallback: {refusal:?}"
+        );
+        let refusal = refusal.unwrap_err();
+        assert_eq!(refusal.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            refusal
+                .message
+                .starts_with("toolset.gated_approval_create: approval I/O error"),
+            "{refusal:?}"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "each clock read succeeded");
+        assert!(!blocked.join("approvals").exists());
+        server.set_clock_for_test(failing_clock);
 
         let clock = server.clock.clone();
         let mut server = WalletServer::new(fixture.profile().clone()).unwrap();

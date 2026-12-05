@@ -331,7 +331,9 @@ A pending request without these fields cannot be approved; invoke again to reque
 fresh consent.
 
 A matching grant suppresses the first-invoke re-prompt. The payment and outer
-toolset policies still apply. A composed `Allow` submits without another approval;
+toolset policies still apply; off mainnet the outer rule is checked early, then
+strictly with the routed account read at preparation and envelope commit, so an
+outer floor or reserve applies. A composed `Allow` submits without another approval;
 `RequireApproval` from either policy requires consent bound to the executed envelope,
 or on mainnet to the stored intent retained by either payment preparation route.
 The earlier policy or grant end limits signing authority. Preparation needs
@@ -369,6 +371,7 @@ mainnet the queued consent binds the operation that the running server
 prepared for the nonce. A supplied operation target must name that same operation;
 identical envelope bytes do not make different business IDs interchangeable.
 An unreadable nonce-lookup clock returns `wallet.clock_error` without queueing or consuming the nonce.
+An unreadable approval-insertion clock returns the same code before any approval write.
 After a server restart, a commit without approval
 proof for an earlier preparation refuses `nonce.expired` and queues nothing,
 so the agent prepares again. After queueing, a restart can complete from the
@@ -655,7 +658,9 @@ The dispatcher is annotated destructive (`destructiveHint = true`,
 tools. With enabled mainnet setup, only exact `stellar_pay` and
 `stellar_pay_commit` actions enter payment routing. The signed outer rule meets
 ordinary payment minimums. Other mainnet actions and incomplete setup refuse.
-On testnet its own gate evaluates payment effects before the routed gate runs.
+On testnet its own gate evaluates payment effects provisionally before the
+routed gate runs, and the routed preparation or envelope commit then evaluates
+the same outer rule strictly.
 
 | Field | Meaning |
 |---|---|
@@ -679,7 +684,8 @@ or suffix names no installed toolset or matrix tool: it answers
 `toolset.not_installed` or `toolset.unknown_action` and queues nothing. While the
 profile is halted, such a name refuses with `profile.halted`, because a name
 without a descriptor takes the halt check. The dispatcher's own policy
-gate evaluates the same original strings. Error and log text sanitizes them.
+gate evaluates the same original strings, and so does the strict outer
+evaluation of a routed payment. Error and log text sanitizes them.
 
 No signing, key, or policy tool is reachable through an ungated capability, so an
 `action` naming a signing tool returns `toolset.unknown_action` (the tool is not in

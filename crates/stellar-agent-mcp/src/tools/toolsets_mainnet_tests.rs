@@ -1931,6 +1931,372 @@ async fn toolset_preparation_composes_before_exposure() {
     }
 }
 
+/// Fails only the `failing`th wall-clock read on this thread from now on;
+/// the counter holds the reads made so far. The network clock reads the
+/// same wall clock while no network override is set.
+fn fail_read(
+    failing: usize,
+    at_failure: impl Fn() + Send + Sync + 'static,
+) -> (
+    stellar_agent_core::timefmt::test_clock::Guard,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let guard = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+        stellar_agent_core::timefmt::MockClock::new(move || {
+            let read = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            if read == failing {
+                at_failure();
+                return Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "scripted clock failure".to_owned(),
+                        source: None,
+                    },
+                );
+            }
+            Ok(u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap())
+        }),
+    ));
+    (guard, reads)
+}
+
+/// Each of four mainnet routes runs on a fresh fixture for every failing
+/// wall-clock read, until the invocation makes fewer reads than the fault.
+/// Every reached read must avoid a protocol error, and each route must
+/// include a failure that stops the call.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn mainnet_payment_clock_failures_are_business_results() {
+    let mut failures = Vec::new();
+    for (label, routed, stage) in [
+        ("direct preparation", "require_approval", 0),
+        ("toolset preparation", "require_approval", 1),
+        ("toolset commit queue", "require_approval", 2),
+        ("granted toolset commit", "allow", 3),
+    ] {
+        let mut stopped = 0;
+        for failing in 1..2_000 {
+            let run = Run::new("allow", routed, &["propose-transaction", "sign-payment"]).await;
+            run.grant(run.f.envelope.destination());
+            let args = Tool::Pay.prepare_args(&run.f);
+            let commit = if stage >= 2 {
+                let prepared = run.prepare_route(&args, false).await;
+                assert_eq!(prepared["ok"], true, "{label}: {prepared}");
+                Some(run.commit_args(args.clone(), &prepared))
+            } else {
+                None
+            };
+            let (guard, reads) = fail_read(failing, || {});
+            let answer = match (stage, commit) {
+                (0, _) => Tool::Pay.prepare_result(&run.f.server, &args).await,
+                (1, _) => {
+                    run.f
+                        .server
+                        .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                            toolset: TOOLSET.to_owned(),
+                            action: "stellar_pay".to_owned(),
+                            chain_id: Some("stellar:mainnet".to_owned()),
+                            args,
+                        })
+                        .await
+                }
+                (_, Some(args)) => {
+                    run.f
+                        .server
+                        .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                            toolset: TOOLSET.to_owned(),
+                            action: "stellar_pay_commit".to_owned(),
+                            chain_id: Some("stellar:mainnet".to_owned()),
+                            args,
+                        })
+                        .await
+                }
+                (_, None) => unreachable!(),
+            };
+            drop(guard);
+            if reads.load(Ordering::SeqCst) < failing {
+                break;
+            }
+            match answer {
+                Ok(result) if result.is_error != Some(true) => {}
+                Ok(_) => stopped += 1,
+                Err(error) => {
+                    stopped += 1;
+                    failures.push(format!(
+                        "{label} at read {failing}: a protocol error: {error:?}"
+                    ));
+                }
+            }
+        }
+        assert!(stopped > 0, "{label}: a failing read stops the route");
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Each admitted mainnet clock boundary returns the complete wallet clock
+/// envelope and leaves the effects captured at the failed read unchanged.
+/// C1 may retain staging and C2 may retain an approval written before it.
+/// C5 is excluded by mainnet rule-proposal admission; C8 is off-mainnet only.
+async fn assert_mainnet_clock_boundary(label: &str, routed: &str, stage: u8, failing: usize) {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Effects {
+        files: Vec<Option<Vec<u8>>>,
+        signer: u32,
+        nonce: u32,
+    }
+    let run = Run::new("allow", routed, &["propose-transaction", "sign-payment"]).await;
+    run.grant(run.f.envelope.destination());
+    let args = Tool::Pay.prepare_args(&run.f);
+    let commit = if stage >= 4 {
+        let (args, prepared) = retained_envelope_payment(&run, None).await;
+        Some(run.commit_args(args, &prepared))
+    } else if stage >= 2 {
+        let prepared = run.prepare_route(&args, false).await;
+        assert_eq!(prepared["ok"], true, "{label}: {prepared}");
+        Some(run.commit_args(args.clone(), &prepared))
+    } else {
+        None
+    };
+    let paths = [
+        run.f.server.window_store.path().to_path_buf(),
+        run.f.server.security_profile().audit_log_path.clone(),
+        run.f
+            .server
+            .resolve_approval_dir()
+            .unwrap()
+            .join("operator.toml"),
+        run.grants.clone(),
+    ];
+    let seed = Arc::clone(&run.f.seed_reads);
+    let nonce = Arc::clone(&run.f.nonce_reads);
+    let snapshot = Arc::new(move || Effects {
+        files: paths.iter().map(|path| std::fs::read(path).ok()).collect(),
+        signer: seed.load(Ordering::SeqCst),
+        nonce: nonce.load(Ordering::SeqCst),
+    });
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let observed = Arc::clone(&captured);
+    let capture = Arc::clone(&snapshot);
+    let (guard, reads) = fail_read(failing, move || {
+        *observed.lock().unwrap() = Some(capture());
+    });
+    let answer = match (stage, commit) {
+        (0, _) => Tool::Pay.prepare_result(&run.f.server, &args).await,
+        (1, _) => {
+            run.f
+                .server
+                .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                    toolset: TOOLSET.to_owned(),
+                    action: "stellar_pay".to_owned(),
+                    chain_id: Some("stellar:mainnet".to_owned()),
+                    args,
+                })
+                .await
+        }
+        (5, Some(mut args)) => {
+            args["chain_id"] = "stellar:mainnet".into();
+            run.f
+                .server
+                .call_stellar_pay_commit(serde_json::from_value(args).unwrap())
+                .await
+        }
+        (_, Some(args)) => {
+            run.f
+                .server
+                .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                    toolset: TOOLSET.to_owned(),
+                    action: "stellar_pay_commit".to_owned(),
+                    chain_id: Some("stellar:mainnet".to_owned()),
+                    args,
+                })
+                .await
+        }
+        (_, None) => unreachable!(),
+    };
+    drop(guard);
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        failing,
+        "{label}: reached the boundary and made no later clock read"
+    );
+    assert!(answer.is_ok(), "{label}: business result, got {answer:?}");
+    let answer = answer.unwrap();
+    assert_eq!(answer.is_error, Some(true), "{label}");
+    assert_eq!(answer.content.len(), 1, "{label}");
+    assert_eq!(answer.structured_content, None, "{label}");
+    assert_eq!(answer.meta, None, "{label}");
+    let body = wire(&answer);
+    assert!(
+        body["request_id"].as_str().is_some_and(|id| !id.is_empty()),
+        "{label}"
+    );
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "ok": false,
+            "request_id": body["request_id"],
+            "error": {
+                "code": "wallet.clock_error",
+                "message": "system clock error: wallet clock error: scripted clock failure"
+            }
+        }),
+        "{label}: exact wallet clock envelope"
+    );
+    assert_eq!(
+        captured.lock().unwrap().as_ref(),
+        Some(&snapshot()),
+        "{label}: no later ledger, approval, grant, audit, signer or nonce effect"
+    );
+    assert!(
+        run.f.server.replay_window.lock().await.is_empty(),
+        "{label}: no consumption"
+    );
+    assert!(run.control.sent().is_empty(), "{label}: no submission");
+    assert_eq!(
+        run.f.seed_reads.load(Ordering::SeqCst),
+        0,
+        "{label}: no signature"
+    );
+    assert!(
+        authorizations(&run.f).is_empty(),
+        "{label}: no authorization"
+    );
+}
+
+// Each case is independently runnable so a mapper probe pins its read ordinal.
+macro_rules! mainnet_clock_case {
+    ($name:ident, $label:literal, $routed:literal, $stage:literal, $read:literal) => {
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn $name() {
+            assert_mainnet_clock_boundary($label, $routed, $stage, $read).await;
+        }
+    };
+}
+
+mainnet_clock_case!(
+    mainnet_clock_c7_direct_protected_deadline,
+    "C7 direct protected deadline",
+    "require_approval",
+    0,
+    7
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c1_direct_canonical_deadline,
+    "C1 direct canonical deadline",
+    "require_approval",
+    0,
+    8
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c9_direct_preparation_insertion,
+    "C9 direct preparation insertion",
+    "require_approval",
+    0,
+    12
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c2_direct_nonce_mint,
+    "C2 direct nonce mint",
+    "require_approval",
+    0,
+    18
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c7_toolset_protected_deadline,
+    "C7 toolset protected deadline",
+    "require_approval",
+    1,
+    7
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c1_toolset_canonical_deadline,
+    "C1 toolset canonical deadline",
+    "require_approval",
+    1,
+    8
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c9_toolset_preparation_insertion,
+    "C9 toolset preparation insertion",
+    "require_approval",
+    1,
+    12
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c2_toolset_nonce_mint,
+    "C2 toolset nonce mint",
+    "require_approval",
+    1,
+    18
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c9_mainnet_queue_insertion,
+    "C9 mainnet queue insertion",
+    "require_approval",
+    2,
+    20
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c4_sign_payment_router,
+    "C4 sign-payment router",
+    "allow",
+    3,
+    1
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c6_canonical_restriction,
+    "C6 canonical restriction",
+    "allow",
+    3,
+    24
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c3_toolset_envelope_commit,
+    "C3 toolset envelope commit",
+    "allow",
+    4,
+    16
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c6_envelope_restriction,
+    "C6 envelope restriction",
+    "allow",
+    4,
+    20
+);
+
+mainnet_clock_case!(
+    mainnet_clock_c3_direct_envelope_commit,
+    "C3 direct envelope commit",
+    "allow",
+    5,
+    15
+);
+
 /// On an admitted mainnet profile both toolset payment actions refuse a C
 /// recipient after admission and before the outer gate, any approval, record,
 /// nonce read, or send.

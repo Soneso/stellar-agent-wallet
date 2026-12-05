@@ -1885,6 +1885,134 @@ async fn first_invoke_returns_approval_required() {
     );
 }
 
+/// One public invocation whose `failing`th wall-clock read on this thread
+/// fails, on a fresh server and stores: the answer, whether the scripted
+/// read was reached, and whether the invocation queued an approval.
+async fn gated_route_run(
+    failing: usize,
+    rule_create: bool,
+) -> (
+    Result<rmcp::model::CallToolResult, rmcp::ErrorData>,
+    bool,
+    bool,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let key = setup_mock_keyring();
+    let dir = TempDir::new().unwrap();
+    let approval_dir = dir.path().join("approvals");
+    let grant_file = dir.path().join("grants.toml");
+    let toolsets_dir = dir.path().join("toolsets");
+    let mut profile = testnet_profile();
+    profile.rpc_url = "http://127.0.0.1:1".into();
+    crate::common::install_test_audit_key(&mut profile);
+    seed_attestation_key(&profile, &key);
+    let server = allow_server_for(profile, &approval_dir, &grant_file, &toolsets_dir);
+    let args = if rule_create {
+        write_pin_with_capabilities(&toolsets_dir, TOOLSET_NAME, &["sign-rule-create"]);
+        std::fs::create_dir_all(&approval_dir).unwrap();
+        let (nonce, _) = insert_rule_proposal(
+            &approval_dir.join(format!("{TEST_PROFILE_NAME}.toml")),
+            TESTNET_PASSPHRASE,
+            "stellar:testnet",
+        );
+        StellarToolsetInvokeArgs {
+            toolset: TOOLSET_NAME.into(),
+            action: "stellar_rule_create_commit".into(),
+            chain_id: Some("stellar:testnet".into()),
+            args: serde_json::json!({"approval_nonce": nonce, "chain_id": "stellar:testnet"}),
+        }
+    } else {
+        write_pin_with_sign_payment(&toolsets_dir, TOOLSET_NAME);
+        payment_invoke("stellar_pay_commit", DEST_G, 10_000_000)
+    };
+    let pending_before = count_pending_approvals(&approval_dir, TEST_PROFILE_NAME);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let guard = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+        stellar_agent_core::timefmt::MockClock::new(move || {
+            let read = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            if read == failing {
+                return Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "scripted clock failure".to_owned(),
+                        source: None,
+                    },
+                );
+            }
+            Ok(u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap())
+        }),
+    ));
+    let answer = server.call_stellar_toolset_invoke(args).await;
+    drop(guard);
+    (
+        answer,
+        reads.load(Ordering::SeqCst) >= failing,
+        count_pending_approvals(&approval_dir, TEST_PROFILE_NAME) != pending_before,
+    )
+}
+
+/// The gated sign-payment and sign-rule-create routers' clock reads, C4
+/// and C5, return the typed `wallet.clock_error` business result before
+/// the gated resolver. Each route, without a grant, is run once per failing
+/// wall-clock read until a run no longer reaches its failing read, so the
+/// last run completes and queues the first-invoke approval; the last
+/// failing read whose run queues no approval is the router's own read.
+#[tokio::test]
+#[serial]
+async fn gated_action_clock_failures_are_business_results() {
+    let _root = crate::common::isolated_data_root();
+    let mut failures = Vec::new();
+    for (label, rule_create) in [("C4", false), ("C5", true)] {
+        let mut runs = Vec::new();
+        for failing in 1..200 {
+            let (answer, reached, queued) = gated_route_run(failing, rule_create).await;
+            runs.push((failing, answer, queued));
+            if !reached {
+                break;
+            }
+        }
+        assert!(
+            runs.last().is_some_and(|run| run.2),
+            "{label}: the complete run queues the first-invoke approval"
+        );
+        // The resolver reads its own clock to create the first-invoke entry.
+        let resolver = |answer: &Result<rmcp::model::CallToolResult, rmcp::ErrorData>| {
+            answer.as_ref().is_err_and(|error| {
+                error_message(error).starts_with(
+                    "toolset.enforcement_error: toolset.io_error: new_toolset_gate_pending",
+                )
+            })
+        };
+        let mut unqueued: Vec<_> = runs.iter().filter(|run| !run.2).collect();
+        let mut resolver_reads = 0;
+        while unqueued.last().is_some_and(|run| resolver(&run.1)) {
+            unqueued.pop();
+            resolver_reads += 1;
+        }
+        assert!(
+            resolver_reads > 0,
+            "{label}: the resolver reads after the router"
+        );
+        let (failing, answer, _) = unqueued
+            .pop()
+            .unwrap_or_else(|| panic!("{label}: a read precedes the resolver"));
+        match answer {
+            Ok(result)
+                if crate::common::assert_business_envelope(result).0 == "wallet.clock_error" => {}
+            other => failures.push(format!(
+                "{label} at read {failing}: not the wallet clock envelope: {other:?}"
+            )),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Test 3: a grant plus required consent queues PaymentSimulated
 // ─────────────────────────────────────────────────────────────────────────────

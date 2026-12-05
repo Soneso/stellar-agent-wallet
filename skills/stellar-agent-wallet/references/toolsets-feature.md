@@ -295,7 +295,9 @@ A pending request without these fields cannot be approved; invoke again to reque
 fresh consent.
 
 A matching grant suppresses the first-invoke re-prompt. The routed payment and
-outer invocation policies compose: `Allow` submits unattended, while either
+outer invocation policies compose; off mainnet the outer rule is checked early,
+then strictly with the routed account read, so an outer floor or reserve
+applies. `Allow` submits unattended, while either
 policy's `RequireApproval` requires consent bound to the executed envelope,
 or on mainnet to the stored intent retained by either payment preparation route.
 Preparation requires `propose-transaction` without a signing grant. Commit
@@ -310,6 +312,7 @@ Otherwise its original envelope must belong to that record.
 Proofless queueing also requires the nonce's prepared operation to equal the supplied operation target.
 Identical envelopes under different business IDs do not satisfy this check.
 An unreadable nonce-lookup clock returns `wallet.clock_error` without queueing or consuming the nonce.
+An unreadable approval-insertion clock returns the same code before any approval write.
 The original envelope, nonce and expiry remain required invocation proof,
 with the original 120-second nonce lifetime and replay checks.
 The commit rebuilds from stored intent with the current sequence and prepared
@@ -363,7 +366,9 @@ non-destructive.
 Annotated destructive (`destructiveHint = true`, `readOnlyHint = false`): its
 signing actions route to the signing commit tools. Enabled mainnet setup admits
 only exact `stellar_pay` and `stellar_pay_commit` actions. The signed outer rule
-must meet payment minimums; incomplete setup and other actions refuse.
+must meet payment minimums; incomplete setup and other actions refuse. On
+testnet the outer rule is evaluated provisionally before routing and strictly,
+with the raw names and authoritative payment facts, in the routed stage.
 
 | Field | Meaning |
 |---|---|

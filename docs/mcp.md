@@ -559,7 +559,8 @@ for build configuration, admitted operations, and exclusions. Per tool on
   `stellar_pay_commit` actions on enabled mainnet profiles. Its signed outer
   rule meets payment minimums and composes with the routed payment policy.
   Other mainnet actions remain excluded. On testnet the outer gate evaluates
-  the payment action's effects before routing.
+  the payment action's effects provisionally before routing, and the routed
+  preparation or envelope commit evaluates the same outer rule strictly.
 
 ### Classic mainnet authorization
 
@@ -822,8 +823,12 @@ Off mainnet, direct pay, claim, trustline, and create-account commits select flo
 from their own rule. A floor only on the preparation rule adds no floor read.
 Toolset payment preparation and commit also select the outer invocation rule and
 share one selected floor source across their evaluations.
-On testnet, the outer toolset floor is read, and the carried provisional outer
-outcome does not enforce it.
+On testnet, the early outer gate evaluates provisionally and defers
+`balance_floor` and `minimum_reserve`. The routed preparation and envelope commit
+then evaluate the same outer rule strictly, over the authoritative payment
+facts, the same raw toolset and action names, and that shared source, in the
+routed snapshot. A refusal precedes policy approval and nonce work. The early
+outcome's approval requirement and absolute end still bound the result.
 On mainnet, the commit considers both preparation and commit rules.
 The mainnet authorization resolver's probe gets another 30-second budget.
 Submission then shares a fresh pre-send budget between identity and signer-set
@@ -909,6 +914,8 @@ Toolset payment approval follows the composed policies and precedes nonce
 consumption. On mainnet a read-only lookup of the issued nonce supplies its
 prepared operation identity before consent is queued. This lookup is process-local.
 If its clock cannot be read, it returns `wallet.clock_error` without queueing or consuming the nonce.
+The same business result answers an unreadable approval-insertion clock on any
+chain, before any approval write.
 That identity must equal the supplied operation target, even when two records store identical envelopes.
 Canonical toolset business-ID lookup follows the endpoint probe.
 A matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.

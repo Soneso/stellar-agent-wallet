@@ -492,24 +492,52 @@ fn producer_clock_failures_precede_writes() {
     };
     server.set_clock_for_test(Arc::new(MockClock::new(fail)));
     let called = std::cell::Cell::new(false);
+    let built = std::cell::Cell::new(false);
+    let inserted = std::cell::Cell::new(false);
+    let path = server
+        .resolve_approval_dir()
+        .unwrap()
+        .join(format!("{}.toml", fixture.name()));
+    let assert_no_writes = || {
+        assert!(!path.exists(), "failed insertion clocks write no inbox");
+        assert!(
+            !server.security_profile().audit_log_path.exists(),
+            "failed insertion clocks write no audit row"
+        );
+        assert!(
+            !server.window_store.path().exists(),
+            "failed insertion clocks create no durable state"
+        );
+    };
+    assert_no_writes();
     let result = server
         .payment_pending_approval(None, PolicyDecision::RequireApproval, (1, 2), |_| {
             called.set(true);
             Staged {
                 build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
+                    built.set(true);
                     Err(ApprovalError::Rejected)
                 },
-                insert: |_: PendingApproval| Err(ApprovalError::Rejected),
+                insert: |_: PendingApproval| {
+                    inserted.set(true);
+                    Err(ApprovalError::Rejected)
+                },
             }
-        })
-        .unwrap();
+        });
     assert!(
-        matches!(result, Err(ApprovalError::Io { source, .. }) if source.to_string().contains("insertion clock unavailable"))
+        matches!(&result, Err(WalletError::WalletState(
+            stellar_agent_core::error::WalletStateError::ClockError { detail }
+        )) if detail == "wallet clock error: insertion clock unavailable"),
+        "C9 returns the typed outer clock error: {result:?}"
     );
+    assert_eq!(result.unwrap_err().code(), "wallet.clock_error");
     assert!(
         !called.get(),
         "payment clock failure precedes the writer and admission"
     );
+    assert!(!built.get(), "payment clock failure precedes build");
+    assert!(!inserted.get(), "payment clock failure precedes insert");
+    assert_no_writes();
     let core_clock =
         stellar_agent_core::timefmt::test_clock::install(Arc::new(MockClock::new(fail)));
     let result = server.classic_pending_approval(
@@ -550,11 +578,8 @@ fn producer_clock_failures_precede_writes() {
         !called.get(),
         "x402 clock failure precedes the writer and admission"
     );
-    let path = server
-        .resolve_approval_dir()
-        .unwrap()
-        .join(format!("{}.toml", fixture.name()));
     assert!(!path.exists(), "failed insertion clocks write no inbox");
+    assert_no_writes();
 }
 
 #[test]
