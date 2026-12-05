@@ -702,7 +702,12 @@ For an exposed intent, receipt claiming precedes the first anchor check.
 An anchor refusal retains existing records and attempts reservation recording,
 the submitted mark and approval consumption. No send starts.
 
-Check semantics, applied at writer open and again on every keyed acquisition by the writer registry (which caches one writer per profile for the process lifetime, so a check only at open would miss a file replaced underneath a live writer). The check sits in the registry rather than in each caller because the registry is the only way a keyed writer is reached, and a caller that omitted it would append to a log nothing had proved current:
+These checks apply at writer open and again on every keyed acquisition by the
+writer registry. The registry caches one writer per profile for the process
+lifetime, so checking only at open would miss a file replaced underneath a live
+writer. Acceptance consent seeding uses a fresh unregistered keyed writer with
+enforced keyring binding, requires its tip anchor, initializes authenticated
+consent evidence and releases the writer before another acquisition:
 
 | Observed | Verdict |
 | --- | --- |

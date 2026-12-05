@@ -1,0 +1,1 @@
+- Add protected Testnet browser-origin acceptance with a virtual authenticator for enrollment, signed-origin consent, authenticated delivery and rejection paths. Missing browser, TLS or origin prerequisites fail the run.

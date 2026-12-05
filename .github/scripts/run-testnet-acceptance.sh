@@ -29,7 +29,7 @@
 #                   default. Declared native routes use the session keyring;
 #                   fixture routes retain their own stores. Any other value, the empty one included,
 #                   fails the run before the first suite. Unfiltered local headless
-#                   execution refuses the protected provisioning target.
+#                   execution refuses the protected provisioning and browser-origin targets.
 #   MAINNET_WRITE   on or off (default off). With on, every suite of a crate
 #                   that declares a mainnet-write feature builds with that
 #                   feature beside the suite's own, which is the build the
@@ -64,6 +64,10 @@
 # Chromium reads, so these suites run on Linux only and need openssl and
 # certutil (libnss3-tools) on PATH. Chromium validates the certificates
 # itself: no certificate error is ignored and no host trust store changes.
+# The protected browser-origin suite (browser_origin_testnet_acceptance) also
+# launches headless Chromium with a fresh CDP virtual authenticator on Linux
+# using certutil (libnss3-tools) and the operator-configured origin and TLS
+# bundle; it requires platform storage and fails when prerequisites are absent.
 #
 # Every suite that signs a smart-account authorization needs
 # STELLAR_AGENT_TESTNET_SECONDARY_RPC_URL: a testnet Soroban RPC endpoint on
@@ -99,8 +103,8 @@ prepare_legacy_home() {
 }
 
 # Legacy native-capable routes use the selected headless or platform store.
-# Selected protected provisioning requires platform and owns a fresh session.
-# Other suites retain their explicit fixture storage.
+# Selected protected provisioning and browser-origin targets require platform
+# and own a fresh session. Other suites retain their explicit fixture storage.
 if [ "${STELLAR_AGENT_TEST_KEYRING-}" = platform ]; then
   unset STELLAR_AGENT_KEYRING_BACKEND STELLAR_AGENT_HEADLESS_KEYRING_KEY
   export STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring
@@ -129,6 +133,7 @@ BROWSER_SUITE_TARGETS=(
   "mainnet_presence_browser_acceptance"
   "remote_approval_browser_testnet_acceptance"
   "rule_proposal_remote_browser_testnet_acceptance"
+  "browser_origin_testnet_acceptance"
 )
 
 is_browser_suite() {
@@ -280,6 +285,7 @@ suite_storage() {
   case "$1/$2" in
     stellar-agent-cli/provider_preflight_testnet_acceptance) echo no-keyring ;;
     stellar-agent-cli/platform_provisioning_testnet_acceptance) echo native-capable ;;
+    stellar-agent-cli/browser_origin_testnet_acceptance) echo native-capable ;;
     stellar-agent-sep10/sep10_round_trip_testnet_acceptance) echo no-keyring ;;
     stellar-agent-sep10/sep10_replay_adversarial) echo no-keyring ;;
     stellar-agent-sep43/sep43_sdk_v17_interop_testnet_acceptance) echo no-keyring ;;
@@ -434,6 +440,7 @@ SUITES=(
   "stellar-agent-approval-remote testnet-acceptance rule_proposal_remote_browser_testnet_acceptance"
   "stellar-agent-cli testnet-acceptance provider_preflight_testnet_acceptance"
   "stellar-agent-cli testnet-acceptance,live-platform-keyring platform_provisioning_testnet_acceptance"
+  "stellar-agent-cli testnet-acceptance,live-platform-keyring browser_origin_testnet_acceptance"
 )
 
 # Validate decimal shares before any build. Length comparisons avoid overflow.
@@ -513,6 +520,20 @@ run_suite() {
     platform_status=$?
     LAST_SECONDS=$((SECONDS - platform_start))
     return "$platform_status"
+  fi
+  if [ "$target" = browser_origin_testnet_acceptance ]; then
+    [ "${SHARE+x}" = x ] && [ "${FILTER+x}" = x ] || { browser_prerequisite_failure once; return 1; }
+    local browser_start=$SECONDS browser_status
+    (
+      bundle=$(mktemp -d "${TMPDIR:-/tmp}/browser-bundle.XXXXXX") || exit 3
+      trap 'rm -rf -- "$bundle"' EXIT
+      trap 'exit 1' HUP INT TERM
+      STELLAR_AGENT_ACCEPTANCE_BUNDLE="$bundle" build_browser_origin || exit 3
+      STELLAR_AGENT_ACCEPTANCE_BUNDLE="$bundle" TESTNET_ATTEMPT_DIR="${TESTNET_ATTEMPT_DIR:-$REPO_ROOT/target/tmp/testnet-attempts}" EXPECTED_REVISION="$EXPECTED_REVISION" MAINNET_WRITE="$MAINNET_WRITE" SHARE="$SHARE" FILTER="$FILTER" bash "$REPO_ROOT/.github/scripts/run-testnet-attempt.sh" --browser-once
+    )
+    browser_status=$?
+    LAST_SECONDS=$((SECONDS - browser_start))
+    return "$browser_status"
   fi
   tmp_root=${TMPDIR:-/tmp}
   start=$SECONDS
@@ -633,6 +654,51 @@ if selected == 'yes':
 PYPLATFORM
 }
 
+# One integration-only no-run build yields the matching CLI and browser harness.
+build_browser_origin() {
+  check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
+  local index crate feature target selected=no bundle="$STELLAR_AGENT_ACCEPTANCE_BUNDLE"
+  [[ "${EXPECTED_REVISION-}" =~ ^[0-9a-f]{40}$ ]] || return 2
+  [ "$(git -C "$REPO_ROOT" rev-parse HEAD)" = "$EXPECTED_REVISION" ] || return 2
+  for index in "${!SUITES[@]}"; do
+    read -r crate feature target <<< "${SUITES[$index]}"
+    [ "$target" = browser_origin_testnet_acceptance ] || continue
+    if in_share "$index" && [[ "$crate/$target" == *"$FILTER"* ]]; then selected=yes; fi
+    break
+  done
+  [ "$target" = browser_origin_testnet_acceptance ] || return 3
+  mkdir -p "$bundle" || return 3
+  if [ "$selected" = yes ]; then
+    # The compiler subprocess removes every operator credential/configuration slot.
+    (
+      while IFS= read -r name; do unset "$name"; done < <(compgen -v STELLAR_AGENT_ACCEPTANCE_)
+      if [ "$MAINNET_WRITE" = on ]; then
+        cargo test -p stellar-agent-cli --no-default-features --features mainnet-write,testnet-acceptance,live-platform-keyring --test browser_origin_testnet_acceptance --no-run --message-format=json > "$bundle/build.jsonl"
+      else
+        cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance,live-platform-keyring --test browser_origin_testnet_acceptance --no-run --message-format=json > "$bundle/build.jsonl"
+      fi
+    ) || return 3
+  fi
+  python3 - "$bundle" "$EXPECTED_REVISION" "$MAINNET_WRITE" "$SHARE" "$FILTER" "$selected" <<'PYBROWSER'
+import hashlib, json, pathlib, platform, shutil, sys
+root = pathlib.Path(sys.argv[1])
+revision, state, share, selection_filter, selected = sys.argv[2:]
+test_features = ['live-platform-keyring', 'test-helpers', 'testnet-acceptance']
+manifest = dict(schema=1, revision=revision, mainnet_write=state == 'on', target=platform.machine() + '-unknown-linux-gnu', test_features=test_features, share=share, filter=selection_filter, selected=selected == 'yes')
+if selected == 'yes':
+    rows = [json.loads(line) for line in (root / 'build.jsonl').read_text().splitlines()]
+    features = sorted(test_features + (['mainnet-write'] if state == 'on' else []))
+    for role, name, kind, is_test, filename in [('cli', 'stellar-agent', 'bin', False, 'stellar-agent'), ('harness', 'browser_origin_testnet_acceptance', 'test', True, 'browser-origin')]:
+        matches = [row for row in rows if row.get('reason') == 'compiler-artifact' and row.get('target', {}).get('name') == name and row['target']['kind'] == [kind] and row.get('profile', {}).get('test') == is_test and row.get('executable')]
+        if len(matches) != 1 or sorted(matches[0]['features']) != features:
+            raise SystemExit('browser artifact missing, ambiguous or feature-mismatched')
+        destination = root / filename
+        shutil.copy2(matches[0]['executable'], destination)
+        manifest[role] = dict(path=filename, sha256=hashlib.sha256(destination.read_bytes()).hexdigest())
+(root / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True) + '\n')
+PYBROWSER
+}
+
 main() {
   local line crate feature target suite rc first_rc attempts suite_seconds outcome notes result leg_start leg_seconds i
   local delegated=0
@@ -662,6 +728,7 @@ main() {
     --delegate-provider-preflight) delegated=1 ;;
     --build-provider-preflight) build_provider_preflight; return $? ;;
     --build-platform-provisioning) build_platform_provisioning; return $? ;;
+    --build-browser-origin) build_browser_origin; return $? ;;
     *) echo 'error: unknown acceptance execution mode' >&2; return 2 ;;
   esac
   check_mainnet_write || exit 2
@@ -685,9 +752,9 @@ main() {
     in_share "$index" || continue
     read -r crate feature target <<< "${SUITES[$index]}"
     [[ "$crate/$target" == *"$FILTER"* ]] || continue
-    if [ "$target" != platform_provisioning_testnet_acceptance ] && { [ "$target" != provider_preflight_testnet_acceptance ] || [ "$delegated" -eq 0 ]; }; then legacy=1; fi
-    if [ "$target" = platform_provisioning_testnet_acceptance ] && [ "$delegated" -eq 0 ] && [ "${STELLAR_AGENT_TEST_KEYRING-headless}" != platform ]; then
-      echo 'error: selected protected provisioning requires platform storage' >&2
+    if [ "$target" != platform_provisioning_testnet_acceptance ] && [ "$target" != browser_origin_testnet_acceptance ] && { [ "$target" != provider_preflight_testnet_acceptance ] || [ "$delegated" -eq 0 ]; }; then legacy=1; fi
+    if [[ "$target" = platform_provisioning_testnet_acceptance || "$target" = browser_origin_testnet_acceptance ]] && [ "$delegated" -eq 0 ] && [ "${STELLAR_AGENT_TEST_KEYRING-headless}" != platform ]; then
+      echo 'error: selected protected acceptance requires platform storage' >&2
       return 2
     fi
   done
@@ -713,7 +780,7 @@ main() {
     if [ -n "$FILTER" ] && [[ "$suite" != *"$FILTER"* ]]; then
       continue
     fi
-    if [ "$delegated" -eq 1 ] && [[ "$target" = provider_preflight_testnet_acceptance || "$target" = platform_provisioning_testnet_acceptance ]]; then
+    if [ "$delegated" -eq 1 ] && [[ "$target" = provider_preflight_testnet_acceptance || "$target" = platform_provisioning_testnet_acceptance || "$target" = browser_origin_testnet_acceptance ]]; then
       echo "delegated: $suite (credentialed prebuilt execution required)"
       continue
     fi

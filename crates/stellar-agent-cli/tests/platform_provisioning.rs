@@ -2022,11 +2022,13 @@ fn platform_attempts_are_owned_redacted_and_truthful() {
                 .set_password("offline-value")
                 .unwrap();
         }
+        let error = owned.cleanup().unwrap_err();
         assert_eq!(
-            owned.cleanup().unwrap_err().field,
-            "cleanup",
+            error.field, "cleanup",
             "individual cleanup failure {failed}"
         );
+        assert!(error.cleanup_failed);
+        drop(owned);
         assert_eq!(
             trace
                 .lock()
@@ -2035,18 +2037,18 @@ fn platform_attempts_are_owned_redacted_and_truthful() {
                 .iter()
                 .filter(|&&call| call == "delete")
                 .count(),
-            coordinates.len(),
-            "all other cleanup operations still run"
+            failed + 1,
+            "cleanup and Drop stop deleting state after the first failure"
         );
-        trace.lock().unwrap().operation = "";
-        owned.cleanup().unwrap();
-        for coordinate in &coordinates {
-            assert!(matches!(
-                keyring_core::Entry::new(&coordinate.service, &coordinate.account)
-                    .unwrap()
-                    .get_secret(),
-                Err(keyring_core::Error::NoEntry)
-            ));
+        for (index, coordinate) in coordinates.iter().enumerate() {
+            let value = keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+                .unwrap()
+                .get_secret();
+            if index < failed {
+                assert!(matches!(value, Err(keyring_core::Error::NoEntry)));
+            } else {
+                assert_eq!(value.unwrap(), b"offline-value");
+            }
         }
     }
     for boundary in 0..coordinates.len() {
@@ -2146,12 +2148,43 @@ fn platform_attempts_are_owned_redacted_and_truthful() {
 #[tokio::test]
 #[serial_test::serial]
 async fn platform_worker_composes_cleanup_and_offline_evidence() {
+    use sha2::{Digest, Sha256};
+
     struct Worker {
         transport: String,
         names: RefCell<Vec<String>>,
         fault: Arc<Mutex<Fault>>,
         cleanup_failure: bool,
         work_failure: bool,
+        before_cleanup: RefCell<Vec<(KeyringEntryRef, Option<[u8; 32]>)>>,
+    }
+    impl Worker {
+        fn record_entries(&self, profile: &Profile) {
+            let public = stellar_strkey::ed25519::PublicKey(
+                ed25519_dalek::SigningKey::from_bytes(&[12; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            )
+            .to_string();
+            let name = self.names.borrow().last().unwrap().clone();
+            *self.before_cleanup.borrow_mut() = platform::coordinates(profile, &name, &public)
+                .into_iter()
+                .map(|coordinate| {
+                    let digest = entry_digest(&coordinate);
+                    (coordinate, digest)
+                })
+                .collect();
+        }
+    }
+    fn entry_digest(coordinate: &KeyringEntryRef) -> Option<[u8; 32]> {
+        match keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+            .unwrap()
+            .get_secret()
+        {
+            Ok(value) => Some(Sha256::digest(&*Zeroizing::new(value)).into()),
+            Err(keyring_core::Error::NoEntry) => None,
+            Err(_) => panic!("offline entry unreadable"),
+        }
     }
     impl Adapter for Worker {
         fn initialize(&self) -> Result<(), Refusal> {
@@ -2166,6 +2199,13 @@ async fn platform_worker_composes_cleanup_and_offline_evidence() {
         }
         fn grant(&self) -> &str {
             "offline-grant"
+        }
+        fn cancelled(&self) -> bool {
+            // The final cancellation check observes readiness writes before cleanup.
+            if let Some(name) = self.names.borrow().last() {
+                self.record_entries(&loader::load(name, None).unwrap());
+            }
+            false
         }
         fn primary(&self, profile: &Profile) -> Result<StellarRpcClient, Refusal> {
             if self.cleanup_failure {
@@ -2254,6 +2294,8 @@ async fn platform_worker_composes_cleanup_and_offline_evidence() {
             }
             if stage == "check" {
                 if self.work_failure {
+                    let name = self.names.borrow().last().unwrap().clone();
+                    self.record_entries(&loader::load(&name, None).unwrap());
                     *self.fault.lock().unwrap() = Fault {
                         operation: "delete",
                         occurrence: 1,
@@ -2285,6 +2327,7 @@ async fn platform_worker_composes_cleanup_and_offline_evidence() {
             fault: Arc::new(Mutex::new(Fault::default())),
             cleanup_failure,
             work_failure,
+            before_cleanup: RefCell::new(Vec::new()),
         };
         let result =
             platform::run(&Env::new(), &factory, &adapter, binary(), true, home.path()).await;
@@ -2301,21 +2344,38 @@ async fn platform_worker_composes_cleanup_and_offline_evidence() {
         }
         let name = adapter.names.borrow()[0].clone();
         assert!(!names.contains(&name), "retry owns a fresh namespace");
-        let profile = loader::load(&name, None).unwrap();
-        let public = stellar_strkey::ed25519::PublicKey(
-            ed25519_dalek::SigningKey::from_bytes(&[12; 32])
-                .verifying_key()
-                .to_bytes(),
-        )
-        .to_string()
-        .to_string();
-        for coordinate in platform::coordinates(&profile, &name, &public) {
-            assert!(matches!(
-                keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+        let before = adapter.before_cleanup.borrow();
+        assert!(before.iter().any(|(_, digest)| digest.is_some()));
+        if cleanup_failure {
+            assert_eq!(
+                adapter
+                    .fault
+                    .lock()
                     .unwrap()
-                    .get_secret(),
-                Err(keyring_core::Error::NoEntry)
-            ));
+                    .calls
+                    .iter()
+                    .filter(|&&call| call == "delete")
+                    .count(),
+                1,
+                "cleanup and Drop stop at the first failed deletion"
+            );
+        }
+        for (coordinate, digest) in before.iter() {
+            if cleanup_failure {
+                // The first deletion fails on the roundtrip entry, before these entries.
+                assert_eq!(
+                    entry_digest(coordinate),
+                    *digest,
+                    "failed cleanup retains state"
+                );
+            } else {
+                assert!(matches!(
+                    keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+                        .unwrap()
+                        .get_secret(),
+                    Err(keyring_core::Error::NoEntry)
+                ));
+            }
         }
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(&name);
         names.push(name);
@@ -2323,6 +2383,83 @@ async fn platform_worker_composes_cleanup_and_offline_evidence() {
     if let Some(path) = std::env::var_os("OFFLINE_WORKER_NAMES") {
         std::fs::write(path, serde_json::to_vec(&names).unwrap()).unwrap();
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn platform_stage_panic_is_primary_failure_and_clean_cleanup_removes_state() {
+    struct Panicking {
+        name: RefCell<Option<String>>,
+    }
+    impl Adapter for Panicking {
+        fn initialize(&self) -> Result<(), Refusal> {
+            keyring_core::set_default_store(Arc::new(OfflineStore {
+                inner: keyring_core::mock::Store::new().unwrap(),
+                fault: Arc::new(Mutex::new(Fault::default())),
+            }));
+            Ok(())
+        }
+        fn command(&self, _: &Path, _: &Path) -> Result<Command, Refusal> {
+            unreachable!()
+        }
+        fn grant(&self) -> &str {
+            "offline-grant"
+        }
+        fn primary(&self, _: &Profile) -> Result<StellarRpcClient, Refusal> {
+            unreachable!()
+        }
+        fn invoke(
+            &self,
+            _: &ChildContext<'_>,
+            stage: &'static str,
+            args: &[String],
+            _: Option<(&str, &str)>,
+            _: Option<&str>,
+        ) -> Result<serde_json::Value, Refusal> {
+            if stage == "init" {
+                // The attempt owns this entry; the stage writes it and then panics.
+                let coordinate = KeyringEntryRef::default_nonce(&format!("{}-roundtrip", args[3]));
+                keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+                    .unwrap()
+                    .set_password("owned-by-attempt")
+                    .unwrap();
+                *self.name.borrow_mut() = Some(args[3].clone());
+                panic!("offline platform stage unwind");
+            }
+            Ok(serde_json::Value::Null)
+        }
+    }
+    let _clean = clear_ambient_wallet_vars();
+    let server = rpc("").await;
+    let _store = DefaultStoreGuard::cleared();
+    let factory = Factory {
+        transport: Some(server.uri()),
+        ..Factory::default()
+    };
+    let home = StateSandbox::temporary().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let adapter = Panicking {
+        name: RefCell::new(None),
+    };
+    let error = platform::run(&Env::new(), &factory, &adapter, binary(), true, home.path())
+        .await
+        .unwrap_err();
+    assert_eq!((error.field, error.category), ("attempt", "unwind"));
+    assert!(
+        !error.cleanup_failed,
+        "a stage panic is a primary failure, not a cleanup failure"
+    );
+    let name = adapter.name.borrow().clone().expect("the init stage ran");
+    let coordinate = KeyringEntryRef::default_nonce(&format!("{name}-roundtrip"));
+    assert!(
+        matches!(
+            keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+                .unwrap()
+                .get_secret(),
+            Err(keyring_core::Error::NoEntry)
+        ),
+        "a clean cleanup after a stage panic removes owned keyring state"
+    );
 }
 
 #[test]

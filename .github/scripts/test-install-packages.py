@@ -95,7 +95,7 @@ if name == "timeout":
 
     def test_workflow_bounds(self):
         expected = {"ci.yml": 11, "coverage.yml": 2, "release.yml": 1,
-                    "release-rehearsal.yml": 2, "publish.yml": 2, "testnet.yml": 5}
+                    "release-rehearsal.yml": 2, "publish.yml": 2, "testnet.yml": 7}
         for filename, count in expected.items():
             with self.subTest(workflow=filename):
                 source = (ROOT / ".github/workflows" / filename).read_text()
@@ -124,6 +124,8 @@ if name == "timeout":
                         "provider-build": [build_call],
                         "platform-build": [build_call],
                         "platform-execution": ["        run: bash .github/scripts/install-packages.sh gnome-keyring dbus"],
+                        "browser-build": [build_call],
+                        "browser-execution": ["        run: bash .github/scripts/install-packages.sh libnss3-tools gnome-keyring dbus"],
                     })
                 if filename == "ci.yml":
                     self.assertEqual(sum(line.endswith("libudev-dev pkg-config gnome-keyring dbus") for _, line in calls), 1)

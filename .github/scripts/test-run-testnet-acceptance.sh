@@ -32,8 +32,8 @@ set -uo pipefail
 
 if (($# != 0)); then
   if (($# != 2)) || [[ "$1" != --case ]] ||
-    [[ ! "$2" =~ ^(payment|workflow|binary|records|inventory|roots|platform-selection|session-normal|session-term|session-int|session-hup|session-worker-failure|session-validation-refusal|session-validation-marker|session-unlock-failure|session-daemon-failure|session-teardown-failure|session-bus-failure|session-bus-timeout|attempts|parser)$ ]]; then
-    echo 'usage: test-run-testnet-acceptance.sh [--case payment|workflow|binary|records|inventory|roots|platform-selection|session-normal|session-term|session-int|session-hup|session-worker-failure|session-validation-refusal|session-validation-marker|session-unlock-failure|session-daemon-failure|session-teardown-failure|session-bus-failure|session-bus-timeout|attempts|parser]' >&2
+    [[ ! "$2" =~ ^(payment|workflow|binary|records|inventory|roots|platform-selection|aux-environments|session-root|session-cleanup|consolidation-runtime|session-normal|session-term|session-int|session-hup|session-worker-failure|session-validation-refusal|session-validation-marker|session-unlock-failure|session-daemon-failure|session-teardown-failure|session-daemon-exit|session-daemon-exit-worker|session-bus-failure|session-bus-timeout|attempts|parser)$ ]]; then
+    echo 'usage: test-run-testnet-acceptance.sh [--case payment|workflow|binary|records|inventory|roots|platform-selection|aux-environments|session-root|session-cleanup|consolidation-runtime|session-normal|session-term|session-int|session-hup|session-worker-failure|session-validation-refusal|session-validation-marker|session-unlock-failure|session-daemon-failure|session-teardown-failure|session-daemon-exit|session-daemon-exit-worker|session-bus-failure|session-bus-timeout|attempts|parser]' >&2
     exit 2
   fi
 fi
@@ -53,6 +53,7 @@ import json
 import os
 import re
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -60,9 +61,200 @@ import tempfile
 import time
 
 root = Path.cwd()
-selected = sys.argv[1:] or ["payment", "workflow", "binary", "records", "inventory", "roots", "platform-selection", "session-normal", "session-term", "session-int", "session-hup", "session-worker-failure", "session-validation-refusal", "session-validation-marker", "session-unlock-failure", "session-daemon-failure", "session-teardown-failure", "session-bus-failure", "session-bus-timeout"]
+def auxiliary_environment_case():
+    import shutil
+    with tempfile.TemporaryDirectory() as temporary:
+        base = Path(temporary)
+        sentinels = {key: 'sentinel-' + key for key in (
+            'STELLAR_AGENT_ACCEPTANCE_OWNER_SEED', 'STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED',
+            'STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL', 'STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL',
+            'STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL', 'STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE',
+            'AMBIENT_UNALLOWLISTED_SENTINEL')}
+        commands = ('mkdir', 'tee', 'grep', 'tail', 'sed', 'awk', 'mktemp', 'sleep', 'cat', 'rm', 'python3')
+        tools = base / 'tools'
+        tools.mkdir()
+        calls = base / 'auxiliary-calls'
+        violations = base / 'auxiliary-violations'
+        for name in commands:
+            executable = tools / name
+            real = shutil.which(name)
+            assert real, name
+            executable.write_text('#!' + sys.executable + '\nimport os, pathlib, sys\n'
+                + f'bad = bool(set({list(sentinels)!r}) & set(os.environ))\n'
+                + f'if bad: pathlib.Path({str(violations)!r}).touch()\n'
+                + 'assert not bad, "auxiliary credentials leaked"\n'
+                + 'assert os.environ["TMPDIR"] == os.environ["TESTNET_ATTEMPT_DIR"], "ambient TMPDIR retained"\n'
+                + f'with pathlib.Path({str(calls)!r}).open("a") as output: output.write({name!r} + "\\n")\n'
+                + f'if len(sys.argv) > 1: os.execv({real!r}, [{real!r}, *sys.argv[1:]])\n')
+            executable.chmod(0o700)
+        script = root / '.github/scripts/run-testnet-attempt.sh'
+        for name in commands:
+            result = subprocess.run(['bash', '-euc', '. "$1"; run_aux "$2"', 'aux', str(script), name],
+                env=dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'], TESTNET_ATTEMPT_DIR=str(base), **sentinels),
+                text=True, capture_output=True)
+            assert result.returncode == 0, (name, result)
+        # Sourcing uses builtins; an executable dirname must never run.
+        dirname = tools / 'dirname'
+        dirname.write_text('#!/bin/sh\nexit 99\n')
+        dirname.chmod(0o700)
+        result = subprocess.run(['bash', '-euc', '. "$1"', 'source', str(script)],
+            env=dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'], **sentinels))
+        assert result.returncode == 0
+        calls.write_text('')
+        for variant, harness_name, target in (
+            ('platform', 'platform-provisioning', 'platform_provisioning_testnet_acceptance'),
+            ('browser', 'browser-origin', 'browser_origin_testnet_acceptance'),
+        ):
+            artifact = base / (variant + '-bundle')
+            artifact.mkdir()
+            harness = artifact / harness_name
+            harness.write_text('#!/bin/sh\nprintf "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured;\\n"\nexit 1\n')
+            harness.chmod(0o700)
+            child = artifact / 'stellar-agent'
+            child.write_bytes(harness.read_bytes())
+            manifest = dict(schema=1, revision='a' * 40, mainnet_write=False, share='', filter='', selected=True,
+                cli=dict(path=child.name, sha256=hashlib.sha256(child.read_bytes()).hexdigest()),
+                harness=dict(path=harness.name, sha256=hashlib.sha256(harness.read_bytes()).hexdigest()))
+            (artifact / 'manifest.json').write_text(json.dumps(manifest))
+            records = base / (variant + '-records')
+            result = subprocess.run(['bash', str(script), '--' + variant + '-prebuilt'],
+                env=dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
+                    STELLAR_AGENT_ACCEPTANCE_BUNDLE=str(artifact), TESTNET_ATTEMPT_DIR=str(records),
+                    EXPECTED_REVISION='a' * 40, MAINNET_WRITE='off', SHARE='', FILTER='',
+                    RETRY_COOLDOWN='0', BROWSER_RETRY_COOLDOWN='0', **sentinels),
+                text=True, capture_output=True)
+            assert result.returncode == 1, (variant, result)
+            assert len(list(records.glob(target + '.attempt-*.status'))) == (2 if variant == 'platform' else 3)
+        assert not violations.exists(), 'a production auxiliary call inherited credentials'
+        assert set(calls.read_text().splitlines()) == set(commands), 'production auxiliary census is incomplete'
+    print('ok aux-environments')
+
+def session_contract_cases(root_only=False):
+    import io
+    from unittest.mock import patch
+    source = (root / '.github/scripts/run-testnet-attempt.sh').read_text().split("<<'PYSESSION'\n", 1)[1].split('\nPYSESSION\n', 1)[0]
+    failures = ('none', 'terminate', 'wait', 'kill', 'close', 'worker-cleanup', 'cleanup', 'cancel', 'cancel-marker') if not root_only else ('missing', 'system', 'outside', 'tls-outside', 'symlink-tmp')
+    for variant in ('platform', 'browser'):
+        for failure in failures:
+            if root_only and variant == 'platform' and failure in ('missing', 'tls-outside'):
+                continue
+            with tempfile.TemporaryDirectory() as temporary:
+                base = Path(temporary)
+                attempt = base / 'attempt'
+                attempt.mkdir()
+                home = attempt / 'home'
+                home.mkdir()
+                executable = base / 'harness'
+                executable.touch()
+                env = {'PATH': os.environ['PATH'], 'STELLAR_AGENT_HOME': str(home),
+                    'ACCEPTANCE_BROWSER_ATTEMPT_ROOT': str(attempt), 'TMPDIR': str(base),
+                    'STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF': 'owner-ref',
+                    'STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF': 'signer-ref',
+                    'STELLAR_AGENT_ACCEPTANCE_OWNER_SEED': 'owner-sentinel',
+                    'STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED': 'signer-sentinel'}
+                selected_root = attempt
+                if failure == 'missing': env.pop('ACCEPTANCE_BROWSER_ATTEMPT_ROOT')
+                if failure == 'system':
+                    env['ACCEPTANCE_BROWSER_ATTEMPT_ROOT'] = str(base)
+                    system_home = base / 'home'
+                    system_home.mkdir()
+                    env['STELLAR_AGENT_HOME'] = str(system_home)
+                if failure == 'outside':
+                    env['STELLAR_AGENT_HOME'] = str(base) if variant == 'browser' else str(base / 'missing')
+                if failure == 'tls-outside': env['ACCEPTANCE_BROWSER_TLS_DIR'] = str(base)
+                if failure == 'symlink-tmp': (selected_root / 'tmp').symlink_to(base, target_is_directory=True)
+                marker = variant + '-prerequisites-validated'
+                worker_slot = 'ACCEPTANCE_' + variant.upper() + '_WORKER'
+                events, owners, callbacks = [], [], []
+                real_touch = Path.touch
+                def touch(path, *args, **kwargs):
+                    if failure == 'cancel-marker' and path.name == 'session-cleanup-failed':
+                        raise OSError('injected marker write failure')
+                    return real_touch(path, *args, **kwargs)
+                real_temporary = tempfile.TemporaryDirectory
+                class SessionDirectory(real_temporary):
+                    def __init__(self, *args, **kwargs):
+                        super().__init__(*args, **kwargs)
+                        owners.append(self)
+                    def cleanup(self):
+                        if failure == 'cleanup': raise OSError('injected cleanup failure')
+                        super().cleanup()
+                class Output(io.BytesIO):
+                    def close(self):
+                        if failure == 'close': raise OSError('injected close failure')
+                        super().close()
+                class Process:
+                    def __init__(self, command, **kwargs):
+                        child_env = kwargs['env']
+                        assert Path(child_env['TMPDIR']).is_relative_to(selected_root)
+                        assert child_env['TMPDIR'] != str(base)
+                        if command[0] == str(executable):
+                            assert not list(home.iterdir()), 'session storage polluted the fresh wallet home'
+                            assert child_env.get('STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF') == 'owner-ref', 'owner reference missing'
+                            assert child_env.get('STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF') == 'signer-ref', 'signer reference missing'
+                            self.role = 'validation' if child_env[worker_slot] == 'validate-only' else 'worker'
+                        else:
+                            assert 'STELLAR_AGENT_ACCEPTANCE_OWNER_SEED' not in child_env
+                            assert 'STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED' not in child_env
+                            self.role = 'bus' if command[0] == 'dbus-daemon' else 'unlock' if '--unlock' in command else 'daemon'
+                            if self.role == 'daemon': (Path(child_env['GNOME_KEYRING_CONTROL']) / 'control').touch()
+                        events.append(self.role)
+                        self.returncode = None
+                        self.stdout = Output(b'unix:path=offline\n')
+                    def poll(self): return self.returncode
+                    def communicate(self, **kwargs):
+                        self.returncode = 0
+                        return marker.encode(), b''
+                    def terminate(self):
+                        if failure in ('terminate', 'cancel-marker') and self.role == 'daemon': raise OSError('injected terminate failure')
+                        self.returncode = 0
+                    def kill(self):
+                        if failure == 'kill' and self.role == 'daemon': raise OSError('injected kill failure')
+                        self.returncode = 0
+                    def wait(self, timeout=None):
+                        if self.role == 'daemon' and failure in ('wait', 'kill'):
+                            raise subprocess.TimeoutExpired('fixture', timeout)
+                        if self.role == 'worker':
+                            self.returncode = 7
+                            if failure in ('cancel', 'cancel-marker'): callbacks[0](None, None)
+                            if failure == 'worker-cleanup': (home / 'failure.json').write_text('{"cleanup_failed":true}')
+                        else: self.returncode = 0
+                        return self.returncode
+                arguments = ['session', str(executable), 'test', worker_slot, marker, 'session-', variant, '1' if variant == 'browser' else '0', str(base)]
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', arguments), \
+                    patch('subprocess.Popen', Process), patch('select.select', lambda readers, *args: (readers, [], [])), \
+                    patch('signal.signal', lambda event, callback: callbacks.append(callback)), \
+                    patch.object(Path, 'touch', touch), patch('tempfile.TemporaryDirectory', SessionDirectory):
+                    try: exec(compile(source, 'run-testnet-attempt.sh:PYSESSION', 'exec'), {})
+                    except SystemExit as result: status = result.code
+                if root_only:
+                    assert status == 1 and not events, (variant, failure, status, events)
+                else:
+                    assert status == (3 if failure == 'cancel-marker' else 1 if failure == 'cancel' else 7), (variant, failure, status)
+                    assert events == ['validation', 'bus', 'daemon', 'unlock', 'worker']
+                    assert owners and not owners[0]._finalizer.alive, 'implicit session finalizer remains armed'
+                    assert Path(owners[0].name).exists() == (failure not in ('none', 'cancel')), (variant, failure)
+                    assert (selected_root / 'session-cleanup-failed').exists() == (failure not in ('none', 'cancel', 'cancel-marker'))
+    print('ok session-root' if root_only else 'ok session-cleanup')
+
+def consolidation_runtime_case():
+    import runpy
+    import tomllib
+    checker = runpy.run_path(str(root / '.github/scripts/check-consolidation.py'))
+    source = (root / 'crates/stellar-agent-cli/tests/acceptance/browser.rs').read_text()
+    measured = checker['analyse'](source)
+    rows = tomllib.loads((root / '.github/scripts/consolidation-donors.toml').read_text())['scanner']
+    row = next(row for row in rows if row['suite'] == 'crates/stellar-agent-cli/tests/acceptance/browser.rs')
+    assert row['reads'] == measured['reads']
+    assert row['allowlists'] == measured['allowlists'] == {}, 'runtime environments are not scanner exceptions'
+    print('ok consolidation-runtime')
+selected = sys.argv[1:] or ["payment", "workflow", "binary", "records", "inventory", "roots", "platform-selection", "aux-environments", "session-root", "session-cleanup", "consolidation-runtime", "session-normal", "session-term", "session-int", "session-hup", "session-worker-failure", "session-validation-refusal", "session-validation-marker", "session-unlock-failure", "session-daemon-failure", "session-teardown-failure", "session-daemon-exit", "session-daemon-exit-worker","session-bus-failure", "session-bus-timeout"]
 # Linux uses a real private bus; missing prerequisites fail rather than skip.
-session_cases = [name for name in selected if name.startswith('session-')]
+session_cases = [name for name in selected if name.startswith('session-') and name not in ('session-root', 'session-cleanup')]
+if 'aux-environments' in selected: auxiliary_environment_case()
+if 'session-root' in selected: session_contract_cases(root_only=True)
+if 'session-cleanup' in selected: session_contract_cases()
+if 'consolidation-runtime' in selected: consolidation_runtime_case()
 if session_cases:
     import ctypes
     import shutil
@@ -82,28 +274,53 @@ if session_cases:
             events = base / 'events'
             events.touch()
             ready = base / 'ready'
-            common = """import json, os, pathlib, signal, subprocess, sys, time
-def record(**row):
-    with open(os.environ['OFFLINE_EVENTS'], 'a') as output:
-        output.write(json.dumps(dict(row, pid=os.getpid(), parent=os.getppid())) + '\\n')
-def live_bus():
-    subprocess.run(['dbus-send', '--session', '--dest=org.freedesktop.DBus', '--print-reply', '/', 'org.freedesktop.DBus.ListNames'], check=True, stdout=subprocess.DEVNULL, timeout=5)
-"""
+            home = base / 'home'
+            home.mkdir(mode=0o700)
+            sentinel_creds = {
+                'STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF': 'session-owner-ref',
+                'STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF': 'session-signer-ref',
+                'STELLAR_AGENT_ACCEPTANCE_OWNER_SEED': 'sentinel-owner-seed',
+                'STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED': 'sentinel-signer-seed',
+                'STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL': 'sentinel-primary-cred',
+                'STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL': 'sentinel-secondary-cred',
+                'STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL': 'sentinel-oracle-cred',
+                'STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF': 'sentinel-tls-ref',
+                'STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE': 'sentinel-tls-bundle',
+                'AMBIENT_UNALLOWLISTED_SENTINEL': 'sentinel-ambient',
+            }
+            common = (
+                "import json, os, pathlib, signal, subprocess, sys, time\n"
+                f"EVENTS_PATH = {str(events)!r}\n"
+                f"CASE_NAME = {name!r}\n"
+                f"REAL_BUS = {real_bus!r}\n"
+                f"READY_PATH = {str(ready)!r}\n"
+                f"DAEMON_FORBIDDEN = {sorted(sentinel_creds.keys())!r}\n"
+                "def record(**row):\n"
+                "    with open(EVENTS_PATH, 'a') as output:\n"
+                "        output.write(json.dumps(dict(row, pid=os.getpid(), parent=os.getppid())) + '\\n')\n"
+                "def live_bus():\n"
+                "    subprocess.run(['dbus-send', '--session', '--dest=org.freedesktop.DBus', '--print-reply', '/', 'org.freedesktop.DBus.ListNames'], check=True, stdout=subprocess.DEVNULL, timeout=5)\n"
+                "def assert_no_forbidden(keys):\n"
+                "    leaked = [k for k in keys if k in os.environ]\n"
+                "    assert not leaked, f'credential/ambient env leaked: {leaked}'\n"
+            )
             bus = tools / 'dbus-daemon'
             bus.write_text('#!/usr/bin/env python3\n' + common + """
+assert_no_forbidden(DAEMON_FORBIDDEN)
 record(role='bus')
 assert '--session' in sys.argv and '--nofork' in sys.argv
 assert '--print-address=1' in sys.argv
 address = next(arg for arg in sys.argv if arg.startswith('--address='))
 directory = pathlib.Path(address.split('unix:path=', 1)[1]).parent
 assert directory.stat().st_mode & 0o777 == 0o700
-assert directory.parent == pathlib.Path(os.environ['TMPDIR'])
-if os.environ['OFFLINE_CASE'] == 'session-bus-failure': sys.exit(1)
-if os.environ['OFFLINE_CASE'] == 'session-bus-timeout': time.sleep(30)
-os.execv(os.environ['OFFLINE_REAL_BUS'], [os.environ['OFFLINE_REAL_BUS'], *sys.argv[1:]])
+assert pathlib.Path(os.environ['TMPDIR']).parent == directory
+if CASE_NAME == 'session-bus-failure': sys.exit(1)
+if CASE_NAME == 'session-bus-timeout': time.sleep(30)
+os.execv(REAL_BUS, [REAL_BUS, *sys.argv[1:]])
 """)
             daemon = tools / 'gnome-keyring-daemon'
             daemon.write_text('#!/usr/bin/env python3\n' + common + """
+assert_no_forbidden(DAEMON_FORBIDDEN)
 control = pathlib.Path(os.environ['GNOME_KEYRING_CONTROL'])
 if '--unlock' in sys.argv:
     record(role='unlock')
@@ -112,38 +329,47 @@ if '--unlock' in sys.argv:
     assert len(value) >= 48
     assert value.decode() not in str(sys.argv) and value.decode() not in str(dict(os.environ))
     record(unlock_stdin=True)
-    if os.environ['OFFLINE_CASE'] == 'session-unlock-failure': sys.exit(1)
+    if CASE_NAME == 'session-unlock-failure': sys.exit(1)
 else:
     record(role='keyring', control=str(control))
     live_bus()
     assert '--foreground' in sys.argv and '--components=secrets' in sys.argv
-    if os.environ['OFFLINE_CASE'] == 'session-daemon-failure': sys.exit(1)
+    if CASE_NAME == 'session-daemon-failure': sys.exit(1)
     def stopped(signum, frame):
         live_bus()
-        rows = [json.loads(line) for line in pathlib.Path(os.environ['OFFLINE_EVENTS']).read_text().splitlines()]
+        rows = [json.loads(line) for line in pathlib.Path(EVENTS_PATH).read_text().splitlines()]
         for row in rows:
             if row.get('role') == 'worker':
                 try: os.kill(row['pid'], 0)
                 except ProcessLookupError: pass
                 else: raise AssertionError('keyring stopped before worker was reaped')
         record(keyring_stopped_with_live_bus=True)
-        if os.environ['OFFLINE_CASE'] == 'session-teardown-failure': sys.exit(9)
+        if CASE_NAME == 'session-teardown-failure': sys.exit(9)
         sys.exit(0)
     signal.signal(signal.SIGTERM, stopped)
     (control / 'control').touch()
+    if CASE_NAME in ('session-daemon-exit', 'session-daemon-exit-worker'):
+        # The keyring exits on its own after worker cleanup, before teardown begins.
+        while 'worker_cleaned_with_live_bus' not in pathlib.Path(EVENTS_PATH).read_text():
+            time.sleep(0.05)
+        record(keyring_exited_early=True)
+        sys.exit(0)
     time.sleep(30)
 """)
             worker = base / 'session-harness'
             worker.write_text('#!/usr/bin/env python3\n' + common + """
+assert_no_forbidden(['AMBIENT_UNALLOWLISTED_SENTINEL'])
+assert os.environ.get('STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF') == 'session-owner-ref', 'owner reference missing at platform validation'
+assert os.environ.get('STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF') == 'session-signer-ref', 'signer reference missing at platform validation'
 if os.environ['ACCEPTANCE_PLATFORM_WORKER'] == 'validate-only':
     record(role='validation')
-    if os.environ['OFFLINE_CASE'] != 'session-validation-marker':
+    if CASE_NAME != 'session-validation-marker':
         print('platform-prerequisites-validated')
-    if os.environ['OFFLINE_CASE'] == 'session-validation-refusal': sys.exit(1)
+    if CASE_NAME == 'session-validation-refusal': sys.exit(1)
 else:
     def cleaned():
         live_bus()
-        rows = [json.loads(line) for line in pathlib.Path(os.environ['OFFLINE_EVENTS']).read_text().splitlines()]
+        rows = [json.loads(line) for line in pathlib.Path(EVENTS_PATH).read_text().splitlines()]
         keyring = next(row for row in rows if row.get('role') == 'keyring')
         os.kill(keyring['pid'], 0)
         record(worker_cleaned_with_live_bus=True)
@@ -154,19 +380,24 @@ else:
         sys.exit(0)
     signal.signal(signal.SIGTERM, stopped)
     record(role='worker', bus=os.environ['DBUS_SESSION_BUS_ADDRESS'], control=os.environ['GNOME_KEYRING_CONTROL'])
-    pathlib.Path(os.environ['OFFLINE_READY']).touch()
-    if os.environ['OFFLINE_CASE'] in ('session-term', 'session-int', 'session-hup'):
+    pathlib.Path(READY_PATH).touch()
+    if CASE_NAME in ('session-term', 'session-int', 'session-hup'):
         time.sleep(30)
     cleaned()
+    if CASE_NAME in ('session-daemon-exit', 'session-daemon-exit-worker'):
+        # Exit only after the keyring has exited, so the session sees it before teardown.
+        keyring = next(json.loads(line) for line in pathlib.Path(EVENTS_PATH).read_text().splitlines() if json.loads(line).get('role') == 'keyring')
+        stat = pathlib.Path(f"/proc/{keyring['pid']}/stat")
+        while stat.exists() and stat.read_text().rsplit(')', 1)[1].split()[0] != 'Z':
+            time.sleep(0.05)
     print('offline-session-only')
-    if os.environ['OFFLINE_CASE'] == 'session-worker-failure': sys.exit(7)
+    if CASE_NAME in ('session-worker-failure', 'session-daemon-exit-worker'): sys.exit(7)
 """)
             for path in (bus, daemon, worker):
                 path.chmod(0o700)
             env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
-                       TMPDIR=tempfile.gettempdir(), DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent-ambient-bus',
-                       OFFLINE_REAL_BUS=real_bus, OFFLINE_EVENTS=str(events),
-                       OFFLINE_READY=str(ready), OFFLINE_CASE=name)
+                       TMPDIR=tempfile.gettempdir(), STELLAR_AGENT_HOME=str(home), DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent-ambient-bus',
+                       **sentinel_creds)
             started = time.monotonic()
             process = subprocess.Popen(['bash', 'run-testnet-attempt.sh', '--platform-session', str(worker)],
                                        cwd=root / '.github/scripts', env=env, text=True,
@@ -183,7 +414,7 @@ else:
                 stdout, stderr = process.communicate(timeout=25)
                 if name == 'session-bus-timeout':
                     assert time.monotonic() - started >= 14, 'bus startup must allow its 15-second readiness interval'
-                expected = 0 if name == 'session-normal' else 7 if name == 'session-worker-failure' else 1
+                expected = 0 if name == 'session-normal' else 7 if name in ('session-worker-failure', 'session-daemon-exit-worker') else 1
                 assert process.returncode == expected, (name, process.returncode, stdout, stderr, events.read_text())
                 rows = [json.loads(line) for line in events.read_text().splitlines()]
                 roles = [row['role'] for row in rows if 'role' in row]
@@ -197,7 +428,13 @@ else:
                     assert roles == ['validation', 'bus', 'keyring'], 'daemon failure must precede unlock'
                 else:
                     assert sum(row.get('unlock_stdin', False) for row in rows) == 1
-                    assert any(row.get('keyring_stopped_with_live_bus') for row in rows), 'bus must outlive keyring teardown'
+                    if name in ('session-daemon-exit', 'session-daemon-exit-worker'):
+                        assert any(row.get('keyring_exited_early') for row in rows), 'keyring must exit before teardown'
+                        assert not any(row.get('keyring_stopped_with_live_bus') for row in rows), 'an exited keyring receives no teardown'
+                        assert not (home.parent / 'session-cleanup-failed').exists(), 'an exit before teardown is a primary failure'
+                        assert 'session cleanup_failed=true' not in stderr, 'an exit before teardown is not a cleanup failure'
+                    else:
+                        assert any(row.get('keyring_stopped_with_live_bus') for row in rows), 'bus must outlive keyring teardown'
                     if name == 'session-unlock-failure':
                         assert 'worker' not in roles, 'unlock failure must precede worker'
                     else:
@@ -221,7 +458,11 @@ else:
                         raise AssertionError(f'{name}: process {pid} survived session exit')
                 for row in rows:
                     if 'control' in row:
-                        assert not Path(row['control']).parent.exists(), 'teardown removes owned session state'
+                        if name == 'session-teardown-failure':
+                            assert Path(row['control']).parent.exists(), 'failed teardown retains session state'
+                            assert (home.parent / 'session-cleanup-failed').exists()
+                        else:
+                            assert not Path(row['control']).parent.exists(), 'confirmed teardown removes owned session state'
             finally:
                 # A red mutation must also leave no running or unreaped fixture.
                 try:
@@ -235,6 +476,116 @@ else:
                     except ChildProcessError:
                         break
             print('ok ' + name)
+    if 'session-normal' in session_cases:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            tools = base / 'tools'
+            tools.mkdir()
+            events = base / 'events'
+            events.touch()
+            attempt_root = base / 'attempt-root'
+            attempt_root.mkdir(mode=0o700)
+            browser_home = attempt_root / 'home'
+            browser_home.mkdir(mode=0o700)
+            browser_sentinels = {
+                'STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF': 'session-owner-ref',
+                'STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF': 'session-signer-ref',
+                'STELLAR_AGENT_ACCEPTANCE_OWNER_SEED': 'sentinel-owner-seed',
+                'STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED': 'sentinel-signer-seed',
+                'STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL': 'sentinel-primary-cred',
+                'STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL': 'sentinel-secondary-cred',
+                'STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL': 'sentinel-oracle-cred',
+                'STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF': 'secret-ref-must-strip',
+                'STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE': 'secret-bundle-must-strip',
+                'AMBIENT_UNALLOWLISTED_SENTINEL': 'sentinel-ambient',
+            }
+            common = (
+                "import json, os, pathlib, signal, subprocess, sys, time\n"
+                f"EVENTS_PATH = {str(events)!r}\n"
+                f"REAL_BUS = {real_bus!r}\n"
+                f"ATTEMPT_ROOT = pathlib.Path({str(attempt_root)!r}).resolve()\n"
+                f"DAEMON_FORBIDDEN = {sorted(browser_sentinels.keys())!r}\n"
+                "def record(**row):\n"
+                "    with open(EVENTS_PATH, 'a') as output:\n"
+                "        output.write(json.dumps(dict(row, pid=os.getpid(), parent=os.getppid())) + '\\n')\n"
+                "def live_bus():\n"
+                "    subprocess.run(['dbus-send', '--session', '--dest=org.freedesktop.DBus', '--print-reply', '/', 'org.freedesktop.DBus.ListNames'], check=True, stdout=subprocess.DEVNULL, timeout=5)\n"
+                "def assert_no_forbidden(keys):\n"
+                "    leaked = [k for k in keys if k in os.environ]\n"
+                "    assert not leaked, f'credential/ambient env leaked: {leaked}'\n"
+            )
+            bus = tools / 'dbus-daemon'
+            bus.write_text('#!/usr/bin/env python3\n' + common + """
+assert_no_forbidden(DAEMON_FORBIDDEN)
+address = next(arg for arg in sys.argv if arg.startswith('--address='))
+directory = pathlib.Path(address.split('unix:path=', 1)[1]).parent.resolve()
+assert directory.parent == ATTEMPT_ROOT, (directory, ATTEMPT_ROOT)
+record(role='bus')
+os.execv(REAL_BUS, [REAL_BUS, *sys.argv[1:]])
+""")
+            daemon = tools / 'gnome-keyring-daemon'
+            daemon.write_text('#!/usr/bin/env python3\n' + common + """
+assert_no_forbidden(DAEMON_FORBIDDEN)
+control = pathlib.Path(os.environ['GNOME_KEYRING_CONTROL'])
+assert ATTEMPT_ROOT in control.resolve().parents, (control, ATTEMPT_ROOT)
+if '--unlock' in sys.argv:
+    record(role='unlock')
+    live_bus()
+    assert len(sys.stdin.buffer.read()) >= 48
+else:
+    record(role='keyring', control=str(control))
+    live_bus()
+    signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
+    (control / 'control').touch()
+    time.sleep(30)
+""")
+            worker = base / 'browser-session-harness'
+            worker.write_text('#!/usr/bin/env python3\n' + common + """
+assert_no_forbidden(['STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE', 'AMBIENT_UNALLOWLISTED_SENTINEL'])
+assert os.environ.get('STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF') == 'session-owner-ref', 'owner reference missing at browser validation'
+assert os.environ.get('STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF') == 'session-signer-ref', 'signer reference missing at browser validation'
+if os.environ['ACCEPTANCE_BROWSER_WORKER'] == 'validate-only':
+    record(role='validation')
+    print('browser-prerequisites-validated')
+else:
+    assert os.environ['ACCEPTANCE_BROWSER_WORKER'] == 'fresh-owned-home'
+    live_bus()
+    record(role='worker', control=os.environ['GNOME_KEYRING_CONTROL'])
+    print('offline-browser-session-only')
+""")
+            for path in (bus, daemon, worker):
+                path.chmod(0o700)
+            env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
+                       TMPDIR=tempfile.gettempdir(), DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent-ambient-bus',
+                       ACCEPTANCE_BROWSER_ATTEMPT_ROOT=str(attempt_root),
+                       STELLAR_AGENT_HOME=str(browser_home),
+                       **browser_sentinels)
+            process = subprocess.Popen(['bash', 'run-testnet-attempt.sh', '--browser-session', str(worker)],
+                                       cwd=root / '.github/scripts', env=env, text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            try:
+                stdout, stderr = process.communicate(timeout=25)
+                assert process.returncode == 0, (process.returncode, stdout, stderr)
+                rows = [json.loads(line) for line in events.read_text().splitlines()]
+                assert [row['role'] for row in rows if 'role' in row] == ['validation', 'bus', 'keyring', 'unlock', 'worker']
+                assert all(row['parent'] == process.pid for row in rows)
+                assert 'offline-browser-session-only' in stdout
+                assert 'secret-bundle-must-strip' not in stdout + stderr
+                for row in rows:
+                    if 'control' in row:
+                        assert not Path(row['control']).parent.exists()
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+                while True:
+                    try:
+                        os.waitpid(-process.pid, 0)
+                    except ChildProcessError:
+                        break
+            print('ok browser-session-normal')
 if "roots" in selected:
     driver = root / '.github/scripts/run-testnet-acceptance.sh'
     script = '''. "$1"
@@ -266,7 +617,16 @@ run_suite stellar-agent-cli testnet-acceptance,live-platform-keyring platform_pr
 '''
             result = subprocess.run(['bash', '-uc', source, 'selection', str(driver), missing], env={**env, 'STELLAR_AGENT_TEST_KEYRING': 'platform'}, text=True, capture_output=True)
             assert result.returncode == 1 and result.stderr.strip() == 'platform prebuilt prerequisite failed', (missing, result)
-    print('ok unset platform selection refuses through the prerequisite path')
+            result = subprocess.run(['bash', '-u', str(script), '--browser-once'], env=env, text=True, capture_output=True)
+            assert result.returncode == 1 and result.stderr.strip() == 'browser prebuilt prerequisite failed', (missing, result)
+            browser_source = '''. "$1"
+unset "$2"
+mktemp() { printf '%s\\n' 'unexpected bundle allocation' >&2; return 1; }
+run_suite stellar-agent-cli testnet-acceptance,live-platform-keyring browser_origin_testnet_acceptance
+'''
+            result = subprocess.run(['bash', '-uc', browser_source, 'selection', str(driver), missing], env={**env, 'STELLAR_AGENT_TEST_KEYRING': 'platform'}, text=True, capture_output=True)
+            assert result.returncode == 1 and result.stderr.strip() == 'browser prebuilt prerequisite failed', (missing, result)
+    print('ok unset platform and browser selection refuse through the prerequisite path')
 if "inventory" in selected:
     with tempfile.TemporaryDirectory() as temporary:
         base = Path(temporary)
@@ -657,9 +1017,10 @@ if "workflow" in selected:
                     "        run: bash .github/scripts/install-packages.sh "
                     "libudev-dev pkg-config libnss3-tools gnome-keyring dbus\n")
     assert text.count(installation) == 2, "legacy jobs retain their bounded merged package set"
-    assert text.count("run: bash .github/scripts/install-packages.sh ") == 5
-    assert text.count("run: bash .github/scripts/install-packages.sh libudev-dev pkg-config\n") == 2
+    assert text.count("run: bash .github/scripts/install-packages.sh ") == 7
+    assert text.count("run: bash .github/scripts/install-packages.sh libudev-dev pkg-config\n") == 3
     assert text.count("run: bash .github/scripts/install-packages.sh gnome-keyring dbus\n") == 1
+    assert text.count("run: bash .github/scripts/install-packages.sh libnss3-tools gnome-keyring dbus\n") == 1
     assert not any("apt-get" in line for line in text.splitlines() if not line.lstrip().startswith("#"))
     assert re.search(r"mainnet_write:\n(?:(?!      \w).*\n)*?        default: true\n", text)
     assert re.search(r"full_run:\n(?:(?!      \w).*\n)*?        default: false\n", text)
@@ -688,7 +1049,7 @@ if "workflow" in selected:
     assert f"    if: {guard}\n" in config
     assert re.findall(r"^  ([a-z0-9-]+):$", text.split('\njobs:\n', 1)[1], re.M) == [
         "config", "acceptance-1", "acceptance-2", "provider-build", "provider-execution",
-        "platform-build", "platform-execution", "acceptance-complete"]
+        "platform-build", "platform-execution", "browser-build", "browser-execution", "acceptance-complete"]
     jobs = re.findall(r"^  (acceptance-[12]):\n(.*?)(?=^  [a-z].*:\n|\Z)", text, re.M | re.S)
     assert [name for name, _ in jobs] == ["acceptance-1", "acceptance-2"]
     second = "${{ !cancelled() && needs.config.result == 'success' && (" + guard + ") && (needs.acceptance-1.result == 'success' || (inputs.full_run && needs.acceptance-1.result == 'failure')) }}"
@@ -773,13 +1134,25 @@ if "workflow" in selected:
         assert 'run-testnet-attempt.sh --platform-prebuilt' in str(platform_run)
         assert not any(word in str(platform_run) for word in ('rust-toolchain', 'rust-cache', 'cargo ', 'run-testnet-acceptance.sh'))
         assert 'testnet-acceptance,live-platform-keyring platform_provisioning_testnet_acceptance' in (root / '.github/scripts/run-testnet-acceptance.sh').read_text()
-        for job, packages in [('platform-build', 'libudev-dev pkg-config'), ('platform-execution', 'gnome-keyring dbus')]:
+        browser_build = jobs['browser-build']
+        browser_run = jobs['browser-execution']
+        assert 'environment' not in browser_build and 'secrets' not in str(browser_build)
+        assert browser_run['environment'] == '${{ needs.config.outputs.environment }}'
+        assert set(browser_run['needs']) == {'config', 'acceptance-2', 'provider-execution', 'platform-execution', 'browser-build'}
+        assert 'run-testnet-attempt.sh --browser-prebuilt' in str(browser_run)
+        assert not any(word in str(browser_run) for word in ('rust-toolchain', 'rust-cache', 'cargo ', 'run-testnet-acceptance.sh'))
+        browser_step = next(step for step in browser_run['steps'] if step.get('name') == 'Execute protected browser origin')
+        assert browser_step['env']['STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF'] == '${{ vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF }}'
+        assert browser_step['env']['STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE'] == '${{ secrets[vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF] }}'
+        assert 'testnet-acceptance,live-platform-keyring browser_origin_testnet_acceptance' in (root / '.github/scripts/run-testnet-acceptance.sh').read_text()
+        for job, packages in [('platform-build', 'libudev-dev pkg-config'), ('platform-execution', 'gnome-keyring dbus'),
+                              ('browser-build', 'libudev-dev pkg-config'), ('browser-execution', 'libnss3-tools gnome-keyring dbus')]:
             calls = [step for step in jobs[job]['steps'] if 'install-packages.sh' in step.get('run', '')]
             assert len(calls) == 1 and calls[0]['timeout-minutes'] == 5
             assert calls[0]['run'] == 'bash .github/scripts/install-packages.sh ' + packages
 
         complete = jobs['acceptance-complete']
-        assert set(complete['needs']) == {'config', 'acceptance-1', 'acceptance-2', 'provider-build', 'provider-execution', 'platform-build', 'platform-execution'}
+        assert set(complete['needs']) == {'config', 'acceptance-1', 'acceptance-2', 'provider-build', 'provider-execution', 'platform-build', 'platform-execution', 'browser-build', 'browser-execution'}
         assert complete['if'] == f"always() && ({jobs['config']['if']})"
         for event, switch, ref in itertools.product(
                 ['schedule', 'workflow_dispatch'], ['on', 'off'], ['refs/heads/main', 'refs/heads/next']):
@@ -795,10 +1168,10 @@ if "workflow" in selected:
                      for name, job in jobs.items()
                      if any(keyring in step.get('env', {}) for step in job.get('steps', []))}
         assert forwarded == {name: ["${{ inputs.keyring || 'headless' }}"] for name in (
-            'acceptance-1', 'acceptance-2', 'provider-build', 'provider-execution')} | {name: ['platform'] for name in ('platform-build', 'platform-execution')}, forwarded
+            'acceptance-1', 'acceptance-2', 'provider-build', 'provider-execution')} | {name: ['platform'] for name in ('platform-build', 'platform-execution', 'browser-build', 'browser-execution')}, forwarded
         assert 'default: headless' in text
         completion = complete['steps'][0]['run']
-        for results, expected in [('success,' * 6 + 'success', 0), ('success,' * 5 + 'success', 1), ('success,' * 6 + 'failure', 1), ('success,' * 6 + 'skipped', 1), ('success,' * 6 + 'cancelled', 1)]:
+        for results, expected in [('success,' * 8 + 'success', 0), ('success,' * 7 + 'success', 1), ('success,' * 8 + 'failure', 1), ('success,' * 8 + 'skipped', 1), ('success,' * 8 + 'cancelled', 1)]:
             result = subprocess.run(['bash'], input=completion, env={**os.environ, 'RESULTS': results}, text=True, capture_output=True)
             assert result.returncode == expected, results
         runner = root / '.github/scripts/run-provider-preflight.sh'
@@ -806,7 +1179,7 @@ if "workflow" in selected:
             assert '\n. "$REPO_ROOT/.github/scripts/run-testnet-attempt.sh"\n' in path.read_text(), 'attempt helper must have a literal repository path'
         closure = runner.read_text() + (root / '.github/scripts/run-testnet-attempt.sh').read_text()
         assert not re.search(r'\bcargo\s+(test|build|check)|rust-toolchain|install-packages', closure)
-        registry_read = '  python3 - "$ATTEMPT_SCRIPT_DIR/run-testnet-acceptance.sh" <<' + chr(39) + 'PYBUNDLE' + chr(39)
+        registry_read = '  run_aux python3 - "$ATTEMPT_SCRIPT_DIR/run-testnet-acceptance.sh" <<' + chr(39) + 'PYBUNDLE' + chr(39)
         assert [line for line in closure.splitlines() if 'run-testnet-acceptance.sh' in line] == [registry_read]
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
@@ -1006,19 +1379,24 @@ for row in rows: print(json.dumps(row))
         # Cargo-free platform artifact execution: the fake harness is offline evidence only.
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
+            fixture_path = base / 'harness-fixture.json'
+            def run_harness_fixture(*args, **kwargs):
+                fixture_path.write_text(json.dumps({key: value for key, value in kwargs['env'].items() if key.startswith('FAKE_')}))
+                return subprocess.run(*args, **kwargs)
             artifact = base / 'bundle'
             artifact.mkdir()
             count = base / 'calls'
             harness = artifact / 'platform-provisioning'
             harness.write_text("""#!/usr/bin/env python3
-import os, pathlib, sys
+import json, os, pathlib, sys
+fixture = json.loads(pathlib.Path(FIXTURE_PATH).read_text())
 assert pathlib.Path(os.environ['STELLAR_AGENT_ACCEPTANCE_BUNDLE']).is_absolute()
 assert pathlib.Path(os.environ['STELLAR_AGENT_ACCEPTANCE_CLI']).is_absolute()
-if os.environ.get('FAKE_ROOT'):
-    assert pathlib.Path.cwd().resolve() == pathlib.Path(os.environ['FAKE_ROOT']).resolve()
-count = pathlib.Path(os.environ['FAKE_CALLS'])
+if fixture.get('FAKE_ROOT'):
+    assert pathlib.Path.cwd().resolve() == pathlib.Path(fixture['FAKE_ROOT']).resolve()
+count = pathlib.Path(fixture['FAKE_CALLS'])
 with count.open('a') as output: output.write('call\\n')
-mode = os.environ['FAKE_MODE']
+mode = fixture['FAKE_MODE']
 if mode == 'retry' and len(count.read_text().splitlines()) > 1: mode = 'pass'
 if mode == 'pass': print('{"evidence":"protected-testnet-platform-ready"}')
 if mode == 'skip': print('SKIP unavailable')
@@ -1026,7 +1404,7 @@ passed = 0 if mode in ('zero', 'retry', 'fail') else 1
 failed = 1 if mode in ('retry', 'fail') else 0
 print(f'test result: ok. {passed} passed; {failed} failed; 0 ignored; 0 measured;')
 sys.exit(failed)
-""")
+""".replace("FIXTURE_PATH", repr(str(fixture_path))))
             harness.chmod(0o700)
             child = artifact / 'stellar-agent'
             child.write_bytes(harness.read_bytes())
@@ -1045,7 +1423,7 @@ sys.exit(failed)
                                SHARE='1/2', FILTER='', STELLAR_AGENT_ACCEPTANCE_BUNDLE=str(artifact),
                                TESTNET_ATTEMPT_DIR=str(records), RETRY_COOLDOWN='0', FAKE_MODE=mode,
                                FAKE_CALLS=str(count), FAKE_ROOT=str(root))
-                    result = subprocess.run(['bash', str(script), '--platform-prebuilt'], env=env, text=True, capture_output=True)
+                    result = run_harness_fixture(['bash', str(script), '--platform-prebuilt'], env=env, text=True, capture_output=True)
                     assert result.returncode == status, (mode, result)
                     assert len(list(records.glob('*.status'))) == attempts
                     assert len(count.read_text().splitlines()) == attempts
@@ -1058,7 +1436,7 @@ sys.exit(failed)
                 outside_env = dict(env, STELLAR_AGENT_ACCEPTANCE_BUNDLE=artifact.name,
                                    TESTNET_ATTEMPT_DIR=outside_records.name, FAKE_MODE='pass')
                 count.write_text('')
-                outside = subprocess.run(['bash', str(script), '--platform-prebuilt'],
+                outside = run_harness_fixture(['bash', str(script), '--platform-prebuilt'],
                                          cwd=base, env=outside_env, text=True, capture_output=True)
                 assert outside.returncode == 0, outside
                 assert len(list(outside_records.glob('*.status'))) == 1
@@ -1067,7 +1445,7 @@ sys.exit(failed)
                 slashless_env = dict(env, STELLAR_AGENT_ACCEPTANCE_BUNDLE=str(artifact),
                                      TESTNET_ATTEMPT_DIR=str(slashless_records), FAKE_MODE='pass')
                 count.write_text('')
-                slashless = subprocess.run(['bash', 'run-testnet-attempt.sh', '--platform-prebuilt'],
+                slashless = run_harness_fixture(['bash', 'run-testnet-attempt.sh', '--platform-prebuilt'],
                                            cwd=root / '.github/scripts', env=slashless_env, text=True, capture_output=True)
                 assert slashless.returncode == 0, slashless
                 assert len(list(slashless_records.glob('*.status'))) == 1
@@ -1088,7 +1466,7 @@ run_suite stellar-agent-cli testnet-acceptance,live-platform-keyring platform_pr
                     local_env = dict(env, TESTNET_ATTEMPT_DIR=str(local_records), FAKE_MODE=mode,
                                      FAKE_BUNDLE_SOURCE=str(artifact), FAKE_BUNDLE_LOG=str(bundle_log),
                                      STELLAR_AGENT_TEST_KEYRING='platform', TMPDIR=str(base))
-                    result = subprocess.run(['bash', '-uc', local_script, 'local', str(root / '.github/scripts/run-testnet-acceptance.sh')], env=local_env, text=True, capture_output=True)
+                    result = run_harness_fixture(['bash', '-uc', local_script, 'local', str(root / '.github/scripts/run-testnet-acceptance.sh')], env=local_env, text=True, capture_output=True)
                     assert result.returncode == status, (mode, result)
                     assert not Path(bundle_log.read_text().strip()).exists(), 'attempt bundle must be removed'
                     assert not list(local_records.glob('platform-output.*')), 'single-attempt logs must be removed'
@@ -1099,14 +1477,14 @@ run_suite stellar-agent-cli testnet-acceptance,live-platform-keyring platform_pr
                 (artifact / 'manifest.json').write_text(json.dumps(manifest))
                 once_records = base / f'once-{state}'
                 empty_env = dict(env, SHARE='', FILTER='', TESTNET_ATTEMPT_DIR=str(once_records), FAKE_MODE='pass')
-                result = subprocess.run(['bash', str(script), '--platform-once'], env=empty_env, text=True, capture_output=True)
+                result = run_harness_fixture(['bash', str(script), '--platform-once'], env=empty_env, text=True, capture_output=True)
                 assert result.returncode == 0, result
                 assert once_records.is_dir() and not list(once_records.glob('platform-output.*'))
                 for missing in ('SHARE', 'FILTER'):
                     absent = dict(empty_env)
                     absent.pop(missing)
                     count.write_text('')
-                    result = subprocess.run(['bash', str(script), '--platform-once'], env=absent, text=True, capture_output=True)
+                    result = run_harness_fixture(['bash', str(script), '--platform-once'], env=absent, text=True, capture_output=True)
                     assert result.returncode == 1 and not count.read_text(), (missing, result)
                 manifest['share'] = '1/2'
                 for field in ('revision', 'mainnet_write', 'share', 'filter', 'selected'):
@@ -1114,13 +1492,182 @@ run_suite stellar-agent-cli testnet-acceptance,live-platform-keyring platform_pr
                     invalid[field] = not manifest[field] if isinstance(manifest[field], bool) else 'wrong'
                     (artifact / 'manifest.json').write_text(json.dumps(invalid))
                     count.write_text('')
-                    result = subprocess.run(['bash', str(script), '--platform-prebuilt'], env=env, text=True, capture_output=True)
+                    result = run_harness_fixture(['bash', str(script), '--platform-prebuilt'], env=env, text=True, capture_output=True)
                     assert result.returncode != 0 and not count.read_text(), field
+                # Under bash -euo pipefail, expected nonzero manifest and attempt results still
+                # run status handling, retries, and retained records.
+                (artifact / 'manifest.json').write_text(json.dumps(manifest))
+                for mode, status, attempts in [('retry', 1, 2), ('zero', 2, 1), ('fail', 1, 2)]:
+                    count.write_text('')
+                    records = base / f'platform-errexit-{state}-{mode}'
+                    ee_env = dict(env, TESTNET_ATTEMPT_DIR=str(records), FAKE_MODE=mode)
+                    result = run_harness_fixture(['bash', '-euo', 'pipefail', str(script), '--platform-prebuilt'], env=ee_env, text=True, capture_output=True)
+                    assert result.returncode == status, ('platform-errexit', state, mode, result)
+                    assert len(list(records.glob('*.status'))) == attempts, ('platform-errexit', state, mode, attempts)
+                    assert len(count.read_text().splitlines()) == attempts, ('platform-errexit', state, mode, attempts)
+                    assert 'platform provisioning:' in result.stdout, ('platform-errexit summary', state, mode, result.stdout)
+                unselected = dict(manifest, share='2/2', selected=False)
+                (artifact / 'manifest.json').write_text(json.dumps(unselected))
+                count.write_text('')
+                unselected_records = base / f'platform-errexit-unselected-{state}'
+                unselected_env = dict(env, SHARE='2/2', TESTNET_ATTEMPT_DIR=str(unselected_records))
+                result = run_harness_fixture(['bash', '-euo', 'pipefail', str(script), '--platform-prebuilt'], env=unselected_env, text=True, capture_output=True)
+                assert result.returncode == 0 and 'platform target not selected by share/filter' in result.stdout and not count.read_text(), result
                 manifest['cli']['sha256'] = '0' * 64
                 (artifact / 'manifest.json').write_text(json.dumps(manifest))
-                result = subprocess.run(['bash', str(script), '--platform-prebuilt'], env=env, text=True, capture_output=True)
-                assert result.returncode != 0 and not count.read_text()
-        print('ok platform prebuilt mandatory attempts, feature states and artifact refusal')
+                bad_records = base / f'platform-errexit-bad-{state}'
+                bad_env = dict(env, TESTNET_ATTEMPT_DIR=str(bad_records))
+                result = run_harness_fixture(['bash', '-euo', 'pipefail', str(script), '--platform-prebuilt'], env=bad_env, text=True, capture_output=True)
+                assert result.returncode == 1 and not count.read_text(), result
+                assert (bad_records / 'platform_provisioning_testnet_acceptance.attempt-1.status').read_text().strip() == '1'
+                assert 'platform prebuilt prerequisite failed' in (bad_records / 'platform_provisioning_testnet_acceptance.attempt-1.log').read_text()
+        print('ok platform prebuilt mandatory attempts, feature states, errexit handling and artifact refusal')
+        # Browser-origin secret-free build and 3-attempt prebuilt execution with retained failure.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            fixture_path = base / 'harness-fixture.json'
+            def run_harness_fixture(*args, **kwargs):
+                fixture_path.write_text(json.dumps({key: value for key, value in kwargs['env'].items() if key.startswith('FAKE_')}))
+                return subprocess.run(*args, **kwargs)
+            tools = base / 'tools'
+            tools.mkdir()
+            source_binary = base / 'compiled-browser'
+            source_binary.write_bytes(b'offline browser compiler artifact')
+            stub = tools / 'cargo'
+            stub.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+assert not any(key.startswith('STELLAR_AGENT_ACCEPTANCE_') for key in os.environ)
+pathlib.Path(os.environ['FAKE_ARGS']).write_text(' '.join(sys.argv[1:]))
+features = sorted(sys.argv[sys.argv.index('--features') + 1].split(',') + ['test-helpers'])
+rows = [dict(reason='compiler-artifact', executable=os.environ['FAKE_BINARY'], features=features, target=dict(name=name, kind=[kind]), profile=dict(test=test)) for name, kind, test in [('stellar-agent','bin',False),('browser_origin_testnet_acceptance','test',True)]]
+for row in rows: print(json.dumps(row))
+''')
+            stub.chmod(0o700)
+            revision = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+            for state in ('off', 'on'):
+                bundle = base / ('browser-build-' + state)
+                args = base / ('browser-args-' + state)
+                build_env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
+                                 STELLAR_AGENT_ACCEPTANCE_BUNDLE=str(bundle),
+                                 STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF='tls-ref-sentinel',
+                                 STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE='tls-bundle-sentinel',
+                                 EXPECTED_REVISION=revision, MAINNET_WRITE=state, SHARE='2/2',
+                                 FILTER='browser_origin_testnet_acceptance',
+                                 STELLAR_AGENT_TEST_KEYRING='platform', FAKE_ARGS=str(args),
+                                 FAKE_BINARY=str(source_binary))
+                result = run_harness_fixture(['bash', str(root / '.github/scripts/run-testnet-acceptance.sh'), '--build-browser-origin'], env=build_env, text=True, capture_output=True)
+                assert result.returncode == 0, (state, result)
+                features = ('mainnet-write,' if state == 'on' else '') + 'testnet-acceptance,live-platform-keyring'
+                assert args.read_text() == f'test -p stellar-agent-cli --no-default-features --features {features} --test browser_origin_testnet_acceptance --no-run --message-format=json'
+                assert 'tls-bundle-sentinel' not in result.stdout + result.stderr
+                manifest = json.loads((bundle / 'manifest.json').read_text())
+                assert manifest['selected'] is True and manifest['harness']['path'] == 'browser-origin'
+            artifact = base / 'browser-bundle'
+            artifact.mkdir()
+            count = base / 'browser-calls'
+            sleeps = base / 'browser-sleeps'
+            sleep_stub = tools / 'sleep'
+            sleep_stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$1" >> ' + shlex.quote(str(sleeps)) + '\n')
+            sleep_stub.chmod(0o700)
+            harness = artifact / 'browser-origin'
+            harness.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, sys
+fixture = json.loads(pathlib.Path(FIXTURE_PATH).read_text())
+count = pathlib.Path(fixture['FAKE_CALLS'])
+with count.open('a') as output: output.write('call\\n')
+attempt = len(count.read_text().splitlines())
+mode = fixture['FAKE_MODE']
+if mode == 'retry2' and attempt >= 2: mode = 'pass'
+if mode == 'retry3' and attempt >= 3: mode = 'pass'
+if mode == 'pass': print('{"evidence":"protected-testnet-browser-origin-delivered"}')
+if mode == 'skip': print('SKIP unavailable')
+passed = 0 if mode in ('zero', 'retry2', 'retry3', 'fail') else 1
+failed = 1 if mode in ('retry2', 'retry3', 'fail') else 0
+print(f'test result: ok. {passed} passed; {failed} failed; 0 ignored; 0 measured;')
+sys.exit(failed)
+""".replace("FIXTURE_PATH", repr(str(fixture_path))))
+            harness.chmod(0o700)
+            child = artifact / 'stellar-agent'
+            child.write_bytes(harness.read_bytes())
+            script = root / '.github/scripts/run-testnet-attempt.sh'
+            for state in ('off', 'on'):
+                manifest = dict(schema=1, revision='b' * 40, mainnet_write=state == 'on',
+                                target='x86_64-unknown-linux-gnu', test_features=['live-platform-keyring', 'test-helpers', 'testnet-acceptance'],
+                                share='2/2', filter='', selected=True,
+                                cli=dict(path=child.name, sha256=hashlib.sha256(child.read_bytes()).hexdigest()),
+                                harness=dict(path=harness.name, sha256=hashlib.sha256(harness.read_bytes()).hexdigest()))
+                (artifact / 'manifest.json').write_text(json.dumps(manifest))
+                for mode, status, attempts, want_sleeps in [
+                    ('pass', 0, 1, []),
+                    ('zero', 2, 1, []),
+                    ('missing-evidence', 1, 3, ['11', '22']),
+                    ('skip', 1, 3, ['11', '22']),
+                    ('fail', 1, 3, ['11', '22']),
+                    ('retry2', 1, 2, ['11']),
+                    ('retry3', 1, 3, ['11', '22']),
+                ]:
+                    count.write_text('')
+                    sleeps.write_text('')
+                    records = base / f'browser-{state}-{mode}'
+                    env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
+                               EXPECTED_REVISION='b' * 40, MAINNET_WRITE=state,
+                               SHARE='2/2', FILTER='', STELLAR_AGENT_ACCEPTANCE_BUNDLE=str(artifact),
+                               TESTNET_ATTEMPT_DIR=str(records), RETRY_COOLDOWN='11',
+                               BROWSER_RETRY_COOLDOWN='22', FAKE_MODE=mode,
+                               FAKE_CALLS=str(count), FAKE_SLEEPS=str(sleeps))
+                    result = run_harness_fixture(['bash', str(script), '--browser-prebuilt'], env=env, text=True, capture_output=True)
+                    assert result.returncode == status, (state, mode, result)
+                    assert len(list(records.glob('*.status'))) == attempts, (state, mode, attempts)
+                    assert len(count.read_text().splitlines()) == attempts, (state, mode, attempts)
+                    assert sleeps.read_text().splitlines() == want_sleeps, (state, mode, sleeps.read_text())
+                    assert not list(records.glob('browser-output.*'))
+                    if mode == 'retry3':
+                        statuses = [path.read_text().strip() for path in sorted(records.glob('*.status'))]
+                        assert statuses == ['1', '1', '0'], statuses
+                bad = dict(manifest, share='1/2')
+                (artifact / 'manifest.json').write_text(json.dumps(bad))
+                count.write_text('')
+                result = run_harness_fixture(['bash', str(script), '--browser-prebuilt'], env=env, text=True, capture_output=True)
+                assert result.returncode == 1 and not count.read_text()
+                # Under bash -euo pipefail, expected nonzero manifest and attempt results still
+                # run status handling, retries, cooldowns, and retained records.
+                (artifact / 'manifest.json').write_text(json.dumps(manifest))
+                for mode, status, attempts, want_sleeps in [
+                    ('pass', 0, 1, []),
+                    ('zero', 2, 1, []),
+                    ('retry2', 1, 2, ['11']),
+                    ('retry3', 1, 3, ['11', '22']),
+                    ('fail', 1, 3, ['11', '22']),
+                ]:
+                    count.write_text('')
+                    sleeps.write_text('')
+                    records = base / f'browser-errexit-{state}-{mode}'
+                    ee_env = dict(env, TESTNET_ATTEMPT_DIR=str(records), FAKE_MODE=mode)
+                    result = run_harness_fixture(['bash', '-euo', 'pipefail', str(script), '--browser-prebuilt'], env=ee_env, text=True, capture_output=True)
+                    assert result.returncode == status, ('errexit', state, mode, result)
+                    assert len(list(records.glob('*.status'))) == attempts, ('errexit', state, mode, attempts)
+                    assert len(count.read_text().splitlines()) == attempts, ('errexit', state, mode, attempts)
+                    assert sleeps.read_text().splitlines() == want_sleeps, ('errexit', state, mode, sleeps.read_text())
+                    assert 'browser origin:' in result.stdout, ('errexit summary', state, mode, result.stdout)
+                    if mode == 'retry3':
+                        statuses = [path.read_text().strip() for path in sorted(records.glob('*.status'))]
+                        assert statuses == ['1', '1', '0'], statuses
+                unselected = dict(manifest, share='1/2', selected=False)
+                (artifact / 'manifest.json').write_text(json.dumps(unselected))
+                count.write_text('')
+                unselected_records = base / f'browser-errexit-unselected-{state}'
+                unselected_env = dict(env, SHARE='1/2', TESTNET_ATTEMPT_DIR=str(unselected_records))
+                result = run_harness_fixture(['bash', '-euo', 'pipefail', str(script), '--browser-prebuilt'], env=unselected_env, text=True, capture_output=True)
+                assert result.returncode == 0 and 'browser target not selected by share/filter' in result.stdout and not count.read_text(), result
+                bad_records = base / f'browser-errexit-bad-{state}'
+                bad_env = dict(env, TESTNET_ATTEMPT_DIR=str(bad_records))
+                (artifact / 'manifest.json').write_text(json.dumps(bad))
+                count.write_text('')
+                result = run_harness_fixture(['bash', '-euo', 'pipefail', str(script), '--browser-prebuilt'], env=bad_env, text=True, capture_output=True)
+                assert result.returncode == 1 and not count.read_text(), result
+                assert (bad_records / 'browser_origin_testnet_acceptance.attempt-1.status').read_text().strip() == '1'
+                assert 'browser prebuilt prerequisite failed' in (bad_records / 'browser_origin_testnet_acceptance.attempt-1.log').read_text()
+        print('ok browser prebuilt 3-attempt policy, secret-free build, errexit handling and artifact refusal')
         print('ok acceptance_driver_registers_provider_preflight')
     acceptance_driver_registers_provider_preflight()
     print("ok run form, Monday parity, share conditions and config consumers")
@@ -1145,11 +1692,11 @@ with tempfile.TemporaryDirectory() as temporary:
     for args in (["--case"], ["--case", "unknown"], ["--case", "payment", "extra"], ["payment"], ["--other", "payment"]):
         result = subprocess.run(["bash", str(script), *args], capture_output=True, text=True)
         assert result.returncode == 2 and "usage:" in result.stderr and not result.stdout, (args, result)
-    for name in ("payment", "workflow", "binary", "records", "inventory", "roots", "platform-selection", "session-normal", "session-term", "session-int", "session-hup", "session-worker-failure", "session-validation-refusal", "session-validation-marker", "session-unlock-failure", "session-daemon-failure", "session-teardown-failure", "session-bus-failure", "session-bus-timeout", "attempts", "parser", None):
+    for name in ("payment", "workflow", "binary", "records", "inventory", "roots", "platform-selection", "aux-environments", "session-root", "session-cleanup", "consolidation-runtime", "session-normal", "session-term", "session-int", "session-hup", "session-worker-failure", "session-validation-refusal", "session-validation-marker", "session-unlock-failure", "session-daemon-failure", "session-teardown-failure", "session-daemon-exit", "session-daemon-exit-worker","session-bus-failure", "session-bus-timeout", "attempts", "parser", None):
         args = [] if name is None else ["--case", name]
         result = subprocess.run(["bash", str(script), *args], capture_output=True, text=True)
         expected = ("parser\n" if name == "parser" else
-                    f"contracts:{name}\n" if name in ("payment", "workflow", "binary", "records", "inventory", "roots", "platform-selection", "session-normal", "session-term", "session-int", "session-hup", "session-worker-failure", "session-validation-refusal", "session-validation-marker", "session-unlock-failure", "session-daemon-failure", "session-teardown-failure", "session-bus-failure", "session-bus-timeout") else
+                    f"contracts:{name}\n" if name in ("payment", "workflow", "binary", "records", "inventory", "roots", "platform-selection", "aux-environments", "session-root", "session-cleanup", "consolidation-runtime", "session-normal", "session-term", "session-int", "session-hup", "session-worker-failure", "session-validation-refusal", "session-validation-marker", "session-unlock-failure", "session-daemon-failure", "session-teardown-failure", "session-daemon-exit", "session-daemon-exit-worker","session-bus-failure", "session-bus-timeout") else
                     "contracts:\nparser\nattempts\n")
         assert result.returncode == 0 and result.stdout == expected, (args, result.stdout, result.stderr)
 print("ok strict argument parser and routing")
@@ -1555,8 +2102,8 @@ selection_case() {
     read -r crate _ target <<< "${SUITES[$index]}"
     if [ -n "$share" ] && [ "$((index % ${share#*/}))" -ne "$((${share%/*} - 1))" ]; then continue; fi
     [[ "$crate/$target" == *"$filter"* ]] || continue
-    if [ -n "$delegation" ] && [[ "$target" = provider_preflight_testnet_acceptance || "$target" = platform_provisioning_testnet_acceptance ]]; then continue; fi
-    if [ "$target" = platform_provisioning_testnet_acceptance ]; then needs_platform=1; fi
+    if [ -n "$delegation" ] && [[ "$target" = provider_preflight_testnet_acceptance || "$target" = platform_provisioning_testnet_acceptance || "$target" = browser_origin_testnet_acceptance ]]; then continue; fi
+    if [[ "$target" = platform_provisioning_testnet_acceptance || "$target" = browser_origin_testnet_acceptance ]]; then needs_platform=1; fi
     expected="${expected}${target} "
     count=$((count + 1))
   done
@@ -1593,6 +2140,8 @@ for state in off on; do
   selection_case '' '' 0 "$state" --delegate-provider-preflight
   selection_case 1/2 platform_provisioning_testnet_acceptance 0 "$state" --delegate-provider-preflight
   selection_case 1/2 platform_provisioning_testnet_acceptance 2 "$state"
+  selection_case 2/2 browser_origin_testnet_acceptance 0 "$state" --delegate-provider-preflight
+  selection_case 2/2 browser_origin_testnet_acceptance 2 "$state"
 done
 # acceptance_driver_registers_provider_preflight: appended target follows normal selection.
 for state in off on; do
@@ -1620,7 +2169,7 @@ done
 # Unset SHARE selects the full registry, including browser entries.
 # shellcheck source-path=SCRIPTDIR source=run-testnet-acceptance.sh
 # shellcheck disable=SC1091 # The gate omits -x; the driver is sourced dynamically.
-if (unset SHARE; source "$DRIVER"; check_share && in_share 61); then
+if (unset SHARE; source "$DRIVER"; check_share && in_share 63); then
   pass '(g) unset SHARE selects every entry'
 else
   fail '(g) unset SHARE rejects a registered entry'
@@ -1756,6 +2305,7 @@ stellar-agent-approval-remote remote_approval_browser_testnet_acceptance fixture
 stellar-agent-approval-remote rule_proposal_remote_browser_testnet_acceptance fixture
 stellar-agent-cli provider_preflight_testnet_acceptance no-keyring
 stellar-agent-cli platform_provisioning_testnet_acceptance native-capable
+stellar-agent-cli browser_origin_testnet_acceptance native-capable
 MATRIX
 )
 while read -r crate target expected; do
@@ -1803,6 +2353,7 @@ if [ "${STELLAR_AGENT_TEST_KEYRING-}" = platform ]; then
     stellar-agent-cli/smart_account_execute_testnet_acceptance) want_native=1 ;;
     stellar-agent-cli/cap85_external_ref_cli_testnet_acceptance) want_native=1 ;;
     stellar-agent-cli/platform_provisioning_testnet_acceptance) want_native=1 ;;
+    stellar-agent-cli/browser_origin_testnet_acceptance) want_native=1 ;;
   esac
   got_native=0
   case "$*" in *live-platform-keyring*) got_native=1 ;; esac
@@ -1856,6 +2407,11 @@ for target in "${TRUSTED_BROWSER_SUITES[@]}"; do
     fail "(k) trusted suite $target is not in BROWSER_SUITE_TARGETS"
   fi
 done
+if is_browser_suite browser_origin_testnet_acceptance && ! needs_browser_trust browser_origin_testnet_acceptance; then
+  pass "(k) browser_origin_testnet_acceptance is a browser suite distinct from generated-trust fixtures"
+else
+  fail "(k) browser_origin_testnet_acceptance browser/trust classification differs"
+fi
 # The remote approval crate forwards mainnet-write, so its suites build
 # with the feature under MAINNET_WRITE=on.
 if ! grep -qE '^mainnet-write *=' crates/stellar-agent-approval-remote/Cargo.toml; then
