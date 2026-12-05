@@ -4584,14 +4584,33 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
     let executable = attempt.paths().root().join("chromium-fixture");
     let rules = "MAP control.invalid 127.0.0.1";
     let args_file = attempt.paths().root().join("arguments");
+    let handoff = attempt.paths().home().join("DevToolsActivePort");
+    let staged = attempt.paths().root().join("staged-handoff");
     let source = format!(
-        "#!/bin/sh\n[ \"$TMPDIR\" = '{}' ] || exit 31\nprintf '%s\\n' \"$@\" > '{}'\nexec sleep 30\n",
+        "#!/bin/sh\n[ \"$TMPDIR\" = '{}' ] || exit 31\nprintf '%s\\n' \"$@\" > '{}'\n[ ! -e '{staged}' ] || mv '{staged}' '{handoff}'\nexec sleep 30\n",
         attempt.paths().tmp_dir().display(),
-        args_file.display()
+        args_file.display(),
+        staged = staged.display(),
+        handoff = handoff.display()
     );
     std::fs::write(&executable, source).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let handoff = attempt.paths().home().join("DevToolsActivePort");
+    // The fixture records TMPDIR and its arguments before it publishes the staged handoff, as
+    // Chromium writes DevToolsActivePort after start-up, so this launch cannot reap it first.
+    // The 100 ms launches below can reap it before its first line: macOS can delay the first
+    // exec of a new script past 100 ms.
+    std::fs::write(&staged, "1234\n/wrong/path").unwrap();
+    let recorded = browser::launch_chromium(
+        &executable,
+        attempt.paths().home(),
+        &attempt.paths().tmp_dir(),
+        Some(rules),
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    assert!(
+        matches!(recorded, Err(error) if error.category == "debug_port_invalid" && !error.cleanup_failed)
+    );
     for (contents, expected) in [
         ("not-a-port\n/devtools/browser/id", "debug_port_invalid"),
         ("0\n/devtools/browser/id", "debug_port_invalid"),

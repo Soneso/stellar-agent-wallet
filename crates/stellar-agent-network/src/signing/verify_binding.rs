@@ -357,9 +357,9 @@ pub(crate) fn signature_verifies(key: &[u8; 32], payload: &[u8; 32], signature: 
 }
 
 /// Whether one signature on a `Tx` envelope is `signer_key`'s signature over
-/// the transaction's mainnet payload.
+/// the transaction's payload on the authorized network.
 ///
-/// The check a mainnet submit grant adds to
+/// The check a checked-chain submit grant adds to
 /// [`verify_signature_network_binding`], which has already accounted for
 /// every signature on the envelope: the grant's signer must be among them.
 /// Only signatures whose hint matches the key are tried. Any other envelope
@@ -371,12 +371,13 @@ pub(crate) fn signature_verifies(key: &[u8; 32], payload: &[u8; 32], signature: 
 pub(crate) fn grant_signer_signed(
     envelope: &TransactionEnvelope,
     signer_key: &[u8; 32],
+    network_passphrase: &str,
 ) -> Result<bool, WalletError> {
     let TransactionEnvelope::Tx(v1) = envelope else {
         return Ok(false);
     };
     let payload = payload_hash(
-        &network_id(MAINNET_PASSPHRASE),
+        &network_id(network_passphrase),
         &TransactionSignaturePayloadTaggedTransaction::Tx(v1.tx.clone()),
     )?;
     Ok(v1.signatures.iter().any(|signature| {

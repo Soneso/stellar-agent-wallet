@@ -27,7 +27,7 @@ use stellar_agent_test_support::webauthn::fixture_authenticator;
 
 include!("resolve_canonical_fold_tests.rs");
 
-fn checked(f: &MainnetConsentFixture) -> CheckedWriteContext<Testnet> {
+pub(crate) fn checked(f: &MainnetConsentFixture) -> CheckedWriteContext<Testnet> {
     NetworkContext::testnet_write(
         f.profile(),
         &ResolvedProfileName::from_flag(f.name()),
@@ -96,7 +96,7 @@ fn signer(f: &MainnetConsentFixture, role: EnrolledRole) -> EnrolledSigner {
     .unwrap()
 }
 
-fn audit(f: &MainnetConsentFixture) -> AuditReadiness {
+pub(crate) fn audit(f: &MainnetConsentFixture) -> AuditReadiness {
     let key = &f.profile().audit_log_hash_chain_key_id;
     crate::keyring::load_or_mint_secret_32(key).unwrap();
     crate::mainnet::audit_readiness::audit_readiness(f.profile(), f.name()).unwrap()
@@ -1292,7 +1292,7 @@ fn resolver_approval_kinds_follow_protected_testnet() {
     }
 }
 
-const CONSUMER_SIGNER_SEED: [u8; 32] = [0x2a; 32];
+pub(crate) const CONSUMER_SIGNER_SEED: [u8; 32] = [0x2a; 32];
 const CONSUMER_HOME_DOMAIN: &str = "anchor.example.com";
 const CONSUMER_EPHEMERAL: [u8; 32] = [0xe1; 32];
 
@@ -1991,30 +1991,31 @@ async fn classic_checked_chains(contend: bool) {
 /// that serve the source account and a claimable balance, and the checked
 /// rebuild of the consumer's stored intent with its witness and its policy
 /// authority. The wall clock is fixed while the case lives.
-struct ClassicCase<C: CheckedChain> {
-    f: MainnetConsentFixture,
-    consumer: MainnetConsumer,
+pub(crate) struct ClassicCase<C: CheckedChain> {
+    pub(crate) f: MainnetConsentFixture,
+    pub(crate) consumer: MainnetConsumer,
     tools: ClassicConsumerTools,
-    context: CheckedWriteContext<C>,
+    pub(crate) context: CheckedWriteContext<C>,
     policy: VerifiedPolicy,
     enablement: EnablementRecord,
     agent: EnrolledSigner,
-    now: u64,
+    pub(crate) now: u64,
     _clock: crate::clock::TestClockGuard,
     source: stellar_agent_test_support::signed_envelope::SignedTestEnvelope,
     /// The endpoints serve the case while it lives.
-    _primary: wiremock::MockServer,
-    _oracle: wiremock::MockServer,
-    client: crate::StellarRpcClient,
+    pub(crate) _primary: wiremock::MockServer,
+    pub(crate) _oracle: wiremock::MockServer,
+    pub(crate) client: crate::StellarRpcClient,
     account: crate::account::AccountView,
     intent: stellar_agent_core::approval::ClassicIntent,
     slot: crate::policy_state::IntentSlot,
     kind: crate::policy_state::OperationKind,
     operation_tool: crate::policy_state::OperationTool,
-    rebuilt: crate::operation_entry::CanonicalRebuild,
+    pub(crate) rebuilt: crate::operation_entry::CanonicalRebuild,
     inputs: crate::cross_check::ClassicInputs,
     authority: MainnetAuthority<'static>,
-    store: PersistedWindowStore,
+    pub(crate) store: PersistedWindowStore,
+    pub(crate) anchor_failure: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2022,6 +2023,10 @@ struct ClassicCaseOptions {
     oracle_claim_amount: Option<i64>,
     credit: bool,
     muxed: bool,
+    restricted: bool,
+    witness_optional: bool,
+    zero_ledger: bool,
+    failing_anchor: bool,
 }
 
 impl From<Option<i64>> for ClassicCaseOptions {
@@ -2045,8 +2050,95 @@ impl From<bool> for ClassicCaseMatrix {
 }
 
 impl<C: CheckedChain> ClassicCase<C> {
+    pub(crate) async fn muxed_payment(
+        name: &str,
+        credit: bool,
+        context_for: impl Fn(
+            &MainnetConsentFixture,
+        )
+            -> Result<CheckedWriteContext<C>, stellar_agent_core::error::WalletError>,
+    ) -> Result<Self, stellar_agent_core::error::WalletError> {
+        Self::new_with(
+            name,
+            C::CHAIN,
+            MainnetConsumer::CliPay,
+            context_for,
+            ClassicCaseOptions {
+                credit,
+                muxed: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn restricted_with_anchor_failure(
+        name: &str,
+        context_for: impl Fn(
+            &MainnetConsentFixture,
+        )
+            -> Result<CheckedWriteContext<C>, stellar_agent_core::error::WalletError>,
+    ) -> Result<Self, stellar_agent_core::error::WalletError> {
+        Self::new_with(
+            name,
+            C::CHAIN,
+            MainnetConsumer::McpPay,
+            context_for,
+            ClassicCaseOptions {
+                restricted: true,
+                failing_anchor: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    pub(crate) async fn anchor_control(
+        name: &str,
+        witness_optional: bool,
+        zero_ledger: bool,
+        context_for: impl Fn(
+            &MainnetConsentFixture,
+        )
+            -> Result<CheckedWriteContext<C>, stellar_agent_core::error::WalletError>,
+    ) -> Result<Self, stellar_agent_core::error::WalletError> {
+        Self::new_with(
+            name,
+            C::CHAIN,
+            if witness_optional {
+                MainnetConsumer::CliCreateAccount
+            } else {
+                MainnetConsumer::CliPay
+            },
+            context_for,
+            ClassicCaseOptions {
+                witness_optional,
+                zero_ledger,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    pub(crate) async fn restricted(
+        name: &str,
+        context_for: impl Fn(
+            &MainnetConsentFixture,
+        )
+            -> Result<CheckedWriteContext<C>, stellar_agent_core::error::WalletError>,
+    ) -> Result<Self, stellar_agent_core::error::WalletError> {
+        Self::new_with(
+            name,
+            C::CHAIN,
+            MainnetConsumer::McpPay,
+            context_for,
+            ClassicCaseOptions {
+                restricted: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
     /// Builds the case, or returns the context refusal of `context_for`.
-    async fn new(
+    pub(crate) async fn new(
         name: &str,
         chain: Caip2,
         consumer: MainnetConsumer,
@@ -2077,6 +2169,10 @@ impl<C: CheckedChain> ClassicCase<C> {
             oracle_claim_amount,
             credit,
             muxed,
+            restricted,
+            witness_optional,
+            zero_ledger,
+            failing_anchor,
         } = options.into();
         use crate::cross_check::*;
         use crate::operation_entry::*;
@@ -2093,7 +2189,22 @@ impl<C: CheckedChain> ClassicCase<C> {
         let destination = SignedTestEnvelope::builder(CONSUMER_SIGNER_SEED)
             .unsigned()
             .build();
+        let mut anchor_failure = None;
         let f = MainnetConsentFixture::with_profile(name, |p| {
+            if failing_anchor {
+                let anchors = crate::keyring::KeyringTipAnchorStore::new(
+                    &p.audit_log_hash_chain_key_id,
+                    &p.audit_log_path,
+                );
+                let entry = anchors.anchor_entry_ref();
+                anchor_failure = Some(
+                    stellar_agent_test_support::keyring_mock::install_with_write_failure_switch(
+                        &entry.service,
+                        &entry.account,
+                    )
+                    .unwrap(),
+                );
+            }
             if chain == Caip2::Testnet {
                 consumer_protect(name, p);
             } else {
@@ -2102,7 +2213,11 @@ impl<C: CheckedChain> ClassicCase<C> {
                         CONSUMER_SIGNER_SEED,
                     );
             }
-            p.cross_check_threshold_stroops = 0;
+            p.cross_check_threshold_stroops = if witness_optional {
+                1_000_000_000_000
+            } else {
+                0
+            };
             if credit {
                 p.cross_check_thresholds =
                     stellar_agent_core::cross_check::CrossCheckThresholds::new(
@@ -2139,6 +2254,11 @@ impl<C: CheckedChain> ClassicCase<C> {
         rule["match"]["tool"] = toml_edit::value(tools.policy_tool);
         rule["decision"] = toml_edit::value("allow");
         rule.remove("ttl_secs");
+        if restricted {
+            let mut outer = rule.clone();
+            outer["match"]["tool"] = toml_edit::value("stellar_toolset_invoke");
+            rules.push(outer);
+        }
         rules.push(rule);
         document["rules"] = toml_edit::Item::ArrayOfTables(rules);
         if credit {
@@ -2253,6 +2373,9 @@ impl<C: CheckedChain> ClassicCase<C> {
                         "getLedgers" => serde_json::json!({"latestLedger":100, "latestLedgerCloseTime":(now/1000).to_string(), "oldestLedger":1, "oldestLedgerCloseTime":1, "cursor":"100", "ledgers":[]}),
                         "getLedgerEntries" => {
                             let mut result = ledger.clone();
+                            if zero_ledger {
+                                result["latestLedger"] = serde_json::json!(0);
+                            }
                             result["entries"].as_array_mut().unwrap().retain(|entry| body["params"]["keys"].as_array().unwrap().contains(&entry["key"]));
                             result
                         },
@@ -2424,6 +2547,7 @@ impl<C: CheckedChain> ClassicCase<C> {
         crate::keyring::load_or_mint_secret_32(&f.profile().policy_window_state_key_id).unwrap();
         Ok(Self {
             f,
+            anchor_failure,
             consumer,
             tools,
             context,
@@ -2450,7 +2574,7 @@ impl<C: CheckedChain> ClassicCase<C> {
 
     /// A genuine oracle witness bound to `envelope`, over the case's witness
     /// inputs and the value of its stored intent.
-    async fn witness(&self, envelope: &str) -> crate::cross_check::CrossCheckOutcome {
+    pub(crate) async fn witness(&self, envelope: &str) -> crate::cross_check::CrossCheckOutcome {
         use stellar_agent_core::approval::{IntentAsset, IntentPayload};
         use stellar_agent_core::cross_check::CrossCheckValue;
         let native = stellar_agent_core::asset_id::CanonicalAsset::Native;
@@ -2512,7 +2636,7 @@ impl<C: CheckedChain> ClassicCase<C> {
 
     /// The resolution request of the rebuilt bytes and their witness under
     /// the case's policy authority, for `operation` when it is `Some`.
-    fn request(
+    pub(crate) fn request(
         &self,
         operation: Option<crate::policy_state::OperationLink>,
     ) -> TxSignRequest<'_, C> {

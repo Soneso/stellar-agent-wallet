@@ -36,7 +36,7 @@ fn checked(f: &MainnetConsentFixture) -> CheckedWriteContext<crate::Testnet> {
 }
 
 #[derive(Clone)]
-pub(super) struct Evidence {
+pub(crate) struct Evidence {
     profile: String,
     chain: String,
     requirements: ProtectionRequirements,
@@ -54,6 +54,18 @@ pub(super) struct Evidence {
 }
 
 impl Evidence {
+    pub(crate) fn counted_payment<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        args: &serde_json::Value,
+        end: u64,
+    ) -> (ToolsetRestriction, Arc<AtomicUsize>) {
+        let mut evidence = Self::new(context, end);
+        evidence.destination = args["destination"].as_str().unwrap().into();
+        evidence.asset = args["asset"].as_str().unwrap().into();
+        evidence.amount = args["amount_stroops"].as_str().unwrap().parse().unwrap();
+        let releases = Arc::clone(&evidence.releases);
+        (evidence.restriction(), releases)
+    }
     fn new<C: CheckedChain>(context: &CheckedWriteContext<C>, end: u64) -> Self {
         Self {
             profile: context.profile_name().into(),

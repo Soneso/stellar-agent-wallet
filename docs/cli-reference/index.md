@@ -291,7 +291,7 @@ The layer then verifies the envelope's signatures against that network. It fetch
 - verifies under neither: `network.envelope_signature_unverifiable`;
 - the envelope carries no signature, or on a fee-bump the outer or the inner transaction carries none: `network.envelope_unsigned`.
 
-Every signature must pass, and each signature set must have at least one: on a fee-bump the outer and the inner transaction are checked separately, so an outer signature cannot stand in for a missing inner one. Hash-x and pre-auth-tx signers contribute no ed25519 key, so a signature only such a signer could account for is refused. Two consequences follow. An envelope signed for one network cannot be submitted under another network's passphrase at either submit entry point, including from a library consumer of the published crate with no CLI involved. And the submit layer performs two reads before it sends, so inside the submit layer every submission makes two round trips before the send.
+Every signature must pass, and each signature set must have at least one: on a fee-bump the outer and the inner transaction are checked separately, so an outer signature cannot stand in for a missing inner one. Hash-x and pre-auth-tx signers contribute no ed25519 key, so a signature only such a signer could account for is refused. Two consequences follow. An envelope signed for one network cannot be submitted under another network's passphrase at any submit entry point, including from a library consumer of the published crate with no CLI involved. Before an admitted envelope is sent, the submit layer probes endpoint identity and fetches signer sets.
 
 ## Audit-key pre-flight refusal
 

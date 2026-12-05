@@ -709,10 +709,6 @@ pub(crate) struct Header<C: CheckedChain> {
     pub(crate) authority: AuthorityBinding,
     pub(crate) reservation: Option<WindowReservation>,
     pub(crate) witness_subject: Option<[u8; 32]>,
-    #[allow(
-        dead_code,
-        reason = "the submission anchor is retained for authorized submission"
-    )]
     pub(crate) submission_anchor: Option<crate::policy_state::SubmissionAnchor>,
     pub(crate) audit: AuditReadiness,
     pub(crate) issued_at_ms: u64,

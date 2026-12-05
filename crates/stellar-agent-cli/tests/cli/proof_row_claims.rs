@@ -730,6 +730,63 @@ async fn send_classic(home: &RowHome, row: Row) -> Value {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn legacy_adapters_preserve_surface_contracts() {
+    for row in [
+        Row::CliPay,
+        Row::CliClaim,
+        Row::CliTrustline,
+        Row::CliAccountsCreate,
+        Row::McpPayCommit,
+        Row::McpClaimCommit,
+        Row::McpTrustlineCommit,
+        Row::McpCreateAccountCommit,
+    ] {
+        let ledger = ClassicRows::new(Answer::Applied);
+        let rpc = ledger.serve().await;
+        let home = RowHome::provision(&row.profile("submit-delegate"), &rpc.uri());
+        let result = send_classic(&home, row).await;
+        assert!(reports(row, Outcome::Applied, &result), "{row:?}: {result}");
+        assert_eq!(ledger.sends(), 1, "{row:?}");
+        let requests: Vec<Value> = rpc
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        let send = requests
+            .iter()
+            .find(|request| request["method"] == "sendTransaction")
+            .unwrap();
+        let bytes = send["params"]["transaction"].as_str().unwrap();
+        let hash = send_transaction_hash_hex(send, TESTNET_PASSPHRASE);
+        assert!(result.to_string().contains(&hash), "{row:?}: {result}");
+        let polls: Vec<_> = requests
+            .iter()
+            .filter(|request| request["method"] == "getTransaction")
+            .collect();
+        assert!(!polls.is_empty());
+        assert!(
+            polls
+                .iter()
+                .all(|request| request["params"]["hash"] == hash)
+        );
+        let envelope_hash = stellar_agent_network::envelope_hash_hex(bytes);
+        let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open_at(
+            &home.home.path().join("receipts"),
+            &home.name,
+        )
+        .unwrap();
+        let receipt = receipts.get(&envelope_hash).unwrap().unwrap();
+        assert_eq!(receipt.tx_hash, hash);
+        assert_eq!(receipt.source, signer().public());
+        assert!(receipt.submitted);
+        assert_eq!(home.value_rows(), ["value_action_pending"], "{row:?}");
+    }
+}
+
 /// The status view of `tx_hash` through the row's surface: the
 /// `stellar_transaction_status` tool for an MCP row and `tx status` for a CLI
 /// row.

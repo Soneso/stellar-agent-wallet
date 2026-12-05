@@ -1346,17 +1346,36 @@ The HMAC key is the profile's `mcp_nonce_key_alias` keyring entry, stored as URL
 
 A Stellar signature commits to a network: the SEP-23 `TransactionSignaturePayload` the signer hashes carries `network_id = SHA-256(network_passphrase)`, so the same transaction signed for two networks produces two different signatures. Nothing in the wire format records which network a signature was made for; it can only be recovered by re-deriving the payload under a candidate network id and checking the signature against it. The check lives in `crates/stellar-agent-network/src/signing/verify_binding.rs`; the endpoint check it rests on is `StellarRpcClient::endpoint_identity`.
 
+The ordinary and authorized library entries use one signed-byte submission workflow.
+`SubmitGrant<C>` retains the sealed checked chain; `MainnetSubmitGrant` is its Mainnet compatibility alias.
+`RecorderSubmitGrant` carries either checked chain through the object-safe recorder.
+Protected Testnet library submission works in both builds; public protected-Testnet writes remain latched.
+The genuine witness anchor transfers into the durable submission binding in both builds.
+The detached restriction remains owned through the awaited outcome callback and drops on return or cancellation.
+
+Caller timeouts must fit a monotonic deadline before recording, consumption or requests.
+An unrepresentable timeout returns `validation.config_invalid` for component `timeout`.
+Authorized `maxTime` conversion uses checked milliseconds and refuses overflow with `DeadlineTooFar`.
+Timeout defaults remain unchanged.
+
 ### Ordinary submission order
+
+An exposed intent requires a recorder before these checks.
 
 1. A caller-declared mainnet network passphrase is refused with `network.mainnet_write_forbidden`. Zero RPC calls.
 2. An RPC URL matching a known mainnet host is refused the same way. Zero RPC calls.
-3. The envelope is decoded locally. A malformed envelope, or a legacy `TxV0` envelope, is refused with no round trip: V0 is not part of the SEP-23 tagged-transaction set, so neither the signing path nor this one can construct a payload for it.
-4. The endpoint is asked which network it serves and which protocol it runs (`getNetwork`), on the same client instance that will send.
-5. The ed25519 signer sets of the accounts whose authority the transaction invokes are fetched in one `getLedgerEntries` call.
-6. Every decorated signature is verified under the network id the endpoint reported.
-7. `sendTransaction`, then poll `getTransaction`.
+3. Check that the caller timeout fits a monotonic deadline.
+4. Decode bounded, caller-supplied XDR and refuse malformed, muxed-contract, or legacy `TxV0` envelopes before a request. V0 has no SEP-23 tagged-transaction payload.
+5. Ask the endpoint which network it serves and which protocol it runs (`getNetwork`), on the same client instance that will send.
+6. Fetch the ed25519 signer sets of the accounts whose authority the transaction invokes in one `getLedgerEntries` call.
+7. Verify every decorated signature under the network id the endpoint reported.
+8. Compute the local hash and submission intent. Await the recorder once when supplied, using its bound-intent callback for exposed bytes.
+9. `sendTransaction`, then poll `getTransaction`.
 
-Steps 4 and 5 are two reads ahead of the send, so inside the submit layer every submission makes two round trips before the send. They run under the pre-send budget, `PRE_SEND_BUDGET` (30 s) from the start of the first read, which an earlier send-by instant ends sooner. A read that exhausts the 30-second budget refuses with `network.pre_send_timeout`, whose message names the read; nothing is sent. On authorized mainnet submission, an earlier signed send-by deadline ends the budget with `network.mainnet_authorization_refused`. The caller's timeout starts after the pre-send record and bounds the send and the confirmation poll of step 7.
+The reads in steps 5 and 6 share `PRE_SEND_BUDGET` (30 s) from the first read's start, clipped by an earlier send-by instant.
+A read that exhausts that budget refuses with `network.pre_send_timeout`, whose message names the read; nothing is sent.
+On authorized submission, an earlier signed send-by deadline ends the budget with `network.mainnet_authorization_refused`.
+The caller's timeout starts after recording and bounds the send and confirmation poll in step 9.
 
 ### Authorized signing and submission
 
@@ -1365,7 +1384,8 @@ defaulting to Mainnet. Their context retains checked configuration identity;
 envelopes, invocation facts and supplied proofs remain proposed work.
 Construction performs no admission, endpoint probe, clock read or signing.
 Intent and message receipts retain the same chain parameter and one-use ownership.
-Only concrete mainnet execution produces these receipts or resolves the requests.
+Only concrete Mainnet execution produces these intent and message receipts.
+Classic transaction resolution and minting accept either checked chain.
 Shared resolver admission and final checks accept protected Testnet contexts in both builds.
 Descriptors retain their tool names and flags and use the checked actual chain,
 including the toolset outer rule and both x402 payment descriptors.
@@ -1416,7 +1436,7 @@ The eight uses retain distinct types, with shared unsigned and signed Soroban pa
 Existing mainnet names are aliases of their corresponding specializations.
 The stored Mainnet marker makes authority uninhabited without mainnet writes.
 Testnet storage, observations and authorization checks work in both builds, with no public authorization factory.
-Only existing mainnet execution is wired; protected Testnet writes remain latched.
+Checked classic submission accepts protected Testnet through the library in both builds; public protected Testnet writes remain latched.
 Shared observations expose identity, expiry, signer, and endpoint without claiming authority.
 Signed Soroban exposes only identity and redacted Debug output.
 Its consuming transition relinquishes signing authority and need not produce a signature.
@@ -1480,7 +1500,7 @@ its spend counted, because a local record cannot withdraw a produced signature.
 After a post-claim signer failure, an identical authorization request refuses while the claimed record remains live.
 
 The submit entry independently checks its grant, endpoint/client identity,
-transaction binding, and signatures. `SubmissionRecorder::pre_send_authorized`
+transaction binding, and signatures on the grant's actual chain. `SubmissionRecorder::pre_send_authorized`
 durably consumes authorization before `sendTransaction`. Refusal after signing
 withholds submission; it does not establish that no signature exists.
 
@@ -2146,7 +2166,7 @@ The identity check, the signer-set fetch, and `sendTransaction` share one retry 
 - After failed attempt n, counted from 0, a random sleep in `0..=min(8 s, 500 ms × 2^n)` precedes the next attempt. The four sleep caps are 0.5, 1, 2, and 4 s.
 - Each attempt and each sleep ends at the deadline of the invocation that started it. A sleep that reaches the deadline ends the retries with the last error.
 
-Two retry scopes are distinct, and only the first exists. Inside one submission, the retry combinator wraps `sendTransaction`, and the submit layer reads the send status itself. A `TRY_AGAIN_LATER` answer means the endpoint did not take the transaction, so the same bytes are sent again under the backoff while the earlier of the send-by instant and the send deadline has not passed. An end without a resolved status records the submission as sent with an unknown outcome. Every transport failure on send becomes `TransactionSubmissionFailed` with the `No status yet:` marker, an `ERROR` answer with a result the same variant, and one without a result `MissingError`; the send classifier retries none of them. An HTTP 500 on send therefore ends as one send and an unknown outcome, which `a_transport_failure_after_the_record_returns_the_timeout_shape` pins with an exact send count. The combinator also covers `TransactionSubmissionTimeout` and `JsonRpc`, and its own tests drive those. A submission with a send-by instant checks it before every send attempt, and a backoff sleep ends at it. Before exposure and before the first send, expiry reports `NotSent`. Cleanup attempts receipt removal, a failed row closing the pending row, and release of windowed reservation entries. Total-budget debits stay charged. Approval remains unspent; a used mainnet authorization stays used.
+Two retry scopes are distinct, and only the first exists. Inside one submission, the retry combinator wraps `sendTransaction`, and the submit layer reads the send status itself. A `TRY_AGAIN_LATER` answer means the endpoint did not take the transaction, so the same bytes are sent again under the backoff while the earlier of the send-by instant and the send deadline has not passed. An end without a resolved status records the submission as sent with an unknown outcome. Every transport failure on send becomes `TransactionSubmissionFailed` with the `No status yet:` marker, an `ERROR` answer with a result the same variant, and one without a result `MissingError`; the send classifier retries none of them. An HTTP 500 on send therefore ends as one send and an unknown outcome, which `a_transport_failure_after_the_record_returns_the_timeout_shape` pins with an exact send count. The combinator also covers `TransactionSubmissionTimeout` and `JsonRpc`, and its own tests drive those. A submission with a send-by instant checks it before every send attempt, and a backoff sleep ends at it. Before exposure and before the first send, expiry reports `NotSent`. Cleanup attempts receipt removal, a failed row closing the pending row, and release of windowed reservation entries. Total-budget debits stay charged. Approval remains unspent; a used checked-chain authorization stays used.
 
 An attempt is exposed for refusal handling once a send starts or an
 `ExposedIntent` exists, with or without a durable intent identity.
@@ -2193,9 +2213,13 @@ A standalone identity check, the one a command or tool runs before its first rea
 
 Without `mainnet-write`, the four classic MCP prepares, their commits, and both x402 payment tools refuse a mainnet profile at entry, before any endpoint request. Otherwise, each classic MCP prepare shares one 30-second deadline between its probe, readiness check, and source-account reads with sequence catch-up. Payment starts it at call entry; create-account, claim, and trustline start it just before the probe. Payment's destination and memo reads, claim's balance-entry and separate trustline reads, trustline's issuer read, and every prepare's fee selection are outside that deadline. Trustline's requested source trustline shares the source-account deadline. Each classic commit runs its entry identity probe before operation lookup under a fixed 30-second budget; after operation lookup, entry operational readiness and the source-account read with sequence catch-up (including `stellar_trustline_commit`'s requested trustline) share that same 30-second entry deadline on both supplied-envelope and canonical routes, while other ancillary reads are outside it. Classic commits also enforce a fresh readiness check immediately before signing, followed by post-mint oracle observation bounded to `min(2 s, remaining_authority / 2)`. Both x402 tools thread one lazily started early 30-second readiness deadline through W-payee eligibility, payer preparation, and execution entry, and run library preparation (identity, readiness, unsigned simulation, witness, later readiness, and pre-mint headroom read) under a fixed 30-second budget independent of `submit_timeout_seconds`. On testnet and mainnet, a matched classic balance-floor rule gets its own deadline for readiness and its observed operating-account read. There is no single timer for all work before signing, and ancillary reads are not all timed.
 
-Inside submission, identity and signer-set reads share a fresh 30-second pre-send budget. Exhaustion returns `network.pre_send_timeout` before any send. On authorized mainnet submission, an earlier signed send-by deadline ends that budget first with `network.mainnet_authorization_refused`. `pool init` keeps `--timeout-seconds` for its check. On the four classic actions, `--timeout-seconds` and the profile's `submit_timeout_seconds` bound only send and confirmation; on x402, `submit_timeout_seconds` bounds signed re-simulation alongside the fixed `send_by_ms`; the CLI flag falls back to the profile setting, then 60 s.
+Inside submission, identity and signer-set reads share a fresh 30-second pre-send budget. Exhaustion returns `network.pre_send_timeout` before any send. On authorized submission, an earlier signed send-by deadline ends that budget first with `network.mainnet_authorization_refused`. `pool init` keeps `--timeout-seconds` for its check. On the four classic actions, `--timeout-seconds` and the profile's `submit_timeout_seconds` bound only send and confirmation; on x402, `submit_timeout_seconds` bounds signed re-simulation alongside the fixed `send_by_ms`; the CLI flag falls back to the profile setting, then 60 s.
 
 The wallet has no automatic failover: the secondary and oracle endpoints verify reads and never send a transaction. It has no circuit breaker either, because the CLI runs one command per process.
+
+Protected Testnet library submission keeps primary `FAILED` and send refusal outcomes uncertain.
+It reports `TransportAfterSend`, returns `submission.tx_timeout`, and retains exposure without consulting a Mainnet oracle.
+Mainnet oracle confirmation and ordinary Testnet refusal mapping retain their existing behavior.
 
 ### Which accounts answer for which signatures
 
