@@ -3344,6 +3344,7 @@ async fn canonical_pay_prepare_clock_failure_is_business_wallet_clock_error() {
 /// `getLedgerEntries` calls, no oracle call, no signer read and no write.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn canonical_commit_under_a_stale_policy_digest_reads_nothing() {
     use stellar_agent_core::approval::{ClassicIntent, IntentBase};
@@ -3436,6 +3437,7 @@ async fn canonical_commit_under_a_stale_policy_digest_reads_nothing() {
 /// authority never signs again.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn canonical_mint_preserves_delivery_readiness_and_entry_order() {
     use stellar_agent_network::mainnet::MainnetConsumer;
