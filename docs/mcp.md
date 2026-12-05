@@ -570,7 +570,7 @@ Both prepare and commit policy names need matching rules. Under Allow, a
 mainnet commit signs without an approval. Under RequireApproval, it needs a
 verified approval. On mainnet a commit evaluates both its own name and its
 preparation's name, and the stricter decision governs.
-On testnet the commit's own rule alone decides, so a commit rule needs its own
+For a direct Testnet commit, its own rule decides, so a commit rule needs its own
 `decision = "require_approval"` to require an approval.
 On mainnet a pending approval uses the shorter lifetime from the two evaluations. Allow
 contributes 600 seconds; RequireApproval supplies its configured lifetime.
@@ -818,8 +818,12 @@ is bounded to the earlier of two seconds and half the remaining authority
 lifetime. On testnet and mainnet, a matched balance-floor rule gets its own
 deadline for readiness and its observed operating-account read with retained
 reservations.
-Off mainnet, pay, claim, trustline, and create-account commits select floors
+Off mainnet, direct pay, claim, trustline, and create-account commits select floors
 from their own rule. A floor only on the preparation rule adds no floor read.
+Toolset payment preparation and commit also select the outer invocation rule and
+share one selected floor source across their evaluations.
+On testnet, the outer toolset floor is read, and the carried provisional outer
+outcome does not enforce it.
 On mainnet, the commit considers both preparation and commit rules.
 The mainnet authorization resolver's probe gets another 30-second budget.
 Submission then shares a fresh pre-send budget between identity and signer-set

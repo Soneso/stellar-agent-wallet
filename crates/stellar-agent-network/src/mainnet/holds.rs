@@ -1,4 +1,5 @@
-//! Classified hold sizing for evaluations of one payment.
+//! Classified hold sizing for evaluations of one classic payment or intent.
+//! Both checked-chain builds retain each rule's evaluated recipient effects.
 
 use stellar_agent_core::policy::v1::criteria::state_store::{WindowEntry, compose_window_entries};
 use stellar_agent_core::policy::v1::{PolicyEngineV1, ValueClass};

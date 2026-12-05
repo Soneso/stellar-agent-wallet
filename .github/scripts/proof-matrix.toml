@@ -94,6 +94,28 @@
 # Dispatch snapshots and runtime activation retain their pending delivery cells below.
 #
 # Actual-chain library evidence, separate from the public-route cells below, in both builds:
+# Checked accounting and store evidence; these tests do not activate public Testnet execution.
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::checked_resolver_accounting_is_available_on_both_chains (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restricted_resolution_binds_inner_and_outer_floors (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::shadowed_later_rule_floor_is_neither_read_nor_checked (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::outer_floor_with_approval_authority_refuses_like_policy (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::resolver_reservations_preserve_classification_and_actual_network (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_requires_exact_chain_scope_and_payment (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::resolver_lifetime_and_restriction_ownership_do_not_extend (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::composed_floor_rechecks_locked_exposure_atomically (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::checked_invalidation_preserves_claims_and_primary_refusal (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::checked_invalidation_retains_claimed_holds_and_warns_once (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::composed_floor_rejects_foreign_scope_and_bad_observation (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_consumer (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_action (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_profile (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_chain (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_requirements (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_destination (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_asset (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_amount (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_end (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::checked_accounting_reporting_preserves_result_and_fields (both)
 # Shared resolver admission; protected Testnet public execution remains latched.
 # Shared final verification evidence, separate from public execution rows:
 # stellar-agent-network / lib / mainnet::resolve::final_tests::resolver_final_agreement_refuses_mixed_enablement_and_future_audit (both)

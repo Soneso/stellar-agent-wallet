@@ -134,7 +134,7 @@ On mainnet, classic MCP approvals expire at the shorter prepare/commit
 lifetime, with Allow contributing 600 seconds. Both names need matching rules.
 On a mainnet MCP server, Allow signs without an approval, and RequireApproval
 needs a verified approval. On mainnet a commit evaluates both names, and the
-stricter decision governs. On testnet the commit's own rule alone decides, so
+stricter decision governs. For a direct Testnet commit, its own rule decides, so
 a commit rule needs its own `decision = "require_approval"` to require an
 approval.
 
@@ -380,9 +380,14 @@ and evaluates both versions. Every nested value is signed.
   `accounts create` read the operating balance and reservations for a matched floor.
   Testnet pay and claim include build-only, sign-only, and submit-only routes.
   MCP pay, claim, create-account, and trustline preparations and commits also
-  supply these facts. Off mainnet, commits select floors from their own rule.
-  On mainnet, commits consider both preparation and commit rules; x402 tools
-  also read the payer's balance and reservations.
+  supply these facts. Off mainnet, direct commits select floors from their own rule.
+  Toolset payment preparations and commits also select the outer invocation rule
+  and share one observed source across their evaluations; on testnet, the outer
+  toolset floor is read, and the carried provisional outer outcome does not
+  enforce it.
+  On mainnet, commits consider both preparation and commit rules, and signing
+  resolution binds the routed and outer first-rule floors under the mint lock.
+  Mainnet x402 tools also read the payer's balance and reservations.
   A matched floor refuses `account.unread` before comparing the balance
   while the window store lacks the native coverage marker.
   With usable observed facts and covered reservations, a breach refuses

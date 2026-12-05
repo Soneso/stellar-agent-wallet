@@ -2328,13 +2328,17 @@ own rule.
 On testnet, the toolset outer gate evaluates payment effects provisionally.
 Sign-payment uses the decoded envelope.
 stellar_pay uses the routed arguments and the payment parser's resolved amount.
-The outer gate defers minimum_reserve and balance_floor to the routed live read.
+The provisional outer gate defers `minimum_reserve` and `balance_floor`.
+The Testnet route carries that provisional outcome without strictly reevaluating those outer criteria.
+Public protected Testnet execution remains latched; shared accounting helpers do not remove that boundary.
 It reads the spending window and records nothing.
 The routed commit enforces approval and records once after confirmation.
 The outer gate has no identity view, so HOME_DOMAIN remains unverifiable.
 On mainnet, `stellar_toolset_invoke` admits only its exact `stellar_pay` and `stellar_pay_commit` actions, through mainnet write admission; every other toolset action refuses.
 These actions skip the provisional outer gate.
 Their routed handler evaluates the outer `stellar_toolset_invoke` rule in its own policy snapshot with its account view.
+A floor on either selected rule supplies one observed source view to both evaluations.
+The resolver binds both first matching rules to that observation and enforces their greatest minimum under the mint lock.
 It composes that decision with the routed decision.
 Other mainnet toolset signing actions refuse with `network.mainnet_write_forbidden` before the outer gate.
 Every other mainnet toolset action meets the outer gate first and then refuses with the gate's code or `network.mainnet_write_forbidden`.
@@ -3701,13 +3705,30 @@ still returns its primary refusal.
 switching networks. A retry needs fresh preparation and approval. Unknown
 submission outcomes require reconciliation instead.
 
+The checked-chain `FloorSource::checked_floor`, `CheckedFloor::for_mint`, restriction binding and `invalidate_unconsumed` checks are available in both builds.
+Public protected Testnet execution remains latched, and concrete Mainnet resolution still requires `mainnet-write`.
+With a floor source, singleton binding refuses a restricted request; composed binding requires a successfully checked MCP payment restriction.
+Locked mint admission and resolver no-floor returns require the restriction binding and its end to be both present or both absent.
+A half-set restriction refuses with `account.unread` before any reservation or grant is persisted, including when no balance floor applies.
+Grant binding compares profile, actual chain and protection requirements before endpoint access.
+It compares the exact destination, canonical asset and decoded amount before expiry.
+Requirements are admission scope and do not change grant fact-digest bytes.
+Binding borrows the live grant; its ownership stays with the request, pending resolution, authorization and submission scope.
+The original grant end caps authorization lifetime and the canonical deadline; retrying never renews it.
+Native SAC reservations use the context's actual passphrase and reject negative native amounts with `policy.accounting_invalid`.
+Invalidation releases only an open, unexpired, unclaimed record's own holds.
+Claimed obligations remain retained, and refused-message cleanup preserves the primary refusal.
+
 ### Injected views fail closed when absent
 
 Several criteria need state the core crate cannot fetch itself (account reserves, identity, counterparty cache, SEP-10/SEP-45 sessions, quorum). The optional views on `EvalContext` are `AccountReservesView`, `AccountIdentityView`, `CounterpartyCacheView`, `Sep10SessionView`, `Sep45SessionView`, and `QuorumView`. They keep core independent of the network and smart-account crates. `stellar-agent-network::policy_view` provides the account adapters used by CLI and MCP handlers, and `network::counterparty` provides the cache snapshot. Shipped dispatch paths populate no session or quorum views, so criteria requiring them refuse. When a configured criterion's required view is `None`, the criterion returns `Err(PolicyError::CriterionEvaluationFailed)` rather than silently passing: `minimum_reserve` with no `account_view`, `sep10_session_active` with no session view, and `home_domain_resolved` with no counterparty cache all fail closed. `minimum_reserve` denies a call whose value it cannot size with `policy.deny.unsizable_value_effect` before it reads the account view. `AccountIdentityView` is deliberately a separate trait with no default methods so a missing `home_domain` cannot become a silent allow.
 
 `balance_floor` reads its account through the same `account_view`. An `ObservedAccount`, constructed immediately after a live account read, supplies its ledger and time; a `FloorInput` supplies effective native reservations. Missing or future-dated facts refuse with `account.unread`; an observation older than 120,000 ms refuses with `account.stale`. Native aliases and the network's native asset contract share checked debit and fee arithmetic with `minimum_reserve`. The floor is absolute; protocol reserve plus margin remains an independent criterion.
 
-`CheckedFloor` binds the strongest floor of the verified first matching rule to the observed operating source, chain, policy and action. Both mint entries check its age and project reservations from the authenticated successor under the exclusive entry-scoped `WindowStoreLock`. An operation holds its audit-writer mutex first, then the window lock; the floor takes no additional lock or RPC. Approval cannot bypass this check. A refusal commits no successor and appends no operation audit entry.
+`CheckedFloor` binds the strongest floor of each participating first matching rule to the observed operating source, chain, profile, policy, signer, action and native amounts.
+For a restricted MCP payment, the routed commit and outer `stellar_toolset_invoke` rules participate; one proof retains their greatest minimum.
+That proof also retains the checked restriction's scope, digest and original end.
+Locked admission compares those bindings again and requires the original end to remain in the future. Both mint entries check its age and project reservations from the authenticated successor under the exclusive entry-scoped `WindowStoreLock`. An operation holds its audit-writer mutex first, then the window lock; the floor takes no additional lock or RPC. Approval cannot bypass this check. A refusal commits no successor and appends no operation audit entry.
 
 `OperationStatus::floor_reserved_stroops` requires the actual balance observation and both retained release coverage floors. It counts authorizations once across epochs, applies release bounds before requiring amounts, and refuses unquantifiable retained value obligations. An explicit Soroban zero requires a linked non-native x402 intent. A missing file or a file without the native coverage marker refuses with `account.unread`. Diagnostic projection skips unknown amounts; lifecycle validation retains the authorization. A legacy claimed row without amounts stays retained, so floor use on that profile stays refused; a new profile is the remedy. A passing floor requires a marked file and an observation past both admissible floors. Mainnet admission also checks the floor under the mint lock.
 
@@ -3719,8 +3740,12 @@ Trustline floor reads include the requested trustline for reserve accounting.
 The CLI helpers `classic_floor_source_requesting` and `mainnet_floor_source_requesting` call `read_floor_source`.
 Their non-requesting wrappers delegate to them; each evaluation instant follows its read.
 MCP pay, claim, create-account, and trustline preparations and commits use observed floor facts too.
-Off mainnet, commits select floors from their own rule; a prepare-only floor adds no floor readiness, account, or history read.
-Mainnet commits consider both payment rules. The classic resolver reads and evaluates the source again before minting. Both mainnet x402 preparations read the enrolled payer before `dispatch_preparation` through `x402_payer_view`: a floor rule reads `FloorSource`, and a rule with `minimum_reserve` alone reads a bounded plain view. The x402 intent resolver reads `FloorSource` for the payer. `refuse_uncovered_floor` refuses a permitting strict decision whose deciding rule carries a floor with `account.unread` unless its view carries an observation and a projected reservation sum, which only a `FloorSource` on a marked file supplies. The classic and intent resolvers bind every read floor into the mint as `CheckedFloor`, which repeats the projection on the locked image with the request's amounts. The action refuses `account.floor_refused` when exposure committed after the read takes the balance below the floor.
+Off mainnet, direct commits select floors from their own rule; a prepare-only floor adds no floor readiness, account, or history read.
+Toolset payment preparation and commit also select the outer invocation descriptor and forward the selected source view.
+This view forwarding does not replace Testnet's carried provisional outer outcome.
+Mainnet commits consider both rules, and the classic resolver reads and evaluates the source again before minting. Both mainnet x402 preparations read the enrolled payer before `dispatch_preparation` through `x402_payer_view`: a floor rule reads `FloorSource`, and a rule with `minimum_reserve` alone reads a bounded plain view. The x402 intent resolver reads `FloorSource` for the payer. `refuse_uncovered_floor` refuses a permitting strict decision whose deciding rule carries a floor with `account.unread` unless its view carries an observation and a projected reservation sum, which only a `FloorSource` on a marked file supplies. Classic resolution binds the routed first-rule floor and, for a restricted MCP payment, the outer first-rule floor into one `CheckedFloor`.
+Both x402 intent consumers retain singleton first-rule binding.
+The proof repeats the projection on the locked image with the request's amounts. The action refuses `account.floor_refused` when exposure committed after the read takes the balance below the floor.
 
 ### HOME_DOMAIN allowlist verification
 
@@ -3738,7 +3763,7 @@ keeps each domain it relies on live with a scheduled
 
 ### `minimum_reserve` is inapplicable to smart-account verbs
 
-`account_view` is populated only for classic-account tools (`stellar_pay`, `stellar_create_account`, `stellar_claim`, `stellar_trustline`) and the SEP-43 effects gate, whose acting account is a plain Stellar account with a classic `AccountEntry`. It is also populated for the mainnet x402 tools, whose payer is the enrolled G account, under a rule with `minimum_reserve` or `balance_floor`. The smart-account verbs (MCP `stellar_dex_trade` / `stellar_defindex_vault_deposit` / `stellar_defindex_vault_withdraw`, and the corresponding CLI `trade` / `vault` commands) act through a deployed smart-account contract (C-strkey). A contract has no classic `AccountEntry`, so there is no reserve state to fetch and `account_view` stays `None` on these tools by design. A rule that configures `minimum_reserve` on one of them fails closed on every call via the criterion's own `CriterionEvaluationFailed` path. The same applies to `identity_view` on these tools: the DeFi counterparty (pool / router / vault) is a contract, so a configured identity-class criterion (`home_domain_resolved`) is equally unanswerable and fails closed. Operators should not configure `minimum_reserve` or identity-class criteria on rules matching the smart-account verbs.
+`account_view` is populated for classic-account tools (`stellar_pay`, `stellar_create_account`, `stellar_claim`, `stellar_trustline`) and the SEP-43 effects gate, whose acting account is a plain Stellar account with a classic `AccountEntry`. A restricted Mainnet payment shares that source view with its outer toolset evaluation. It is also populated for the mainnet x402 tools, whose payer is the enrolled G account, under a rule with `minimum_reserve` or `balance_floor`. The smart-account verbs (MCP `stellar_dex_trade` / `stellar_defindex_vault_deposit` / `stellar_defindex_vault_withdraw`, and the corresponding CLI `trade` / `vault` commands) act through a deployed smart-account contract (C-strkey). A contract has no classic `AccountEntry`, so there is no reserve state to fetch and `account_view` stays `None` on these tools by design. A rule that configures `minimum_reserve` on one of them fails closed on every call via the criterion's own `CriterionEvaluationFailed` path. The same applies to `identity_view` on these tools: the DeFi counterparty (pool / router / vault) is a contract, so a configured identity-class criterion (`home_domain_resolved`) is equally unanswerable and fails closed. Operators should not configure `minimum_reserve` or identity-class criteria on rules matching the smart-account verbs.
 
 ### Fail-closed registry construction
 

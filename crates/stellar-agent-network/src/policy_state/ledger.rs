@@ -1228,7 +1228,8 @@ pub struct MintRequest {
     /// The signed envelope's on-chain deadline; the authorization expires no later.
     pub chain_deadline_ms: Option<u64>,
     /// The restricting toolset grant's original end; the authorization
-    /// expires no later.
+    /// expires no later. Present exactly when `bindings.restriction` is present,
+    /// including when no balance floor applies.
     pub restriction_end_ms: Option<u64>,
     /// The authorization's lifetime, in milliseconds.
     pub authorization_ttl_ms: u64,
@@ -1257,12 +1258,22 @@ pub struct MintRequest {
     /// record whether or not it holds window entries.
     pub native_reservation: Option<NativeReservation>,
     /// Checked observed facts for a signed balance floor, rechecked against
-    /// the locked image. The resolver sets it whenever the first rule
-    /// matching the tool carries a floor.
+    /// the locked image. The resolver sets it whenever a participating first
+    /// rule carries a floor, composing routed and restricted outer minima.
     pub floor: Option<super::accounting::CheckedFloor>,
 }
 
 impl MintRequest {
+    /// Refuses a half-set restriction, including when no balance floor applies.
+    pub(crate) fn check_restriction_coherence(&self) -> Result<(), WindowStoreError> {
+        if self.bindings.restriction.is_some() != self.restriction_end_ms.is_some() {
+            return Err(WindowStoreError::PolicyDenied {
+                reason: Box::new(stellar_agent_core::policy::DenyReason::AccountUnread),
+            });
+        }
+        Ok(())
+    }
+
     /// Resolves the approval identity before any mint reads retained state.
     pub(super) fn approval_identity(&self) -> Result<Option<OperationId>, WindowStoreError> {
         if self.operation.is_some() && self.approval_operation.is_some() {
@@ -1521,7 +1532,8 @@ pub struct MintedRecord {
     /// When the store issued it, in Unix milliseconds on its clock.
     pub issued_at_ms: u64,
     /// When it expires: the earliest of the issue time plus the lifetime, the
-    /// end of its authority, and the envelope's on-chain deadline.
+    /// end of its authority, any retained approval cap, the envelope's on-chain
+    /// deadline, and the original restriction end.
     pub expires_at_ms: u64,
     /// The window reservation of its holds; absent when it holds nothing.
     pub reservation: Option<WindowReservation>,
@@ -2227,8 +2239,8 @@ impl PersistedWindowStore {
     /// clock plus [`CLOCK_SKEW_TOLERANCE_MS`]; a policy authority must name
     /// the request's policy; the lifetime is the earliest of the issue time
     /// plus `authorization_ttl_ms`, the end of the authority, the retained
-    /// approval bound, and the envelope's on-chain deadline. A zero, an overflowing, or an
-    /// already elapsed lifetime refuses; the policy pin must be present and
+    /// approval bound, the envelope's on-chain deadline, and the original restriction end.
+    /// A zero, overflowing, or already elapsed lifetime refuses; the policy pin must be present and
     /// equal to the request's policy. These checks precede the window key, so
     /// a refusal among them mints no key. Then expired authorizations are
     /// swept; no open authorization may name the same domain and content,
@@ -2262,7 +2274,7 @@ impl PersistedWindowStore {
     /// - [`WindowStoreError::AuthorizationRefused`] naming the broken
     ///   precondition; the store file is not written.
     /// - [`WindowStoreError::PolicyDenied`] when the window cannot admit the
-    ///   holds.
+    ///   holds or the restriction binding and end disagree in presence.
     /// - [`WindowStoreError::ChainMismatch`] or [`WindowStoreError::ChainUnverifiable`]
     ///   when the profile's chain and canonical passphrase disagree or cannot
     ///   be verified. Profile validation precedes filesystem and key effects.
@@ -2359,14 +2371,17 @@ impl PersistedWindowStore {
     /// The mint checks that precede the window key, on the store clock
     /// `now`, under `lock`: the bindings, the consumer, the holds,
     /// the parent, the policy authority, the lifetime and the policy pin.
+    /// Restriction binding and end must both be present or both absent,
+    /// including when no balance floor applies.
     /// Returns the authorization's expiry: the earliest of `now` plus the
-    /// lifetime, the end of the authority, the retained approval cap, and the
-    /// envelope's on-chain deadline.
+    /// lifetime, the end of the authority, the retained approval cap, the
+    /// envelope's on-chain deadline, and the original restriction end.
     ///
     /// # Errors
     ///
     /// [`WindowStoreError::AuthorizationRefused`] naming the broken
     /// precondition, and the pin's keyring and integrity errors.
+    /// [`WindowStoreError::PolicyDenied`] with `account.unread` for a half-set restriction.
     pub(super) fn mint_prechecks(
         &self,
         lock: &WindowStoreLock,
@@ -2376,6 +2391,7 @@ impl PersistedWindowStore {
         cap: Option<u64>,
     ) -> Result<u64, WindowStoreError> {
         use MainnetPrecondition as P;
+        request.check_restriction_coherence()?;
         let domain = request.binding.domain();
         check(
             request.bindings.reservation.is_none(),
@@ -3407,6 +3423,48 @@ pub(crate) mod tests {
             Err(WindowStoreError::AuthorizationRefused { precondition }) => precondition,
             other => panic!("expected an authorization refusal, got {other:?}"),
         }
+    }
+
+    fn no_floor_half_restriction(binding_only: bool) {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let l = Ledger::new();
+        let mut request = l.request(tx(1), vec![hold(70)]);
+        request.bindings.restriction = binding_only.then_some([0x91; 32]);
+        request.restriction_end_ms = (!binding_only).then_some(T0 + 30_000);
+        assert!(request.floor.is_none());
+        let lock = l.store.ledger_lock(&l.profile).unwrap();
+        assert!(matches!(
+            l.store.mint_prechecks(&lock, &l.profile, &request, T0, None),
+            Err(WindowStoreError::PolicyDenied { reason })
+                if *reason == stellar_agent_core::policy::DenyReason::AccountUnread
+        ));
+        drop(lock);
+        assert!(matches!(
+            l.mint(&request),
+            Err(WindowStoreError::PolicyDenied { reason })
+                if *reason == stellar_agent_core::policy::DenyReason::AccountUnread
+        ));
+        assert!(l.store.read_for_inspection(&l.profile).unwrap().is_none());
+        assert!(
+            !l.store.path().exists(),
+            "no reservation or grant is persisted"
+        );
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn mint_prechecks_without_floor_refuses_binding_without_end() {
+        no_floor_half_restriction(true);
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn mint_prechecks_without_floor_refuses_end_without_binding() {
+        no_floor_half_restriction(false);
     }
 
     #[test]

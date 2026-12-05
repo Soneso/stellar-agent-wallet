@@ -1,10 +1,10 @@
-//! The toolset restriction a classic mainnet payment resolution binds.
+//! Checked-chain toolset restriction binding for classic payment resolution.
 
 use super::refusal::require;
 use super::{MainnetAuthorizationError, MainnetPrecondition as P};
 use stellar_agent_core::mainnet::toolset_grant::{ToolsetGrantEvidence, ToolsetGrantFacts};
 
-/// Live toolset grant evidence restricting one classic mainnet payment.
+/// Live toolset grant evidence restricting one classic payment.
 ///
 /// The restriction owns its evidence, so the evidence's locks live as long
 /// as the restriction does: through nonce verification and resolution, then
@@ -51,14 +51,17 @@ impl ToolsetRestriction {
     /// authoritative payment arguments at `now_ms`.
     ///
     /// The consumer must be the MCP payment commit and the action
-    /// `stellar_pay_commit`. Profile and chain equal the context, the
+    /// `stellar_pay_commit`. Profile, chain and protection requirements equal the context. The
     /// destination equals the decoded destination exactly, the asset equals
     /// it canonically, and the amount equals it. The grant must not have
     /// expired. `detail` receives the escaped raw toolset and action.
-    #[cfg(feature = "mainnet-write")]
-    pub(crate) fn bind(
+    #[allow(
+        dead_code,
+        reason = "checked restriction binding precedes protected Testnet execution"
+    )]
+    pub(crate) fn bind<C: crate::CheckedChain>(
         &self,
-        context: &crate::MainnetWriteContext,
+        context: &crate::CheckedWriteContext<C>,
         consumer: super::MainnetConsumer,
         args: &serde_json::Value,
         now_ms: u64,
@@ -82,6 +85,7 @@ impl ToolsetRestriction {
         require(
             facts.profile_name == context.profile_name()
                 && facts.chain_id.parse::<Caip2>().ok() == Some(context.chain())
+                && self.evidence.requirements() == context.profile().protection_requirements()
                 && args["destination"].as_str() == Some(facts.destination)
                 && args["asset"]
                     .as_str()
@@ -98,6 +102,8 @@ impl ToolsetRestriction {
         Ok(RestrictionBinding {
             fact_digest: facts.fact_digest(&asset),
             end_ms: facts.expires_at_unix_ms,
+            profile: context.profile_name().to_owned(),
+            chain: context.chain(),
         })
     }
 }
@@ -106,12 +112,32 @@ impl ToolsetRestriction {
 #[path = "restriction_tests.rs"]
 pub(crate) mod tests;
 
-/// What a bound restriction adds to the mint it restricts.
-#[cfg(feature = "mainnet-write")]
-#[derive(Debug, Clone, Copy)]
+/// Authenticated scope and original lifetime of a checked restriction.
+/// Requirements govern admission without changing the grant's digest bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RestrictionBinding {
     /// The restriction's fact digest, for the bindings digest.
-    pub(crate) fact_digest: [u8; 32],
+    fact_digest: [u8; 32],
     /// The grant's original end, which bounds the authorization.
-    pub(crate) end_ms: u64,
+    end_ms: u64,
+    profile: String,
+    chain: stellar_agent_core::profile::caip2::Caip2,
+}
+
+impl RestrictionBinding {
+    pub(crate) fn fact_digest(&self) -> [u8; 32] {
+        self.fact_digest
+    }
+
+    pub(crate) fn end_ms(&self) -> u64 {
+        self.end_ms
+    }
+
+    pub(crate) fn profile_name(&self) -> &str {
+        &self.profile
+    }
+
+    pub(crate) fn chain(&self) -> stellar_agent_core::profile::caip2::Caip2 {
+        self.chain
+    }
 }

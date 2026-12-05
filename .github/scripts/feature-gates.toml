@@ -20,7 +20,7 @@ crate = [
   {name = "stellar-agent-mcp", positive = 91, negative = 11, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-network", positive = 138, negative = 23, mixed = 0, cfg_attr = 4, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
+  {name = "stellar-agent-network", positive = 130, negative = 22, mixed = 0, cfg_attr = 4, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
   {name = "stellar-agent-nonce", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-pool", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-sep10", positive = 16, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
@@ -228,6 +228,14 @@ ungated = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::struct IntentUseReceipt::field never", change = "resolver-requests"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::struct IntentUseReceipt::field root", change = "resolver-requests"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/authority::impl ApprovalAuthority<'_>::fn bound", change = "resolver-endpoint-policy-witness-checks"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::impl InvalidationStage::fn reason", change = "resolver-floor-reservation-restriction"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn invalidate_unconsumed", change = "resolver-floor-reservation-restriction"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn invalidate", change = "resolver-floor-reservation-restriction"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn invalidate_after_refused_consume", change = "resolver-floor-reservation-restriction"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn report", change = "resolver-floor-reservation-restriction"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn report_detail", change = "resolver-floor-reservation-restriction"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/restriction::impl ToolsetRestriction::fn bind", change = "resolver-floor-reservation-restriction"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/restriction::struct RestrictionBinding", change = "resolver-floor-reservation-restriction"},
 ]
 moved = [
   {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign", to = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},

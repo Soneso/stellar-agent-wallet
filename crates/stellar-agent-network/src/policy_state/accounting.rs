@@ -22,6 +22,8 @@ use super::WindowStoreError;
 use super::store::ChainScope;
 use super::{ledger, operations};
 use crate::account::AccountView;
+use crate::mainnet::restriction::RestrictionBinding;
+use crate::{CheckedChain, CheckedWriteContext};
 
 fn unread() -> WindowStoreError {
     WindowStoreError::PolicyDenied {
@@ -133,7 +135,7 @@ fn proved_non_native(wire: &super::store::WireFile, auth: &ledger::WireAuthoriza
     })
 }
 
-/// A signed floor and the observed, action-bound facts used at locked mint.
+/// The greatest participating signed floor and its observed, action-bound mint facts.
 ///
 /// Construct this after authoritative action decoding and an observed account
 /// read. The store computes reservations from its locked successor. No amount
@@ -151,6 +153,7 @@ pub struct CheckedFloor {
     signer: [u8; 32],
     content: [u8; 32],
     amounts: ledger::NativeReservation,
+    restriction: Option<RestrictionBinding>,
 }
 
 impl CheckedFloor {
@@ -181,6 +184,7 @@ impl CheckedFloor {
             signer: request.bindings.signer,
             content: request.binding.content_digest(),
             amounts: request.native_reservation.unwrap(),
+            restriction: None,
         }
     }
 
@@ -188,7 +192,9 @@ impl CheckedFloor {
     /// The observed account must be the enrolled operating signer, and cover
     /// the readiness ledger and close-time floor of the same endpoint read.
     /// `request.native_reservation` must come from authenticated action facts.
-    /// A rule without a floor returns `None`.
+    /// An unrestricted rule without a floor returns `None`. A restricted payment
+    /// requires the resolver's composed entry, which checks both evaluated rules.
+    /// Checked-chain availability does not enable public protected Testnet execution.
     ///
     /// # Errors
     ///
@@ -199,13 +205,71 @@ impl CheckedFloor {
         clippy::too_many_arguments,
         reason = "binds independent checked proofs"
     )]
-    pub fn for_mint(
-        context: &crate::MainnetWriteContext,
+    pub fn for_mint<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
         policy: &stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
         tool: &stellar_agent_core::policy::ToolDescriptor,
         evaluation: &stellar_agent_core::policy::Evaluation,
         signer: &crate::keyring::EnrolledSigner,
         observed: &stellar_agent_core::policy::v1::ObservedAccount<crate::account::AccountView>,
+        readiness: &crate::operational::OperationalReport,
+        request: &ledger::MintRequest,
+    ) -> Result<Option<Self>, WindowStoreError> {
+        Self::bind(
+            context,
+            policy,
+            &[(tool, evaluation)],
+            None,
+            signer,
+            observed,
+            readiness,
+            request,
+        )
+    }
+
+    /// Composes routed and outer floors only with this payment's checked restriction.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "binds the shared observation and both evaluations"
+    )]
+    #[allow(
+        dead_code,
+        reason = "shared composed floors precede protected Testnet execution"
+    )]
+    pub(crate) fn for_restricted_mint<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        policy: &VerifiedPolicy,
+        routed: (&ToolDescriptor, &stellar_agent_core::policy::Evaluation),
+        outer: (&ToolDescriptor, &stellar_agent_core::policy::Evaluation),
+        restriction: &RestrictionBinding,
+        signer: &crate::keyring::EnrolledSigner,
+        observed: &ObservedAccount<AccountView>,
+        readiness: &crate::operational::OperationalReport,
+        request: &ledger::MintRequest,
+    ) -> Result<Option<Self>, WindowStoreError> {
+        Self::bind(
+            context,
+            policy,
+            &[routed, outer],
+            Some(restriction),
+            signer,
+            observed,
+            readiness,
+            request,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one owner validates singleton and composed floor proofs"
+    )]
+    fn bind<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
+        policy: &VerifiedPolicy,
+        evaluations: &[(&ToolDescriptor, &stellar_agent_core::policy::Evaluation)],
+        restriction: Option<&RestrictionBinding>,
+        signer: &crate::keyring::EnrolledSigner,
+        observed: &ObservedAccount<AccountView>,
         readiness: &crate::operational::OperationalReport,
         request: &ledger::MintRequest,
     ) -> Result<Option<Self>, WindowStoreError> {
@@ -218,27 +282,52 @@ impl CheckedFloor {
                 }
                 _ => None,
             });
-        if expected_tool != Some(tool.name.as_str()) || tool.chain_id != context.chain().caip2_str()
+        if let Some(binding) = restriction
+            && (request.consumer != crate::mainnet::MainnetConsumer::McpPay
+                || binding.profile_name() != context.profile_name()
+                || binding.chain() != context.chain()
+                || request.chain != binding.chain()
+                || request.bindings.restriction != Some(binding.fact_digest())
+                || request.restriction_end_ms != Some(binding.end_ms()))
         {
             return Err(unread());
         }
         let engine = policy.engine();
         let rules = engine.effective_rules();
-        let (ordinal, rule) = rules
-            .iter()
-            .enumerate()
-            .find(|(_, rule)| rule.matches_tool(tool))
-            .ok_or_else(unread)?;
-        if evaluation.provisional
-            || evaluation.rule_ordinal != Some(ordinal)
-            || matches!(
-                evaluation.decision,
-                stellar_agent_core::policy::Decision::Deny(_)
-            )
+        let mut minimum = None;
+        for (index, (tool, evaluation)) in evaluations.iter().enumerate() {
+            let expected = if index == 0 {
+                expected_tool
+            } else {
+                restriction.map(|_| "stellar_toolset_invoke")
+            };
+            if expected != Some(tool.name.as_str()) || tool.chain_id != context.chain().caip2_str()
+            {
+                return Err(unread());
+            }
+            let (ordinal, rule) = rules
+                .iter()
+                .enumerate()
+                .find(|(_, rule)| rule.matches_tool(tool))
+                .ok_or_else(unread)?;
+            if evaluation.provisional
+                || evaluation.rule_ordinal != Some(ordinal)
+                || matches!(
+                    evaluation.decision,
+                    stellar_agent_core::policy::Decision::Deny(_)
+                )
+            {
+                return Err(unread());
+            }
+            minimum = minimum.max(rule_floor(rule));
+        }
+        // Singleton binding cannot determine an outer floor without checked scope.
+        if restriction.is_none()
+            && (request.bindings.restriction.is_some() || request.restriction_end_ms.is_some())
         {
             return Err(unread());
         }
-        let Some(minimum) = rule_floor(rule) else {
+        let Some(minimum) = minimum else {
             return Ok(None);
         };
         let observation = observed.observation().ok_or_else(unread)?;
@@ -279,6 +368,7 @@ impl CheckedFloor {
             signer: signer.fact_digest(),
             content: request.binding.content_digest(),
             amounts,
+            restriction: restriction.cloned(),
         }))
     }
 
@@ -297,6 +387,21 @@ impl CheckedFloor {
             || self.signer != request.bindings.signer
             || self.content != request.binding.content_digest()
             || Some(self.amounts) != request.native_reservation
+            || self
+                .restriction
+                .as_ref()
+                .map(|binding| binding.fact_digest())
+                != request.bindings.restriction
+            || self.restriction.as_ref().map(|binding| binding.end_ms())
+                != request.restriction_end_ms
+            // Second check of the restriction's scope and end behind the ledger
+            // lifetime refusal in `PersistedWindowStore::mint_prechecks`
+            // (`policy_state/ledger.rs`).
+            || self.restriction.as_ref().is_some_and(|binding| {
+                binding.chain() != self.chain
+                    || binding.profile_name() != self.profile
+                    || now >= binding.end_ms()
+            })
         {
             return Err(unread());
         }
@@ -627,9 +732,9 @@ impl FloorSource {
         clippy::too_many_arguments,
         reason = "forwards the independent checked proofs"
     )]
-    pub fn checked_floor(
+    pub fn checked_floor<C: CheckedChain>(
         &self,
-        context: &crate::MainnetWriteContext,
+        context: &CheckedWriteContext<C>,
         policy: &VerifiedPolicy,
         tool: &ToolDescriptor,
         evaluation: &stellar_agent_core::policy::Evaluation,
@@ -641,6 +746,38 @@ impl FloorSource {
             policy,
             tool,
             evaluation,
+            signer,
+            &self.observed,
+            &self.readiness,
+            request,
+        )
+    }
+
+    /// Binds the restricted payment's two evaluations to this one observation.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards both evaluated rules and their checked scope"
+    )]
+    #[allow(
+        dead_code,
+        reason = "shared composed floors precede protected Testnet execution"
+    )]
+    pub(crate) fn checked_composed_floor<C: CheckedChain>(
+        &self,
+        context: &CheckedWriteContext<C>,
+        policy: &VerifiedPolicy,
+        routed: (&ToolDescriptor, &stellar_agent_core::policy::Evaluation),
+        outer: (&ToolDescriptor, &stellar_agent_core::policy::Evaluation),
+        restriction: &RestrictionBinding,
+        signer: &crate::keyring::EnrolledSigner,
+        request: &ledger::MintRequest,
+    ) -> Result<Option<CheckedFloor>, WindowStoreError> {
+        CheckedFloor::for_restricted_mint(
+            context,
+            policy,
+            routed,
+            outer,
+            restriction,
             signer,
             &self.observed,
             &self.readiness,

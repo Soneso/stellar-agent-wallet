@@ -168,7 +168,9 @@ impl WalletServer {
     /// fee check and of the rebuild name the envelope as the fee's source. The
     /// policy gate evaluates the rebuilt envelope's arguments with the source
     /// read before the rebuild, which requests a trustline intent's trustline
-    /// as the envelope route does, and a payment's destination view; the
+    /// as the envelope route does, and a payment's destination view. A matched
+    /// balance floor on the commit, preparation, or applicable outer toolset
+    /// rule supplies one observed source view to those evaluations; the
     /// stricter of the commit's, preparation's and applicable outer toolset
     /// decisions governs. A
     /// proof must be the consent to the stored intent. The signed deadline is
@@ -275,13 +277,16 @@ impl WalletServer {
         )
         .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
         args["chain_id"] = serde_json::Value::String(commit.chain_id.to_owned());
+        let mut floor_tools = vec![commit.commit_tool, commit.prepare_tool];
+        if commit.toolset.is_some() {
+            floor_tools.push("stellar_toolset_invoke");
+        }
         let floor = match self
-            .classic_commit_floor_source_requesting(
+            .classic_floor_source_requesting(
                 client,
                 &rebuilt.account.account_id,
                 &requested,
-                commit.commit_tool,
-                commit.prepare_tool,
+                &floor_tools,
             )
             .await
         {
@@ -327,7 +332,7 @@ impl WalletServer {
                     &toolset.context.action,
                     &args,
                     commit.chain_id,
-                    Some(&adapter),
+                    Some(view),
                     identity_view,
                 )
                 .await

@@ -1,0 +1,2 @@
+- Enforce routed and outer toolset balance floors at locked authorization admission. Bind grant protection requirements to checked resolver contexts and share accounting checks across protected networks.
+- Include the outer toolset rule in MCP payment floor reads for preparation and commit, sharing one observed source across their evaluations; on testnet, the outer toolset floor is read, and the carried provisional outer outcome does not enforce it.

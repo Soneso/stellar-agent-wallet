@@ -499,6 +499,7 @@ mod composed {
             let l = Ledger::new();
             let mut request = l.request(tx(1), vec![]);
             request.restriction_end_ms = Some(end);
+            request.bindings.restriction = Some([0x91; 32]);
             let before = std::fs::read(l.store.path()).ok();
             let result = l.mint(&request);
             match expected {
