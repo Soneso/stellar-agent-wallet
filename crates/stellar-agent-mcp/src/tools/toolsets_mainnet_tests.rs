@@ -888,8 +888,34 @@ async fn public_late_toolset_commit_signs_fresh_bounded_approved_intent() {
             }
         }
     }
-    // Each case's wall-clock waits advance nonce, policy and consent clocks together.
+    // The first case waits on real clocks. The other eleven move one virtual
+    // clock: core, policy, server and nonce time fall through to the installed
+    // core clock on this thread, and the mounted RPC responders read the same
+    // clock through the fixture slot. This test never sets the fixture's
+    // seed-read advance, so no process-global network override replaces the
+    // core clock. Network deadlines keep Tokio's real timer.
+    let virtual_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut virtual_clock = None;
+    let mut real_cases = 0;
+    let rpc = stellar_agent_network::StellarRpcClient::new(&run._primary.uri()).unwrap();
     for (index, (args, first)) in cases.into_iter().enumerate() {
+        if index > 0 && virtual_clock.is_none() {
+            // The virtual clock starts at real time, so it never moves backwards.
+            virtual_ms.store(now_unix_ms().unwrap(), Ordering::SeqCst);
+            let source = Arc::clone(&virtual_ms);
+            virtual_clock = Some(install_wall_clock(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || {
+                    Ok(source.load(Ordering::SeqCst))
+                }),
+            )));
+        }
+        let move_to = |at: u64| {
+            if virtual_clock.is_some() {
+                virtual_ms.store(at, Ordering::SeqCst);
+            }
+        };
+        let prepare_at = virtual_ms.load(Ordering::SeqCst) + 1_000;
+        move_to(prepare_at);
         let prepared = run.prepare_route(&args, first).await;
         assert_eq!(prepared["ok"], true, "{prepared}");
         let entry = run
@@ -898,26 +924,49 @@ async fn public_late_toolset_commit_signs_fresh_bounded_approved_intent() {
             .find(|e| e.approval_nonce == prepared["data"]["approval"]["approval_nonce"])
             .unwrap();
         assert_eq!(entry.expires_at_unix_ms - entry.created_at_unix_ms, 60_000);
+        if virtual_clock.is_some() {
+            assert_eq!(entry.created_at_unix_ms, prepare_at, "case {index}");
+        } else {
+            real_cases += 1;
+        }
         let consent_at = entry.created_at_unix_ms + 50_000;
-        tokio::time::sleep(std::time::Duration::from_millis(
-            consent_at.saturating_sub(now_unix_ms().unwrap()),
-        ))
-        .await;
+        move_to(consent_at);
+        if virtual_clock.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                consent_at.saturating_sub(now_unix_ms().unwrap()),
+            ))
+            .await;
+        } else {
+            assert_coordinated_clocks(&run, &rpc, consent_at, index).await;
+        }
         assert!(now_unix_ms().unwrap() < entry.expires_at_unix_ms);
         let mut commit = run.commit_args(args, &prepared);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
         commit["approval_attestation"] = run.f.attest(&entry).into();
         let commit_at = entry.created_at_unix_ms + 61_000;
-        tokio::time::sleep(std::time::Duration::from_millis(
-            commit_at.saturating_sub(now_unix_ms().unwrap()),
-        ))
-        .await;
+        move_to(commit_at);
+        if virtual_clock.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                commit_at.saturating_sub(now_unix_ms().unwrap()),
+            ))
+            .await;
+        } else {
+            assert_coordinated_clocks(&run, &rpc, commit_at, index).await;
+        }
         assert!(now_unix_ms().unwrap() < prepared["data"]["expires_at_unix_ms"].as_u64().unwrap());
         let original = prepared["data"]["envelope_xdr"].as_str().unwrap();
         assert!(envelope_deadline(original) * 1000 < now_unix_ms().unwrap());
         let sequence = 8 + 2 * i64::try_from(index).unwrap();
         run.source_sequence(sequence);
         let commit_started = now_unix_ms().unwrap();
+        assert!(
+            commit_started > entry.expires_at_unix_ms,
+            "case {index}: commit precedes approval expiry"
+        );
+        assert!(
+            commit_started > envelope_deadline(original) * 1000,
+            "case {index}: commit precedes original envelope expiry"
+        );
         let result = run.commit_route(commit, true).await;
         assert_eq!(result["ok"], true, "{result}");
         let sent = run.control.sent();
@@ -942,6 +991,46 @@ async fn public_late_toolset_commit_signs_fresh_bounded_approved_intent() {
         // The next preparation observes this confirmed sequence before its commit advances it.
         run.source_sequence(sequence + 1);
     }
+    assert_eq!(real_cases, 1);
+    assert_eq!(run.control.sent().len(), 12);
+    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 12);
+}
+
+/// Asserts that every clock the toolset commit reads shows `at_ms`: core,
+/// policy, server, nonce and the close time of the mounted primary RPC.
+async fn assert_coordinated_clocks(
+    run: &Run,
+    rpc: &stellar_agent_network::StellarRpcClient,
+    at_ms: u64,
+    index: usize,
+) {
+    assert_eq!(now_unix_ms().unwrap(), at_ms, "case {index}: core clock");
+    assert_eq!(
+        stellar_agent_core::policy::policy_now_ms().unwrap(),
+        at_ms,
+        "case {index}: policy clock"
+    );
+    assert_eq!(
+        run.f.server.clock.now_unix_ms().unwrap(),
+        at_ms,
+        "case {index}: server clock"
+    );
+    assert_eq!(
+        stellar_agent_network::clock::now_ms().unwrap(),
+        at_ms,
+        "case {index}: nonce clock"
+    );
+    let report = stellar_agent_network::operational::operational_check(
+        rpc,
+        stellar_agent_network::operational::readiness_deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report.close_time_unix,
+        at_ms / 1_000,
+        "case {index}: RPC close time"
+    );
 }
 
 async fn retained_envelope_payment(run: &Run, bound: Option<u64>) -> (Value, Value) {

@@ -573,6 +573,39 @@ def translation_nextest_scope(m, tmp, checker):
         raise AssertionError('nextest flag leaked into ' + command)
 
 
+@unit('translation-llvm-cov-nextest')
+def translation_llvm_cov_nextest(m, tmp, checker):
+    """Instrumented nextest keeps the coverage selection, features and test dependencies."""
+    base = 'cargo llvm-cov nextest --profile ci --workspace'
+    for features, expected in (
+            ('--no-default-features --features test-helpers,test-hooks',
+             ['--no-default-features', '--features', 'test-helpers,test-hooks']),
+            ('--features mainnet-write,test-helpers', ['--features', 'mainnet-write,test-helpers'])):
+        for report in ('--json --summary-only --output-path cov.json', '--json --output-path=cov.json'):
+            try:
+                row = m.translate(f'{base} {features} {report}')
+            except ValueError as error:
+                raise AssertionError(f'llvm-cov nextest translation: {error}') from error
+            assert row == {'selection': ['--workspace'], 'features': expected,
+                           'edges': 'normal,build,dev', 'target': None, 'bins': None}, 'llvm-cov nextest translation'
+    assert m.translate('cargo llvm-cov nextest --profile=ci --workspace')['edges'] == 'normal,build,dev', \
+        'llvm-cov nextest equal profile'
+    for suffix in ('nextest --workspace', 'nextest --profile dev --workspace', 'nextest --profile',
+                   'nextest --profile ci --partition count:1/3', 'nextest --profile ci --lib',
+                   'nextest --profile ci --workspace policy::', 'nextest --profile ci -- --ignored',
+                   'nextest --profile ci --unknown', 'nextest --profile ci --all-features',
+                   'run --workspace', 'test --workspace', 'report --json', 'clean', 'show-env'):
+        try:
+            m.translate('cargo llvm-cov ' + suffix)
+        except ValueError:
+            continue
+        except Exception as error:
+            raise AssertionError(f'llvm-cov rejection: {suffix}: {error}') from error
+        raise AssertionError('accepted llvm-cov ' + suffix)
+    # The plain llvm-cov form keeps its translation.
+    assert m.translate('cargo llvm-cov --workspace --summary-only --json')['edges'] == 'normal,build,dev'
+
+
 @unit('nextest-job-allowlist')
 def nextest_job_allowlist(m, tmp, checker):
     for job in ('feature-on-test', 'feature-on-test-extra', 'feature-on-test-other',
@@ -646,25 +679,61 @@ def windows_prebuilds(m, tmp, checker):
                 else:
                     timed += 1
                     assert matches(configuration, selection, built), 'Windows timed configuration lacks an earlier prebuild'
-        assert len(built) == 8 and timed == 11, 'Windows configuration or timed command count differs'
+        return len(built), timed
+
+    # Each Windows job prebuilds what it times; a job never reuses another job's build.
+    lanes = {'windows-storage': (4, 5), 'windows-libraries': (2, 2), 'windows-console': (2, 4)}
+
+    def validate_lanes(jobs):
+        counts = {lane: validate(jobs[lane]['steps']) for lane in lanes}
+        assert counts == lanes, 'Windows per-job configuration or timed command count differs'
+        assert tuple(map(sum, zip(*counts.values()))) == (8, 11), 'Windows configuration or timed command count differs'
 
     workflows, _ = m.workflow_inputs(ROOT)
-    steps = workflows['ci.yml']['jobs']['windows-storage']['steps']
-    validate(steps)
+    jobs = workflows['ci.yml']['jobs']
+    validate_lanes(jobs)
+    windows = {row['job'] for row in m.INVOCATIONS if row['workflow'] == 'ci.yml' and row.get('runner') == 'windows-2025'}
+    assert windows == set(lanes), 'Windows invocation records name another owner'
+    for lane in lanes:
+        steps = {step.get('name') for step in jobs[lane]['steps']}
+        records = {row['step'] for row in m.INVOCATIONS if row['workflow'] == 'ci.yml' and row['job'] == lane}
+        assert records <= steps, f'{lane} invocation records name a step of another job'
     for old, new, reason in (
             ('--lib --no-run', '--bins --no-run', 'Windows timed configuration lacks an earlier prebuild'),
             ('--no-default-features --features test-helpers --no-run',
              '--no-default-features --features test-helpers --lib --no-run',
              'Windows timed configuration lacks an earlier prebuild')):
-        mutated = copy.deepcopy(steps)
-        step = next(step for step in mutated if old in step.get('run', ''))
+        mutated = copy.deepcopy(jobs)
+        step = next(step for lane in lanes for step in mutated[lane]['steps'] if old in step.get('run', ''))
         step['run'] = step['run'].replace(old, new, 1)
         try:
-            validate(mutated)
+            validate_lanes(mutated)
         except AssertionError as exc:
             assert str(exc) == reason, (reason, str(exc))
         else:
             raise AssertionError('Windows target mutation survived: ' + reason)
+    # A prebuild moved to another job leaves its timed run without a build in its own job.
+    mutated = copy.deepcopy(jobs)
+    build = next(step for step in mutated['windows-libraries']['steps']
+                 if step.get('name') == 'Build smart-account tests (unbounded compile phase)')
+    mutated['windows-libraries']['steps'].remove(build)
+    mutated['windows-storage']['steps'].insert(0, build)
+    try:
+        validate_lanes(mutated)
+    except AssertionError as exc:
+        assert str(exc) == 'Windows timed configuration lacks an earlier prebuild', str(exc)
+    else:
+        raise AssertionError('Windows cross-job prebuild reuse survived')
+    # The single-job layout keeps the 8/11 union but fails the per-job counts.
+    single = copy.deepcopy(jobs)
+    single['windows-storage']['steps'] += single['windows-libraries']['steps'] + single['windows-console']['steps']
+    single['windows-libraries']['steps'] = single['windows-console']['steps'] = []
+    try:
+        validate_lanes(single)
+    except AssertionError as exc:
+        assert str(exc) == 'Windows per-job configuration or timed command count differs', str(exc)
+    else:
+        raise AssertionError('Windows single-job layout survived')
 
 
 @unit('translation-doctests')
@@ -2565,8 +2634,26 @@ MUTATIONS.update({
         "words[i] != 'run'",
         "words[i] not in ('run', 'bench')", 'accepted nextest bench'),
     'nextest-separator': ('translation-nextest',
-        "if word == '--' and nextest_mode is None:",
-        "if word == '--':", 'accepted nextest run --partition count:1/3 --profile ci -- --ignored'),
+        "if word == '--' and nextest_mode is None and not coverage_nextest:",
+        "if word == '--' and not coverage_nextest:", 'accepted nextest run --partition count:1/3 --profile ci -- --ignored'),
+    'llvm-cov-nextest-detect': ('translation-llvm-cov-nextest',
+        "coverage_nextest = family == 'llvm-cov' and i < len(words) and words[i] == 'nextest'",
+        'coverage_nextest = False', 'llvm-cov nextest translation'),
+    'llvm-cov-nextest-mode-word': ('translation-llvm-cov-nextest',
+        "    if coverage_nextest:\n        i += 1", "    if False:\n        i += 1", 'llvm-cov nextest translation'),
+    'llvm-cov-modes': ('translation-llvm-cov-nextest',
+        "if family == 'llvm-cov' and i < len(words) and words[i] in LLVM_COV_MODES:", 'if False:',
+        'accepted llvm-cov run --workspace'),
+    'llvm-cov-nextest-flags': ('translation-llvm-cov-nextest',
+        'if flag not in LLVM_COV_NEXTEST_FLAGS:', 'if False:', 'accepted llvm-cov nextest --profile ci --lib'),
+    'llvm-cov-nextest-profile-value': ('translation-llvm-cov-nextest',
+        "if value != 'ci':", 'if False:', 'accepted llvm-cov nextest --profile dev --workspace'),
+    'llvm-cov-nextest-profile-required': ('translation-llvm-cov-nextest',
+        "if coverage_nextest and nextest_options != {'--profile'}:", 'if False:',
+        'accepted llvm-cov nextest --workspace'),
+    'llvm-cov-nextest-separator': ('translation-llvm-cov-nextest',
+        "if word == '--' and nextest_mode is None and not coverage_nextest:",
+        "if word == '--' and nextest_mode is None:", 'accepted llvm-cov nextest --profile ci -- --ignored'),
     'nextest-profile': ('translation-nextest',
         "value == 'ci'",
         "value in ('ci', 'dev', 'json')", 'accepted nextest run --profile dev --partition count:1/3'),

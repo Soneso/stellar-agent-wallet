@@ -278,8 +278,12 @@ COVERAGE_CANCEL_EARLY = ("      - name: Reject a cancelled run before the floors
                          "        if: cancelled()\n        run: exit 1\n")
 COVERAGE_CANCEL_FINAL = ("      - name: Reject a cancelled run after the floors\n"
                          "        if: cancelled()\n        run: exit 1\n")
-COVERAGE_OFF_COMMAND = ("cargo llvm-cov --workspace --no-default-features --features "
-                        "test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-off.json")
+COVERAGE_OFF_COMMAND = ("cargo llvm-cov nextest --profile ci --workspace --no-default-features --features "
+                        "test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only "
+                        "--output-path cov-feature-off.json")
+COVERAGE_ON_COMMAND = ("cargo llvm-cov nextest --profile ci --workspace --features "
+                       "mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only "
+                       "--output-path cov-feature-on.json")
 COVERAGE_OFF_STEP = "      - name: Measure offline line coverage\n        run: " + COVERAGE_OFF_COMMAND + "\n"
 COVERAGE_ON_STEP_NAME = "      - name: Measure feature-on offline line coverage\n"
 COVERAGE_UPLOAD_ACTION = "      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2\n"
@@ -533,7 +537,7 @@ def conditional_feature_job(header):
     return (CI, header, header + "    if: false\n", 1)
 
 
-COVERAGE_OFF_RUN = "        run: cargo llvm-cov --workspace --no-default-features --features test-helpers,"
+COVERAGE_OFF_RUN = "        run: cargo llvm-cov nextest --profile ci --workspace --no-default-features --features test-helpers,"
 # The host recipe lines that build the CLI package alone, and the lines that
 # derive its debug alias, compare the bytes and check both names, versions, and markers.
 HOST_ALIAS = "target/tmp/host-alias/stellar-agent-mcp"
@@ -892,9 +896,11 @@ PASSING = [
         (COVERAGE, COVERAGE_CANCEL_FINAL, COVERAGE_CANCEL_FINAL.replace("if: cancelled()", "if: ${{ cancelled() }}"), 1)]),
     ("coverage parts in another order pass", coverage_move(COVERAGE_OFF_JOB, COVERAGE_GATE_START)),
     ("save-if as a quoted expression passes", [
-        (CI, CACHE_SAVE_LINE, "          save-if: \"${{ github.event_name == 'push' }}\"\n", 4)]),
+        (CI, CACHE_SAVE_LINE, "          save-if: \"${{ github.event_name == 'push' }}\"\n", 6)]),
     ("save-if with inner spaces passes", [
-        (CI, CACHE_SAVE_LINE, "          save-if: ${{  github.event_name == 'push'  }}\n", 4)]),
+        (CI, CACHE_SAVE_LINE, "          save-if: ${{  github.event_name == 'push'  }}\n", 6)]),
+    ("coverage save-if with inner spaces passes", [
+        (COVERAGE, CACHE_SAVE_LINE, "          save-if: ${{  github.event_name == 'push'  }}\n", 2)]),
     ("cancel-in-progress with inner spaces passes", [
         (COVERAGE, COVERAGE_CANCEL_LINE, "  cancel-in-progress: ${{  github.event_name == 'pull_request'  }}\n", 1)]),
     ("Wasm save guard wrapped in ${{ }} passes", [
@@ -1626,8 +1632,8 @@ CASES = [
          "    branches: [main, next]\n    paths: ['**.rs']\n" + COVERAGE_TYPES_LINE, 1),
         (COVERAGE, COVERAGE_OFF_HEADER, COVERAGE_OFF_HEADER.replace(COVERAGE_IF_LINE, ""), 1)]),
     ("coverage gate retains docs-only clause", "coverage-condition", "always() only", [
-        (COVERAGE, COVERAGE_GATE_IF_LINE, COVERAGE_GATE_IF_LINE.rstrip()
-         + f" && ({COVERAGE_LABEL}) && !({COVERAGE_DOCS_SKIP})\n", 1)]),
+        (COVERAGE, COVERAGE_GATE_HEADER, COVERAGE_GATE_HEADER.replace(COVERAGE_GATE_IF_LINE, COVERAGE_GATE_IF_LINE.rstrip()
+         + f" && ({COVERAGE_LABEL}) && !({COVERAGE_DOCS_SKIP})\n"), 1)]),
     ("coverage decision without label", "coverage-condition", "decision must use the measure expression", [
         (COVERAGE, "          MEASURE: " + COVERAGE_MEASURE,
          "          MEASURE: ${{ !(" + COVERAGE_DOCS_SKIP + ") }}", 1)]),
@@ -1737,7 +1743,7 @@ CASES = [
      f"coverage gate checks floors before downloading {COVERAGE_OFF_EXPORT}",
      coverage_move(COVERAGE_OFF_FLOORS_STEP, COVERAGE_DOWNLOAD_OFF)),
     ("coverage upload with a fixed name", "coverage-attempt",
-     "coverage-off step 8 transfers cov-feature-off, not a report of this run attempt", [
+     "coverage-off step 10 transfers cov-feature-off, not a report of this run attempt", [
         (COVERAGE, COVERAGE_UPLOAD_OFF, COVERAGE_UPLOAD_OFF.replace(COVERAGE_OFF_NAME, "          name: cov-feature-off\n"), 1)]),
     ("coverage download with a fixed name", "coverage-attempt",
      "coverage step 4 transfers cov-feature-off, not a report of this run attempt", [
@@ -2207,8 +2213,8 @@ CASES = [
 ] + [
     ("coverage off measurement without --no-default-features", ("coverage-split", "ci-feature-jobs"), (
         "coverage.yml: coverage-split: unexpected coverage command in coverage-off",
-        "coverage.yml: ci-feature-jobs: coverage-off does not run unconditionally: cargo llvm-cov --workspace "
-        "--no-default-features"), [
+        "coverage.yml: ci-feature-jobs: coverage-off does not run unconditionally: cargo llvm-cov nextest "
+        "--profile ci --workspace --no-default-features"), [
         (COVERAGE, COVERAGE_OFF_RUN, COVERAGE_OFF_RUN.replace(" --no-default-features", ""), 1)]),
     ("coverage off measurement that continues on error", "ci-feature-jobs",
      "coverage.yml: ci-feature-jobs: coverage-off step can be bypassed", [
@@ -2248,7 +2254,8 @@ CI_RESULT_SCRIPT = ".github/scripts/ci-result.py"
 CI_RESULT_NAME = "    name: ci-result (${{ github.base_ref || github.ref_name }})\n"
 CI_RESULT_NEEDS = ("    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, "
                    "feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, "
-                   "sdk-v17-interop, release-contracts, windows-storage, platform-keyring, deploy-scripts, machete, deny]\n")
+                   "sdk-v17-interop, release-contracts, windows-storage, windows-libraries, windows-console, "
+                   "platform-keyring, deploy-scripts, machete, deny]\n")
 CI_RESULT_CHECK = "      - name: Check every CI result\n        if: always()\n"
 CI_RESULT_FIRST_CANCEL = ("      - name: Reject a cancelled run\n"
                           "        if: always() && cancelled()\n        run: exit 1\n")
@@ -2268,8 +2275,13 @@ CASES.extend([
         (CI, CI_FMT_HEADER, CI_FMT_HEADER.replace("    needs: changes\n", "").replace(
             "needs.changes.outputs.docs_only != 'true' && ", ""), 1)], 2),
     ("Rust job set differs", "ci-result", "RUST_JOBS must match", [
-        (CI_RESULT_SCRIPT, '    "windows-storage", "platform-keyring", "machete",\n',
-         '    "windows-storage", "platform-keyring",\n', 1)]),
+        (CI_RESULT_SCRIPT, '    "windows-storage", "windows-libraries", "windows-console", "platform-keyring", "machete",\n',
+         '    "windows-storage", "windows-libraries", "windows-console", "platform-keyring",\n', 1)]),
+    ("Rust job set lacks a Windows job", "ci-result", "RUST_JOBS must match", [
+        (CI_RESULT_SCRIPT, '    "windows-storage", "windows-libraries", "windows-console", "platform-keyring", "machete",\n',
+         '    "windows-storage", "windows-libraries", "platform-keyring", "machete",\n', 1)]),
+    ("ci-result lacks a Windows job", "ci-result", "needs must include every other", [
+        (CI, CI_RESULT_NEEDS, CI_RESULT_NEEDS.replace(" windows-console,", ""), 1)]),
     ("Rust output missing", "docs-classifier", "shared environment", [
         (CI, "      rust_inputs: ${{ steps.classify.outputs.rust_inputs }}\n", "", 1)]),
     ("Rust environment missing", "ci-result", "exact environment", [
@@ -4935,6 +4947,18 @@ for name in ("Headless keyring and Windows identity suites", "Audit-log regressi
         if changed != block:
             CASES.append((f"executed {name} {defect}", "executed-tests", "result guard differs",
                           [(CI, block, changed, 1)]))
+# The grep-guarded Windows steps: each pins errexit beside pipefail, so a
+# failing pipeline stops the step before the later grep or count check.
+for name in ("DPAPI protect failure regression", "MCP console-event shutdown tests, feature off",
+             "MCP console-event shutdown tests, feature on"):
+    block = delivery_step(CI, name)
+    for defect, changed in (
+            ("pipefail", block.replace("set -euo pipefail", "set -o pipefail")),
+            ("masked status", re.sub(r"(2>&1 \| tee [^\n]+)", r"\1 || true", block)),
+            ("timeout", block.replace("timeout 600 ", "")),
+            ("count", re.sub(r"ok\. (\d) passed", lambda match: f"ok. {int(match[1]) + 1} passed", block)),
+            ("stale log", re.sub(r"(grep -q '[^']*' )", r"\1stale-", block))):
+        CASES.append((f"executed {name} {defect}", "executed-tests", "result guard differs", [(CI, block, changed, 1)]))
 
 CASES.extend([
     ("package unregistered helper", "apt-bounds", "unregistered package helper call", [
@@ -5011,6 +5035,219 @@ for label, changed, fragment in (
         ("Windows missing Python", WINDOWS_BLOCK.replace(PYTHON_STEP, ""), "pinned Python"),
         ("Windows Python version", WINDOWS_BLOCK.replace(PYTHON_STEP, PYTHON_STEP.replace('"3.13"', '"3.12"')), "pinned Python")):
     CASES.append((label, "executed-tests", fragment, [(CI, WINDOWS_BLOCK, changed, 1)]))
+WINDOWS_LANES = ("windows-storage", "windows-libraries", "windows-console")
+WINDOWS_LANE_BLOCKS = {lane: live_text(CI, re.compile(r"^  " + lane + r":\n.*?(?=^  [a-z])", re.M | re.S), f"{lane} job")
+                       for lane in WINDOWS_LANES}
+WINDOWS_FIRST_BUILDS = {"windows-storage": WINDOWS_BUILD_STEP,
+                        "windows-libraries": delivery_step(CI, "Build smart-account tests (unbounded compile phase)"),
+                        "windows-console": delivery_step(
+                            CI, "MCP binary and console-event tests, feature off (unbounded compile phase)")}
+WINDOWS_LAST_TESTS = {"windows-storage": delivery_step(CI, "MPP authorization-store regression"),
+                      "windows-libraries": delivery_step(CI, "MCP rule-tool suite (audit path end-to-end)"),
+                      "windows-console": delivery_step(CI, "MCP console-event shutdown tests, feature on")}
+WINDOWS_CACHE_PREFIX = "          prefix-key: windows-storage\n"
+WINDOWS_DEBUG_ENV = '    env:\n      CARGO_PROFILE_TEST_DEBUG: "0"\n'
+for lane, block in WINDOWS_LANE_BLOCKS.items():
+    first_build = WINDOWS_FIRST_BUILDS[lane]
+    last_test = WINDOWS_LAST_TESTS[lane]
+    for defect, changed, rule, fragment in (
+            ("runner", block.replace("    runs-on: windows-2025\n", "    runs-on: windows-2022\n"),
+             "windows-lane-setup", "runner must be windows-2025"),
+            ("timeout", block.replace("    timeout-minutes: 90\n", "    timeout-minutes: 120\n"),
+             "windows-lane-setup", "timeout-minutes must be 90"),
+            ("needs", block.replace("    needs: changes\n", "    needs: [changes, fmt]\n"),
+             "windows-lane-setup", "job must need changes"),
+            ("Perl step", block.replace("            Write-Error 'Strawberry Perl unavailable'\n            exit 1\n", ""),
+             "windows-lane-setup", "shared checkout, toolchain"),
+            ("cache-on-failure", block.replace("          cache-on-failure: true\n", ""),
+             "windows-lane-setup", "shared checkout, toolchain"),
+            ("toolchain", block.replace('          toolchain: "1.100.0"\n', '          toolchain: "1.99.0"\n'),
+             "windows-lane-setup", "shared checkout, toolchain"),
+            ("shared-key", block.replace(WINDOWS_CACHE_PREFIX, WINDOWS_CACHE_PREFIX + "          shared-key: windows\n"),
+             "windows-lane-setup", "cache step sets shared-key"),
+            ("key", block.replace(WINDOWS_CACHE_PREFIX, WINDOWS_CACHE_PREFIX + f"          key: {lane}\n"),
+             "windows-lane-setup", "cache step sets key"),
+            ("debug missing", block.replace(WINDOWS_DEBUG_ENV, ""),
+             "windows-test-debug-zero", "job env must be exactly"),
+            ("debug nonzero", block.replace('CARGO_PROFILE_TEST_DEBUG: "0"', 'CARGO_PROFILE_TEST_DEBUG: "1"'),
+             "windows-test-debug-zero", "job env must be exactly"),
+            ("debug step override", block.replace(first_build, first_build.replace(
+                "        shell: bash\n", '        shell: bash\n        env:\n          CARGO_PROFILE_TEST_DEBUG: "2"\n')),
+             "windows-test-debug-zero", "a step overrides CARGO_PROFILE_TEST_DEBUG"),
+            ("missing step", block.replace(last_test, ""), "windows-command-union", "steps after setup are"),
+            ("duplicate step", block.replace(last_test, last_test * 2), "windows-command-union", "steps after setup are"),
+            ("matrix", block.replace("    runs-on: windows-2025\n",
+                                     "    strategy:\n      fail-fast: false\n    runs-on: windows-2025\n"),
+             "windows-three-lanes", "without a matrix")):
+        if changed == block:
+            raise SystemExit(f"{lane} {defect}: fixture text not found")
+        CASES.append((f"{lane} {defect}", rule, fragment, [(CI, block, changed, 1)]))
+# A timed step moved to another job fails the union; a compile step moved away
+# leaves its timed step without the job's own build.
+for source, target in zip(WINDOWS_LANES, WINDOWS_LANES[1:] + WINDOWS_LANES[:1]):
+    moved = WINDOWS_LAST_TESTS[source]
+    CASES.append((f"{source} moved step", "windows-command-union", "steps after setup are", [
+        (CI, WINDOWS_LANE_BLOCKS[source], WINDOWS_LANE_BLOCKS[source].replace(moved, ""), 1),
+        (CI, WINDOWS_LANE_BLOCKS[target], WINDOWS_LANE_BLOCKS[target] + moved, 1)]))
+    build = WINDOWS_FIRST_BUILDS[source]
+    CASES.append((f"{source} lane prebuild isolation", "windows-lane-prebuild-isolation", "not another Windows job", [
+        (CI, WINDOWS_LANE_BLOCKS[source], WINDOWS_LANE_BLOCKS[source].replace(build, ""), 1),
+        (CI, WINDOWS_LANE_BLOCKS[target], WINDOWS_LANE_BLOCKS[target] + build, 1)]))
+# The single-job layout: the second and third jobs' steps run in windows-storage.
+WINDOWS_SINGLE_JOB = [
+    (CI, WINDOWS_LANE_BLOCKS[lane], WINDOWS_LANE_BLOCKS[lane][WINDOWS_LANE_BLOCKS[lane].index(
+        WINDOWS_FIRST_BUILDS[lane] if lane == "windows-libraries" else "      # 5. MCP shutdown"):], 1)
+    for lane in WINDOWS_LANES[1:]]
+CASES.extend([
+    ("windows three lanes", "windows-three-lanes", "expected ['windows-console', 'windows-libraries', 'windows-storage']",
+     WINDOWS_SINGLE_JOB),
+    ("windows-console job renamed", "windows-three-lanes", "ci.yml:windows-console: windows-three-lanes: job not found", [
+        (CI, "  windows-console:\n    name: windows-console\n", "  windows-terminal:\n    name: windows-console\n", 1),
+        (CI, " windows-console, platform-keyring,", " windows-terminal, platform-keyring,", 1),
+        (CI_RESULT_SCRIPT, '"windows-console"', '"windows-terminal"', 2)]),
+    ("windows command union", "windows-command-union", "expected 8 and 11", [
+        (CI, WINDOWS_LANE_BLOCKS["windows-console"], WINDOWS_LANE_BLOCKS["windows-console"].replace(
+            WINDOWS_LAST_TESTS["windows-console"], WINDOWS_LAST_TESTS["windows-console"].replace(
+                "MCP console-event shutdown tests, feature on", "Repeated console-event shutdown tests")
+            + WINDOWS_LAST_TESTS["windows-console"]), 1)]),
+])
+for key, needle, label in (
+        ("windows-lane-set", "if windows != set(WINDOWS_LANES):", "windows three lanes"),
+        ("windows-matrix", 'if "strategy" in job or "continue-on-error" in job:', "windows-console matrix"),
+        ("windows-runner", "if job.get(\"runs-on\") != WINDOWS_RUNNER:", "windows-libraries runner"),
+        ("windows-timeout", "if job.get(\"timeout-minutes\") != WINDOWS_TIMEOUT:", "windows-console timeout"),
+        ("windows-needs", "if job.get(\"needs\") != \"changes\":", "windows-storage needs"),
+        ("windows-job-missing", "if not isinstance(job, dict):\n                self.report(owner, \"windows-three-lanes\", \"job not found\")",
+         "windows-console job renamed"),
+        ("windows-cache-key", "if key in (cache.get(\"with\") or {}):", "windows-storage shared-key"),
+        ("windows-setup", "if setup != WINDOWS_SETUP:", "windows-libraries Perl step"),
+        ("windows-debug-env", "if job.get(\"env\") != WINDOWS_ENV:", "windows-console debug nonzero"),
+        ("windows-debug-step", 'if any("CARGO_PROFILE_TEST_DEBUG" in (step.get("env") or {}) for step in steps):',
+         "windows-storage debug step override"),
+        ("windows-lane-order", "if owned != list(names):", "windows-libraries moved step"),
+        ("windows-prebuild-isolation", "if name in owned and EXECUTED_TEST_BUILDS[name] not in steps:",
+         "windows-console lane prebuild isolation"),
+        ("windows-union-count", "if (builds, timed) != (WINDOWS_BUILDS, WINDOWS_TIMED_COMMANDS):",
+         "windows command union")):
+    MUTATIONS[key] = (needle, "if False:", [label])
+MUTATIONS["windows-dispatch"] = ("        self.check_windows_lanes()", "        pass", ["windows three lanes"])
+MUTATIONS["windows-job-missing"] = (MUTATIONS["windows-job-missing"][0],
+                                    "if not isinstance(job, dict):\n                pass", ["windows-console job renamed"])
+
+# Coverage runner, report, cleanup, disk report and cache owner, per state.
+COVERAGE_PART_BLOCKS = {
+    "coverage-off": COVERAGE_OFF_JOB,
+    "coverage-on": live_text(COVERAGE, re.compile(r"^  coverage-on:\n.*?(?=^  coverage:\n)", re.M | re.S),
+                             "feature-on coverage job"),
+}
+COVERAGE_COMMANDS = {"coverage-off": COVERAGE_OFF_COMMAND, "coverage-on": COVERAGE_ON_COMMAND}
+COVERAGE_NEXTEST_INSTALL = ("      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11\n"
+                            "        with:\n          tool: cargo-nextest@0.9.152\n")
+COVERAGE_LLVM_COV_TOOL = "          tool: cargo-llvm-cov@0.8.7\n"
+COVERAGE_TOOLCACHE_LINE = "          sudo rm -rf /opt/hostedtoolcache/CodeQL\n"
+COVERAGE_OLD_CLEANUP = "".join(f"          sudo rm -rf {path}\n" for path in (
+    "/usr/share/dotnet", "/usr/local/lib/android", "/opt/ghc", "/opt/hostedtoolcache", "/usr/lib/jvm",
+    "/usr/share/swift", "/usr/local/share/powershell", "/usr/local/.ghcup", "/usr/local/lib/node_modules"))
+COVERAGE_NEW_CLEANUP = ("          df -h /\n" + "".join(f"          sudo rm -rf {path}\n" for path in (
+    "/usr/share/dotnet", "/usr/local/lib/android", "/opt/ghc", "/opt/hostedtoolcache/CodeQL")))
+COVERAGE_PREFIX_LINE = "          prefix-key: coverage\n"
+for part, block in COVERAGE_PART_BLOCKS.items():
+    command = COVERAGE_COMMANDS[part]
+    measure_step = re.search(r"^      - name: Measure [^\n]+\n        run: [^\n]+\n", block, re.M)[0]
+    disk_step = re.search(r"^      # Records the disk headroom.*?(?=^      # The run attempt)", block, re.M | re.S)[0]
+    cache_step = re.search(r"^      - uses: Swatinem/rust-cache@.*?(?=^      - )", block, re.M | re.S)[0]
+    for defect, changed, rule, fragment in (
+            ("nextest missing", block.replace(COVERAGE_NEXTEST_INSTALL, ""),
+             "coverage-nextest", "in separate steps before its measurement"),
+            ("nextest wrong pin", block.replace("cargo-nextest@0.9.152", "cargo-nextest@0.9.151"),
+             "coverage-nextest", "in separate steps before its measurement"),
+            ("nextest after measurement", block.replace(COVERAGE_NEXTEST_INSTALL, "").replace(
+                measure_step, measure_step + COVERAGE_NEXTEST_INSTALL),
+             "coverage-nextest", "in separate steps before its measurement"),
+            ("combined tool list", block.replace(COVERAGE_NEXTEST_INSTALL, "").replace(
+                COVERAGE_LLVM_COV_TOOL, "          tool: cargo-llvm-cov@0.8.7,cargo-nextest@0.9.152\n"),
+             "coverage-nextest", "in separate steps before its measurement"),
+            ("plain runner", block.replace(command, command.replace(" nextest --profile ci", "")),
+             "coverage-nextest", "does not measure with cargo llvm-cov nextest --profile ci"),
+            ("summary flag missing", block.replace(command, command.replace(" --summary-only", "")),
+             "coverage-summary-only", "measurement must export --json --summary-only"),
+            ("cleanup whole toolcache", block.replace(COVERAGE_TOOLCACHE_LINE, "          sudo rm -rf /opt/hostedtoolcache\n"),
+             "coverage-cleanup", "free the test shards' directories once"),
+            ("cleanup missing step", block.replace("      - name: Free disk space\n", "      - name: Reclaim disk space\n"),
+             "coverage-cleanup", "free the test shards' directories once"),
+            ("cleanup without free-space print", block.replace(COVERAGE_NEW_CLEANUP, COVERAGE_NEW_CLEANUP.replace(
+                "          df -h /\n", "", 1)),
+             "coverage-cleanup", "free the test shards' directories once"),
+            ("disk report missing", block.replace(disk_step, ""),
+             "coverage-disk-report", "report disk use and raw profiles once after its measurement"),
+            ("disk report before measurement", block.replace(disk_step, "").replace(measure_step, disk_step + measure_step),
+             "coverage-disk-report", "report disk use and raw profiles once after its measurement"),
+            ("disk report skipped on failure", block.replace(disk_step, disk_step.replace("        if: always()\n", "")),
+             "coverage-disk-report", "report disk use and raw profiles once after its measurement"),
+            ("duplicate cache writer", block.replace(cache_step, cache_step * 2),
+             "coverage-cache-owner", "must have exactly one cache step, found 2"),
+            ("missing cache owner", block.replace(cache_step, ""),
+             "coverage-cache-owner", "must have exactly one cache step, found 0"),
+            ("cache PR writer", block.replace(cache_step, cache_step.replace(CACHE_SAVE_LINE, "          save-if: true\n")),
+             "coverage-cache-owner", "push-only coverage writer of its state"),
+            ("cache other state namespace", block.replace(COVERAGE_PREFIX_LINE, "          prefix-key: test\n"),
+             "coverage-cache-owner", "push-only coverage writer of its state"),
+            ("cache shared-key", block.replace(COVERAGE_PREFIX_LINE, COVERAGE_PREFIX_LINE + "          shared-key: coverage\n"),
+             "coverage-cache-owner", "cache step sets shared-key"),
+            ("cache extra key", block.replace(COVERAGE_PREFIX_LINE, COVERAGE_PREFIX_LINE + f"          key: {part}\n"),
+             "coverage-cache-owner", "cache step sets key")):
+        if changed == block:
+            raise SystemExit(f"{part} {defect}: fixture text not found")
+        CASES.append((f"{part} {defect}", rule, fragment, [(COVERAGE, block, changed, 1)]))
+CASES.extend([
+    ("coverage-nextest-both-states", "coverage-nextest", "coverage-on must install", [
+        (COVERAGE, COVERAGE_NEXTEST_INSTALL, "", 2)]),
+    ("coverage-summary-only-both-states", "coverage-summary-only", "coverage-on measurement must export", [
+        (COVERAGE, " --summary-only", "", 2)]),
+    ("coverage-cleanup-narrow", "coverage-cleanup", "coverage-on must free the test shards' directories", [
+        (COVERAGE, COVERAGE_NEW_CLEANUP, COVERAGE_OLD_CLEANUP, 2),
+        (COVERAGE, "|| true\n          df -h /\n", "|| true\n", 2)]),
+    ("coverage-cleanup-whole-toolcache", "coverage-cleanup", "coverage-on must free the test shards' directories", [
+        (COVERAGE, COVERAGE_TOOLCACHE_LINE, "          sudo rm -rf /opt/hostedtoolcache\n", 2)]),
+    ("coverage-cleanup state drift", "coverage-cleanup", "coverage-on must free the test shards' directories", [
+        (COVERAGE, COVERAGE_PART_BLOCKS["coverage-on"], COVERAGE_PART_BLOCKS["coverage-on"].replace(
+            COVERAGE_TOOLCACHE_LINE, COVERAGE_TOOLCACHE_LINE + "          sudo rm -rf /usr/lib/jvm\n"), 1)], 1),
+    ("coverage-cache-owner-off", "coverage-cache-owner", "coverage-off must have exactly one cache step, found 2", [
+        (COVERAGE, COVERAGE_PART_BLOCKS["coverage-off"], COVERAGE_PART_BLOCKS["coverage-off"].replace(
+            "      - uses: taiki-e/install-action@", RUST_CACHE_PLAIN + "      - uses: taiki-e/install-action@", 1), 1)]),
+    ("coverage-cache-owner-on", "coverage-cache-owner", "coverage-on must have exactly one cache step, found 2", [
+        (COVERAGE, COVERAGE_PART_BLOCKS["coverage-on"], COVERAGE_PART_BLOCKS["coverage-on"].replace(
+            "      - uses: taiki-e/install-action@", RUST_CACHE_PLAIN + "      - uses: taiki-e/install-action@", 1), 1)]),
+    ("coverage cache nonowner writer", "coverage-cache-owner", "coverage is not a coverage cache owner", [
+        (COVERAGE, COVERAGE_RESULT_STEP, RUST_CACHE_PLAIN + COVERAGE_RESULT_STEP, 1)]),
+    ("coverage-cache-shared-key", "coverage-cache-owner", "coverage-on cache step sets shared-key", [
+        (COVERAGE, COVERAGE_PREFIX_LINE, COVERAGE_PREFIX_LINE + "          shared-key: coverage\n", 2)]),
+    ("coverage-cache-extra-key", "coverage-cache-owner", "coverage-on cache step sets key", [
+        (COVERAGE, COVERAGE_PREFIX_LINE, COVERAGE_PREFIX_LINE + "          key: state\n", 2)]),
+])
+for key, needle, label in (
+        ("coverage-runner", "if not any(self.run_text(step).startswith(COVERAGE_RUNNER + \" \") for step in steps):",
+         "coverage-off plain runner"),
+        ("coverage-tools", "if [tool for _, tool in tools] != list(COVERAGE_TOOLS) or any(i > measure for i, _ in tools):",
+         "coverage-on nextest missing"),
+        ("coverage-summary", "if measure == len(steps) or COVERAGE_SUMMARY + \" \" not in self.run_text(steps[measure]):",
+         "coverage-off summary flag missing"),
+        ("coverage-cleanup-body", "if len(cleanups) != 1 or self.run_text(cleanups[0]) != COVERAGE_CLEANUP_RUN:",
+         "coverage-cleanup-whole-toolcache"),
+        ("coverage-disk-report", "if len(reports) != 1 or reports[0] < measure:", "coverage-on disk report missing"),
+        ("coverage-cache-count", "if owners != 1:", "coverage-cache-owner-off"),
+        ("coverage-cache-key", "if key in inputs:", "coverage-cache-shared-key"),
+        ("coverage-cache-value", "if inputs != COVERAGE_CACHE:", "coverage-off cache other state namespace"),
+        ("coverage-cache-nonowner", "if name not in COVERAGE_PARTS and any(", "coverage cache nonowner writer")):
+    MUTATIONS[key] = (needle, "if False:" if needle.endswith(":") else "if False and any(", [label])
+MUTATIONS["coverage-tools"][2].extend(["coverage-off nextest after measurement", "coverage-off combined tool list"])
+MUTATIONS["coverage-disk-report"][2].append("coverage-off disk report before measurement")
+MUTATIONS["coverage-cache-unwrap"] = ('                    inputs["save-if"] = self.unwrap_expression(inputs["save-if"])',
+                                      "                    pass", ["coverage save-if with inner spaces passes"])
+MUTATIONS["windows-save-if-unwrap"] = ('**{"save-if": self.unwrap_expression(step["with"]["save-if"])}',
+                                       '**{"save-if": step["with"]["save-if"]}', ["save-if with inner spaces passes"])
+MUTATIONS["coverage-runner-dispatch"] = ("            self.check_coverage_runner(workflow, jobs)",
+                                         "            pass", ["coverage-nextest-both-states"])
 for key, needle, label in (
         ("cache-order", 'steps.index(caches[0]) >= builds[0]', "release-shape cache after build"),
         ("execution-order", 'builds[0] >= index', "Windows compile after execution"),

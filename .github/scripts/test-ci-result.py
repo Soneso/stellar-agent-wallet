@@ -24,8 +24,9 @@ DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contrac
 RUST_JOBS = {
     "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
     "feature-on-doc", "feature-on-test", "feature-on-test-extra",
-    "windows-storage", "platform-keyring", "machete",
+    "windows-storage", "windows-libraries", "windows-console", "platform-keyring", "machete",
 }
+WINDOWS_JOBS = ("windows-storage", "windows-libraries", "windows-console")
 CLASSIFIER = SCRIPT.with_name("classify-docs-only.py")
 # Each control replaces one needle, found once in ci-result.py, and pins the
 # named case. The mutant must exit 0, so the case's refusal assertion fails.
@@ -47,6 +48,11 @@ CONTROLS = {
         'ok, rule = True, "result must be success or skipped"',
     ),
     "required-state": ("full required job skipped", "ok = result == expected", "ok = True"),
+    "windows-lane-set": (
+        "windows windows-libraries missing",
+        '"windows-storage", "windows-libraries", "windows-console",\n    "platform-keyring"',
+        '"windows-storage", "windows-console",\n    "platform-keyring"',
+    ),
 }
 
 
@@ -73,7 +79,8 @@ def build_cases():
         "changes", "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
         "feature-on-doc", "feature-on-test", "feature-on-test-extra", "docs-tests",
         "feature-discipline", "release-shape", "inbox-js", "mpp-interop", "sdk-v17-interop",
-        "release-contracts", "windows-storage", "platform-keyring", "deploy-scripts", "machete", "deny",
+        "release-contracts", "windows-storage", "windows-libraries", "windows-console",
+        "platform-keyring", "deploy-scripts", "machete", "deny",
     }, "final jobs differ from aggregate"
     full = {job: {"result": "skipped" if job == "docs-tests" else "success"}
             for job in module.EXPECTED_JOBS}
@@ -84,6 +91,12 @@ def build_cases():
     for job in sorted(sharded):
         for result in ("failure", "cancelled", "skipped"):
             cases.append((f"sharded {job} {result}", dict(full, **{job: {"result": result}}), "false", 1))
+    for job in WINDOWS_JOBS:
+        for result in ("failure", "cancelled", "skipped"):
+            cases.append((f"windows {job} {result}", dict(full, **{job: {"result": result}}), "false", 1))
+        cases.append((f"windows {job} missing", {name: value for name, value in full.items() if name != job},
+                      "false", 1))
+        cases.append((f"windows {job} docs ran", dict(docs, **{job: {"result": "success"}}), "true", 1))
     for job in sorted(DOCS_REQUIRED):
         cases.append((f"docs required {job} skipped", dict(docs, **{job: {"result": "skipped"}}), "true", 1))
     for label, base, mode, job, result in [
@@ -109,6 +122,8 @@ def build_cases():
     cases.extend([
         ("dispatch full success", full, dispatch, 0),
         ("dispatch required job failed", dict(full, **{"windows-storage": {"result": "failure"}}), dispatch, 1),
+        *((f"dispatch windows {job} failed", dict(full, **{job: {"result": "failure"}}), dispatch, 1)
+          for job in WINDOWS_JOBS),
         ("dispatch required job skipped", dict(full, test={"result": "skipped"}), dispatch, 1),
         ("dispatch runs docs-tests", dict(full, **{"docs-tests": {"result": "success"}}), dispatch, 1),
     ])
@@ -148,7 +163,7 @@ def run_case(script, case):
             assert "FAIL" not in result.stdout, result.stdout
         if label == "contradictory mode":
             assert "contradictory DOCS_ONLY=true and RUST_INPUTS=true" in result.stdout, result.stdout
-            assert result.stdout.count("cannot select a rule with invalid DOCS_ONLY or RUST_INPUTS") == 21, result.stdout
+            assert result.stdout.count("cannot select a rule with invalid DOCS_ONLY or RUST_INPUTS") == 23, result.stdout
         if label in ("docs-only success", "docs precedence"):
             for job in module.EXPECTED_JOBS - {"changes"}:
                 state = "success" if job in DOCS_REQUIRED else "skipped"
