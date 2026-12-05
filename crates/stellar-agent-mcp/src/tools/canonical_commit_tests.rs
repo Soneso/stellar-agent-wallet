@@ -796,6 +796,7 @@ async fn mcp_primary_success_sequence_counterexample() {
 async fn mcp_exposed_sending_crash_recovers_after_restart_without_second_signer() {
     use std::sync::atomic::Ordering;
     use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+    use stellar_agent_test_support::timing::wait_until;
     use stellar_xdr::WriteXdr as _;
 
     let mut run = ClassicRun::enforced_allowed_with(Tool::Pay, with_status_rule).await;
@@ -832,6 +833,15 @@ async fn mcp_exposed_sending_crash_recovers_after_restart_without_second_signer(
         }
     }
     let _ = release_tx.send(());
+    // The double records the envelope only after the released hook returns,
+    // so the test waits for that record, takes the envelope, and then clears.
+    wait_until("the released sendTransaction records its envelope", || {
+        !run.control.sent().is_empty()
+    })
+    .await;
+    let sent = run.control.sent();
+    assert_eq!(sent.len(), 1, "the crashed commit sent once");
+    let a_envelope = sent[0].clone();
     run.control.clear();
 
     let profile_name = run.f.server.profile_name_for_approval();
@@ -846,7 +856,6 @@ async fn mcp_exposed_sending_crash_recovers_after_restart_without_second_signer(
         "crashed exposed attempt starts in Sending before recovery"
     );
     assert_eq!(run.seed_reads(), 1);
-    let a_envelope = run.control.sent()[0].clone();
 
     // Restart server and run targeted status recovery before due time.
     run.restart().unwrap();
@@ -905,7 +914,10 @@ async fn mcp_exposed_sending_crash_recovers_after_restart_without_second_signer(
         1,
         "retained exclusion must prevent a second signer from running"
     );
-    assert_eq!(run.control.sent().len(), 1);
+    assert!(
+        run.control.sent().is_empty(),
+        "nothing is sent after the crashed commit"
+    );
 
     // At due time, agreeing primary + oracle inclusion settles A and admits fresh B.
     let due_secs = a_max_time + 6;

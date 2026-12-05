@@ -341,17 +341,41 @@ async fn balances_table_error_sanitizes_returned_control_characters() {
     }
 }
 
+/// The write end of a pipe that no process can read.
+///
+/// The read end closes before the child exists, so the child cannot write
+/// while this test still holds it open. A child that another test thread
+/// spawns while the read end exists holds a copy until it executes its
+/// program. On macOS the standard library sets close-on-exec only after it
+/// creates a pipe, so a child spawned between the two steps keeps its copy
+/// for its lifetime. A write fails with a broken pipe only when no process
+/// holds a read end. A pipe without one gains one only through a `/proc`
+/// reopen, which no test does. After a failed probe write every later write
+/// fails, and a pipe whose probe write succeeds is replaced.
+fn readerless_pipe() -> std::io::PipeWriter {
+    use std::io::Write as _;
+    for _ in 0..100 {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        drop(reader);
+        match writer.write_all(b"x") {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return writer,
+            Err(error) => panic!("the probe write failed without a broken pipe: {error}"),
+            Ok(()) => {}
+        }
+    }
+    panic!("another process held a read end of each of 100 pipes");
+}
+
 #[tokio::test]
 async fn balances_json_broken_pipe_exits_one() {
     let home = StateSandbox::new().unwrap();
     let server = endpoint().await;
-    let mut child = command(&home)
+    let child = command(&home)
         .args(["balances", "--account", ACCOUNT, "--rpc-url", &server.uri()])
-        .stdout(std::process::Stdio::piped())
+        .stdout(readerless_pipe())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    drop(child.stdout.take());
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(keys(&server).await.len(), 1);
