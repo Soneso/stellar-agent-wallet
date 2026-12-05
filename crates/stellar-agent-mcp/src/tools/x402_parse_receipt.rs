@@ -266,6 +266,19 @@ mod tests {
         }
     }
 
+    fn result_text(result: &CallToolResult) -> &str {
+        result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|text| text.text.as_str())
+            .expect("text tool result")
+    }
+
+    fn result_json(result: &CallToolResult) -> serde_json::Value {
+        serde_json::from_str(result_text(result)).expect("JSON tool envelope")
+    }
+
     #[test]
     fn decode_raw_json_settle_response() {
         let json_str = serde_json::to_string(&sample_settle_response()).unwrap();
@@ -339,6 +352,150 @@ mod tests {
              or value (line 1, column 25)"
         );
         assert!(!format!("{err} {err:?}").contains("MARKER"), "{err:?}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn receipt_handler_error_envelopes() {
+        use base64::Engine as _;
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet(
+            "stellar-agent-signer-receipt-errors",
+            "default",
+            "stellar-agent-nonce-receipt-errors",
+            "default",
+        )
+        .with_noop_engine()
+        .build();
+        let server = WalletServer::new(profile).unwrap();
+        let cases = [
+            ("malformed JSON", "{not-json", ""),
+            ("missing fields", r#"{"success":true}"#, ""),
+            (
+                "wrong field types",
+                r#"{"success":"MARKERSECRET"}"#,
+                "MARKERSECRET",
+            ),
+        ];
+
+        for (label, raw, rejected_value) in cases {
+            for base64_input in [false, true] {
+                let payment_response = if base64_input {
+                    base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
+                } else {
+                    raw.to_owned()
+                };
+                let result = server
+                    .call_stellar_x402_parse_receipt(X402ParseReceiptArgs { payment_response })
+                    .await
+                    .unwrap();
+                let text = result_text(&result);
+                let envelope = result_json(&result);
+                assert_eq!(
+                    result.is_error,
+                    Some(true),
+                    "{label}, base64={base64_input}: {text}"
+                );
+                assert_eq!(
+                    envelope["ok"], false,
+                    "{label}, base64={base64_input}: {text}"
+                );
+                assert_eq!(
+                    envelope["error"]["code"], "x402.receipt_parse_failed",
+                    "{label}, base64={base64_input}: {text}"
+                );
+                assert!(
+                    envelope["error"]["message"]
+                        .as_str()
+                        .is_some_and(|message| !message.is_empty()),
+                    "{label}, base64={base64_input}: {text}"
+                );
+                assert!(
+                    envelope["request_id"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty()),
+                    "{label}, base64={base64_input}: {text}"
+                );
+                if !rejected_value.is_empty() {
+                    assert!(
+                        !text.contains(rejected_value),
+                        "rejected value leaked: {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn receipt_handler_success_shapes() {
+        use base64::Engine as _;
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet(
+            "stellar-agent-signer-receipt-success",
+            "default",
+            "stellar-agent-nonce-receipt-success",
+            "default",
+        )
+        .with_noop_engine()
+        .build();
+        let server = WalletServer::new(profile).unwrap();
+
+        for success in [true, false] {
+            let mut receipt = sample_settle_response();
+            receipt.success = success;
+            receipt.payer = None;
+            receipt.error_reason = (!success).then(|| "insufficient_funds".to_owned());
+            let raw = serde_json::to_string(&receipt).unwrap();
+            for base64_input in [false, true] {
+                let payment_response = if base64_input {
+                    base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
+                } else {
+                    raw.clone()
+                };
+                let result = server
+                    .call_stellar_x402_parse_receipt(X402ParseReceiptArgs { payment_response })
+                    .await
+                    .unwrap();
+                let text = result_text(&result);
+                let envelope = result_json(&result);
+                assert_ne!(
+                    result.is_error,
+                    Some(true),
+                    "{success}, base64={base64_input}: {text}"
+                );
+                assert_eq!(envelope["ok"], true, "{text}");
+                assert_eq!(envelope["data"]["success"], success, "{text}");
+                assert_eq!(
+                    envelope["data"]["transaction"], "abcdef0123456789",
+                    "{text}"
+                );
+                assert_eq!(envelope["data"]["network"], "stellar:testnet", "{text}");
+                assert_eq!(envelope["data"]["payer"], serde_json::Value::Null, "{text}");
+                if success {
+                    assert_eq!(
+                        envelope["data"]["errorReason"],
+                        serde_json::Value::Null,
+                        "{text}"
+                    );
+                } else {
+                    assert_eq!(
+                        envelope["data"]["errorReason"], "insufficient_funds",
+                        "{text}"
+                    );
+                }
+            }
+        }
     }
 
     /// The tool result carries every receipt text field escaped and bounded:
