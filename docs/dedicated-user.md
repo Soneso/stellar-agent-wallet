@@ -7,8 +7,8 @@ Code running as the wallet user can read unlocked wallet keys.
 The wrappers constrain delegated commands; the signed policy constrains wallet actions.
 
 Deployment evidence lives in the [validation record](maintainers/dedicated-user-validation.md).
-The record identifies interfaces that need an integrated deployment build.
-The validation record holds the macOS rows and their recorded state.
+The record lists the observations that a validation run collects on each host.
+No real-host run is recorded there yet.
 
 ## Account and bootstrap
 
@@ -26,6 +26,10 @@ otherwise the bootstrap refuses with exit 65 before it changes the account or
 any installed file. The invocation name grants no wrapper permission: the
 wrappers allow the same forms whichever name runs.
 
+On Linux, install the `acl` package first: the bootstrap and the wrappers read
+access control lists with `/usr/bin/getfacl`, and the bootstrap refuses with
+exit 65 before any account or install step when it is missing.
+
 The bootstrap takes no secret. It creates a non-admin account, disables password
 login, and selects a non-login shell.
 The macOS account is hidden.
@@ -36,6 +40,16 @@ An existing account with another home or administrative membership refuses.
 
 The fixed profile is `mainnet`. Home, `run`, `tmp`, and the data root are
 wallet-owned, mode 0700. Profiles, policies, and PEM files are mode 0600.
+
+No private path may carry an access control entry that grants access. On
+Linux every entry beyond `user::`, `group::`, and `other::` refuses: a named
+user or group, a mask, and any default entry. On macOS every allow entry
+refuses, and deny entries alone are accepted, since they only remove rights.
+A path whose access control list cannot be read refuses as well. The
+bootstrap refuses a home, `run`, `tmp`, or data root with such an entry,
+names the directory, and prints the repair, `setfacl -b -k <dir>` on Linux
+or `chmod -N <dir>` on macOS. It removes no entry itself; rerun it after the
+repair.
 The profile lives at `<data-root>/profiles/mainnet.toml`.
 The installed policy is `<data-root>/policies/mainnet.toml`.
 Leave `audit_log_path` unset; the default is `<data-root>/audit/mainnet.jsonl`.
@@ -88,6 +102,9 @@ Caller `--profile`, `--audit-log`, and unknown tokens refuse.
 An approval ID contains 1 to 64 ASCII letters, digits, underscores, or hyphens.
 Provider roles are `primary`, `secondary`, and `oracle`.
 `cli-launch` accepts `keychain-access-lists` on macOS only, in the bootstrap tier like `keychain-unlock`.
+The bootstrap tier accepts an absent profile; a present profile must be private,
+as for every other form: wallet-owned, mode 0600, no symlink, and no access
+control entry that grants access.
 
 | Wrapper | Caller arguments |
 |---|---|
@@ -121,6 +138,7 @@ Provider roles are `primary`, `secondary`, and `oracle`.
 | `provision` | `remote-key` |
 
 Unlock, the macOS keychain access-list form, profile initialization, and the state diagnostic bypass the enablement predicate.
+They still refuse an existing profile that is not private.
 Other forms accept an absent or enabled nonce, except signer enrollment,
 signer binding, providers, and enablement itself, which require an absent nonce.
 An unreadable nonce refuses every non-exempt form.
@@ -135,8 +153,15 @@ through `STELLAR_AGENT_PROVISION_SECRET`.
 Provider credentials reach native `profile enroll-rpc-credential --stdin --force`
 on stdin, once per requested role. No seed or password becomes a command argument.
 
-Feed policies, provider fragments, certificates, and keys through stdin.
+Feed policies, provider fragments, and certificates through stdin.
 The wallet account needs no access to the operator's source files.
+`remote-key` reads the private key from the operator's terminal, never from stdin:
+paste the PEM block at its silent prompt, from the `-----BEGIN ... PRIVATE KEY-----`
+line to the `END` line of the same label, at most 200 lines and 65,536 bytes.
+No terminal, an empty answer, an end of input before the `END` line, another
+label, a second `BEGIN` line, or a paste over the bounds refuses with exit 65
+before any file changes. The terminal's echo returns when the form ends,
+also on an interrupt.
 `policy-install` validates the complete body with `profile policy-check` before
 an atomic rename. Refusal preserves the installed bytes.
 `providers` requires a top-level HTTPS `oracle_provider_url` and provider records.
@@ -146,8 +171,13 @@ Unrelated fields and comments stay intact.
 
 `remote-config` supplies `[remote_approval]` with `enabled = true`, `bind`, `rp_id`,
 `cert_path = <data-root>/remote/cert.pem`, and `key_path = <data-root>/remote/key.pem`.
-`remote-cert` and `remote-key` install stdin PEM bytes at those fixed paths.
+`remote-cert` installs the stdin PEM bytes and `remote-key` the pasted PEM at those
+fixed paths, each through a private staged file and an atomic rename that keeps
+the installed file on every refusal.
 The private-key PEM is a secret file; its directory is mode 0700.
+`remote-cert`, `remote-key`, and `policy-install` check an existing remote or
+policy directory before the enablement predicate, and a directory they create
+before they write into it.
 
 ## Provisioning orders
 
@@ -170,7 +200,8 @@ and the unlisted table.
 For local approval, run `cli-launch approve credential enroll --open-by-operator`.
 Add its exported entry to the complete policy body, then use `provision policy-install`.
 
-For a signed origin, first use `provision remote-config`, `remote-cert`, and `remote-key`.
+For a signed origin, first use `provision remote-config`, `remote-cert`, and `remote-key`,
+which prompts for the private key on the terminal.
 Install the unsigned bootstrap policy with `approval_origin` and `approval_cert_spki_sha256` together.
 Run `cli-launch approve credential enroll --origin-from-installed`.
 The wrapper runs `approve credential enroll --origin-from <installed policy file>` in the provisioning tier.
@@ -183,8 +214,11 @@ Add the exported entry and install the complete policy body again.
 Finish either order with `provision profile sign-policy` for the binding-free body,
 `provision profile enable-mainnet`, then `provision profile sign-policy` for the bound body.
 Finally run `cli-launch profile enable-mainnet --check` before starting runtime services.
-Binding-free signing, the state diagnostic, and signed-origin listeners require
-the integrated interfaces listed in the validation record.
+Binding-free signing, the state diagnostic, and signed-origin listeners and
+enrollment are part of the wrappers and the CLI; the validation record collects
+their host evidence in its `integrated-interfaces` row, which no real-host run
+has recorded yet. The validation scripts follow these orders step by step, one
+order per run on a freshly bootstrapped host.
 
 ## Operator-open and runtime
 
@@ -218,7 +252,7 @@ The native audit writer lock resolves races after those early checks.
 | Exit | Wrapper meaning |
 |---|---|
 | 64 | Arguments do not match an allowed form. |
-| 65 | Ownership, mode, ACL, eligibility, origin, stdin, or installed binary pair validation refuses. |
+| 65 | Ownership, mode, symlink, ACL, ACL inspection, eligibility, origin, stdin, terminal input, or installed binary pair validation refuses. |
 | 66 | The early process check fails or finds a conflicting wallet process, or a bootstrap run holds the installation lock. |
 
 Wrapper refusal lines are `stellar-agent-wrapper: refused: <reason>` on stderr.
@@ -228,7 +262,10 @@ Native failures otherwise retain their native exit codes and envelopes.
 Success ends stderr with `credential-roles:` and roles in `primary secondary oracle` order.
 
 Linux unlock starts private D-Bus and Secret Service daemons through `setsid`.
-PID files live in `<home>/run`; repeated unlock reuses live daemons.
+PID files live in `<home>/run`; repeated unlock reuses live daemons. Every unlock
+checks `<home>/run` and an existing keyring control directory, `<home>/run/keyring`,
+like the other private paths before it prompts, and a new control directory after
+it creates it.
 Lock stops those daemons through their PID files.
 macOS unlock creates and selects the login keychain when needed.
 It uses `security unlock-keychain` without a password argument.

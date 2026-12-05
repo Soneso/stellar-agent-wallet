@@ -1055,7 +1055,13 @@ jobs:
           tool: shellcheck@0.11.0
       - name: Shellcheck the deployment scripts
         if: runner.os == 'Linux'
-        run: shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh
+        run: shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh scripts/deploy/acl-check.sh scripts/deploy/validation-common.sh
+      # The Linux wrappers read ACLs with getfacl, and the harness builds
+      # Linux ACL fixtures with setfacl.
+      - name: Install the Linux ACL tools
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh acl
       - name: Run the deployment harness
         run: bash scripts/deploy/test-deploy.sh
 

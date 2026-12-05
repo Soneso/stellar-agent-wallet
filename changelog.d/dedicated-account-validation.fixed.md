@@ -1,0 +1,20 @@
+- The dedicated-account wrappers check access control lists on Linux too,
+  with `getfacl`: an entry beyond the three base entries refuses with exit 65.
+  On macOS every allow entry refuses and deny entries alone are accepted; the
+  macOS wrappers accepted no entry at all before. A path whose list cannot be
+  read refuses on both platforms. `provision` checks an existing remote or
+  policy directory before the mainnet state check, and `cli-launch
+  keychain-unlock` checks an existing keyring control directory before it
+  reuses live daemons. The bootstrap tier refuses an existing profile that is
+  not private: `keychain-unlock`, `profile enable-mainnet --state`,
+  `keychain-access-lists`, and `profile init` refuse a profile with another
+  mode, owner, a symlink, or an access control entry that grants access.
+  `provision remote-key` reads the PEM private key from the operator's
+  terminal with echo off, up to its matching END line, at most 200 lines and
+  65,536 bytes, and no longer reads standard input. `bootstrap.sh` requires the
+  `acl` package on Linux and refuses a home, `run`, `tmp`, or data root with an
+  access control entry that grants access, naming the repair. The validation
+  scripts take a required `--phase local|signed-origin`, follow the recipe's
+  provisioning order once per run, record one entry per observation ID with an
+  assessment, exit 1 for a failed, 2 for an incomplete, and 0 for a complete
+  record, and no longer accept `--key`. No real-host run is recorded.

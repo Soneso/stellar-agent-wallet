@@ -17,7 +17,7 @@
 #   provider-credential --role <role>                P, Y
 #   remote-config --bind <addr> --rp-id <host>       P, Y
 #   remote-cert                                      P, Y
-#   remote-key                                       P, Y
+#   remote-key                                       P, Y, S
 #   policy-install                                   P, Y
 #   profile sign-policy                              P, Y, S
 #   profile enable-mainnet                           P, N
@@ -27,9 +27,16 @@
 # body installed with policy-install and signed with profile sign-policy
 # changes it afterwards.
 #
-# providers, remote-cert, remote-key, and policy-install read their input on
-# standard input, so the wallet account needs no read access to operator
-# files. Prompts read from the operator's terminal without echo.
+# providers, remote-cert, and policy-install read their input on standard
+# input, so the wallet account needs no read access to operator files.
+# Prompts read from the operator's terminal without echo. remote-key reads
+# the PEM private key from the operator's terminal, never from standard
+# input: one paste from its BEGIN line to the matching END line, at most
+# 200 lines and 65,536 bytes.
+#
+# remote-cert, remote-key, and policy-install check an existing remote or
+# policy directory before the eligibility query, and a directory they
+# create before they write into it.
 #
 # A providers fragment sets oracle_provider_url on one top-level line, as
 #   oracle_provider_url = "https://oracle.example/v1"
@@ -70,6 +77,7 @@ DATA_ROOT='@DATA_ROOT@'
 PROFILE='@PROFILE@'
 PROJECT_FILE='@PROJECT_FILE@'
 TTY='@TTY@'
+GETFACL='@GETFACL@'
 # shellcheck disable=SC2034 # Each wrapper uses a subset of these names.
 {
   CLI="$PREFIX/bin/stellar-agent"
@@ -122,23 +130,19 @@ owner_and_mode() {
   esac
 }
 
-# Succeeds when $1 carries an extended ACL entry. Only macOS checks ACLs.
-has_acl() {
-  local listing first
-  [ "$PLATFORM" = macos ] || return 1
-  listing=$(ls -lde "$1") || return 0
-  first=${listing%%$'\n'*}
-  first=${first%% *}
-  case "$first" in
-    *+*) return 0 ;;
-  esac
-  [ "$listing" != "${listing%%$'\n'*}" ]
-}
+# acl-check: begin
+# acl_state reads the access control list of a path. bootstrap.sh installs
+# this file with the text of acl-check.sh in place of this block.
+# shellcheck source-path=SCRIPTDIR source=acl-check.sh
+. "${BASH_SOURCE[0]%/*}/acl-check.sh"
+# acl-check: end
 
 # Refuses unless $1 exists, is no symlink, belongs to the wallet account,
-# has mode $2, and carries no extended ACL. $3 names it in the refusal.
+# has mode $2, and carries no access control entry that grants access. A
+# path whose access control list cannot be read refuses. $3 names it in
+# the refusal.
 require_private() {
-  local facts
+  local facts rc=0
   if [ -L "$1" ]; then
     refuse 65 "$3 is a symlink"
   fi
@@ -152,15 +156,19 @@ require_private() {
   if [ "${facts#* }" != "$2" ]; then
     refuse 65 "$3 does not have mode 0$2"
   fi
-  if has_acl "$1"; then
-    refuse 65 "$3 carries an access control list"
-  fi
+  acl_state "$1" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) refuse 65 "$3 carries an access control list" ;;
+    *) refuse 65 "$3 cannot be inspected" ;;
+  esac
 }
 
-# Runs the ownership checks of tier $1: B accepts the profile absent or
-# account-owned; P and R require it account-owned with mode 0600.
+# Runs the ownership checks of tier $1: B accepts the profile absent, and
+# a present profile meets the checks of P and R; P and R require it
+# account-owned with mode 0600. A symlink at the profile, also a dangling
+# one, is a present profile.
 require_tier() {
-  local facts
   require_private "$ACCOUNT_HOME" 700 "the home directory"
   require_private "$DATA_ROOT" 700 "the data root"
   case "$1" in
@@ -169,10 +177,7 @@ require_tier() {
         refuse 65 "the profile is a symlink"
       fi
       if [ -e "$PROFILE_FILE" ]; then
-        facts=$(owner_and_mode "$PROFILE_FILE") || refuse 65 "the profile cannot be inspected"
-        if [ "${facts%% *}" != "$ACCOUNT_UID" ]; then
-          refuse 65 "the profile is not owned by the wallet account"
-        fi
+        require_private "$PROFILE_FILE" 600 "the profile"
       fi
       ;;
     P | R) require_private "$PROFILE_FILE" 600 "the profile" ;;
@@ -278,8 +283,35 @@ POLICY_DIR="$DATA_ROOT/policies"
 URL_PATTERN='^https://[^"[:space:][:cntrl:]'"'"'\\]+$'
 ADDRESS_PATTERN='^[][0-9A-Fa-f.:]+:[0-9]{1,5}$'
 HOST_PATTERN='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$'
+# The bounds of the remote-key paste, begin and end lines included; a line
+# counts its length plus one.
+PEM_MAX_LINES=200
+PEM_MAX_BYTES=65536
+PEM_BEGIN='^-----BEGIN ([A-Z]+ )?PRIVATE KEY-----$'
+PEM_END='^-----END ([A-Z]+ )?PRIVATE KEY-----$'
 STAGED=""
-trap 'if [ -n "$STAGED" ]; then rm -f "$STAGED"; fi' EXIT
+TTY_STATE=""
+PEM=""
+
+# The one exit handler: it restores a terminal that the PEM prompt changed
+# and removes a staged file.
+on_exit() {
+  if [ -n "$TTY_STATE" ]; then
+    stty "$TTY_STATE" <"$TTY" 2>/dev/null || true
+    TTY_STATE=""
+  fi
+  if [ -n "$STAGED" ]; then
+    rm -f "$STAGED"
+  fi
+}
+trap on_exit EXIT
+
+# Runs the exit handler, then ends the wrapper by signal $1.
+end_by_signal() {
+  trap - EXIT "$1"
+  on_exit
+  kill -s "$1" "$$"
+}
 
 # Prompts for a secret and replaces the wrapper with native verb "$@",
 # which reads it from SECRET_VARIABLE.
@@ -291,13 +323,82 @@ exec_with_secret() {
   exec_native "$@"
 }
 
-# Writes standard input to a new private file in directory $1 and sets
-# STAGED to its path. $2 names the directory in a refusal.
-stage_stdin() {
+# Refuses drift of directory $1 when it exists or is a symlink, before the
+# eligibility query. $2 names it in the refusal.
+check_existing_dir() {
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    require_private "$1" 700 "$2"
+  fi
+}
+
+# Creates directory $1 with mode 0700 when it is missing, then checks it.
+# $2 names it in the refusal.
+prepare_dir() {
   if [ ! -e "$1" ] && [ ! -L "$1" ]; then
     mkdir -m 700 "$1"
   fi
   require_private "$1" 700 "$2"
+}
+
+# Reads a PEM private key from the operator's terminal into PEM: the BEGIN
+# line, the lines up to the END line of the same label, each kept as read
+# and ended by a line feed. Echo is off from before the prompt, and the
+# exit handler restores the saved terminal state on any exit, also on INT,
+# TERM, or HUP, which then end the wrapper. A terminal does not repeat an
+# end of input, so a last line without a line feed ends the reading. Every
+# refusal comes before a file is created.
+prompt_pem() {
+  local line label count=0 bytes=0 eof=no
+  if [ ! -e "$TTY" ] || ! { : <"$TTY" && : >>"$TTY"; } 2>/dev/null; then
+    refuse 65 "no terminal is available for the prompt"
+  fi
+  TTY_STATE=$(stty -g <"$TTY" 2>/dev/null) || TTY_STATE=""
+  if [ -z "$TTY_STATE" ]; then
+    refuse 65 "no terminal is available for the prompt"
+  fi
+  trap 'end_by_signal INT' INT
+  trap 'end_by_signal TERM' TERM
+  trap 'end_by_signal HUP' HUP
+  stty -echo <"$TTY" 2>/dev/null || refuse 65 "no terminal is available for the prompt"
+  if ! { printf '%s: ' "Remote approval private key (PEM)" >>"$TTY"; } 2>/dev/null; then
+    refuse 65 "the terminal does not take the prompt"
+  fi
+  exec 6<"$TTY"
+  PEM=""
+  while :; do
+    line=""
+    IFS= read -r -u 6 line || eof=yes
+    if [ "$count" -eq 0 ] && [ -z "$line" ]; then
+      refuse 65 "the prompt received no value"
+    fi
+    count=$((count + 1))
+    bytes=$((bytes + ${#line} + 1))
+    if [ "$count" -gt "$PEM_MAX_LINES" ] || [ "$bytes" -gt "$PEM_MAX_BYTES" ]; then
+      refuse 65 "the terminal input exceeds the PEM size limit"
+    fi
+    if [ "$count" -eq 1 ]; then
+      [[ "$line" =~ $PEM_BEGIN ]] || refuse 65 "the terminal input is not a PEM private key"
+      label=${BASH_REMATCH[1]}
+    elif [[ "$line" =~ $PEM_BEGIN ]]; then
+      refuse 65 "the terminal input is not a PEM private key"
+    elif [[ "$line" =~ $PEM_END ]]; then
+      [ "${BASH_REMATCH[1]}" = "$label" ] || refuse 65 "the terminal input is not a PEM private key"
+      PEM="$PEM$line"$'\n'
+      break
+    fi
+    PEM="$PEM$line"$'\n'
+    if [ "$eof" = yes ]; then
+      refuse 65 "the terminal input ended before the PEM end line"
+    fi
+  done
+  exec 6<&-
+  printf '\n' >>"$TTY" 2>/dev/null || true
+}
+
+# Writes standard input to a new private file in directory $1 and sets
+# STAGED to its path. $2 names the directory in a refusal.
+stage_stdin() {
+  prepare_dir "$1" "$2"
   STAGED=$(mktemp "$1/.incoming.XXXXXX") || refuse 65 "a temporary file cannot be created"
   if ! cat >"$STAGED"; then
     refuse 65 "standard input cannot be read"
@@ -488,6 +589,10 @@ fi
 
 prepare_account
 require_tier "$TIER"
+case "$FORM" in
+  remote-cert | remote-key) check_existing_dir "$REMOTE_DIR" "the remote directory" ;;
+  policy-install) check_existing_dir "$POLICY_DIR" "the policy directory" ;;
+esac
 require_eligible "$ELIGIBILITY"
 case "$FORM" in
   init)
@@ -544,10 +649,14 @@ case "$FORM" in
     exit 0
     ;;
   remote-key)
-    stage_stdin "$REMOTE_DIR" "the remote directory"
-    if ! grep -q -E -e '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----' "$STAGED"; then
-      refuse 65 "standard input is not a PEM private key"
+    prepare_dir "$REMOTE_DIR" "the remote directory"
+    prompt_pem
+    STAGED=$(mktemp "$REMOTE_DIR/.incoming.XXXXXX") || refuse 65 "a temporary file cannot be created"
+    if ! { printf '%s' "$PEM" >"$STAGED"; } 2>/dev/null; then
+      PEM=""
+      refuse 65 "the remote key was not staged, and the installed file is unchanged"
     fi
+    PEM=""
     install_staged "$REMOTE_DIR/key.pem" "the remote key path"
     exit 0
     ;;

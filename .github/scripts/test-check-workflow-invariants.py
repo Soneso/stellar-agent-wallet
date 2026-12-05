@@ -2608,6 +2608,39 @@ CASES.extend([
           ("deploy inverted comparison", DEPLOY_OS.replace("== 'false'", "== 'true'")))],
 ])
 
+DEPLOY_ACL = ("      - name: Install the Linux ACL tools\n        if: runner.os == 'Linux'\n"
+              "        timeout-minutes: 5\n        run: bash .github/scripts/install-packages.sh acl\n")
+DEPLOY_HARNESS = "      - name: Run the deployment harness\n        run: bash scripts/deploy/test-deploy.sh\n"
+DEPLOY_GATE_CASES = [
+    ("deploy gate misses an operand", "deploy-gate", "misses scripts/deploy/validation-common.sh", [
+        (CI, " scripts/deploy/validation-common.sh\n", "\n", 1)]),
+    ("deploy gate names a missing file", "deploy-gate", "names scripts/deploy/gone.sh", [
+        (CI, " scripts/deploy/validation-common.sh\n", " scripts/deploy/validation-common.sh scripts/deploy/gone.sh\n", 1)]),
+    ("deploy gate added file", "deploy-gate", "misses scripts/deploy/new-helper.sh", [
+        ("scripts/deploy/new-helper.sh", None, "# helper\n", 0)]),
+    ("deploy gate deleted file", "deploy-gate",
+     "names scripts/deploy/acl-check.sh, which is no deployment shell script", [
+         ("scripts/deploy/acl-check.sh", None, None, 1)]),
+    ("deploy gate without shellcheck", "deploy-gate", "has no step 'Shellcheck the deployment scripts'", [
+        (CI, "      - name: Shellcheck the deployment scripts\n", "      - name: Lint the deployment scripts\n", 1)]),
+    ("deploy gate shellcheck dialect", "deploy-gate", "must run shellcheck -s bash", [
+        (CI, "run: shellcheck -s bash scripts/deploy/", "run: shellcheck -s sh scripts/deploy/", 1)]),
+    ("deploy gate without harness", ("deploy-gate", "deploy-gate"),
+     ("run the deployment harness on every matrix leg", "install the Linux ACL tools before the harness"), [
+         (CI, DEPLOY_HARNESS, "", 1)], 2),
+    ("deploy gate harness on Linux only", "deploy-gate", "run the deployment harness on every matrix leg", [
+        (CI, DEPLOY_HARNESS, DEPLOY_HARNESS.replace("        run:", "        if: runner.os == 'Linux'\n        run:"), 1)]),
+    ("deploy gate without ACL tools", ("apt-bounds", "deploy-gate"),
+     ("package step differs from the required arguments", "install the Linux ACL tools before the harness"), [
+         (CI, DEPLOY_ACL, "", 1)], 2),
+    ("deploy gate ACL tools after harness", "deploy-gate", "install the Linux ACL tools before the harness", [
+        (CI, DEPLOY_ACL + DEPLOY_HARNESS, DEPLOY_HARNESS + DEPLOY_ACL, 1)]),
+]
+CASES.extend(DEPLOY_GATE_CASES)
+# Named selections of --case: every case of the group runs, with its
+# mutations.
+CASE_GROUPS = {"deploy_gate_contract": [case[0] for case in DEPLOY_GATE_CASES]}
+
 INSTALL_JOB = live_text(".github/workflows/install-surface.yml", re.compile(
     r"  install-surface:\n.*", re.DOTALL), "install job")
 INSTALL_CHECKOUT = live_text(".github/workflows/install-surface.yml", re.compile(
@@ -3228,6 +3261,27 @@ MUTATIONS.update({
         'self.report(workflow, rule, "deploy-scripts must use the exact deploy_macos OS selection")', "pass",
         ["deploy full list without macOS", "deploy fallback without macOS", "deploy inverted comparison",
          "deploy matrix exclude"]),
+    "deploy-gate-run": ("        self.check_deploy_gate()\n", "", ["deploy gate misses an operand"]),
+    "deploy-gate-missing": ("for path in sorted(shell - operands):", "for path in sorted(set()):",
+                            ["deploy gate misses an operand", "deploy gate added file"]),
+    "deploy-gate-extra": ("for path in sorted(operands - shell):", "for path in sorted(set()):",
+                          ["deploy gate names a missing file", "deploy gate deleted file"]),
+    "deploy-gate-shellcheck-step": (
+        "self.report(workflow, rule, f\"deploy-scripts has no step '{DEPLOY_SHELLCHECK_STEP}'\")", "pass",
+        ["deploy gate without shellcheck"]),
+    "deploy-gate-dialect": (
+        'self.report(workflow, rule, "the deployment shellcheck must run shellcheck -s bash")', "pass",
+        ["deploy gate shellcheck dialect"]),
+    "deploy-gate-harness": (
+        "harness = steps[names.index(DEPLOY_HARNESS_STEP)] if DEPLOY_HARNESS_STEP in names else None",
+        "harness = steps[names.index(DEPLOY_HARNESS_STEP)] if DEPLOY_HARNESS_STEP in names else DEPLOY_HARNESS_STEP",
+        ["deploy gate without harness"]),
+    "deploy-gate-harness-condition": ("                or self.may_skip(harness):", "                or False:",
+                                      ["deploy gate harness on Linux only"]),
+    "deploy-gate-acl-missing": ("if DEPLOY_ACL_STEP not in names or harness is None", "if harness is None",
+                                ["deploy gate without ACL tools"]),
+    "deploy-gate-acl-order": ("or names.index(DEPLOY_ACL_STEP) > names.index(DEPLOY_HARNESS_STEP):", "or False:",
+                              ["deploy gate ACL tools after harness"]),
 })
 
 
@@ -3920,6 +3974,9 @@ MUTATIONS.update({
 def copy_tree(destination):
     shutil.copytree(ROOT / ".github", destination / ".github")
     shutil.copytree(ROOT / ".config", destination / ".config")
+    # The deployment scripts, whose file list the deploy-gate rule compares
+    # with the deployment shellcheck.
+    shutil.copytree(ROOT / "scripts" / "deploy", destination / "scripts" / "deploy")
     shutil.copy2(ROOT / "rust-toolchain.toml", destination / "rust-toolchain.toml")
     # A dispatch-only .yaml workflow that the cache-save-if cases edit; the
     # checker reads it as every other workflow outside WORKFLOWS.
@@ -4033,7 +4090,7 @@ def mutation_failures(tmp, name, selected):
     source = SCRIPT.read_text()
     path = pathlib.Path(tmp) / "mutant-check-workflow-invariants.py"
     needle, replacement, labels = MUTATIONS[name]
-    labels = [label for label in labels if not selected or selected == label]
+    labels = [label for label in labels if not selected or label in selected]
     if source.count(needle) != 1:
         failures.append(f"mutation-{name}: mutation target found {source.count(needle)} times")
         return lines, failures
@@ -4064,10 +4121,20 @@ def mutation_failures(tmp, name, selected):
 
 
 def apply_edits(root, edits):
-    """Applies each edit to the copy at root and returns one problem per edit whose text drifted."""
+    """Applies each edit to the copy at root and returns one problem per edit whose text drifted.
+    An edit with old None creates the file with text new, or with new None
+    too deletes it; its expected count is 1 when the file exists."""
     problems = []
     for relative, old, new, expected in edits:
         path = root / relative
+        if old is None:
+            if int(path.exists()) != expected:
+                problems.append(f"{relative}: exists is {path.exists()}, expected {bool(expected)}")
+            elif new is None:
+                path.unlink()
+            else:
+                path.write_text(new)
+            continue
         text = path.read_text()
         count = text.count(old)
         if count != expected:
@@ -4559,10 +4626,14 @@ def main():
         for problem in problems[:10]:
             print(problem)
         return int(bool(problems))
+    # The labels of the selected case, or of every case of a selected group.
     selected = None
     if len(sys.argv) == 3 and sys.argv[1] == '--case':
-        selected = sys.argv[2]
-        if selected not in [case[0] for case in CASES] + [label for label, _ in PASSING]:
+        if sys.argv[2] in CASE_GROUPS:
+            selected = tuple(CASE_GROUPS[sys.argv[2]])
+        elif sys.argv[2] in [case[0] for case in CASES] + [label for label, _ in PASSING]:
+            selected = (sys.argv[2],)
+        else:
             print('unknown case', file=sys.stderr)
             return 2
     elif len(sys.argv) != 1:
@@ -4571,9 +4642,9 @@ def main():
     coverage_count = len(units)
     units.extend(("entry", label) for label in
                  [label for label, _ in PASSING] + [case[0] for case in CASES]
-                 if not selected or selected == label)
+                 if not selected or label in selected)
     units.extend(("mutation", name) for name, (_, _, labels) in MUTATIONS.items()
-                 if not selected or selected in labels)
+                 if not selected or any(label in selected for label in labels))
     workers = max(1, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))
     with tempfile.TemporaryDirectory() as tmp:
         pool = concurrent.futures.ProcessPoolExecutor(
