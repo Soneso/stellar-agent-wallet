@@ -746,6 +746,8 @@ async fn a_same_nonce_successor_admits_after_a_checked_non_inclusion() {
     for tool in Tool::ALL {
         for required in [true, false] {
             let context = format!("{tool:?} approval required {required}");
+            let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _wall = frozen_wallet_clock(now_ms);
             let run = if required {
                 ClassicRun::new(tool).await
             } else {
@@ -817,21 +819,30 @@ async fn a_same_nonce_successor_admits_after_a_checked_non_inclusion() {
     }
 }
 
-/// The negative row of the same-nonce successor. With the mainnet clock 2
-/// seconds before the first attempt's deadline and both endpoints answering
-/// the transaction as not found, the recovery pass proves nothing: the
-/// record stays of unknown outcome, the commit answers with its stored state,
-/// sends nothing, and the record keeps one attempt. The row runs for the
-/// four tools under both authorities.
+/// The negative rows of the same-nonce successor. Both endpoints answer the
+/// transaction as not found. With the mainnet clock 2 seconds before the
+/// first attempt's deadline, the recovery pass does not select the attempt:
+/// recovery stays required, first due 6 seconds after the deadline, and no
+/// run is reserved. Once the clock passes that due time, the pass reads both
+/// endpoints' history, but the ledger they answer closed at the deadline, so
+/// it proves no expiry: the pass records pending evidence and stops awaiting
+/// expiry. In both rows the record stays of unknown outcome, the commit
+/// answers with its stored state, sends nothing, and the record keeps one
+/// attempt. The rows run for the four tools under both authorities.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_commit_before_the_first_deadline_sends_nothing() {
     use std::sync::atomic::Ordering;
+    use stellar_agent_network::policy_state::{
+        RecoveryClass, RecoveryRunState, RecoveryRunView, RecoveryStopReason,
+    };
     for tool in Tool::ALL {
         for required in [true, false] {
             let context = format!("{tool:?} approval required {required}");
+            let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _wall = frozen_wallet_clock(now_ms);
             let run = if required {
                 ClassicRun::new(tool).await
             } else {
@@ -839,14 +850,64 @@ async fn a_commit_before_the_first_deadline_sends_nothing() {
             };
             let first = run.commit_with(nonce_free(&run)).await;
             assert_eq!(first["ok"], true, "{context}: {first}");
-            let max_time =
-                stored_record(&run)["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
-                    .as_u64()
-                    .unwrap();
-            let _clock = move_mainnet_clock(&run, (max_time - 2) * 1_000);
+            let stored = stored_record(&run);
+            let max_time = stored["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
+                .as_u64()
+                .unwrap();
+            let index = u32::try_from(stored["attempts"][0]["index"].as_u64().unwrap()).unwrap();
+            let schedule = |now_ms| {
+                OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
+                    .recovery_run_view(view(&run).operation_id, index, now_ms)
+                    .unwrap()
+            };
             for control in [&run.control, &run.oracle_control] {
                 control.transaction_unknown.store(true, Ordering::SeqCst);
                 control.ledger_history.store(true, Ordering::SeqCst);
+            }
+
+            // Two seconds before the deadline the pass does not select the
+            // attempt.
+            let before_ms = (max_time - 2) * 1_000;
+            let clock = move_mainnet_clock(&run, before_ms);
+            let other = super::common::tests::mainnet::wire(
+                &tool
+                    .prepare(&run.f.server, &tool.prepare_args(&run.f))
+                    .await,
+            );
+            assert_eq!(other["ok"], true, "{context}: {other}");
+            let record = stored_record(&run);
+            assert_eq!(
+                record["state"], "sent_outcome_unknown",
+                "{context}: the pass before the deadline proves nothing"
+            );
+            assert_eq!(
+                schedule(before_ms),
+                Some(RecoveryRunView {
+                    state: RecoveryRunState::RecoveryRequired,
+                    class: Some(RecoveryClass::Automatic),
+                    earliest_retry_ms: Some((max_time + 6) * 1_000),
+                    effective_stops: 0,
+                }),
+                "{context}: recovery is first due 6 seconds after the deadline: {record}"
+            );
+            assert!(
+                record["attempts"][0]["recovery_run"].is_null(),
+                "{context}: the pass reserves no run before the due time: {record}"
+            );
+            let repeat = run.commit_with(nonce_free(&run)).await;
+            assert_eq!(repeat["data"]["status"], "replayed", "{context}: {repeat}");
+            assert_eq!(run.control.count("sendTransaction"), 0, "{context}");
+            assert_eq!(view(&run).attempts, 1, "{context}");
+            drop(clock);
+
+            // Past the due time the pass runs, but both endpoints answer the
+            // ledger as closed at the deadline, not past it.
+            let due_secs = max_time + 7;
+            let clock = move_mainnet_clock(&run, due_secs * 1_000);
+            for control in [&run.control, &run.oracle_control] {
+                control
+                    .stale_close_age_secs
+                    .store(due_secs - max_time, Ordering::SeqCst);
             }
             let other = super::common::tests::mainnet::wire(
                 &tool
@@ -854,15 +915,50 @@ async fn a_commit_before_the_first_deadline_sends_nothing() {
                     .await,
             );
             assert_eq!(other["ok"], true, "{context}: {other}");
+            let record = stored_record(&run);
             assert_eq!(
-                stored_record(&run)["state"],
-                "sent_outcome_unknown",
-                "{context}: the pass before the deadline proves nothing"
+                record["state"], "sent_outcome_unknown",
+                "{context}: a ledger closed at the deadline proves no expiry: {record}"
+            );
+            let attempt = &record["attempts"][0];
+            let closes: Vec<_> = attempt["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["answer"]["ledger"]["close_time"].as_u64())
+                .collect();
+            assert_eq!(
+                closes,
+                [max_time, max_time],
+                "{context}: both endpoints answer the ledger closed at the deadline: {record}"
+            );
+            assert_eq!(
+                attempt["recovery"]["last_outcome"], "evidence_pending",
+                "{context}: {record}"
+            );
+            assert_eq!(
+                attempt["recovery"]["diagnostic"]["text"], "sequence_pending",
+                "{context}: no sequence release follows: {record}"
+            );
+            assert_eq!(
+                attempt["recovery_run"]["stop"]["reason"], "awaiting_expiry",
+                "{context}: {record}"
+            );
+            assert_eq!(
+                schedule(due_secs * 1_000),
+                Some(RecoveryRunView {
+                    state: RecoveryRunState::Stopped(RecoveryStopReason::AwaitingExpiry),
+                    class: Some(RecoveryClass::Automatic),
+                    earliest_retry_ms: Some(due_secs * 1_000 + 30_000),
+                    effective_stops: 1,
+                }),
+                "{context}: the stop retries after its first backoff: {record}"
             );
             let repeat = run.commit_with(nonce_free(&run)).await;
             assert_eq!(repeat["data"]["status"], "replayed", "{context}: {repeat}");
             assert_eq!(run.control.count("sendTransaction"), 0, "{context}");
             assert_eq!(view(&run).attempts, 1, "{context}");
+            drop(clock);
         }
     }
 }
@@ -1997,19 +2093,25 @@ async fn mcp_canonical_rebuild_ready_last_observation_unready_counterexample() {
 /// MCP oracle during `submission_observation` is bounded to at most 2 seconds
 /// and half the remaining authority lifetime, follows minting and precedes
 /// signature attachment, and retains absent optional provenance without
-/// turning into a readiness failure.
-#[tokio::test]
+/// turning into a readiness failure. Every run stands on a frozen wallet
+/// clock and a held Tokio clock, which only the stalled-oracle driver moves,
+/// so the oracle span is measured on the clock its bound reads.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mcp_classic_late_readiness_failure_blocks_signing() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
+    let _hold = ClockHold::new();
 
     // 1. Both envelope and canonical commit routes fail final pre-sign readiness.
     for tool in Tool::ALL {
         for route in ["envelope", "canonical"] {
             for mode in ["unhealthy", "stale"] {
+                let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                let _wall = frozen_wallet_clock(now_ms);
                 let run = if route == "envelope" {
                     ClassicRun::new(tool).await.envelope_route()
                 } else {
@@ -2147,7 +2249,13 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
     // Measure the observation span directly (from oracle `getLatestLedger` arrival
     // to signing seed read, which immediately follows `submission_observation`),
     // isolating the oracle bound from unrelated debug-build commit overhead.
+    // Both instants are read on the held Tokio clock of this runtime, which
+    // the driver moves in 10 ms steps only once the stalled read has arrived
+    // and the commit waits, so the span is the time the bound let pass.
+    let runtime = tokio::runtime::Handle::current();
     for (ttl_secs, max_oracle_ms) in [(60_u64, 3_500_u128), (2_u64, 1_800_u128)] {
+        let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let _wall = frozen_wallet_clock(now_ms);
         let run = ClassicRun::with(
             Tool::Pay,
             move |raw| {
@@ -2164,12 +2272,13 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
         run.oracle_control.clear();
         let saw_auth_at_oracle = Arc::new(AtomicBool::new(false));
         let seed_zero_at_oracle = Arc::new(AtomicBool::new(false));
-        let oracle_started = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
-        let oracle_finished = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+        let oracle_started = Arc::new(std::sync::Mutex::new(None::<tokio::time::Instant>));
+        let oracle_finished = Arc::new(std::sync::Mutex::new(None::<tokio::time::Instant>));
         let saw_auth_hook = Arc::clone(&saw_auth_at_oracle);
         let seed_hook = Arc::clone(&seed_zero_at_oracle);
         let started_hook = Arc::clone(&oracle_started);
         let finished_hook = Arc::clone(&oracle_finished);
+        let (started_runtime, finished_runtime) = (runtime.clone(), runtime.clone());
         let state_path = run.f.server.window_store.path().to_path_buf();
         let seed_reads = Arc::clone(&run.f.seed_reads);
         run.oracle_control
@@ -2177,7 +2286,9 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
             .store(5_000, Ordering::SeqCst);
         run.oracle_control.on_request(move |method| {
             if method == "getLatestLedger" {
-                *started_hook.lock().unwrap() = Some(std::time::Instant::now());
+                // The responder thread reads the test runtime's held clock.
+                let _runtime = started_runtime.enter();
+                *started_hook.lock().unwrap() = Some(tokio::time::Instant::now());
                 // Observation runs AFTER mint_authorization and BEFORE signature attachment.
                 let ledger_json = std::fs::read(&state_path)
                     .ok()
@@ -2191,10 +2302,28 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
             }
         });
         super::common::tests::mainnet::observe(&run.f.on_seed_read, move || {
-            *finished_hook.lock().unwrap() = Some(std::time::Instant::now());
+            let _runtime = finished_runtime.enter();
+            *finished_hook.lock().unwrap() = Some(tokio::time::Instant::now());
         });
 
-        let result = run.commit_with(nonce_free(&run)).await;
+        let (arrived_at, signed_at) = (Arc::clone(&oracle_started), Arc::clone(&oracle_finished));
+        let result = drive_call(run.commit_with(nonce_free(&run)), |probe| async move {
+            let signed = || signed_at.lock().unwrap().is_some();
+            wait_until("the stalled oracle read arrives", || {
+                arrived_at.lock().unwrap().is_some()
+            })
+            .await;
+            while !signed() && !probe.finished() {
+                wait_until("the commit waits or signs", || {
+                    probe.parked() || probe.finished() || signed()
+                })
+                .await;
+                if !signed() && !probe.finished() {
+                    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await;
         assert_eq!(
             result["ok"], true,
             "stalled oracle ttl={ttl_secs}s must keep commit succeeding: {result}"
