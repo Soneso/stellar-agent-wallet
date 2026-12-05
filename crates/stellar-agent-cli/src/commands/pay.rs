@@ -12078,6 +12078,37 @@ pub(crate) mod tests {
                 "{}",
                 run.envelope
             );
+            let sent = fixture.sent_envelopes().await;
+            assert_eq!(sent.len(), 1);
+            fixture.assert_signed_by_agent(&sent[0]);
+            let hash = stellar_agent_test_support::signed_envelope::transaction_hash_hex(
+                &sent[0],
+                MAINNET_PASSPHRASE,
+            );
+            assert_eq!(run.envelope["data"]["tx_hash"], hash);
+            let polls: Vec<Value> = fixture
+                .primary
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| serde_json::from_slice(&r.body).unwrap())
+                .filter(|r: &Value| r["method"] == "getTransaction")
+                .collect();
+            assert!(!polls.is_empty());
+            assert!(polls.iter().all(|r| r["params"]["hash"] == hash));
+            let receipt = stellar_agent_core::profile::receipt::ReceiptStore::open(fixture.name)
+                .unwrap()
+                .get(&stellar_agent_network::envelope_hash_hex(&sent[0]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.tx_hash, hash);
+            assert_eq!(receipt.source, fixture.agent.g);
+            assert!(receipt.submitted);
+            assert_eq!(
+                receipt.status,
+                stellar_agent_core::profile::receipt::ReceiptStatus::Pending
+            );
         }
     }
     #[tokio::test(flavor = "current_thread")]

@@ -1174,9 +1174,12 @@ async fn assert_approved_submission_audit(
         .unwrap();
     crate::common::store_signer_identity("svc", name, [0x61; 32]);
     let rpc = MockServer::start().await;
+    let lease_checks = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed_lease = lease_checks.clone();
+    let observed_root = toolsets_root.to_path_buf();
     Mock::given(method("POST"))
-        .respond_with(
-            crate::common::TimeoutRpc::new(vec![
+        .respond_with({
+            let answer = crate::common::TimeoutRpc::new(vec![
                 (
                     account_ledger_key_xdr(&source),
                     account_entry_xdr_with_seq(&source, 1_000_000_000, 0, 42),
@@ -1186,8 +1189,22 @@ async fn assert_approved_submission_audit(
                     account_entry_xdr_with_seq(DEST_G, 1_000_000_000, 0, 42),
                 ),
             ])
-            .confirming_in(1001),
-        )
+            .confirming_in(1001);
+            move |request: &wiremock::Request| {
+                use wiremock::Respond as _;
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                if matches!(
+                    body["method"].as_str(),
+                    Some("sendTransaction" | "getTransaction")
+                ) {
+                    observed_lease.lock().unwrap().push(matches!(
+                        stellar_agent_toolsets_install::lock_toolsets(&observed_root),
+                        Err(stellar_agent_toolsets_install::ToolsetInstallError::Busy)
+                    ));
+                }
+                answer.respond(request)
+            }
+        })
         .mount(&rpc)
         .await;
     let mut profile = crate::common::timeout_profile(&rpc.uri(), name);
@@ -1317,6 +1334,15 @@ async fn assert_approved_submission_audit(
     let submitted: serde_json::Value =
         serde_json::from_str(&submitted.content[0].as_text().unwrap().text).unwrap();
     assert_eq!(submitted["ok"], true, "{submitted}");
+    assert_eq!(
+        *lease_checks.lock().unwrap(),
+        [true, true],
+        "the ordinary MCP caller retains its lease during send and poll"
+    );
+    drop(
+        stellar_agent_toolsets_install::lock_toolsets(toolsets_root)
+            .expect("caller lease ends after submission returns"),
+    );
     if unlisted_budget {
         use stellar_agent_core::policy::v1::criteria::state_store::{PolicyStateStore, StateKey};
         let state = PolicyStateStore::new();
@@ -2253,6 +2279,25 @@ async fn permissive_policy_submits_without_payment_consent() {
     write_pin_with_sign_payment(toolsets.path(), TOOLSET_NAME);
     assert_approved_submission_audit(
         "allow-audit",
+        approval.path(),
+        &approval.path().join("grants.toml"),
+        toolsets.path(),
+        &key,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn ordinary_gated_submission_holds_its_callers_lease() {
+    let _root = crate::common::isolated_data_root();
+    let key = setup_mock_keyring();
+    let toolsets = TempDir::new().unwrap();
+    let approval = TempDir::new().unwrap();
+    write_pin_with_sign_payment(toolsets.path(), TOOLSET_NAME);
+    assert_approved_submission_audit(
+        "ordinary-lease",
         approval.path(),
         &approval.path().join("grants.toml"),
         toolsets.path(),

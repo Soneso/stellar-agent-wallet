@@ -1,0 +1,5 @@
+error[E0574]: expected struct, variant or union type, found enum `Mainnet`
+ --> tests/submit-capability/mainnet_off.rs:4:22
+  |
+4 |     let _authority = Mainnet {};
+  |                      ^^^^^^^ not a struct, variant or union type

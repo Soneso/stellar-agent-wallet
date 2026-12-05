@@ -101,6 +101,10 @@ fn complete_profile(home: &std::path::Path, rpc_url: &str) -> Profile {
 /// to [`NONCE`] and to the profile's endpoint, pins the policy with a first
 /// startup, and stores the nonce.
 fn enable(profile: &Profile) {
+    enable_with_decision(profile, "require_approval");
+}
+
+fn enable_with_decision(profile: &Profile, decision: &str) {
     let owner = ed25519_dalek::SigningKey::from_bytes(&OWNER_SEED);
     let owner_g = stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()).to_string();
     put(&profile.policy_owner_key_id, &owner_g);
@@ -134,6 +138,10 @@ fn enable(profile: &Profile) {
     save_to_dir("operator", profile, &default_profile_dir().unwrap()).unwrap();
     let raw = include_str!("../../../stellar-agent-core/tests/fixtures/policy-v2.toml")
         .replace(
+            "decision = \"require_approval\"",
+            &format!("decision = \"{decision}\""),
+        )
+        .replace(
             &"0".repeat(64),
             &stellar_agent_core::hex::encode(&sha2::Sha256::digest(NONCE.as_bytes())),
         )
@@ -144,6 +152,20 @@ fn enable(profile: &Profile) {
                 normalize_endpoint_host(profile.rpc_url.as_str()).unwrap()
             ),
         );
+    let raw = if decision == "allow" {
+        let mut document = raw
+            .replace("\nttl_secs = 3600", "")
+            .replace("\nreason = \"review\"", "")
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        let rules = document["rules"].as_array_of_tables_mut().unwrap();
+        let mut commit = rules.get(0).unwrap().clone();
+        commit["match"]["tool"] = toml_edit::value("stellar_pay_commit");
+        rules.push(commit);
+        document.to_string()
+    } else {
+        raw
+    };
     let signature = sign(&digest(&canonical_bytes(&raw).unwrap()), &owner);
     let directory = default_policy_dir().unwrap();
     std::fs::create_dir_all(&directory).unwrap();
@@ -170,6 +192,107 @@ fn start(profile: &Profile) -> WalletServer {
         BindingCheck::Enforce,
     )
     .expect("an enabled mainnet profile starts")
+}
+
+#[tokio::test]
+#[serial]
+async fn public_mainnet_payment_uses_shared_submission_and_preserves_receipt_identity() {
+    use serde_json::{Value, json};
+    use stellar_agent_test_support::{SubmissionEchoResponder, signed_envelope::*};
+    use wiremock::{Mock, MockServer, Respond as _, matchers::method};
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = StellarAgentHomeGuard::new(home.path());
+    keyring_mock::install().unwrap();
+    let primary = MockServer::start().await;
+    let oracle = MockServer::start().await;
+    let profile = complete_profile(home.path(), "https://rpc.example.invalid");
+    enable_with_decision(&profile, "allow");
+    let destination = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let source = agent_g();
+    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+    let ledger = ledger_entries_result_for(&[&source, destination]);
+    for server in [&primary, &oracle] {
+        let ledger = ledger.clone();
+        Mock::given(method("POST")).respond_with(move |request: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let result = match body["method"].as_str().unwrap() {
+                "getNetwork" => get_network_result(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE),
+                "getHealth" => json!({"status":"healthy", "latestLedger":100, "oldestLedger":1, "ledgerRetentionWindow":99}),
+                "getLedgers" => json!({"latestLedger":100, "latestLedgerCloseTime":(now/1000).to_string(), "oldestLedger":1, "oldestLedgerCloseTime":1, "cursor":"100", "ledgers":[]}),
+                "getLedgerEntries" => { let mut result = ledger.clone(); result["entries"].as_array_mut().unwrap().retain(|e| body["params"]["keys"].as_array().unwrap().contains(&e["key"])); result },
+                "sendTransaction" => json!({"hash":"", "status":"PENDING", "latestLedger":100, "latestLedgerCloseTime":(now/1000).to_string()}),
+                "getTransaction" => json!({"status":"SUCCESS", "txHash":"", "ledger":101, "createdAt":(now/1000).to_string()}),
+                other => panic!("unexpected payment RPC {other}"),
+            };
+            SubmissionEchoResponder::new(result, stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE).respond(request)
+        }).mount(server).await;
+    }
+    let server = WalletServer::new_with_selection_and_routes_for_test(
+        profile,
+        ProfileNameSource::Flag,
+        &default_profile_dir().unwrap(),
+        &[
+            ("rpc.example.invalid", &primary.uri()),
+            ("oracle.example.invalid", &oracle.uri()),
+        ],
+    )
+    .unwrap();
+    let prepared = server.call_stellar_pay(args(json!({"chain_id":"stellar:mainnet", "business_id":"shared-submit", "source":source, "destination":destination, "asset":"native", "amount_in_stroops":"10", "fee":"100", "memo_text":"submit"}))).await.unwrap();
+    let prepared: Value =
+        serde_json::from_str(&prepared.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    let data = &prepared["data"];
+    let committed = server.call_stellar_pay_commit(args(json!({"chain_id":"stellar:mainnet", "business_id":"shared-submit", "memo_text":"submit", "source":source, "destination":destination, "asset":"native", "amount_in_stroops":"10", "nonce":data["nonce"], "expires_at_unix_ms":data["expires_at_unix_ms"], "envelope_xdr":data["envelope_xdr"]}))).await.unwrap();
+    let committed: Value =
+        serde_json::from_str(&committed.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(committed["ok"], true, "{committed}");
+    let requests: Vec<Value> = primary
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    let sends: Vec<_> = requests
+        .iter()
+        .filter(|r| r["method"] == "sendTransaction")
+        .collect();
+    assert_eq!(sends.len(), 1);
+    let hash = send_transaction_hash_hex(
+        sends[0],
+        stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+    );
+    assert_eq!(committed["data"]["tx_hash"], hash);
+    assert_eq!(committed["data"]["ledger"], 101);
+    assert_eq!(
+        hash,
+        transaction_hash_hex(
+            data["envelope_xdr"].as_str().unwrap(),
+            stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+        )
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["method"] == "getTransaction")
+            .count(),
+        1
+    );
+    assert!(
+        requests
+            .iter()
+            .filter(|r| r["method"] == "getTransaction")
+            .all(|r| r["params"]["hash"] == hash)
+    );
+    let bytes = sends[0]["params"]["transaction"].as_str().unwrap();
+    let receipt = stellar_agent_core::profile::receipt::ReceiptStore::open("operator")
+        .unwrap()
+        .get(&stellar_agent_network::envelope_hash_hex(bytes))
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.tx_hash, hash);
+    assert_eq!(receipt.source, source);
+    assert!(receipt.submitted);
 }
 
 /// The error code and message of a tool's business-error result.

@@ -6160,7 +6160,7 @@ mod tests {
                 observed_at_ms: NOW,
             }));
         recorder
-            .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization))
+            .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization).into())
             .await
             .unwrap();
         recorder
@@ -6223,7 +6223,7 @@ mod tests {
         assert!(
             fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
                 .with_observation(None)
-                .pre_send_authorized(&intent, crate::MainnetSubmitGrant::Tx(grant))
+                .pre_send_authorized(&intent, crate::MainnetSubmitGrant::Tx(grant).into())
                 .await
                 .is_err()
         );
@@ -9090,7 +9090,7 @@ mod tests {
             let recorder = fx.recorder(vec![], Some(Arc::clone(&fx.writer)));
             async move {
                 let result = recorder
-                    .pre_send_authorized(&intent, crate::MainnetSubmitGrant::Tx(grant))
+                    .pre_send_authorized(&intent, crate::MainnetSubmitGrant::Tx(grant).into())
                     .await;
                 (intent, result)
             }

@@ -20,7 +20,7 @@ crate = [
   {name = "stellar-agent-mcp", positive = 91, negative = 11, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-network", positive = 117, negative = 11, mixed = 0, cfg_attr = 2, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
+  {name = "stellar-agent-network", positive = 116, negative = 11, mixed = 0, cfg_attr = 2, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
   {name = "stellar-agent-nonce", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-pool", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-sep10", positive = 16, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
@@ -104,6 +104,9 @@ retained = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::fn tx", change = "classic-authorization-mint", reason = "The existing Mainnet-only restriction observation seam remains test-only; the production classic engine is shared."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl Pending<'_, C>::fn mint", change = "classic-authorization-mint", reason = "The existing Mainnet contender observer remains test-only; shared contention uses the ledger seam."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl RestrictedFrame<'_, C>::fn evaluate", change = "classic-authorization-mint", reason = "The existing Mainnet restriction observer remains test-only; the production frame is shared."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/submit_shared_tests::fn mainnet_compatibility_entry_and_erased_capability_keep_the_same_owner", change = "submission-engine-core", reason = "Positive Mainnet compatibility evidence requires inhabited Mainnet authority."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/submit_shared_tests::fn mainnet_restriction_is_held_until_outcome_callback_finishes", change = "submission-engine-core", reason = "The paired Mainnet lease control requires inhabited Mainnet authority; shared Testnet controls run in both builds."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:tests/submit_capability::fn mainnet_off_authority_has_no_constructor", change = "submission-engine-core", reason = "The compile-negative control proves Mainnet authority has no constructor in the feature-off build."},
 ]
 
 # Append-only.
@@ -263,6 +266,10 @@ ungated = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn consume_soroban_intent", change = "soroban-authorization-use"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn resolve_soroban_submit", change = "soroban-authorization-use"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn consume_soroban_submit", change = "soroban-authorization-use"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/submit::fn authorized_submission", change = "submission-engine-core"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/submit::fn submission_workflow", change = "submission-engine-core"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/submit::impl MainnetSubmitGrant", change = "submission-engine-core"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/submit::impl SubmitGrant<C>::fn detach_restriction", change = "submission-engine-core"},
 ]
 moved = [
   {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign", to = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},

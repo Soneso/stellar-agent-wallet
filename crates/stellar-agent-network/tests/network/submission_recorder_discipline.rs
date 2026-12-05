@@ -504,8 +504,11 @@ impl<'ast> Visit<'ast> for PresendAdapter<'_> {
         panic!("adapter loop");
     }
 
-    fn visit_expr_match(&mut self, _: &'ast syn::ExprMatch) {
-        panic!("uninspected conditional delegation");
+    fn visit_expr_match(&mut self, expr: &'ast syn::ExprMatch) {
+        assert_eq!(self.receiver, "self");
+        assert_eq!(self.target, "consume_for_submission");
+        assert_grant_dispatch(expr);
+        visit::visit_expr_match(self, expr);
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
@@ -582,6 +585,20 @@ impl<'ast> Visit<'ast> for PresendAdapter<'_> {
 
 fn assert_delegate_tail(expr: &Expr, receiver: &str, target: &str) {
     match expr {
+        Expr::Block(block) => {
+            let [syn::Stmt::Expr(tail, None)] = block.block.stmts.as_slice() else {
+                panic!("one delegated expression per grant arm");
+            };
+            assert_delegate_tail(tail, receiver, target);
+        }
+        Expr::Match(dispatch) => {
+            assert_eq!(receiver, "self");
+            assert_eq!(target, "consume_for_submission");
+            assert_grant_dispatch(dispatch);
+            for arm in &dispatch.arms {
+                assert_delegate_tail(&arm.body, receiver, target);
+            }
+        }
         Expr::Await(expr) => assert_delegate_tail(&expr.base, receiver, target),
         Expr::Try(expr) => assert_delegate_tail(&expr.expr, receiver, target),
         Expr::MethodCall(call) if call.method == "map_err" => {
@@ -592,6 +609,32 @@ fn assert_delegate_tail(expr: &Expr, receiver: &str, target: &str) {
             assert_eq!(call.method, target);
         }
         _ => panic!("adapter does not return the delegated result"),
+    }
+}
+
+fn assert_grant_dispatch(dispatch: &syn::ExprMatch) {
+    assert_eq!(receiver_name(&dispatch.expr), "grant");
+    assert_eq!(dispatch.arms.len(), 2);
+    for (arm, variant) in dispatch.arms.iter().zip(["Mainnet", "Testnet"]) {
+        assert!(arm.guard.is_none());
+        let syn::Pat::TupleStruct(pattern) = &arm.pat else {
+            panic!("checked grant variant");
+        };
+        assert_eq!(
+            pattern
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>(),
+            ["crate", "RecorderSubmitGrant", variant]
+        );
+        assert_eq!(pattern.elems.len(), 1);
+        let Some(syn::Pat::Ident(binding)) = pattern.elems.first() else {
+            panic!("one checked grant per variant");
+        };
+        assert_eq!(binding.ident, "grant");
+        assert!(binding.subpat.is_none());
     }
 }
 
@@ -705,8 +748,13 @@ fn assert_presend_adapter_closure() {
             };
             adapter.visit_impl_item_fn(method);
             assert_eq!(
-                adapter.delegate_calls, 1,
-                "{ty}::{name} delegates exactly once"
+                adapter.delegate_calls,
+                if ty == "WalletSubmissionRecorder" && name == "pre_send_authorized" {
+                    2
+                } else {
+                    1
+                },
+                "{ty}::{name} delegates exactly once per checked-chain arm"
             );
             let Some(syn::Stmt::Expr(tail, None)) = method.block.stmts.last() else {
                 panic!("adapter result")
@@ -1018,6 +1066,14 @@ fn every_value_submission_carries_a_recorder() {
         let source = std::fs::read_to_string(&path).expect("Rust source");
         let syntax =
             syn::parse_file(&source).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        if syntax.attrs.iter().any(|attribute| {
+            attribute.path().is_ident("cfg")
+                && attribute
+                    .parse_args::<syn::Path>()
+                    .is_ok_and(|path| path.is_ident("test"))
+        }) {
+            continue;
+        }
         // Test-only imports can precede production functions; the test module
         // marks the boundary of the production half.
         let test_boundary = syntax

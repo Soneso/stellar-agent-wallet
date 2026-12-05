@@ -70,10 +70,10 @@
 //! that reservation, reconciliation has no record left to reconcile it by.
 //! An outcome row the original process writes later wins the lookup.
 //!
-//! # A mainnet grant
+//! # A checked-chain grant
 //!
 //! [`SubmissionRecorder::pre_send_authorized`] is the branch a submission
-//! under a mainnet grant takes in place of `pre_send`. The wallet's recorder
+//! under a checked-chain grant takes in place of `pre_send`. The wallet's recorder
 //! claims a receipt and checks window reservations. Under one writer guard it
 //! checks retained audit ownership, appends a pending row, and reads fresh audit
 //! facts. An owed settlement refuses before the row even
@@ -128,7 +128,7 @@ use crate::policy_state::{
     SubmissionHold, TransitionEvidence, WindowStoreError,
 };
 use crate::sequence_floor::SequenceFloorHook;
-use crate::submit::{MainnetSubmitGrant, redact_tx_hash};
+use crate::submit::redact_tx_hash;
 use stellar_agent_core::observability::redact::redact_strkey_first5_last5 as redact_account;
 
 /// A pending-writer boundary observer for lock-discipline tests.
@@ -301,9 +301,10 @@ pub enum SubmissionOutcome {
     /// failure the layer cannot classify as transmitted or not, an endpoint
     /// that stops answering the confirmation poll, an endpoint whose
     /// reported transaction hash does not describe the transaction that was
-    /// sent, and on mainnet a negative answer no independent witness
+    /// sent, and on a protected chain a negative answer no independent witness
     /// confirms: a send refusal, and a `FAILED` confirmation the oracle does
-    /// not report as `FAILED` itself.
+    /// not report as `FAILED` itself. Protected Testnet negative answers remain
+    /// uncertain without an oracle request.
     TransportAfterSend {
         /// Non-secret diagnostic detail naming the condition.
         error: String,
@@ -378,7 +379,7 @@ pub trait SubmissionRecorder: Send + Sync {
     /// signed bytes.
     async fn pre_send(&self, intent: &SubmissionIntent) -> Result<(), WalletError>;
 
-    /// Records the submission and consumes the grant's mainnet authorization,
+    /// Records the submission and consumes the grant's checked-chain authorization,
     /// immediately before `sendTransaction`, in place of
     /// [`Self::pre_send`].
     ///
@@ -394,7 +395,7 @@ pub trait SubmissionRecorder: Send + Sync {
     async fn pre_send_authorized(
         &self,
         intent: &SubmissionIntent,
-        grant: MainnetSubmitGrant,
+        grant: crate::RecorderSubmitGrant,
     ) -> Result<AuthorizationConsumed, WalletError> {
         let _ = (intent, grant);
         Err(WalletError::Network(
@@ -1342,13 +1343,20 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
     async fn pre_send_authorized(
         &self,
         intent: &SubmissionIntent,
-        grant: MainnetSubmitGrant,
+        grant: crate::RecorderSubmitGrant,
     ) -> Result<AuthorizationConsumed, WalletError> {
         let projected = self
             .sac_intent(intent)
             .inspect_err(|error| self.end_unsent_attempt(error.code()))?;
-        self.consume_for_submission(projected.as_ref(), grant)
-            .map_err(|error| error.report("pre_send_authorized"))
+        match grant {
+            crate::RecorderSubmitGrant::Mainnet(grant) => {
+                self.consume_for_submission(projected.as_ref(), grant)
+            }
+            crate::RecorderSubmitGrant::Testnet(grant) => {
+                self.consume_for_submission(projected.as_ref(), grant)
+            }
+        }
+        .map_err(|error| error.report("pre_send_authorized"))
     }
 
     async fn outcome(&self, intent: &SubmissionIntent, outcome: &SubmissionOutcome) {
@@ -2173,12 +2181,12 @@ impl WalletSubmissionRecorder<'_> {
     ///
     /// The grant supplies the entries digest. Fresh anchored facts are read under
     /// the pending append guard, before the ledger compares the expectation.
-    fn consume_for_submission(
+    fn consume_for_submission<C: crate::CheckedChain>(
         &self,
         intent: &SubmissionIntent,
-        grant: MainnetSubmitGrant,
+        grant: crate::SubmitGrant<C>,
     ) -> Result<AuthorizationConsumed, AuthorizedPathError> {
-        let MainnetSubmitGrant::Tx(authorization) = grant;
+        let crate::SubmitGrant::Tx(authorization) = grant;
         let checked = (|| {
             let writer = self.audit.as_ref().ok_or(AuthorizedPathError::Refused(
                 MainnetPrecondition::AuditNotAnchored,
@@ -8730,6 +8738,7 @@ mod tests {
     mod authorized {
         #![allow(clippy::panic, reason = "unit tests; a failed match is a failed test")]
 
+        use crate::MainnetSubmitGrant;
         use serial_test::serial;
         use stellar_agent_core::audit_log::AuditOutbox;
         use stellar_agent_core::audit_log::reader::{
@@ -8800,7 +8809,7 @@ mod tests {
                 .recorder(holds, Some(Arc::clone(&fx.writer)))
                 .with_operation(Some(attempt));
             recorder
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
             recorder
@@ -8948,7 +8957,7 @@ mod tests {
                 .recorder(held, Some(Arc::clone(&fx.writer)))
                 .with_operation(Some(attempt));
             recorder
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
             for ledger in [1005, 0, 1005] {
@@ -9033,7 +9042,7 @@ mod tests {
             let sub = submission();
             let (id, authorization) = grant(&fx, &sub, &holds(&fx, 100), "unsupported");
             let error = Unsupported
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap_err();
             assert_eq!(error.code(), "network.mainnet_authorization_refused");
@@ -9090,7 +9099,7 @@ mod tests {
             wrong.tx_hash = "00".repeat(32);
             assert_eq!(
                 recorder
-                    .pre_send_authorized(&wrong, MainnetSubmitGrant::Tx(authorization))
+                    .pre_send_authorized(&wrong, MainnetSubmitGrant::Tx(authorization).into())
                     .await
                     .unwrap_err()
                     .code(),
@@ -9107,7 +9116,7 @@ mod tests {
                 .with_sac_payment(payment.clone());
             let (id, authorization) = grant(&fx, &sub, &holds, "contract-matching");
             let proof = recorder
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
             assert_eq!(proof.authorization_id(), id);
@@ -9139,7 +9148,7 @@ mod tests {
             let recorder = fx.recorder(holds, Some(Arc::clone(&fx.writer)));
 
             let proof = recorder
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .expect("a valid grant is consumed");
 
@@ -9185,7 +9194,7 @@ mod tests {
                 let recorder = fx.recorder(holds, Some(Arc::clone(&fx.writer)));
                 DESTINATION_RECORD_CUT.set(cut);
                 let result = recorder
-                    .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                    .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                     .await;
                 assert_eq!(result.is_ok(), cut == 0);
                 assert_eq!(DESTINATION_RECORD_CUT.get(), 0);
@@ -9286,7 +9295,7 @@ mod tests {
                 ContractPreSendEntry::Authorized => {
                     let staged = crate::submission_flow::StageMarkedRecorder::new(recorder);
                     let error = staged
-                        .pre_send_authorized(&wrong, MainnetSubmitGrant::Tx(authorization))
+                        .pre_send_authorized(&wrong, MainnetSubmitGrant::Tx(authorization).into())
                         .await
                         .unwrap_err();
                     assert!(staged.pre_send_entered());
@@ -9358,7 +9367,7 @@ mod tests {
                     .with_operation(Some(attempt)),
             );
             staged
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
             let before = fx.operation_record(attempt);
@@ -9407,7 +9416,7 @@ mod tests {
                 .recorder(vec![], Some(Arc::clone(&fx.writer)))
                 .with_operation(Some(attempt));
             recorder
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
             recorder
@@ -9493,7 +9502,7 @@ mod tests {
                     .recorder(holds, Some(Arc::clone(&fx.writer)))
                     .with_operation(Some(attempt));
                 recorder
-                    .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                    .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                     .await
                     .unwrap();
                 assert!(
@@ -9536,7 +9545,7 @@ mod tests {
                 .with_operation(Some(attempt));
 
             recorder
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
             let exposed = fx.operation_record(attempt);
@@ -10358,7 +10367,7 @@ mod tests {
             TEST_FAIL_MARK_SUBMITTED.set(true);
             let error = fx
                 .recorder(vec![], Some(fx.writer.clone()))
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap_err();
             assert_eq!(error.code(), "submission.record_unavailable");
@@ -10412,7 +10421,7 @@ mod tests {
                 .recorder(entries, Some(fx.writer.clone()))
                 .with_operation(Some(attempt));
             let error = recorder
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap_err();
             assert_eq!(error.code(), "submission.record_unavailable");
@@ -10503,7 +10512,10 @@ mod tests {
                         );
                     }));
                     let proof = recorder
-                        .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                        .pre_send_authorized(
+                            &sub.intent,
+                            MainnetSubmitGrant::Tx(authorization).into(),
+                        )
                         .await
                         .unwrap();
                     assert_eq!(
@@ -10552,7 +10564,7 @@ mod tests {
                 },
             ));
             let sent = recorder
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await;
             *AFTER_RECEIPT_MARK_HOOK.lock().unwrap() = None;
             sent.expect("the sender proceeds to send");
@@ -10633,7 +10645,7 @@ mod tests {
             let (_, authorization) = grant(&fx, &sub, &holds, "approval-1");
             let recorder = fx.recorder(holds, Some(Arc::clone(&fx.writer)));
             recorder
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
             recorder
@@ -11760,7 +11772,7 @@ mod tests {
                     approval_nonce: nonce.clone(),
                 }));
             recorder
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
 
@@ -11893,7 +11905,10 @@ mod tests {
                     .recorder(Some(primary_attempt))
                     .with_deferred_approval(true);
                 primary_rec
-                    .pre_send_authorized(&primary.intent, MainnetSubmitGrant::Tx(primary_auth))
+                    .pre_send_authorized(
+                        &primary.intent,
+                        MainnetSubmitGrant::Tx(primary_auth).into(),
+                    )
                     .await
                     .unwrap();
                 primary_rec
@@ -11996,7 +12011,7 @@ mod tests {
                     .linked_attempt(sub.binding.clone(), &[], "op-submitted-sending");
             setup
                 .recorder(Some(attempt))
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
             assert_eq!(setup.fx.operation_record(attempt)["state"], "sending");
@@ -12042,7 +12057,7 @@ mod tests {
                     .linked_attempt(sub.binding.clone(), &[], "op-mixed-not-sent");
             let recorder = setup.recorder(Some(first_attempt));
             recorder
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(first_auth))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(first_auth).into())
                 .await
                 .unwrap();
             interrupt_not_sent_before_receipt_removal(&setup.fx, &recorder, &sub.intent).await;
@@ -12267,7 +12282,7 @@ mod tests {
             .with_legs(&plan_entries);
             let recorder = setup.recorder(Some(attempt));
             recorder
-                .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
             interrupt_not_sent_before_receipt_removal(&setup.fx, &recorder, &intent).await;
@@ -12465,7 +12480,7 @@ mod tests {
             let (_, authorization) = grant(&setup.fx, &sub, &[], "approval-no-op");
             setup
                 .recorder(None)
-                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
 
@@ -12593,7 +12608,7 @@ mod tests {
                 .recorder(holds_a, Some(Arc::clone(&fx.writer)))
                 .with_operation(Some(attempt_a));
             recorder_a
-                .pre_send_authorized(&sub_a.intent, MainnetSubmitGrant::Tx(auth_a))
+                .pre_send_authorized(&sub_a.intent, MainnetSubmitGrant::Tx(auth_a).into())
                 .await
                 .unwrap();
             recorder_a
@@ -12617,7 +12632,7 @@ mod tests {
             // Distinct sequence on same source still mints and sends!
             let (_id_seq2, auth_seq2) = grant(&fx, &sub_seq2, &[], "pair-distinct-seq2");
             fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
-                .pre_send_authorized(&sub_seq2.intent, MainnetSubmitGrant::Tx(auth_seq2))
+                .pre_send_authorized(&sub_seq2.intent, MainnetSubmitGrant::Tx(auth_seq2).into())
                 .await
                 .unwrap();
             assert!(receipt(&fx, &sub_seq2.intent).is_some());
@@ -12654,7 +12669,7 @@ mod tests {
             // Fresh independent B at same pair now mints and claims cleanly!
             let (_id_b, auth_b) = grant(&fx, &sub_b, &[], "pair-b-admitted");
             fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
-                .pre_send_authorized(&sub_b.intent, MainnetSubmitGrant::Tx(auth_b))
+                .pre_send_authorized(&sub_b.intent, MainnetSubmitGrant::Tx(auth_b).into())
                 .await
                 .unwrap();
             assert!(receipt(&fx, &sub_b.intent).is_some());
@@ -12695,7 +12710,7 @@ mod tests {
                 fx.linked_attempt(sub_a.binding.clone(), &holds_a, "storage-fault-a");
             fx.recorder(holds_a, Some(Arc::clone(&fx.writer)))
                 .with_operation(Some(attempt_a))
-                .pre_send_authorized(&sub_a.intent, MainnetSubmitGrant::Tx(auth_a))
+                .pre_send_authorized(&sub_a.intent, MainnetSubmitGrant::Tx(auth_a).into())
                 .await
                 .unwrap();
 
@@ -12751,7 +12766,7 @@ mod tests {
             holder.try_lock().unwrap();
             let handoff_err = fx
                 .recorder(holds(&fx, 50), Some(Arc::clone(&fx.writer)))
-                .pre_send_authorized(&sub_c.intent, MainnetSubmitGrant::Tx(auth_c))
+                .pre_send_authorized(&sub_c.intent, MainnetSubmitGrant::Tx(auth_c).into())
                 .await
                 .expect_err("locked receipt store must refuse handoff");
             assert_eq!(handoff_err.code(), "submission.record_unavailable");

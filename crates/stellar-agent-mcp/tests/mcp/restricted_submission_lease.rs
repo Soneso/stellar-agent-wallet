@@ -28,7 +28,7 @@ use stellar_agent_network::mainnet::consumed::AuthorizationConsumed;
 use stellar_agent_network::mainnet::restriction::ToolsetRestriction;
 use stellar_agent_network::mainnet::test_support::{AuthorizedSubmissionFixture, FixtureEnvelope};
 use stellar_agent_network::{
-    MainnetSubmitGrant, StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
+    StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
     WalletSubmissionRecorder, submit_authorized_transaction_and_wait,
 };
 use stellar_agent_test_support::SubmissionEchoResponder;
@@ -141,7 +141,7 @@ impl SubmissionRecorder for ProbingRecorder<'_> {
     async fn pre_send_authorized(
         &self,
         intent: &SubmissionIntent,
-        grant: MainnetSubmitGrant,
+        grant: stellar_agent_network::RecorderSubmitGrant,
     ) -> Result<AuthorizationConsumed, WalletError> {
         let consumed = self.inner.pre_send_authorized(intent, grant).await?;
         self.writers.attempt("consumed");
@@ -428,7 +428,7 @@ impl SubmissionRecorder for ApprovalRecorder<'_> {
     async fn pre_send_authorized(
         &self,
         intent: &SubmissionIntent,
-        grant: MainnetSubmitGrant,
+        grant: stellar_agent_network::RecorderSubmitGrant,
     ) -> Result<AuthorizationConsumed, WalletError> {
         self.inner.pre_send_authorized(intent, grant).await
     }

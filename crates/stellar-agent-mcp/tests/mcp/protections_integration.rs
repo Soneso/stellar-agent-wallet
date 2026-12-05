@@ -500,6 +500,33 @@ async fn every_tool_that_is_not_read_only_refuses_on_a_protected_testnet_profile
 
 #[tokio::test]
 #[serial]
+async fn shared_submission_does_not_activate_protected_testnet_public_commits() {
+    for stored in [true, false] {
+        let fixture = Fixture::new(stored).await;
+        let mut client = Client::connect(fixture.server()).await;
+        for tool in [
+            "stellar_pay_commit",
+            "stellar_claim_commit",
+            "stellar_create_account_commit",
+            "stellar_trustline_commit",
+            "stellar_sep43_sign_and_submit_transaction",
+        ] {
+            let response = client
+                .call(tool, json!({"chain_id":"stellar:testnet"}))
+                .await;
+            assert_eq!(
+                envelope_code(&response).as_deref(),
+                Some(PROTECTED_WRITES_UNAVAILABLE_CODE),
+                "{tool}, stored={stored}: {response}"
+            );
+        }
+        assert_eq!(fixture.signer_reads(), 0);
+        assert_eq!(fixture.rpc_requests().await, 0);
+    }
+}
+
+#[tokio::test]
+#[serial]
 async fn read_only_tools_answer_on_a_protected_testnet_profile() {
     let fixture = Fixture::new(true).await;
     let mut client = Client::connect(fixture.server_with(MockPolicyEngine::allow())).await;
