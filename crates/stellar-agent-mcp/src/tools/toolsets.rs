@@ -589,6 +589,24 @@ fn toolset_contract_refusal(
     )
 }
 
+/// Keeps lease clock failures on the wallet error channel.
+fn grant_lease_error_result(
+    error: stellar_agent_toolsets_runtime::ToolsetRuntimeError,
+) -> CallToolResult {
+    match error {
+        stellar_agent_toolsets_runtime::ToolsetRuntimeError::Clock(error) => {
+            super::common::policy_clock_result(&error)
+        }
+        error => {
+            let text = error.to_string();
+            let (code, message) = text
+                .split_once(": ")
+                .unwrap_or(("toolset.enforcement_error", text.as_str()));
+            crate::tools::common::business_error_result(code, message)
+        }
+    }
+}
+
 /// Payment fields shared by preparation and sign-payment routes.
 /// Both routes use the payment parser before deriving or signing an amount.
 #[derive(serde::Deserialize)]
@@ -655,7 +673,8 @@ impl WalletServer {
     /// The runtime's refusal under its own wire code, such as
     /// `toolset.grant_changed`, `toolset.grant_expired`,
     /// `toolset.grant_invocation_mismatch`, or `toolset.coordination_busy`;
-    /// `policy.approval_required` without the attestation key.
+    /// `policy.approval_required` without the attestation key. An unreadable
+    /// lease clock returns `wallet.clock_error` before a lease is acquired.
     pub(crate) fn lease_toolset_grant(
         &self,
         context: &super::pay::ToolsetPaymentContext,
@@ -686,13 +705,7 @@ impl WalletServer {
             grant_store_path_override: self.grant_store_path_override.clone(),
         };
         stellar_agent_toolsets_runtime::acquire_toolset_grant_lease(&context.grant, &params)
-            .map_err(|error| {
-                let text = error.to_string();
-                let (code, message) = text
-                    .split_once(": ")
-                    .unwrap_or(("toolset.enforcement_error", text.as_str()));
-                crate::tools::common::business_error_result(code, message)
-            })
+            .map_err(grant_lease_error_result)
     }
 
     /// The restriction that owns `lease` for one payment commit.
@@ -1671,6 +1684,58 @@ mod tests {
         clippy::expect_used,
         reason = "test-only fixture construction and assertions"
     )]
+
+    #[test]
+    fn lease_clock_error_keeps_the_wallet_envelope() {
+        let result = super::grant_lease_error_result(
+            stellar_agent_toolsets_runtime::ToolsetRuntimeError::Clock(
+                stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                    detail: "scripted clock failure".to_owned(),
+                    source: None,
+                },
+            ),
+        );
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(result.structured_content, None);
+        assert_eq!(result.meta, None);
+        let body: serde_json::Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert!(body["request_id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "ok": false,
+                "request_id": body["request_id"],
+                "error": {
+                    "code": "wallet.clock_error",
+                    "message": "system clock error: wallet clock error: scripted clock failure"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn lease_non_clock_errors_keep_the_runtime_code() {
+        use stellar_agent_toolsets_runtime::ToolsetRuntimeError;
+        for error in [
+            ToolsetRuntimeError::GrantChanged,
+            ToolsetRuntimeError::GrantExpired,
+            ToolsetRuntimeError::Io("clock_unavailable".to_owned()),
+        ] {
+            let text = error.to_string();
+            let (code, message) = text.split_once(": ").unwrap();
+            let result = super::grant_lease_error_result(error);
+            assert_eq!(result.is_error, Some(true));
+            let body: serde_json::Value =
+                serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+            assert_eq!(body["ok"], false);
+            assert_eq!(
+                body["error"],
+                serde_json::json!({"code": code, "message": message})
+            );
+        }
+    }
 
     use stellar_agent_core::profile::Profile;
     use stellar_agent_toolsets_runtime::PinKey;

@@ -1,0 +1,1 @@
+- MCP payment commits return `wallet.clock_error` when either grant lease clock read fails, preserving the original diagnostic without signing, sending, acquiring a lease, or consuming the nonce.

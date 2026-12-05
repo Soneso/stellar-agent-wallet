@@ -501,7 +501,8 @@ command runs it. It answers these refusals as business codes:
 - `toolset.grant_changed`: the installation changed, or the grant was revoked,
   replaced, or no longer verifies.
 - `toolset.grant_expired`: the clock reads at or after the stored expiry.
-- `toolset.io_error` with `clock_unavailable`: the clock cannot be read.
+- `wallet.clock_error`: either lease clock read fails. No lease is returned,
+  nonce consumed, transaction signed, or transaction sent.
 
 Binding, pin record, manifest, capability, amount, and grant store failures
 return the resolver's own results. The locks bind only wallet processes; they do not stop

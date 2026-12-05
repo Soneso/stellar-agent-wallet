@@ -339,6 +339,9 @@ async fn canonical_begin_rechecks_lineage_store_profile_and_pin() {
                     Err(WindowStoreError::UnexpectedState { detail })
                         if detail == "an operation mint takes its identity from the handle"
                 ),
+                // Neither foreign target is verifiable storage: the store has
+                // no file and the profile no window key, so both refuse in the
+                // store read before the provenance check.
                 "store" => matches!(
                     &refusal,
                     Err(WindowStoreError::MainnetStateUnverifiable {
@@ -392,6 +395,133 @@ async fn canonical_begin_rechecks_lineage_store_profile_and_pin() {
         "pin: {refusal:?}"
     );
     assert_eq!(std::fs::read(case.store.path()).unwrap(), before);
+}
+
+/// An operation opened under standard protections refuses a begin under the
+/// profile's mainnet-equivalent protections. The store and the profile both
+/// verify, so the begin-time provenance check refuses, and nothing is
+/// appended, committed or written.
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_begin_refuses_changed_protection_provenance() {
+    use crate::operation_entry::{begin_canonical_attempt, next_attempt_link};
+    use crate::policy_state::*;
+    use stellar_agent_core::profile::ProtectionSetting;
+    let case = ClassicCase::new(
+        "fold-provenance",
+        Caip2::Testnet,
+        MainnetConsumer::CliPay,
+        |f| Ok(checked(f)),
+    )
+    .await
+    .unwrap();
+    // The same chain, profile name and window key under standard protections.
+    let protected = case.context.profile();
+    let mut standard = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+        case.f.name(),
+        &protected.mcp_signer_default.service,
+        &protected.mcp_signer_default.account,
+        &protected.mcp_nonce_key_alias.service,
+        &protected.mcp_nonce_key_alias.account,
+    )
+    .protections(ProtectionSetting::Standard)
+    .build();
+    standard.policy_window_state_key_id = protected.policy_window_state_key_id.clone();
+    standard.policy_owner_key_id = protected.policy_owner_key_id.clone();
+    let id = BusinessId::parse("provenance").unwrap();
+    let OpenOutcome::New(handle) = OperationRecorder::new(&case.store, &standard, &mut Rows, "open")
+        .open(&OpenRequest {
+            business_id: Some(id.clone()),
+            tool: case.operation_tool,
+            kind: case.kind,
+            intent: case.slot.clone(),
+            envelope_xdr: Some(case.rebuilt.unsigned_envelope_b64.clone()),
+            prepared_decision: None,
+            rule_ttl_ms: None,
+        })
+        .unwrap()
+    else {
+        panic!("new operation")
+    };
+    assert_eq!(handle.provenance().setting(), ProtectionSetting::Standard);
+    assert_eq!(
+        protected.protection_requirements().setting(),
+        ProtectionSetting::MainnetEquivalent
+    );
+    let writer = audit(&case.f).writer().clone();
+    let pending = resolve_canonical_tx_sign(case.request(Some(next_attempt_link(&handle))))
+        .await
+        .unwrap();
+    let mint = pending.request().clone();
+    let audit_state = || {
+        let guard = writer.lock().unwrap();
+        (
+            guard.last_entry_hash().to_owned(),
+            std::fs::read(guard.path()).unwrap(),
+        )
+    };
+    let before = std::fs::read(case.store.path()).unwrap();
+    let audit_before = audit_state();
+    let result = begin_canonical_attempt(
+        &writer,
+        "provenance",
+        &handle,
+        &case.rebuilt.unsigned_envelope_b64,
+        pending,
+    );
+    let error = result.as_ref().err();
+    assert!(
+        matches!(
+            error,
+            Some(stellar_agent_core::error::WalletError::Validation(
+                stellar_agent_core::error::ValidationError::OperationBusinessIdConflict
+            ))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.map(|error| error.code()),
+        Some("operation.business_id_conflict")
+    );
+    drop(result);
+    let typed = OperationRecorder::new(
+        &case.store,
+        protected,
+        &mut *writer.lock().unwrap(),
+        "typed",
+    )
+    .begin_attempt(
+        &handle,
+        &AttemptRequest {
+            envelope: Some(AttemptEnvelope {
+                xdr: case.rebuilt.unsigned_envelope_b64.clone(),
+                unsigned_envelope_sha256: approval_subject_classic(
+                    &case.rebuilt.unsigned_envelope_b64,
+                ),
+            }),
+            authorization: AttemptAuthorization::Mint(Box::new(mint)),
+            send_by_ms: (case.rebuilt.max_time_s - MAINNET_SEND_MARGIN_SECONDS) * 1000,
+        },
+    );
+    assert!(
+        matches!(&typed, Err(WindowStoreError::BusinessIdConflict)),
+        "{typed:?}"
+    );
+    assert_eq!(std::fs::read(case.store.path()).unwrap(), before, "no write");
+    assert_eq!(audit_state(), audit_before, "the audit log gains no entry");
+    assert!(
+        case.store
+            .open_authorizations(protected, case.now)
+            .unwrap()
+            .is_empty()
+    );
+    let view = OperationStatus::new(&case.store, protected)
+        .view(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.attempts, 0);
+    assert_eq!(view.state, OperationState::Prepared);
 }
 
 #[tokio::test]

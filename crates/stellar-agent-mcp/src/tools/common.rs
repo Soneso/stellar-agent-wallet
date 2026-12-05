@@ -23058,6 +23058,64 @@ pub(super) mod restricted_nonce_tests {
         );
     }
 
+    /// The canonical nonce clock keeps the wallet envelope and records nothing.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn canonical_nonce_clock_error_keeps_wallet_envelope() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let (mint, nonce) = mint(now, now + 300_000, || {});
+        let root = sandbox.path().join("toolsets");
+        let (live, grants, end) = lease(&root);
+        let before = std::fs::read(&grants).unwrap();
+        let window = TokioMutex::new(ReplayWindow::new());
+        let clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(|| {
+                Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "scripted clock failure".to_owned(),
+                        source: None,
+                    },
+                )
+            }),
+        ));
+        let error = commit_envelope_and_verify_nonce_with_candidate(
+            &mint,
+            &window,
+            &nonce,
+            "envelope",
+            now + 300_000,
+            "stellar:testnet",
+            "stellar_pay_commit",
+            now,
+            Some(&live),
+            Some(((now + 90_000) / 1000, end)),
+        )
+        .await
+        .unwrap_err();
+        drop(clock);
+        let ToolError::Business(result) = error else {
+            panic!("the nonce clock must return a business error")
+        };
+        let (code, message, _) = assert_business_envelope(&result);
+        assert_eq!(code, "wallet.clock_error");
+        assert_eq!(
+            message,
+            "system clock error: wallet clock error: scripted clock failure"
+        );
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(result.structured_content, None);
+        assert_eq!(result.meta, None);
+        assert!(window.lock().await.is_empty());
+        assert_eq!(std::fs::read(&grants).unwrap(), before);
+        drop(live);
+        drop(stellar_agent_core::approval::ToolsetGrantStore::open(grants, now).unwrap());
+        drop(stellar_agent_toolsets_install::lock_toolsets(&root).unwrap());
+    }
+
     /// A rebuilt candidate without a restriction is still timed on the clock
     /// read after the replay lock: a deadline inside the send margin and an
     /// unreadable clock each refuse and record nothing, and a timely candidate

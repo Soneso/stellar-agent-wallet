@@ -2058,8 +2058,8 @@ submission. The resolution and the recheck run under the server profile's
 protection requirements. That recheck answers its refusals as business codes:
 `toolset.binding_mismatch`, `toolset.grant_invocation_mismatch`, `toolset.coordination_busy`,
 `toolset.coordination_unavailable`, `toolset.grant_changed`,
-`toolset.grant_expired`, and `toolset.io_error` with `clock_unavailable` for a
-clock failure. See
+`toolset.grant_expired`, and `wallet.clock_error` for either lease clock
+failure. A clock failure returns no lease and consumes no nonce. See
 [Grant and installation locks](./toolsets.md#grant-and-installation-locks).
 
 ## Output and exit behavior

@@ -539,4 +539,5 @@ stellar-agent toolsets uninstall balance-reporter
 | `toolset.grant_invocation_mismatch` | The invocation or the protection requirements differ from the ones the grant was verified for. Invoke again to resolve under the current ones. |
 | `toolset.grant_changed` | The installation changed, or the grant was revoked, replaced, or no longer verifies. |
 | `toolset.grant_expired` | The clock reads at or after the grant's stored expiry. |
+| `wallet.clock_error` | Either payment commit lease clock read fails. No lease is returned, nonce consumed, transaction signed, or transaction sent. |
 | `toolsets.install_failed` | CLI `toolsets install` refused; the detail is in `error.message`. |
