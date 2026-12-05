@@ -4097,6 +4097,10 @@ def case_problems(output, case):
     """
     _, rule, fragment, _, *count = case
     problems = []
+    if case[0].startswith("acceptance config ") and fragment not in output.splitlines():
+        problems.append(f"missing exact diagnostic: {fragment}")
+    if case[0] == "acceptance config malformed expression" and ": acceptance-config: " in output:
+        problems.append("malformed expression invented an acceptance reference")
     if case[0].startswith(("containers ", "action containers ")):
         if "Traceback" in output:
             problems.append("malformed containers raised a traceback")
@@ -5278,6 +5282,15 @@ ALLOWED_ENVIRONMENT_SOURCES = (
     ("mixed vars", "  ${{ VaRs . ENVIRONMENT }}  "),
     ("hyphen needs", "${{ NeEdS . my-job . OuTpUtS . my-output }}"),
 )
+for label, environment in ENVIRONMENT_SOURCES:
+    PASSING.append(('environment source ' + label + ' without variable secret', [
+        (SECRET_JOB, '  take:\n', '  take:\n    environment: ' + json.dumps(environment) + '\n', 1)]))
+MUTATIONS['secret-environment-no-allowance'] = (
+    'if any(name is None or name.startswith("APPLE_") for name in\n'
+    '                   self.secret_accesses(job, allow_variable_names=trusted_environment)):',
+    'if any(name is None or name.startswith("APPLE_") for name in\n'
+    '                   self.secret_accesses(job, allow_variable_names=trusted_environment)) or (environment is not None and not trusted_environment):',
+    ['environment source ' + label + ' without variable secret' for label, _ in ENVIRONMENT_SOURCES])
 for allowed, sources in ((False, ENVIRONMENT_SOURCES), (True, ALLOWED_ENVIRONMENT_SOURCES)):
     for label, environment in sources:
         for form in ('string', 'mapping'):
@@ -5425,6 +5438,137 @@ for label, inserted in (('serial-order source condition', 'if: false'),
         (CI, marker, marker + '        ' + inserted + '\n', 1)]))
     MUTATIONS['S-checks'][2].append(label)
     assert sum(case[0] == label for case in CASES) == 1, label
+
+
+ACCEPTANCE_CONFIG = live_text(TESTNET, re.compile(r'^  config:\n.*?(?=^  acceptance-1:)', re.M | re.S),
+                              'acceptance configuration job')
+ACCEPTANCE_PROVIDER = live_text(TESTNET, re.compile(r'^  provider-execution:\n.*?(?=^  platform-build:)', re.M | re.S),
+                                'acceptance provider execution')
+ACCEPTANCE_COMPARISON = '          [[ "$STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF" == "$VALIDATED_PRIMARY_SECRET_REF" ]] || exit 1\n'
+ACCEPTANCE_VALIDATED = '          VALIDATED_PRIMARY_SECRET_REF: ${{ needs.config.outputs.primary_secret_ref }}\n'
+ACCEPTANCE_ENV = '          TESTNET_ACCEPTANCE_TLS_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF }}\n'
+ACCEPTANCE_BOUNDARY = '          if [[ "$ACCEPTANCE_ENVIRONMENT" == release-signing ]]; then\n'
+ACCEPTANCE_DIAGNOSTICS = {
+    'guard': 'mode must contain the sole pinned guard',
+    'mapping': 'mode lacks a repository reference mapping',
+    'early output': 'output precedes the guard',
+    'config environment': 'config must have no environment or secrets',
+    'config reads secrets': 'config must have no environment or secrets',
+    'config passes secrets': 'config must have no environment or secrets',
+    'needs': 'environment must come from the required config job',
+    'execution environment': 'environment must come from the required config job',
+    'validated mapping': 'step lacks a checked reference mapping',
+    'wrong validated mapping': 'step lacks a checked reference mapping',
+    'comparison': 'step lacks a reference comparison before execution',
+    'late comparison': 'step lacks a reference comparison before execution',
+    'seventh index': 'secret index is not one of the six guarded references',
+}
+for label, block, changed in (
+        ('guard', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace(ACCEPTANCE_BOUNDARY, '          if false; then\n')),
+        ('mapping', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace(ACCEPTANCE_ENV, '')),
+        ('early output', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace('        run: |\n', '        run: |\n          echo early=bad >> "$GITHUB_OUTPUT"\n')),
+        ('config environment', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace('  config:\n', '  config:\n    environment: testnet\n')),
+        ('needs', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace('needs: [config, acceptance-2, provider-build]', 'needs: [acceptance-2, provider-build]')),
+        ('validated mapping', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(ACCEPTANCE_VALIDATED, '')),
+        ('comparison', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(ACCEPTANCE_COMPARISON, '')),
+        ('seventh index', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace('        env:\n', '        env:\n          OTHER: ${{ secrets[vars.TESTNET_ACCEPTANCE_OTHER_SECRET_REF] }}\n')),
+        ('execution environment', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace('environment: ${{ needs.config.outputs.environment }}', 'environment: testnet')),
+        ('config reads secrets', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace('        env:\n', '        env:\n          TOKEN: ${{ secrets.READ_TOKEN }}\n')),
+        ('config passes secrets', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace('  config:\n', '  config:\n    secrets: inherit\n')),
+        ('late comparison', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(ACCEPTANCE_COMPARISON, '').replace('          bash .github/scripts/run-provider-preflight.sh\n', '          bash .github/scripts/run-provider-preflight.sh\n' + ACCEPTANCE_COMPARISON)),
+        ('wrong validated mapping', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(ACCEPTANCE_VALIDATED, ACCEPTANCE_VALIDATED.replace('needs.config.outputs.primary_secret_ref', 'vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF'))),
+):
+    owner = 'config' if block == ACCEPTANCE_CONFIG else 'provider-execution'
+    case = ('acceptance config ' + label, 'acceptance-config',
+            f'testnet.yml:{owner}: acceptance-config: {ACCEPTANCE_DIAGNOSTICS[label]}',
+            [(TESTNET, block, changed, 1)])
+    CASES.append(case + (1,))
+for label, marker in (('extra signing mention', '  config:\n'), ('build signing mention', '  provider-build:\n')):
+    CASES.append(('acceptance config ' + label, 'signing-env',
+                  f'testnet.yml:{marker.strip()[:-1]}: signing-env: references release-signing', [
+        (TESTNET, marker, marker + '    name: release-signing\n', 1)]))
+
+for key, condition, labels in (
+        ('credentials', '"environment" in config or "secrets" in config or self.secret_accesses(config)',
+         ['config environment', 'config reads secrets', 'config passes secrets']),
+        ('guard', 'run.count(ACCEPTANCE_CONFIG_GUARD) != 1 or guard_count != 1', ['guard']),
+        ('early-output', 'ACCEPTANCE_CONFIG_GUARD in run and "GITHUB_OUTPUT" in run.split(ACCEPTANCE_CONFIG_GUARD, 1)[0]', ['early output']),
+        ('mapping', 'mode.get("env", {}).get(name) != "${{ vars." + name + " }}"', ['mapping']),
+        ('environment', 'job["environment"] != "${{ needs.config.outputs.environment }}" or "config" not in (needs if isinstance(needs, list) else [needs])', ['needs', 'execution environment']),
+        ('indices', 'any(name not in allowed for name in indices(job, ("jobs", job_id)))', ['seventh index']),
+        ('validated', 'step.get("env", {}).get(validated) != "${{ needs.config.outputs." + slot.lower() + " }}"', ['validated mapping', 'wrong validated mapping']),
+        ('comparison', 'comparison not in execution.splitlines() or execution.index(comparison) > execution.find("bash .github/scripts/")', ['comparison', 'late comparison']),
+):
+    MUTATIONS['acceptance-config-' + key] = ('if ' + condition + ':', 'if False:',
+                                            ['acceptance config ' + label for label in labels])
+MUTATIONS['acceptance-config-whole-exception'] = ('dumped = yaml.safe_dump(scan_job)', 'dumped = ""',
+                                                 ['acceptance config extra signing mention'])
+MUTATIONS['acceptance-config-signing-scope'] = ('if "release-signing" in dumped.lower():',
+                                               'if workflow != "testnet.yml" and "release-signing" in dumped.lower():',
+                                               ['acceptance config build signing mention'])
+ACCEPTANCE_GUARD_TEXT = ACCEPTANCE_CONFIG.split('        run: |\n', 1)[1].split('          {\n', 1)[0]
+CASES.append(('acceptance config duplicate guard mention', 'signing-env',
+              'testnet.yml:config: signing-env: references release-signing', [
+                  (TESTNET, ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace(ACCEPTANCE_GUARD_TEXT, ACCEPTANCE_GUARD_TEXT * 2), 1)]))
+CASES.append(('acceptance config guard in another job', 'acceptance-config',
+              'testnet.yml:config: acceptance-config: mode must contain the sole pinned guard', [
+                  (TESTNET, '  provider-build:\n', '  extra-guard:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: |\n' + ACCEPTANCE_GUARD_TEXT + '  provider-build:\n', 1)]))
+PASSING.append(('acceptance config mixed reference passes', [
+    (TESTNET, ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(
+        'secrets[vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF]',
+        'SeCrEtS [ VaRs . testnet_acceptance_primary_secret_ref ]'), 1)]))
+PASSING.append(('acceptance config pinned guard passes', []))
+PASSING.append(('acceptance config quoted index passes', [
+    (TESTNET, ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(
+        '        env:\n', "        env:\n          NOTE: ${{ 'secrets[vars.TESTNET_ACCEPTANCE_OTHER_SECRET_REF]' }}\n"), 1)]))
+CASES.append(('acceptance config other mode guard', 'signing-env',
+              'testnet.yml:extra-guard: signing-env: references release-signing', [
+                  (TESTNET, '  provider-build:\n', '  extra-guard:\n    runs-on: ubuntu-24.04\n    steps:\n      - id: mode\n        run: |\n' + ACCEPTANCE_GUARD_TEXT + '  provider-build:\n', 1)]))
+PASSING.append(('acceptance config scalar needs passes', [
+    (TESTNET, ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(
+        'needs: [config, acceptance-2, provider-build]', 'needs: config'), 1)]))
+CASES.append(('acceptance config wrong scalar needs', 'acceptance-config',
+              'testnet.yml:provider-execution: acceptance-config: environment must come from the required config job', [
+                  (TESTNET, ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(
+                      'needs: [config, acceptance-2, provider-build]', 'needs: notconfig'), 1)], 1))
+CASES.append(('acceptance config malformed expression', 'signing-env',
+              'testnet.yml:provider-execution: signing-env: references an APPLE_ secret or unrestricted secrets context', [
+                  (TESTNET, ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(
+                      '        env:\n', '        env:\n          MALFORMED: "${{"\n'), 1)]))
+MUTATIONS.update({
+    'acceptance-config-quoted-index': ('EXPRESSION_STRING.sub("\'\'", expression), re.ASCII)',
+                                       'expression, re.ASCII)', ['acceptance config quoted index passes']),
+    'acceptance-config-workflow-scope': ('if workflow == "testnet.yml":', 'if True:', ['acceptance config pinned guard passes']),
+    'acceptance-config-exception-pair': ('if (workflow, job_id) == ("testnet.yml", "config"):',
+                                         'if workflow == "testnet.yml":', ['acceptance config other mode guard']),
+    'acceptance-config-exception-mode': ('step for step in scan_job["steps"] if step.get("id") == "mode"',
+                                         'step for step in scan_job["steps"] if False', ['acceptance config pinned guard passes']),
+    'acceptance-config-expression-fallback': (
+        'return []  # The expression rules report malformed expressions.',
+        'return ["UNKNOWN"]  # The expression rules report malformed expressions.', ['acceptance config malformed expression']),
+    'acceptance-config-scalar-needs': ('needs if isinstance(needs, list) else [needs]',
+                                       'needs', ['acceptance config wrong scalar needs']),
+    'acceptance-config-scalar-wrap': ('needs if isinstance(needs, list) else [needs]',
+                                      'needs if isinstance(needs, list) else []', ['acceptance config scalar needs passes']),
+    'acceptance-config-environment-scope': ('if job_id != "config" and "environment" in job:',
+                                           'if "environment" in job:', ['acceptance config config environment']),
+    'acceptance-config-mode': ('step for step in config.get("steps", []) if step.get("id") == "mode"',
+                                'step for step in config.get("steps", []) if False', ['acceptance config pinned guard passes']),
+    'acceptance-config-call': ('            self.check_acceptance_config(jobs)', '            pass', ['acceptance config guard']),
+    'acceptance-config-early-presence': (
+        'ACCEPTANCE_CONFIG_GUARD in run and "GITHUB_OUTPUT"', '"GITHUB_OUTPUT"', ['acceptance config guard']),
+    'acceptance-config-global-count': ('guard_count != 1', 'False', ['acceptance config guard in another job']),
+    'acceptance-config-one-removal': (
+        '.replace(ACCEPTANCE_CONFIG_GUARD, "", 1)', '.replace(ACCEPTANCE_CONFIG_GUARD, "")', ['acceptance config duplicate guard mention']),
+    'acceptance-config-index-case': ('match.upper() for expression in expressions', 'match for expression in expressions',
+                                     ['acceptance config mixed reference passes']),
+    'acceptance-config-slot': ('name.removeprefix("TESTNET_ACCEPTANCE_")', 'name.removeprefix("TESTNET_")',
+                               ['acceptance config mixed reference passes']),
+    'acceptance-config-unknown-skip': ('if name not in allowed:\n                        continue',
+                                       'if False:\n                        continue', ['acceptance config seventh index']),
+    'acceptance-config-sanitize': ('dumped = yaml.safe_dump(scan_job)', 'dumped = yaml.safe_dump(job)',
+                                   ['acceptance config pinned guard passes']),
+})
 
 
 if __name__ == "__main__":
