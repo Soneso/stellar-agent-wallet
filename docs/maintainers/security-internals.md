@@ -2945,7 +2945,9 @@ balance and claimant. Any other refuses with
 matching record that does no further work answers with its stored state. A
 payment also reads the destination's base account for the policy's identity
 criteria and the oracle witness, with the memo requirement and the source
-trustline. The route then rebuilds the envelope with `rebuild_canonical` at
+trustline. The route builds through `build_canonical_provisional` using its
+catch-up source view, then clips through `finalize_canonical` and obtains
+one witness over the final bytes at
 the fee per operation of the prepared envelope the record stores, bounded by
 the intent's fee bound and the current caps. Its deadline is the earlier of
 120 seconds after the rebuild and the last whole second strictly before the
@@ -2966,7 +2968,9 @@ requires the candidate's deadline to precede the leased grant's end.
 
 Each classic attempt begins before the signature: the mint carries the link to
 the next attempt, and the begin commits `authorized` and `sending` in one
-commit. The consumption commits the exposure with the attempt still `sending`.
+commit. A mint whose link names another attempt refuses `PredecessorMismatch`
+under the window lock before anything is written; the store never rewrites a
+supplied link. The consumption commits the exposure with the attempt still `sending`.
 Without an `ExposedIntent` or a signing claim, a refusal before any send ends the attempt as
 `not_sent`, with its code and a `proved_unspent` release row.
 After a signing claim, `not_sent` neither classifies the authorization unused nor releases its pair.
@@ -3340,7 +3344,7 @@ It then resolves through `resolve_canonical_tx_sign` and begins through `begin_c
 A run of an envelope record signs its stored envelope through `resolve_tx_sign` and the linked begin, and is never rebuilt.
 A CLI divergence renders `simulation.divergence` with the sentence that the signature was withheld and nothing was sent.
 A published consent of a canonical record completes as a consent to the stored intent, on `approve --id` and at the confirmation.
-A direct MCP commit of a canonical record takes no process nonce, envelope or expiry; it rebuilds through `rebuild_canonical` with the same deadline rule, resolves through `resolve_canonical_tx_sign` and begins through `begin_canonical_attempt`.
+A direct MCP commit of a canonical record takes no process nonce, envelope or expiry; its checked provisional build and finalization use the same deadline rule, resolve through `resolve_canonical_tx_sign` and begin through `begin_canonical_attempt`. The provisional stage retains the source view and fee without a witness; finalization changes only the deadline and obtains one final-byte witness. Canonical begin refuses bytes differing from its pending authorization before writing.
 
 The shared staging helpers can open canonical records with the full intent digest
 and the prepare audit decision. A retained claim retry uses its stored asset and
@@ -3716,7 +3720,9 @@ switching networks. A retry needs fresh preparation and approval. Unknown
 submission outcomes require reconciliation instead.
 
 The checked-chain `FloorSource::checked_floor`, `CheckedFloor::for_mint`, restriction binding and `invalidate_unconsumed` checks are available in both builds.
-Public protected Testnet execution remains latched, and concrete Mainnet resolution still requires `mainnet-write`.
+Classic resolution, pending authority, atomic canonical begin and header assembly support checked protected Testnet in both builds. Mainnet context construction still requires `mainnet-write`, and public protected Testnet execution remains latched. Soroban and message execution remain concrete Mainnet paths.
+The checked rebuild entries derive profile, actual passphrase and policy scope from one context. MCP reuses its catch-up account and prepared fee, then clips only the deadline before obtaining one final-byte witness. Canonical begin compares the supplied unsigned-text digest with pending authority before any durable write. Authenticated intent inspection and witness anchors are available in both builds; neither grants authority independently.
+Canonical toolset commits select the routed commit and preparation floors plus the `stellar_toolset_invoke` floor, and pass the same observed view to the outer evaluation.
 With a floor source, singleton binding refuses a restricted request; composed binding requires a successfully checked MCP payment restriction.
 Locked mint admission and resolver no-floor returns require the restriction binding and its end to be both present or both absent.
 A half-set restriction refuses with `account.unread` before any reservation or grant is persisted, including when no balance floor applies.

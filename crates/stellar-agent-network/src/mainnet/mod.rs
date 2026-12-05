@@ -45,7 +45,6 @@ pub mod digest;
 pub(crate) mod fixtures;
 pub mod holds;
 pub mod message;
-#[cfg(feature = "mainnet-write")]
 pub(crate) mod mint;
 pub(crate) mod refusal;
 pub mod resolve;

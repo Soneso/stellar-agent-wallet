@@ -756,7 +756,7 @@ fn check_invocation_binding(
 /// [`ToolsetRuntimeError::BindingMismatch`] when the binding names another
 /// profile or chain, [`ToolsetRuntimeError::GrantInvocationMismatch`] when
 /// the requirements or any invocation field differ, `CoordinationUnavailable`, `CoordinationBusy`, `GrantChanged`,
-/// `GrantExpired`, [`ToolsetRuntimeError::Io`] for an unavailable clock, and
+/// `GrantExpired`, [`ToolsetRuntimeError::Clock`] for an unavailable clock, and
 /// the binding, install, manifest, capability, amount, and store errors of
 /// [`resolve_toolset_sign_payment_gated`].
 pub fn acquire_toolset_grant_lease(
@@ -764,8 +764,7 @@ pub fn acquire_toolset_grant_lease(
     params: &GrantRecheckParams<'_>,
 ) -> Result<ToolsetGrantLease, ToolsetRuntimeError> {
     acquire_lease_with_clock(expected, params, &mut || {
-        stellar_agent_core::timefmt::now_unix_ms()
-            .map_err(|_| ToolsetRuntimeError::Io("clock_unavailable".to_owned()))
+        stellar_agent_core::timefmt::now_unix_ms().map_err(ToolsetRuntimeError::Clock)
     })
 }
 
@@ -3889,6 +3888,55 @@ attestation_version = 3
             fixture.dir.path().to_str().unwrap(),
         ] {
             assert!(!rendered.contains(hidden), "{rendered}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "test-helpers")]
+    #[serial_test::serial]
+    fn public_lease_clock_failures_keep_the_cause_and_release_locks() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use stellar_agent_core::timefmt::{MockClock, test_clock};
+        use stellar_agent_core::wallet::WalletLifecycleError;
+
+        let (_storage, fixture, token) = leased_fixture();
+        let before = tree(fixture.dir.path());
+        for failing in [1, 2] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&reads);
+            let clock = test_clock::install(Arc::new(MockClock::new(move || {
+                if counted.fetch_add(1, Ordering::SeqCst) + 1 == failing {
+                    Err(WalletLifecycleError::ClockError {
+                        detail: "scripted clock failure".to_owned(),
+                        source: None,
+                    })
+                } else {
+                    Ok(GatedGrantFixture::NOW_MS)
+                }
+            })));
+            let error = acquire_toolset_grant_lease(&token, &fixture.recheck_params()).unwrap_err();
+            drop(clock);
+            assert!(
+                matches!(
+                    &error,
+                    ToolsetRuntimeError::Clock(WalletLifecycleError::ClockError { detail, .. })
+                        if detail == "scripted clock failure"
+                ),
+                "{error:?}"
+            );
+            assert_eq!(error.to_string(), "toolset.io_error: clock_unavailable");
+            assert_eq!(
+                std::error::Error::source(&error).map(ToString::to_string),
+                Some("wallet clock error: scripted clock failure".to_owned())
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), failing);
+            assert_eq!(tree(fixture.dir.path()), before);
+            assert_eq!(fixture.approval_count(), 0);
+            drop(ToolsetGrantStore::open(fixture.grants_path(), 0).unwrap());
+            drop(stellar_agent_toolsets_install::lock_toolsets(fixture.dir.path()).unwrap());
         }
     }
 

@@ -1,0 +1,2 @@
+- MCP `stellar_pay_commit` actions of `stellar_toolset_invoke` return `wallet.clock_error` when either grant lease clock read fails, preserving the original diagnostic without signing, sending, acquiring a lease, or consuming the nonce.
+- Toolset grant lease acquisition and recheck return `ToolsetRuntimeError::Clock` with the clock error for an unreadable clock; its Display stays `toolset.io_error: clock_unavailable`.

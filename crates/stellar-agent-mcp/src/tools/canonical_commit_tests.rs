@@ -1975,8 +1975,26 @@ async fn a_first_rebuild_at_the_authority_end_rebuilds_under_it() {
         let end_ms = evaluated_ms + 600_000;
         let _wallet_clock = frozen_wallet_clock(evaluated_ms);
         let _clock = move_mainnet_clock(&run, end_ms - 120_000);
+        run.oracle_control.clear();
         let result = run.commit_with(nonce_free(&run)).await;
         assert_eq!(result["ok"], true, "{tool:?}: {result}");
+        // The fixture's create-account value is below the cross-check
+        // threshold, so that commit takes no witness at all; every other tool
+        // takes exactly one, over the final clipped envelope.
+        let (status, witnesses) = if tool == Tool::CreateAccount {
+            ("not_required", 0)
+        } else {
+            ("passed", 1)
+        };
+        assert_eq!(
+            result["data"]["cross_check"]["status"], status,
+            "{tool:?}: {result}"
+        );
+        assert_eq!(
+            run.oracle_control.count("getLedgerEntries"),
+            witnesses,
+            "{tool:?}: only the final clipped envelope is witnessed"
+        );
         let records = authorizations(&run.f);
         assert_eq!(
             records[0]["policy_authority"]["governing_until_ms"], end_ms,
@@ -2862,7 +2880,7 @@ async fn mcp_canonical_rebuild_ready_last_observation_unready_counterexample() {
             run.oracle_control.clear();
 
             // Mutate source sequence on every source account read while keeping it valid,
-            // and trip readiness right after rebuild's source read (the 2nd source read),
+            // and trip readiness after the catch-up source read reused by rebuilding,
             // before the final pre-sign readiness check in submission_record.
             let source_reads = Arc::new(AtomicUsize::new(0));
             let base_entries = fixture_entries(&run.f);
@@ -2894,7 +2912,7 @@ async fn mcp_canonical_rebuild_ready_last_observation_unready_counterexample() {
                     }
                     *oracle_control.entries.lock().unwrap() = Some(updated.clone());
                     *control.entries.lock().unwrap() = Some(updated);
-                    if n == 2 {
+                    if n == 1 {
                         match mode {
                             "unhealthy" => control.unhealthy.store(true, Ordering::SeqCst),
                             "stale" => control.stale_close_age_secs.store(120, Ordering::SeqCst),
@@ -2909,8 +2927,8 @@ async fn mcp_canonical_rebuild_ready_last_observation_unready_counterexample() {
                 assert_eq!(result["ok"], true, "{tool:?} ready control: {result}");
                 assert_eq!(run.control.count("sendTransaction"), 1, "{tool:?}");
                 assert!(
-                    source_reads.load(Ordering::SeqCst) >= 3,
-                    "{tool:?}: outer + rebuild + resolver reads"
+                    source_reads.load(Ordering::SeqCst) >= 2,
+                    "{tool:?}: catch-up + resolver reads"
                 );
                 continue;
             }
@@ -2919,10 +2937,10 @@ async fn mcp_canonical_rebuild_ready_last_observation_unready_counterexample() {
                 result["error"]["code"], "network.endpoint_not_ready",
                 "{tool:?} {mode}: {result}"
             );
-            // Outer source_view (1) + rebuild_canonical (2) happened; final resolver (3) did NOT.
+            // The catch-up source view was reused; the final resolver did not read.
             assert_eq!(
                 source_reads.load(Ordering::SeqCst),
-                2,
+                1,
                 "{tool:?} {mode}: no final-resolver account read after late readiness refusal (methods: {:?})",
                 run.control.methods()
             );
@@ -3234,5 +3252,444 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
             1,
             "ttl={ttl_secs}s sent once"
         );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn canonical_pay_prepare_clock_failure_is_business_wallet_clock_error() {
+    use super::common::tests::mainnet::{classic_policy, mount_rpc, routed_fixture_with};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // The canonical Mainnet `stellar_pay` preparation makes six primary RPCs;
+    // the last is the destination's memo read. After it, the wall clock is read
+    // first by `PayPreparation::assemble` for the protected deadline, then by
+    // the canonical preparation's deadline cap. Failing only the second read
+    // reaches the cap clock with assembly already succeeded.
+    const RPCS: usize = 6;
+    const CAP_READ: usize = 1;
+    for fail in [false, true] {
+        let primary = wiremock::MockServer::start().await;
+        let oracle = wiremock::MockServer::start().await;
+        let f = routed_fixture_with(|raw| classic_policy(&raw), |_| {}, &primary, &oracle);
+        let control = mount_rpc(&f, &primary).await;
+        let oracle_control = mount_rpc(&f, &oracle).await;
+        let args = Tool::Pay.prepare_args(&f);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let armed_at = Arc::new(AtomicUsize::new(usize::MAX));
+        let rpcs = Arc::new(AtomicUsize::new(0));
+        {
+            let (reads, armed_at, rpcs) =
+                (Arc::clone(&reads), Arc::clone(&armed_at), Arc::clone(&rpcs));
+            control.on_request(move |_method| {
+                if rpcs.fetch_add(1, Ordering::SeqCst) + 1 == RPCS {
+                    armed_at.store(reads.load(Ordering::SeqCst), Ordering::SeqCst);
+                }
+            });
+        }
+        let clock_reads = Arc::clone(&reads);
+        let clock_armed = Arc::clone(&armed_at);
+        // The override is thread-local: it reaches this handler's reads and
+        // leaves the RPC responders' clocks alone.
+        let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || {
+                let n = clock_reads.fetch_add(1, Ordering::SeqCst);
+                let armed = clock_armed.load(Ordering::SeqCst);
+                if fail && armed != usize::MAX && n == armed + CAP_READ {
+                    return Err(
+                        stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                            detail: "cap clock unavailable".to_owned(),
+                            source: None,
+                        },
+                    );
+                }
+                let since = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap();
+                Ok(u64::try_from(since.as_millis()).unwrap())
+            }),
+        ));
+        let answer = Tool::Pay.prepare_result(&f.server, &args).await;
+        assert!(
+            answer.is_ok(),
+            "fail={fail}: a tool result, not a protocol error: {answer:?}"
+        );
+        let result = wire(&answer.unwrap());
+        assert_eq!(
+            control.count("getLedgerEntries"),
+            3,
+            "fail={fail}: {result}"
+        );
+        assert_eq!(rpcs.load(Ordering::SeqCst), RPCS, "fail={fail}: {result}");
+        let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
+        let record = OperationStatus::new(&f.server.window_store, f.server.security_profile())
+            .view(&id)
+            .unwrap();
+        if !fail {
+            assert_eq!(result["ok"], true, "control: {result}");
+            assert_eq!(record.unwrap().slot_kind, SlotKind::Canonical, "control");
+            continue;
+        }
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["error"]["code"], "wallet.clock_error", "{result}");
+        let armed = armed_at.load(Ordering::SeqCst);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            armed + CAP_READ + 1,
+            "the failing cap read is the last clock read: {result}"
+        );
+        assert!(record.is_none(), "no record opens: {record:?}");
+        assert!(
+            f.server.prepared_payments.lock().await.is_empty(),
+            "no prepared publication"
+        );
+        assert_eq!(f.seed_reads.load(Ordering::SeqCst), 0, "no signer read");
+        assert_eq!(control.count("sendTransaction"), 0, "no send");
+        assert!(oracle_control.methods().is_empty(), "no oracle read");
+    }
+}
+
+/// A canonical record whose stored intent names another policy digest refuses
+/// at the record lookup, after the identity probe and before the rebuild's
+/// readiness and account reads: zero `getHealth`, `getLedgers` and
+/// `getLedgerEntries` calls, no oracle call, no signer read and no write.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_commit_under_a_stale_policy_digest_reads_nothing() {
+    use stellar_agent_core::approval::{ClassicIntent, IntentBase};
+    use stellar_agent_network::operation_entry::{self, OpenedEntry};
+    use stellar_agent_network::policy_state::{IntentSlot, OpenRequest};
+    for tool in Tool::ALL {
+        let run = ClassicRun::new(tool).await;
+        let stored = stored_intent(&run);
+        let base = stored.base();
+        let stale = ClassicIntent::new(
+            IntentBase::new(
+                base.chain_id().to_owned(),
+                base.source().to_owned(),
+                [9; 32],
+                base.fee_bound_stroops(),
+                base.memo().clone(),
+            )
+            .unwrap(),
+            stored.payload().clone(),
+        )
+        .unwrap();
+        assert_ne!(
+            stale.base().policy_digest(),
+            stored.base().policy_digest(),
+            "{tool:?}: the stored digest is stale"
+        );
+        let view = view(&run);
+        let fresh = super::common::tests::fresh_business_id();
+        let request = OpenRequest {
+            business_id: Some(BusinessId::parse(&fresh).unwrap()),
+            tool: view.tool.unwrap(),
+            kind: view.kind.unwrap(),
+            intent: IntentSlot::Canonical {
+                intent_digest: *stale.digest().as_bytes(),
+                intent: serde_json::to_value(&stale).unwrap(),
+            },
+            envelope_xdr: Some(run.args["envelope_xdr"].as_str().unwrap().to_owned()),
+            prepared_decision: None,
+            rule_ttl_ms: None,
+        };
+        let opened = run
+            .f
+            .server
+            .operation_step(|recorder| operation_entry::open_classic(recorder, &request))
+            .unwrap();
+        assert!(matches!(opened, OpenedEntry::Resume(_)), "{opened:?}");
+        let before = super::common::tests::mainnet::ledger(&run.f);
+        let mut args = nonce_free(&run);
+        args["business_id"] = json!(fresh);
+        let result = run.commit_with(args).await;
+        assert_eq!(result["ok"], false, "{tool:?}: {result}");
+        assert_eq!(
+            result["error"]["code"], "operation.business_id_conflict",
+            "{tool:?}: {result}"
+        );
+        assert_eq!(
+            run.control.count("getNetwork"),
+            1,
+            "{tool:?}: the identity probe precedes the lookup: {:?}",
+            run.control.methods()
+        );
+        for method in ["getHealth", "getLedgers", "getLedgerEntries"] {
+            assert_eq!(
+                run.control.count(method),
+                0,
+                "{tool:?}: no {method} before the stale intent refuses: {:?}",
+                run.control.methods()
+            );
+        }
+        assert!(
+            run.oracle_control.methods().is_empty(),
+            "{tool:?}: no oracle read: {:?}",
+            run.oracle_control.methods()
+        );
+        assert_eq!(run.seed_reads(), 0, "{tool:?}: zero signer reads");
+        assert!(authorizations(&run.f).is_empty(), "{tool:?}: no mint");
+        assert_eq!(
+            super::common::tests::mainnet::ledger(&run.f),
+            before,
+            "{tool:?}: no write"
+        );
+    }
+}
+
+/// The publication, audit and authority barriers keep their place on every
+/// direct canonical commit the rebuild changed: a dropped consent row refuses
+/// `approval.consent_undelivered` naming the row, an unavailable audit chain
+/// key refuses `audit.chain_key_unavailable`, both before any signing-key
+/// read, send or mint, while the delivered control signs once; a consumed
+/// authority never signs again.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_mint_preserves_delivery_readiness_and_entry_order() {
+    use stellar_agent_network::mainnet::MainnetConsumer;
+    use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    for tool in Tool::ALL {
+        let consumer = match tool {
+            Tool::Pay => MainnetConsumer::McpPay,
+            Tool::CreateAccount => MainnetConsumer::McpCreateAccount,
+            Tool::Claim => MainnetConsumer::McpClaim,
+            Tool::Trustline => MainnetConsumer::McpTrustline,
+        };
+        let kind = stellar_agent_network::mainnet::resolve::classic_consumer_tools(consumer)
+            .unwrap()
+            .approved_kind;
+        for dropped in [true, false] {
+            let run = ClassicRun::unconsented(tool).await;
+            let row = run.canonical_delivery_fixture(true, dropped).unwrap();
+            let name = run.f.server.profile_name_for_approval();
+            let _enforced = ConsentEvidenceEnforcementGuard::new(&name, kind);
+            let result = run.commit_with(nonce_free(&run)).await;
+            if dropped {
+                assert_eq!(
+                    result["error"]["code"], "approval.consent_undelivered",
+                    "{tool:?}: {result}"
+                );
+                assert!(
+                    result["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!(
+                            "generation {}, row {}",
+                            row.generation(),
+                            row.sequence()
+                        )),
+                    "{tool:?}: {result}"
+                );
+                assert_eq!(run.seed_reads(), 0, "{tool:?}: dropped signs nothing");
+                assert!(
+                    run.control.sent().is_empty(),
+                    "{tool:?}: dropped sends nothing"
+                );
+                assert!(
+                    authorizations(&run.f).is_empty(),
+                    "{tool:?}: dropped mints nothing"
+                );
+            } else {
+                assert_eq!(result["ok"], true, "{tool:?}: delivered: {result}");
+                assert_eq!(run.control.count("sendTransaction"), 1, "{tool:?}");
+            }
+        }
+        // The envelope route keeps the same delivery barrier for an
+        // inbox-attested envelope approval.
+        let run = ClassicRun::unconsented(tool)
+            .await
+            .envelope_route_unconsented();
+        let reference = run.delivery_fixture(true, true).unwrap();
+        let name = run.f.server.profile_name_for_approval();
+        let enforced = ConsentEvidenceEnforcementGuard::new(&name, kind);
+        let result = run.commit().await;
+        assert_eq!(
+            result["error"]["code"], "approval.consent_undelivered",
+            "{tool:?} envelope: {result}"
+        );
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!(
+                    "generation {}, row {}",
+                    reference.generation(),
+                    reference.sequence()
+                )),
+            "{tool:?} envelope: {result}"
+        );
+        assert_eq!(run.seed_reads(), 0, "{tool:?} envelope: signs nothing");
+        assert!(
+            run.control.sent().is_empty(),
+            "{tool:?} envelope: sends nothing"
+        );
+        assert!(
+            authorizations(&run.f).is_empty(),
+            "{tool:?} envelope: mints nothing"
+        );
+        drop(enforced);
+        let run = ClassicRun::new(tool).await;
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("operator");
+        let key = &run.f.server.security_profile().audit_log_hash_chain_key_id;
+        keyring_core::Entry::new(&key.service, &key.account)
+            .unwrap()
+            .delete_credential()
+            .unwrap();
+        let result = run.commit_with(nonce_free(&run)).await;
+        assert_eq!(
+            result["error"]["code"], "audit.chain_key_unavailable",
+            "{tool:?}: {result}"
+        );
+        assert_eq!(run.seed_reads(), 0, "{tool:?}: audit failure signs nothing");
+        assert!(
+            run.control.sent().is_empty(),
+            "{tool:?}: audit failure sends nothing"
+        );
+        assert!(
+            authorizations(&run.f).is_empty(),
+            "{tool:?}: audit failure mints nothing"
+        );
+        let run = ClassicRun::new(tool).await;
+        let first = run.commit_with(nonce_free(&run)).await;
+        assert_eq!(first["ok"], true, "{tool:?}: {first}");
+        let seeds = run.seed_reads();
+        let minted = authorizations(&run.f).len();
+        let again = run.commit_with(nonce_free(&run)).await;
+        assert_eq!(again["data"]["status"], "replayed", "{tool:?}: {again}");
+        assert_eq!(
+            again["data"]["operation"]["state"], "sent_outcome_unknown",
+            "{tool:?}: {again}"
+        );
+        assert_eq!(
+            run.seed_reads(),
+            seeds,
+            "{tool:?}: a consumed authority signs nothing"
+        );
+        assert!(
+            run.control.sent().is_empty(),
+            "{tool:?}: a consumed authority sends nothing"
+        );
+        assert_eq!(
+            authorizations(&run.f).len(),
+            minted,
+            "{tool:?}: no second mint"
+        );
+    }
+}
+
+/// The remaining publication, audit-time and order barriers of a direct
+/// canonical commit: unusable consent evidence, a recorded audit time ahead
+/// of the wallet clock, a decision time past the approval's end, and a
+/// readiness failure paired with a source-read failure. Each refuses with its
+/// predecessor's code before any signing-key read, send or mint.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_mint_fault_barriers_precede_signing() {
+    use stellar_agent_network::mainnet::MainnetConsumer;
+    use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    for tool in Tool::ALL {
+        let consumer = match tool {
+            Tool::Pay => MainnetConsumer::McpPay,
+            Tool::CreateAccount => MainnetConsumer::McpCreateAccount,
+            Tool::Claim => MainnetConsumer::McpClaim,
+            Tool::Trustline => MainnetConsumer::McpTrustline,
+        };
+        let kind = stellar_agent_network::mainnet::resolve::classic_consumer_tools(consumer)
+            .unwrap()
+            .approved_kind;
+        for case in ["orphan", "future_audit", "past_end", "ready_before_source"] {
+            let run = if case == "orphan" {
+                ClassicRun::unconsented(tool).await
+            } else {
+                ClassicRun::new(tool).await
+            };
+            let name = run.f.server.profile_name_for_approval();
+            let mut guards = Vec::new();
+            let mut clocks = Vec::new();
+            let mut mainnet_clocks = Vec::new();
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            match case {
+                "orphan" => {
+                    run.canonical_delivery_fixture(true, false).unwrap();
+                    guards.push(ConsentEvidenceEnforcementGuard::new(&name, kind));
+                    let profile = run.f.server.security_profile();
+                    for suffix in [".outbox.evidence.0", ".outbox.evidence.1"] {
+                        let mut path = profile.audit_log_path.as_os_str().to_os_string();
+                        path.push(suffix);
+                        std::fs::write(std::path::PathBuf::from(path), b"invalid image").unwrap();
+                    }
+                }
+                "future_audit" => clocks.push(frozen_wallet_clock(now - 3_600_000)),
+                "past_end" => {
+                    clocks.push(frozen_wallet_clock(now + 700_000));
+                    mainnet_clocks.push(move_mainnet_clock(&run, now + 700_000));
+                }
+                "ready_before_source" => {
+                    run.control
+                        .unhealthy
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    *run.control.refused_key.lock().unwrap() = Some((
+                        stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(
+                            run.f.envelope.source(),
+                        ),
+                        500,
+                    ));
+                }
+                _ => unreachable!(),
+            }
+            let result = run.commit_with(nonce_free(&run)).await;
+            match case {
+                "orphan" => assert_eq!(
+                    result["error"]["code"], "audit.outbox_evidence_unusable",
+                    "{tool:?} {case}: {result}"
+                ),
+                // Consent recorded after the wallet clock's instant is not
+                // yet valid evidence.
+                "future_audit" => assert_eq!(
+                    result["error"]["code"], "policy.approval_required",
+                    "{tool:?} {case}: {result}"
+                ),
+                // The record expired with its approval; the commit answers
+                // the stored state and renews nothing.
+                "past_end" => {
+                    assert_eq!(result["data"]["status"], "replayed", "{tool:?}: {result}");
+                    assert_eq!(
+                        result["data"]["operation"]["state"], "expired",
+                        "{tool:?}: {result}"
+                    );
+                    assert_eq!(result["data"]["next"], "none", "{tool:?}: {result}");
+                }
+                // Readiness precedes the source read.
+                "ready_before_source" => assert_eq!(
+                    result["error"]["code"], "network.endpoint_not_ready",
+                    "{tool:?} {case}: {result}"
+                ),
+                _ => unreachable!(),
+            }
+            assert_eq!(run.seed_reads(), 0, "{tool:?} {case}: no signer read");
+            assert!(
+                run.control.sent().is_empty(),
+                "{tool:?} {case}: nothing sent"
+            );
+            assert!(
+                authorizations(&run.f).is_empty(),
+                "{tool:?} {case}: no mint"
+            );
+            drop(mainnet_clocks);
+            drop(clocks);
+            drop(guards);
+        }
     }
 }

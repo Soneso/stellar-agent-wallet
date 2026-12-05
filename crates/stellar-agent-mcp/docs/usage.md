@@ -275,7 +275,9 @@ percentile, an explicit `fee` argument, or the profile's
 
 ## stellar_pay_commit
 
-Commit step: verifies the nonce, re-builds the Payment envelope for divergence check, signs via the profile keyring, and submits the transaction. A mainnet commit of an intent stored under `business_id` needs no `nonce`, `expires_at_unix_ms` or `envelope_xdr`: it rebuilds the envelope from that intent with a fresh sequence and deadline at the fee per operation of the prepared envelope, and verifies no nonce. A payment through a toolset keeps the three fields. Configured mainnet writes require a feature-enabled build and per-action authorization. Before the nonce is burned, the tool establishes which network the RPC endpoint actually serves and refuses a mismatch, so a wrongly-configured endpoint does not consume the nonce. The submit layer then verifies every signature on the envelope against the network the endpoint reported.
+Commit step: checks the retained transaction, signs via the profile keyring, and submits it. A direct Mainnet canonical commit under `business_id` needs no preparation nonce, expiry or envelope. A canonical toolset continuation rebuilds with a fresh sequence and bounded deadline at the stored prepared fee, keeping the original envelope, nonce and expiry as proof. Exact-envelope commits retain byte equality. Configured mainnet writes require a feature-enabled build and per-action authorization. Before the nonce is burned, the tool establishes which network the RPC endpoint actually serves and refuses a mismatch. The submit layer verifies every signature against that network.
+
+Canonical commits obtain one witness over the final rebuilt envelope. A witness or final cap, margin or grant refusal before nonce consumption leaves the original nonce usable; a later resolver or revalidation failure after consumption leaves it spent even if nothing is signed.
 
 **Arguments:**
 - `chain_id` (string, required): CAIP-2 chain identifier.
@@ -288,9 +290,9 @@ Commit step: verifies the nonce, re-builds the Payment envelope for divergence c
 - `asset` (string, required): Asset descriptor (same as simulate).
 - `memo_text` / `memo_id` / `memo_hash_hex` / `memo_return_hex` (optional, same as simulate).
 - `business_id` (string, required on `stellar:mainnet`): The business id the simulate step named. Another id refuses with `operation.business_id_mismatch`.
-- `nonce` (string): Base64 nonce from the simulate step. Required except on a mainnet commit of an intent stored under `business_id`.
-- `expires_at_unix_ms` (number): Expiry from the simulate step. Required as `nonce` is.
-- `envelope_xdr` (string): Base64 envelope from the simulate step. Required as `nonce` is.
+- `nonce` (string): Required except for a direct Mainnet canonical commit under `business_id`; a canonical toolset continuation authenticates the original preparation nonce.
+- `expires_at_unix_ms` (number): Required with `nonce` and retains the original preparation expiry on a canonical toolset continuation.
+- `envelope_xdr` (string): Required with `nonce`; on a canonical toolset continuation it is the original preparation envelope authenticated as proof, while the rebuilt envelope is signed.
 - `approval_nonce` (string, optional): Approval nonce from the simulate step's `approval` block. Required, with `approval_attestation`, when the simulate step reported that approval is required.
 - `approval_attestation` (string, optional): URL-safe base64 attestation that `stellar-agent approve` writes after the operator confirms.
 

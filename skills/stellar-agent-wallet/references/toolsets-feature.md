@@ -321,6 +321,10 @@ Its fresh deadline ends strictly before authority, retained execution and grant
 expiry, within 120 seconds of rebuilding and with more than 30 seconds to send.
 The grant lease spans nonce consumption, final resolution and submission.
 Final resolution independently checks intent, exact grant facts and grant expiry.
+The commit reuses the catch-up source account and obtains one witness over the
+final rebuilt bytes. A witness or final cap, margin or grant refusal before
+nonce consumption leaves the original nonce usable. A later resolver or
+revalidation failure after consumption leaves it spent even if nothing is signed.
 
 Legacy envelope-only records retain their original bound and byte equality.
 A sendable legacy record can still commit; it receives no intent conversion.
@@ -535,4 +539,5 @@ stellar-agent toolsets uninstall balance-reporter
 | `toolset.grant_invocation_mismatch` | The invocation or the protection requirements differ from the ones the grant was verified for. Invoke again to resolve under the current ones. |
 | `toolset.grant_changed` | The installation changed, or the grant was revoked, replaced, or no longer verifies. |
 | `toolset.grant_expired` | The clock reads at or after the grant's stored expiry. |
+| `wallet.clock_error` | Either payment commit lease clock read fails. No lease is returned, nonce consumed, transaction signed, or transaction sent. |
 | `toolsets.install_failed` | CLI `toolsets install` refused; the detail is in `error.message`. |

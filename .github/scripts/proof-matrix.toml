@@ -94,6 +94,17 @@
 # Dispatch snapshots and runtime activation retain their pending delivery cells below.
 #
 # Actual-chain library evidence, separate from the public-route cells below, in both builds:
+# Shared classic resolution, canonical identity, deadline and atomic-attempt references.
+# These library tests do not activate public protected-Testnet execution or close
+# public delivery, signer, single-use, audit or floor cells below.
+# stellar-agent-network / lib / mainnet::resolve::final_tests::classic_resolution_mints_for_checked_chain (both; transport fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve::final_tests::canonical_begin_mints_one_attempt_atomically_on_both_chains (both; transport fixture requires loopback)
+# stellar-agent-network / lib / operation_entry::tests::canonical_rebuild_uses_checked_identity_and_fresh_facts (both)
+# stellar-agent-network / lib / operation_entry::tests::claim_rebuild_requires_witnessed_intent_equality (both; transport fixture requires loopback)
+# stellar-agent-network / lib / operation_entry::tests::rebuild_reads_after_consent_and_rebinds_oracle (both; transport fixture requires loopback)
+# stellar-agent-network / lib / policy_state::store::tests::submission_anchor_requires_the_checked_subject (both)
+# stellar-agent-network / lib / mainnet::resolve::deadline_tests::canonical_deadlines_are_strict_and_do_not_saturate (both)
+# stellar-agent-network / lib / operation_entry::tests::canonical_deadlines_are_strict_and_do_not_saturate (both)
 # Checked accounting and store evidence; these tests do not activate public Testnet execution.
 # stellar-agent-network / lib / mainnet::resolve::accounting_tests::checked_resolver_accounting_is_available_on_both_chains (both)
 # stellar-agent-network / lib / mainnet::resolve::accounting_tests::restricted_resolution_binds_inner_and_outer_floors (both)

@@ -583,13 +583,12 @@ async fn authorize_and_submit_inner(
         _ => None,
     };
     let (rebuilt, post_consent_report) = match &canonical {
-        Some((handle, intent, inputs)) => {
-            let rebuilt = rebuild_canonical(CanonicalRebuildRequest {
-                profile,
-                network: &context.network_context(),
+        Some((handle, _intent, inputs)) => {
+            let request = CanonicalRebuildRequest {
+                policy: &policy.verified,
                 client,
                 deadline: stellar_agent_network::operational::readiness_deadline(),
-                intent,
+                intent: handle.intent(),
                 fee_choice: inputs.fee_choice,
                 default_fee_per_op_stroops: inputs.default_fee_per_op_stroops,
                 default_fee_source: inputs.default_fee_source.clone(),
@@ -608,9 +607,10 @@ async fn authorize_and_submit_inner(
                     }
                 }
                 .min(handle.execution_expires_at_ms().unwrap_or(u64::MAX)),
-            })
-            .await
-            .map_err(|e| refused(PipelineStep::Resolver, &e, "", verb, None))?;
+            };
+            let rebuilt = rebuild_canonical(context, &request)
+                .await
+                .map_err(|e| refused(PipelineStep::Resolver, &e, "", verb, None))?;
             let report = rebuilt.report.clone();
             (Some(rebuilt), report)
         }

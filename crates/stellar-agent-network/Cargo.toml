@@ -160,6 +160,7 @@ ledger-apdu = "=0.10.0"
 # Keyring integration tests share a process-global default store; #[serial]
 # serialises them so parallel runs do not race on the global state.
 serial_test = { workspace = true }
+trybuild = { workspace = true }
 
 [[test]]
 name = "network_test_helpers"

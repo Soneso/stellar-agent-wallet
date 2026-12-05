@@ -25,6 +25,8 @@ use stellar_agent_core::{
 };
 use stellar_agent_test_support::webauthn::fixture_authenticator;
 
+include!("resolve_canonical_fold_tests.rs");
+
 fn checked(f: &MainnetConsentFixture) -> CheckedWriteContext<Testnet> {
     NetworkContext::testnet_write(
         f.profile(),
@@ -1402,110 +1404,1434 @@ async fn testnet_server(
 async fn run_classic_shared_checks(
     req: TxSignRequest<'_, Testnet>,
 ) -> Result<(), MainnetAuthorizationError> {
-    use stellar_agent_core::{
-        approval::store::governing_ttl_ms,
-        asset_id::CanonicalAsset,
-        cross_check::CrossCheckValue,
-        envelope_decode::{MemoKind, decode_authoritative_args, payment_memo_shape},
-        error::FeeSource,
-        policy::PolicyEngine as _,
-    };
-    use stellar_xdr::{ReadXdr as _, TransactionEnvelope};
-    let now = crate::clock::now_ms()
-        .map_err(|_| MainnetAuthorizationError::Refused(P::ClockUnavailable))?;
-    let deadline = tokio::time::Instant::now() + req.probe_deadline;
-    let body = policy_body(req.context, req.policy, req.enablement)?;
-    let (identity, tools) = OperationContext::classic(req.context, req.consumer)?;
-    assert_eq!(Some(tools), classic_consumer_tools(req.consumer));
-    let envelope = TransactionEnvelope::from_xdr_base64(
-        req.unsigned_envelope_xdr,
-        stellar_agent_xdr_limits::untrusted_decode_limits(req.unsigned_envelope_xdr.len()),
-    )
-    .map_err(|_| MainnetAuthorizationError::Refused(P::EnvelopeShape))?;
-    let TransactionEnvelope::Tx(tx) = &envelope else {
-        return Err(MainnetAuthorizationError::Refused(P::EnvelopeShape));
-    };
-    let args = decode_authoritative_args(req.unsigned_envelope_xdr, tools.decoder_tool)
-        .map_err(|_| MainnetAuthorizationError::Refused(P::EnvelopeShape))?;
-    assert!(tx.signatures.is_empty());
-    check_classic_deadline(&tx.tx.cond, now).map_err(MainnetAuthorizationError::Refused)?;
-    let _endpoint = endpoint(req.context, req.client, deadline, req.enablement).await?;
-    let hash =
-        crate::submit::compute_local_tx_hash_hex(&envelope, req.context.network_passphrase())
-            .map_err(|_| MainnetAuthorizationError::Refused(P::EnvelopeShape))?;
-    let tx_hash = stellar_agent_core::hex::decode_hex32(&hash)
-        .map_err(|_| MainnetAuthorizationError::Refused(P::EnvelopeShape))?;
-    let identity = identity.classic_source(
-        &tx.tx.source_account,
-        args["source"].as_str(),
-        req.signer.public_key(),
-    )?;
-    crate::fees::check_classic_fee_cap_signed(
-        tx.tx.fee,
-        FeeSource::Envelope,
-        req.context.profile(),
-        Some(body.classic_max_fee_per_op_stroops),
-    )
-    .map_err(|_| MainnetAuthorizationError::Refused(P::FeeAboveCap))?;
-    let view = crate::account::fetch_account(req.client, &identity.source, &[])
-        .await
-        .map_err(|_| MainnetAuthorizationError::Refused(P::AccountUnavailable))?;
-    let tool = descriptor(req.context, tools.policy_tool);
-    assert_eq!(tool.name, tools.policy_tool);
-    assert_eq!(tool.chain_id, "stellar:testnet");
-    let engine = req.policy.engine();
-    let adapter = crate::policy_view::AccountViewAdapter::new(&view);
-    let evaluation = engine
-        .evaluate_full(
-            &tool,
-            &args,
-            req.context.profile(),
-            Some(&adapter),
-            None,
-            None,
-            None,
-            None,
-            now,
+    resolve_tx_sign(req).await.map(|_| ())
+}
+
+/// Genuine signed-policy resolution, witness production and atomic canonical
+/// mint on protected Testnet, including every classic consumer.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn classic_resolution_mints_for_checked_chain() {
+    classic_checked_chains(false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn classic_credit_and_muxed_resolution_mints_for_checked_chain() {
+    let testnet = classic_checked_cases(ClassicCaseMatrix::Assets, Caip2::Testnet, |f| {
+        Ok(checked(f))
+    })
+    .await;
+    assert_eq!(
+        testnet, 16,
+        "pay credit G/M, native M and credit claim, both consumers and routes"
+    );
+    let mainnet = classic_checked_cases(ClassicCaseMatrix::Assets, Caip2::Mainnet, |f| {
+        NetworkContext::mainnet_write(
+            f.profile(),
+            &ResolvedProfileName::from_flag(f.name()),
+            &f.home().join("profiles"),
+            MainnetEndpointFlags::default(),
         )
-        .map_err(|error| engine_refusal(&error))?;
-    assert_eq!(evaluation.rule_ordinal, Some(0));
-    check_evaluation(&engine, &evaluation, req.authority, &adapter)?;
-    let rule_ttl_ms = governing_ttl_ms(&evaluation);
-    let asset = CanonicalAsset::parse_payment_asset(args["asset"].as_str().unwrap_or(""))
-        .map_err(|_| MainnetAuthorizationError::Refused(P::EnvelopeShape))?;
-    let amount = args["amount_stroops"]
-        .as_str()
-        .and_then(|value| value.parse::<i128>().ok())
-        .ok_or(MainnetAuthorizationError::Refused(P::EnvelopeShape))?;
-    let shape = payment_memo_shape(req.unsigned_envelope_xdr, tools.decoder_tool)
-        .map_err(|_| MainnetAuthorizationError::Refused(P::EnvelopeShape))?;
-    let memo = shape.memo == MemoKind::None && !shape.destination_muxed;
-    witness(
-        req.context,
-        body,
-        CrossCheckValue::Amount {
-            asset: &asset,
-            base_units: amount,
+    })
+    .await;
+    assert_eq!(
+        mainnet,
+        if stellar_agent_core::build_info::MAINNET_WRITE {
+            16
+        } else {
+            0
+        }
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_begin_mints_one_attempt_atomically_on_both_chains() {
+    classic_checked_chains(true).await;
+}
+
+/// The header, witness anchor and lineage of a genuinely minted classic
+/// authorization bind the rebuilt bytes, on protected Testnet in both builds
+/// and on Mainnet with `mainnet-write`.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn classic_mint_header_anchor_and_lineage_bind_rebuilt_bytes() {
+    assert!(header_anchor_cases(Caip2::Testnet, |f| Ok(checked(f))).await);
+    let mainnet = header_anchor_cases(Caip2::Mainnet, |f| {
+        NetworkContext::mainnet_write(
+            f.profile(),
+            &ResolvedProfileName::from_flag(f.name()),
+            &f.home().join("profiles"),
+            MainnetEndpointFlags::default(),
+        )
+    })
+    .await;
+    assert_eq!(mainnet, stellar_agent_core::build_info::MAINNET_WRITE);
+}
+
+/// Runs every header, anchor, lineage and inspection case on `chain`, and
+/// returns whether the chain's context could be built.
+async fn header_anchor_cases<C: CheckedChain + Send + Sync>(
+    chain: Caip2,
+    context_for: impl Fn(
+        &MainnetConsentFixture,
+    ) -> Result<CheckedWriteContext<C>, stellar_agent_core::error::WalletError>,
+) -> bool {
+    use crate::operation_entry::{begin_canonical_attempt, intent_envelope, next_attempt_link};
+    let tag = if chain == Caip2::Testnet { "t" } else { "m" };
+    let case = match ClassicCase::new(
+        &format!("header-{tag}"),
+        chain,
+        MainnetConsumer::CliPay,
+        &context_for,
+    )
+    .await
+    {
+        Ok(case) => case,
+        Err(error) => {
+            assert_eq!(chain, Caip2::Mainnet);
+            assert_eq!(error.code(), "network.mainnet_write_forbidden");
+            return false;
+        }
+    };
+    let passphrase = case.context.network_passphrase().to_owned();
+    let sequence = case.account.sequence_number;
+    let max_time = case.rebuilt.max_time_s;
+    let bytes = |intent: &stellar_agent_core::approval::ClassicIntent, sequence, fee| {
+        intent_envelope(intent, &passphrase, sequence, fee, max_time).unwrap()
+    };
+    let stored = || std::fs::read(case.store.path()).ok();
+    let before = stored();
+    // Independent changes to one bound input each refuse before any mint.
+    let other_fee = bytes(&case.intent, sequence, 101);
+    let other_fee_witness = case.witness(&other_fee).await;
+    let foreign_intent = stellar_agent_core::approval::ClassicIntent::new(
+        stellar_agent_core::approval::IntentBase::new(
+            chain.caip2_str().into(),
+            case.source.destination().into(),
+            case.policy.digest(),
+            500,
+            stellar_agent_core::approval::MemoFact::None,
+        )
+        .unwrap(),
+        stellar_agent_core::approval::IntentPayload::Pay {
+            destination: case.source.source().into(),
+            asset: stellar_agent_core::approval::IntentAsset::Native,
+            amount_stroops: 10,
         },
-        memo,
-        tx_hash,
-        req.witness,
-    )?;
-    let digest = approval_subject_classic(req.unsigned_envelope_xdr);
-    final_checks(
-        req.context,
-        req.policy,
-        req.authority,
-        digest,
-        tools.approved_kind,
-        rule_ttl_ms,
-        &req.audit,
-        req.signer,
-        now,
-        req.store,
-        req.operation,
-    )?;
-    enablement_agreement(req.context, body, req.enablement)
+    )
+    .unwrap();
+    let foreign_source = bytes(&foreign_intent, sequence, 100);
+    // The witness producer refuses a stale sequence itself, so this case
+    // keeps the rebuilt bytes' witness; the resolver checks the source's
+    // sequence before the witness.
+    let stale = bytes(&case.intent, sequence - 1, 100);
+    let fee_payer = consumer_signer(&case.f, EnrolledRole::FeePayer);
+    let other_network = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+            stellar_agent_test_support::signed_envelope::get_network_result(
+                if chain == Caip2::Testnet {
+                    Caip2::Mainnet
+                } else {
+                    Caip2::Testnet
+                }
+                .network_passphrase(),
+            ),
+        ))
+        .mount(&other_network)
+        .await;
+    let other_client = crate::StellarRpcClient::new(&other_network.uri()).unwrap();
+    // The witness producer itself refuses bytes whose sequence is not the
+    // source's successor, so stale bytes never carry a witness of their own.
+    assert!(matches!(
+        crate::cross_check::obtain_classic_witness_bound(
+            case.context.profile(),
+            &case.context.network_context(),
+            stellar_agent_core::cross_check::CrossCheckValue::Amount {
+                asset: &stellar_agent_core::asset_id::CanonicalAsset::Native,
+                base_units: 10,
+            },
+            case.inputs.clone(),
+            &stale,
+            &stellar_agent_core::cross_check::ThresholdSet::from_profile(case.f.profile()),
+            case.tools.policy_tool,
+        )
+        .await,
+        Err(stellar_agent_core::error::WalletError::Network(
+            stellar_agent_core::error::NetworkError::WitnessUnavailable { .. }
+        ))
+    ));
+    for (label, expected) in [
+        ("hash", P::WitnessSubject),
+        ("source", P::SourceAccount),
+        ("sequence", P::WitnessSubject),
+        ("endpoint", P::EndpointNotMainnet),
+        ("signer", P::SignerRoleMismatch),
+        ("witness_absent", P::WitnessRequired),
+        ("witness_other_bytes", P::WitnessSubject),
+    ] {
+        let mut request = case.request(None);
+        match label {
+            "hash" => request.unsigned_envelope_xdr = &other_fee,
+            "source" => request.unsigned_envelope_xdr = &foreign_source,
+            "sequence" => request.unsigned_envelope_xdr = &stale,
+            "endpoint" => request.client = &other_client,
+            "signer" => request.signer = &fee_payer,
+            "witness_absent" => request.witness = None,
+            "witness_other_bytes" => request.witness = other_fee_witness.witness(),
+            _ => unreachable!(),
+        }
+        refused(resolve_tx_sign(request).await, expected);
+        assert_eq!(stored(), before, "{label}: no write");
+    }
+    // Lineage: the ordinary route refuses a canonical record, and the
+    // canonical route refuses a request without its operation, both before
+    // any write.
+    let handle = case.open("header-lineage");
+    let opened = stored();
+    refused(
+        resolve_tx_sign(case.request(Some(next_attempt_link(&handle)))).await,
+        P::IntentMismatch,
+    );
+    assert_eq!(stored(), opened, "ordinary_on_canonical: no write");
+    refused(
+        resolve_canonical_tx_sign(case.request(None)).await,
+        P::IntentMismatch,
+    );
+    assert_eq!(stored(), opened, "canonical_without_operation: no write");
+    // A canonical link naming a later attempt than the record's next one
+    // resolves without writing, then refuses at the public begin with the
+    // lineage refusal and leaves the store byte for byte unchanged. The link
+    // naming the next attempt then begins attempt 1 and its header names it.
+    let mut skipped = next_attempt_link(&handle);
+    skipped.attempt_index += 1;
+    let pending = resolve_canonical_tx_sign(case.request(Some(skipped)))
+        .await
+        .unwrap();
+    assert_eq!(stored(), opened, "skipped index: resolution writes nothing");
+    let writer = audit(&case.f).writer().clone();
+    let error = begin_canonical_attempt(
+        &writer,
+        "skipped",
+        &handle,
+        &case.rebuilt.unsigned_envelope_b64,
+        pending,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.code(),
+        "network.mainnet_authorization_refused",
+        "{error:?}"
+    );
+    assert_eq!(stored(), opened, "skipped index: no write");
+    let pending = resolve_canonical_tx_sign(case.request(Some(next_attempt_link(&handle))))
+        .await
+        .unwrap();
+    let (attempt, auth) = begin_canonical_attempt(
+        &writer,
+        "next",
+        &handle,
+        &case.rebuilt.unsigned_envelope_b64,
+        pending,
+    )
+    .unwrap();
+    assert_eq!(attempt.attempt_index, 1);
+    assert_eq!(auth.header.operation, Some(next_attempt_link(&handle)));
+    let crate::policy_state::DomainBinding::Transaction {
+        tx_hash: held_tx_hash,
+        ..
+    } = &auth.payload.binding
+    else {
+        panic!("transaction")
+    };
+    let held_tx_hash = *held_tx_hash;
+    // Muxed operation source of the same key: the ordinary route compares
+    // the key; the canonical matcher requires the exact stored G source.
+    let muxed_bytes = |case: &ClassicCase<C>| {
+        use stellar_xdr::{ReadXdr as _, WriteXdr as _};
+        let mut envelope = stellar_xdr::TransactionEnvelope::from_xdr_base64(
+            &case.rebuilt.unsigned_envelope_b64,
+            stellar_xdr::Limits::none(),
+        )
+        .unwrap();
+        let stellar_xdr::TransactionEnvelope::Tx(tx) = &mut envelope else {
+            panic!("v1 envelope")
+        };
+        let mut operations = tx.tx.operations.to_vec();
+        operations[0].source_account = Some(stellar_xdr::MuxedAccount::MuxedEd25519(
+            stellar_xdr::MuxedAccountMed25519 {
+                id: 7,
+                ed25519: stellar_xdr::Uint256(case.agent.public_key()),
+            },
+        ));
+        tx.tx.operations = operations.try_into().unwrap();
+        envelope.to_xdr_base64(stellar_xdr::Limits::none()).unwrap()
+    };
+    let muxed = muxed_bytes(&case);
+    let muxed_witness = case.witness(&muxed).await;
+    // Attempt 1 holds this source and sequence, so checked pair admission
+    // refuses another mint on it, naming the holder, before any write. The
+    // ordinary route mints these bytes in a fresh case below.
+    let before_held = stored();
+    let mut request = case.request(None);
+    request.unsigned_envelope_xdr = &muxed;
+    request.witness = muxed_witness.witness();
+    let held = resolve_tx_sign(request).await;
+    assert!(
+        matches!(
+            held,
+            Err(MainnetAuthorizationError::DuplicateSequence { tx_hash }) if tx_hash == held_tx_hash
+        ),
+        "{held:?}"
+    );
+    assert_eq!(stored(), before_held, "held pair: no write");
+    let muxed_handle = case.open("header-muxed");
+    let before_muxed = stored();
+    let mut request = case.request(Some(next_attempt_link(&muxed_handle)));
+    request.unsigned_envelope_xdr = &muxed;
+    request.witness = muxed_witness.witness();
+    refused(
+        resolve_canonical_tx_sign(request).await,
+        P::IntentDivergence,
+    );
+    assert_eq!(stored(), before_muxed, "muxed canonical: no write");
+    // Inspection is authenticated data and read-only, even when its read
+    // prunes lifecycle state in memory a day later.
+    let status = crate::policy_state::OperationStatus::new(&case.store, case.f.profile());
+    let image = stored();
+    case._clock.set(case.now + 86_400_000);
+    let (slot, predecessor, execution_end) =
+        status.intent_for_resolution(muxed_handle.id()).unwrap();
+    assert_eq!(slot, case.slot);
+    assert_eq!(predecessor, None);
+    assert_eq!(execution_end, None);
+    assert_eq!(stored(), image, "inspection writes nothing");
+    case._clock.set(case.now);
+    let inspect_refused = |store: &PersistedWindowStore,
+                           profile: &stellar_agent_core::profile::schema::Profile,
+                           expected: &str| {
+        let error = crate::policy_state::OperationStatus::new(store, profile)
+            .intent_for_resolution(muxed_handle.id())
+            .unwrap_err();
+        assert!(format!("{error:?}").contains(expected), "{error:?}");
+    };
+    let absent = PersistedWindowStore::at_path(case.f.home().join("absent-window"));
+    inspect_refused(&absent, case.f.profile(), "MissingFileWithGeneration");
+    let mut corrupt_bytes = image.clone().unwrap();
+    let last = corrupt_bytes.len() - 2;
+    corrupt_bytes[last] ^= 1;
+    let corrupt_path = case.f.home().join("corrupt-window");
+    std::fs::write(&corrupt_path, &corrupt_bytes).unwrap();
+    let corrupt = PersistedWindowStore::at_path(corrupt_path);
+    inspect_refused(&corrupt, case.f.profile(), "HmacInvalid");
+    let mut other_profile = case.f.profile().clone();
+    other_profile.policy_owner_key_id =
+        stellar_agent_core::profile::schema::KeyringEntryRef::default_owner_key("other-profile");
+    inspect_refused(&case.store, &other_profile, "Malformed");
+    let other_chain = if chain == Caip2::Testnet {
+        Caip2::Mainnet
+    } else {
+        Caip2::Testnet
+    };
+    let foreign_profile = |profile: &stellar_agent_core::profile::schema::Profile| {
+        let mut foreign = profile.clone();
+        foreign.chain_id = other_chain;
+        foreign.network_passphrase = other_chain.network_passphrase().to_owned();
+        foreign
+    };
+    inspect_refused(
+        &case.store,
+        &foreign_profile(case.f.profile()),
+        "ChainMismatch",
+    );
+    assert_eq!(stored(), image, "refused inspections write nothing");
+    // Witness anchors: only a witness bound to the transaction hash with a
+    // positive ledger anchors, under the checked chain scope and the minted
+    // issue time.
+    {
+        use crate::cross_check::CrossCheckWitness;
+        use crate::policy_state::{ChainScope, SubmissionAnchor};
+        let witness = case.rebuilt.cross_check.witness().unwrap();
+        let subject = witness.subject().unwrap();
+        let scope = ChainScope::for_chain(chain);
+        let anchor = SubmissionAnchor::from_witness(scope, witness, subject, case.now).unwrap();
+        let anchor = serde_json::to_value(anchor).unwrap();
+        assert_eq!(anchor["chain_scope"], serde_json::to_value(scope).unwrap());
+        assert_eq!(anchor["subject"], serde_json::to_value(subject).unwrap());
+        assert_eq!(anchor["ledger"], witness.oracle_ledger());
+        assert_eq!(anchor["observed_at_ms"], case.now);
+        assert_eq!(anchor["witness_authority"], witness.authority());
+        assert_eq!(
+            anchor["witness_binding"],
+            serde_json::to_value(witness.fact_digest()).unwrap()
+        );
+        let mut other = subject;
+        other[0] ^= 1;
+        assert!(SubmissionAnchor::from_witness(scope, witness, other, case.now).is_none());
+        let unbound = CrossCheckWitness::for_crate_tests(witness.authority(), 100, [1; 32], vec![]);
+        assert!(SubmissionAnchor::from_witness(scope, &unbound, subject, case.now).is_none());
+        let zero = CrossCheckWitness::for_crate_tests(witness.authority(), 0, [1; 32], vec![])
+            .bound_for_crate_tests(subject);
+        assert!(SubmissionAnchor::from_witness(scope, &zero, subject, case.now).is_none());
+        let positive = CrossCheckWitness::for_crate_tests(witness.authority(), 1, [1; 32], vec![])
+            .bound_for_crate_tests(subject);
+        assert!(SubmissionAnchor::from_witness(scope, &positive, subject, case.now).is_some());
+    }
+    drop(case);
+    // The ordinary route mints a same-key muxed operation source and binds
+    // the enrolled G source, in a fresh case whose pair no attempt holds.
+    let muxed_case = ClassicCase::new(
+        &format!("header-muxed-{tag}"),
+        chain,
+        MainnetConsumer::CliPay,
+        &context_for,
+    )
+    .await
+    .unwrap();
+    let muxed = muxed_bytes(&muxed_case);
+    let muxed_witness = muxed_case.witness(&muxed).await;
+    let mut request = muxed_case.request(None);
+    request.unsigned_envelope_xdr = &muxed;
+    request.witness = muxed_witness.witness();
+    let auth = resolve_tx_sign(request).await.unwrap();
+    let crate::policy_state::DomainBinding::Transaction { source, .. } = &auth.payload.binding
+    else {
+        panic!("transaction")
+    };
+    assert_eq!(
+        source,
+        muxed_case.source.source(),
+        "the enrolled G source binds"
+    );
+    drop(auth);
+    drop(muxed_case);
+    // Wrong-chain store: a fresh case's window, stamped first by a consistent
+    // profile of the other network under the same keyring entry, refuses
+    // resolution and stays byte for byte unchanged.
+    let chain_case = ClassicCase::new(
+        &format!("header-chain-{tag}"),
+        chain,
+        MainnetConsumer::CliPay,
+        &context_for,
+    )
+    .await
+    .unwrap();
+    let foreign = foreign_profile(chain_case.f.profile());
+    let foreign_open =
+        crate::policy_state::OperationRecorder::new(&chain_case.store, &foreign, &mut Rows, "open")
+            .open(&crate::policy_state::OpenRequest {
+                business_id: Some(crate::policy_state::BusinessId::parse("foreign").unwrap()),
+                tool: chain_case.operation_tool,
+                kind: chain_case.kind,
+                intent: crate::operation_entry::envelope_slot(
+                    &[9; 32],
+                    &chain_case.rebuilt.unsigned_envelope_b64,
+                    chain_case.rebuilt.max_time_s,
+                ),
+                envelope_xdr: Some(chain_case.rebuilt.unsigned_envelope_b64.clone()),
+                prepared_decision: None,
+                rule_ttl_ms: None,
+            });
+    let foreign_handle = foreign_open.unwrap();
+    let crate::policy_state::OpenOutcome::New(foreign_handle) = foreign_handle else {
+        panic!("new foreign operation")
+    };
+    let foreign_before = std::fs::read(chain_case.store.path()).ok();
+    assert!(foreign_before.is_some(), "the foreign window exists");
+    // The window is stamped with the other network: the foreign profile
+    // reads it, the case's own profile refuses it.
+    assert!(
+        crate::policy_state::OperationStatus::new(&chain_case.store, &foreign)
+            .intent_for_resolution(foreign_handle.id())
+            .is_ok()
+    );
+    let error =
+        crate::policy_state::OperationStatus::new(&chain_case.store, chain_case.f.profile())
+            .intent_for_resolution(foreign_handle.id())
+            .unwrap_err();
+    assert!(format!("{error:?}").contains("ChainMismatch"), "{error:?}");
+    // The resolver's store mapper renders the store's chain refusal as
+    // `StoreUnavailable` (the brief leaves that residual, A08).
+    refused(
+        resolve_tx_sign(chain_case.request(None)).await,
+        P::StoreUnavailable,
+    );
+    assert_eq!(
+        std::fs::read(chain_case.store.path()).ok(),
+        foreign_before,
+        "wrong-chain store: no write"
+    );
+    true
+}
+
+/// A canonical claim's checked rebuild compares the stored intent with the
+/// claimable balance its one final witness observed (the claim fix's
+/// comparison), on protected Testnet in both builds and on Mainnet with
+/// `mainnet-write`. With the oracle and the witness inputs agreeing on another
+/// amount while the primary still serves the stored one, the rebuild refuses
+/// `simulation.divergence`, so nothing resolves, mints, signs or sends. The
+/// complete-evidence control resolves and begins.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_claim_rebuild_matches_witnessed_balance() {
+    assert!(claim_witness_cases(Caip2::Testnet, |f| Ok(checked(f))).await);
+    let mainnet = claim_witness_cases(Caip2::Mainnet, |f| {
+        NetworkContext::mainnet_write(
+            f.profile(),
+            &ResolvedProfileName::from_flag(f.name()),
+            &f.home().join("profiles"),
+            MainnetEndpointFlags::default(),
+        )
+    })
+    .await;
+    assert_eq!(mainnet, stellar_agent_core::build_info::MAINNET_WRITE);
+}
+
+async fn claim_witness_cases<C: CheckedChain + Send + Sync>(
+    chain: Caip2,
+    context_for: impl Fn(
+        &MainnetConsentFixture,
+    ) -> Result<CheckedWriteContext<C>, stellar_agent_core::error::WalletError>,
+) -> bool {
+    use crate::operation_entry::{begin_canonical_attempt, next_attempt_link};
+    let tag = if chain == Caip2::Testnet { "t" } else { "m" };
+    let case = match ClassicCase::new_with(
+        &format!("claim-ok-{tag}"),
+        chain,
+        MainnetConsumer::McpClaim,
+        &context_for,
+        None,
+    )
+    .await
+    {
+        Ok(case) => case,
+        Err(error) => {
+            assert_eq!(chain, Caip2::Mainnet);
+            assert_eq!(error.code(), "network.mainnet_write_forbidden");
+            return false;
+        }
+    };
+    let witness = case.rebuilt.cross_check.witness().unwrap();
+    assert!(
+        witness.subject().is_some(),
+        "the claim witness binds the bytes"
+    );
+    let handle = case.open("claim-control");
+    let pending = resolve_canonical_tx_sign(case.request(Some(next_attempt_link(&handle))))
+        .await
+        .unwrap();
+    let writer = audit(&case.f).writer().clone();
+    let (attempt, _auth) = begin_canonical_attempt(
+        &writer,
+        "claim",
+        &handle,
+        &case.rebuilt.unsigned_envelope_b64,
+        pending,
+    )
+    .unwrap();
+    assert_eq!(attempt.attempt_index, 1);
+    drop(case);
+    let result = ClassicCase::new_with(
+        &format!("claim-div-{tag}"),
+        chain,
+        MainnetConsumer::McpClaim,
+        &context_for,
+        Some(11),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "the witnessed balance differs from the stored intent: the rebuild refuses"
+    );
+    let error = result.err().unwrap();
+    assert_eq!(error.code(), "simulation.divergence", "{error:?}");
+    true
+}
+
+async fn classic_checked_chains(contend: bool) {
+    // Eight consumers; the ordinary pass runs each ordinary and canonical case,
+    // the contended pass each canonical case.
+    let per_chain = if contend { 8 } else { 16 };
+    let testnet = classic_checked_cases(contend, Caip2::Testnet, |f| Ok(checked(f))).await;
+    assert_eq!(testnet, per_chain, "every Testnet case ran");
+    let mainnet = classic_checked_cases(contend, Caip2::Mainnet, |f| {
+        NetworkContext::mainnet_write(
+            f.profile(),
+            &ResolvedProfileName::from_flag(f.name()),
+            &f.home().join("profiles"),
+            MainnetEndpointFlags::default(),
+        )
+    })
+    .await;
+    // Network's mainnet-write enables core's, so core's build marker names
+    // the feature state without a new cfg in this crate.
+    let expected = if stellar_agent_core::build_info::MAINNET_WRITE {
+        per_chain
+    } else {
+        0
+    };
+    assert_eq!(mainnet, expected, "every Mainnet case ran");
+}
+
+/// One genuine classic case on `chain` for `consumer`: a protected profile
+/// under its own name, a signed policy allowing the consumer's tool, its
+/// enablement and enrolled agent signer, mock primary and oracle endpoints
+/// that serve the source account and a claimable balance, and the checked
+/// rebuild of the consumer's stored intent with its witness and its policy
+/// authority. The wall clock is fixed while the case lives.
+struct ClassicCase<C: CheckedChain> {
+    f: MainnetConsentFixture,
+    consumer: MainnetConsumer,
+    tools: ClassicConsumerTools,
+    context: CheckedWriteContext<C>,
+    policy: VerifiedPolicy,
+    enablement: EnablementRecord,
+    agent: EnrolledSigner,
+    now: u64,
+    _clock: crate::clock::TestClockGuard,
+    source: stellar_agent_test_support::signed_envelope::SignedTestEnvelope,
+    /// The endpoints serve the case while it lives.
+    _primary: wiremock::MockServer,
+    _oracle: wiremock::MockServer,
+    client: crate::StellarRpcClient,
+    account: crate::account::AccountView,
+    intent: stellar_agent_core::approval::ClassicIntent,
+    slot: crate::policy_state::IntentSlot,
+    kind: crate::policy_state::OperationKind,
+    operation_tool: crate::policy_state::OperationTool,
+    rebuilt: crate::operation_entry::CanonicalRebuild,
+    inputs: crate::cross_check::ClassicInputs,
+    authority: MainnetAuthority<'static>,
+    store: PersistedWindowStore,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClassicCaseOptions {
+    oracle_claim_amount: Option<i64>,
+    credit: bool,
+    muxed: bool,
+}
+
+impl From<Option<i64>> for ClassicCaseOptions {
+    fn from(oracle_claim_amount: Option<i64>) -> Self {
+        Self {
+            oracle_claim_amount,
+            ..Self::default()
+        }
+    }
+}
+
+enum ClassicCaseMatrix {
+    Standard(bool),
+    Assets,
+}
+
+impl From<bool> for ClassicCaseMatrix {
+    fn from(contend: bool) -> Self {
+        Self::Standard(contend)
+    }
+}
+
+impl<C: CheckedChain> ClassicCase<C> {
+    /// Builds the case, or returns the context refusal of `context_for`.
+    async fn new(
+        name: &str,
+        chain: Caip2,
+        consumer: MainnetConsumer,
+        context_for: impl Fn(
+            &MainnetConsentFixture,
+        )
+            -> Result<CheckedWriteContext<C>, stellar_agent_core::error::WalletError>,
+    ) -> Result<Self, stellar_agent_core::error::WalletError> {
+        Self::new_with(name, chain, consumer, context_for, None).await
+    }
+
+    /// [`Self::new`], where `oracle_claim_amount`, when `Some`, is the amount
+    /// of the claimable balance the oracle serves and the witness inputs
+    /// observe, while the primary keeps the stored intent's amount. Returns
+    /// the context refusal or the checked rebuild's refusal.
+    /// Options also select an issued asset and a payment destination with muxed ID 42.
+    async fn new_with(
+        name: &str,
+        chain: Caip2,
+        consumer: MainnetConsumer,
+        context_for: impl Fn(
+            &MainnetConsentFixture,
+        )
+            -> Result<CheckedWriteContext<C>, stellar_agent_core::error::WalletError>,
+        options: impl Into<ClassicCaseOptions>,
+    ) -> Result<Self, stellar_agent_core::error::WalletError> {
+        let ClassicCaseOptions {
+            oracle_claim_amount,
+            credit,
+            muxed,
+        } = options.into();
+        use crate::cross_check::*;
+        use crate::operation_entry::*;
+        use crate::policy_state::*;
+        use MainnetConsumer::*;
+        use stellar_agent_core::approval::{
+            ClassicIntent, IntentAsset, IntentBase, IntentPayload, MemoFact,
+        };
+        use stellar_agent_core::mainnet::decision::{
+            EvaluationScope, MainnetEvaluationRequest, evaluate_mainnet,
+        };
+        use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
+        use stellar_xdr::{Limits, WriteXdr as _};
+        let destination = SignedTestEnvelope::builder(CONSUMER_SIGNER_SEED)
+            .unsigned()
+            .build();
+        let f = MainnetConsentFixture::with_profile(name, |p| {
+            if chain == Caip2::Testnet {
+                consumer_protect(name, p);
+            } else {
+                p.mcp_signer_default.account =
+                    stellar_agent_test_support::signed_envelope::account_id_for_seed(
+                        CONSUMER_SIGNER_SEED,
+                    );
+            }
+            p.cross_check_threshold_stroops = 0;
+            if credit {
+                p.cross_check_thresholds =
+                    stellar_agent_core::cross_check::CrossCheckThresholds::new(
+                        std::collections::BTreeMap::from([(
+                            stellar_agent_core::asset_id::CanonicalAsset::classic(
+                                "USD",
+                                destination.destination(),
+                            )
+                            .unwrap(),
+                            1,
+                        )]),
+                    )
+                    .unwrap();
+            }
+        });
+        let context = context_for(&f)?;
+        let tools = classic_consumer_tools(consumer).unwrap();
+        let mut document = f
+            .policy_body(2, &[&fixture_authenticator()])
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        let mut rules = toml_edit::ArrayOfTables::new();
+        let template = match consumer {
+            CliClaim | McpClaim => 1,
+            CliTrustline | McpTrustline => 2,
+            _ => 0,
+        };
+        let mut rule = document["rules"]
+            .as_array_of_tables()
+            .unwrap()
+            .get(template)
+            .unwrap()
+            .clone();
+        rule["match"]["tool"] = toml_edit::value(tools.policy_tool);
+        rule["decision"] = toml_edit::value("allow");
+        rule.remove("ttl_secs");
+        rules.push(rule);
+        document["rules"] = toml_edit::Item::ArrayOfTables(rules);
+        if credit {
+            document["mainnet"]["cross_check_thresholds"]
+                [&format!("USD:{}", destination.destination())] = toml_edit::value("1");
+        }
+        let mut body = document
+            .to_string()
+            .replace(
+                stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+                destination.destination(),
+            )
+            .replace(
+                stellar_agent_core::approval::mainnet_fixtures::TRUSTLINE_ISSUER,
+                destination.destination(),
+            );
+        if credit && matches!(consumer, CliPay | McpPay) {
+            body = body.replace(
+                "\"native\"",
+                &format!("\"USD:{}\"", destination.destination()),
+            );
+        }
+        let pay_destination = if muxed {
+            stellar_strkey::ed25519::MuxedAccount {
+                ed25519: stellar_strkey::ed25519::PublicKey::from_string(destination.destination())
+                    .unwrap()
+                    .0,
+                id: 42,
+            }
+            .to_string()
+            .as_str()
+            .to_owned()
+        } else {
+            destination.destination().to_owned()
+        };
+        f.write_signed(&body);
+        let failures = stellar_agent_core::policy::v1::mainnet_minimum::failures(
+            &body.parse().unwrap(),
+            f.profile(),
+            f.name(),
+        );
+        assert!(failures.is_empty(), "{failures:?}");
+        let policy = f.current_policy();
+        let enablement = enabled(&f, &policy, ENABLEMENT_NONCE);
+        let agent = consumer_signer(&f, EnrolledRole::Agent);
+        let now = crate::clock::now_ms().unwrap();
+        let clock = crate::clock::set_now_ms_for_test(now);
+        let source = SignedTestEnvelope::builder(CONSUMER_SIGNER_SEED)
+            .network_passphrase(chain.network_passphrase())
+            .amount_stroops(10)
+            .sequence(2)
+            .unsigned()
+            .build();
+        let claim = stellar_xdr::ClaimableBalanceEntry {
+            balance_id: stellar_xdr::ClaimableBalanceId::ClaimableBalanceIdTypeV0(
+                stellar_xdr::Hash([7; 32]),
+            ),
+            claimants: vec![stellar_xdr::Claimant::ClaimantTypeV0(
+                stellar_xdr::ClaimantV0 {
+                    destination: stellar_xdr::AccountId(
+                        stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(
+                            agent.public_key(),
+                        )),
+                    ),
+                    predicate: stellar_xdr::ClaimPredicate::Unconditional,
+                },
+            )]
+            .try_into()
+            .unwrap(),
+            asset: if credit {
+                stellar_xdr::Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
+                    asset_code: stellar_xdr::AssetCode4(*b"USD\0"),
+                    issuer: stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(
+                        stellar_xdr::Uint256(
+                            stellar_strkey::ed25519::PublicKey::from_string(source.destination())
+                                .unwrap()
+                                .0,
+                        ),
+                    )),
+                })
+            } else {
+                stellar_xdr::Asset::Native
+            },
+            amount: 10,
+            ext: stellar_xdr::ClaimableBalanceEntryExt::V0,
+        };
+        let primary = wiremock::MockServer::start().await;
+        let oracle = wiremock::MockServer::start().await;
+        let observed_claim = stellar_xdr::ClaimableBalanceEntry {
+            amount: oracle_claim_amount.unwrap_or(claim.amount),
+            ..claim.clone()
+        };
+        let ledger_with = |entry: &stellar_xdr::ClaimableBalanceEntry| {
+            let mut ledger = source.ledger_entries_result();
+            ledger["entries"].as_array_mut().unwrap().push(serde_json::json!({
+                "key": stellar_xdr::LedgerKey::ClaimableBalance(stellar_xdr::LedgerKeyClaimableBalance { balance_id: entry.balance_id.clone() }).to_xdr_base64(Limits::none()).unwrap(),
+                "xdr": stellar_xdr::LedgerEntryData::ClaimableBalance(entry.clone()).to_xdr_base64(Limits::none()).unwrap(),
+                "lastModifiedLedgerSeq": 100,
+            }));
+            ledger
+        };
+        for (server, ledger) in [
+            (&primary, ledger_with(&claim)),
+            (&oracle, ledger_with(&observed_claim)),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(move |request: &wiremock::Request| {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    let result = match body["method"].as_str().unwrap() {
+                        "getNetwork" => stellar_agent_test_support::signed_envelope::get_network_result(chain.network_passphrase()),
+                        "getHealth" => serde_json::json!({"status":"healthy", "latestLedger":100, "oldestLedger":1, "ledgerRetentionWindow":99}),
+                        "getLedgers" => serde_json::json!({"latestLedger":100, "latestLedgerCloseTime":(now/1000).to_string(), "oldestLedger":1, "oldestLedgerCloseTime":1, "cursor":"100", "ledgers":[]}),
+                        "getLedgerEntries" => {
+                            let mut result = ledger.clone();
+                            result["entries"].as_array_mut().unwrap().retain(|entry| body["params"]["keys"].as_array().unwrap().contains(&entry["key"]));
+                            result
+                        },
+                        other => panic!("unexpected RPC {other}"),
+                    };
+                    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"jsonrpc":"2.0", "id":body["id"], "result":result}))
+                }).mount(server).await;
+        }
+        let context = context.with_test_transport_routes(&[
+            ("rpc.example.invalid", &primary.uri()),
+            ("oracle.example.invalid", &oracle.uri()),
+        ]);
+        let client = context.primary_client().unwrap();
+        let account = crate::account::fetch_account(&client, source.source(), &[])
+            .await
+            .unwrap();
+        let observation = AccountObservation::from_view(&account).unwrap();
+        let trustline = credit.then(|| {
+            TrustlineObservation::from_entry(
+                source.source(),
+                stellar_agent_core::asset_id::CanonicalAsset::classic("USD", source.destination())
+                    .unwrap(),
+                None,
+            )
+            .unwrap()
+        });
+        let (payload, inputs, kind, operation_tool): (_, ClassicInputs, _, _) = match consumer {
+            CliPay | McpPay => (
+                IntentPayload::Pay {
+                    destination: pay_destination,
+                    asset: if credit {
+                        IntentAsset::Issued {
+                            code: "USD".into(),
+                            issuer: source.destination().into(),
+                        }
+                    } else {
+                        IntentAsset::Native
+                    },
+                    amount_stroops: 10,
+                },
+                PayWitnessInputs {
+                    source: observation,
+                    destination: DestinationObservation::from_view(source.destination(), None),
+                    memo: if muxed {
+                        MemoObservation::NotRead
+                    } else {
+                        MemoObservation::Read(false)
+                    },
+                    trustline,
+                }
+                .into(),
+                OperationKind::Pay,
+                OperationTool::CliPay,
+            ),
+            CliCreateAccount | McpCreateAccount => (
+                IntentPayload::CreateAccount {
+                    destination: source.destination().into(),
+                    starting_balance_stroops: 10,
+                },
+                CreateAccountWitnessInputs {
+                    source: observation,
+                }
+                .into(),
+                OperationKind::CreateAccount,
+                OperationTool::CliAccountsCreate,
+            ),
+            CliClaim | McpClaim => (
+                crate::mainnet::canonical::claim_payload(
+                    &claim.balance_id,
+                    source.source(),
+                    &claim,
+                )
+                .unwrap(),
+                ClaimWitnessInputs {
+                    source: observation,
+                    trustline,
+                    balance: Some(ClaimableBalanceObservation {
+                        balance_id: [7; 32],
+                        entry: Some(observed_claim.clone()),
+                    }),
+                }
+                .into(),
+                OperationKind::Claim,
+                OperationTool::CliClaim,
+            ),
+            CliTrustline | McpTrustline => (
+                IntentPayload::Trustline {
+                    issuer: source.destination().into(),
+                    code: "USD".into(),
+                    limit_stroops: 100,
+                },
+                TrustlineWitnessInputs {
+                    source: observation,
+                    issuer: IssuerObservation::from_view(source.destination(), None),
+                }
+                .into(),
+                OperationKind::Trustline,
+                OperationTool::CliTrustline,
+            ),
+            _ => unreachable!(),
+        };
+        let intent = ClassicIntent::new(
+            IntentBase::new(
+                chain.caip2_str().into(),
+                source.source().into(),
+                policy.digest(),
+                500,
+                MemoFact::None,
+            )
+            .unwrap(),
+            payload,
+        )
+        .unwrap();
+        let slot = IntentSlot::Canonical {
+            intent_digest: *intent.digest().as_bytes(),
+            intent: serde_json::to_value(&intent).unwrap(),
+        };
+        let thresholds = if credit {
+            stellar_agent_core::cross_check::ThresholdSet::from_profile_and_signed(
+                f.profile(),
+                policy.mainnet().unwrap().cross_check_thresholds.as_ref(),
+            )
+        } else {
+            stellar_agent_core::cross_check::ThresholdSet::from_profile(f.profile())
+        };
+        let rebuilt = rebuild_canonical(
+            &context,
+            &CanonicalRebuildRequest {
+                policy: &policy,
+                client: &client,
+                deadline: crate::operational::readiness_deadline(),
+                intent: &slot,
+                fee_choice: crate::fees::ClassicFeeChoice::Explicit(100),
+                default_fee_per_op_stroops: 100,
+                default_fee_source: stellar_agent_core::error::FeeSource::Explicit,
+                fee_cap_stroops: 500,
+                witness_inputs: inputs.clone(),
+                thresholds: &thresholds,
+                tool: tools.policy_tool,
+                authority_end_ms: now + 90_000,
+            },
+        )
+        .await?;
+        let args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+            &rebuilt.unsigned_envelope_b64,
+            tools.decoder_tool,
+        )
+        .unwrap();
+        let decision = evaluate_mainnet(
+            &policy,
+            EvaluationScope::Classic,
+            now,
+            MainnetEvaluationRequest {
+                chain_id: context.chain().caip2_str(),
+                tool: &descriptor(&context, tools.policy_tool),
+                args: &args,
+                profile: context.profile(),
+                value: None,
+                account_view: None,
+                identity_view: None,
+                counterparty_cache: None,
+                sep10_sessions: None,
+                sep45_sessions: None,
+            },
+        )
+        .unwrap();
+        let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
+        let store = PersistedWindowStore::at_path(f.home().join("classic-window"));
+        crate::keyring::load_or_mint_secret_32(&f.profile().policy_window_state_key_id).unwrap();
+        Ok(Self {
+            f,
+            consumer,
+            tools,
+            context,
+            policy,
+            enablement,
+            agent,
+            now,
+            _clock: clock,
+            source,
+            _primary: primary,
+            _oracle: oracle,
+            client,
+            account,
+            intent,
+            slot,
+            kind,
+            operation_tool,
+            rebuilt,
+            inputs,
+            authority,
+            store,
+        })
+    }
+
+    /// A genuine oracle witness bound to `envelope`, over the case's witness
+    /// inputs and the value of its stored intent.
+    async fn witness(&self, envelope: &str) -> crate::cross_check::CrossCheckOutcome {
+        use stellar_agent_core::approval::{IntentAsset, IntentPayload};
+        use stellar_agent_core::cross_check::CrossCheckValue;
+        let native = stellar_agent_core::asset_id::CanonicalAsset::Native;
+        let value = match self.intent.payload() {
+            IntentPayload::Pay {
+                asset: IntentAsset::Native,
+                amount_stroops,
+                ..
+            } => CrossCheckValue::Amount {
+                asset: &native,
+                base_units: i128::from(*amount_stroops),
+            },
+            IntentPayload::CreateAccount {
+                starting_balance_stroops,
+                ..
+            } => CrossCheckValue::Amount {
+                asset: &native,
+                base_units: i128::from(*starting_balance_stroops),
+            },
+            IntentPayload::Trustline { .. } | IntentPayload::Claim { .. } => {
+                CrossCheckValue::Unvalued
+            }
+            other => panic!("no witness value for {other:?}"),
+        };
+        crate::cross_check::obtain_classic_witness_bound(
+            self.context.profile(),
+            &self.context.network_context(),
+            value,
+            self.inputs.clone(),
+            envelope,
+            &stellar_agent_core::cross_check::ThresholdSet::from_profile(self.f.profile()),
+            self.tools.policy_tool,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Opens the canonical operation record of the case's stored intent and
+    /// prepared bytes under `business_id`.
+    fn open(&self, business_id: &str) -> crate::policy_state::OperationHandle {
+        use crate::policy_state::{BusinessId, OpenOutcome, OpenRequest, OperationRecorder};
+        let OpenOutcome::New(handle) =
+            OperationRecorder::new(&self.store, self.f.profile(), &mut Rows, "open")
+                .open(&OpenRequest {
+                    business_id: Some(BusinessId::parse(business_id).unwrap()),
+                    tool: self.operation_tool,
+                    kind: self.kind,
+                    intent: self.slot.clone(),
+                    envelope_xdr: Some(self.rebuilt.unsigned_envelope_b64.clone()),
+                    prepared_decision: None,
+                    rule_ttl_ms: None,
+                })
+                .unwrap()
+        else {
+            panic!("new operation")
+        };
+        handle
+    }
+
+    /// The resolution request of the rebuilt bytes and their witness under
+    /// the case's policy authority, for `operation` when it is `Some`.
+    fn request(
+        &self,
+        operation: Option<crate::policy_state::OperationLink>,
+    ) -> TxSignRequest<'_, C> {
+        TxSignRequest {
+            context: &self.context,
+            consumer: self.consumer,
+            unsigned_envelope_xdr: &self.rebuilt.unsigned_envelope_b64,
+            client: &self.client,
+            probe_deadline: Duration::from_secs(10),
+            witness: self.rebuilt.cross_check.witness(),
+            signer: &self.agent,
+            policy: &self.policy,
+            enablement: &self.enablement,
+            authority: &self.authority,
+            audit: audit(&self.f),
+            store: &self.store,
+            operation,
+            restriction: None,
+            sac_payment_context: None,
+        }
+    }
+}
+
+async fn classic_checked_cases<C: CheckedChain + Send + Sync>(
+    matrix: impl Into<ClassicCaseMatrix>,
+    chain: Caip2,
+    context_for: impl Fn(
+        &MainnetConsentFixture,
+    ) -> Result<CheckedWriteContext<C>, stellar_agent_core::error::WalletError>,
+) -> usize {
+    use crate::operation_entry::*;
+    use crate::policy_state::*;
+    use MainnetConsumer::*;
+
+    let matrix = matrix.into();
+    let contend = matches!(matrix, ClassicCaseMatrix::Standard(true));
+    let consumers = [
+        CliPay,
+        McpPay,
+        CliCreateAccount,
+        McpCreateAccount,
+        CliClaim,
+        McpClaim,
+        CliTrustline,
+        McpTrustline,
+    ];
+    let cases: Vec<_> = match matrix {
+        ClassicCaseMatrix::Standard(_) => consumers
+            .into_iter()
+            .map(|consumer| (consumer, ClassicCaseOptions::default()))
+            .collect(),
+        ClassicCaseMatrix::Assets => [CliPay, McpPay]
+            .into_iter()
+            .flat_map(|consumer| {
+                [(true, false), (true, true), (false, true)].map(|(credit, muxed)| {
+                    (
+                        consumer,
+                        ClassicCaseOptions {
+                            credit,
+                            muxed,
+                            ..ClassicCaseOptions::default()
+                        },
+                    )
+                })
+            })
+            .chain([CliClaim, McpClaim].into_iter().map(|consumer| {
+                (
+                    consumer,
+                    ClassicCaseOptions {
+                        credit: true,
+                        ..ClassicCaseOptions::default()
+                    },
+                )
+            }))
+            .collect(),
+    };
+    let mut cases_run = 0;
+    for (consumer_index, (consumer, options)) in cases.into_iter().enumerate() {
+        for canonical in [false, true] {
+            if contend && !canonical {
+                continue;
+            }
+            // The audit writer registry is process-global and keyed by profile
+            // name, and it refuses a second log path for a cached name. Each
+            // case has its own home, so each case needs its own profile name.
+            let name = format!(
+                "classic-{}-{}-{}{}-{}{}",
+                if chain == Caip2::Testnet { "t" } else { "m" },
+                consumer_index,
+                if canonical { "c" } else { "o" },
+                if contend { "x" } else { "s" },
+                options.credit,
+                options.muxed,
+            );
+            let case =
+                match ClassicCase::new_with(&name, chain, consumer, &context_for, options).await {
+                    Ok(case) => case,
+                    Err(error) => {
+                        assert_eq!(chain, Caip2::Mainnet, "{name}: {error:?}");
+                        assert_eq!(error.code(), "network.mainnet_write_forbidden");
+                        assert_eq!(cases_run, 0, "Mainnet refuses before its first case");
+                        return 0;
+                    }
+                };
+            let ClassicCase {
+                f,
+                context,
+                policy,
+                enablement,
+                agent,
+                source,
+                client,
+                account,
+                intent,
+                rebuilt,
+                store,
+                ..
+            } = &case;
+            let now = case.now;
+            let handle = canonical.then(|| case.open("canonical"));
+            let writer = audit(f).writer().clone();
+            let request = || case.request(handle.as_ref().map(next_attempt_link));
+            let auth = if let Some(handle) = &handle {
+                let before = std::fs::read(store.path()).unwrap();
+                let pending = resolve_canonical_tx_sign(request()).await.unwrap();
+                assert_eq!(
+                    std::fs::read(store.path()).unwrap(),
+                    before,
+                    "resolution does not write"
+                );
+                if contend {
+                    let error = begin_canonical_attempt(
+                        &writer,
+                        "mismatch",
+                        handle,
+                        "different bytes",
+                        pending,
+                    )
+                    .unwrap_err();
+                    assert_eq!(error.code(), "simulation.divergence");
+                    assert_eq!(
+                        std::fs::read(store.path()).unwrap(),
+                        before,
+                        "digest refusal precedes writes"
+                    );
+                    let first = resolve_canonical_tx_sign(request()).await.unwrap();
+                    let second = resolve_canonical_tx_sign(request()).await.unwrap();
+                    let barrier = std::sync::Barrier::new(2);
+                    let outcomes = std::thread::scope(|scope| {
+                        let begin = |pending| {
+                            barrier.wait();
+                            begin_canonical_attempt(
+                                &writer,
+                                "contender",
+                                handle,
+                                &rebuilt.unsigned_envelope_b64,
+                                pending,
+                            )
+                        };
+                        let first = scope.spawn(move || begin(first));
+                        let second = scope.spawn(move || begin(second));
+                        [first.join().unwrap(), second.join().unwrap()]
+                    });
+                    assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
+                    outcomes.into_iter().find_map(Result::ok).unwrap().1
+                } else {
+                    begin_canonical_attempt(
+                        &writer,
+                        "attempt",
+                        handle,
+                        &rebuilt.unsigned_envelope_b64,
+                        pending,
+                    )
+                    .unwrap()
+                    .1
+                }
+            } else {
+                resolve_tx_sign(request()).await.unwrap()
+            };
+            assert_eq!(auth.header.chain, chain);
+            assert_eq!(auth.header.profile, context.profile_name());
+            assert_eq!(
+                auth.header.domain,
+                crate::mainnet::AuthorizationDomain::Transaction
+            );
+            assert_eq!(auth.header.consumer, consumer);
+            assert_eq!(auth.header.policy.sequence, policy.sequence());
+            assert_eq!(auth.header.policy.digest, policy.digest());
+            assert_eq!(auth.header.signer.public_key, agent.public_key());
+            assert_eq!(
+                auth.header.signer.role,
+                crate::mainnet::SignerRole::AgentSigner
+            );
+            let endpoint = auth.header.endpoint.as_ref().unwrap();
+            assert_eq!(endpoint.authority, context.authority());
+            assert_eq!(endpoint.client_id, client.id());
+            assert_eq!(auth.header.audit.profile(), context.profile_name());
+            assert_eq!(auth.header.issued_at_ms, now);
+            assert_eq!(
+                auth.header.operation,
+                handle.as_ref().map(next_attempt_link)
+            );
+            assert_eq!(auth.header.predecessor, None);
+            assert_eq!(
+                auth.header.enablement_nonce_digest,
+                *enablement.nonce_digest()
+            );
+            assert_eq!(
+                auth.header.intent_digest,
+                canonical.then(|| *intent.digest().as_bytes())
+            );
+            let DomainBinding::Transaction {
+                tx_hash,
+                source: bound_source,
+                sequence,
+                unsigned_envelope_sha256,
+                max_time,
+            } = &auth.payload.binding
+            else {
+                panic!("transaction")
+            };
+            assert_eq!(*sequence, account.sequence_number + 1);
+            assert_eq!(*max_time, Some(rebuilt.max_time_s));
+            assert_eq!(bound_source, source.source());
+            let hash_hex = tx_hash
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert_eq!(
+                hash_hex,
+                stellar_agent_test_support::signed_envelope::transaction_hash_hex(
+                    &rebuilt.unsigned_envelope_b64,
+                    chain.network_passphrase()
+                )
+            );
+            let other_chain = if chain == Caip2::Testnet {
+                Caip2::Mainnet
+            } else {
+                Caip2::Testnet
+            };
+            assert_ne!(
+                hash_hex,
+                stellar_agent_test_support::signed_envelope::transaction_hash_hex(
+                    &rebuilt.unsigned_envelope_b64,
+                    other_chain.network_passphrase()
+                )
+            );
+            assert_eq!(
+                *unsigned_envelope_sha256,
+                approval_subject_classic(&rebuilt.unsigned_envelope_b64)
+            );
+            assert_eq!(
+                auth.header.witness_subject,
+                rebuilt.cross_check.witness().map(|_| *tx_hash)
+            );
+            assert_eq!(
+                auth.header.submission_anchor.is_some(),
+                rebuilt.cross_check.witness().is_some()
+            );
+            if let (Some(anchor), Some(witness)) = (
+                &auth.header.submission_anchor,
+                rebuilt.cross_check.witness(),
+            ) {
+                let anchor = serde_json::to_value(anchor).unwrap();
+                assert_eq!(
+                    anchor["chain_scope"],
+                    serde_json::to_value(ChainScope::for_chain(chain)).unwrap()
+                );
+                assert_eq!(anchor["subject"], serde_json::to_value(tx_hash).unwrap());
+                assert_eq!(anchor["ledger"], witness.oracle_ledger());
+                assert_eq!(anchor["observed_at_ms"], auth.header.issued_at_ms);
+                assert_eq!(anchor["witness_authority"], witness.authority());
+                assert_eq!(
+                    anchor["witness_binding"],
+                    serde_json::to_value(witness.fact_digest()).unwrap()
+                );
+            }
+            let stellar_xdr::TransactionEnvelope::Tx(envelope) =
+                <stellar_xdr::TransactionEnvelope as stellar_xdr::ReadXdr>::from_xdr_base64(
+                    &rebuilt.unsigned_envelope_b64,
+                    stellar_xdr::Limits::none(),
+                )
+                .unwrap()
+            else {
+                panic!("{name}: v1 envelope")
+            };
+            if options.credit {
+                // The signed credit threshold of 1 requires a witness, and a
+                // credit action reserves only the native fee.
+                assert!(rebuilt.cross_check.witness().is_some(), "{name}: witness");
+                assert_eq!(auth.header.witness_subject, Some(*tx_hash), "{name}");
+                let stored: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(store.path()).unwrap()[32..]).unwrap();
+                let authorizations = stored["authorizations"].as_array().unwrap();
+                assert_eq!(authorizations.len(), 1, "{name}");
+                let reservation = &authorizations[0]["native_reservation"];
+                assert_eq!(reservation["debit_stroops"], 0, "{name}: {reservation}");
+                assert_eq!(
+                    reservation["fee_stroops"],
+                    i64::from(envelope.tx.fee),
+                    "{name}: {reservation}"
+                );
+            }
+            if options.muxed {
+                let stellar_xdr::OperationBody::Payment(payment) = &envelope.tx.operations[0].body
+                else {
+                    panic!("{name}: payment")
+                };
+                let stellar_xdr::MuxedAccount::MuxedEd25519(destination) = &payment.destination
+                else {
+                    panic!("{name}: muxed destination {:?}", payment.destination)
+                };
+                assert_eq!(destination.id, 42, "{name}");
+            }
+            assert!(auth.header.expires_at_ms <= now + 90_000);
+            cases_run += 1;
+        }
+    }
+    cases_run
 }
 
 fn run_message_shared_checks(

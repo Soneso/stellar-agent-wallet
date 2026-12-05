@@ -21,6 +21,7 @@ use thiserror::Error;
 /// | [`ToolsetRuntimeError::ToolNotAllowed`] | (d) | Tool excluded by toolset's `allowed_tools` narrowing. |
 /// | [`ToolsetRuntimeError::ToolsetNotInstalled`] | pre-check | Toolset name has no pin record. |
 /// | [`ToolsetRuntimeError::Io`] | pre-check | I/O error reading the pin. |
+/// | [`ToolsetRuntimeError::Clock`] | grant recheck | The clock cannot be read. |
 /// | [`ToolsetRuntimeError::ContentDigestMismatch`] | pre-check | On-disk `TOOLSET.md` hash differs from install-time digest. |
 /// | [`ToolsetRuntimeError::PinUnverifiable`] | pre-check | The install record does not verify under the installation's pin key. |
 #[derive(Debug, Error)]
@@ -80,6 +81,14 @@ pub enum ToolsetRuntimeError {
     /// Pre-check: an I/O error occurred while reading the pin record.
     #[error("toolset.io_error: {0}")]
     Io(String),
+
+    /// Grant recheck: the clock cannot be read. Consumers can render the
+    /// original error through their typed wallet error channel.
+    /// Its Display is the library clock result
+    /// `toolset.io_error: clock_unavailable`; the source carries the clock
+    /// error.
+    #[error("toolset.io_error: clock_unavailable")]
+    Clock(#[source] stellar_agent_core::wallet::WalletLifecycleError),
 
     /// Pre-check: the on-disk `TOOLSET.md` SHA-256 digest does not match the
     /// digest recorded in the pin at install time.
@@ -232,11 +241,12 @@ pub enum ToolsetRuntimeError {
 mod tests {
     use super::*;
 
-    // All variants must produce distinct Display output so wire-code matching is
-    // unambiguous. When adding a new variant, add it to this list.
+    // Representative diagnostics stay distinct. Clock and an `Io` holding
+    // `clock_unavailable` share a Display; consumers distinguish them by
+    // variant.
 
     #[test]
-    fn all_variants_have_distinct_display() {
+    fn representative_variants_have_distinct_display() {
         let variants = [
             ToolsetRuntimeError::UnknownToolsetAction,
             ToolsetRuntimeError::CapabilityNotDeclared {
@@ -249,6 +259,12 @@ mod tests {
             },
             ToolsetRuntimeError::ToolsetNotInstalled,
             ToolsetRuntimeError::Io("disk error".to_owned()),
+            ToolsetRuntimeError::Clock(
+                stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                    detail: "scripted clock failure".to_owned(),
+                    source: None,
+                },
+            ),
             ToolsetRuntimeError::ContentDigestMismatch {
                 name: "test-toolset".to_owned(),
             },

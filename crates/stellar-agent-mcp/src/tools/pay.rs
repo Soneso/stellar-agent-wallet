@@ -1800,6 +1800,8 @@ impl WalletServer {
                     Ok(interval) => interval,
                     Err(error) => return error.into_result(),
                 };
+                // An unreadable clock is the business refusal
+                // `wallet.clock_error`; nothing is stored yet.
                 let now_ms = match stellar_agent_network::clock::now_ms() {
                     Ok(now_ms) => now_ms,
                     Err(error) => return Ok(ledger_err_result(&error)),

@@ -3990,6 +3990,15 @@ impl Session<'_> {
                 linked.id
             }
             AttemptAuthorization::Mint(mint) => {
+                // The authority was resolved for the attempt its link names;
+                // a link naming another attempt than the next one refuses
+                // with the lineage refusal under the held lock, after the
+                // attempt-state checks and before this step changes anything.
+                if mint.operation.is_some_and(|supplied| supplied != link) {
+                    return Err(WindowStoreError::AuthorizationRefused {
+                        precondition: MainnetPrecondition::PredecessorMismatch,
+                    });
+                }
                 if successor {
                     same_policy_as_predecessor(
                         &self.wire,
@@ -4022,7 +4031,9 @@ impl Session<'_> {
                     );
                 }
                 let mut mint = (**mint).clone();
-                mint.operation = Some(link);
+                // A supplied link equals the next attempt (checked above) and
+                // is never rewritten; an absent link takes the next attempt.
+                mint.operation.get_or_insert(link);
                 let record = &records(&self.wire)[index];
                 let mut expires = self
                     .mint_expires
@@ -7274,7 +7285,6 @@ impl<'a> OperationStatus<'a> {
     /// The retained slot, the latest attempt's authorization and the
     /// record's execution end once an authority stands, for resolver
     /// inspection.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn intent_for_resolution(
         &self,
         id: OperationId,
@@ -8180,6 +8190,7 @@ pub(crate) mod tests {
     mod projection;
     mod provenance;
     include!("operations_canonical_tests.rs");
+    include!("operations_canonical_fold_tests.rs");
     mod preparation_tests;
 
     #[test]

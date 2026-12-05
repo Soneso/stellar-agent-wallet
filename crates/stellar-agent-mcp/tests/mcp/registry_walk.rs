@@ -1432,8 +1432,11 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
         include_str!("../../src/tools/canonical_commit.rs"),
         "pub(crate) async fn canonical_commit(",
         &[
+            "build_canonical_provisional(",
             "mainnet_authority(",
+            "finalize_canonical(",
             ".write_audit()",
+            "commit_envelope_and_verify_nonce_with_candidate(",
             "sign_and_submit_classic(",
         ],
     );
@@ -1452,7 +1455,13 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
         "submission_record.rs",
         include_str!("../../src/tools/submission_record.rs"),
         "pub(crate) async fn sign_and_submit_classic(",
-        &["audit.ok_or_else(", "mainnet_enrolled_signer("],
+        &[
+            "audit.ok_or_else(",
+            "mainnet_enrolled_signer(",
+            "resolve_canonical_tx_sign(",
+            "begin_canonical_attempt(",
+            "resolve_tx_sign(",
+        ],
     );
 }
 

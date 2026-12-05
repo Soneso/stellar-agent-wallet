@@ -5032,6 +5032,7 @@ dependencies = [
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+ "trybuild",
  "url",
  "uuid",
  "windows-native-keyring-store",
