@@ -187,6 +187,7 @@ EOF
 # workflow, job, step name, and the reason the preflight does not run them.
 NOT_CARRIED=$(
   cat <<'EOF'
+ci.yml	deploy-scripts	Install the Linux ACL tools	installs Linux ACL tools on the runner
 ci.yml	feature-on-clippy	Install libudev (Linux hidapi)	installs Linux system headers on the runner
 ci.yml	feature-on-doc	Install libudev (Linux hidapi)	installs Linux system headers on the runner
 ci.yml	feature-on-test	Free disk space	reclaims runner disk space

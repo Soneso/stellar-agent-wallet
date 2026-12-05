@@ -78,6 +78,7 @@ usage() {
 # Reads the options and creates the record directory. Every usage error
 # exits 64 before the directory exists.
 parse_options() {
+  local signed_options=no
   RECORD="" PHASE="" RPC_URL="" PROVIDERS="" POLICY="" BIND="" RP_ID="" CERT=""
   while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || usage
@@ -87,9 +88,9 @@ parse_options() {
       --rpc-url) RPC_URL=$2 ;;
       --providers) PROVIDERS=$2 ;;
       --policy) POLICY=$2 ;;
-      --bind) BIND=$2 ;;
-      --rp-id) RP_ID=$2 ;;
-      --cert) CERT=$2 ;;
+      --bind) BIND=$2; signed_options=yes ;;
+      --rp-id) RP_ID=$2; signed_options=yes ;;
+      --cert) CERT=$2; signed_options=yes ;;
       *) usage ;;
     esac
     shift 2
@@ -105,7 +106,7 @@ parse_options() {
     if [ -z "$BIND" ] || [ -z "$RP_ID" ] || [ -z "$CERT" ]; then
       usage
     fi
-  elif [ -n "$BIND$RP_ID$CERT" ]; then
+  elif [ "$signed_options" = yes ]; then
     usage
   fi
   if [ -e "$RECORD" ]; then
@@ -300,10 +301,11 @@ pause_for_policy() {
   STEP_RC=0
 }
 
-# The one exit handler: it removes the UID fixture and, while the
-# acl-refusal entry waits for its restore, prints the restore command and
-# ends that entry as incomplete.
+# The exit handler joins the owned server and removes the UID fixture.
+# While acl-refusal waits for its restore, it prints the restore command
+# and ends that entry as incomplete.
 on_validator_exit() {
+  join_server
   if [ -n "$UID_FIXTURE" ]; then
     rm -rf "$UID_FIXTURE"
     UID_FIXTURE=""
@@ -372,9 +374,11 @@ start_server() {
 }
 
 # Closes the server's input and joins it: it waits CLIENT_SECONDS for the
-# end, then sends TERM and waits as long again. Sets SERVER_END to joined,
-# terminated, or running.
+# end, then sends TERM and waits as long again before escalating to KILL.
+# The PID stays tracked until wait reaps it. Safe to call again on exit.
+# Sets SERVER_END to joined, terminated, or killed.
 join_server() {
+  [ -n "$SERVER_PID" ] || return 0
   exec 7>&-
   if wait_gone "$SERVER_PID" "$CLIENT_SECONDS"; then
     SERVER_END=joined
@@ -383,12 +387,11 @@ join_server() {
     if wait_gone "$SERVER_PID" "$CLIENT_SECONDS"; then
       SERVER_END=terminated
     else
-      SERVER_END=running
+      kill -KILL "$SERVER_PID" 2>/dev/null || true
+      SERVER_END=killed
     fi
   fi
-  if [ "$SERVER_END" != running ]; then
-    wait "$SERVER_PID" 2>/dev/null || true
-  fi
+  wait "$SERVER_PID" 2>/dev/null || true
   rm -f "$SERVER_INPUT"
   SERVER_PID=""
 }
@@ -613,14 +616,15 @@ mv $(quoted "$profile.real") $(quoted "$profile")" "the profile is a symlink"
 }
 
 # acl-refusal: root adds an entry that grants access to the home; profile
-# show refuses it; root removes it, and the home's listing equals the one
-# recorded before. Until the restore is confirmed the exit handler prints
+# show refuses it; root removes it, and successful, nonempty listings
+# before and after must match. Until restore is confirmed the exit handler prints
 # the restore command and records the entry incomplete.
 observe_acl_refusal() {
-  local before after
+  local before after before_rc=0 after_rc=0
   begin acl-refusal
   require_provisioned || return 0
-  before=$(acl_listing 2>&1) || true
+  before=$(acl_listing 2>&1) || before_rc=$?
+  note "listing before exit: $before_rc"
   note "listing before:"
   printf '%s\n' "$before" | sed 's/^/  /' >>"$ENTRY"
   ACL_RESTORE=$(acl_restore_command)
@@ -642,11 +646,14 @@ observe_acl_refusal() {
     return 0
   fi
   ACL_RESTORE=""
-  after=$(acl_listing 2>&1) || true
+  after=$(acl_listing 2>&1) || after_rc=$?
+  note "listing after exit: $after_rc"
   note "listing after:"
   printf '%s\n' "$after" | sed 's/^/  /' >>"$ENTRY"
   run_wrapper cli-launch profile show
-  if [ "$after" != "$before" ]; then
+  if [ "$before_rc" -ne 0 ] || [ "$after_rc" -ne 0 ] || [ -z "$before" ] || [ -z "$after" ]; then
+    assess incomplete "an ACL listing failed or was empty"
+  elif [ "$after" != "$before" ]; then
     assess failed "the listing after the restore differs from the one before"
   elif [ "$DRIFT_RESULT" = ok ] && step_is 0; then
     assess ok
@@ -718,7 +725,7 @@ observe_process_refusal() {
 }
 
 # mcp-stdio: the server answers initialize on standard output with a JSON
-# line that has "id":1 and a result and no error, nothing precedes it, and
+# object with top-level numeric id 1, a result and no error, nothing precedes it, and
 # the server ends within the bounded wait once its input closes. The
 # initialize request is the only request this script sends to a server.
 observe_mcp_stdio() {
@@ -740,7 +747,6 @@ observe_mcp_stdio() {
   exec 8<&-
   rm -f "$output"
   note "command: printf <initialize> | $SUDO -n -u $ACCOUNT $PREFIX/mcp-launch"
-  note "first line: $line"
   note "server end: $SERVER_END"
   if [ "$PLATFORM" = macos ]; then
     note "mcp-launch standard error:"
@@ -749,8 +755,8 @@ observe_mcp_stdio() {
   fi
   if [ "$SERVER_END" != joined ]; then
     assess failed "the server did not end within the bounded wait"
-  elif [[ "$line" =~ ^\{.*\"id\"[[:space:]]*:[[:space:]]*1[,}] ]] && [[ "$line" =~ \"result\"[[:space:]]*: ]] &&
-    [[ ! "$line" =~ \"error\"[[:space:]]*: ]]; then
+  elif printf '%s' "$line" | json_evidence initialize; then
+    note "initialize: result for id 1"
     assess ok
   else
     assess failed "the first line is no initialize result for id 1"
@@ -838,9 +844,41 @@ observe_approval_uid() {
   fi
 }
 
-# Reads the stellar_pay_commit result that the operator pastes, up to a
-# line that holds only "}", at most 200 lines, into COMMIT_TEXT. The text
-# stays in memory.
+# Parses one complete JSON value from standard input. initialize checks
+# the response envelope; commit emits only its validated hash and optional
+# numeric ledger. complete tests framing without recording any content.
+json_evidence() {
+  python3 -c '
+import json, re, sys
+def reject_constant(_):
+    raise ValueError("nonfinite JSON number")
+try:
+    value = json.load(sys.stdin, parse_constant=reject_constant)
+except (ValueError, RecursionError):
+    sys.exit(1)
+mode = sys.argv[1]
+if mode == "complete":
+    sys.exit(0)
+if not isinstance(value, dict):
+    sys.exit(1)
+if mode == "initialize":
+    valid = (type(value.get("id")) in (int, float) and value["id"] == 1
+             and "result" in value and "error" not in value)
+    sys.exit(0 if valid else 1)
+data = value.get("data")
+if value.get("ok") is not True or not isinstance(data, dict):
+    sys.exit(1)
+tx_hash = data.get("tx_hash")
+if not isinstance(tx_hash, str) or re.fullmatch(r"[0-9a-f]{64}", tx_hash) is None:
+    sys.exit(1)
+ledger = data.get("ledger")
+print(tx_hash)
+print(ledger if type(ledger) is int and ledger >= 0 else "none")
+' "$1"
+}
+
+# Reads at most 200 lines of the pasted stellar_pay_commit result into
+# COMMIT_TEXT, stopping at a complete JSON value. The text stays in memory.
 read_commit_result() {
   local line count=0
   COMMIT_TEXT=""
@@ -848,15 +886,17 @@ read_commit_result() {
   while [ "$count" -lt 200 ] && IFS= read -r line <"$TTY_PATH"; do
     count=$((count + 1))
     COMMIT_TEXT="$COMMIT_TEXT$line"$'\n'
-    [ "$line" != "}" ] || break
+    if printf '%s' "$COMMIT_TEXT" | json_evidence complete; then
+      break
+    fi
   done
 }
 
 # approval-commit: the approval of the entered id exits 0 through the
-# phase's approval ceremony, and the pasted commit result reports ok true
-# with a 64-hex transaction hash.
+# phase's approval ceremony, and the complete pasted JSON object reports
+# top-level boolean ok true with a 64-hex data.tx_hash.
 observe_approval_commit() {
-  local approved hash ledger code
+  local approved fields hash ledger code
   begin approval-commit
   require_provisioned || return 0
   if [ -z "$APPROVAL_ID" ]; then
@@ -871,13 +911,12 @@ observe_approval_commit() {
   fi
   approved=$STEP_RC
   read_commit_result
-  hash=$(printf '%s' "$COMMIT_TEXT" | grep -oE '"tx_hash"[[:space:]]*:[[:space:]]*"[0-9a-f]{64}"' | head -n 1 |
-    sed -E 's/.*"([0-9a-f]{64})"$/\1/') || hash=""
-  ledger=$(printf '%s' "$COMMIT_TEXT" | grep -oE '"ledger"[[:space:]]*:[[:space:]]*[0-9]+' | head -n 1 |
-    sed -E 's/.*[^0-9]([0-9]+)$/\1/') || ledger=""
+  fields=$(printf '%s' "$COMMIT_TEXT" | json_evidence commit) || fields=""
   if [ "$approved" -ne 0 ]; then
     assess failed "the approval did not exit 0"
-  elif printf '%s' "$COMMIT_TEXT" | grep -qE '"ok"[[:space:]]*:[[:space:]]*true' && [ -n "$hash" ]; then
+  elif [ -n "$fields" ]; then
+    hash=${fields%%$'\n'*}
+    ledger=${fields#*$'\n'}
     note "commit: ok (operator-entered)"
     note "tx_hash: $hash (operator-entered)"
     note "ledger: ${ledger:-none} (operator-entered)"

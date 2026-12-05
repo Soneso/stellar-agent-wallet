@@ -18,3 +18,7 @@
   provisioning order once per run, record one entry per observation ID with an
   assessment, exit 1 for a failed, 2 for an incomplete, and 0 for a complete
   record, and no longer accept `--key`. No real-host run is recorded.
+- Deployment validators require Python 3 for complete JSON evidence parsing,
+  require successful ACL measurements and valid upgrade digests, and join owned
+  servers on exit or interruption. The local phase refuses signed-origin options
+  even when their values are empty.

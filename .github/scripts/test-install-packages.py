@@ -94,7 +94,7 @@ if name == "timeout":
         self.assertEqual(calls[-1][-5:], list(packages))
 
     def test_workflow_bounds(self):
-        expected = {"ci.yml": 11, "coverage.yml": 2, "release.yml": 1,
+        expected = {"ci.yml": 12, "coverage.yml": 2, "release.yml": 1,
                     "release-rehearsal.yml": 2, "publish.yml": 2, "testnet.yml": 7}
         for filename, count in expected.items():
             with self.subTest(workflow=filename):
@@ -108,7 +108,11 @@ if name == "timeout":
                     self.assertIn("        timeout-minutes: 5", lines[start:index])
                     helper = ('"$GITHUB_WORKSPACE/wf/.github/scripts/install-packages.sh"'
                               if filename == "publish.yml" else ".github/scripts/install-packages.sh")
-                    if filename != "testnet.yml":
+                    job = next(candidate.strip()[:-1] for candidate in reversed(lines[:index])
+                               if re.fullmatch(r"  [A-Za-z0-9_-]+:", candidate))
+                    if filename == "ci.yml" and job == "deploy-scripts":
+                        self.assertEqual(line, "        run: bash .github/scripts/install-packages.sh acl")
+                    elif filename != "testnet.yml":
                         self.assertTrue(line.startswith(f"        run: bash {helper} libudev-dev pkg-config"), line)
                 if filename == "testnet.yml":
                     calls_by_job = {}

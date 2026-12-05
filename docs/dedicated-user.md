@@ -29,6 +29,7 @@ wrappers allow the same forms whichever name runs.
 On Linux, install the `acl` package first: the bootstrap and the wrappers read
 access control lists with `/usr/bin/getfacl`, and the bootstrap refuses with
 exit 65 before any account or install step when it is missing.
+The validation scripts require Python 3 to parse JSON evidence.
 
 The bootstrap takes no secret. It creates a non-admin account, disables password
 login, and selects a non-login shell.

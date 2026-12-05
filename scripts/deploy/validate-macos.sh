@@ -1,6 +1,7 @@
 #!/bin/bash
 # Records the dedicated-account deployment on a macOS host, one provisioning
 # phase per invocation.
+# Requires Python 3 to parse JSON evidence.
 #
 # Usage: validate-macos.sh --record <dir> --phase local|signed-origin
 #          --rpc-url <url> --providers <file> --policy <file>
@@ -385,7 +386,7 @@ observe_designated_requirement() {
 
 # signed-upgrade: a guided bootstrap rerun with newly signed binaries
 # changes the installed executable, keeps one executable under both names,
-# and keeps the keychain usable.
+# and keeps the keychain usable. Both SHA-256 measurements must be valid.
 observe_signed_upgrade() {
   local before after pair upgraded
   begin signed-upgrade
@@ -404,7 +405,9 @@ observe_signed_upgrade() {
   upgraded=$IDENTITY
   IDENTITY=$pair
   run_wrapper cli-launch audit verify
-  if [ "$before" = "$after" ]; then
+  if [[ ! "$before" =~ ^[0-9a-fA-F]{64}$ ]] || [[ ! "$after" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    assess incomplete "an executable SHA-256 measurement is unavailable or invalid"
+  elif [ "$before" = "$after" ]; then
     assess failed "the installed executable did not change"
   elif [ "$upgraded" = ok ] && step_is 0; then
     assess ok

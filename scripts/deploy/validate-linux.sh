@@ -1,6 +1,7 @@
 #!/bin/bash
 # Records the dedicated-account deployment on a Linux host, one provisioning
 # phase per invocation.
+# Requires Python 3 to parse JSON evidence.
 #
 # Usage: validate-linux.sh --record <dir> --phase local|signed-origin
 #          --rpc-url <url> --providers <file> --policy <file>

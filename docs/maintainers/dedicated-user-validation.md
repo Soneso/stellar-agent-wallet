@@ -20,13 +20,16 @@ scripts/deploy/validate-linux.sh --record <dir> --phase signed-origin \
 ```
 
 `validate-macos.sh` takes the same options.
+Both validators require Python 3 to parse JSON evidence.
 `--record`, `--phase`, `--rpc-url`, `--providers`, and `--policy` are required in both phases.
 `--bind`, `--rp-id`, and `--cert` are required in the signed-origin phase and refused in the local phase.
+The local phase refuses these options even when their supplied values are empty.
 No option names a private key: `provision remote-key` prompts for it on the terminal.
 A missing, refused, or unknown option, such as `--key`, exits 64 before the record directory exists.
 Name a record directory that does not exist yet; the script creates it with mode 0700 and refuses an existing path with exit 64.
 
-Run the scripts as the operator. They call only the installed wrappers through `sudo -n -u stellar-agent` and read no secret.
+Run the scripts as the operator. Wallet-account operations use the installed wrappers through sudo.
+The approval UID probe runs the installed native executable as the operator against the private fixture.
 Before any provisioning step, a run requires `cli-launch profile show` to refuse with "the profile is missing".
 On an installation that is not fresh it records the provisioning observation incomplete and runs no `provision` form; it never runs `profile init` over an existing profile.
 Each provisioning step runs only after every earlier step ended as expected.
@@ -36,12 +39,18 @@ The lock and the following unlock run after the final `--check`.
 
 Root actions run in a separate root terminal. The script prints each root command with its paths quoted, then waits for Enter; typing `skip` leaves that observation not collected.
 An answer alone is no evidence: the evidence is the wrapper's exit code and fixed refusal reason after the root action, and the control that follows the restore.
-The `acl-refusal` fixture targets the home: it records the home's listing before the injected entry and after the restore, and equal listings are required.
+The `acl-refusal` fixture targets the home: it records the home's listing before the injected entry and after the restore.
+Both inspections must succeed with nonempty, equal listings; failed or empty measurements leave the observation incomplete after the restore and control.
 Until the restore is confirmed, an interrupted run prints the restore command and records the observation incomplete.
 The `approval-uid` fixture copies the profile and the approvals file into a private directory of the operator and runs the native `approve` there; only `approval.user_mismatch` is ok, and the script removes the directory, also on an early exit.
 For `approval-commit` and `audit-writer-race`, create a pending Mainnet payment with a new `business_id` through the MCP client, enter its approval id, approve it at the ceremony, and paste the `stellar_pay_commit` result.
-The commit result and the approval id are operator-entered. A result with `"ok": true` and a 64-hex `tx_hash` is ok; `"ok": false` is incomplete, also when its details carry a transaction hash.
+The commit result and the approval id are operator-entered.
+A complete JSON object with top-level boolean `"ok": true` and a 64-hex `data.tx_hash` is ok; other envelopes are incomplete.
+The paste stops at a complete JSON value or 200 lines; invalid or truncated JSON remains incomplete at that bound.
 The `initialize` request is the only request a script sends to an MCP server.
+Its response must be a complete JSON object with top-level numeric ID 1, a `result` member, and no top-level `error`.
+On exit or interruption, the collector closes its server's input, waits, sends TERM if needed, and escalates to KILL after a second timeout before joining the child.
+Signed-upgrade evidence requires valid SHA-256 measurements before and after the upgrade; missing or invalid digests leave the observation incomplete.
 
 A wrapper step keeps standard output and standard error in memory; its entry records the command, the exit code, the refusal line, native error codes, and the signs of a missing command, verb, or option.
 A ceremony, the credential enrollments and the approvals, keeps standard input and standard error on the terminal, so single-use URLs and codes reach the operator and no file.
