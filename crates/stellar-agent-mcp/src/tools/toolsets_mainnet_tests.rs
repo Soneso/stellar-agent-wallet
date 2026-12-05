@@ -29,6 +29,9 @@ mod replay;
 #[path = "toolsets_proof_row_tests.rs"]
 mod proof_rows;
 
+include!("toolsets_canonical_fold_tests.rs");
+include!("toolsets_canonical_mismatch_tests.rs");
+
 const TOOLSET: &str = "unattended-payments";
 const INSTALL: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -459,6 +462,67 @@ async fn public_refreshed_unknown_payment_keeps_one_hold() {
 }
 
 #[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn restricted_nonce_clock_failure_is_business_wallet_clock_error() {
+    let run = Run::with_recording(
+        "allow",
+        "allow",
+        &["propose-transaction", "sign-payment"],
+        |raw| raw,
+        true,
+    )
+    .await;
+    run.grant(DESTINATIONS[0].0);
+    let args = Tool::Pay.prepare_args(&run.f);
+    let prepared = run.prepare_route(&args, false).await;
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = fail.clone();
+    super::common::tests::mainnet::observe(&run.f.on_nonce_read, move || {
+        observed.store(true, Ordering::SeqCst);
+    });
+    let now = now_unix_ms().unwrap();
+    let failure = fail.clone();
+    let _clock = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+        move || {
+            if failure.load(Ordering::SeqCst) {
+                Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "clock failed after nonce HMAC began".to_owned(),
+                        source: None,
+                    },
+                )
+            } else {
+                Ok(now)
+            }
+        },
+    )));
+    let result = run
+        .f
+        .server
+        .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+            toolset: TOOLSET.to_owned(),
+            action: "stellar_pay_commit".to_owned(),
+            chain_id: Some("stellar:mainnet".to_owned()),
+            args: run.commit_args(args, &prepared),
+        })
+        .await;
+    *run.f.on_nonce_read.lock().unwrap() = None;
+    assert!(
+        fail.load(Ordering::SeqCst),
+        "the nonce verification boundary was reached"
+    );
+    let result = wire(&result.expect("restricted clock failure must be a business result"));
+    assert_eq!(result["error"]["code"], "wallet.clock_error", "{result}");
+    assert!(run.f.server.replay_window.lock().await.is_empty());
+    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+    assert!(run.control.sent().is_empty());
+    assert!(authorizations(&run.f).is_empty());
+}
+
+#[tokio::test]
 #[serial_test::serial(keyring, mainnet_clock)]
 #[serial_test::serial]
 async fn public_refreshed_grant_expiry_during_nonce_wait_consumes_nothing() {
@@ -499,6 +563,73 @@ async fn public_refreshed_grant_expiry_during_nonce_wait_consumes_nothing() {
         assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
         assert!(run.control.sent().is_empty());
         assert!(authorizations(&run.f).is_empty());
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn public_refreshed_candidate_waiting_for_replay_lock_consumes_nothing() {
+    for grant_expired in [false, true] {
+        let run = Run::with_recording(
+            "allow",
+            "allow",
+            &["propose-transaction", "sign-payment"],
+            |raw| raw,
+            true,
+        )
+        .await;
+        let grant = run.grant(DESTINATIONS[0].0);
+        let args = Tool::Pay.prepare_args(&run.f);
+        let prepared = run.prepare_route(&args, false).await;
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        let now = now_unix_ms().unwrap();
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (seen, released) = (waiting.clone(), release.clone());
+        super::common::tests::mainnet::observe(&run.f.on_nonce_read, move || {
+            if once.swap(false, Ordering::SeqCst) {
+                seen.notify_one();
+                released.wait();
+            }
+        });
+        run.oracle_control.clear();
+        let replay_waiting = Arc::new(tokio::sync::Notify::new());
+        super::common::restricted_nonce_tests::observe_replay_wait(Some(replay_waiting.clone()));
+        let (result, ()) = tokio::join!(
+            run.commit_route(run.commit_args(args, &prepared), true),
+            async {
+                waiting.notified().await;
+                let lock = run.f.server.replay_window.lock().await;
+                release.wait();
+                replay_waiting.notified().await;
+                clock.set(if grant_expired {
+                    grant.expires_at_unix_ms
+                } else {
+                    (now / 1000 + 120) * 1000 - 30_000
+                });
+                drop(lock);
+            }
+        );
+        super::common::restricted_nonce_tests::observe_replay_wait(None);
+        *run.f.on_nonce_read.lock().unwrap() = None;
+        assert_eq!(
+            result["error"]["code"],
+            if grant_expired {
+                "toolset.grant_expired"
+            } else {
+                "network.mainnet_authorization_refused"
+            },
+            "{result}"
+        );
+        assert!(run.f.server.replay_window.lock().await.is_empty());
+        assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+        assert!(run.control.sent().is_empty());
+        assert!(authorizations(&run.f).is_empty());
+        assert_eq!(run.oracle_control.count("getLedgerEntries"), 1);
     }
 }
 
@@ -869,6 +1000,62 @@ async fn retained_envelope_payment(run: &Run, bound: Option<u64>) -> (Value, Val
 }
 
 #[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn legacy_pay_commit_clock_failure_is_business_wallet_clock_error() {
+    let run = Run::with_recording(
+        "allow",
+        "allow",
+        &["propose-transaction", "sign-payment"],
+        |raw| raw,
+        true,
+    )
+    .await;
+    run.grant(DESTINATIONS[0].0);
+    let (args, prepared) = retained_envelope_payment(&run, None).await;
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = fail.clone();
+    run.oracle_control.on_request(move |method| {
+        if method == "getLedgerEntries" {
+            observed.store(true, Ordering::SeqCst);
+        }
+    });
+    let now = now_unix_ms().unwrap();
+    let _network = stellar_agent_network::clock::set_now_ms_for_test(now);
+    let failure = fail.clone();
+    let _clock = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+        move || {
+            if failure.load(Ordering::SeqCst) {
+                Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "legacy commit clock failed after witness".to_owned(),
+                        source: None,
+                    },
+                )
+            } else {
+                Ok(now)
+            }
+        },
+    )));
+    let result = run
+        .f
+        .server
+        .call_stellar_pay_commit(serde_json::from_value(run.commit_args(args, &prepared)).unwrap())
+        .await;
+    assert!(
+        fail.load(Ordering::SeqCst),
+        "the witness boundary was reached"
+    );
+    let result = wire(&result.expect("legacy clock failure must be a business result"));
+    assert_eq!(result["error"]["code"], "wallet.clock_error", "{result}");
+    assert!(run.f.server.replay_window.lock().await.is_empty());
+    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+    assert!(run.control.sent().is_empty());
+    assert!(authorizations(&run.f).is_empty());
+}
+
+#[tokio::test]
 #[serial_test::serial(keyring, mainnet_clock)]
 #[serial_test::serial]
 async fn public_live_legacy_toolset_record_keeps_envelope_commit() {
@@ -1042,16 +1229,28 @@ async fn public_refreshed_toolset_deadline_clips_to_grant_end() {
             let args = Tool::Pay.prepare_args(&run.f);
             let prepared = run.prepare_route(&args, first).await;
             assert_eq!(prepared["ok"], true, "{prepared}");
+            run.oracle_control.clear();
             let result = run
                 .commit_route(run.commit_args(args, &prepared), true)
                 .await;
             if lifetime > 30_000 {
                 assert_eq!(result["ok"], true, "{result}");
+                assert_eq!(
+                    run.oracle_control.count("getLedgerEntries"),
+                    1,
+                    "the clipped candidate has one final witness"
+                );
                 let sent = run.control.sent();
                 assert_eq!(sent.len(), 1);
                 assert_eq!(envelope_deadline(&sent[0]), (end - 1) / 1000);
                 assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
             } else {
+                assert_eq!(
+                    run.oracle_control.count("getLedgerEntries"),
+                    0,
+                    "an infeasible deadline refuses before the oracle"
+                );
+                assert!(run.f.server.replay_window.lock().await.is_empty());
                 assert_eq!(
                     result["error"]["code"], "network.mainnet_authorization_refused",
                     "{result}"
@@ -5113,7 +5312,7 @@ async fn public_toolset_pairs_share_one_frame_and_leave_direct_calls_independent
     );
     assert_eq!(
         account_reads(&run._primary, run.f.envelope.source()).await,
-        5
+        4
     );
     assert_eq!(account_reads(&run._primary, DESTINATIONS[0].0).await, 2);
     assert_eq!(run.control.sent().len(), 1);
@@ -5131,7 +5330,7 @@ async fn public_toolset_pairs_share_one_frame_and_leave_direct_calls_independent
     assert_eq!(cache.0.load(Ordering::SeqCst), 3);
     assert_eq!(
         account_reads(&run._primary, run.f.envelope.source()).await,
-        6
+        5
     );
     assert_eq!(account_reads(&run._primary, DESTINATIONS[0].0).await, 3);
     assert!(run.pending().is_empty());
@@ -6665,6 +6864,92 @@ async fn public_retry_after_a_lost_first_entry_completes() {
             nonce,
             "{label}"
         );
+    }
+}
+
+/// The canonical toolset continuation keeps its authority and readiness
+/// barriers before any signing-key read, send or mint: a revoked grant, an
+/// unready endpoint, and a consumed continuation presented again.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_toolset_continuation_preserves_authority_and_readiness_barriers() {
+    for case in ["revoked_grant", "unready", "consumed"] {
+        let run = Run::new("allow", "allow", &["propose-transaction", "sign-payment"]).await;
+        let args = Tool::Pay.prepare_args(&run.f);
+        let prepared = run.prepare_route(&args, true).await;
+        assert_eq!(prepared["ok"], true, "{case}: {prepared}");
+        run.grant(args["destination"].as_str().unwrap());
+        run.source_sequence(8);
+        let commit = run.commit_args(args, &prepared);
+        match case {
+            "revoked_grant" => {
+                let mut store = stellar_agent_core::approval::ToolsetGrantStore::open(
+                    run.grants.clone(),
+                    now_unix_ms().unwrap(),
+                )
+                .unwrap();
+                assert_eq!(store.revoke_toolset(TOOLSET).unwrap(), 1);
+            }
+            "unready" => run.control.unhealthy.store(true, Ordering::SeqCst),
+            "consumed" => {
+                let first = run.invoke("stellar_pay_commit", commit.clone()).await;
+                assert_eq!(first["ok"], true, "{first}");
+                assert_eq!(run.control.sent().len(), 1);
+            }
+            _ => unreachable!(),
+        }
+        let seeds = run.f.seed_reads.load(Ordering::SeqCst);
+        let sent = run.control.sent().len();
+        let minted = authorizations(&run.f).len();
+        let raw = run
+            .f
+            .server
+            .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                toolset: TOOLSET.to_owned(),
+                action: "stellar_pay_commit".to_owned(),
+                chain_id: Some("stellar:mainnet".to_owned()),
+                args: commit,
+            })
+            .await;
+        match case {
+            // A revoked grant requires the first-invoke approval again.
+            "revoked_grant" => {
+                let error = raw.unwrap_err();
+                assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+                assert!(
+                    error
+                        .message
+                        .starts_with("toolset.first_invoke_approval_required"),
+                    "{error:?}"
+                );
+            }
+            "unready" => {
+                let result = wire(&raw.unwrap());
+                assert_eq!(
+                    result["error"]["code"], "network.endpoint_not_ready",
+                    "{result}"
+                );
+            }
+            // The consumed continuation answers its stored operation.
+            "consumed" => {
+                let result = wire(&raw.unwrap());
+                assert_eq!(result["data"]["status"], "replayed", "{result}");
+                assert_eq!(
+                    result["data"]["operation"]["state"], "sent_outcome_unknown",
+                    "{result}"
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            run.f.seed_reads.load(Ordering::SeqCst),
+            seeds,
+            "{case}: no signer read"
+        );
+        assert_eq!(run.control.sent().len(), sent, "{case}: nothing sent");
+        assert_eq!(authorizations(&run.f).len(), minted, "{case}: no mint");
     }
 }
 

@@ -50,7 +50,7 @@
 //!
 //! The mandatory stored Mainnet marker is uninhabited without `mainnet-write`.
 //! Testnet storage, observations, binding checks, expiry, claim adapters and
-//! consumption expectations work in both builds. Public capability resolution remains mainnet-only;
+//! consumption expectations and classic capability resolution work in both builds;
 //! protected Testnet execution stays latched. Chain checks require the stored chain
 //! and candidate to match the sealed identity. A mismatch on Testnet returns `ChainMismatch`; a non-Mainnet
 //! candidate on Mainnet retains `ChainNotMainnet`.
@@ -729,10 +729,6 @@ impl<C: CheckedChain> Header<C> {
     #[allow(
         clippy::too_many_arguments,
         reason = "the header binds every independently checked proof"
-    )]
-    #[allow(
-        dead_code,
-        reason = "checked assembly supports Testnet before its mint route is available"
     )]
     pub(crate) fn assemble(
         context: &CheckedWriteContext<C>,

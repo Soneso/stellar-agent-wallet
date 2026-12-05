@@ -204,7 +204,7 @@ impl CrossCheckWitness {
     }
 
     /// Attaches a checked envelope subject to a test witness.
-    #[cfg(all(test, feature = "mainnet-write"))]
+    #[cfg(test)]
     pub(crate) fn bound_for_crate_tests(mut self, subject: [u8; 32]) -> Self {
         self.subject = Some(subject);
         self

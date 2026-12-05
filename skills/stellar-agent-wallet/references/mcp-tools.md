@@ -254,12 +254,18 @@ See "Unresolved submissions" below.
 
 The four classic MCP commits obtain a witness after their policy and fee checks
 and before the audit pre-flight, nonce consumption, and signer load.
+Canonical direct and toolset commits obtain one witness over the final rebuilt
+envelope after policy, fee and deadline selection, before audit pre-flight,
+nonce consumption and signing. A toolset continuation authenticates its original
+preparation proof; a direct canonical commit needs no nonce.
 Results include `cross_check`; the pending row carries a passed witness.
 Trustline and claim commits are unvalued. Standard testnet without an oracle reports
 `skipped`; a configured but unavailable oracle refuses `network.witness_unavailable`.
 Disagreements refuse `simulation.divergence`. Credential failures keep
 `network.rpc_credential_refused` or the keyring code of the oracle credential
-read (`auth.keyring_*`). A witness refusal leaves the nonce usable.
+read (`auth.keyring_*`). A witness or final cap, margin or grant refusal before
+nonce consumption leaves the nonce usable; a later resolver or revalidation
+failure after consumption leaves it spent.
 The nonce expiry is checked against the clock read after the witness, so a nonce
 that expires while the oracle answers refuses `nonce.expired`.
 

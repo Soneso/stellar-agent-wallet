@@ -600,6 +600,14 @@ A matching grant requires a version 3 HMAC that verifies under the profile's att
 
 The **per-action payment approval** (`PaymentSimulated`) is required when the routed payment or outer toolset policy requires consent. Both direct and toolset mainnet preparations bind the payment's stored intent; their commits rebuild the candidate from that intent. An existing envelope-only record retains consent to its exact envelope. A composed `Allow` uses a current first-invoke grant without another payment approval. See [Toolsets](toolsets.md) for how toolsets route payments.
 
+A canonical commit uses the fresh source sequence and stored preparation fee,
+then obtains one witness over the final bytes after clipping the deadline to
+the original authority, execution and applicable grant ends. A direct canonical
+commit needs no preparation nonce. A canonical toolset continuation authenticates
+the original preparation envelope, nonce and expiry before minting authority
+for the rebuilt bytes. A refusal before consumption leaves that nonce usable;
+a later resolver refusal leaves it spent even if nothing is signed.
+
 ## The hash-chained audit log
 
 Audit rows come from explicit event-writing operations. MCP balance reads

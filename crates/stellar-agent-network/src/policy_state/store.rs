@@ -649,7 +649,6 @@ impl SubmissionAnchor {
         self.chain_scope == scope && self.subject == subject && self.ledger > 0
     }
 
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn from_witness(
         chain_scope: ChainScope,
         witness: &crate::cross_check::CrossCheckWitness,
@@ -19888,9 +19887,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "mainnet-write")]
     fn submission_anchor_requires_the_checked_subject() {
-        let scope = ChainScope::for_chain(Caip2::Mainnet);
+        let scope = ChainScope::for_chain(Caip2::Testnet);
         let unbound = crate::cross_check::CrossCheckWitness::for_crate_tests(
             "https://oracle.example",
             123,
@@ -19905,6 +19903,15 @@ mod tests {
         assert_eq!(anchor.witness_binding, witness.fact_digest());
         assert_eq!(anchor.witness_authority, witness.authority());
         assert_eq!(anchor.observed_at_ms, 77);
+        assert_eq!(anchor.chain_scope, scope);
+        let zero = crate::cross_check::CrossCheckWitness::for_crate_tests(
+            "https://oracle.example",
+            0,
+            [1; 32],
+            vec![],
+        )
+        .bound_for_crate_tests([2; 32]);
+        assert!(SubmissionAnchor::from_witness(scope, &zero, [2; 32], 77).is_none());
     }
 
     // ── wire versions ───────────────────────────────────────────────────

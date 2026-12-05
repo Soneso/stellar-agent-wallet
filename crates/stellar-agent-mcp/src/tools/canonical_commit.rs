@@ -230,6 +230,13 @@ impl WalletServer {
         // The rebuild reads the source once the endpoint shows the sequence
         // this process last confirmed for it, as the envelope route reads it.
         // Policy uses this read unless a matched floor supplies another observed view.
+        let report =
+            match stellar_agent_network::operational::operational_check(client, readiness_deadline)
+                .await
+            {
+                Ok(report) => report,
+                Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
+            };
         let source_view = match crate::sequence_floor::fetch_account_with_sequence_catchup_within(
             &self.sequence_floor,
             client,
@@ -242,34 +249,33 @@ impl WalletServer {
             Ok(view) => view,
             Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
         };
-        let network = guard.context.network_context();
         let thresholds = self.mainnet_thresholds(guard.context);
-        let rebuild = |authority_end_ms: u64| {
-            stellar_agent_network::operation_entry::rebuild_canonical(
-                stellar_agent_network::operation_entry::CanonicalRebuildRequest {
-                    profile: guard.context.profile(),
-                    network: &network,
-                    client,
-                    deadline: stellar_agent_network::operational::readiness_deadline(),
-                    intent,
-                    fee_choice: ClassicFeeChoice::ProfileDefault,
-                    default_fee_per_op_stroops: prepared_fee,
-                    default_fee_source: stellar_agent_core::error::FeeSource::Envelope,
-                    fee_cap_stroops: fee_cap,
-                    witness_inputs: commit.witness_inputs.clone(),
-                    thresholds: &thresholds,
-                    tool: commit.commit_tool,
-                    authority_end_ms,
-                },
-            )
+        let rebuild_request = stellar_agent_network::operation_entry::CanonicalRebuildRequest {
+            policy: guard.policy,
+            client,
+            deadline: readiness_deadline,
+            intent: target.handle.intent(),
+            fee_choice: ClassicFeeChoice::ProfileDefault,
+            default_fee_per_op_stroops: prepared_fee,
+            default_fee_source: stellar_agent_core::error::FeeSource::Envelope,
+            fee_cap_stroops: fee_cap,
+            witness_inputs: commit.witness_inputs.clone(),
+            thresholds: &thresholds,
+            tool: commit.commit_tool,
+            authority_end_ms: u64::MAX,
         };
-        // The policy gate reads this rebuild's arguments; the
-        // authority, and so its end, is known only after the gate.
-        let rebuilt = match rebuild(u64::MAX).await {
+        let rebuilt = match stellar_agent_network::operation_entry::build_canonical_provisional(
+            guard.context,
+            &rebuild_request,
+            source_view.clone(),
+            report,
+        )
+        .await
+        {
             Ok(rebuilt) => rebuilt,
             Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
         };
-        let envelope = rebuilt.unsigned_envelope_b64.as_str();
+        let envelope = rebuilt.unsigned_envelope_b64();
         // The builder's output decodes; the gate reads its arguments.
         let mut args = stellar_agent_core::envelope_decode::decode_authoritative_args(
             envelope,
@@ -284,7 +290,7 @@ impl WalletServer {
         let floor = match self
             .classic_floor_source_requesting(
                 client,
-                &rebuilt.account.account_id,
+                &rebuilt.account().account_id,
                 &requested,
                 &floor_tools,
             )
@@ -383,8 +389,8 @@ impl WalletServer {
         // and the last whole second strictly before the authority's end: an
         // approval's execution end, or a policy decision's governing end. The
         // authority holds strictly before its end, and a ledger closing at
-        // the deadline can include the transaction. A later deadline rebuilds
-        // under that end.
+        // the deadline can include the transaction. A later deadline is
+        // re-encoded under that end before the one witness.
         // A successor also stays inside the record's execution window, which
         // the first attempt's authority set.
         let authority_end_ms = match &authority {
@@ -399,13 +405,16 @@ impl WalletServer {
         .min(commit.toolset.as_ref().map_or(u64::MAX, |toolset| {
             toolset.context.grant.expires_at_unix_ms()
         }));
-        let rebuilt = if rebuilt.max_time_s > authority_end_ms.saturating_sub(1) / 1000 {
-            match rebuild(authority_end_ms).await {
-                Ok(rebuilt) => rebuilt,
-                Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
-            }
-        } else {
-            rebuilt
+        let rebuilt = match stellar_agent_network::operation_entry::finalize_canonical(
+            guard.context,
+            &rebuild_request,
+            rebuilt,
+            authority_end_ms,
+        )
+        .await
+        {
+            Ok(rebuilt) => rebuilt,
+            Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
         };
         let envelope = rebuilt.unsigned_envelope_b64.as_str();
         if commit.toolset.is_some()
@@ -476,7 +485,7 @@ impl WalletServer {
                 Ok(lease) => self.toolset_restriction(lease),
                 Err(result) => return Ok(result),
             };
-            if let Err(error) = super::common::commit_envelope_and_verify_nonce(
+            if let Err(error) = super::common::commit_envelope_and_verify_nonce_with_candidate(
                 &self.nonce_mint,
                 &self.replay_window,
                 &nonce,
@@ -486,6 +495,7 @@ impl WalletServer {
                 commit.commit_tool,
                 now_ms,
                 Some(&restriction),
+                Some((rebuilt.max_time_s, authority_end_ms)),
             )
             .await
             {

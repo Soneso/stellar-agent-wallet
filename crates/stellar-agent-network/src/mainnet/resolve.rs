@@ -5,7 +5,8 @@
 //! Shared checks bind policies, endpoints, decisions, witnesses and final proofs
 //! to protected checked contexts in both builds. Audit evidence cannot be dated
 //! after resolution; enablement must agree with the signed policy before mint.
-//! Execution and receipt production remain concrete mainnet operations.
+//! Classic resolution and atomic canonical mint work on both checked chains.
+//! Specialized execution and receipt production remain concrete mainnet operations.
 //!
 //! Public type controls (no execution or receipt production):
 //! ```
@@ -337,8 +338,8 @@ use super::MainnetPrecondition;
 use super::audit_readiness::AuditReadiness;
 use super::authority::MainnetAuthority;
 use super::authorization::{
-    MainnetMessageSignAuthorization, MainnetSignedSorobanIntent, MainnetSorobanIntentAuthorization,
-    MainnetSubmitAuthorization, MainnetTxSignAuthorization,
+    Authorization, MainnetMessageSignAuthorization, MainnetSignedSorobanIntent,
+    MainnetSorobanIntentAuthorization, MainnetSubmitAuthorization, Transaction,
 };
 use super::message::{MessageFacts, MessageUseReceipt};
 use super::{AuthorizationId, MainnetAuthorizationError, MainnetConsumer};
@@ -470,20 +471,12 @@ pub fn classic_consumer_tools(consumer: MainnetConsumer) -> Option<ClassicConsum
 /// Checked configuration and the identity validated at the current resolver stage.
 /// Downstream consumers use this checked consumer. The source is populated only
 /// after authoritative decoding and endpoint checks.
-#[allow(
-    dead_code,
-    reason = "shared operation identity precedes Testnet execution"
-)]
 struct OperationContext<'a, C: CheckedChain, S = ()> {
     context: &'a CheckedWriteContext<C>,
     consumer: MainnetConsumer,
     source: S,
 }
 
-#[allow(
-    dead_code,
-    reason = "shared operation identity precedes Testnet execution"
-)]
 impl<'a, C: CheckedChain> OperationContext<'a, C> {
     fn classic(
         context: &'a CheckedWriteContext<C>,
@@ -528,6 +521,10 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
         })
     }
 
+    #[allow(
+        dead_code,
+        reason = "used by the concrete Soroban and message resolvers until their checked-chain migration"
+    )]
     fn intent(
         context: &'a CheckedWriteContext<C>,
         consumer: MainnetConsumer,
@@ -554,6 +551,10 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
         })
     }
 
+    #[allow(
+        dead_code,
+        reason = "used by the concrete Soroban and message resolvers until their checked-chain migration"
+    )]
     fn message(
         context: &'a CheckedWriteContext<C>,
         consumer: MainnetConsumer,
@@ -571,6 +572,10 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
         })
     }
 
+    #[allow(
+        dead_code,
+        reason = "used by the concrete Soroban and message resolvers until their checked-chain migration"
+    )]
     fn network(&self, proposed: [u8; 32]) -> Result<(), MainnetAuthorizationError> {
         super::refusal::require(
             proposed == network_id(self.context),
@@ -579,6 +584,10 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
     }
 
     /// The invocation parser supplies the payer. Only a canonical account pays.
+    #[allow(
+        dead_code,
+        reason = "used by the concrete Soroban and message resolvers until their checked-chain migration"
+    )]
     fn payer(
         &self,
         from: &stellar_xdr::ScAddress,
@@ -622,10 +631,6 @@ fn receipt_context<C: CheckedChain>(
     header.check_chain(context.chain())
 }
 
-#[allow(
-    dead_code,
-    reason = "shared canonical identity precedes Testnet execution"
-)]
 impl<C: CheckedChain> OperationContext<'_, C, String> {
     fn canonical_use(&self, policy_digest: [u8; 32]) -> crate::operation_entry::CanonicalUse<'_> {
         crate::operation_entry::CanonicalUse {
@@ -781,8 +786,6 @@ pub struct IntentUseReceipt<C: CheckedChain = Mainnet> {
     facts: super::digest::BindingFacts,
     authorization_ttl_ms: u64,
 }
-#[cfg(not(feature = "mainnet-write"))]
-enum Never {}
 
 impl<C: CheckedChain> std::fmt::Debug for IntentUseReceipt<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -808,117 +811,92 @@ pub struct SorobanSubmitRequest<'a, C: CheckedChain = Mainnet> {
 ///
 /// # Errors
 /// Returns a logged authorization refusal or the policy's denial code.
-pub async fn resolve_tx_sign(
-    req: TxSignRequest<'_>,
-) -> Result<MainnetTxSignAuthorization, MainnetAuthorizationError> {
-    #[cfg(feature = "mainnet-write")]
-    {
-        let mut detail = None;
-        let result = match enabled::tx(req, &mut detail).await {
-            Ok(enabled::Resolved::Envelope(pending)) => pending.mint(),
-            // A canonical operation's authorization is minted only inside
-            // its attempt's begin, through `resolve_canonical_tx_sign`.
-            Ok(enabled::Resolved::Canonical(_)) => Err(MainnetAuthorizationError::Refused(
-                MainnetPrecondition::IntentMismatch,
-            )),
-            Err(error) => Err(error),
-        };
-        report_detail("resolve_tx_sign", result, detail.as_deref())
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        req.context.absurd()
-    }
+pub async fn resolve_tx_sign<C: CheckedChain>(
+    req: TxSignRequest<'_, C>,
+) -> Result<Authorization<C, Transaction>, MainnetAuthorizationError> {
+    let mut detail = None;
+    let result = match enabled::tx(req, &mut detail).await {
+        Ok(enabled::Resolved::Envelope(pending)) => pending.mint(),
+        Ok(enabled::Resolved::Canonical(_)) => Err(MainnetAuthorizationError::Refused(
+            MainnetPrecondition::IntentMismatch,
+        )),
+        Err(error) => Err(error),
+    };
+    report_detail("resolve_tx_sign", result, detail.as_deref())
 }
 
-/// A classic signing of a canonical operation that the resolver checked and
-/// did not mint. [`crate::operation_entry::begin_canonical_attempt`] mints
-/// its authorization inside the operation's next attempt, so the mint, the
-/// approval's consumption and the attempt commit together or not at all.
-pub struct PendingTxSign<'a> {
-    #[cfg(feature = "mainnet-write")]
-    inner: enabled::Pending<'a>,
-    #[cfg(not(feature = "mainnet-write"))]
-    never: (Never, std::marker::PhantomData<&'a ()>),
+/// Checked canonical signing inputs, retaining proof and lease ownership.
+/// Resolution performs no mint. The atomic attempt begin consumes this value.
+///
+/// Pending authority cannot be constructed, copied, defaulted or deserialized:
+/// ```compile_fail,E0451
+/// use stellar_agent_network::{Testnet, mainnet::resolve::PendingTxSign};
+/// let _ = PendingTxSign::<Testnet> {};
+/// ```
+/// ```compile_fail,E0277
+/// use stellar_agent_network::{Testnet, mainnet::resolve::PendingTxSign};
+/// fn cloned<T: Clone>() {}
+/// cloned::<PendingTxSign<'static, Testnet>>();
+/// ```
+/// ```compile_fail,E0277
+/// use stellar_agent_network::{Testnet, mainnet::resolve::PendingTxSign};
+/// let _: PendingTxSign<'static, Testnet> = Default::default();
+/// ```
+/// ```compile_fail,E0277
+/// use stellar_agent_network::{Testnet, mainnet::resolve::PendingTxSign};
+/// let _: PendingTxSign<'static, Testnet> = serde_json::from_str("{}").unwrap();
+/// ```
+/// Its checked chain cannot be substituted:
+/// ```compile_fail,E0308
+/// use stellar_agent_network::{Mainnet, Testnet, mainnet::resolve::PendingTxSign};
+/// fn substitute(p: PendingTxSign<'_, Testnet>) -> PendingTxSign<'_, Mainnet> { p }
+/// ```
+pub struct PendingTxSign<'a, C: CheckedChain = Mainnet> {
+    inner: enabled::Pending<'a, C>,
 }
 
-impl std::fmt::Debug for PendingTxSign<'_> {
+impl<C: CheckedChain> std::fmt::Debug for PendingTxSign<'_, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingTxSign").finish_non_exhaustive()
     }
 }
 
-impl<'a> PendingTxSign<'a> {
-    /// The checked mint request, linked to the operation's next attempt.
+impl<'a, C: CheckedChain> PendingTxSign<'a, C> {
     pub(crate) fn request(&self) -> &crate::policy_state::MintRequest {
-        #[cfg(feature = "mainnet-write")]
-        {
-            &self.inner.request
-        }
-        #[cfg(not(feature = "mainnet-write"))]
-        {
-            match self.never.0 {}
-        }
+        &self.inner.request
     }
 
-    /// The store and the profile the attempt commits to.
-    pub(crate) fn target(&self) -> (&'a PersistedWindowStore, &'a MainnetWriteContext) {
-        #[cfg(feature = "mainnet-write")]
-        {
-            (self.inner.store, self.inner.context)
-        }
-        #[cfg(not(feature = "mainnet-write"))]
-        {
-            match self.never.0 {}
-        }
+    pub(crate) fn target(&self) -> (&'a PersistedWindowStore, &'a CheckedWriteContext<C>) {
+        (self.inner.store, self.inner.context)
     }
 
-    /// The signing authority over the record the attempt's begin minted.
     pub(crate) fn finish(
         self,
         minted: crate::policy_state::MintedRecord,
-    ) -> Result<MainnetTxSignAuthorization, MainnetAuthorizationError> {
-        #[cfg(feature = "mainnet-write")]
-        {
-            self.inner.finish(minted)
-        }
-        #[cfg(not(feature = "mainnet-write"))]
-        {
-            let _minted = minted;
-            match self.never.0 {}
-        }
+    ) -> Result<Authorization<C, Transaction>, MainnetAuthorizationError> {
+        self.inner.finish(minted)
     }
 }
 
-/// Resolves one classic signing of a canonical operation without minting.
-///
-/// It runs every check of [`resolve_tx_sign`], including the match of the
-/// envelope against the stored intent and the lineage of the latest
-/// attempt, and returns the checked request.
+/// Resolves canonical signing on the checked chain without minting.
+/// The retained intent, predecessor and original execution end are checked
+/// before returning inputs for the atomic attempt begin.
 ///
 /// # Errors
-///
-/// The refusals of [`resolve_tx_sign`]; `intent_mismatch` for a request
-/// without an operation or whose operation holds no canonical intent.
-pub async fn resolve_canonical_tx_sign(
-    req: TxSignRequest<'_>,
-) -> Result<PendingTxSign<'_>, MainnetAuthorizationError> {
-    #[cfg(feature = "mainnet-write")]
-    {
-        let mut detail = None;
-        let result = match enabled::tx(req, &mut detail).await {
-            Ok(enabled::Resolved::Canonical(inner)) => Ok(PendingTxSign { inner }),
-            Ok(enabled::Resolved::Envelope(_)) => Err(MainnetAuthorizationError::Refused(
-                MainnetPrecondition::IntentMismatch,
-            )),
-            Err(error) => Err(error),
-        };
-        report_detail("resolve_canonical_tx_sign", result, detail.as_deref())
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        req.context.absurd()
-    }
+/// Returns the refusals of ordinary resolution, or intent mismatch for a
+/// request without a canonical operation.
+pub async fn resolve_canonical_tx_sign<C: CheckedChain>(
+    req: TxSignRequest<'_, C>,
+) -> Result<PendingTxSign<'_, C>, MainnetAuthorizationError> {
+    let mut detail = None;
+    let result = match enabled::tx(req, &mut detail).await {
+        Ok(enabled::Resolved::Canonical(inner)) => Ok(PendingTxSign { inner }),
+        Ok(enabled::Resolved::Envelope(_)) => Err(MainnetAuthorizationError::Refused(
+            MainnetPrecondition::IntentMismatch,
+        )),
+        Err(error) => Err(error),
+    };
+    report_detail("resolve_canonical_tx_sign", result, detail.as_deref())
 }
 
 /// Resolves checked proofs into authority to sign one Soroban payment intent.
@@ -1260,10 +1238,6 @@ mod checks {
         profile::{caip2::Caip2, schema::same_provider_host},
     };
 
-    #[allow(
-        dead_code,
-        reason = "shared admission for classic transaction resolution"
-    )]
     pub(super) fn descriptor<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         name: &'static str,
@@ -1278,10 +1252,6 @@ mod checks {
         tool.chain_id = context.chain().caip2_str().to_owned();
         tool
     }
-    #[allow(
-        dead_code,
-        reason = "shared admission for classic transaction resolution"
-    )]
     pub(super) fn policy_body<'a, C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         policy: &'a VerifiedPolicy,
@@ -1308,10 +1278,6 @@ mod checks {
     ///
     /// Refuses with `EndpointUnavailable` when `deadline` has already passed before the probe starts
     /// or passes before its answer is used.
-    #[allow(
-        dead_code,
-        reason = "shared admission for classic transaction resolution"
-    )]
     pub(super) async fn endpoint<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         client: &StellarRpcClient,
@@ -1345,10 +1311,6 @@ mod checks {
     }
 
     /// Compares the enabled primary host with the checked snapshot's authority and URL.
-    #[allow(
-        dead_code,
-        reason = "shared admission for classic transaction resolution"
-    )]
     pub(super) fn host_agreement<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         enablement: &EnablementRecord,
@@ -1372,10 +1334,6 @@ mod checks {
     /// except that an account denial keeps its reason under either authority.
     /// A permitting decision whose rule carries a balance floor refuses as
     /// [`uncovered_floor_use`] states for the evaluated `account_view`.
-    #[allow(
-        dead_code,
-        reason = "shared admission for classic transaction resolution"
-    )]
     pub(super) fn check_evaluation(
         engine: &PolicyEngineV1,
         evaluation: &Evaluation,
@@ -1412,10 +1370,6 @@ mod checks {
     }
 
     /// The refusal of an engine error: an accounting error keeps its code.
-    #[allow(
-        dead_code,
-        reason = "shared admission for classic transaction resolution"
-    )]
     pub(super) fn engine_refusal(error: &PolicyError) -> MainnetAuthorizationError {
         match error {
             PolicyError::AccountingOverflow => {
@@ -1431,10 +1385,6 @@ mod checks {
     /// The checks a policy authority must pass at `now`: it names the
     /// context's profile and chain and the verified policy's digest and
     /// sequence, and its governing end lies after `now`.
-    #[allow(
-        dead_code,
-        reason = "shared admission for classic transaction resolution"
-    )]
     pub(super) fn check_policy_authority<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         policy: &VerifiedPolicy,
@@ -1461,10 +1411,6 @@ mod checks {
         require(now < authority.governing_until_ms(), P::Expired)
     }
 
-    #[allow(
-        dead_code,
-        reason = "shared admission for classic transaction resolution"
-    )]
     pub(super) fn witness<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         body: &MainnetBody,
@@ -1530,7 +1476,6 @@ mod checks {
         clippy::too_many_arguments,
         reason = "authority, audit and signer checks share one clock and context"
     )]
-    #[allow(dead_code, reason = "shared checks for classic transaction resolution")]
     pub(super) fn final_checks<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         policy: &VerifiedPolicy,
@@ -1583,7 +1528,6 @@ mod checks {
     /// A missing record refuses `ApprovalNotFound`, so no approval admits on
     /// inbox material alone. A revoked record refuses `ApprovalRevoked`, also
     /// for the payment that continues a used message proof of the record.
-    #[allow(dead_code, reason = "shared checks for classic transaction resolution")]
     pub(super) fn check_approval_facts(
         facts: Option<&ApprovalFacts>,
         approval: &ApprovalWitness,
@@ -1644,7 +1588,6 @@ mod checks {
     }
 
     /// The checks an approval witness must pass under [`final_checks`].
-    #[allow(dead_code, reason = "shared checks for classic transaction resolution")]
     pub(super) fn approval_checks<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         policy: &VerifiedPolicy,
@@ -1747,7 +1690,7 @@ mod checks {
     }
 }
 
-/// Accounting adapters shared by checked protected chains; execution stays concrete.
+/// Accounting adapters shared by checked protected chains.
 mod accounting_checks {
     use super::*;
     use crate::mainnet::{
@@ -1774,10 +1717,6 @@ mod accounting_checks {
     }
 
     /// Native payment and creation debit their decoded amount and the envelope fee.
-    #[allow(
-        dead_code,
-        reason = "shared classic reservations precede protected Testnet execution"
-    )]
     pub(super) fn classic_native_reservation(
         asset: Option<&CanonicalAsset>,
         amount: i128,
@@ -1854,10 +1793,6 @@ mod accounting_checks {
 
     /// A restricted payment binds both evaluated rules with its checked grant.
     /// Every no-floor path requires coherent restriction binding and end presence.
-    #[allow(
-        dead_code,
-        reason = "shared composed floors precede protected Testnet classic execution"
-    )]
     pub(super) fn bind_classic_floor<C: CheckedChain>(
         floor: Option<&FloorSource>,
         (context, policy, signer): (&CheckedWriteContext<C>, &VerifiedPolicy, &EnrolledSigner),
@@ -1902,14 +1837,10 @@ mod accounting_checks {
     }
 }
 
-#[cfg(feature = "mainnet-write")]
 mod enabled {
     use super::super::restriction::ToolsetRestriction;
     use super::super::{
-        AuthorizationDomain, MainnetPrecondition as P, RecomputedFacts,
-        authorization::{SorobanIntentInner, SubmitInner, TxSignInner},
-        digest::{BindingFacts, content_digest, entries_digest},
-        mint,
+        MainnetPrecondition as P, authorization::TxSignInner, digest::BindingFacts, mint,
         refusal::require,
     };
     use super::accounting_checks::*;
@@ -1919,21 +1850,13 @@ mod enabled {
         account::fetch_account,
         endpoint_identity::EndpointIdentity,
         policy_state::{
-            ApprovalStatus, ClassicFloorRequest, ConsumptionBinding, DomainBinding, FloorSource,
-            MintAuthority, MintRequest, floor_rule_matches, read_classic_floor,
+            ClassicFloorRequest, DomainBinding, FloorSource, MintAuthority, MintRequest,
+            read_classic_floor,
         },
         policy_view::AccountViewAdapter,
     };
-    use stellar_agent_core::mainnet::decision::AuthorityScope;
     use stellar_agent_core::{
-        approval::{
-            store::governing_ttl_ms,
-            subject::{
-                approval_subject_classic, approval_subject_x402,
-                approval_subject_x402_authenticated, root_invocation_digest, soroban_intent_digest,
-            },
-            witness::ApprovedKind,
-        },
+        approval::{store::governing_ttl_ms, subject::approval_subject_classic},
         asset_id::CanonicalAsset,
         cross_check::CrossCheckValue,
         envelope_decode::{MemoKind, decode_authoritative_args, payment_memo_shape},
@@ -1943,15 +1866,12 @@ mod enabled {
             Evaluation, PolicyEngine, PolicyEvaluationInputs, PolicyEvaluationSnapshot,
             ToolDescriptor,
             v1::{
-                AccountReservesView, ActionKind, PolicyEngineV1, PolicyStateStore, ValueClass,
-                ValueLeg, criteria::state_store::WindowEntry, value::derive_value_class,
+                AccountReservesView, PolicyEngineV1, PolicyStateStore,
+                criteria::state_store::WindowEntry, value::derive_value_class,
             },
         },
     };
-    use stellar_xdr::{
-        HostFunction, OperationBody, ReadXdr as _, ScAddress, ScVal, SorobanAuthorizedFunction,
-        TransactionEnvelope,
-    };
+    use stellar_xdr::{OperationBody, ReadXdr as _, TransactionEnvelope};
 
     fn refused(p: P) -> MainnetAuthorizationError {
         MainnetAuthorizationError::Refused(p)
@@ -1989,8 +1909,8 @@ mod enabled {
         clippy::too_many_arguments,
         reason = "the mint binds every proof and the sized holds"
     )]
-    fn request(
-        context: &MainnetWriteContext,
+    fn request<C: CheckedChain>(
+        context: &CheckedWriteContext<C>,
         binding: DomainBinding,
         consumer: MainnetConsumer,
         policy: &VerifiedPolicy,
@@ -2042,14 +1962,14 @@ mod enabled {
     /// The engine, context, source account view, and instant a restricted
     /// payment's two evaluations share. The account view is the floor source
     /// when a floor rule matches either the routed or outer descriptor.
-    struct RestrictedFrame<'a> {
+    struct RestrictedFrame<'a, C: CheckedChain> {
         engine: &'a PolicyEngineV1,
-        context: &'a MainnetWriteContext,
+        context: &'a CheckedWriteContext<C>,
         account: &'a dyn AccountReservesView,
         now: u64,
     }
 
-    impl RestrictedFrame<'_> {
+    impl<C: CheckedChain> RestrictedFrame<'_, C> {
         /// Evaluates the routed descriptor and the outer
         /// `stellar_toolset_invoke` descriptor against one private window
         /// image hydrated from the authenticated store at the frame's instant.
@@ -2077,7 +1997,7 @@ mod enabled {
                 )
                 .map_err(|_| refused(P::StoreUnavailable))?;
             let snapshot = PolicyEvaluationSnapshot::new(state, self.now);
-            #[cfg(test)]
+            #[cfg(all(test, feature = "mainnet-write"))]
             crate::mainnet::restriction::tests::observe("hydrate", args, self.now);
             let facts = restriction.facts();
             let mut outer_args = args.clone();
@@ -2085,7 +2005,7 @@ mod enabled {
             outer_args["action"] = facts.action.into();
             let value = derive_value_class("stellar_pay_commit", args);
             let evaluate = |tool: &ToolDescriptor, args: &serde_json::Value| {
-                #[cfg(test)]
+                #[cfg(all(test, feature = "mainnet-write"))]
                 crate::mainnet::restriction::tests::observe(&tool.name, args, self.now);
                 self.engine
                     .evaluate_in_snapshot(
@@ -2120,10 +2040,10 @@ mod enabled {
         execution_end_ms: Option<u64>,
     }
 
-    pub(super) async fn canonical_resolution(
-        req: &TxSignRequest<'_>,
+    pub(super) async fn canonical_resolution<C: CheckedChain>(
+        req: &TxSignRequest<'_, C>,
         tx: &stellar_xdr::TransactionV1Envelope,
-        identity: &OperationContext<'_, Mainnet, String>,
+        identity: &OperationContext<'_, C, String>,
         fee_cap: u32,
         now_ms: u64,
     ) -> Result<Option<CanonicalResolution>, MainnetAuthorizationError> {
@@ -2183,10 +2103,10 @@ mod enabled {
     /// The envelope's shape, its signatures and its on-chain deadline are
     /// checked before the endpoint identity probe, so an envelope refused on
     /// them triggers no request.
-    pub(super) async fn tx<'a>(
-        req: TxSignRequest<'a>,
+    pub(super) async fn tx<'a, C: CheckedChain>(
+        req: TxSignRequest<'a, C>,
         detail: &mut Option<String>,
-    ) -> Result<Resolved<'a>, MainnetAuthorizationError> {
+    ) -> Result<Resolved<'a, C>, MainnetAuthorizationError> {
         let now = now()?;
         let deadline = tokio::time::Instant::now() + req.probe_deadline;
         let body = policy_body(req.context, req.policy, req.enablement)?;
@@ -2217,6 +2137,9 @@ mod enabled {
         )?;
         require(tx.signatures.is_empty(), P::EnvelopePreSigned)?;
         let chain_deadline = check_classic_deadline(&tx.tx.cond, now).map_err(refused)?;
+        let chain_deadline_ms = chain_deadline
+            .checked_mul(1000)
+            .ok_or_else(|| refused(P::DeadlineTooFar))?;
         let bound = req
             .restriction
             .as_ref()
@@ -2284,7 +2207,7 @@ mod enabled {
         let now = self::now()?;
         let adapter = AccountViewAdapter::new(&view);
         let account = FloorSource::view_or(floor.as_ref(), &adapter);
-        #[cfg(test)]
+        #[cfg(all(test, feature = "mainnet-write"))]
         if req.restriction.is_none() {
             crate::mainnet::restriction::tests::observe(&descriptor.name, &args, now);
         }
@@ -2409,10 +2332,7 @@ mod enabled {
             }
             .min(resolution.execution_end_ms.unwrap_or(u64::MAX))
             .min(bound.as_ref().map_or(u64::MAX, |binding| binding.end_ms()));
-            require(
-                chain_deadline.saturating_mul(1000) < end_ms,
-                P::DeadlineTooFar,
-            )?;
+            require(chain_deadline_ms < end_ms, P::DeadlineTooFar)?;
         }
         enablement_agreement(req.context, body, req.enablement)?;
         let mut request = request(
@@ -2434,7 +2354,7 @@ mod enabled {
             req.witness,
             &req.audit,
             entries,
-            Some(chain_deadline.saturating_mul(1000)),
+            Some(chain_deadline_ms),
         );
         request.operation = req.operation;
         request.intent_digest = canonical.as_ref().map(|c| c.digest);
@@ -2473,18 +2393,18 @@ mod enabled {
     }
 
     /// A checked classic signing, before its mint.
-    pub(super) enum Resolved<'a> {
+    pub(super) enum Resolved<'a, C: CheckedChain> {
         /// An envelope or unlinked signing, minted by the public mint.
-        Envelope(Pending<'a>),
+        Envelope(Pending<'a, C>),
         /// A canonical operation's signing, minted inside its attempt.
-        Canonical(Pending<'a>),
+        Canonical(Pending<'a, C>),
     }
 
     /// The checked request and the proofs its header binds.
-    pub(super) struct Pending<'a> {
+    pub(super) struct Pending<'a, C: CheckedChain> {
         pub(super) request: MintRequest,
         endpoint: EndpointIdentity,
-        pub(super) context: &'a MainnetWriteContext,
+        pub(super) context: &'a CheckedWriteContext<C>,
         pub(super) store: &'a PersistedWindowStore,
         signer: &'a EnrolledSigner,
         enablement: &'a EnablementRecord,
@@ -2495,10 +2415,12 @@ mod enabled {
         restriction: Option<crate::mainnet::restriction::ToolsetRestriction>,
     }
 
-    impl Pending<'_> {
+    impl<C: CheckedChain> Pending<'_, C> {
         /// Mints through the public mint, then assembles the authorization.
-        pub(super) fn mint(self) -> Result<MainnetTxSignAuthorization, MainnetAuthorizationError> {
-            #[cfg(test)]
+        pub(super) fn mint(
+            self,
+        ) -> Result<Authorization<C, Transaction>, MainnetAuthorizationError> {
+            #[cfg(all(test, feature = "mainnet-write"))]
             competing_writer::run();
             let minted = self
                 .store
@@ -2511,7 +2433,7 @@ mod enabled {
         pub(super) fn finish(
             self,
             minted: crate::policy_state::MintedRecord,
-        ) -> Result<MainnetTxSignAuthorization, MainnetAuthorizationError> {
+        ) -> Result<Authorization<C, Transaction>, MainnetAuthorizationError> {
             let header = mint::header(
                 self.context,
                 self.store,
@@ -2523,7 +2445,7 @@ mod enabled {
                 self.witness,
                 self.audit,
             )?;
-            Ok(MainnetTxSignAuthorization {
+            Ok(Authorization {
                 header,
                 payload: TxSignInner {
                     binding: self.request.binding,
@@ -2533,535 +2455,563 @@ mod enabled {
             })
         }
     }
-    fn address_string(address: &ScAddress) -> Result<String, MainnetAuthorizationError> {
-        stellar_agent_core::sc_address::scaddress_destination_strkey(address)
-            .map_err(|_| refused(P::IntentShape))
-    }
-    pub(super) async fn intent(
-        req: SorobanIntentRequest<'_>,
-    ) -> Result<MainnetSorobanIntentAuthorization, MainnetAuthorizationError> {
-        // An unreadable clock refuses before any request.
-        now()?;
-        let deadline = tokio::time::Instant::now() + req.probe_deadline;
-        let body = policy_body(req.context, req.policy, req.enablement)?;
-        // An authenticated payment continues its consumed message
-        // authorization; a plain payment has none.
-        let identity =
-            OperationContext::intent(req.context, req.intent.consumer, req.authenticated)?;
-        let authenticated = req.authenticated;
-        let endpoint = endpoint(req.context, req.client, deadline, req.enablement).await?;
-        identity.network(req.intent.network_id)?;
-        let root = req.intent.root_invocation;
-        require(root.sub_invocations.is_empty(), P::IntentShape)?;
-        let SorobanAuthorizedFunction::ContractFn(function) = &root.function else {
-            return Err(refused(P::IntentShape));
+    #[cfg(feature = "mainnet-write")]
+    pub(super) use specialized::*;
+    #[cfg(feature = "mainnet-write")]
+    mod specialized {
+        use super::super::super::{
+            AuthorizationDomain, RecomputedFacts,
+            authorization::{SorobanIntentInner, SubmitInner},
+            digest::{content_digest, entries_digest},
         };
-        require(
-            function.function_name.0.as_slice() == b"transfer",
-            P::IntentShape,
-        )?;
-        let ScAddress::Contract(_) = function.contract_address else {
-            return Err(refused(P::IntentShape));
-        };
-        let [
-            ScVal::Address(from),
-            ScVal::Address(to),
-            ScVal::I128(amount),
-        ] = function.args.as_slice()
-        else {
-            return Err(refused(P::IntentShape));
-        };
-        require(
-            !matches!(to, ScAddress::MuxedContract(_)) || endpoint.admits_muxed_contract(),
-            P::IntentPayeeProtocolUnsupported,
-        )?;
-        let payer = identity.payer(from, req.signer.public_key())?;
-        let amount = (i128::from(amount.hi) << 64) | i128::from(amount.lo);
-        require(amount > 0, P::IntentShape)?;
-        let asset = address_string(&function.contract_address)?;
-        let canonical = CanonicalAsset::contract(&asset).map_err(|_| refused(P::IntentShape))?;
-        let digest = soroban_intent_digest(&req.intent.network_id, root)
-            .map_err(|_| refused(P::IntentShape))?;
-        let view = fetch_account(req.client, &payer, &[])
-            .await
-            .map_err(|_| refused(P::AccountUnavailable))?;
-        let value = ValueClass::single(ValueLeg {
-            kind: ActionKind::X402Payment,
-            amount: Some(amount),
-            asset: Some(asset.clone()),
-            destination: Some(address_string(to)?),
-        });
-        // The policy evaluates the rule of the tool the operator approved.
-        let descriptor = descriptor(
-            req.context,
-            if authenticated.is_some() {
-                "stellar_x402_authenticated_payment"
-            } else {
-                "stellar_x402_create_payment"
+        use super::*;
+        use crate::policy_state::{ApprovalStatus, ConsumptionBinding, floor_rule_matches};
+        use stellar_agent_core::{
+            approval::subject::{
+                approval_subject_x402, approval_subject_x402_authenticated, root_invocation_digest,
+                soroban_intent_digest,
             },
-        );
-        let engine = req.policy.engine();
-        let floor = if floor_rule_matches(&engine, &descriptor) {
-            Some(
-                FloorSource::read(
-                    req.client,
-                    &payer,
-                    req.store,
-                    req.context.profile(),
-                    crate::operational::readiness_deadline(),
-                )
-                .await
-                .map_err(floor_refusal)?,
-            )
-        } else {
-            None
+            mainnet::decision::AuthorityScope,
+            policy::v1::{ActionKind, ValueClass, ValueLeg},
         };
-        // The evaluation instant follows every awaited read.
-        let now = self::now()?;
-        let adapter = AccountViewAdapter::new(&view);
-        let account_view = FloorSource::view_or(floor.as_ref(), &adapter);
-        let evaluation = engine
-            .evaluate_with_value_full(
-                &descriptor,
-                &serde_json::json!({"chain_id": "stellar:mainnet"}),
+        use stellar_xdr::{HostFunction, ScAddress, ScVal, SorobanAuthorizedFunction};
+
+        fn address_string(address: &ScAddress) -> Result<String, MainnetAuthorizationError> {
+            stellar_agent_core::sc_address::scaddress_destination_strkey(address)
+                .map_err(|_| refused(P::IntentShape))
+        }
+        pub(in crate::mainnet::resolve) async fn intent(
+            req: SorobanIntentRequest<'_>,
+        ) -> Result<MainnetSorobanIntentAuthorization, MainnetAuthorizationError> {
+            // An unreadable clock refuses before any request.
+            now()?;
+            let deadline = tokio::time::Instant::now() + req.probe_deadline;
+            let body = policy_body(req.context, req.policy, req.enablement)?;
+            // An authenticated payment continues its consumed message
+            // authorization; a plain payment has none.
+            let identity =
+                OperationContext::intent(req.context, req.intent.consumer, req.authenticated)?;
+            let authenticated = req.authenticated;
+            let endpoint = endpoint(req.context, req.client, deadline, req.enablement).await?;
+            identity.network(req.intent.network_id)?;
+            let root = req.intent.root_invocation;
+            require(root.sub_invocations.is_empty(), P::IntentShape)?;
+            let SorobanAuthorizedFunction::ContractFn(function) = &root.function else {
+                return Err(refused(P::IntentShape));
+            };
+            require(
+                function.function_name.0.as_slice() == b"transfer",
+                P::IntentShape,
+            )?;
+            let ScAddress::Contract(_) = function.contract_address else {
+                return Err(refused(P::IntentShape));
+            };
+            let [
+                ScVal::Address(from),
+                ScVal::Address(to),
+                ScVal::I128(amount),
+            ] = function.args.as_slice()
+            else {
+                return Err(refused(P::IntentShape));
+            };
+            require(
+                !matches!(to, ScAddress::MuxedContract(_)) || endpoint.admits_muxed_contract(),
+                P::IntentPayeeProtocolUnsupported,
+            )?;
+            let payer = identity.payer(from, req.signer.public_key())?;
+            let amount = (i128::from(amount.hi) << 64) | i128::from(amount.lo);
+            require(amount > 0, P::IntentShape)?;
+            let asset = address_string(&function.contract_address)?;
+            let canonical =
+                CanonicalAsset::contract(&asset).map_err(|_| refused(P::IntentShape))?;
+            let digest = soroban_intent_digest(&req.intent.network_id, root)
+                .map_err(|_| refused(P::IntentShape))?;
+            let view = fetch_account(req.client, &payer, &[])
+                .await
+                .map_err(|_| refused(P::AccountUnavailable))?;
+            let value = ValueClass::single(ValueLeg {
+                kind: ActionKind::X402Payment,
+                amount: Some(amount),
+                asset: Some(asset.clone()),
+                destination: Some(address_string(to)?),
+            });
+            // The policy evaluates the rule of the tool the operator approved.
+            let descriptor = descriptor(
+                req.context,
+                if authenticated.is_some() {
+                    "stellar_x402_authenticated_payment"
+                } else {
+                    "stellar_x402_create_payment"
+                },
+            );
+            let engine = req.policy.engine();
+            let floor = if floor_rule_matches(&engine, &descriptor) {
+                Some(
+                    FloorSource::read(
+                        req.client,
+                        &payer,
+                        req.store,
+                        req.context.profile(),
+                        crate::operational::readiness_deadline(),
+                    )
+                    .await
+                    .map_err(floor_refusal)?,
+                )
+            } else {
+                None
+            };
+            // The evaluation instant follows every awaited read.
+            let now = self::now()?;
+            let adapter = AccountViewAdapter::new(&view);
+            let account_view = FloorSource::view_or(floor.as_ref(), &adapter);
+            let evaluation = engine
+                .evaluate_with_value_full(
+                    &descriptor,
+                    &serde_json::json!({"chain_id": "stellar:mainnet"}),
+                    req.context.profile(),
+                    value.clone(),
+                    Some(account_view),
+                    None,
+                    None,
+                    None,
+                    None,
+                    now,
+                )
+                .map_err(|error| engine_refusal(&error))?;
+            check_evaluation(&engine, &evaluation, req.authority, account_view)?;
+            let entries = crate::mainnet::holds::size_evaluated_holds(
+                &engine,
                 req.context.profile(),
-                value.clone(),
-                Some(account_view),
-                None,
-                None,
-                None,
+                (&descriptor, &evaluation),
                 None,
                 now,
             )
             .map_err(|error| engine_refusal(&error))?;
-        check_evaluation(&engine, &evaluation, req.authority, account_view)?;
-        let entries = crate::mainnet::holds::size_evaluated_holds(
-            &engine,
-            req.context.profile(),
-            (&descriptor, &evaluation),
-            None,
-            now,
-        )
-        .map_err(|error| engine_refusal(&error))?;
-        witness(
-            req.context,
-            body,
-            CrossCheckValue::Amount {
-                asset: &canonical,
-                base_units: amount,
-            },
-            false,
-            digest,
-            req.witness,
-        )?;
-        final_checks(
-            req.context,
-            req.policy,
-            req.authority,
-            authenticated.map_or_else(
-                || approval_subject_x402(&digest),
-                |receipt| approval_subject_x402_authenticated(&digest, receipt.home_domain()),
-            ),
-            ApprovedKind::X402Payment,
-            governing_ttl_ms(&evaluation),
-            &req.audit,
-            req.signer,
-            now,
-            req.store,
-            req.operation,
-        )?;
-        enablement_agreement(req.context, body, req.enablement)?;
-        let mut request = request(
-            req.context,
-            DomainBinding::Soroban {
-                intent_digest: digest,
-            },
-            identity.consumer,
-            req.policy,
-            body,
-            &endpoint,
-            req.signer,
-            req.enablement,
-            req.authority,
-            req.witness,
-            &req.audit,
-            entries,
-            None,
-        );
-        // The ledger checks, under its lock, that the parent is the used
-        // message record of the same approval.
-        request.parent = authenticated.map(MessageUseReceipt::id);
-        request.operation = req.operation;
-        request.native_reservation = Some(intent_native_reservation(req.context, &asset, amount)?);
-        request.floor = bind_floor(
-            floor.as_ref(),
-            (req.context, req.policy, req.signer),
-            &descriptor,
-            &evaluation,
-            &request,
-        )?;
-        #[cfg(test)]
-        competing_writer::run();
-        let minted = req
-            .store
-            .mint_authorization(req.context.profile(), &request)
-            .map_err(crate::mainnet::refusal::store_error)?;
-        let header = mint::header(
-            req.context,
-            req.store,
-            &request,
-            minted,
-            &endpoint,
-            req.signer,
-            req.enablement,
-            req.witness,
-            req.audit,
-        )?;
-        Ok(MainnetSorobanIntentAuthorization {
-            header,
-            payload: SorobanIntentInner {
-                binding: request.binding,
-                entries: request.holds,
-                facts: request.bindings,
-                authorization_ttl_ms: request.authorization_ttl_ms,
-                nonce: req.nonce,
-                signature_expiration_ledger: req.signature_expiration_ledger,
-            },
-        })
-    }
-    pub(super) fn message(
-        req: MessageSignRequest<'_>,
-    ) -> Result<MainnetMessageSignAuthorization, MainnetAuthorizationError> {
-        let now = now()?;
-        let identity = OperationContext::message(req.context, req.consumer, req.intent.consumer)?;
-        let body = policy_body(req.context, req.policy, req.enablement)?;
-        identity.network(req.intent.network_id)?;
-        let digest = soroban_intent_digest(&req.intent.network_id, req.intent.root_invocation)
-            .map_err(|_| refused(P::IntentShape))?;
-        match req.authority {
-            MainnetAuthority::Approval(approval) => {
-                let bound = approval.bound();
-                let approval = approval.witness();
-                approval_scope(req.context, req.policy, approval)?;
-                require(
-                    approval.kind() == ApprovedKind::X402Payment,
-                    P::ApprovalKindMismatch,
-                )?;
-                // The approval binds the SEP-10 counterparty: a challenge for
-                // another home domain cannot satisfy it.
-                require(
-                    approval.subject()
-                        == approval_subject_x402_authenticated(
-                            &digest,
-                            &req.message.domain.home_domain,
-                        ),
-                    P::ApprovalSubjectMismatch,
-                )?;
-                require(approval.created_at_ms() <= now, P::NotYetValid)?;
-                require(now < approval.expires_at_ms(), P::ApprovalExpired)?;
-                check_policy_authority(req.context, req.policy, bound, now)?;
-                require(
-                    matches!(bound.scope(), AuthorityScope::X402Authenticated { home_domain, .. }
+            witness(
+                req.context,
+                body,
+                CrossCheckValue::Amount {
+                    asset: &canonical,
+                    base_units: amount,
+                },
+                false,
+                digest,
+                req.witness,
+            )?;
+            final_checks(
+                req.context,
+                req.policy,
+                req.authority,
+                authenticated.map_or_else(
+                    || approval_subject_x402(&digest),
+                    |receipt| approval_subject_x402_authenticated(&digest, receipt.home_domain()),
+                ),
+                ApprovedKind::X402Payment,
+                governing_ttl_ms(&evaluation),
+                &req.audit,
+                req.signer,
+                now,
+                req.store,
+                req.operation,
+            )?;
+            enablement_agreement(req.context, body, req.enablement)?;
+            let mut request = request(
+                req.context,
+                DomainBinding::Soroban {
+                    intent_digest: digest,
+                },
+                identity.consumer,
+                req.policy,
+                body,
+                &endpoint,
+                req.signer,
+                req.enablement,
+                req.authority,
+                req.witness,
+                &req.audit,
+                entries,
+                None,
+            );
+            // The ledger checks, under its lock, that the parent is the used
+            // message record of the same approval.
+            request.parent = authenticated.map(MessageUseReceipt::id);
+            request.operation = req.operation;
+            request.native_reservation =
+                Some(intent_native_reservation(req.context, &asset, amount)?);
+            request.floor = bind_floor(
+                floor.as_ref(),
+                (req.context, req.policy, req.signer),
+                &descriptor,
+                &evaluation,
+                &request,
+            )?;
+            #[cfg(test)]
+            competing_writer::run();
+            let minted = req
+                .store
+                .mint_authorization(req.context.profile(), &request)
+                .map_err(crate::mainnet::refusal::store_error)?;
+            let header = mint::header(
+                req.context,
+                req.store,
+                &request,
+                minted,
+                &endpoint,
+                req.signer,
+                req.enablement,
+                req.witness,
+                req.audit,
+            )?;
+            Ok(MainnetSorobanIntentAuthorization {
+                header,
+                payload: SorobanIntentInner {
+                    binding: request.binding,
+                    entries: request.holds,
+                    facts: request.bindings,
+                    authorization_ttl_ms: request.authorization_ttl_ms,
+                    nonce: req.nonce,
+                    signature_expiration_ledger: req.signature_expiration_ledger,
+                },
+            })
+        }
+        pub(in crate::mainnet::resolve) fn message(
+            req: MessageSignRequest<'_>,
+        ) -> Result<MainnetMessageSignAuthorization, MainnetAuthorizationError> {
+            let now = now()?;
+            let identity =
+                OperationContext::message(req.context, req.consumer, req.intent.consumer)?;
+            let body = policy_body(req.context, req.policy, req.enablement)?;
+            identity.network(req.intent.network_id)?;
+            let digest = soroban_intent_digest(&req.intent.network_id, req.intent.root_invocation)
+                .map_err(|_| refused(P::IntentShape))?;
+            match req.authority {
+                MainnetAuthority::Approval(approval) => {
+                    let bound = approval.bound();
+                    let approval = approval.witness();
+                    approval_scope(req.context, req.policy, approval)?;
+                    require(
+                        approval.kind() == ApprovedKind::X402Payment,
+                        P::ApprovalKindMismatch,
+                    )?;
+                    // The approval binds the SEP-10 counterparty: a challenge for
+                    // another home domain cannot satisfy it.
+                    require(
+                        approval.subject()
+                            == approval_subject_x402_authenticated(
+                                &digest,
+                                &req.message.domain.home_domain,
+                            ),
+                        P::ApprovalSubjectMismatch,
+                    )?;
+                    require(approval.created_at_ms() <= now, P::NotYetValid)?;
+                    require(now < approval.expires_at_ms(), P::ApprovalExpired)?;
+                    check_policy_authority(req.context, req.policy, bound, now)?;
+                    require(
+                        matches!(bound.scope(), AuthorityScope::X402Authenticated { home_domain, .. }
                         if *home_domain == req.message.domain.home_domain),
-                    P::AuthorityScopeMismatch,
-                )?;
-                // The message consumes the record of the operation it names;
-                // without that identity no record matches.
-                let facts = ApprovalStatus::new(req.store, req.context.profile())
-                    .facts_by_nonce(approval.nonce())
-                    .map_err(crate::mainnet::refusal::store_error)?;
-                check_approval_facts(facts.as_ref(), approval, req.approval_operation, now)?;
+                        P::AuthorityScopeMismatch,
+                    )?;
+                    // The message consumes the record of the operation it names;
+                    // without that identity no record matches.
+                    let facts = ApprovalStatus::new(req.store, req.context.profile())
+                        .facts_by_nonce(approval.nonce())
+                        .map_err(crate::mainnet::refusal::store_error)?;
+                    check_approval_facts(facts.as_ref(), approval, req.approval_operation, now)?;
+                }
+                MainnetAuthority::Policy(authority) => {
+                    check_policy_authority(req.context, req.policy, authority, now)?;
+                    // The policy authority binds the SEP-10 counterparty through
+                    // its scope: only an authenticated x402 decision for this
+                    // challenge's home domain covers the message.
+                    require(
+                        matches!(
+                            authority.scope(),
+                            AuthorityScope::X402Authenticated { home_domain, .. }
+                                if *home_domain == req.message.domain.home_domain
+                        ),
+                        P::AuthorityScopeMismatch,
+                    )?;
+                }
             }
-            MainnetAuthority::Policy(authority) => {
-                check_policy_authority(req.context, req.policy, authority, now)?;
-                // The policy authority binds the SEP-10 counterparty through
-                // its scope: only an authenticated x402 decision for this
-                // challenge's home domain covers the message.
-                require(
-                    matches!(
-                        authority.scope(),
-                        AuthorityScope::X402Authenticated { home_domain, .. }
-                            if *home_domain == req.message.domain.home_domain
+            check_audit(req.context, &req.audit, now)?;
+            enablement_agreement(req.context, body, req.enablement)?;
+            let message = req.message;
+            let request = MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+                intent_digest: None,
+                predecessor: None,
+                approval_operation: req.approval_operation,
+                chain: req.context.chain(),
+                binding: DomainBinding::Message {
+                    domain: message.domain.clone(),
+                    content_digest: message.content_digest,
+                    ephemeral_public_key: message.ephemeral_public_key,
+                },
+                consumer: identity.consumer,
+                policy_sequence: req.policy.sequence(),
+                policy_digest: req.policy.digest(),
+                authority: mint_authority(req.authority),
+                chain_deadline_ms: None,
+                restriction_end_ms: None,
+                authorization_ttl_ms: u64::from(
+                    body.authorization_ttl_seconds
+                        .unwrap_or(MAINNET_AUTHORIZATION_TTL_SECONDS_DEFAULT),
+                ) * 1000,
+                bindings: BindingFacts {
+                    endpoint: None,
+                    signer: crate::mainnet::message::ephemeral_signer_fact(
+                        message.ephemeral_public_key,
                     ),
-                    P::AuthorityScopeMismatch,
-                )?;
+                    policy: req.policy.fact_digest(),
+                    enablement: req.enablement.fact_digest(),
+                    witness: None,
+                    reservation: None,
+                    authority: authority_fact(req.authority),
+                    audit: req.audit.fact_digest(),
+                    restriction: None,
+                },
+                holds: vec![],
+                parent: None,
+                operation: None,
+                floor: None,
+                native_reservation: None,
+            };
+            let minted = req
+                .store
+                .mint_authorization(req.context.profile(), &request)
+                .map_err(crate::mainnet::refusal::store_error)?;
+            mint::message(
+                req.context,
+                req.store,
+                request,
+                minted,
+                message.ephemeral_public_key,
+                req.enablement,
+                req.audit,
+            )
+        }
+        pub(in crate::mainnet::resolve) fn consume_message(
+            context: &MainnetWriteContext,
+            auth: MainnetMessageSignAuthorization,
+            store: &PersistedWindowStore,
+        ) -> Result<MessageUseReceipt, MainnetAuthorizationError> {
+            let id = auth.id();
+            let result = (|| {
+                let DomainBinding::Message {
+                    domain,
+                    content_digest: content,
+                    ephemeral_public_key,
+                } = &auth.payload.binding
+                else {
+                    return Err(refused(P::BindingMismatch));
+                };
+                let facts = RecomputedFacts {
+                    content_digest: content_digest(AuthorizationDomain::Message, content),
+                    entries_digest: entries_digest(&[]),
+                    audit: auth.header.audit.fresh_facts()?,
+                };
+                store
+                    .consume_authorization(
+                        context.profile(),
+                        id,
+                        &auth.consume_expect(&facts),
+                        &ConsumptionBinding::Message {
+                            domain: domain.clone(),
+                            content_digest: *content,
+                            ephemeral_public_key: *ephemeral_public_key,
+                        },
+                    )
+                    .map_err(crate::mainnet::refusal::store_error)?;
+                Ok(MessageFacts {
+                    domain: domain.clone(),
+                    content_digest: *content,
+                    ephemeral_public_key: *ephemeral_public_key,
+                })
+            })();
+            match report("consume_message_sign", result) {
+                Ok(facts) => Ok(MessageUseReceipt::new(auth, facts)),
+                Err(error) => {
+                    super::invalidate_after_refused_consume(store, context, id);
+                    Err(error)
+                }
             }
         }
-        check_audit(req.context, &req.audit, now)?;
-        enablement_agreement(req.context, body, req.enablement)?;
-        let message = req.message;
-        let request = MintRequest {
-            pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
-            intent_digest: None,
-            predecessor: None,
-            approval_operation: req.approval_operation,
-            chain: req.context.chain(),
-            binding: DomainBinding::Message {
-                domain: message.domain.clone(),
-                content_digest: message.content_digest,
-                ephemeral_public_key: message.ephemeral_public_key,
-            },
-            consumer: identity.consumer,
-            policy_sequence: req.policy.sequence(),
-            policy_digest: req.policy.digest(),
-            authority: mint_authority(req.authority),
-            chain_deadline_ms: None,
-            restriction_end_ms: None,
-            authorization_ttl_ms: u64::from(
-                body.authorization_ttl_seconds
-                    .unwrap_or(MAINNET_AUTHORIZATION_TTL_SECONDS_DEFAULT),
-            ) * 1000,
-            bindings: BindingFacts {
-                endpoint: None,
-                signer: super::super::message::ephemeral_signer_fact(message.ephemeral_public_key),
-                policy: req.policy.fact_digest(),
-                enablement: req.enablement.fact_digest(),
-                witness: None,
-                reservation: None,
-                authority: authority_fact(req.authority),
-                audit: req.audit.fact_digest(),
-                restriction: None,
-            },
-            holds: vec![],
-            parent: None,
-            operation: None,
-            floor: None,
-            native_reservation: None,
-        };
-        let minted = req
-            .store
-            .mint_authorization(req.context.profile(), &request)
-            .map_err(crate::mainnet::refusal::store_error)?;
-        mint::message(
-            req.context,
-            req.store,
-            request,
-            minted,
-            message.ephemeral_public_key,
-            req.enablement,
-            req.audit,
-        )
-    }
-    pub(super) fn consume_message(
-        context: &MainnetWriteContext,
-        auth: MainnetMessageSignAuthorization,
-        store: &PersistedWindowStore,
-    ) -> Result<MessageUseReceipt, MainnetAuthorizationError> {
-        let id = auth.id();
-        let result = (|| {
-            let DomainBinding::Message {
-                domain,
-                content_digest: content,
-                ephemeral_public_key,
+        pub(in crate::mainnet::resolve) fn consume_intent(
+            context: &MainnetWriteContext,
+            auth: MainnetSignedSorobanIntent,
+            intent: &SorobanIntent<'_>,
+            store: &PersistedWindowStore,
+        ) -> Result<IntentUseReceipt, MainnetAuthorizationError> {
+            let digest = soroban_intent_digest(&intent.network_id, intent.root_invocation)
+                .map_err(|_| refused(P::IntentShape))?;
+            auth.payload.check_intent_digest(&digest)?;
+            let root = root_invocation_digest(intent.root_invocation)
+                .map_err(|_| refused(P::IntentShape))?;
+            let facts = RecomputedFacts {
+                content_digest: content_digest(AuthorizationDomain::Soroban, &digest),
+                entries_digest: entries_digest(&auth.payload.entries),
+                audit: auth.header.audit.fresh_facts()?,
+            };
+            let id = auth.id();
+            let expect = auth
+                .header
+                .consume_expect(auth.payload.binding.clone(), &facts);
+            let receipt = IntentUseReceipt {
+                header: auth.header,
+                intent: digest,
+                root,
+                facts: auth.payload.facts,
+                authorization_ttl_ms: auth.payload.authorization_ttl_ms,
+            };
+            store
+                .consume_authorization(
+                    context.profile(),
+                    id,
+                    &expect,
+                    &ConsumptionBinding::RetainedIntent {
+                        intent_digest: digest,
+                    },
+                )
+                .map_err(crate::mainnet::refusal::store_error)?;
+            Ok(receipt)
+        }
+        pub(in crate::mainnet::resolve) fn submit(
+            req: SorobanSubmitRequest<'_>,
+        ) -> Result<MainnetSubmitAuthorization, MainnetAuthorizationError> {
+            let envelope = decode(req.final_envelope_xdr, P::DerivationMismatch)?;
+            let TransactionEnvelope::Tx(tx) = envelope else {
+                return Err(refused(P::DerivationMismatch));
+            };
+            let [operation] = tx.tx.operations.as_slice() else {
+                return Err(refused(P::DerivationMismatch));
+            };
+            let OperationBody::InvokeHostFunction(invoke) = &operation.body else {
+                return Err(refused(P::DerivationMismatch));
+            };
+            let HostFunction::InvokeContract(args) = &invoke.host_function else {
+                return Err(refused(P::DerivationMismatch));
+            };
+            require(
+                invoke.auth.as_slice() == req.signed_auth_entries,
+                P::AuthEntriesMismatch,
+            )?;
+            let mut roots = Vec::new();
+            for entry in req.signed_auth_entries {
+                let digest =
+                    soroban_intent_digest(&network_id(req.context), &entry.root_invocation)
+                        .map_err(|_| refused(P::IntentShape))?;
+                if digest == req.receipt.intent {
+                    roots.push(&entry.root_invocation);
+                }
+            }
+            let [root] = roots.as_slice() else {
+                return Err(refused(P::DerivationMismatch));
+            };
+            require(
+                matches!(&root.function, SorobanAuthorizedFunction::ContractFn(function) if function == args),
+                P::DerivationMismatch,
+            )?;
+            let root_digest = root_invocation_digest(root).map_err(|_| refused(P::IntentShape))?;
+            require(root_digest == req.receipt.root, P::DerivationMismatch)?;
+            let mut header = req.receipt.header;
+            receipt_context(req.context, &header)?;
+            let parent = header.id;
+            let request = MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+                intent_digest: None,
+                predecessor: None,
+                approval_operation: None,
+                chain: header.chain,
+                binding: DomainBinding::X402Submit {
+                    final_envelope_sha256: approval_subject_classic(req.final_envelope_xdr),
+                    root_invocation_digest: root_digest,
+                },
+                consumer: header.consumer,
+                policy_sequence: header.policy.sequence,
+                policy_digest: header.policy.digest,
+                authority: header.authority.mint_authority(),
+                chain_deadline_ms: None,
+                restriction_end_ms: None,
+                authorization_ttl_ms: req.receipt.authorization_ttl_ms,
+                bindings: req.receipt.facts,
+                holds: vec![],
+                parent: Some(parent),
+                operation: None,
+                floor: None,
+                native_reservation: None,
+            };
+            let minted = req
+                .store
+                .mint_authorization(req.context.profile(), &request)
+                .map_err(crate::mainnet::refusal::store_error)?;
+            header.id = minted.id;
+            header.domain = AuthorizationDomain::X402Submit;
+            header.issued_at_ms = minted.issued_at_ms;
+            header.expires_at_ms = minted.expires_at_ms;
+            header.reservation = minted.reservation;
+            header.bindings_digest = minted.bindings_digest;
+            Ok(MainnetSubmitAuthorization {
+                header,
+                payload: SubmitInner {
+                    binding: request.binding,
+                    intent_record: parent,
+                },
+            })
+        }
+        pub(in crate::mainnet::resolve) fn consume_submit(
+            context: &MainnetWriteContext,
+            auth: &MainnetSubmitAuthorization,
+            envelope: &str,
+            store: &PersistedWindowStore,
+        ) -> Result<(), MainnetAuthorizationError> {
+            let digest = approval_subject_classic(envelope);
+            auth.check_final_envelope(&digest)?;
+            let DomainBinding::X402Submit {
+                root_invocation_digest: root,
+                ..
             } = &auth.payload.binding
             else {
-                return Err(refused(P::BindingMismatch));
+                return Err(refused(P::FinalEnvelope));
             };
             let facts = RecomputedFacts {
-                content_digest: content_digest(AuthorizationDomain::Message, content),
+                content_digest: content_digest(AuthorizationDomain::X402Submit, &digest),
                 entries_digest: entries_digest(&[]),
                 audit: auth.header.audit.fresh_facts()?,
             };
             store
                 .consume_authorization(
                     context.profile(),
-                    id,
+                    auth.id(),
                     &auth.consume_expect(&facts),
-                    &ConsumptionBinding::Message {
-                        domain: domain.clone(),
-                        content_digest: *content,
-                        ephemeral_public_key: *ephemeral_public_key,
+                    &ConsumptionBinding::PayloadRelease {
+                        intent_record: Some(auth.payload.intent_record),
+                        final_envelope_sha256: digest,
+                        root_invocation_digest: Some(*root),
                     },
                 )
                 .map_err(crate::mainnet::refusal::store_error)?;
-            Ok(MessageFacts {
-                domain: domain.clone(),
-                content_digest: *content,
-                ephemeral_public_key: *ephemeral_public_key,
-            })
-        })();
-        match report("consume_message_sign", result) {
-            Ok(facts) => Ok(MessageUseReceipt::new(auth, facts)),
-            Err(error) => {
-                super::invalidate_after_refused_consume(store, context, id);
-                Err(error)
+            Ok(())
+        }
+
+        /// A writer that commits between this process's floor read and its
+        /// locked mint, as a second process can.
+        #[cfg(test)]
+        pub(in crate::mainnet::resolve) mod competing_writer {
+            use std::sync::{Mutex, PoisonError};
+
+            type Writer = Box<dyn FnOnce() + Send>;
+            static NEXT: Mutex<Option<Writer>> = Mutex::new(None);
+
+            /// Runs `writer` once, just before the next mint.
+            pub(in crate::mainnet) fn arm(writer: impl FnOnce() + Send + 'static) {
+                *NEXT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(writer));
             }
-        }
-    }
-    pub(super) fn consume_intent(
-        context: &MainnetWriteContext,
-        auth: MainnetSignedSorobanIntent,
-        intent: &SorobanIntent<'_>,
-        store: &PersistedWindowStore,
-    ) -> Result<IntentUseReceipt, MainnetAuthorizationError> {
-        let digest = soroban_intent_digest(&intent.network_id, intent.root_invocation)
-            .map_err(|_| refused(P::IntentShape))?;
-        auth.payload.check_intent_digest(&digest)?;
-        let root =
-            root_invocation_digest(intent.root_invocation).map_err(|_| refused(P::IntentShape))?;
-        let facts = RecomputedFacts {
-            content_digest: content_digest(AuthorizationDomain::Soroban, &digest),
-            entries_digest: entries_digest(&auth.payload.entries),
-            audit: auth.header.audit.fresh_facts()?,
-        };
-        let id = auth.id();
-        let expect = auth
-            .header
-            .consume_expect(auth.payload.binding.clone(), &facts);
-        let receipt = IntentUseReceipt {
-            header: auth.header,
-            intent: digest,
-            root,
-            facts: auth.payload.facts,
-            authorization_ttl_ms: auth.payload.authorization_ttl_ms,
-        };
-        store
-            .consume_authorization(
-                context.profile(),
-                id,
-                &expect,
-                &ConsumptionBinding::RetainedIntent {
-                    intent_digest: digest,
-                },
-            )
-            .map_err(crate::mainnet::refusal::store_error)?;
-        Ok(receipt)
-    }
-    pub(super) fn submit(
-        req: SorobanSubmitRequest<'_>,
-    ) -> Result<MainnetSubmitAuthorization, MainnetAuthorizationError> {
-        let envelope = decode(req.final_envelope_xdr, P::DerivationMismatch)?;
-        let TransactionEnvelope::Tx(tx) = envelope else {
-            return Err(refused(P::DerivationMismatch));
-        };
-        let [operation] = tx.tx.operations.as_slice() else {
-            return Err(refused(P::DerivationMismatch));
-        };
-        let OperationBody::InvokeHostFunction(invoke) = &operation.body else {
-            return Err(refused(P::DerivationMismatch));
-        };
-        let HostFunction::InvokeContract(args) = &invoke.host_function else {
-            return Err(refused(P::DerivationMismatch));
-        };
-        require(
-            invoke.auth.as_slice() == req.signed_auth_entries,
-            P::AuthEntriesMismatch,
-        )?;
-        let mut roots = Vec::new();
-        for entry in req.signed_auth_entries {
-            let digest = soroban_intent_digest(&network_id(req.context), &entry.root_invocation)
-                .map_err(|_| refused(P::IntentShape))?;
-            if digest == req.receipt.intent {
-                roots.push(&entry.root_invocation);
-            }
-        }
-        let [root] = roots.as_slice() else {
-            return Err(refused(P::DerivationMismatch));
-        };
-        require(
-            matches!(&root.function, SorobanAuthorizedFunction::ContractFn(function) if function == args),
-            P::DerivationMismatch,
-        )?;
-        let root_digest = root_invocation_digest(root).map_err(|_| refused(P::IntentShape))?;
-        require(root_digest == req.receipt.root, P::DerivationMismatch)?;
-        let mut header = req.receipt.header;
-        receipt_context(req.context, &header)?;
-        let parent = header.id;
-        let request = MintRequest {
-            pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
-            intent_digest: None,
-            predecessor: None,
-            approval_operation: None,
-            chain: header.chain,
-            binding: DomainBinding::X402Submit {
-                final_envelope_sha256: approval_subject_classic(req.final_envelope_xdr),
-                root_invocation_digest: root_digest,
-            },
-            consumer: header.consumer,
-            policy_sequence: header.policy.sequence,
-            policy_digest: header.policy.digest,
-            authority: header.authority.mint_authority(),
-            chain_deadline_ms: None,
-            restriction_end_ms: None,
-            authorization_ttl_ms: req.receipt.authorization_ttl_ms,
-            bindings: req.receipt.facts,
-            holds: vec![],
-            parent: Some(parent),
-            operation: None,
-            floor: None,
-            native_reservation: None,
-        };
-        let minted = req
-            .store
-            .mint_authorization(req.context.profile(), &request)
-            .map_err(crate::mainnet::refusal::store_error)?;
-        header.id = minted.id;
-        header.domain = AuthorizationDomain::X402Submit;
-        header.issued_at_ms = minted.issued_at_ms;
-        header.expires_at_ms = minted.expires_at_ms;
-        header.reservation = minted.reservation;
-        header.bindings_digest = minted.bindings_digest;
-        Ok(MainnetSubmitAuthorization {
-            header,
-            payload: SubmitInner {
-                binding: request.binding,
-                intent_record: parent,
-            },
-        })
-    }
-    pub(super) fn consume_submit(
-        context: &MainnetWriteContext,
-        auth: &MainnetSubmitAuthorization,
-        envelope: &str,
-        store: &PersistedWindowStore,
-    ) -> Result<(), MainnetAuthorizationError> {
-        let digest = approval_subject_classic(envelope);
-        auth.check_final_envelope(&digest)?;
-        let DomainBinding::X402Submit {
-            root_invocation_digest: root,
-            ..
-        } = &auth.payload.binding
-        else {
-            return Err(refused(P::FinalEnvelope));
-        };
-        let facts = RecomputedFacts {
-            content_digest: content_digest(AuthorizationDomain::X402Submit, &digest),
-            entries_digest: entries_digest(&[]),
-            audit: auth.header.audit.fresh_facts()?,
-        };
-        store
-            .consume_authorization(
-                context.profile(),
-                auth.id(),
-                &auth.consume_expect(&facts),
-                &ConsumptionBinding::PayloadRelease {
-                    intent_record: Some(auth.payload.intent_record),
-                    final_envelope_sha256: digest,
-                    root_invocation_digest: Some(*root),
-                },
-            )
-            .map_err(crate::mainnet::refusal::store_error)?;
-        Ok(())
-    }
 
-    /// A writer that commits between this process's floor read and its
-    /// locked mint, as a second process can.
-    #[cfg(test)]
-    pub(super) mod competing_writer {
-        use std::sync::{Mutex, PoisonError};
-
-        type Writer = Box<dyn FnOnce() + Send>;
-        static NEXT: Mutex<Option<Writer>> = Mutex::new(None);
-
-        /// Runs `writer` once, just before the next mint.
-        pub(in crate::mainnet) fn arm(writer: impl FnOnce() + Send + 'static) {
-            *NEXT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(writer));
-        }
-
-        pub(super) fn run() {
-            let writer = NEXT.lock().unwrap_or_else(PoisonError::into_inner).take();
-            if let Some(writer) = writer {
-                writer();
+            pub(in crate::mainnet::resolve) fn run() {
+                let writer = NEXT.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some(writer) = writer {
+                    writer();
+                }
             }
         }
     }
@@ -3086,6 +3036,7 @@ mod final_tests;
 #[cfg(all(test, feature = "mainnet-write"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, reason = "test assertions")]
+    use super::super::authorization::MainnetTxSignAuthorization;
     use super::super::{AccountingRefusal, MainnetPrecondition as P, fixtures::ResolverFixture};
     use super::*;
     use stellar_agent_core::approval::witness::ApprovalWitness;
@@ -10057,6 +10008,28 @@ mod deadline_tests {
         assert_eq!(
             check_classic_deadline(&time(0, deadline_s), deadline_ms - ceiling_ms - 1),
             Err(P::DeadlineTooFar)
+        );
+    }
+
+    #[test]
+    fn canonical_deadlines_are_strict_and_do_not_saturate() {
+        let time = |max| {
+            Preconditions::Time(stellar_xdr::TimeBounds {
+                min_time: stellar_xdr::TimePoint(0),
+                max_time: stellar_xdr::TimePoint(max),
+            })
+        };
+        let now = u64::MAX - 60_000;
+        for max in [u64::MAX, u64::MAX / 1000 + 1] {
+            assert_eq!(
+                check_classic_deadline(&time(max), now),
+                Err(P::DeadlineTooFar)
+            );
+        }
+        let representable = u64::MAX / 1000;
+        assert_eq!(
+            check_classic_deadline(&time(representable), now),
+            Ok(representable)
         );
     }
 

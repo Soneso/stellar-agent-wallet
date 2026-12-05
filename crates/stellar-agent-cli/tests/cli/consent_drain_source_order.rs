@@ -365,26 +365,30 @@ fn the_committed_consent_is_verified_from_the_captured_proof_after_the_commit() 
 
 #[test]
 fn the_mainnet_recorder_is_prepared_between_the_readiness_proof_and_the_mint() {
-    assert_called_between(
-        "common/mainnet_write.rs",
-        mainnet_write_pipeline(),
-        "async fn authorize_and_submit_inner(",
-        "audit_readiness(",
-        "prepare_mainnet_recorder(",
-        "resolve_tx_sign(",
-    );
+    for resolver in ["resolve_tx_sign(", "resolve_canonical_tx_sign("] {
+        assert_called_between(
+            "common/mainnet_write.rs",
+            mainnet_write_pipeline(),
+            "async fn authorize_and_submit_inner(",
+            "audit_readiness(",
+            "prepare_mainnet_recorder(",
+            resolver,
+        );
+    }
 }
 
 #[test]
 fn the_mainnet_signer_is_built_between_the_mint_and_the_attach() {
-    assert_called_between(
-        "common/mainnet_write.rs",
-        mainnet_write_pipeline(),
-        "async fn authorize_and_submit_inner(",
-        "resolve_tx_sign(",
-        "mainnet_signer(",
-        "attach_signature_authorized(",
-    );
+    for mint in ["resolve_tx_sign(", "begin_canonical_attempt("] {
+        assert_called_between(
+            "common/mainnet_write.rs",
+            mainnet_write_pipeline(),
+            "async fn authorize_and_submit_inner(",
+            mint,
+            "mainnet_signer(",
+            "attach_signature_authorized(",
+        );
+    }
 }
 
 #[test]

@@ -20,7 +20,7 @@ crate = [
   {name = "stellar-agent-mcp", positive = 91, negative = 11, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-network", positive = 130, negative = 22, mixed = 0, cfg_attr = 4, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
+  {name = "stellar-agent-network", positive = 121, negative = 15, mixed = 0, cfg_attr = 4, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
   {name = "stellar-agent-nonce", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-pool", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-sep10", positive = 16, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
@@ -98,6 +98,12 @@ retained = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::impl MainnetWriteContext::fn absurd", change = "checked-write-context", reason = "The empty mainnet marker proves existing feature-off consumers unreachable."},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/context::enum Mainnet", change = "typed-authorization-header", reason = "The empty off marker supports authorization_header_mainnet_not_constructible_off and authorization_mainnet_not_constructible_off without granting construction."},
   {crate = "stellar-agent-x402", identity = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks", reason = "The timeout-aware entry retains the two mainnet-write call-site authorization arguments."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/mint::fn message", change = "classic-authorization-mint", reason = "Concrete message mint remains owned by message-authorization-receipts until its checked-chain migration."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::mod specialized", change = "classic-authorization-mint", reason = "Soroban and message execution remain concrete until soroban-authorization-use and message-authorization-receipts."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::use specialized::*", change = "classic-authorization-mint", reason = "The shared classic engine exposes the existing concrete specialized entries only in their supported build."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::fn tx", change = "classic-authorization-mint", reason = "The existing Mainnet-only restriction observation seam remains test-only; the production classic engine is shared."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl Pending<'_, C>::fn mint", change = "classic-authorization-mint", reason = "The existing Mainnet contender observer remains test-only; shared contention uses the ledger seam."},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::mod enabled::impl RestrictedFrame<'_, C>::fn evaluate", change = "classic-authorization-mint", reason = "The existing Mainnet restriction observer remains test-only; the production frame is shared."},
 ]
 
 # Append-only.
@@ -236,7 +242,25 @@ ungated = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn report_detail", change = "resolver-floor-reservation-restriction"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/restriction::impl ToolsetRestriction::fn bind", change = "resolver-floor-reservation-restriction"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/restriction::struct RestrictionBinding", change = "resolver-floor-reservation-restriction"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/cross_check/mod::impl CrossCheckWitness::fn bound_for_crate_tests", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/mod::mod mint", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::enum Never", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn resolve_canonical_tx_sign", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn resolve_tx_sign", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::impl PendingTxSign<'a>::fn finish", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::impl PendingTxSign<'a>::fn request", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::impl PendingTxSign<'a>::fn target", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::struct PendingTxSign::field inner", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::struct PendingTxSign::field never", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/operation_entry::mod tests::fn methods", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/operation_entry::mod tests::fn rebuild_reads_after_consent_and_rebinds_oracle", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/operation_entry::mod tests::fn serve_chain", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/operation_entry::mod tests::fn source_at", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/operations::impl OperationStatus<'a>::fn intent_for_resolution", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/store::impl SubmissionAnchor::fn from_witness", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/store::mod tests::fn submission_anchor_requires_the_checked_subject", change = "classic-authorization-mint"},
 ]
 moved = [
   {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign", to = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},
+  {crate = "stellar-agent-network", from = "stellar-agent-network:src/mainnet/resolve::mod enabled", to = "stellar-agent-network:src/mainnet/resolve::mod enabled::mod specialized", change = "classic-authorization-mint"},
 ]

@@ -563,17 +563,51 @@ pub fn intent_envelope(
 }
 
 /// The inputs of [`rebuild_canonical`].
+/// Profile, passphrase and protection scope come only from the checked context.
+///
+/// The three rebuild entries are available without test helpers:
+/// ```no_run
+/// use stellar_agent_network::{CheckedWriteContext, Testnet};
+/// use stellar_agent_network::operation_entry::*;
+/// async fn checked(context: &CheckedWriteContext<Testnet>, request: &CanonicalRebuildRequest<'_>,
+///     account: stellar_agent_network::account::AccountView,
+///     report: stellar_agent_network::operational::OperationalReport) {
+///     let candidate = build_canonical_provisional(context, request, account, report).await.unwrap();
+///     let _ = finalize_canonical(context, request, candidate, request.authority_end_ms).await;
+///     let _ = rebuild_canonical(context, request).await;
+/// }
+/// ```
+/// A raw network cannot substitute for checked identity at any stage:
+/// ```compile_fail,E0308
+/// use stellar_agent_network::{NetworkContext, operation_entry::*};
+/// fn raw(network: &NetworkContext, request: &CanonicalRebuildRequest<'_>) {
+///     let _ = rebuild_canonical(network, request);
+/// }
+/// ```
+/// ```compile_fail,E0308
+/// use stellar_agent_network::{NetworkContext, operation_entry::*};
+/// fn raw(network: &NetworkContext, request: &CanonicalRebuildRequest<'_>,
+///     account: stellar_agent_network::account::AccountView,
+///     report: stellar_agent_network::operational::OperationalReport) {
+///     let _ = build_canonical_provisional(network, request, account, report);
+/// }
+/// ```
+/// ```compile_fail,E0308
+/// use stellar_agent_network::{NetworkContext, Testnet, operation_entry::*};
+/// fn raw(network: &NetworkContext, request: &CanonicalRebuildRequest<'_>,
+///     candidate: CanonicalProvisional<Testnet>) {
+///     let _ = finalize_canonical(network, request, candidate, u64::MAX);
+/// }
+/// ```
 pub struct CanonicalRebuildRequest<'a> {
-    /// The profile the rebuild runs under.
-    pub profile: &'a Profile,
-    /// The network the envelope is built for and the oracle reads.
-    pub network: &'a crate::NetworkContext,
+    /// The verified policy for the checked profile and actual chain.
+    pub policy: &'a VerifiedPolicy,
     /// The primary client.
     pub client: &'a crate::StellarRpcClient,
     /// The readiness deadline, which also bounds the account read.
     pub deadline: tokio::time::Instant,
-    /// The validated stored intent.
-    pub intent: &'a ClassicIntent,
+    /// The retained slot, validated before any rebuild reads.
+    pub intent: &'a IntentSlot,
     /// The caller's fee choice.
     pub fee_choice: ClassicFeeChoice,
     /// The fee per operation a [`ClassicFeeChoice::ProfileDefault`] gives.
@@ -658,19 +692,103 @@ pub fn canonical_max_time_s(now_ms: u64, authority_end_ms: u64) -> u64 {
 ///   request's fee choice and `default_fee_source`.
 /// - `protocol.xdr_codec_failed` for an account sequence with no successor.
 /// - The account, fee, clock, builder and oracle errors.
-pub async fn rebuild_canonical(
-    request: CanonicalRebuildRequest<'_>,
+pub async fn rebuild_canonical<C: crate::CheckedChain>(
+    context: &crate::CheckedWriteContext<C>,
+    request: &CanonicalRebuildRequest<'_>,
 ) -> Result<CanonicalRebuild, WalletError> {
-    use crate::cross_check::{AccountObservation, ClassicInputs};
-    use stellar_agent_core::cross_check::CrossCheckValue;
-    use stellar_agent_core::error::DerivedFee;
-    let intent = request.intent;
+    let intent = checked_rebuild_intent(context, request)?;
     let report = crate::operational::operational_check(request.client, request.deadline).await?;
     let account = crate::operational::read_within_readiness_deadline(
         request.deadline,
         crate::account::fetch_account(request.client, intent.base().source(), &[]),
     )
     .await?;
+    let provisional = build_canonical_provisional(context, request, account, report).await?;
+    finalize_canonical(context, request, provisional, request.authority_end_ms).await
+}
+
+/// A canonical candidate before its final deadline and witness are selected.
+/// The private fields retain the checked identity and the source observation.
+/// This data grants no signing authority.
+pub struct CanonicalProvisional<C: crate::CheckedChain> {
+    chain: C,
+    profile: Profile,
+    intent: ClassicIntent,
+    account: crate::account::AccountView,
+    fee_per_op_stroops: u32,
+    max_time_s: u64,
+    unsigned_envelope_b64: String,
+    report: crate::operational::OperationalReport,
+}
+
+impl<C: crate::CheckedChain> CanonicalProvisional<C> {
+    /// The account used for construction, including requested trustlines.
+    #[must_use]
+    pub fn account(&self) -> &crate::account::AccountView {
+        &self.account
+    }
+
+    /// The candidate bytes before final deadline clipping.
+    #[must_use]
+    pub fn unsigned_envelope_b64(&self) -> &str {
+        &self.unsigned_envelope_b64
+    }
+}
+
+fn checked_rebuild_intent<C: crate::CheckedChain>(
+    context: &crate::CheckedWriteContext<C>,
+    request: &CanonicalRebuildRequest<'_>,
+) -> Result<ClassicIntent, WalletError> {
+    use crate::mainnet::{MainnetAuthorizationError, MainnetPrecondition};
+    let scope = request
+        .policy
+        .checked_requirements()
+        .filter(|scope| scope.is_protected() && scope.chain() == context.chain());
+    if scope.is_none()
+        || request
+            .policy
+            .mainnet()
+            .is_none_or(|body| body.profile != context.profile_name())
+    {
+        return Err(
+            MainnetAuthorizationError::Refused(MainnetPrecondition::PolicyNotMainnet).into(),
+        );
+    }
+    canonical_slot_intent(
+        request.intent,
+        &CanonicalUse {
+            chain_id: context.chain().caip2_str(),
+            source: &context.profile().mcp_signer_default.account,
+            policy_digest: request.policy.digest(),
+        },
+    )
+    .map_err(|_| stellar_agent_core::error::NetworkError::IntentDivergence.into())
+}
+
+/// Builds a provisional canonical candidate using the caller's fresh account.
+/// The caller obtains readiness before reading that account. This stage validates
+/// the retained identity, selects the fee once, and obtains no witness.
+///
+/// # Errors
+/// Refuses a foreign stored intent, source observation, absent signed cap,
+/// excessive fee, exhausted sequence or infeasible deadline.
+pub async fn build_canonical_provisional<C: crate::CheckedChain>(
+    context: &crate::CheckedWriteContext<C>,
+    request: &CanonicalRebuildRequest<'_>,
+    account: crate::account::AccountView,
+    report: crate::operational::OperationalReport,
+) -> Result<CanonicalProvisional<C>, WalletError> {
+    use stellar_agent_core::error::DerivedFee;
+    let intent = checked_rebuild_intent(context, request)?;
+    if account.account_id != intent.base().source() {
+        return Err(stellar_agent_core::error::NetworkError::IntentDivergence.into());
+    }
+    let signed = request
+        .policy
+        .mainnet()
+        .map(|body| body.classic_max_fee_per_op_stroops);
+    let signed_cap = crate::fees::select_signed_classic_fee_cap(context.profile(), signed)?
+        .ok_or(ValidationError::MainnetFeeCapRequired)?;
     let fee = crate::fees::resolve_classic_fee_selection(
         request.client,
         request.default_fee_per_op_stroops,
@@ -681,10 +799,11 @@ pub async fn rebuild_canonical(
     let cap = intent
         .base()
         .fee_bound_stroops()
-        .min(request.fee_cap_stroops);
+        .min(request.fee_cap_stroops)
+        .min(signed_cap);
     if fee > cap {
         let fee_source =
-            crate::fees::classic_fee_source(request.fee_choice, request.default_fee_source);
+            crate::fees::classic_fee_source(request.fee_choice, request.default_fee_source.clone());
         return Err(WalletError::Validation(ValidationError::FeeAboveCap {
             per_op: DerivedFee::new(fee, &fee_source),
             cap,
@@ -692,15 +811,97 @@ pub async fn rebuild_canonical(
         }));
     }
     require_sequence_successor(account.sequence_number)?;
-    let max_time_s = canonical_max_time_s(crate::clock::now_ms()?, request.authority_end_ms);
-    let envelope = intent_envelope(
-        intent,
-        request.network.network_passphrase(),
+    let now = crate::clock::now_ms()?;
+    let max_time_s = canonical_max_time_s(now, request.authority_end_ms);
+    canonical_candidate_timing(max_time_s, now, request.authority_end_ms)?;
+    let unsigned_envelope_b64 = intent_envelope(
+        &intent,
+        context.network_passphrase(),
         account.sequence_number,
         fee,
         max_time_s,
     )?;
-    let mut inputs = request.witness_inputs;
+    Ok(CanonicalProvisional {
+        chain: context.chain_marker(),
+        profile: context.profile().clone(),
+        intent,
+        account,
+        fee_per_op_stroops: fee,
+        max_time_s,
+        unsigned_envelope_b64,
+        report,
+    })
+}
+
+/// Checks only a rebuilt candidate's timing against its captured authority.
+/// A zero or exhausted end refuses before construction or oracle work.
+///
+/// # Errors
+/// Returns the existing deadline margin or ceiling refusal. All arithmetic
+/// is widened before the representable millisecond deadline is returned.
+pub fn canonical_candidate_timing(
+    max_time_s: u64,
+    now_ms: u64,
+    authority_end_ms: u64,
+) -> Result<u64, MainnetAuthorizationError> {
+    use crate::mainnet::{MainnetAuthorizationError, MainnetPrecondition as P};
+    let deadline = u128::from(max_time_s) * 1000;
+    let now = u128::from(now_ms);
+    if authority_end_ms == 0
+        || deadline <= now + u128::from(crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS) * 1000
+    {
+        return Err(MainnetAuthorizationError::Refused(P::DeadlineWithinMargin));
+    }
+    if deadline >= u128::from(authority_end_ms)
+        || deadline
+            > now + u128::from(crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS) * 1000
+    {
+        return Err(MainnetAuthorizationError::Refused(P::DeadlineTooFar));
+    }
+    u64::try_from(deadline).map_err(|_| MainnetAuthorizationError::Refused(P::DeadlineTooFar))
+}
+
+/// Clips only the candidate deadline and obtains one witness over the final bytes.
+/// Account, readiness and fee selection are retained from the provisional stage.
+/// The existing witnessed claim comparison runs after that final witness.
+///
+/// # Errors
+/// Refuses a different checked snapshot or retained intent, insufficient margin,
+/// witness failure, or disagreement between approved and witnessed claim facts.
+pub async fn finalize_canonical<C: crate::CheckedChain>(
+    context: &crate::CheckedWriteContext<C>,
+    request: &CanonicalRebuildRequest<'_>,
+    provisional: CanonicalProvisional<C>,
+    authority_end_ms: u64,
+) -> Result<CanonicalRebuild, WalletError> {
+    use crate::cross_check::{AccountObservation, ClassicInputs};
+    use stellar_agent_core::cross_check::CrossCheckValue;
+    let intent = checked_rebuild_intent(context, request)?;
+    if provisional.profile != *context.profile() || provisional.intent != intent {
+        return Err(stellar_agent_core::error::NetworkError::IntentDivergence.into());
+    }
+    let CanonicalProvisional {
+        chain: _chain,
+        account,
+        fee_per_op_stroops: fee,
+        max_time_s,
+        unsigned_envelope_b64: mut envelope,
+        report,
+        ..
+    } = provisional;
+    let provisional_max_time_s = max_time_s;
+    let max_time_s = max_time_s.min(authority_end_ms.saturating_sub(1) / 1000);
+    canonical_candidate_timing(max_time_s, crate::clock::now_ms()?, authority_end_ms)?;
+    if max_time_s != provisional_max_time_s {
+        envelope = intent_envelope(
+            &intent,
+            context.network_passphrase(),
+            account.sequence_number,
+            fee,
+            max_time_s,
+        )?;
+    }
+    let mut inputs = request.witness_inputs.clone();
     let source = AccountObservation::from_view(&account)?;
     match &mut inputs {
         ClassicInputs::Pay(inputs) => inputs.source = source,
@@ -711,6 +912,7 @@ pub async fn rebuild_canonical(
             return Err(unexpected_envelope("pool creation has no canonical intent"));
         }
     }
+    let intent = &intent;
     let native = stellar_agent_core::asset_id::CanonicalAsset::Native;
     let issued;
     let value = match intent.payload() {
@@ -740,8 +942,8 @@ pub async fn rebuild_canonical(
         IntentPayload::ContractPay { .. } => return Err(SacPaymentError::Unavailable.into()),
     };
     let cross_check = crate::cross_check::obtain_classic_witness_bound(
-        request.profile,
-        request.network,
+        context.profile(),
+        &context.network_context(),
         value,
         inputs,
         &envelope,
@@ -750,6 +952,7 @@ pub async fn rebuild_canonical(
     )
     .await?;
     crate::mainnet::canonical::require_witnessed_claim(intent, cross_check.witness())?;
+
     Ok(CanonicalRebuild {
         unsigned_envelope_b64: envelope,
         account,
@@ -1091,23 +1294,38 @@ pub fn begin_classic_attempt_committed(
 /// # Errors
 ///
 /// The refusals of [`begin_classic_attempt`] and of the mint, which write
-/// nothing. A begin that commits without returning its minted record refuses
+/// nothing. A `pending` resolved for another attempt than the operation's
+/// next one refuses `network.mainnet_authorization_refused`
+/// (`PredecessorMismatch`) under the window lock before any write. A begin
+/// that commits without returning its minted record refuses
 /// `submission.record_unavailable` after that commit; the `Sending` attempt
 /// and its unclaimed authorization stay until the sweep adopts the
 /// authorization at its expiry. A begin that mints always returns its record.
-pub fn begin_canonical_attempt(
+pub fn begin_canonical_attempt<C: crate::CheckedChain>(
     writer: &AuditWriterHandle,
     request_id: &str,
     handle: &OperationHandle,
     unsigned_envelope_b64: &str,
-    pending: crate::mainnet::resolve::PendingTxSign<'_>,
+    pending: crate::mainnet::resolve::PendingTxSign<'_, C>,
 ) -> Result<
     (
         OperationAttempt,
-        crate::mainnet::authorization::MainnetTxSignAuthorization,
+        crate::mainnet::authorization::Authorization<C, crate::mainnet::authorization::Transaction>,
     ),
     WalletError,
 > {
+    let crate::policy_state::DomainBinding::Transaction {
+        unsigned_envelope_sha256,
+        ..
+    } = &pending.request().binding
+    else {
+        return Err(stellar_agent_core::error::NetworkError::IntentDivergence.into());
+    };
+    if stellar_agent_core::approval::subject::approval_subject_classic(unsigned_envelope_b64)
+        != *unsigned_envelope_sha256
+    {
+        return Err(stellar_agent_core::error::NetworkError::IntentDivergence.into());
+    }
     let (store, context) = pending.target();
     let started = begin_envelope_attempt(
         store,
@@ -1147,7 +1365,19 @@ fn begin_envelope_attempt(
     authorization: AttemptAuthorization,
     committed: &mut CommittedBatch,
 ) -> Result<crate::policy_state::AttemptStarted, WalletError> {
-    let send_by_ms = attempt_send_by_ms(envelope_max_time(unsigned_envelope_b64)?);
+    let send_by_ms = match &authorization {
+        AttemptAuthorization::Mint(request) => request
+            .chain_deadline_ms
+            .and_then(|deadline| {
+                deadline.checked_sub(crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS * 1000)
+            })
+            .ok_or_else(|| {
+                WalletError::from(crate::mainnet::MainnetAuthorizationError::Refused(
+                    crate::mainnet::MainnetPrecondition::DeadlineWithinMargin,
+                ))
+            })?,
+        _ => attempt_send_by_ms(envelope_max_time(unsigned_envelope_b64)?),
+    };
     let mut guard = writer.lock().map_err(|_| {
         WalletError::Submission(SubmissionError::RecordUnavailable {
             detail: "the audit writer mutex is poisoned, so the attempt cannot be recorded"
@@ -3289,6 +3519,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn claim_rebuild_requires_witnessed_intent_equality() {
         use crate::cross_check::{
@@ -3297,10 +3529,6 @@ pub(crate) mod tests {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, AtomicI64, Ordering},
-        };
-        use stellar_agent_core::profile::{
-            ProtectionSetting,
-            schema::{PrimaryProviderRecord, ProviderRecord, Providers},
         };
         use stellar_agent_core::{cross_check::ThresholdSet, error::FeeSource};
         use stellar_agent_test_support::xdr_fixtures::{
@@ -3311,28 +3539,14 @@ pub(crate) mod tests {
             LedgerEntryData, LedgerKey, LedgerKeyClaimableBalance,
         };
         use stellar_xdr::{ClaimableBalanceId, WriteXdr as _};
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let sequence = Arc::new(AtomicI64::new(1));
         let serve_balance = Arc::new(AtomicBool::new(true));
         let primary = wiremock::MockServer::start().await;
         let oracle = wiremock::MockServer::start().await;
-        let mut profile = Profile::builder_testnet_named("claim-proof", "s", "a", "n", "a")
-            .protections(ProtectionSetting::MainnetEquivalent)
-            .rpc_url("https://primary.example")
-            .build();
-        profile.oracle_provider_url = Some("https://oracle.example".parse().unwrap());
-        let mut providers = Providers::default();
-        providers.primary = Some(PrimaryProviderRecord::new("primary", "primary.example"));
-        providers.oracle = Some(ProviderRecord::new("oracle", "oracle.example", true));
-        profile.providers = Some(providers);
-        let network = crate::NetworkContext::from_profile(&profile)
-            .with_test_transport_routes(&[("oracle.example", &oracle.uri())]);
-        assert_eq!(
-            network.network_passphrase(),
-            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE
-        );
+        let fixture = checked_rebuild_fixture("claim-proof", SOURCE);
+        let profile = fixture.profile();
+        let policy = fixture.current_policy();
+        let context = checked_rebuild_context(&fixture, &primary, &oracle);
         let client = crate::StellarRpcClient::new(&primary.uri()).unwrap();
         let source_key = stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(
             stellar_xdr::Uint256(
@@ -3405,7 +3619,7 @@ pub(crate) mod tests {
                 stellar_agent_core::approval::IntentBase::new(
                     profile.chain_id.caip2_str().into(),
                     SOURCE.into(),
-                    [1; 32],
+                    policy.digest(),
                     500,
                     MemoFact::None,
                 )
@@ -3413,7 +3627,7 @@ pub(crate) mod tests {
                 payload,
             )
             .unwrap();
-            let thresholds = ThresholdSet::from_profile(&profile);
+            let thresholds = ThresholdSet::from_profile(profile);
             let inputs = || ClaimWitnessInputs {
                 source: AccountObservation {
                     account_id: SOURCE.into(),
@@ -3447,21 +3661,28 @@ pub(crate) mod tests {
                 }
                 for next_sequence in [1, 2] {
                     sequence.store(next_sequence, Ordering::SeqCst);
-                    let result = rebuild_canonical(CanonicalRebuildRequest {
-                        profile: &profile,
-                        network: &network,
-                        client: &client,
-                        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-                        intent: &stored,
-                        fee_choice: ClassicFeeChoice::Explicit(100),
-                        default_fee_per_op_stroops: 100,
-                        default_fee_source: FeeSource::CommandDefault,
-                        fee_cap_stroops: 500,
-                        witness_inputs: inputs.clone().into(),
-                        thresholds: &thresholds,
-                        tool: "stellar_claim",
-                        authority_end_ms: u64::MAX,
-                    })
+                    let slot = IntentSlot::Canonical {
+                        intent_digest: *stored.digest().as_bytes(),
+                        intent: serde_json::to_value(&stored).unwrap(),
+                    };
+                    let result = rebuild_canonical(
+                        &context,
+                        &CanonicalRebuildRequest {
+                            policy: &policy,
+                            client: &client,
+                            deadline: tokio::time::Instant::now()
+                                + std::time::Duration::from_secs(10),
+                            intent: &slot,
+                            fee_choice: ClassicFeeChoice::Explicit(100),
+                            default_fee_per_op_stroops: 100,
+                            default_fee_source: FeeSource::CommandDefault,
+                            fee_cap_stroops: 500,
+                            witness_inputs: inputs.clone().into(),
+                            thresholds: &thresholds,
+                            tool: "stellar_claim",
+                            authority_end_ms: u64::MAX,
+                        },
+                    )
                     .await;
                     if case == "same" {
                         let rebuilt = result.unwrap();
@@ -3821,6 +4042,13 @@ pub(crate) mod tests {
             vec![hold(30)],
         );
         mint.operation = Some(next_attempt_link(&handle));
+        // A resolver-produced transaction request carries checked milliseconds.
+        mint.chain_deadline_ms = Some(
+            envelope_max_time(&unsigned)
+                .unwrap()
+                .checked_mul(1000)
+                .unwrap(),
+        );
         let before = std::fs::read(fx.store.path()).unwrap();
         let writer = std::sync::Arc::new(std::sync::Mutex::new(writer));
         let mut committed = CommittedBatch::default();
@@ -4636,12 +4864,58 @@ pub(crate) mod tests {
         }
     }
 
+    fn checked_rebuild_fixture(
+        name: &str,
+        source: &str,
+    ) -> stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture {
+        use stellar_agent_core::profile::ProtectionSetting;
+        stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::with_profile(
+            name,
+            |profile| {
+                let audit_path = profile.audit_log_path.clone();
+                *profile = Profile::builder_testnet_named(
+                    name,
+                    &format!("stellar-agent-signer-{name}"),
+                    source,
+                    "nonce",
+                    "default",
+                )
+                .protections(ProtectionSetting::MainnetEquivalent)
+                .rpc_url("https://rpc.example.invalid")
+                .build();
+                profile.audit_log_path = audit_path;
+                stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(profile);
+                profile.cross_check_threshold_stroops = 0;
+            },
+        )
+    }
+
+    fn checked_rebuild_context(
+        fixture: &stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+        primary: &wiremock::MockServer,
+        oracle: &wiremock::MockServer,
+    ) -> crate::CheckedWriteContext<crate::Testnet> {
+        crate::NetworkContext::testnet_write(
+            fixture.profile(),
+            &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(fixture.name()),
+            &fixture.home().join("profiles"),
+            crate::MainnetEndpointFlags::default(),
+        )
+        .unwrap()
+        .with_test_transport_routes(&[
+            ("rpc.example.invalid", &primary.uri()),
+            ("oracle.example.invalid", &oracle.uri()),
+        ])
+    }
+
     /// The `getLedgerEntries` answer of the fixture's source account at
     /// `sequence`.
-    #[cfg(feature = "mainnet-write")]
-    fn source_at(f: &crate::mainnet::fixtures::ResolverFixture, sequence: i64) -> Value {
+    fn source_at(
+        f: &stellar_agent_test_support::signed_envelope::SignedTestEnvelope,
+        sequence: i64,
+    ) -> Value {
         use stellar_xdr::{LedgerEntryData, WriteXdr as _};
-        let mut answer = f.source.ledger_entries_result();
+        let mut answer = f.ledger_entries_result();
         let text = answer["entries"][0]["xdr"].as_str().unwrap().to_owned();
         let LedgerEntryData::Account(mut account) =
             LedgerEntryData::from_xdr_base64(&text, Limits::none()).unwrap()
@@ -4659,9 +4933,8 @@ pub(crate) mod tests {
 
     /// Mounts a ready primary endpoint serving the source at `sequence`, and
     /// an oracle serving the same account.
-    #[cfg(feature = "mainnet-write")]
     async fn serve_chain(
-        f: &crate::mainnet::fixtures::ResolverFixture,
+        f: &stellar_agent_test_support::signed_envelope::SignedTestEnvelope,
         primary: &wiremock::MockServer,
         oracle: &wiremock::MockServer,
         sequence: i64,
@@ -4687,7 +4960,7 @@ pub(crate) mod tests {
             ),
             (
                 "getNetwork",
-                get_network_result(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE),
+                get_network_result(stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE),
             ),
             ("getLedgerEntries", source_at(f, sequence)),
         ];
@@ -4703,7 +4976,6 @@ pub(crate) mod tests {
     }
 
     /// The JSON-RPC methods `server` received, in order.
-    #[cfg(feature = "mainnet-write")]
     async fn methods(server: &wiremock::MockServer) -> Vec<String> {
         server
             .received_requests()
@@ -4727,8 +4999,8 @@ pub(crate) mod tests {
     /// refusal names the explicit fee, the selected percentile, or the source
     /// the caller passed with its default fee. An exhausted sequence refuses
     /// before the deadline clock is read.
-    #[cfg(feature = "mainnet-write")]
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn rebuild_reads_after_consent_and_rebinds_oracle() {
@@ -4737,84 +5009,75 @@ pub(crate) mod tests {
             PayWitnessInputs,
         };
         use crate::mainnet::canonical::{CanonicalCheck, match_envelope};
-        use crate::mainnet::fixtures::ResolverFixture;
         use stellar_agent_core::error::FeeSource;
-        let f = ResolverFixture::configured(
-            |profile| {
-                use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord};
-                let providers = profile.providers.get_or_insert_with(Default::default);
-                providers.primary =
-                    Some(PrimaryProviderRecord::new("primary", "rpc.example.invalid"));
-                providers.oracle = Some(ProviderRecord::new(
-                    "oracle",
-                    "oracle.example.invalid",
-                    true,
-                ));
-                profile.oracle_provider_url =
-                    Some("https://oracle.example.invalid".parse().unwrap());
-                profile.cross_check_threshold_stroops = 0;
-            },
-            str::to_owned,
-        );
+        let source =
+            stellar_agent_test_support::signed_envelope::SignedTestEnvelope::builder([9; 32])
+                .network_passphrase(stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE)
+                .amount_stroops(10)
+                .sequence(2)
+                .unsigned()
+                .build();
+        let f = checked_rebuild_fixture("rebuild", source.source());
+        let policy = f.current_policy();
         let primary = wiremock::MockServer::start().await;
         let oracle = wiremock::MockServer::start().await;
-        let context = f.context_with_routes(&[
-            ("rpc.example.invalid", &primary.uri()),
-            ("oracle.example.invalid", &oracle.uri()),
-        ]);
+        let context = checked_rebuild_context(&f, &primary, &oracle);
         let network = context.network_context();
         let client = context.primary_client().unwrap();
-        let thresholds = stellar_agent_core::cross_check::ThresholdSet::from_profile(&f.profile);
+        let thresholds = stellar_agent_core::cross_check::ThresholdSet::from_profile(f.profile());
         let intent = classic_intent(
             IntentBaseFacts {
-                chain_id: "stellar:mainnet",
-                source: f.source.source(),
-                policy_digest: f.policy.digest(),
+                chain_id: "stellar:testnet",
+                source: source.source(),
+                policy_digest: policy.digest(),
                 signed_fee_cap: Some(500),
                 profile_fee_cap: None,
                 fee_choice: ClassicFeeChoice::ProfileDefault,
                 memo: MemoFact::None,
             },
             IntentPayload::Pay {
-                destination: f.source.destination().to_owned(),
+                destination: source.destination().to_owned(),
                 asset: IntentAsset::Native,
                 amount_stroops: 10,
             },
         )
         .unwrap();
         let prepared = AccountObservation {
-            account_id: f.source.source().to_owned(),
+            account_id: source.source().to_owned(),
             sequence: 1,
             native_balance: 0,
             subentry_count: 0,
             flags: None,
         };
-        let rebuild_with = |fee_choice,
-                            authority_end_ms,
-                            default_fee_per_op_stroops,
-                            default_fee_source| {
-            rebuild_canonical(CanonicalRebuildRequest {
-                profile: &f.profile,
-                network: &network,
-                client: &client,
-                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-                intent: &intent,
-                fee_choice,
-                default_fee_per_op_stroops,
-                default_fee_source,
-                fee_cap_stroops: 500,
-                witness_inputs: PayWitnessInputs {
-                    source: prepared.clone(),
-                    destination: DestinationObservation::from_view(f.source.destination(), None),
-                    memo: MemoObservation::Read(false),
-                    trustline: None,
-                }
-                .into(),
-                thresholds: &thresholds,
-                tool: "stellar_pay",
-                authority_end_ms,
-            })
+        let slot = IntentSlot::Canonical {
+            intent_digest: *intent.digest().as_bytes(),
+            intent: serde_json::to_value(&intent).unwrap(),
         };
+        let rebuild_with =
+            |fee_choice, authority_end_ms, default_fee_per_op_stroops, default_fee_source| {
+                let request = CanonicalRebuildRequest {
+                    policy: &policy,
+                    client: &client,
+                    deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+                    intent: &slot,
+                    fee_choice,
+                    default_fee_per_op_stroops,
+                    default_fee_source,
+                    fee_cap_stroops: 500,
+                    witness_inputs: PayWitnessInputs {
+                        source: prepared.clone(),
+                        destination: DestinationObservation::from_view(source.destination(), None),
+                        memo: MemoObservation::Read(false),
+                        trustline: None,
+                    }
+                    .into(),
+                    thresholds: &thresholds,
+                    tool: "stellar_pay",
+                    authority_end_ms,
+                };
+                let context = &context;
+                async move { rebuild_canonical(context, &request).await }
+            };
         let rebuild_until = |fee_choice, authority_end_ms| {
             rebuild_with(fee_choice, authority_end_ms, 100, FeeSource::ProfileDefault)
         };
@@ -4845,7 +5108,7 @@ pub(crate) mod tests {
             claim_entry: None,
         };
 
-        serve_chain(&f, &primary, &oracle, 1, "healthy").await;
+        serve_chain(&source, &primary, &oracle, 1, "healthy").await;
         let first = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap();
         assert_eq!(
             methods(&primary).await,
@@ -4872,7 +5135,7 @@ pub(crate) mod tests {
             (whole_s * 1000, whole_s - 1),
             (whole_s * 1000 + 500, whole_s),
         ] {
-            serve_chain(&f, &primary, &oracle, 1, "healthy").await;
+            serve_chain(&source, &primary, &oracle, 1, "healthy").await;
             let bounded = rebuild_until(ClassicFeeChoice::ProfileDefault, end_ms)
                 .await
                 .unwrap();
@@ -4886,7 +5149,7 @@ pub(crate) mod tests {
             );
         }
 
-        serve_chain(&f, &primary, &oracle, 5, "healthy").await;
+        serve_chain(&source, &primary, &oracle, 5, "healthy").await;
         let second = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap();
         assert_eq!(second.account.sequence_number, 5);
         assert_eq!(
@@ -4899,13 +5162,13 @@ pub(crate) mod tests {
         assert_eq!(subject(&second), tx_hash(&second.unsigned_envelope_b64));
         assert_ne!(subject(&second), subject(&first));
 
-        serve_chain(&f, &primary, &oracle, 5, "unhealthy").await;
+        serve_chain(&source, &primary, &oracle, 5, "unhealthy").await;
         let refused = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap_err();
         assert_eq!(refused.code(), "network.endpoint_not_ready");
         assert_eq!(methods(&primary).await, ["getHealth"]);
         assert!(methods(&oracle).await.is_empty());
 
-        serve_chain(&f, &primary, &oracle, 5, "healthy").await;
+        serve_chain(&source, &primary, &oracle, 5, "healthy").await;
         let above = rebuild(ClassicFeeChoice::Explicit(501)).await.unwrap_err();
         assert_eq!(above.code(), "fees.percentile_exceeds_cap");
         assert_eq!(refused_source(above), (None, FeeSource::Explicit));
@@ -4916,7 +5179,7 @@ pub(crate) mod tests {
             (FeeSource::CommandDefault, Some(501)),
             (FeeSource::ProfileDefault, None),
         ] {
-            serve_chain(&f, &primary, &oracle, 5, "healthy").await;
+            serve_chain(&source, &primary, &oracle, 5, "healthy").await;
             let refused = rebuild_with(
                 ClassicFeeChoice::ProfileDefault,
                 u64::MAX,
@@ -4932,7 +5195,7 @@ pub(crate) mod tests {
         for selected in [240_u32, 500, 501] {
             use stellar_agent_test_support::EchoIdResponder;
             use wiremock::{Mock, matchers::body_partial_json};
-            serve_chain(&f, &primary, &oracle, 5, "healthy").await;
+            serve_chain(&source, &primary, &oracle, 5, "healthy").await;
             let mut distribution = json!({"transactionCount": "1", "ledgerCount": 1});
             for key in [
                 "min", "max", "mode", "p10", "p20", "p30", "p40", "p50", "p60", "p70", "p80",
@@ -4979,16 +5242,16 @@ pub(crate) mod tests {
                 assert!(methods(&oracle).await.is_empty());
             }
         }
-        serve_chain(&f, &primary, &oracle, i64::MAX, "healthy").await;
+        serve_chain(&source, &primary, &oracle, i64::MAX, "healthy").await;
         let exhausted = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap_err();
         assert_eq!(exhausted.code(), "protocol.xdr_codec_failed");
         assert!(methods(&oracle).await.is_empty());
 
         let clock = crate::clock::set_clock_error_for_test();
-        serve_chain(&f, &primary, &oracle, 5, "healthy").await;
+        serve_chain(&source, &primary, &oracle, 5, "healthy").await;
         let unread = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap_err();
         assert_eq!(unread.code(), "wallet.clock_error");
-        serve_chain(&f, &primary, &oracle, i64::MAX, "healthy").await;
+        serve_chain(&source, &primary, &oracle, i64::MAX, "healthy").await;
         let exhausted = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap_err();
         assert_eq!(exhausted.code(), "protocol.xdr_codec_failed");
         drop(clock);
@@ -4998,6 +5261,645 @@ pub(crate) mod tests {
     fn attempt_send_by_keeps_the_send_margin() {
         assert_eq!(attempt_send_by_ms(1_000), 970_000);
         assert_eq!(attempt_send_by_ms(0), u64::MAX);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn canonical_rebuild_preserves_fee_source_matrix() {
+        canonical_rebuild_fee_cases(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn canonical_rebuild_readiness_failure_prevents_source_fee_and_oracle() {
+        canonical_rebuild_fee_cases(true).await;
+    }
+
+    async fn canonical_rebuild_fee_cases(readiness_failure: bool) {
+        use crate::cross_check::{
+            AccountObservation, DestinationObservation, MemoObservation, PayWitnessInputs,
+        };
+        use crate::fees::FeePercentile;
+        use stellar_agent_core::error::FeeSource;
+        use stellar_agent_test_support::{EchoIdResponder, signed_envelope::SignedTestEnvelope};
+        use wiremock::{Mock, matchers::body_partial_json};
+
+        let source = SignedTestEnvelope::builder([9; 32])
+            .network_passphrase(stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE)
+            .amount_stroops(10)
+            .sequence(2)
+            .unsigned()
+            .build();
+        let fixture = checked_rebuild_fixture("fee-matrix", source.source());
+        let policy = fixture.current_policy();
+        let primary = wiremock::MockServer::start().await;
+        let oracle = wiremock::MockServer::start().await;
+        let context = checked_rebuild_context(&fixture, &primary, &oracle);
+        let client = context.primary_client().unwrap();
+        let now = crate::clock::now_ms().unwrap();
+        let _clock = crate::clock::set_now_ms_for_test(now);
+        let intent = ClassicIntent::new(
+            stellar_agent_core::approval::IntentBase::new(
+                "stellar:testnet".into(),
+                source.source().into(),
+                policy.digest(),
+                500,
+                MemoFact::None,
+            )
+            .unwrap(),
+            IntentPayload::Pay {
+                destination: source.destination().into(),
+                asset: IntentAsset::Native,
+                amount_stroops: 10,
+            },
+        )
+        .unwrap();
+        let slot = IntentSlot::Canonical {
+            intent_digest: *intent.digest().as_bytes(),
+            intent: serde_json::to_value(&intent).unwrap(),
+        };
+        let thresholds =
+            stellar_agent_core::cross_check::ThresholdSet::from_profile(fixture.profile());
+        let mut cases_run = 0;
+        for selected in [500, 501] {
+            for (choice, default_source, expected_source, derived) in [
+                (
+                    ClassicFeeChoice::Explicit(selected),
+                    FeeSource::Envelope,
+                    FeeSource::Explicit,
+                    None,
+                ),
+                (
+                    ClassicFeeChoice::ProfileDefault,
+                    FeeSource::ProfileDefault,
+                    FeeSource::ProfileDefault,
+                    None,
+                ),
+                (
+                    ClassicFeeChoice::Auto(FeePercentile::P95),
+                    FeeSource::ProfileDefault,
+                    FeeSource::Selected {
+                        percentile: "p95".into(),
+                    },
+                    Some(selected),
+                ),
+                (
+                    ClassicFeeChoice::ProfileDefault,
+                    FeeSource::Envelope,
+                    FeeSource::Envelope,
+                    Some(selected),
+                ),
+            ] {
+                serve_chain(
+                    &source,
+                    &primary,
+                    &oracle,
+                    17,
+                    if readiness_failure {
+                        "unhealthy"
+                    } else {
+                        "healthy"
+                    },
+                )
+                .await;
+                let mut distribution = json!({"transactionCount": "1", "ledgerCount": 1});
+                for key in [
+                    "min", "max", "mode", "p10", "p20", "p30", "p40", "p50", "p60", "p70", "p80",
+                    "p90", "p95", "p99",
+                ] {
+                    distribution[key] = json!(selected.to_string());
+                }
+                Mock::given(body_partial_json(json!({"method": "getFeeStats"})))
+                    .respond_with(EchoIdResponder::new(json!({
+                        "inclusionFee": distribution,
+                        "sorobanInclusionFee": distribution,
+                        "latestLedger": 100,
+                    })))
+                    .mount(&primary)
+                    .await;
+                let request = CanonicalRebuildRequest {
+                    policy: &policy,
+                    client: &client,
+                    deadline: crate::operational::readiness_deadline(),
+                    intent: &slot,
+                    fee_choice: choice,
+                    // The explicit and percentile choices must ignore this default.
+                    default_fee_per_op_stroops: if matches!(
+                        choice,
+                        ClassicFeeChoice::ProfileDefault
+                    ) {
+                        selected
+                    } else {
+                        999
+                    },
+                    default_fee_source: default_source,
+                    fee_cap_stroops: 500,
+                    witness_inputs: PayWitnessInputs {
+                        source: AccountObservation {
+                            account_id: source.source().into(),
+                            sequence: 1,
+                            native_balance: 0,
+                            subentry_count: 0,
+                            flags: None,
+                        },
+                        destination: DestinationObservation::from_view(source.destination(), None),
+                        memo: MemoObservation::Read(false),
+                        trustline: None,
+                    }
+                    .into(),
+                    thresholds: &thresholds,
+                    tool: "stellar_pay",
+                    authority_end_ms: now + 90_000,
+                };
+                let result = rebuild_canonical(&context, &request).await;
+                let calls = methods(&primary).await;
+                if readiness_failure {
+                    assert_eq!(result.unwrap_err().code(), "network.endpoint_not_ready");
+                    assert_eq!(
+                        calls,
+                        ["getHealth"],
+                        "{expected_source:?}: no source or fee work"
+                    );
+                    assert!(
+                        methods(&oracle).await.is_empty(),
+                        "{expected_source:?}: no oracle work"
+                    );
+                } else {
+                    let mut expected = vec!["getHealth", "getLedgers", "getLedgerEntries"];
+                    if matches!(choice, ClassicFeeChoice::Auto(_)) {
+                        expected.push("getFeeStats");
+                    }
+                    assert_eq!(calls, expected, "{expected_source:?}");
+                    if selected == 500 {
+                        let rebuilt = result.unwrap();
+                        assert_eq!(rebuilt.fee_per_op_stroops, selected, "{expected_source:?}");
+                        assert_eq!(rebuilt.account.sequence_number, 17);
+                        let matched = crate::mainnet::canonical::match_envelope(
+                            &rebuilt.unsigned_envelope_b64,
+                            &crate::mainnet::canonical::CanonicalCheck {
+                                intent: &intent,
+                                fee_cap_stroops: 500,
+                                now_ms: now,
+                                claim_entry: None,
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!((matched.sequence, matched.fee_stroops), (18, selected));
+                        assert!(rebuilt.cross_check.witness().is_some());
+                        assert_eq!(
+                            methods(&oracle)
+                                .await
+                                .iter()
+                                .filter(|method| *method == "getLedgerEntries")
+                                .count(),
+                            1
+                        );
+                    } else {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code(), "fees.percentile_exceeds_cap");
+                        let WalletError::Validation(ValidationError::FeeAboveCap {
+                            per_op,
+                            cap,
+                            fee_source,
+                        }) = error
+                        else {
+                            panic!("expected a fee-cap refusal")
+                        };
+                        assert_eq!(fee_source, expected_source);
+                        assert_eq!(per_op.stroops(), derived);
+                        assert_eq!(cap, 500);
+                        assert!(methods(&oracle).await.is_empty());
+                    }
+                }
+                cases_run += 1;
+            }
+        }
+        assert_eq!(cases_run, 8);
+    }
+
+    #[test]
+    fn canonical_deadlines_are_strict_and_do_not_saturate() {
+        use crate::mainnet::MainnetPrecondition as P;
+        let refusal = |result: Result<u64, MainnetAuthorizationError>, expected| {
+            assert_eq!(
+                result.unwrap_err(),
+                MainnetAuthorizationError::Refused(expected)
+            );
+        };
+        for end in [0, 1, 100_000, 130_000, 130_999] {
+            refusal(
+                canonical_candidate_timing(canonical_max_time_s(100_000, end), 100_000, end),
+                P::DeadlineWithinMargin,
+            );
+        }
+        for (end, selected) in [
+            (131_001, 131),
+            (160_000, 159),
+            (160_001, 160),
+            (500_000, 220),
+        ] {
+            let max = canonical_max_time_s(100_000, end);
+            assert_eq!(max, selected);
+            assert_eq!(
+                canonical_candidate_timing(max, 100_000, end).unwrap(),
+                max * 1000
+            );
+        }
+        refusal(
+            canonical_candidate_timing(160, 100_000, 160_000),
+            P::DeadlineTooFar,
+        );
+        refusal(
+            canonical_candidate_timing(221, 100_000, u64::MAX),
+            P::DeadlineTooFar,
+        );
+        refusal(
+            canonical_candidate_timing(u64::MAX, u64::MAX - 60_000, u64::MAX),
+            P::DeadlineTooFar,
+        );
+        refusal(
+            canonical_candidate_timing(u64::MAX / 1000 + 1, u64::MAX - 60_000, u64::MAX),
+            P::DeadlineTooFar,
+        );
+        assert!(canonical_candidate_timing(u64::MAX / 1000, u64::MAX - 60_000, u64::MAX).is_ok());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn canonical_rebuild_uses_checked_identity_and_fresh_facts() {
+        use crate::account::{AccountView, AssetView, BalanceView, ThresholdsView};
+        use crate::cross_check::{
+            AccountObservation, DestinationObservation, MemoObservation, PayWitnessInputs,
+        };
+        let fixture = checked_rebuild_fixture("staged-rebuild", SOURCE);
+        let policy = fixture.current_policy();
+        let context = crate::NetworkContext::testnet_write(
+            fixture.profile(),
+            &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(fixture.name()),
+            &fixture.home().join("profiles"),
+            crate::MainnetEndpointFlags::default(),
+        )
+        .unwrap();
+        let client = crate::StellarRpcClient::new("http://127.0.0.1:1").unwrap();
+        let now = crate::clock::now_ms().unwrap();
+        let _clock = crate::clock::set_now_ms_for_test(now);
+        let mut account = AccountView::new(
+            SOURCE.into(),
+            17,
+            3,
+            vec![BalanceView::new(
+                AssetView::native(),
+                "100.0000000".into(),
+                None,
+                "0".into(),
+                "0".into(),
+            )],
+            ThresholdsView::new(1, 1, 1, 1),
+            vec![],
+            None,
+            None,
+        );
+        account.account_flags = Some(crate::account::AccountFlagsView {
+            auth_required: true,
+            auth_revocable: true,
+            auth_immutable: false,
+            auth_clawback_enabled: false,
+        });
+        account.requested_trustlines = vec![AssetView::credit("USD", DESTINATION)];
+        let report = crate::operational::OperationalReport {
+            latest_ledger: 100,
+            close_time_unix: now / 1000,
+            close_lag_seconds: 0,
+        };
+        let intent = ClassicIntent::new(
+            stellar_agent_core::approval::IntentBase::new(
+                "stellar:testnet".into(),
+                SOURCE.into(),
+                policy.digest(),
+                500,
+                MemoFact::None,
+            )
+            .unwrap(),
+            IntentPayload::Pay {
+                destination: DESTINATION.into(),
+                asset: IntentAsset::Native,
+                amount_stroops: 10,
+            },
+        )
+        .unwrap();
+        let slot = IntentSlot::Canonical {
+            intent_digest: *intent.digest().as_bytes(),
+            intent: serde_json::to_value(&intent).unwrap(),
+        };
+        let thresholds =
+            stellar_agent_core::cross_check::ThresholdSet::from_profile(fixture.profile());
+        let mut request = CanonicalRebuildRequest {
+            policy: &policy,
+            client: &client,
+            deadline: crate::operational::readiness_deadline(),
+            intent: &slot,
+            fee_choice: ClassicFeeChoice::Explicit(100),
+            default_fee_per_op_stroops: 100,
+            default_fee_source: stellar_agent_core::error::FeeSource::Envelope,
+            fee_cap_stroops: 500,
+            witness_inputs: PayWitnessInputs {
+                source: AccountObservation::from_view(&account).unwrap(),
+                destination: DestinationObservation::from_view(DESTINATION, None),
+                memo: MemoObservation::Read(false),
+                trustline: None,
+            }
+            .into(),
+            thresholds: &thresholds,
+            tool: "stellar_pay",
+            authority_end_ms: u64::MAX,
+        };
+        let provisional =
+            build_canonical_provisional(&context, &request, account.clone(), report.clone())
+                .await
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(provisional.account()).unwrap(),
+            serde_json::to_value(&account).unwrap()
+        );
+        assert_eq!(
+            provisional.account().requested_trustlines,
+            account.requested_trustlines
+        );
+        let facts = envelope_facts(provisional.unsigned_envelope_b64()).unwrap();
+        assert_eq!(facts.source_sequence, 17);
+        assert_eq!(facts.fee_per_op_stroops, 100);
+        assert_eq!(provisional.intent.digest(), intent.digest());
+        let err = finalize_canonical(&context, &request, provisional, now + 30_000)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            "network.mainnet_authorization_refused",
+            "margin precedes the unreachable oracle"
+        );
+        // Every operation, native and credit assets, and exact G and M
+        // destinations keep their stored payload through the staged path at
+        // the fresh sequence and the selected fee.
+        {
+            use stellar_xdr::{
+                AccountId, AlphaNum4, Asset, AssetCode4, ClaimPredicate, ClaimableBalanceEntry,
+                ClaimableBalanceEntryExt, ClaimableBalanceId, Claimant, ClaimantV0, Hash,
+                PublicKey, Uint256,
+            };
+            let key = |strkey: &str| {
+                AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    stellar_strkey::ed25519::PublicKey::from_string(strkey)
+                        .unwrap()
+                        .0,
+                )))
+            };
+            let muxed = stellar_strkey::ed25519::MuxedAccount {
+                ed25519: stellar_strkey::ed25519::PublicKey::from_string(DESTINATION)
+                    .unwrap()
+                    .0,
+                id: 42,
+            }
+            .to_string();
+            let credit = IntentAsset::Issued {
+                code: "USD".into(),
+                issuer: DESTINATION.into(),
+            };
+            let usd = Asset::CreditAlphanum4(AlphaNum4 {
+                asset_code: AssetCode4(*b"USD\0"),
+                issuer: key(DESTINATION),
+            });
+            let claim_entry = |asset: Asset| ClaimableBalanceEntry {
+                balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([7; 32])),
+                claimants: vec![Claimant::ClaimantTypeV0(ClaimantV0 {
+                    destination: key(SOURCE),
+                    predicate: ClaimPredicate::Unconditional,
+                })]
+                .try_into()
+                .unwrap(),
+                asset,
+                amount: 10,
+                ext: ClaimableBalanceEntryExt::V0,
+            };
+            let mut cases = Vec::new();
+            for destination in [DESTINATION.to_owned(), muxed.as_str().to_owned()] {
+                for asset in [IntentAsset::Native, credit.clone()] {
+                    cases.push((
+                        IntentPayload::Pay {
+                            destination: destination.clone(),
+                            asset,
+                            amount_stroops: 10,
+                        },
+                        None,
+                    ));
+                }
+            }
+            cases.push((
+                IntentPayload::CreateAccount {
+                    destination: DESTINATION.into(),
+                    starting_balance_stroops: 10_000_000,
+                },
+                None,
+            ));
+            for entry in [claim_entry(Asset::Native), claim_entry(usd)] {
+                let payload =
+                    crate::mainnet::canonical::claim_payload(&entry.balance_id, SOURCE, &entry)
+                        .unwrap();
+                cases.push((payload, Some(entry)));
+            }
+            cases.push((
+                IntentPayload::Trustline {
+                    issuer: DESTINATION.into(),
+                    code: "USD".into(),
+                    limit_stroops: 100,
+                },
+                None,
+            ));
+            assert_eq!(cases.len(), 8);
+            for (payload, entry) in cases {
+                let staged = ClassicIntent::new(
+                    stellar_agent_core::approval::IntentBase::new(
+                        "stellar:testnet".into(),
+                        SOURCE.into(),
+                        policy.digest(),
+                        500,
+                        MemoFact::None,
+                    )
+                    .unwrap(),
+                    payload.clone(),
+                )
+                .unwrap();
+                let staged_slot = IntentSlot::Canonical {
+                    intent_digest: *staged.digest().as_bytes(),
+                    intent: serde_json::to_value(&staged).unwrap(),
+                };
+                let staged_request = CanonicalRebuildRequest {
+                    intent: &staged_slot,
+                    witness_inputs: request.witness_inputs.clone(),
+                    default_fee_source: request.default_fee_source.clone(),
+                    ..request
+                };
+                let built = build_canonical_provisional(
+                    &context,
+                    &staged_request,
+                    account.clone(),
+                    report.clone(),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{payload:?}: {error:?}"));
+                assert_eq!(built.intent.digest(), staged.digest(), "{payload:?}");
+                let facts = envelope_facts(built.unsigned_envelope_b64()).unwrap();
+                assert_eq!(facts.source_sequence, 17, "{payload:?}");
+                assert_eq!(facts.fee_per_op_stroops, 100, "{payload:?}");
+                crate::mainnet::canonical::match_envelope(
+                    built.unsigned_envelope_b64(),
+                    &crate::mainnet::canonical::CanonicalCheck {
+                        intent: &staged,
+                        fee_cap_stroops: 500,
+                        now_ms: now,
+                        claim_entry: entry.as_ref(),
+                    },
+                )
+                .unwrap_or_else(|error| panic!("{payload:?}: {error:?}"));
+            }
+        }
+        for end in [0, now, now + 30_000] {
+            request.authority_end_ms = end;
+            let err =
+                build_canonical_provisional(&context, &request, account.clone(), report.clone())
+                    .await
+                    .err()
+                    .unwrap();
+            assert_eq!(err.code(), "network.mainnet_authorization_refused");
+        }
+        request.authority_end_ms = u64::MAX;
+        for part in [
+            "chain_id",
+            "source",
+            "policy_digest",
+            "digest",
+            "noncanonical",
+        ] {
+            let mut bad = slot.clone();
+            let changed = ClassicIntent::new(
+                stellar_agent_core::approval::IntentBase::new(
+                    if part == "chain_id" {
+                        "stellar:mainnet"
+                    } else {
+                        "stellar:testnet"
+                    }
+                    .into(),
+                    if part == "source" {
+                        DESTINATION
+                    } else {
+                        SOURCE
+                    }
+                    .into(),
+                    if part == "policy_digest" {
+                        [7; 32]
+                    } else {
+                        policy.digest()
+                    },
+                    500,
+                    MemoFact::None,
+                )
+                .unwrap(),
+                intent.payload().clone(),
+            )
+            .unwrap();
+            let IntentSlot::Canonical {
+                intent_digest,
+                intent: json,
+            } = &mut bad
+            else {
+                unreachable!()
+            };
+            *intent_digest = *changed.digest().as_bytes();
+            *json = serde_json::to_value(changed).unwrap();
+            match part {
+                "digest" => *intent_digest = [0; 32],
+                "noncanonical" => {
+                    json["unexpected"] = json!(true);
+                }
+                _ => {}
+            }
+            let candidate =
+                build_canonical_provisional(&context, &request, account.clone(), report.clone())
+                    .await
+                    .unwrap();
+            let invalid = CanonicalRebuildRequest {
+                intent: &bad,
+                witness_inputs: request.witness_inputs.clone(),
+                default_fee_source: request.default_fee_source.clone(),
+                ..request
+            };
+            assert_eq!(
+                rebuild_canonical(&context, &invalid)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "simulation.divergence",
+                "{part}: refusal precedes readiness"
+            );
+            assert_eq!(
+                build_canonical_provisional(&context, &invalid, account.clone(), report.clone())
+                    .await
+                    .err()
+                    .unwrap()
+                    .code(),
+                "simulation.divergence",
+                "{part}"
+            );
+            assert_eq!(
+                finalize_canonical(&context, &invalid, candidate, u64::MAX)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "simulation.divergence",
+                "{part}: finalization precedes oracle"
+            );
+        }
+        request.fee_choice = ClassicFeeChoice::Explicit(500);
+        assert!(
+            build_canonical_provisional(&context, &request, account.clone(), report.clone())
+                .await
+                .is_ok()
+        );
+        request.fee_choice = ClassicFeeChoice::Explicit(501);
+        assert_eq!(
+            build_canonical_provisional(&context, &request, account.clone(), report.clone())
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            "fees.percentile_exceeds_cap"
+        );
+        request.fee_choice = ClassicFeeChoice::Explicit(100);
+        let mut foreign = account.clone();
+        foreign.account_id = DESTINATION.into();
+        assert_eq!(
+            build_canonical_provisional(&context, &request, foreign, report.clone())
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            "simulation.divergence"
+        );
+        let mut exhausted = account;
+        exhausted.sequence_number = i64::MAX;
+        assert_eq!(
+            build_canonical_provisional(&context, &request, exhausted, report)
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            "protocol.xdr_codec_failed"
+        );
     }
 
     /// The operation-store fixture with a keyed audit writer, an envelope
